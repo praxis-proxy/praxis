@@ -678,6 +678,7 @@ default_upstream: "10.0.0.1:443"
             upstream_addr: None,
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),

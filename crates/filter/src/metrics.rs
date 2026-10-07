@@ -27,6 +27,8 @@ const CLUSTER_OVERLOAD_REJECTS_TOTAL: &str = "praxis_cluster_overload_rejects_to
 
 /// Counter for requests that exceeded a `rate_limit` bucket.
 const RATE_LIMIT_LIMITED_TOTAL: &str = "praxis_rate_limit_limited_total";
+/// Counter for load-balancer health-based failovers.
+const LB_FALLBACK_TOTAL: &str = "praxis_lb_fallback_total";
 
 #[cfg(feature = "cloud-events-filter")]
 /// Counter for `CloudEvents` publication outcomes.
@@ -125,6 +127,12 @@ pub(crate) fn record_cluster_overload_reject(cluster: SharedString) {
 /// (`shadow="true"`) from limits that rejected it with 429.
 pub(crate) fn record_rate_limit_limited(shadow: bool) {
     counter!(RATE_LIMIT_LIMITED_TOTAL, "shadow" => if shadow { "true" } else { "false" }).increment(1);
+}
+
+/// Count one health-based failover from the unhealthy `cluster` to its
+/// `fallback`.
+pub(crate) fn record_lb_fallback(cluster: SharedString, fallback: SharedString) {
+    counter!(LB_FALLBACK_TOTAL, "cluster" => cluster, "fallback" => fallback).increment(1);
 }
 
 #[cfg(feature = "cloud-events-filter")]
@@ -300,6 +308,22 @@ mod tests {
         let rendered = crate::test_utils::render_metrics();
         assert_metric_labels(&rendered, "bound_phase_test", "request", "body");
         assert_metric_labels(&rendered, "bound_phase_test", "bound_upstream", "body");
+    }
+
+    #[test]
+    fn record_lb_fallback_counts_per_cluster_pair() {
+        crate::test_utils::install_metrics_recorder();
+
+        record_lb_fallback(SharedString::from("metrics-fb-a"), SharedString::from("metrics-fb-b"));
+        record_lb_fallback(SharedString::from("metrics-fb-a"), SharedString::from("metrics-fb-b"));
+
+        assert_eq!(
+            crate::test_utils::metric_value(&format!(
+                r#"{LB_FALLBACK_TOTAL}{{cluster="metrics-fb-a",fallback="metrics-fb-b"}}"#
+            ))
+            .as_deref(),
+            Some("2")
+        );
     }
 
     #[test]

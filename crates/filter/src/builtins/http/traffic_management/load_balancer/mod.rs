@@ -61,6 +61,12 @@ use crate::{
 /// - `maglev`: hashes a configurable request header (or the URI path) through a Maglev lookup table for even
 ///   distribution and minimal disruption when endpoints change.
 ///
+/// An inline cluster may set `fallback_cluster` to another cluster in this
+/// filter's `clusters:` list. When every routed endpoint is unhealthy, the
+/// request goes to the fallback (in panic mode if it is down too), and the
+/// routed name is recorded as the `lb.fallback_from` filter metadata. See
+/// `docs/operating/health-checking.md#health-based-failover`.
+///
 /// # YAML configuration
 ///
 /// ```yaml
@@ -337,6 +343,39 @@ impl LoadBalancerFilter {
             None
         }
     }
+
+    /// Route to the `routed` cluster's `fallback_cluster` when every routed
+    /// endpoint is unhealthy.
+    ///
+    /// On failover, points [`HttpFilterContext::cluster`] at the fallback,
+    /// records the routed name as `lb.fallback_from`, drops any endpoint
+    /// pinned against the routed cluster, and returns the fallback with the
+    /// routed name; otherwise returns `routed` unchanged.
+    fn resolve_failover<'a>(
+        &'a self,
+        routed: ResolvedCluster<'a>,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> (ResolvedCluster<'a>, Option<&'a Arc<str>>) {
+        drop(ctx.filter_metadata.remove(FALLBACK_FROM_KEY));
+        let Some(resolved) = routed
+            .1
+            .fallback_cluster
+            .as_deref()
+            .and_then(|f| self.clusters.get_key_value(f))
+        else {
+            return (routed, None);
+        };
+        if !Self::cluster_health(ctx.health_registry, routed.0).is_some_and(|health| health.all_unhealthy()) {
+            return (routed, None);
+        }
+        debug!(routed = %routed.0, effective = %resolved.0, "cluster unhealthy, routing to fallback");
+        if let Err(err) = ctx.filter_metadata.insert(FALLBACK_FROM_KEY, routed.0.as_ref()) {
+            debug!(error = ?err, "load_balancer: lb.fallback_from not recorded");
+        }
+        ctx.cluster = Some(Arc::clone(resolved.0));
+        ctx.pinned_endpoint_address = None;
+        (resolved, Some(routed.0))
+    }
 }
 
 /// The 503 a cluster at its `max_connections` ceiling answers with.
@@ -390,6 +429,12 @@ fn slow_start_bindings(clusters: &[Cluster]) -> Vec<crate::load_balancing::slow_
         .collect()
 }
 
+/// Filter-metadata key naming the routed cluster after a health-based failover.
+const FALLBACK_FROM_KEY: &str = "lb.fallback_from";
+
+/// A resolved cluster: its interned name and load-balancer entry.
+type ResolvedCluster<'a> = (&'a Arc<str>, &'a ClusterEntry);
+
 #[async_trait]
 #[expect(
     clippy::too_many_lines,
@@ -417,6 +462,13 @@ impl HttpFilter for LoadBalancerFilter {
 
     fn load_balancer_clusters(&self) -> Vec<String> {
         self.clusters.keys().map(ToString::to_string).collect()
+    }
+
+    fn fallback_clusters(&self) -> Vec<String> {
+        self.clusters
+            .values()
+            .filter_map(|entry| entry.fallback_cluster.as_deref().map(str::to_owned))
+            .collect()
     }
 
     #[cfg(feature = "upstream-binding")]
@@ -455,7 +507,8 @@ impl HttpFilter for LoadBalancerFilter {
             return Ok(self.preset_upstream(ctx));
         }
 
-        let (cluster, entry) = self.resolve_cluster(ctx)?;
+        let routed = self.resolve_cluster(ctx)?;
+        let ((cluster, entry), fallback_from) = self.resolve_failover(routed, ctx);
         let cluster_name = cluster.as_ref();
 
         let health = Self::cluster_health(ctx.health_registry, cluster_name);
@@ -514,6 +567,13 @@ impl HttpFilter for LoadBalancerFilter {
         // `max_connections` failures accumulated.
         let addr = entry.pick(ctx, health, weights.as_ref(), &[])?;
         debug!(cluster = %cluster_name, upstream = %addr, "upstream selected");
+
+        if let Some(from) = fallback_from {
+            crate::metrics::record_lb_fallback(
+                SharedString::from(Arc::clone(from)),
+                SharedString::from(Arc::clone(cluster)),
+            );
+        }
 
         ctx.selected_endpoint_index = health.and_then(|h| h.endpoint_index(&addr)).or(Some(usize::MAX));
         ctx.filter_metadata

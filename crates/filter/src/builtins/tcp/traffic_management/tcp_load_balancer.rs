@@ -49,6 +49,11 @@ struct TcpLoadBalancerConfig {
 /// If all endpoints are unhealthy, the filter enters panic mode and
 /// routes to all endpoints.
 ///
+/// An inline cluster may set `fallback_cluster` to another cluster in this
+/// filter's `clusters:` list. When every routed endpoint is unhealthy, the
+/// connection goes to the fallback (in panic mode if it is down too). See
+/// `docs/operating/health-checking.md#health-based-failover`.
+///
 /// **Note:** `retry_policy` is an HTTP-only feature and is ignored for TCP
 /// listeners. The field appears in the cluster schema because the same
 /// `Cluster` type is shared across protocols.
@@ -88,6 +93,21 @@ pub struct TcpLoadBalancerFilter {
     /// without a mutex.
     #[cfg(feature = "slow-start")]
     ramps: Vec<crate::load_balancing::slow_start::SlowStartBinding>,
+
+    /// Per-cluster `fallback_cluster` target.
+    fallbacks: HashMap<Arc<str>, Arc<str>>,
+}
+
+/// Per-cluster `fallback_cluster` targets, keyed by cluster name.
+fn fallback_targets(clusters: &[Cluster]) -> HashMap<Arc<str>, Arc<str>> {
+    clusters
+        .iter()
+        .filter_map(|c| {
+            c.fallback_cluster
+                .clone()
+                .map(|fallback| (Arc::clone(&c.name), fallback))
+        })
+        .collect()
 }
 
 impl TcpLoadBalancerFilter {
@@ -112,6 +132,7 @@ impl TcpLoadBalancerFilter {
             clusters: map,
             #[cfg(feature = "slow-start")]
             ramps: slow_start_bindings(clusters),
+            fallbacks: fallback_targets(clusters),
         }
     }
 
@@ -211,6 +232,21 @@ impl TcpLoadBalancerFilter {
         ctx.lb_selection = Some(TcpLbSelection::new(cluster, strategy, addr));
         Ok(())
     }
+
+    /// Point `ctx.cluster` at the routed cluster's `fallback_cluster` when
+    /// every routed endpoint is unhealthy, recording and returning the routed
+    /// name.
+    fn resolve_failover(&self, ctx: &mut TcpFilterContext<'_>) -> Option<Arc<str>> {
+        let routed = ctx.cluster.as_ref()?;
+        let fallback = self.fallbacks.get(routed)?;
+        if !Self::cluster_health(ctx.health_registry, routed).is_some_and(|health| health.all_unhealthy()) {
+            return None;
+        }
+        debug!(routed = %routed, effective = %fallback, "cluster unhealthy, routing to fallback");
+        let routed = ctx.cluster.replace(Arc::clone(fallback));
+        ctx.fallback_from.clone_from(&routed);
+        routed
+    }
 }
 
 /// Bindings for clusters that configure a strategy which consumes the ramp.
@@ -236,6 +272,7 @@ impl TcpFilter for TcpLoadBalancerFilter {
     }
 
     async fn on_connect(&self, ctx: &mut TcpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        let fallback_from = self.resolve_failover(ctx);
         let cluster = ctx.cluster.clone().ok_or_else(|| -> FilterError {
             "tcp_load_balancer: no cluster set in context (is a cluster configured on the listener?)".into()
         })?;
@@ -245,6 +282,9 @@ impl TcpFilter for TcpLoadBalancerFilter {
                 format!("tcp_load_balancer: unknown cluster '{cluster_name}'").into()
             })?;
         self.select_upstream(ctx, cluster, strategy)?;
+        if let (Some(from), Some(to)) = (fallback_from, ctx.cluster.clone()) {
+            crate::metrics::record_lb_fallback(from.into(), to.into());
+        }
         Ok(FilterAction::Continue)
     }
 
@@ -570,6 +610,7 @@ mod tests {
                 upstream_addr: None,
                 lb_selection: None,
                 cluster: Some(Arc::from("cache")),
+                fallback_from: None,
                 health_registry: None,
                 kv_stores: None,
                 connect_time: Instant::now(),
@@ -598,6 +639,7 @@ mod tests {
             upstream_addr: None,
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),
@@ -702,6 +744,7 @@ clusters:
             upstream_addr: Some(Cow::Borrowed("10.0.0.1:5432")),
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),
@@ -748,6 +791,7 @@ clusters:
             upstream_addr: None,
             lb_selection: None,
             cluster: Some(Arc::from(cluster)),
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),
@@ -765,6 +809,7 @@ clusters:
             upstream_addr: None,
             lb_selection: None,
             cluster: Some(Arc::from(cluster)),
+            fallback_from: None,
             health_registry: Some(registry),
             kv_stores: None,
             connect_time: Instant::now(),
@@ -780,5 +825,134 @@ clusters:
             panic!("test requires least-connections strategy");
         };
         strategy.load_for(address)
+    }
+
+    mod failover_tests {
+        use super::*;
+        use crate::test_utils::{cluster_with_fallback, metric_value, multi_health_registry};
+
+        /// In-flight count the least-connections strategy tracks for
+        /// `endpoint` in `cluster`, or `None` for another strategy.
+        fn least_connections_load(lb: &TcpLoadBalancerFilter, cluster: &str, endpoint: &str) -> Option<usize> {
+            match lb.clusters.get(cluster)?.as_ref() {
+                Strategy::LeastConnections(lc) => Some(lc.load_for(endpoint)),
+                _ => None,
+            }
+        }
+
+        #[tokio::test]
+        async fn all_unhealthy_primary_fails_over_to_healthy_fallback() {
+            let lb = TcpLoadBalancerFilter::new(&[
+                cluster_with_fallback("primary", &["10.0.0.1:5432"], "backup"),
+                test_cluster("backup", &["10.0.0.2:5432"]),
+            ]);
+            let registry = multi_health_registry(&[
+                ("primary", &["10.0.0.1:5432"], &[0]),
+                ("backup", &["10.0.0.2:5432"], &[]),
+            ]);
+            let mut ctx = make_ctx_with_health("primary", &registry);
+
+            lb.on_connect(&mut ctx).await.unwrap();
+
+            assert_eq!(
+                ctx.cluster.as_deref(),
+                Some("backup"),
+                "ctx.cluster should become the effective (fallback) cluster"
+            );
+            assert_eq!(ctx.fallback_from.as_deref(), Some("primary"));
+            assert_eq!(ctx.upstream_addr.as_deref(), Some("10.0.0.2:5432"));
+        }
+
+        #[tokio::test]
+        async fn healthy_primary_stays_routed() {
+            let lb = TcpLoadBalancerFilter::new(&[
+                cluster_with_fallback("primary", &["10.0.0.1:5432"], "backup"),
+                test_cluster("backup", &["10.0.0.2:5432"]),
+            ]);
+            let registry = multi_health_registry(&[("primary", &["10.0.0.1:5432"], &[])]);
+            let mut ctx = make_ctx_with_health("primary", &registry);
+
+            lb.on_connect(&mut ctx).await.unwrap();
+
+            assert_eq!(ctx.cluster.as_deref(), Some("primary"));
+            assert_eq!(ctx.fallback_from, None);
+            assert_eq!(ctx.upstream_addr.as_deref(), Some("10.0.0.1:5432"));
+        }
+
+        #[tokio::test]
+        async fn all_down_fallback_serves_in_panic_mode() {
+            crate::test_utils::install_metrics_recorder();
+
+            let lb = TcpLoadBalancerFilter::new(&[
+                cluster_with_fallback("tcp_a", &["10.0.1.1:5432"], "tcp_b"),
+                test_cluster("tcp_b", &["10.0.1.2:5432"]),
+            ]);
+            let registry =
+                multi_health_registry(&[("tcp_a", &["10.0.1.1:5432"], &[0]), ("tcp_b", &["10.0.1.2:5432"], &[0])]);
+            let mut ctx = make_ctx_with_health("tcp_a", &registry);
+
+            lb.on_connect(&mut ctx).await.unwrap();
+
+            assert_eq!(
+                ctx.cluster.as_deref(),
+                Some("tcp_b"),
+                "panic mode selects from the fallback cluster"
+            );
+            assert!(ctx.upstream_addr.is_some());
+            assert_eq!(
+                metric_value(r#"praxis_lb_fallback_total{cluster="tcp_a",fallback="tcp_b"}"#).as_deref(),
+                Some("1"),
+                "the failover is counted once"
+            );
+            assert_eq!(
+                metric_value(r#"praxis_lb_panic_mode_total{cluster="tcp_b"}"#).as_deref(),
+                Some("1"),
+                "panic-mode attribution should name the effective cluster"
+            );
+            assert_eq!(
+                metric_value(r#"praxis_lb_panic_mode_total{cluster="tcp_a"}"#),
+                None,
+                "the routed cluster is not attributed with panic mode"
+            );
+        }
+
+        #[tokio::test]
+        async fn no_fallback_cluster_configured_behaves_like_before() {
+            let lb = TcpLoadBalancerFilter::new(&[test_cluster("solo_tcp", &["10.0.2.1:5432"])]);
+            let registry = multi_health_registry(&[("solo_tcp", &["10.0.2.1:5432"], &[0])]);
+            let mut ctx = make_ctx_with_health("solo_tcp", &registry);
+
+            lb.on_connect(&mut ctx).await.unwrap();
+
+            assert_eq!(ctx.cluster.as_deref(), Some("solo_tcp"));
+        }
+
+        #[tokio::test]
+        async fn disconnect_releases_the_endpoint_on_the_fallback_cluster() {
+            let lb = TcpLoadBalancerFilter::new(&[
+                cluster_with_fallback("primary", &["10.0.0.1:5432"], "backup"),
+                cluster_with_strategy(
+                    "backup",
+                    &["10.0.0.2:5432"],
+                    LoadBalancerStrategy::Simple(SimpleStrategy::LeastConnections),
+                ),
+            ]);
+            let registry = multi_health_registry(&[("primary", &["10.0.0.1:5432"], &[0])]);
+            let mut ctx = make_ctx_with_health("primary", &registry);
+
+            lb.on_connect(&mut ctx).await.unwrap();
+            assert_eq!(
+                least_connections_load(&lb, "backup", "10.0.0.2:5432"),
+                Some(1),
+                "the fallback endpoint is counted in flight"
+            );
+
+            lb.on_disconnect(&mut ctx).await.unwrap();
+            assert_eq!(
+                least_connections_load(&lb, "backup", "10.0.0.2:5432"),
+                Some(0),
+                "on_disconnect releases the endpoint on the fallback cluster"
+            );
+        }
     }
 }

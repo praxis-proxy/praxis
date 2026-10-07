@@ -36,10 +36,16 @@ pub(in crate::config) const STEP_BEARING_FILTER: &str = "iterative_request_route
 /// including entries nested in inline branch chains.
 pub(super) fn validate_inline_clusters(
     chains: &[FilterChainConfig],
+    top_level_clusters: &[Cluster],
     insecure_options: &InsecureOptions,
 ) -> Result<(), ProxyError> {
     for chain in chains {
-        validate_chain_entries_inline_clusters(&chain.name, &chain.filters, insecure_options)?;
+        validate_chain_entries_inline_clusters_with_declarations(
+            &chain.name,
+            &chain.filters,
+            top_level_clusters,
+            insecure_options,
+        )?;
     }
     Ok(())
 }
@@ -55,6 +61,10 @@ pub(super) fn validate_inline_clusters(
 /// SSRF and insecure-TLS rules as top-level `clusters:` instead of bypassing
 /// them.
 ///
+/// It does not check `fallback_cluster`, which needs the top-level `clusters:`
+/// declarations; use [`validate_chain_entries_inline_clusters_with_declarations`]
+/// for that.
+///
 /// # Errors
 ///
 /// Returns [`ProxyError::Config`] if any inline cluster is malformed, names a
@@ -65,29 +75,54 @@ pub fn validate_chain_entries_inline_clusters(
     insecure_options: &InsecureOptions,
 ) -> Result<(), ProxyError> {
     for entry in entries {
-        validate_entry(chain_name, entry, insecure_options)?;
+        validate_entry(chain_name, entry, None, insecure_options)?;
+    }
+    Ok(())
+}
+
+/// Validate inline `clusters:` lists in a single chain's filter entries,
+/// including their `fallback_cluster` settings.
+///
+/// Runs every check of [`validate_chain_entries_inline_clusters`], and also
+/// validates each `fallback_cluster` against `top_level_clusters`, the
+/// config's top-level `clusters:` list. Failover reads health from those
+/// declarations, so both the routed cluster and its fallback must have one.
+///
+/// # Errors
+///
+/// Returns [`ProxyError::Config`] if any inline cluster is malformed, names a
+/// duplicate, or fails endpoint/TLS/fallback validation under `insecure_options`.
+pub fn validate_chain_entries_inline_clusters_with_declarations(
+    chain_name: &str,
+    entries: &[FilterEntry],
+    top_level_clusters: &[Cluster],
+    insecure_options: &InsecureOptions,
+) -> Result<(), ProxyError> {
+    for entry in entries {
+        validate_entry(chain_name, entry, Some(top_level_clusters), insecure_options)?;
     }
     Ok(())
 }
 
 /// Validate one filter entry and recurse into its inline branch chains.
-fn validate_entry(chain_name: &str, entry: &FilterEntry, insecure_options: &InsecureOptions) -> Result<(), ProxyError> {
+///
+/// `fallback_cluster` settings are validated against `top_level_clusters`
+/// when given, and skipped when it is `None`.
+fn validate_entry(
+    chain_name: &str,
+    entry: &FilterEntry,
+    top_level_clusters: Option<&[Cluster]>,
+    insecure_options: &InsecureOptions,
+) -> Result<(), ProxyError> {
     if CLUSTER_BEARING_FILTERS.contains(&entry.filter_type.as_str()) {
-        let clusters = extract_clusters(chain_name, entry)?;
-        validate_inline_names(chain_name, &entry.filter_type, &clusters)?;
-        validate_clusters(&clusters, insecure_options).map_err(|err| {
-            ProxyError::Config(format!(
-                "chain '{chain_name}': filter '{}': inline {err}",
-                entry.filter_type
-            ))
-        })?;
+        validate_entry_clusters(chain_name, entry, top_level_clusters, insecure_options)?;
     }
 
     for branch in entry.branch_chains.as_deref().unwrap_or_default() {
         for chain_ref in &branch.chains {
             if let ChainRef::Inline { name, filters } = chain_ref {
                 for nested in filters {
-                    validate_entry(name, nested, insecure_options)?;
+                    validate_entry(name, nested, top_level_clusters, insecure_options)?;
                 }
             }
         }
@@ -95,8 +130,34 @@ fn validate_entry(chain_name: &str, entry: &FilterEntry, insecure_options: &Inse
 
     if entry.filter_type == STEP_BEARING_FILTER {
         for nested in extract_step_filters(chain_name, entry)? {
-            validate_entry(chain_name, &nested, insecure_options)?;
+            validate_entry(chain_name, &nested, top_level_clusters, insecure_options)?;
         }
+    }
+    Ok(())
+}
+
+/// Validate the inline `clusters:` list of one load-balancer filter entry,
+/// checking `fallback_cluster` only when `top_level_clusters` is given.
+fn validate_entry_clusters(
+    chain_name: &str,
+    entry: &FilterEntry,
+    top_level_clusters: Option<&[Cluster]>,
+    insecure_options: &InsecureOptions,
+) -> Result<(), ProxyError> {
+    let clusters = extract_clusters(chain_name, entry)?;
+    validate_inline_names(chain_name, &entry.filter_type, &clusters)?;
+    validate_clusters(&clusters, insecure_options).map_err(|err| {
+        ProxyError::Config(format!(
+            "chain '{chain_name}': filter '{}': inline {err}",
+            entry.filter_type
+        ))
+    })?;
+    if let Some(top_level_clusters) = top_level_clusters {
+        super::fallback::validate_fallback_clusters(
+            &format!("chain '{chain_name}': filter '{}'", entry.filter_type),
+            &clusters,
+            top_level_clusters,
+        )?;
     }
     Ok(())
 }
@@ -348,6 +409,12 @@ impl<'clusters> ClusterDeclarations<'clusters> {
         }
     }
 
+    /// The top-level declarations this set wraps.
+    #[must_use]
+    pub fn as_slice(&self) -> &'clusters [Cluster] {
+        self.clusters
+    }
+
     /// The top-level declaration named `name`, if any.
     ///
     /// ```
@@ -483,7 +550,7 @@ type EndpointKey = (String, u32, u32, Option<String>, Vec<(String, String)>);
 /// Order carries no meaning, and a plain string endpoint is equivalent to
 /// an object form with default fields, so both lists are normalized to
 /// [`EndpointKey`]s before comparing.
-fn endpoints_match(inline: &[Endpoint], declared: &[Endpoint]) -> bool {
+pub(super) fn endpoints_match(inline: &[Endpoint], declared: &[Endpoint]) -> bool {
     fn sort_key(endpoint: &Endpoint) -> EndpointKey {
         let metadata = {
             let mut pairs: Vec<(String, String)> = endpoint
@@ -977,7 +1044,7 @@ mod tests {
 
         let chains = vec![];
         let insecure_options = InsecureOptions::default();
-        let result = validate_inline_clusters(&chains, &insecure_options);
+        let result = validate_inline_clusters(&chains, &[], &insecure_options);
         assert!(result.is_ok(), "empty chains should validate successfully");
     }
 
@@ -999,12 +1066,42 @@ mod tests {
 
     #[test]
     fn validate_chain_entries_empty_entries() {
-        use super::{InsecureOptions, validate_chain_entries_inline_clusters};
+        use super::{
+            InsecureOptions, validate_chain_entries_inline_clusters,
+            validate_chain_entries_inline_clusters_with_declarations,
+        };
 
         let entries = vec![];
         let insecure_options = InsecureOptions::default();
-        let result = validate_chain_entries_inline_clusters("test_chain", &entries, &insecure_options);
-        assert!(result.is_ok(), "empty entries should validate successfully");
+        let plain = validate_chain_entries_inline_clusters("test_chain", &entries, &insecure_options);
+        assert!(plain.is_ok(), "empty entries should validate successfully");
+        let declared =
+            validate_chain_entries_inline_clusters_with_declarations("test_chain", &entries, &[], &insecure_options);
+        assert!(declared.is_ok(), "empty entries should validate successfully");
+    }
+
+    #[test]
+    fn chain_entries_fallback_checked_only_with_declarations() {
+        use super::{
+            InsecureOptions, validate_chain_entries_inline_clusters,
+            validate_chain_entries_inline_clusters_with_declarations,
+        };
+
+        // `primary` falls back to `backup`, but neither has a top-level
+        // health-checked declaration.
+        let entries: Vec<FilterEntry> = serde_yaml::from_str(
+            "- filter: load_balancer\n  clusters:\n    - name: primary\n      endpoints: [\"192.0.2.1:80\"]\n      fallback_cluster: backup\n    - name: backup\n      endpoints: [\"192.0.2.2:80\"]\n",
+        )
+        .expect("entries yaml");
+        let insecure_options = InsecureOptions::default();
+        validate_chain_entries_inline_clusters("chain", &entries, &insecure_options)
+            .expect("the three-argument form does not check fallback_cluster");
+        let err = validate_chain_entries_inline_clusters_with_declarations("chain", &entries, &[], &insecure_options)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("fallback") || err.to_string().contains("health_check"),
+            "the declaration-aware form checks fallback_cluster: {err}"
+        );
     }
 
     #[test]

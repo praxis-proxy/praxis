@@ -76,6 +76,9 @@ pub(crate) struct ClusterEntry {
 
     /// Normalized upstream base path tagged on the cluster, if any.
     pub(super) base_path: Option<Arc<str>>,
+    /// Name of the cluster to fall back to when every endpoint in this
+    /// cluster is unhealthy.
+    pub(super) fallback_cluster: Option<Arc<str>>,
 
     /// Resolved retry policy (legacy default when unset).
     pub(super) retry_policy: Arc<RetryPolicy>,
@@ -310,11 +313,10 @@ fn sni_candidate(host: &str) -> Option<&str> {
 /// authority.
 pub(crate) fn build_cluster_entry(cluster: &Cluster) -> Result<ClusterEntry, FilterError> {
     let endpoints = build_weighted_endpoints(cluster);
-    let total_weight: u32 = endpoints.iter().map(|ep| ep.weight).sum();
     debug!(
         cluster = %cluster.name,
         endpoints = endpoints.len(),
-        total_weight,
+        total_weight = endpoints.iter().map(|ep| ep.weight).sum::<u32>(),
         "cluster registered"
     );
 
@@ -334,6 +336,7 @@ pub(crate) fn build_cluster_entry(cluster: &Cluster) -> Result<ClusterEntry, Fil
         input_modalities: (!cluster.http.input_modalities.is_empty())
             .then(|| Arc::new(cluster.http.input_modalities.clone())),
         base_path: cluster.http.normalized_base_path().map(Arc::from),
+        fallback_cluster: cluster.fallback_cluster.clone(),
         retry_policy,
         retry_state,
         merged_retry_memo: ArcSwap::from_pointee(RetryMemo::new()),

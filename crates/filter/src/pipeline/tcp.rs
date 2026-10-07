@@ -571,6 +571,7 @@ mod tests {
             upstream_addr: Some(std::borrow::Cow::Borrowed("10.0.0.1:80")),
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: std::time::Instant::now(),

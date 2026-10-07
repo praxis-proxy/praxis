@@ -34,7 +34,7 @@ use std::{
 #[cfg(feature = "chain-binding")]
 use praxis_core::config::{
     ChainRef, validate_chain_entries_branch_chains, validate_chain_entries_cardinality,
-    validate_chain_entries_conditions, validate_chain_entries_inline_clusters,
+    validate_chain_entries_conditions, validate_chain_entries_inline_clusters_with_declarations,
 };
 use praxis_core::config::{ClusterDeclarations, FilterEntry, InsecureOptions};
 
@@ -494,10 +494,11 @@ impl<'a> ChainBindingContext<'a> {
     /// bypass by never appearing in `Config::filter_chains`.
     ///
     /// Runs the same per-chain filter cardinality cap, empty-predicate condition
-    /// validation, inline-cluster SSRF/TLS gating, and branch-chain constraint
-    /// checks (the re-entrant `max_iterations` ceiling, nesting depth, name
-    /// uniqueness, chain-reference resolution, and the total-branch ceiling) the
-    /// whole-config validation applies to top-level chains.
+    /// validation, inline-cluster SSRF/TLS/`fallback_cluster` gating, and
+    /// branch-chain constraint checks (the re-entrant `max_iterations` ceiling,
+    /// nesting depth, name uniqueness, chain-reference resolution, and the
+    /// total-branch ceiling) the whole-config validation applies to top-level
+    /// chains.
     ///
     /// Terminal-filter rejection happens after the pipeline is built, in
     /// [`reject_terminal_filters`], so it can scan branch sub-chains too.
@@ -513,9 +514,16 @@ impl<'a> ChainBindingContext<'a> {
         validate_chain_entries_conditions(label, entries).map_err(|e| FilterError::from(e.to_string()))?;
         // Inline clusters reachable only through this outbound chain never appear
         // in `Config::filter_chains`, so gate them with the operator's declared
-        // posture — the same SSRF/insecure-TLS rules top-level clusters face.
-        validate_chain_entries_inline_clusters(label, entries, self.insecure)
-            .map_err(|e| FilterError::from(e.to_string()))?;
+        // posture — the same SSRF/insecure-TLS/fallback rules top-level clusters
+        // face, with `fallback_cluster` members resolved against the same
+        // top-level health declarations.
+        validate_chain_entries_inline_clusters_with_declarations(
+            label,
+            entries,
+            self.top_level_clusters.as_slice(),
+            self.insecure,
+        )
+        .map_err(|e| FilterError::from(e.to_string()))?;
         // Enforce the core branch constraints here too. `Named` branch refs
         // resolve against the same top-level chains the runtime builder sees.
         //
@@ -1122,6 +1130,83 @@ mod tests {
         };
         FilterPipeline::build_with_chains(&mut top, &registry, &chains, &insecure, &[])
             .expect("outbound chain with an opted-in private endpoint must build");
+    }
+
+    // -------------------------------------------------------------------------
+    // Fallback health declarations on bound chains
+    // -------------------------------------------------------------------------
+
+    // Top-level clusters: `primary` and `backup` with health checks, and
+    // `undeclared` without one.
+    fn failover_top_level_clusters() -> Vec<praxis_core::config::Cluster> {
+        vec![
+            serde_yaml::from_str("name: primary\nendpoints: [\"192.0.2.1:80\"]\nhealth_check:\n  type: tcp\n").unwrap(),
+            serde_yaml::from_str("name: backup\nendpoints: [\"192.0.2.2:80\"]\nhealth_check:\n  type: tcp\n").unwrap(),
+            serde_yaml::from_str("name: undeclared\nendpoints: [\"192.0.2.3:80\"]\n").unwrap(),
+        ]
+    }
+
+    // An outbound chain whose `primary` cluster fails over to `fallback`,
+    // indented to sit under a `filters:` key at `indent` spaces.
+    fn failover_outbound_callout(fallback: &str, indent: usize) -> String {
+        let yaml = format!(
+            "- filter: outbound_callout
+  outbound_chain:
+    name: outbound
+    filters:
+      - filter: load_balancer
+        clusters:
+          - name: primary
+            endpoints: [\"192.0.2.1:80\"]
+            fallback_cluster: {fallback}
+          - name: {fallback}
+            endpoints: [\"192.0.2.2:80\"]
+"
+        );
+        let pad = " ".repeat(indent);
+        yaml.lines().map(|line| format!("{pad}{line}\n")).collect()
+    }
+
+    // Build `top` with the top-level clusters, skipping the ordering check a
+    // router-less outbound load balancer would otherwise fail.
+    fn build_with_failover_clusters(top: &mut [FilterEntry]) -> Result<FilterPipeline, FilterError> {
+        let mut registry = FilterRegistry::with_builtins();
+        register_outbound_callout(&mut registry);
+        let insecure = InsecureOptions {
+            skip_pipeline_checks: SkipPipelineChecks {
+                lb_without_router: true,
+                ..SkipPipelineChecks::default()
+            },
+            ..InsecureOptions::default()
+        };
+        FilterPipeline::build_with_chains(
+            top,
+            &registry,
+            &HashMap::new(),
+            &insecure,
+            &failover_top_level_clusters(),
+        )
+    }
+
+    #[test]
+    fn inline_outbound_chain_fallback_member_without_health_declaration_rejected() {
+        let mut top = entries(&failover_outbound_callout("undeclared", 0));
+
+        let err = build_with_failover_clusters(&mut top).err().expect("build should fail");
+
+        assert!(
+            err.to_string()
+                .contains("'undeclared' has no matching top-level health_check declaration"),
+            "a bound chain's fallback member needs a top-level health declaration, or failover never sees \
+             it as unhealthy: {err}"
+        );
+    }
+
+    #[test]
+    fn inline_outbound_chain_fallback_members_with_health_declarations_bind() {
+        let mut top = entries(&failover_outbound_callout("backup", 0));
+
+        build_with_failover_clusters(&mut top).expect("fallback members matching their top-level declarations bind");
     }
 
     // -------------------------------------------------------------------------

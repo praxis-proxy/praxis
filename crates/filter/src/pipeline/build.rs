@@ -97,8 +97,10 @@ impl FilterPipeline {
     /// `top_level_clusters` is the configuration's top-level `clusters:`
     /// declarations. It supports endpoint filling for name-only inline
     /// clusters declared in inline outbound chains, which never pass through
-    /// whole-config validation and so cannot be filled there. It may be an
-    /// empty slice when the configuration declares no top-level clusters.
+    /// whole-config validation and so cannot be filled there, and it is what
+    /// `fallback_cluster` health declarations in bound chains resolve
+    /// against. It may be an empty slice when the configuration declares no
+    /// top-level clusters.
     ///
     /// # Errors
     ///
