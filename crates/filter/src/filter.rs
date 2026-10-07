@@ -297,6 +297,25 @@ pub trait HttpFilter: Send + Sync {
         Vec::new()
     }
 
+    /// The `fallback_cluster` targets this filter can fail over to.
+    ///
+    /// Load-balancing filters override this so validation counts those
+    /// clusters as referenced even though no cluster-selecting filter names
+    /// them.
+    fn fallback_clusters(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// `(routed, fallback)` pairs this filter can fail over between.
+    fn failover_routes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// The clusters this filter runs a circuit breaker for.
+    fn circuit_breaker_clusters(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Application metadata for the clusters this filter declares.
     ///
     /// The pipeline folds every filter's declarations into a single

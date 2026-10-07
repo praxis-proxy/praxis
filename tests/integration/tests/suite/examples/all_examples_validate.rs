@@ -53,6 +53,13 @@ fn every_example_resolves_its_pipelines() {
         if path.file_name().is_some_and(|name| name == "access-log-syslog.yaml") {
             continue;
         }
+        #[cfg(not(feature = "fallback-cluster"))]
+        if path
+            .file_name()
+            .is_some_and(|name| name == "health-based-failover.yaml")
+        {
+            continue;
+        }
         #[cfg(not(feature = "slow-start"))]
         if path.file_name().is_some_and(|name| name == "slow-start.yaml") {
             continue;

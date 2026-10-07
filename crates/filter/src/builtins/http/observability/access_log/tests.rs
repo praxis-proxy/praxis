@@ -4,6 +4,7 @@
 //! Behaviour tests for the access log filter.
 
 use super::*;
+use crate::test_utils::capture_logs;
 
 fn test_filter(config: &serde_yaml::Value) -> AccessLogFilter {
     let cfg: AccessLogConfig = parse_filter_config("access_log", config).unwrap();
@@ -1212,36 +1213,6 @@ fn normalized_ipv4_formats_without_mapped_prefix() {
 // -------------------------------------------------------------------------
 // Emission Shape (unchanged)
 // -------------------------------------------------------------------------
-
-/// Capture `tracing` output emitted synchronously by `f` on this thread.
-fn capture_logs<F: FnOnce()>(f: F) -> String {
-    use std::io::Write;
-
-    #[derive(Clone)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buffer lock").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let buffer = Buffer(Arc::new(Mutex::new(Vec::new())));
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    tracing::subscriber::with_default(subscriber, f);
-    let bytes = buffer.0.lock().expect("buffer lock").clone();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
 
 #[test]
 fn no_record_work_when_info_level_disabled() {

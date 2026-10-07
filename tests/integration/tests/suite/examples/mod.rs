@@ -55,6 +55,8 @@ mod guardrails_per_model;
 mod head_classifier;
 mod header_manipulation;
 mod header_presence_condition;
+#[cfg(feature = "fallback-cluster")]
+mod health_based_failover;
 mod health_checks;
 #[cfg(feature = "hedged-requests")]
 mod hedged_requests;

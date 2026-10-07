@@ -413,6 +413,40 @@ impl RequestExtensions {
     }
 }
 
+/// The clusters a filter queued credentials for in `extra_request_headers`.
+///
+/// `credential_injection` picks its header from `ctx.cluster` and records the
+/// cluster here. A callout staged at a cluster fails closed when any recorded
+/// cluster differs from the staged one, so a chain that points `ctx.cluster`
+/// elsewhere and back cannot deliver another cluster's secret. A
+/// `load_balancer` failing over to its `fallback_cluster` fails closed the
+/// same way when a credential was queued for the routed cluster.
+#[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+#[derive(Debug, Default)]
+pub(crate) struct QueuedCredentialClusters(Vec<Arc<str>>);
+
+#[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+impl QueuedCredentialClusters {
+    /// Note that a credential for `cluster` was queued.
+    pub(crate) fn record(&mut self, cluster: &Arc<str>) {
+        if !self.0.contains(cluster) {
+            self.0.push(Arc::clone(cluster));
+        }
+    }
+
+    /// Whether a credential for `cluster` was queued.
+    #[cfg(feature = "fallback-cluster")]
+    pub(crate) fn contains(&self, cluster: &str) -> bool {
+        self.0.iter().any(|queued| queued.as_ref() == cluster)
+    }
+
+    /// The first recorded cluster that is not `staged`, if any.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn other_than(&self, staged: &str) -> Option<&str> {
+        self.0.iter().map(AsRef::as_ref).find(|cluster| *cluster != staged)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------

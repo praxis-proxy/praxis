@@ -33,6 +33,17 @@ pub(in crate::pipeline) fn lb_filter(clusters: &[&str]) -> PipelineFilter {
     })
 }
 
+/// A load balancer stand-in whose `clusters` include `fallback_cluster`
+/// targets `fallbacks`.
+pub(in crate::pipeline) fn fallback_lb(name: &'static str, clusters: &[&str], fallbacks: &[&str]) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name,
+        load_balancer_clusters: owned(clusters),
+        fallback_clusters: owned(fallbacks),
+        ..CapabilityFilter::default()
+    })
+}
+
 pub(in crate::pipeline) fn noop_filter(name: &'static str) -> PipelineFilter {
     capability_filter(CapabilityFilter {
         name,
@@ -197,6 +208,7 @@ struct CapabilityFilter {
     selects_cluster: bool,
     selected_clusters: Vec<String>,
     load_balancer_clusters: Vec<String>,
+    fallback_clusters: Vec<String>,
     #[cfg(feature = "upstream-binding")]
     binds_upstream: bool,
     #[cfg(feature = "upstream-binding")]
@@ -231,6 +243,10 @@ impl HttpFilter for CapabilityFilter {
 
     fn load_balancer_clusters(&self) -> Vec<String> {
         self.load_balancer_clusters.clone()
+    }
+
+    fn fallback_clusters(&self) -> Vec<String> {
+        self.fallback_clusters.clone()
     }
 
     #[cfg(feature = "upstream-binding")]

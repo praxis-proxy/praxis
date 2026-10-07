@@ -95,6 +95,9 @@ router-json-aliases = ["praxis-filter/router-json-aliases", "experimental"]
 # Per-cluster slow start. Off by default; experimental. With the feature on,
 # weighted strategies apply the ramp. Hash strategies do not.
 slow-start = ["praxis-filter/slow-start", "experimental"]
+# Health-based failover (`fallback_cluster` on inline routing clusters). Off
+# by default; experimental. Without it the field is an unknown key.
+fallback-cluster = ["praxis-filter/fallback-cluster", "praxis-protocol/fallback-cluster", "experimental"]
 # The listener `forward_proxy` block (HTTP CONNECT forward proxying). Off by
 # default; experimental. Without it the block is an unknown key.
 forward-proxy = ["praxis-protocol/forward-proxy", "experimental"]
