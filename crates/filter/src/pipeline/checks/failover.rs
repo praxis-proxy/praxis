@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! Build-time ordering checks for health-based failover.
+//!
+//! A filter that acts on `ctx.cluster` ahead of a `load_balancer` with a
+//! `fallback_cluster` sees the routed cluster, not the one that serves the
+//! request after a failover. These checks reject (or warn about) such filters
+//! on any path that reaches the load balancer.
+
+use std::{cell::Cell, collections::BTreeSet};
+
+use super::{PipelineFilter, RejoinTarget, ResolvedBranch};
+
+// -----------------------------------------------------------------------------
+// Checks
+// -----------------------------------------------------------------------------
+
+/// `credential_injection` ahead of a load balancer that can fail over.
+///
+/// The credential is chosen for the routed cluster, so a failover would carry
+/// it to the fallback's upstream. The load balancer also refuses such a
+/// failover at runtime; this rejects the configuration up front.
+pub(in crate::pipeline) fn check_credentials_before_failover(filters: &[PipelineFilter], errors: &mut Vec<String>) {
+    let hit = source_may_precede_sink(filters, &|pf| pf.filter.name() == "credential_injection", &|pf| {
+        !pf.filter.fallback_clusters().is_empty()
+    });
+    if hit {
+        errors.push(
+            "credential_injection runs before a load_balancer with a fallback_cluster; \
+             the credential is chosen for the routed cluster and a failover would send it \
+             to the fallback. Place credential_injection after the load_balancer"
+                .to_owned(),
+        );
+    }
+}
+
+/// `circuit_breaker` for a routed cluster ahead of a load balancer that can
+/// fail that cluster over.
+///
+/// The token is taken for the routed cluster, so the fallback's outcomes trip
+/// the routed cluster's breaker, and its open circuit rejects requests the
+/// fallback could serve.
+pub(in crate::pipeline) fn check_breaker_before_failover(filters: &[PipelineFilter], errors: &mut Vec<String>) {
+    let (routed, _) = failover_clusters(filters);
+    for cluster in routed {
+        let hit = source_may_precede_sink(filters, &|pf| breaker_covers(pf, &cluster), &|pf| {
+            pf.filter.failover_routes().iter().any(|(from, _)| *from == cluster)
+        });
+        if hit {
+            errors.push(format!(
+                "circuit_breaker for cluster '{cluster}' runs before a load_balancer that can fail \
+                 it over; the fallback's outcomes would count against '{cluster}' and its open \
+                 circuit would reject requests the fallback could serve. Place circuit_breaker \
+                 after the load_balancer"
+            ));
+        }
+    }
+}
+
+/// `circuit_breaker` for a fallback cluster ahead of the load balancer that
+/// fails over to it: harmless, but failed-over requests skip the breaker.
+pub(in crate::pipeline) fn check_breaker_before_failover_target(
+    filters: &[PipelineFilter],
+    warnings: &mut Vec<String>,
+) {
+    let (_, targets) = failover_clusters(filters);
+    for cluster in targets {
+        let hit = source_may_precede_sink(filters, &|pf| breaker_covers(pf, &cluster), &|pf| {
+            pf.filter.failover_routes().iter().any(|(_, to)| *to == cluster)
+        });
+        if hit {
+            warnings.push(format!(
+                "circuit_breaker for fallback cluster '{cluster}' runs before the load_balancer \
+                 that fails over to it; failed-over requests are not counted or rejected by it. \
+                 Place circuit_breaker after the load_balancer to cover them"
+            ));
+        }
+    }
+}
+
+/// Routed clusters with a fallback, and fallback targets, across all chains.
+fn failover_clusters(filters: &[PipelineFilter]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut routed = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    let mut stack: Vec<&[PipelineFilter]> = vec![filters];
+    while let Some(chain) = stack.pop() {
+        for pf in chain {
+            for (from, to) in pf.filter.failover_routes() {
+                routed.insert(from);
+                targets.insert(to);
+            }
+            stack.extend(pf.branches.iter().map(|branch| branch.filters.as_slice()));
+        }
+    }
+    (routed, targets)
+}
+
+/// Whether `pf` is a `circuit_breaker` with a breaker for `cluster`.
+fn breaker_covers(pf: &PipelineFilter, cluster: &str) -> bool {
+    pf.filter.circuit_breaker_clusters().iter().any(|c| c == cluster)
+}
+
+// -----------------------------------------------------------------------------
+// Reachability
+// -----------------------------------------------------------------------------
+
+/// Filters to look for: does a `sink` run after a `source` on some path?
+struct Precedence<'a> {
+    /// Filter whose effect may carry forward.
+    source: &'a dyn Fn(&PipelineFilter) -> bool,
+    /// Filter that must not run after a source.
+    sink: &'a dyn Fn(&PipelineFilter) -> bool,
+    /// Record sinks reached after a source (off during the fixpoint).
+    record: Cell<bool>,
+    /// A sink was reached after a source.
+    hit: Cell<bool>,
+}
+
+impl<'a> Precedence<'a> {
+    /// Look for `sink` filters running after `source` filters.
+    fn new(source: &'a dyn Fn(&PipelineFilter) -> bool, sink: &'a dyn Fn(&PipelineFilter) -> bool) -> Self {
+        Self {
+            source,
+            sink,
+            record: Cell::new(false),
+            hit: Cell::new(false),
+        }
+    }
+}
+
+/// Whether a sink may run after a source on any execution path.
+///
+/// Walks execution order (host, its branches, their rejoin targets) tracking
+/// whether a source may already have run. Conditions only make a filter
+/// optional, so a source anywhere on a reachable path counts.
+fn source_may_precede_sink(
+    filters: &[PipelineFilter],
+    source: &dyn Fn(&PipelineFilter) -> bool,
+    sink: &dyn Fn(&PipelineFilter) -> bool,
+) -> bool {
+    let precedence = &Precedence::new(source, sink);
+    let seen = compute_top_level_seen(filters, precedence);
+    let mut edges = Vec::new();
+    precedence.record.set(true);
+    for ((index, pf), &seen_in) in filters.iter().enumerate().zip(&seen) {
+        edges.clear();
+        top_level_edges(index, pf, seen_in, precedence, &mut edges);
+    }
+    precedence.hit.get()
+}
+
+/// Per top-level index: may a source have run before it?
+fn compute_top_level_seen(filters: &[PipelineFilter], precedence: &Precedence<'_>) -> Vec<bool> {
+    let count = filters.len();
+    let mut seen = vec![false; count];
+    let mut edges = Vec::new();
+    // Fixpoint: backward `ReEnter` edges can carry the state upstream.
+    loop {
+        let mut next = vec![false; count];
+        for ((index, pf), &seen_in) in filters.iter().enumerate().zip(&seen) {
+            edges.clear();
+            top_level_edges(index, pf, seen_in, precedence, &mut edges);
+            for &(target, reaches) in &edges {
+                if reaches && let Some(slot) = next.get_mut(target) {
+                    *slot = true;
+                }
+            }
+        }
+        if next == seen {
+            return seen;
+        }
+        seen = next;
+    }
+}
+
+/// Record a hit when `pf` is a sink reached after a source.
+fn flag_sink(pf: &PipelineFilter, seen_in: bool, precedence: &Precedence<'_>) {
+    if precedence.record.get() && seen_in && (precedence.sink)(pf) {
+        precedence.hit.set(true);
+    }
+}
+
+/// Outgoing `(target, source_may_have_run)` edges of a top-level filter.
+fn top_level_edges(
+    index: usize,
+    pf: &PipelineFilter,
+    seen_in: bool,
+    precedence: &Precedence<'_>,
+    edges: &mut Vec<(usize, bool)>,
+) {
+    flag_sink(pf, seen_in, precedence);
+    // A conditional host is skipped together with its branches.
+    if !pf.conditions.is_empty() {
+        edges.push((index + 1, seen_in));
+    }
+    let mut carry = seen_in || (precedence.source)(pf);
+    for branch in &pf.branches {
+        let branch_seen = chain_exit(&branch.filters, carry, precedence);
+        match branch.rejoin {
+            RejoinTarget::Next => carry = carry || branch_seen,
+            RejoinTarget::Terminal if branch.condition.is_none() => return,
+            RejoinTarget::Terminal => {},
+            RejoinTarget::SkipTo(target) | RejoinTarget::ReEnter(target) => {
+                edges.push((target, branch_seen));
+                if matches!(branch.rejoin, RejoinTarget::SkipTo(_)) && branch.condition.is_none() {
+                    return;
+                }
+            },
+        }
+    }
+    edges.push((index + 1, carry));
+}
+
+/// State at the end of a branch sub-chain entered with `seen_in`.
+fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence<'_>) -> bool {
+    let mut carry = seen_in;
+    for pf in filters {
+        flag_sink(pf, carry, precedence);
+        let skipped = carry && !pf.conditions.is_empty();
+        let entry = carry || (precedence.source)(pf);
+        carry = skipped || nested_branches_exit(&pf.branches, entry, precedence);
+    }
+    carry
+}
+
+/// State leaving a nested host. Nested `SkipTo`/`ReEnter` continue at the
+/// next filter; a nested `Terminal` ends the path.
+fn nested_branches_exit(branches: &[ResolvedBranch], entry: bool, precedence: &Precedence<'_>) -> bool {
+    let mut carry = entry;
+    let mut exit = false;
+    for branch in branches {
+        let branch_seen = chain_exit(&branch.filters, carry, precedence);
+        match branch.rejoin {
+            RejoinTarget::Next => carry = carry || branch_seen,
+            RejoinTarget::Terminal => {
+                if branch.condition.is_none() {
+                    return exit;
+                }
+            },
+            RejoinTarget::SkipTo(_) | RejoinTarget::ReEnter(_) => {
+                exit = exit || branch_seen;
+                if branch.condition.is_none() {
+                    return exit;
+                }
+            },
+        }
+    }
+    exit || carry
+}

@@ -246,9 +246,24 @@ fn handle_learn_response_records_session() {
     );
     ctx.response_header = Some(&mut resp);
 
-    StickySessionsFilter::handle_learn_response(&cfg, &ctx, &store, &endpoint);
+    StickySessionsFilter::handle_learn_response(&cfg, &ctx, &store, "backend", &endpoint);
 
     assert_eq!(store.get("learned123").as_deref(), Some("10.0.0.1:80"));
+}
+
+/// A header-mode session config for cluster `backend`, keyed on `x-session-id`.
+fn header_cfg() -> ClusterSessionConfig {
+    ClusterSessionConfig {
+        name: "backend".into(),
+        persistence: PersistenceConfig::Header {
+            header_name: "x-session-id".into(),
+        },
+        ttl_secs: 3600,
+        failover: true,
+        max_entries: config::MaxEntries::try_from(1000).unwrap(),
+        eviction: config::EvictionPolicy::Lru,
+        storage: StorageConfig::Local,
+    }
 }
 
 #[test]
@@ -261,13 +276,55 @@ fn handle_header_response_records_session() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "header-key-abc")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     ctx.upstream_reached = true;
     ctx.extensions
         .insert(crate::UpstreamForwardedEndpoint(Arc::clone(&endpoint)));
 
-    StickySessionsFilter::handle_header_response(&ctx, &store, &endpoint);
+    StickySessionsFilter::handle_header_response(&header_cfg(), &ctx, &store, "backend", &endpoint);
 
     assert_eq!(store.get("header-key-abc").as_deref(), Some("10.0.0.2:80"));
+}
+
+#[test]
+fn request_session_key_reads_fallback_key_without_primary_metadata() {
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    req.headers.insert("x-session-id", "backup-key".parse().unwrap());
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let cfg = header_cfg();
+
+    assert_eq!(
+        StickySessionsFilter::request_session_key(&cfg, &ctx, "backend"),
+        None,
+        "same-cluster pinned hit records no key"
+    );
+
+    ctx.filter_metadata
+        .insert(FALLBACK_FROM_KEY, "primary")
+        .expect("entry must fit in the filter's metadata");
+
+    assert_eq!(
+        StickySessionsFilter::request_session_key(&cfg, &ctx, "backend").as_deref(),
+        Some("backup-key"),
+        "after failover the fallback's key is read from the request"
+    );
+}
+
+#[test]
+fn request_session_key_reextracts_when_origin_is_missing() {
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    req.headers.insert("x-session-id", "header-key".parse().unwrap());
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.filter_metadata
+        .insert(META_SESSION_KEY, "stale-key")
+        .expect("entry must fit in the filter's metadata");
+
+    assert_eq!(
+        StickySessionsFilter::request_session_key(&header_cfg(), &ctx, "backend").as_deref(),
+        Some("header-key")
+    );
 }
 
 #[test]
@@ -279,9 +336,12 @@ fn header_connect_failure_does_not_create_binding() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "failed-key")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     ctx.upstream_reached = true;
 
-    StickySessionsFilter::handle_header_response(&ctx, &store, &endpoint);
+    StickySessionsFilter::handle_header_response(&header_cfg(), &ctx, &store, "backend", &endpoint);
 
     assert!(
         store.get("failed-key").is_none(),
@@ -298,6 +358,9 @@ fn header_local_rejection_does_not_create_binding() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "local-key")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     // An earlier attempt can leave this request-level bit true while the
     // response hook sees a later local terminal header.
     ctx.upstream_reached = true;
@@ -305,7 +368,7 @@ fn header_local_rejection_does_not_create_binding() {
     let mut local_response = crate::test_utils::make_response();
     local_response.status = http::StatusCode::FORBIDDEN;
     ctx.response_header = Some(&mut local_response);
-    StickySessionsFilter::handle_header_response(&ctx, &store, &endpoint);
+    StickySessionsFilter::handle_header_response(&header_cfg(), &ctx, &store, "backend", &endpoint);
 
     assert!(
         store.get("local-key").is_none(),
@@ -422,8 +485,11 @@ fn header_failed_failover_keeps_previous_binding() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "existing-key")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
 
-    StickySessionsFilter::handle_header_response(&ctx, &store, &failed);
+    StickySessionsFilter::handle_header_response(&header_cfg(), &ctx, &store, "backend", &failed);
 
     assert_eq!(
         store.get("existing-key"),
@@ -442,10 +508,13 @@ fn header_later_failed_dial_does_not_claim_endpoint() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "retry-key")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     ctx.upstream_reached = true;
     ctx.extensions.insert(crate::UpstreamForwardedEndpoint(connected));
 
-    StickySessionsFilter::handle_header_response(&ctx, &store, &failed);
+    StickySessionsFilter::handle_header_response(&header_cfg(), &ctx, &store, "backend", &failed);
 
     assert!(
         store.get("retry-key").is_none(),
@@ -462,11 +531,14 @@ fn header_read_failure_obeys_binding_policy() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "ambiguous-key")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     ctx.upstream_reached = true;
     ctx.extensions
         .insert(crate::UpstreamForwardedEndpoint(Arc::clone(&endpoint)));
 
-    StickySessionsFilter::handle_header_response(&ctx, &store, &endpoint);
+    StickySessionsFilter::handle_header_response(&header_cfg(), &ctx, &store, "backend", &endpoint);
 
     assert_eq!(
         store.get("ambiguous-key"),
@@ -484,13 +556,16 @@ fn header_successful_exchange_creates_binding() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "served-key")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     ctx.upstream_reached = true;
     ctx.extensions
         .insert(crate::UpstreamForwardedEndpoint(Arc::clone(&endpoint)));
     let mut response = crate::test_utils::make_response();
     ctx.response_header = Some(&mut response);
 
-    StickySessionsFilter::handle_header_response(&ctx, &store, &endpoint);
+    StickySessionsFilter::handle_header_response(&header_cfg(), &ctx, &store, "backend", &endpoint);
 
     assert_eq!(
         store.get("served-key"),
@@ -564,10 +639,13 @@ fn cookie_response_does_not_adopt_unknown_client_value() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "attacker-chosen")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     let mut resp = crate::test_utils::make_response();
     ctx.response_header = Some(&mut resp);
 
-    StickySessionsFilter::handle_cookie_response(&cfg, &mut ctx, &store, &endpoint);
+    StickySessionsFilter::handle_cookie_response(&cfg, &mut ctx, &store, "backend", &endpoint);
 
     assert!(
         store.get("attacker-chosen").is_none(),
@@ -588,10 +666,13 @@ fn cookie_response_repins_known_value_after_failover() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "sessA")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     let mut resp = crate::test_utils::make_response();
     ctx.response_header = Some(&mut resp);
 
-    StickySessionsFilter::handle_cookie_response(&cfg, &mut ctx, &store, &new_endpoint);
+    StickySessionsFilter::handle_cookie_response(&cfg, &mut ctx, &store, "backend", &new_endpoint);
 
     assert_eq!(
         store.get("sessA").as_deref(),
@@ -610,7 +691,7 @@ fn cookie_response_skips_store_when_no_response_header() {
     let req = crate::test_utils::make_request(http::Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    StickySessionsFilter::handle_cookie_response(&cfg, &mut ctx, &store, &endpoint);
+    StickySessionsFilter::handle_cookie_response(&cfg, &mut ctx, &store, "backend", &endpoint);
 
     assert!(
         store.is_empty(),
@@ -641,10 +722,13 @@ fn learn_response_repins_existing_binding_after_failover() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "sess1")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     let mut resp = crate::test_utils::make_response();
     ctx.response_header = Some(&mut resp);
 
-    StickySessionsFilter::handle_learn_response(&cfg, &ctx, &store, &new_endpoint);
+    StickySessionsFilter::handle_learn_response(&cfg, &ctx, &store, "backend", &new_endpoint);
 
     assert_eq!(
         store.get("sess1").as_deref(),
@@ -675,10 +759,13 @@ fn learn_response_does_not_adopt_unknown_metadata_key() {
     ctx.filter_metadata
         .insert(META_SESSION_KEY, "never-bound")
         .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert(META_SESSION_CLUSTER, "backend")
+        .expect("entry must fit in the filter's metadata");
     let mut resp = crate::test_utils::make_response();
     ctx.response_header = Some(&mut resp);
 
-    StickySessionsFilter::handle_learn_response(&cfg, &ctx, &store, &endpoint);
+    StickySessionsFilter::handle_learn_response(&cfg, &ctx, &store, "backend", &endpoint);
 
     assert!(
         store.is_empty(),
@@ -1222,5 +1309,251 @@ async fn nested_fallback_binds_the_address_that_forwarded_the_request() {
             );
         }
         backend.abort();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Health-Based Failover
+// -----------------------------------------------------------------------------
+
+#[cfg(feature = "fallback-cluster")]
+mod failover {
+    //! `sticky_sessions` in front of a `load_balancer` whose two-endpoint
+    //! `primary` cluster falls back to `backup`.
+
+    #![expect(clippy::expect_used, reason = "tests")]
+
+    use praxis_core::health::HealthRegistry;
+
+    use super::*;
+    use crate::{FilterPipeline, FilterRegistry, test_utils::multi_health_registry};
+
+    const P1: &str = "10.0.0.1:80";
+    const P2: &str = "10.0.0.2:80";
+    const BACKUP: &str = "10.0.1.1:80";
+
+    // Cookie-type failover and recovery semantics (primary pin kept across an
+    // outage, fallback pinning under its own cookie, recovery to the original
+    // endpoint) are covered end-to-end by the health-based-failover example
+    // integration test; the cases here cover the variants it does not.
+
+    #[tokio::test]
+    async fn learn_failover_pins_the_fallback_store_and_recovers_the_primary_mapping() {
+        let harness = Harness::new(
+            "
+    - { name: primary, type: learn, cookie_name: primary_session, storage: local }
+    - { name: backup, type: learn, cookie_name: backup_session, storage: local }",
+        );
+        let first = harness.exchange(&health(&[]), &[], Some("primary_session=p-1")).await;
+        assert_eq!(first.served, P1);
+
+        let failover = harness
+            .exchange(
+                &health(&[0, 1]),
+                &[("cookie", "primary_session=p-1")],
+                Some("backup_session=b-1"),
+            )
+            .await;
+
+        failover.assert_served_by_backup();
+        harness.assert_failover_bindings("p-1", "b-1");
+        let cookies = [("cookie", "primary_session=p-1; backup_session=b-1")];
+        let recovered = harness.exchange(&health(&[]), &cookies, None).await;
+        assert_eq!(
+            recovered.served, P1,
+            "recovery reuses the primary cluster's original mapping"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_failover_rekeys_with_the_fallback_header() {
+        let harness = Harness::new(
+            "
+    - { name: primary, type: header, header_name: x-primary-session, storage: local }
+    - { name: backup, type: header, header_name: x-backup-session, storage: local }",
+        );
+        let headers = [("x-primary-session", "p-1"), ("x-backup-session", "b-1")];
+
+        let failover = harness.exchange(&health(&[0, 1]), &headers, None).await;
+
+        failover.assert_served_by_backup();
+        assert_eq!(
+            harness.binding("backup", "b-1").as_deref(),
+            Some(BACKUP),
+            "the fallback pins the key its own header names"
+        );
+        assert!(
+            harness.binding("backup", "p-1").is_none(),
+            "the key read with the primary's header is not bound in the fallback store"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_without_sticky_config_pins_nothing() {
+        let harness = Harness::new(
+            "
+    - { name: primary, type: cookie, cookie_name: _praxis_primary, storage: local }",
+        );
+        let key = harness
+            .exchange(&health(&[]), &[], None)
+            .await
+            .pinned_on_primary("_praxis_primary");
+        let primary_cookie = format!("_praxis_primary={key}");
+
+        let failover = harness
+            .exchange(&health(&[0, 1]), &[("cookie", &primary_cookie)], None)
+            .await;
+
+        failover.assert_served_by_backup();
+        assert!(
+            failover.set_cookies.is_empty(),
+            "no session is minted for the unconfigured fallback"
+        );
+        assert!(
+            harness.stores.get("backup").is_none(),
+            "no store exists for the fallback cluster"
+        );
+        assert_eq!(harness.binding("primary", &key).as_deref(), Some(P1));
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    /// What one request/response exchange produced.
+    struct Exchange {
+        /// Address of the endpoint that served the request.
+        served: String,
+        /// The `lb.fallback_from` filter metadata, if any.
+        fallback_from: Option<String>,
+        /// `Set-Cookie` values in the response to the client.
+        set_cookies: Vec<String>,
+    }
+
+    impl Exchange {
+        /// The value of the `Set-Cookie` named `name`.
+        fn cookie(&self, name: &str) -> Option<String> {
+            self.set_cookies.iter().find_map(|header| {
+                let pair = header.split(';').next()?;
+                pair.strip_prefix(name)?.strip_prefix('=').map(str::to_owned)
+            })
+        }
+
+        /// Assert the primary served and set the session cookie `name`;
+        /// returns the session key.
+        fn pinned_on_primary(&self, name: &str) -> String {
+            assert_eq!(self.served, P1, "round robin starts on the first primary endpoint");
+            self.cookie(name).expect("the primary pins a new session")
+        }
+
+        /// Assert the request failed over to the `backup` cluster.
+        fn assert_served_by_backup(&self) {
+            assert_eq!(
+                (self.served.as_str(), self.fallback_from.as_deref()),
+                (BACKUP, Some("primary"))
+            );
+        }
+    }
+
+    /// A `router` → `sticky_sessions` → `load_balancer` pipeline and the
+    /// session stores it writes.
+    struct Harness {
+        pipeline: FilterPipeline,
+        stores: Arc<SessionStoreRegistry>,
+    }
+
+    impl Harness {
+        /// Build the pipeline with `sticky_clusters` as the `sticky_sessions`
+        /// cluster list.
+        fn new(sticky_clusters: &str) -> Self {
+            let yaml = format!(
+                r#"
+- filter: router
+  routes:
+    - {{ path_prefix: "/", cluster: primary }}
+- filter: sticky_sessions
+  clusters:{sticky_clusters}
+- filter: load_balancer
+  clusters:
+    - {{ name: primary, endpoints: ["{P1}", "{P2}"], fallback_cluster: backup }}
+    - {{ name: backup, endpoints: ["{BACKUP}"] }}
+"#
+            );
+            let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&yaml).unwrap();
+            Self {
+                pipeline: FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).unwrap(),
+                stores: Arc::new(SessionStoreRegistry::new()),
+            }
+        }
+
+        /// Run one request and response through the pipeline. The upstream
+        /// answers with `upstream_set_cookie`, if any.
+        async fn exchange(
+            &self,
+            health: &HealthRegistry,
+            request_headers: &[(&'static str, &str)],
+            upstream_set_cookie: Option<&str>,
+        ) -> Exchange {
+            let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+            for (name, value) in request_headers {
+                req.headers.append(*name, http::HeaderValue::from_str(value).unwrap());
+            }
+            let mut resp = crate::test_utils::make_response();
+            if let Some(cookie) = upstream_set_cookie {
+                resp.headers
+                    .append(http::header::SET_COOKIE, http::HeaderValue::from_str(cookie).unwrap());
+            }
+            let mut ctx = crate::test_utils::make_filter_context(&req);
+            ctx.health_registry = Some(health);
+            ctx.session_stores = Some(&self.stores);
+            drop(self.pipeline.execute_http_request(&mut ctx).await.unwrap());
+            let served = forward_to_selected_upstream(&mut ctx);
+            let fallback_from = ctx.filter_metadata.get("lb.fallback_from").map(str::to_owned);
+            ctx.response_header = Some(&mut resp);
+            drop(self.pipeline.execute_http_response(&mut ctx).await.unwrap());
+            let set_cookies = resp.headers.get_all(http::header::SET_COOKIE).iter();
+            let set_cookies = set_cookies.map(|value| value.to_str().unwrap().to_owned()).collect();
+            Exchange {
+                served,
+                fallback_from,
+                set_cookies,
+            }
+        }
+
+        /// The endpoint `cluster`'s session store binds `key` to.
+        fn binding(&self, cluster: &str, key: &str) -> Option<Arc<str>> {
+            self.stores.get(cluster)?.get(key)
+        }
+
+        /// Assert the fallback pinned `backup_key` into its own store while
+        /// the primary store still holds only the original `primary_key`.
+        fn assert_failover_bindings(&self, primary_key: &str, backup_key: &str) {
+            assert_eq!(self.binding("backup", backup_key).as_deref(), Some(BACKUP));
+            assert_eq!(
+                self.binding("primary", primary_key).as_deref(),
+                Some(P1),
+                "the primary store keeps the original mapping"
+            );
+            assert_eq!(
+                self.stores.get("primary").unwrap().len(),
+                1,
+                "the primary store is untouched"
+            );
+        }
+    }
+
+    /// Record a successful forward to the selected upstream, as the HTTP
+    /// adapter does; returns its address.
+    fn forward_to_selected_upstream(ctx: &mut HttpFilterContext<'_>) -> String {
+        let served = Arc::clone(&ctx.upstream.as_ref().expect("an upstream is selected").address);
+        ctx.upstream_reached = true;
+        ctx.extensions
+            .insert(crate::UpstreamForwardedEndpoint(Arc::clone(&served)));
+        served.to_string()
+    }
+
+    /// Health for both clusters, with the listed `primary` endpoints down.
+    fn health(primary_down: &[usize]) -> HealthRegistry {
+        multi_health_registry(&[("primary", &[P1, P2], primary_down), ("backup", &[BACKUP], &[])])
     }
 }

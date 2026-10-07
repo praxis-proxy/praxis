@@ -54,6 +54,9 @@ admin-api = []
 # default; forwarded so this crate's own tests can exercise the bound access
 # log fallback. The `praxis-proxy` binary turns it on through its own feature.
 upstream-binding = ["praxis-filter/upstream-binding"]
+# Health-based failover in the filter crate this crate embeds. Off by
+# default; forwarded so this crate's own TCP failover tests can run.
+fallback-cluster = ["praxis-filter/fallback-cluster"]
 # SPIFFE X.509-SVID mTLS peer identity. Off by default; experimental.
 spiffe = ["praxis-tls/spiffe"]
 # W3C remote parenting and exported HTTP client spans. Off by default.

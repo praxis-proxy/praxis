@@ -49,6 +49,7 @@ use crate::{actions::FilterAction, filter::FilterError};
 ///     upstream_addr: Some(Cow::Borrowed("10.0.0.1:80")),
 ///     lb_selection: None,
 ///     cluster: None,
+///     fallback_from: None,
 ///     health_registry: None,
 ///     kv_stores: None,
 ///     connect_time: Instant::now(),
@@ -189,8 +190,14 @@ pub struct TcpFilterContext<'a> {
     /// Cluster name selected for this connection.
     ///
     /// Set by the listener config when `cluster` is configured.
-    /// Read by `tcp_load_balancer` to look up the strategy.
+    /// Read by `tcp_load_balancer` to look up the strategy. After a
+    /// health-based failover, `tcp_load_balancer` overwrites it with the
+    /// effective cluster.
     pub cluster: Option<Arc<str>>,
+
+    /// The routed cluster when `tcp_load_balancer` failed this connection
+    /// over to its `fallback_cluster`; `None` otherwise.
+    pub fallback_from: Option<Arc<str>>,
 
     /// Shared health registry for endpoint health lookups.
     pub health_registry: Option<&'a HealthRegistry>,
@@ -234,6 +241,7 @@ mod tests {
             upstream_addr: Some(Cow::Borrowed("10.0.0.1:5432")),
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),
@@ -254,6 +262,7 @@ mod tests {
             upstream_addr: Some(Cow::Borrowed("10.0.0.1:5432")),
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),

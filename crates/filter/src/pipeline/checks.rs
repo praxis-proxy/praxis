@@ -11,7 +11,7 @@
 //! cluster name mismatches, invalid condition header names, body filters in
 //! branches, and selected-upstream conditions evaluated before a cluster is
 //! chosen. A few advisory checks only warn. Logical-binding checks live in the
-//! [`binding`] submodule.
+//! [`binding`] submodule; failover ordering checks in `failover`.
 //!
 //! Listener pipelines and outbound chains skip each check whose
 //! [`SkipPipelineChecks`] flag is set, and `allow_open_security_filters` turns
@@ -26,6 +26,8 @@
 
 #[cfg(feature = "upstream-binding")]
 mod binding;
+#[cfg(feature = "fallback-cluster")]
+mod failover;
 
 /// Without the `upstream-binding` feature no filter publishes or reads a
 /// binding, so the shared checks see a pipeline that never binds.
@@ -54,6 +56,10 @@ pub(super) use binding::{
     check_bound_cluster_coverage, check_bound_condition_with_pre_read_body, check_bound_upstream_requires_binding,
     check_cluster_metadata_conflicts, check_irr_coexistence, check_no_rebind_after_binding,
     check_untagged_bound_cluster_fields, uses_bound_upstream,
+};
+#[cfg(feature = "fallback-cluster")]
+pub(super) use failover::{
+    check_breaker_before_failover, check_breaker_before_failover_target, check_credentials_before_failover,
 };
 use praxis_core::config::{Condition, FailureMode, FilterEntry};
 use tracing::warn;
@@ -394,8 +400,10 @@ pub(super) fn check_misaligned_clusters(filters: &[PipelineFilter], errors: &mut
     check_branch_cluster_demands(filters, &top_lb, any_lb, errors);
 
     // The unused-cluster warning stays whole-pipeline: a cluster selected
-    // only inside a branch still counts as used.
+    // only inside a branch still counts as used, as does a `fallback_cluster`
+    // target, which failover reaches from its primary.
     let selected_clusters = super::clusters::extract_selected_clusters(filters);
+    let selected_clusters = &selected_clusters | &super::clusters::extract_fallback_clusters(filters);
     let lb_clusters = super::clusters::extract_lb_clusters(filters);
     for cluster in &lb_clusters {
         if !selected_clusters.contains(cluster.as_str()) {

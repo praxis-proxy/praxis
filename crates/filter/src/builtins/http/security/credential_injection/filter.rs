@@ -190,9 +190,9 @@ impl HttpFilter for CredentialInjectionFilter {
             .push((Cow::Owned(cred.header.clone()), cred.header_value.as_str().to_owned()));
         // Bind the queued header to its cluster, so a callout staged at
         // another cluster refuses to send it.
-        #[cfg(feature = "chain-binding")]
+        #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
         ctx.extensions
-            .get_or_insert_with(crate::credentials::QueuedCredentialClusters::default)
+            .get_or_insert_with(crate::extensions::QueuedCredentialClusters::default)
             .record(cluster);
 
         Ok(FilterAction::Continue)

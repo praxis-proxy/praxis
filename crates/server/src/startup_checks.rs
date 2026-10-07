@@ -423,6 +423,7 @@ const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
     ),
     ("chain-binding", cfg!(feature = "chain-binding")),
     ("cloud-events-filter", cfg!(feature = "cloud-events-filter")),
+    ("fallback-cluster", cfg!(feature = "fallback-cluster")),
     ("forward-proxy", cfg!(feature = "forward-proxy")),
     ("hedged-requests", cfg!(feature = "hedged-requests")),
     ("hyper", cfg!(feature = "hyper")),

@@ -405,6 +405,22 @@ impl SessionStoreRegistry {
             .len()
     }
 
+    /// The store bound for `cluster`, if this generation configured one.
+    ///
+    /// A cluster normally holds exactly one store per generation; when bounds
+    /// differ, this returns the first match, which only tests relying on a
+    /// single configuration per cluster may do.
+    #[cfg(all(test, feature = "fallback-cluster"))]
+    pub(super) fn get(&self, cluster: &str) -> Option<Arc<SessionStore>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stores
+            .iter()
+            .find(|(key, _)| key.cluster.as_ref() == cluster)
+            .map(|(_, store)| Arc::clone(store))
+    }
+
     /// Publish exactly the stores bound by a validated candidate generation.
     ///
     /// The candidate still holds its Arcs for new pipelines. Old pipelines

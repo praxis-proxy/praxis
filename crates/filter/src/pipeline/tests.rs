@@ -2424,6 +2424,29 @@ fn build_with_chains_rejects_branch_chains_on_a_tcp_filter() {
 }
 
 #[test]
+fn fallback_only_clusters_are_not_reported_as_unreferenced() {
+    use crate::pipeline::test_filters::{fallback_lb, selector_filter};
+
+    let filters = vec![
+        selector_filter("router", &["primary"]),
+        fallback_lb("load_balancer", &["primary", "backup", "orphan"], &["backup"]),
+    ];
+
+    let logs = crate::test_utils::capture_logs(|| {
+        super::checks::check_misaligned_clusters(&filters, &mut Vec::new());
+    });
+
+    assert!(
+        logs.contains("cluster=orphan"),
+        "a cluster nothing selects or falls back to is still reported: {logs}"
+    );
+    assert!(
+        !logs.contains("cluster=backup"),
+        "a cluster reached only as a fallback_cluster target is referenced: {logs}"
+    );
+}
+
+#[test]
 fn errors_conditional_security_filter_in_branch_chain() {
     let registry = FilterRegistry::with_builtins();
     let mut entries = vec![host_entry_with_branch(
