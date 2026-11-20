@@ -181,6 +181,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   field supplies `request.environment`, including without tracing; blank labels
   are rejected at startup. Unrepresentable clock values leave the timestamp unset.
 
+- The `policy` filter now inspects `resources/read` and `prompts/get` JSON-RPC
+  responses, so response rules can redact or deny resource text and prompt
+  text before it reaches the client. Inspection needs `body_access: read_write`,
+  and applies to `prompts/get` when the policy has a `prompt:` response rule
+  and to `resources/read` when it has a `resource:` response rule. In that
+  case a response the filter cannot inspect, such as one with more than one
+  resource entry or more than one prompt message, a malformed entry, or a
+  prompt message whose content is not a single text block, is rejected under
+  `failure_mode: closed` (the default) instead of being passed through;
+  `failure_mode: open` passes it through unfiltered. The multi-entry limit
+  lifts once PPE inspects every entry.
 
 - Experimental `runtime.overload_actions` (requires
   `runtime.overload_gauges` and the `overload-actions` Cargo feature)
