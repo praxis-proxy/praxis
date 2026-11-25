@@ -3619,6 +3619,7 @@ dependencies = [
  "hyper-util",
  "metrics",
  "metrics-exporter-prometheus",
+ "openssl",
  "opentelemetry",
  "praxis-proxy-core",
  "praxis-proxy-filter",
