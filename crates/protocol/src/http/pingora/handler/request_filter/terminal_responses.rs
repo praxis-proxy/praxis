@@ -38,14 +38,12 @@ pub(in crate::http) async fn run_terminal_response(
     ctx: &mut PingoraRequestCtx,
     terminal: TerminalResponse,
 ) {
-    let prepared = Box::pin(prepare_terminal_response(
-        pipeline,
-        ctx,
-        terminal.status,
-        terminal.headers,
-        None,
-    ))
-    .await;
+    let TerminalResponse {
+        status,
+        headers,
+        mut body,
+    } = terminal;
+    let prepared = Box::pin(prepare_terminal_response(pipeline, ctx, status, headers, None)).await;
     let mut resp = match prepared {
         Ok(resp) => resp,
         Err(rejection) => {
@@ -53,7 +51,6 @@ pub(in crate::http) async fn run_terminal_response(
             return;
         },
     };
-    let mut body = terminal.body;
     let is_bodyless = ctx
         .request_snapshot
         .as_ref()

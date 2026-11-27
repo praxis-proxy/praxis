@@ -346,13 +346,8 @@ fn cluster_callout_streams_sse() {
 }
 
 #[cfg(feature = "cloud-events-filter")]
-#[test]
-fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
-    use std::{
-        io::{BufRead as _, BufReader, Read as _, Write as _},
-        net::{Shutdown, TcpStream},
-    };
-
+#[tokio::test]
+async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
     let backend = praxis_test_utils::start_payload_response_backend(
         praxis_test_utils::PayloadSpec::binary(4096, 42),
         praxis_test_utils::PayloadResponseFraming::Chunked,
@@ -375,29 +370,42 @@ fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
     );
     let proxy = start_full_proxy_with_registry(&config, &registry());
     praxis_test_utils::wait_for_tcp(proxy.addr());
-    let mut client = TcpStream::connect(proxy.addr()).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-    let mut headers = BufReader::new(client);
-    let mut line = String::new();
-    headers.read_line(&mut line).unwrap();
-    assert!(
-        line.contains(" 200 "),
-        "the callout returned its upstream status: {line}"
+    let socket = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
+    let driver = tokio::spawn(async move { drop(connection.await) });
+    let request = http::Request::get("/").header("host", "localhost").body(()).unwrap();
+    let (response, mut send_stream) = client.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "the callout's upstream status is already committed"
     );
-    while headers.read_line(&mut line).unwrap() > 2 {
-        line.clear();
-    }
-    let mut prefix = [0_u8; 4];
-    headers.read_exact(&mut prefix).unwrap();
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(2), body.data()).await.unwrap();
+    assert_eq!(
+        first.unwrap().unwrap().len(),
+        8,
+        "the client consumed the paused prefix"
+    );
     assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
-    headers.get_ref().shutdown(Shutdown::Both).unwrap();
-    drop(headers);
-    let raw_event = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    send_stream.send_reset(h2::Reason::CANCEL);
+    let raw_event = tokio::task::spawn_blocking(move || {
+        let event = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reset must complete the callout before its transport deadline");
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+        event
+    })
+    .await
+    .unwrap();
+    driver.abort();
     let event: serde_json::Value = serde_json::from_slice(&raw_event).unwrap();
     assert_eq!(event["data"]["cluster"], "weather-mcp");
     assert_eq!(event["data"]["status"], 200);
-    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
 #[test]
