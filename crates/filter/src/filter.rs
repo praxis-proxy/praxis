@@ -236,9 +236,9 @@ pub trait HttpFilter: Send + Sync {
 
     /// Observe terminal request completion after response delivery or failure.
     ///
-    /// This hook runs once in the protocol completion callback, inside the
-    /// request span, for an invocation that ran in the request phase. The
-    /// dispatcher enforces response conditions; see
+    /// This hook runs once at the end of a listener request or logical
+    /// outbound callout, for an invocation that ran in the request phase.
+    /// The dispatcher enforces response conditions; see
     /// [`FilterPipeline::emit_request_completion`]. The completion context has
     /// no response headers, so retain needed values in `on_response`. A zero
     /// status means no response status was written. Implementations must not

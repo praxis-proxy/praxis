@@ -17,7 +17,7 @@ use std::{
 
 use bytes::Bytes;
 
-use super::restore_parent_upstream_scope;
+use super::{context::CalloutCompletion, restore_parent_upstream_scope};
 use crate::{
     FilterPipeline, StreamTermination,
     context::{PendingStreamChunks, StreamDeadlineCap, StreamReadTimeoutCap},
@@ -81,6 +81,8 @@ pub(crate) struct FilteredSubrequestContinuation {
     pub(super) response_body_mode: crate::body::BodyMode,
     /// Whether the completion lifecycle has run.
     pub(super) completed: bool,
+    /// Terminal request-completion dispatch pending for this callout.
+    pub(super) completion: Option<CalloutCompletion>,
     /// Original downstream client address for body filter context.
     pub(super) client_addr: Option<std::net::IpAddr>,
     /// Whether the original downstream connection uses TLS.
@@ -129,6 +131,7 @@ impl FilteredSubrequestContinuation {
             response_body_bytes: ctx.response_body_bytes,
             response_body_mode: ctx.response_body_mode,
             completed,
+            completion: None,
             client_addr: ctx.client_addr,
             downstream_tls: ctx.downstream_tls,
             request_start: ctx.request_start,
@@ -219,6 +222,14 @@ impl FilteredSubrequestContinuation {
         result
     }
 
+    /// Settle the logical callout while the continuation still owns its state.
+    pub(super) fn finish_request_completion(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            self.with_response_context(|pipeline, ctx, _| completion.emit_from_continuation(pipeline, ctx));
+            self.filter_state.clear();
+        }
+    }
+
     /// Recover caller-owned extensions, dropping executor-owned mechanisms.
     ///
     /// Restores the parent's upstream scope, then removes the executor's own
@@ -228,13 +239,14 @@ impl FilteredSubrequestContinuation {
     /// caller to strip before returning them to the
     /// parent request context.
     pub(crate) fn into_parent_extensions(mut self) -> RequestExtensions {
+        self.finish_request_completion();
         restore_parent_upstream_scope(&mut self.extensions);
         self.extensions.remove::<PendingStreamChunks>();
         self.extensions.remove::<RetainedFilterResults>();
         self.extensions.remove::<StreamTermination>();
         self.extensions.remove::<StreamReadTimeoutCap>();
         self.extensions.remove::<StreamDeadlineCap>();
-        self.extensions
+        std::mem::take(&mut self.extensions)
     }
 
     /// Consume the completed continuation into generic completion state.
@@ -243,6 +255,7 @@ impl FilteredSubrequestContinuation {
     /// mechanisms into typed fields; caller-injected extension types remain
     /// inside [`SubrequestCompletion::extensions`].
     pub(crate) fn into_completion(mut self) -> SubrequestCompletion {
+        self.finish_request_completion();
         restore_parent_upstream_scope(&mut self.extensions);
         let pending_chunks = self
             .extensions
@@ -252,9 +265,9 @@ impl FilteredSubrequestContinuation {
         self.extensions.remove::<StreamReadTimeoutCap>();
         self.extensions.remove::<StreamDeadlineCap>();
         let mut filter_results = self.extensions.remove::<RetainedFilterResults>().unwrap_or_default().0;
-        filter_results.extend(self.filter_results);
+        filter_results.extend(std::mem::take(&mut self.filter_results));
         SubrequestCompletion {
-            extensions: self.extensions,
+            extensions: std::mem::take(&mut self.extensions),
             filter_results,
             pending_chunks,
             termination,
@@ -271,5 +284,11 @@ impl FilteredSubrequestContinuation {
     )]
     pub(crate) fn extensions(&self) -> &RequestExtensions {
         &self.extensions
+    }
+}
+
+impl Drop for FilteredSubrequestContinuation {
+    fn drop(&mut self) {
+        self.finish_request_completion();
     }
 }

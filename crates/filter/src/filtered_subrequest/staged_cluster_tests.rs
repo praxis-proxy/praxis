@@ -14,7 +14,7 @@ use praxis_core::{config::Cluster, subrequest::SubRequestClient};
 
 use super::{
     StagedCluster, StagedUpstream,
-    tests::{callout_registry, drain, spawn_raw_backend},
+    tests::{callout_registry, drain, register_completion_observer, spawn_raw_backend},
 };
 use crate::{
     CalloutResponse, ClusterRef, FilterAction, FilterError, FilterFactory, FilterPipeline, FilterRegistry,
@@ -886,7 +886,14 @@ async fn cluster_callout_records_passive_health_per_attempt() {
     let health = "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
     let declared = cluster(&[failing, live], &format!("{health}{}", retry_policy("status_5xx", "")));
     let target = ClusterRef::resolve(&declared).unwrap();
-    let pipeline = pipeline("[]", &callout_registry(), std::slice::from_ref(&declared));
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let pipeline = pipeline(
+        "- filter: callout_completion_observer",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
 
     let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
         .await
@@ -895,6 +902,7 @@ async fn cluster_callout_records_passive_health_per_attempt() {
     live_backend.abort();
 
     assert_eq!(response.status, 200, "the retry succeeded");
+    assert_eq!(*statuses.lock().unwrap(), [200], "attempts share one completion");
     let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
     assert!(
         !state.endpoints()[0].is_healthy(),

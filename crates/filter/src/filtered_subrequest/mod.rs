@@ -92,7 +92,7 @@ use tracing::{Instrument as _, warn};
 pub use self::types::StagedCluster;
 use self::{
     attempt::AttemptResult,
-    context::{SubrequestRuntimeResources, build_sub_filter_context},
+    context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
     sanitize::{
         apply_request_header_mutations, body_exceeds_limit, ensure_destination_host, fold_pending_into,
         response_body_overflow_limit, sanitize_subrequest_headers, sanitize_subresponse_headers, set_authority_host,
@@ -351,7 +351,8 @@ impl FilteredSubrequestError {
     /// Only the executor-owned mechanisms are stripped; caller-injected
     /// extension types remain for the caller to remove before returning them
     /// to the parent request context.
-    fn capture(error: FilterError, ctx: &mut crate::HttpFilterContext<'_>) -> Self {
+    fn capture(error: FilterError, ctx: &mut ScopedSubrequestContext<'_>) -> Self {
+        ctx.finish_without_response();
         ctx.extensions.remove::<PendingStreamChunks>();
         ctx.extensions.remove::<RetainedFilterResults>();
         ctx.extensions.remove::<StreamTermination>();
@@ -539,8 +540,9 @@ impl FilteredSubrequestExecutor {
     /// the transition-time headers and a pull-based body that keeps applying the
     /// chain's response-body filters as chunks flow; otherwise the fully
     /// filtered response is returned as [`CalloutResponse::Buffered`].
-    /// A pipeline declaring terminal request-completion observers is rejected:
-    /// a subrequest has no listener completion callback for that hook.
+    /// Completion observers run once when the callout ends, including when a
+    /// streaming body is dropped. They receive the status returned to the
+    /// caller, or zero if no HTTP response was returned.
     ///
     /// # Errors
     ///
@@ -769,7 +771,14 @@ impl FilteredSubrequestExecutor {
     /// Map an opened sub-request onto the buffered/streaming callout response,
     /// shared by [`run`](Self::run) and [`run_classified`](Self::run_classified).
     fn callout_response_from(&self, opened: OpenedSubrequest) -> CalloutResponse {
-        let OpenedSubrequest { continuation, kind } = opened;
+        let OpenedSubrequest { mut continuation, kind } = opened;
+        if let Some(completion) = continuation.completion.as_mut() {
+            completion.status = match &kind {
+                OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. } => {
+                    outcome.response.status
+                },
+            };
+        }
         match kind {
             OpenedResponse::Complete(outcome) => CalloutResponse::Buffered(outcome.response),
             OpenedResponse::Streaming { body, outcome } => CalloutResponse::Streaming {
@@ -812,7 +821,7 @@ impl FilteredSubrequestExecutor {
         // Every error below is handed back through `into_parts`, which restores
         // one parent checkpoint, so enter the scope before the first of them.
         enter_nested_upstream_scope(&mut extensions, inherits_binding);
-        if pipeline.has_request_completion_observer() {
+        if inherits_binding && pipeline.has_request_completion_observer() {
             return Err(FilteredSubrequestError::new(
                 "filtered_subrequest: request-completion observers require a listener request"
                     .to_owned()
@@ -857,6 +866,7 @@ impl FilteredSubrequestExecutor {
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
+        filter_ctx.arm_completion(pipeline);
         filter_ctx.extensions.insert(RetainedFilterResults::default());
         let transport_outcome = NestedTransportOutcome::new();
         filter_ctx.extensions.insert(transport_outcome.clone());
@@ -1625,7 +1635,7 @@ impl FilteredSubrequestExecutor {
             }
             outcome.response.body = completion_body.unwrap_or_default();
         }
-        if outer_deadline {
+        if outer_deadline && !pipeline.has_request_completion_observer() {
             // The async response-header phase has no remaining budget. Body
             // completion has already run where applicable; dropping the
             // remaining per-filter state settles cancellation guards before
@@ -1696,10 +1706,6 @@ impl FilteredSubrequestExecutor {
             uri: filter_ctx.request.uri.clone(),
             headers: filter_ctx.request.headers.clone(),
         };
-        #[cfg_attr(
-            not(feature = "chain-binding"),
-            expect(unused_mut, reason = "only a staged cluster attaches a lease")
-        )]
         let mut continuation = FilteredSubrequestContinuation::capture(
             Arc::clone(pipeline),
             request_snapshot,
@@ -1708,6 +1714,10 @@ impl FilteredSubrequestExecutor {
             completed,
             step_deadline,
         );
+        continuation.completion = filter_ctx.take_completion().map(|mut completion| {
+            completion.detach_response_hooks(&mut continuation.extensions);
+            completion
+        });
         #[cfg(feature = "chain-binding")]
         {
             continuation.stream_health = stream_health;

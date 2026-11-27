@@ -377,6 +377,7 @@ impl CalloutStreamingBody {
         if outcome.is_err() {
             self.finished = true;
             self.pending.clear();
+            self.finish_request_completion();
         }
         outcome
     }
@@ -401,9 +402,53 @@ impl CalloutStreamingBody {
         Ok(Some(chunk))
     }
 
+    /// Dispatch an observed terminal error while keeping the transport available for cancellation.
+    fn finish_request_completion(&mut self) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.continuation.finish_request_completion();
+        }
+    }
+
+    /// Recover extensions and dispatch completion after the last body output.
+    fn finish_drained(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
+        }
+    }
+
+    /// Hold an observer's context until buffered terminal output is read or dropped.
+    fn defer_completion_for_pending_output(&mut self) -> bool {
+        let Some(inner) = self.inner.as_mut() else {
+            return false;
+        };
+        let continuation = &mut inner.continuation;
+        if continuation.completion.is_none()
+            || continuation
+                .extensions
+                .get::<StreamTermination>()
+                .is_some_and(|termination| !termination.is_handled())
+        {
+            return false;
+        }
+        if let Some(chunks) = continuation.extensions.remove::<PendingStreamChunks>() {
+            self.pending.extend(chunks.into_chunks());
+        }
+        self.pending.extend(
+            inner
+                .deferred_completion_output
+                .take()
+                .filter(|bytes| !bytes.is_empty()),
+        );
+        self.finished = !self.pending.is_empty();
+        self.finished
+    }
+
     /// Consume the inner body at EOF, queueing completion output or recording an
     /// unhandled termination to surface after buffered chunks drain.
     fn drain_completion(&mut self) -> Result<(), FilterError> {
+        if self.defer_completion_for_pending_output() {
+            return Ok(());
+        }
         let transport_overflow_limit = self.inner.as_ref().and_then(|inner| inner.transport_overflow_limit);
         let (continuation, completion_output) = self
             .inner
@@ -442,15 +487,24 @@ impl StreamingResponseBody for CalloutStreamingBody {
                 return Err(error);
             }
             if self.finished {
+                if self.inner.as_ref().is_some_and(|inner| inner.finished) {
+                    self.finish_drained();
+                }
                 return Ok(None);
             }
-            let inner = self
+            match self
                 .inner
                 .as_mut()
-                .ok_or_else(|| -> FilterError { "filtered_subrequest: streaming body has no active source".into() })?;
-            match inner.next_chunk().await? {
-                Some(chunk) => return self.checked(chunk),
-                None => self.drain_completion()?,
+                .ok_or_else(|| -> FilterError { "filtered_subrequest: streaming body has no active source".into() })?
+                .next_chunk()
+                .await
+            {
+                Ok(Some(chunk)) => return self.checked(chunk),
+                Ok(None) => self.drain_completion()?,
+                Err(error) => {
+                    self.finish_request_completion();
+                    return Err(error);
+                },
             }
         }
     }
@@ -692,6 +746,7 @@ mod tests {
             response_body_bytes: 0,
             response_body_mode: crate::BodyMode::Stream,
             completed: false,
+            completion: None,
             client_addr: None,
             downstream_tls: false,
             request_start: Instant::now(),
@@ -776,6 +831,7 @@ mod tests {
             response_body_bytes: 0,
             response_body_mode: crate::BodyMode::Stream,
             completed: false,
+            completion: None,
             client_addr: None,
             downstream_tls: false,
             request_start: Instant::now(),

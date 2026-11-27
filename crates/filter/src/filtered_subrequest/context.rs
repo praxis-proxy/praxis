@@ -5,7 +5,10 @@
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use crate::{FilterPipeline, HttpFilterContext, SubRequestResponseMode};
+use crate::{
+    FilterPipeline, HttpFilterContext, SubRequestResponseMode, extensions::RequestExtensions,
+    pipeline::CompletionResponseHooks,
+};
 
 /// Runtime resources inherited from the pipeline that owns the executor.
 ///
@@ -45,20 +48,56 @@ pub(super) struct SubrequestRuntimeResources<'a> {
     pub(super) time_source: &'a dyn praxis_core::time::TimeSource,
 }
 
-/// A nested [`HttpFilterContext`] that returns its cluster admission slot when dropped.
+/// Owns response-hook evidence for one outbound exchange.
+pub(super) struct CalloutCompletion {
+    /// Decisions belonging to the caller's pipeline, restored after dispatch.
+    parent_hooks: Option<CompletionResponseHooks>,
+    /// Final child decisions retained across streaming extension exchanges.
+    child_hooks: Option<CompletionResponseHooks>,
+    /// Runtime available when the exchange started. The body can be dropped
+    /// by a thread with no current Tokio runtime.
+    runtime: Option<tokio::runtime::Handle>,
+    /// Status returned to the caller, or zero before a response is handed over.
+    pub(super) status: u16,
+}
+
+impl CalloutCompletion {
+    /// Emit the child pipeline's completion and restore the caller's evidence.
+    fn emit(self, pipeline: &FilterPipeline, ctx: &mut HttpFilterContext<'_>) {
+        ctx.response_header = None;
+        let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
+        pipeline.emit_request_completion(ctx, self.status);
+        ctx.extensions.remove::<CompletionResponseHooks>();
+        if let Some(hooks) = self.parent_hooks {
+            ctx.extensions.insert(hooks);
+        }
+    }
+
+    /// Keep child evidence with the continuation when the body swaps extensions.
+    pub(super) fn detach_response_hooks(&mut self, extensions: &mut RequestExtensions) {
+        self.child_hooks = extensions.remove::<CompletionResponseHooks>();
+    }
+
+    /// Dispatch using the child response evidence, preserving any listener evidence.
+    pub(super) fn emit_from_continuation(mut self, pipeline: &FilterPipeline, ctx: &mut HttpFilterContext<'_>) {
+        let caller_hooks = ctx.extensions.remove::<CompletionResponseHooks>();
+        if let Some(hooks) = self.child_hooks.take() {
+            ctx.extensions.insert(hooks);
+        }
+        self.emit(pipeline, ctx);
+        if let Some(hooks) = caller_hooks {
+            ctx.extensions.insert(hooks);
+        }
+    }
+}
+
+/// A nested [`HttpFilterContext`] that settles completion and cluster admission on drop.
 pub(super) struct ScopedSubrequestContext<'a> {
     /// The guarded context. Private, and never moved out of, so the [`Drop`]
     /// impl below stays legal; reached through [`Deref`](std::ops::Deref).
     ctx: HttpFilterContext<'a>,
-}
-
-#[cfg(test)]
-impl<'a> ScopedSubrequestContext<'a> {
-    /// Wrap an already-built context so a test can exercise the release on
-    /// drop without standing up a whole sub-request.
-    pub(super) fn for_test(ctx: HttpFilterContext<'a>) -> Self {
-        Self { ctx }
-    }
+    /// Completion is armed only for callouts whose chains contain observers.
+    completion: Option<(&'a FilterPipeline, CalloutCompletion)>,
 }
 
 impl<'a> std::ops::Deref for ScopedSubrequestContext<'a> {
@@ -75,8 +114,46 @@ impl std::ops::DerefMut for ScopedSubrequestContext<'_> {
     }
 }
 
+impl<'a> ScopedSubrequestContext<'a> {
+    /// Wrap an already-built context so a test can exercise the release on
+    /// drop without standing up a whole sub-request.
+    #[cfg(test)]
+    pub(super) fn for_test(ctx: HttpFilterContext<'a>) -> Self {
+        Self { ctx, completion: None }
+    }
+
+    /// Isolate completion response conditions from the caller's pipeline.
+    pub(super) fn arm_completion(&mut self, pipeline: &'a FilterPipeline) {
+        if pipeline.has_request_completion_observer() {
+            let parent_hooks = self.ctx.extensions.remove::<CompletionResponseHooks>();
+            self.completion = Some((
+                pipeline,
+                CalloutCompletion {
+                    parent_hooks,
+                    child_hooks: None,
+                    runtime: tokio::runtime::Handle::try_current().ok(),
+                    status: 0,
+                },
+            ));
+        }
+    }
+
+    /// Transfer completion ownership to the response continuation.
+    pub(super) fn take_completion(&mut self) -> Option<CalloutCompletion> {
+        self.completion.take().map(|(_, completion)| completion)
+    }
+
+    /// Settle an exchange that ended without a caller-visible response.
+    pub(super) fn finish_without_response(&mut self) {
+        if let Some((pipeline, completion)) = self.completion.take() {
+            completion.emit(pipeline, &mut self.ctx);
+        }
+    }
+}
+
 impl Drop for ScopedSubrequestContext<'_> {
     fn drop(&mut self) {
+        self.finish_without_response();
         let Some(lease) = self.ctx.cluster_admission.take() else {
             return;
         };
@@ -107,7 +184,7 @@ pub(super) fn build_sub_filter_context<'a>(
         cluster: None,
         current_filter_id: None,
         downstream_tls: runtime.downstream_tls,
-        extensions: crate::extensions::RequestExtensions::default(),
+        extensions: RequestExtensions::default(),
         executed_branch_filters: Vec::new(),
         executed_filter_indices: Vec::new(),
         extra_request_headers: Vec::new(),
@@ -150,5 +227,5 @@ pub(super) fn build_sub_filter_context<'a>(
         time_source: runtime.time_source,
         upstream: None,
     };
-    ScopedSubrequestContext { ctx }
+    ScopedSubrequestContext { ctx, completion: None }
 }

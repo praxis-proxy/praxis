@@ -215,7 +215,7 @@ pub struct FilterPipeline {
 
 /// Final response-hook decisions for request-completion observers.
 #[derive(Default)]
-struct CompletionResponseHooks(Vec<Option<bool>>);
+pub(crate) struct CompletionResponseHooks(Vec<Option<bool>>);
 
 impl CompletionResponseHooks {
     /// Record whether one final response hook was eligible.

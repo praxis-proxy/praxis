@@ -10,7 +10,7 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -127,6 +127,32 @@ impl HttpFilter for StreamingSelector {
     }
 }
 
+/// Records which HTTP exchange a request-completion invocation belongs to.
+struct CompletionProbe(mpsc::Sender<(String, u16)>);
+
+#[async_trait]
+impl HttpFilter for CompletionProbe {
+    fn name(&self) -> &'static str {
+        "test_callout_completion"
+    }
+
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        ctx.insert_filter_state(ctx.request.uri.path().to_owned());
+        Ok(FilterAction::Continue)
+    }
+
+    fn observes_request_completion(&self) -> bool {
+        true
+    }
+
+    fn on_request_complete(&self, ctx: &mut HttpFilterContext<'_>, status: u16) {
+        let path = ctx
+            .remove_filter_state::<String>()
+            .expect("completion retains per-invocation state");
+        self.0.send((path, status)).unwrap();
+    }
+}
+
 /// A registry with the cluster callout and streaming selector registered.
 fn registry() -> FilterRegistry {
     let mut registry = FilterRegistry::with_builtins();
@@ -208,6 +234,35 @@ fn start_raw_backend(response: &'static str) -> BackendGuard {
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
+
+#[test]
+fn cluster_callout_and_listener_complete_their_own_filters() {
+    let backend = start_raw_backend("HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\nok");
+    let mut config = config(
+        free_port(),
+        "[{filter: test_callout_completion}]",
+        &cluster_yaml(&[backend.port()], ""),
+        Mode::Buffered,
+    );
+    let observer = serde_yaml::from_str("filter: test_callout_completion").unwrap();
+    config.filter_chains.first_mut().unwrap().filters.insert(0, observer);
+    let (sender, receiver) = mpsc::channel();
+    let mut registry = registry();
+    registry
+        .register(
+            "test_callout_completion",
+            praxis_filter::FilterFactory::Http(Arc::new(move |_| Ok(Box::new(CompletionProbe(sender.clone()))))),
+        )
+        .unwrap();
+    let proxy = start_full_proxy_with_registry(&config, &registry);
+
+    assert_eq!(http_get(proxy.addr(), "/", None), (202, "ok".to_owned()));
+    let child = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    let listener = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(child, ("/callout".to_owned(), 202));
+    assert_eq!(listener, ("/".to_owned(), 202));
+    assert!(receiver.try_recv().is_err());
+}
 
 #[test]
 fn cluster_callout_reaches_cluster_backend() {
