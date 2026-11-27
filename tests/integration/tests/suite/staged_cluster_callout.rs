@@ -353,9 +353,9 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
         praxis_test_utils::PayloadResponseFraming::Chunked,
         Some(8),
     );
-    let (sender, receiver) = mpsc::channel();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let (event_sink, _) = start_recording_backend(move |request| {
-        sender.send(request.body.clone()).unwrap();
+        let _sent = sender.send((Instant::now(), request.body.clone()));
         b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec()
     });
     let outbound = format!(
@@ -374,42 +374,43 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
     let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
     let driver = tokio::spawn(async move { drop(connection.await) });
     let request = http::Request::get("/").header("host", "localhost").body(()).unwrap();
-    // Start before dispatch so even a slow response cannot make this wait
-    // overlap the five-second callout deadline.
     let cutoff = Instant::now() + Duration::from_secs(4);
-    let (response, mut send_stream) = client.send_request(request, true).unwrap();
-    let response = tokio::time::timeout_at(cutoff.into(), response).await.unwrap().unwrap();
-    assert_eq!(
-        response.status(),
-        200,
-        "the callout's upstream status is already committed"
-    );
-    let mut body = response.into_body();
-    let prefix_bytes = tokio::time::timeout_at(cutoff.into(), async {
-        let mut received = 0_usize;
-        while received < 8 {
-            let data = body.data().await.expect("prefix has not arrived").unwrap();
-            received = received.saturating_add(data.len());
+    let reset = tokio::time::timeout_at(cutoff.into(), async {
+        let (response, mut send_stream) = client.send_request(request, true)?;
+        let response = response.await?;
+        let status = response.status();
+        let mut body = response.into_body();
+        let mut prefix_bytes = 0_usize;
+        while prefix_bytes < 8 {
+            let data = body.data().await.ok_or("stream ended before the prefix arrived")??;
+            prefix_bytes = prefix_bytes.saturating_add(data.len());
         }
-        received
+        let before_reset = receiver.try_recv();
+        send_stream.send_reset(h2::Reason::CANCEL);
+        Ok::<_, Box<dyn std::error::Error>>((status, prefix_bytes, before_reset))
     })
-    .await
-    .expect("the paused prefix must reach the client");
-    assert_eq!(prefix_bytes, 8, "the client consumed the paused prefix");
-    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
-    send_stream.send_reset(h2::Reason::CANCEL);
-    let raw_event = tokio::task::spawn_blocking(move || {
-        let event = receiver
-            .recv_timeout(cutoff.saturating_duration_since(Instant::now()))
-            .expect("reset must complete the callout before its transport deadline");
-        assert!(Instant::now() < cutoff, "completion must precede the callout deadline");
-        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
-        event
-    })
-    .await
-    .unwrap();
+    .await;
+    let received = if matches!(reset, Ok(Ok(_))) {
+        match tokio::time::timeout_at(cutoff.into(), receiver.recv()).await {
+            Ok(event) => event,
+            Err(_elapsed) => receiver.try_recv().ok(),
+        }
+    } else {
+        None
+    };
     driver.abort();
     let _driver_result = driver.await;
+
+    let (status, prefix_bytes, before_reset) = reset.expect("headers and prefix must arrive before cutoff").unwrap();
+    assert_eq!(status, 200, "the callout's upstream status is already committed");
+    assert_eq!(prefix_bytes, 8, "the client consumed the paused prefix");
+    assert_eq!(before_reset, Err(tokio::sync::mpsc::error::TryRecvError::Empty));
+    let (received_at, raw_event) = received.expect("reset must publish an event before the four-second cutoff");
+    assert!(
+        received_at < cutoff,
+        "the event must arrive before the cutoff, which precedes the five-second callout deadline"
+    );
+    assert_eq!(receiver.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty));
     let event: serde_json::Value = serde_json::from_slice(&raw_event).unwrap();
     assert_eq!(event["data"]["cluster"], "weather-mcp");
     assert_eq!(event["data"]["status"], 200);
