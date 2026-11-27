@@ -33,7 +33,7 @@ impl crate::HttpFilter for CalloutCompletionObserver {
     fn on_request_complete(&self, ctx: &mut crate::HttpFilterContext<'_>, status: u16) {
         assert_eq!(ctx.remove_filter_state::<()>(), Some(()));
         assert!(ctx.response_header.is_none());
-        assert!(tokio::runtime::Handle::try_current().is_ok());
+        let _runtime = tokio::runtime::Handle::try_current().expect("completion can schedule detached work");
         self.0.lock().unwrap().push(status);
     }
 }
