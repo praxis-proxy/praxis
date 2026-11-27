@@ -53,6 +53,14 @@ pub(super) struct CompletionContext {
     pub(super) client: Option<praxis_core::subrequest::SubRequestClient>,
     /// The response mode selected for the callout.
     pub(super) response_mode: SubRequestResponseMode,
+    /// Resolved upstream exposed by the request context.
+    pub(super) upstream: Option<praxis_core::connectivity::Upstream>,
+    /// Whether the callout reached the transport phase.
+    pub(super) upstream_reached: bool,
+    /// Index of the selected endpoint, when available.
+    pub(super) selected_endpoint_index: Option<usize>,
+    /// Request bytes accounted for during the callout.
+    pub(super) request_body_bytes: u64,
 }
 
 /// Owns response-hook evidence for one outbound exchange.
@@ -161,6 +169,10 @@ impl<'a> ScopedSubrequestContext<'a> {
                 cluster: self.ctx.cluster.clone(),
                 client: self.ctx.subrequest_client.cloned(),
                 response_mode: self.ctx.subrequest_response_mode,
+                upstream: self.ctx.upstream.clone(),
+                upstream_reached: self.ctx.upstream_reached,
+                selected_endpoint_index: self.ctx.selected_endpoint_index,
+                request_body_bytes: self.ctx.request_body_bytes,
             });
             completion
         })

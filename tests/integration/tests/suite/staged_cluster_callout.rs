@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use praxis_core::config::{ChainRef, Config, InsecureOptions};
 use praxis_filter::{
     CalloutResponse, ChainBindingContext, ClusterRef, FilterAction, FilterError, FilterPipeline, FilterRegistry,
-    FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions, StagedCluster, SubRequest,
-    SubRequestResponseMode, SubrequestRuntime,
+    FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions, StagedCluster,
+    StreamingTerminalResponse, SubRequest, SubRequestResponseMode, SubrequestRuntime,
 };
 use praxis_test_utils::{
     BackendGuard, free_port, http_get, start_full_proxy_with_registry, start_header_echo_backend,
@@ -44,12 +44,12 @@ struct ClusterCalloutFilter {
 }
 
 impl ClusterCalloutFilter {
-    /// Run the callout and collect its status and body.
+    /// Open the callout and verify the expected response framing.
     #[expect(
         clippy::large_stack_frames,
-        reason = "owns an executor and drains a streaming body in one frame"
+        reason = "opens a filtered subrequest using a stack-owned executor"
     )]
-    async fn call(&self, ctx: &HttpFilterContext<'_>) -> Result<(u16, Vec<u8>), FilterError> {
+    async fn call(&self, ctx: &HttpFilterContext<'_>) -> Result<CalloutResponse, FilterError> {
         let client = ctx.subrequest_client.ok_or("no sub-request client")?.clone();
         let downstream = SubrequestRuntime::new(
             ctx.client_addr,
@@ -74,14 +74,7 @@ impl ClusterCalloutFilter {
             CalloutResponse::Streaming { .. } if !self.expect_streaming => {
                 Err("expected a buffered callout response, got a streaming one".into())
             },
-            CalloutResponse::Buffered(response) => Ok((response.status, response.body.to_vec())),
-            CalloutResponse::Streaming { response, mut body } => {
-                let mut collected = Vec::new();
-                while let Some(chunk) = body.next_chunk().await? {
-                    collected.extend_from_slice(&chunk);
-                }
-                Ok((response.status, collected))
-            },
+            response @ (CalloutResponse::Buffered(_) | CalloutResponse::Streaming { .. }) => Ok(response),
         }
     }
 }
@@ -103,8 +96,14 @@ impl HttpFilter for ClusterCalloutFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let (status, body) = Box::pin(self.call(ctx)).await?;
-        Ok(FilterAction::Reject(Rejection::status(status).with_body(body)))
+        Ok(match Box::pin(self.call(ctx)).await? {
+            CalloutResponse::Buffered(response) => {
+                FilterAction::Reject(Rejection::status(response.status).with_body(response.body))
+            },
+            CalloutResponse::Streaming { response, body } => FilterAction::StreamingTerminalResponse(Box::new(
+                StreamingTerminalResponse::new(response.status, body).with_headers(response.headers),
+            )),
+        })
     }
 }
 
@@ -344,6 +343,61 @@ fn cluster_callout_streams_sse() {
 
     assert_eq!(status, 200, "the streaming callout opened against the cluster");
     assert_eq!(body, "data: one\n\ndata: two\n\n", "every event arrived");
+}
+
+#[cfg(feature = "cloud-events-filter")]
+#[test]
+fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
+    use std::{
+        io::{BufRead as _, BufReader, Read as _, Write as _},
+        net::{Shutdown, TcpStream},
+    };
+
+    let backend = praxis_test_utils::start_payload_response_backend(
+        praxis_test_utils::PayloadSpec::binary(4096, 42),
+        praxis_test_utils::PayloadResponseFraming::Chunked,
+        Some(8),
+    );
+    let (sender, receiver) = mpsc::channel();
+    let (event_sink, _) = start_recording_backend(move |request| {
+        sender.send(request.body.clone()).unwrap();
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec()
+    });
+    let outbound = format!(
+        "\n            - filter: test_streaming_selector\n            - filter: cloud_events\n              on: request_complete\n              destination: http://127.0.0.1:{}/events\n              source: urn:praxis:test\n              type: test.callout.complete\n              context_fields: [cluster]\n              data:\n                cluster: {{value: context.cluster, type: string, required: true}}\n                status: {{value: response.status, type: integer, required: true}}",
+        event_sink.port(),
+    );
+    let config = config(
+        free_port(),
+        &outbound,
+        &cluster_yaml(&[backend.port], ""),
+        Mode::Streaming,
+    );
+    let proxy = start_full_proxy_with_registry(&config, &registry());
+    praxis_test_utils::wait_for_tcp(proxy.addr());
+    let mut client = TcpStream::connect(proxy.addr()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut headers = BufReader::new(client);
+    let mut line = String::new();
+    headers.read_line(&mut line).unwrap();
+    assert!(
+        line.contains(" 200 "),
+        "the callout returned its upstream status: {line}"
+    );
+    while headers.read_line(&mut line).unwrap() > 2 {
+        line.clear();
+    }
+    let mut prefix = [0_u8; 4];
+    headers.read_exact(&mut prefix).unwrap();
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    headers.get_ref().shutdown(Shutdown::Both).unwrap();
+    drop(headers);
+    let raw_event = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    let event: serde_json::Value = serde_json::from_slice(&raw_event).unwrap();
+    assert_eq!(event["data"]["cluster"], "weather-mcp");
+    assert_eq!(event["data"]["status"], 200);
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
 #[test]

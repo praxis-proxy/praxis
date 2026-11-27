@@ -346,7 +346,7 @@ impl IterativeRequestRouterFilter {
             if pipeline.has_request_completion_observer() {
                 return Err(format!(
                     "iterative_request_router: step '{}' contains a request-completion observer; \
-                     terminal completion runs only for listener requests, not iterative steps",
+                     terminal completion is unsupported in iterative steps",
                     step.name
                 )
                 .into());

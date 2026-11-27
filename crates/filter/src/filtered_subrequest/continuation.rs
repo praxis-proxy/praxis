@@ -192,7 +192,7 @@ impl FilteredSubrequestContinuation {
             prior_pre_read_mutations: Vec::new(),
             pre_read_mutations: Vec::new(),
             request: &self.request_snapshot,
-            request_body_bytes: 0,
+            request_body_bytes: completion.map_or(0, |snapshot| snapshot.request_body_bytes),
             request_body_mode: self.pipeline.body_capabilities().request_body_mode,
             request_headers_to_remove: Vec::new(),
             request_headers_to_set: Vec::new(),
@@ -203,9 +203,9 @@ impl FilteredSubrequestContinuation {
             response_body_mode: self.response_body_mode,
             response_header: None,
             response_headers_modified: false,
-            upstream_reached: false,
+            upstream_reached: completion.is_some_and(|snapshot| snapshot.upstream_reached),
             rewritten_path: None,
-            selected_endpoint_index: None,
+            selected_endpoint_index: completion.and_then(|snapshot| snapshot.selected_endpoint_index),
             attempted_endpoints: Vec::new(),
             retry_policy: None,
             route_retry_policy: None,
@@ -222,7 +222,7 @@ impl FilteredSubrequestContinuation {
                 snapshot.response_mode
             }),
             time_source: self.pipeline.time_source(),
-            upstream: None,
+            upstream: completion.and_then(|snapshot| snapshot.upstream.clone()),
         };
 
         let result = run(&self.pipeline, &mut ctx, &self.response_snapshot);

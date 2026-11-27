@@ -87,7 +87,9 @@ Response:  [F3] <- [F2] <- [F1] <- [F0] <- upstream
 
 ## Outbound callout completion
 
-Filters in an outbound chain can observe request completion. The executor
+Filters in a bound outbound callout chain can observe request completion.
+Iterative request router steps are continuations of the listener request and
+reject completion observers. The callout executor
 dispatches completion once for the logical callout, after all retry attempts.
 For a streaming response, the body owns the child context until the caller
 reaches EOF, receives a terminal error, cancels, or drops the body.

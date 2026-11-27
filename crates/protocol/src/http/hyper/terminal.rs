@@ -79,12 +79,12 @@ async fn prepare(
     status: u16,
     headers: http::HeaderMap,
 ) -> Prepared {
-    source.swap_extensions(&mut flight.ctx.extensions);
     let prepared = Box::pin(prepare_terminal_response(
         &flight.pipeline,
         &mut flight.ctx,
         status,
         headers,
+        Some(source),
     ))
     .await;
     let response = match prepared {
@@ -760,6 +760,57 @@ mod tests {
         assert!(pulling, "the source is pulled once the head is committed");
         assert!(cancelled, "the source is cancelled once the client is gone");
         assert_eq!(*calls.lock().unwrap(), ["pull", "cancel"], "and is not pulled again");
+    }
+
+    #[tokio::test]
+    async fn cancelled_response_preparation_returns_extensions_to_the_source() {
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register(
+                "pending_terminal_headers",
+                FilterFactory::Http(Arc::new(|_| Ok(Box::new(PendingTerminalHeaders)))),
+            )
+            .unwrap();
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str("- filter: pending_terminal_headers").unwrap();
+        let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+        let mut flight = get_flight(pipeline);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut source = eof_source(None, &events);
+        let mut preparing = Box::pin(prepare(&mut flight, &mut source, 200, HeaderMap::new()));
+        assert!(
+            futures::poll!(&mut preparing).is_pending(),
+            "the parent header hook owns the extensions"
+        );
+        drop(preparing);
+        assert_eq!(
+            source.extensions.get::<EofMarker>().map(|marker| marker.0),
+            Some(11),
+            "dropping header preparation returns the current value to the source",
+        );
+    }
+
+    /// Holds the extension exchange open during response-header dispatch.
+    struct PendingTerminalHeaders;
+
+    #[async_trait::async_trait]
+    impl HttpFilter for PendingTerminalHeaders {
+        fn name(&self) -> &'static str {
+            "pending_terminal_headers"
+        }
+
+        async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            Ok(FilterAction::Continue)
+        }
+
+        async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            let marker = ctx
+                .extensions
+                .get_mut::<EofMarker>()
+                .expect("the listener borrows the source's extensions");
+            assert_eq!(marker.0, 7, "the source supplied its existing extension");
+            marker.0 = 11;
+            std::future::pending().await
+        }
     }
 
     // -------------------------------------------------------------------------

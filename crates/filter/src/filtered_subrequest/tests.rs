@@ -43,6 +43,11 @@ impl crate::HttpFilter for CalloutCompletionObserver {
             ctx.subrequest_client().is_some(),
             "completion retains the executor client"
         );
+        if ctx.request.headers.contains_key("x-check-completion-upstream") {
+            assert!(ctx.upstream_reached);
+            assert!(ctx.upstream_addr().is_some());
+            assert_eq!(ctx.request_body_bytes, 7);
+        }
         let _runtime = tokio::runtime::Handle::try_current().expect("completion can schedule detached work");
         self.0.lock().unwrap().push(status);
     }
@@ -205,10 +210,13 @@ async fn buffered_callouts_complete_with_the_returned_status() {
             serde_yaml::from_str(&buffered_chain_yaml(addr, "- filter: callout_completion_observer\n")).unwrap();
         let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
         let request = crate::SubRequest {
-            method: http::Method::GET,
+            method: http::Method::POST,
             uri: http::Uri::from_static("/"),
-            headers: HeaderMap::new(),
-            body: bytes::Bytes::new(),
+            headers: HeaderMap::from_iter([(
+                http::HeaderName::from_static("x-check-completion-upstream"),
+                http::HeaderValue::from_static("yes"),
+            )]),
+            body: bytes::Bytes::from_static(b"request"),
         };
         let result = buffered_executor(1024)
             .run(

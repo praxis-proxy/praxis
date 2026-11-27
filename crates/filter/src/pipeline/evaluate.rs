@@ -51,13 +51,14 @@ use crate::{
 pub(crate) async fn evaluate_branches(
     branches: &[ResolvedBranch],
     ctx: &mut HttpFilterContext<'_>,
+    track_started: bool,
 ) -> Result<BranchOutcome, FilterError> {
     if branches.is_empty() {
         retain_filter_results(ctx);
         ctx.filter_results.clear();
         return Ok(BranchOutcome::Continue);
     }
-    evaluate_branches_inner(branches, ctx).await
+    evaluate_branches_inner(branches, ctx, track_started).await
 }
 
 /// Boxed entry point breaking the async recursion cycle for nested
@@ -65,8 +66,9 @@ pub(crate) async fn evaluate_branches(
 fn evaluate_branches_boxed<'a>(
     branches: &'a [ResolvedBranch],
     ctx: &'a mut HttpFilterContext<'_>,
+    track_started: bool,
 ) -> Pin<Box<dyn Future<Output = Result<BranchOutcome, FilterError>> + Send + 'a>> {
-    Box::pin(evaluate_branches_inner(branches, ctx))
+    Box::pin(evaluate_branches_inner(branches, ctx, track_started))
 }
 
 /// Inner implementation of branch evaluation.
@@ -74,6 +76,7 @@ fn evaluate_branches_boxed<'a>(
 async fn evaluate_branches_inner(
     branches: &[ResolvedBranch],
     ctx: &mut HttpFilterContext<'_>,
+    track_started: bool,
 ) -> Result<BranchOutcome, FilterError> {
     // Branch conditions read the host filter's results. Snapshot them
     // lazily: only executing a branch chain can clear
@@ -101,7 +104,7 @@ async fn evaluate_branches_inner(
         if host_results.is_none() {
             host_results = Some(ctx.filter_results.clone());
         }
-        let action = execute_branch_filters(&branch.filters, ctx).await?;
+        let action = execute_branch_filters(&branch.filters, ctx, track_started).await?;
 
         match action {
             FilterAction::Reject(r) => return Ok(BranchOutcome::Reject(r)),
@@ -194,9 +197,9 @@ fn check_reentrance_limit(branch: &ResolvedBranch, ctx: &mut HttpFilterContext<'
 async fn execute_branch_filters(
     filters: &[PipelineFilter],
     ctx: &mut HttpFilterContext<'_>,
+    track_started: bool,
 ) -> Result<FilterAction, FilterError> {
     ensure_branch_trace_context(filters, ctx);
-    let track_started = super::CompletionResponseHooks::tracks_started(ctx);
     for pf in filters {
         let AnyFilter::Http(http_filter) = &pf.filter else {
             continue;
@@ -218,7 +221,7 @@ async fn execute_branch_filters(
         if let Some(action) = stop {
             return Ok(action);
         }
-        if let Some(action) = dispatch_nested_outcome(&pf.branches, ctx).await? {
+        if let Some(action) = dispatch_nested_outcome(&pf.branches, ctx, track_started).await? {
             return Ok(action);
         }
     }
@@ -287,13 +290,14 @@ fn branch_request_outcome(
 async fn dispatch_nested_outcome(
     branches: &[ResolvedBranch],
     ctx: &mut HttpFilterContext<'_>,
+    track_started: bool,
 ) -> Result<Option<FilterAction>, FilterError> {
     let outcome = if branches.is_empty() {
         retain_filter_results(ctx);
         ctx.filter_results.clear();
         BranchOutcome::Continue
     } else {
-        evaluate_branches_boxed(branches, ctx).await?
+        evaluate_branches_boxed(branches, ctx, track_started).await?
     };
     Ok(map_nested_outcome(outcome))
 }
@@ -356,6 +360,14 @@ mod tests {
         pipeline::branch::{ResolvedBranchCondition, branch_filter_executed},
         results::FilterResultSet,
     };
+
+    /// Run branch evaluation for the listener context used by these tests.
+    async fn evaluate_branches(
+        branches: &[ResolvedBranch],
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<BranchOutcome, FilterError> {
+        super::evaluate_branches(branches, ctx, false).await
+    }
 
     #[tokio::test]
     async fn opted_in_results_survive_branch_evaluation() {

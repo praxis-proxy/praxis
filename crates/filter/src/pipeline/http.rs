@@ -321,7 +321,7 @@ impl FilterPipeline {
                 }
             }
             let upstream_before = ctx.upstream.as_ref().map(|upstream| Arc::clone(&upstream.address));
-            match super::evaluate::evaluate_branches(&pf.branches, ctx).await? {
+            match super::evaluate::evaluate_branches(&pf.branches, ctx, track_started).await? {
                 BranchOutcome::Continue => idx += 1,
                 BranchOutcome::Terminal => {
                     if branch_selected_upstream(upstream_before.as_ref(), ctx) {

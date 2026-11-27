@@ -436,6 +436,9 @@ impl CalloutStreamingBody {
         {
             return false;
         }
+        // Upstream EOF ends admission even if a final local chunk remains.
+        #[cfg(feature = "chain-binding")]
+        drop(continuation.lease.take());
         if let Some(chunks) = continuation.extensions.remove::<PendingStreamChunks>() {
             self.pending.extend(chunks.into_chunks());
         }

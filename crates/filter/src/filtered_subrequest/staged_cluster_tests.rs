@@ -520,6 +520,54 @@ async fn staged_cluster_releases_on_every_exit() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::large_futures,
+    reason = "opens a staged stream and leaves its final output pending"
+)]
+async fn staged_cluster_releases_before_completion_output_is_drained() {
+    let (addr, backend) = spawn_raw_backend(OK).await;
+    let declared = cluster(&[addr], "max_connections: 1\n");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let streaming = pipeline(
+        "- filter: test_streaming_selector\n- filter: callout_completion_observer\n- filter: test_terminal_event",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
+    let opened = executor(Duration::from_secs(5))
+        .run(
+            &streaming,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { mut body, .. } = opened else {
+        panic!("the chain selected streaming");
+    };
+    assert_eq!(target.active_requests(), 1, "the open upstream holds admission");
+    assert_eq!(
+        body.next_chunk().await.unwrap().unwrap(),
+        bytes::Bytes::from_static(b"ok")
+    );
+    assert_eq!(
+        body.next_chunk().await.unwrap().unwrap(),
+        bytes::Bytes::from_static(b"data: [DONE]\n\n")
+    );
+    assert_eq!(target.active_requests(), 0, "local output holds no upstream admission");
+    assert!(
+        statuses.lock().unwrap().is_empty(),
+        "the caller has not finished draining"
+    );
+    assert_eq!(body.next_chunk().await.unwrap(), None);
+    assert_eq!(*statuses.lock().unwrap(), [200]);
+    backend.abort();
+}
+
+#[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn staged_cluster_streams() {
     let (addr, backend) =
