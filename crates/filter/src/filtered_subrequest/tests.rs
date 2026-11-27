@@ -716,6 +716,59 @@ fn pre_read_trusted_log_wins_on_conflict() {
 #[test]
 #[expect(
     clippy::too_many_lines,
+    reason = "sets up both the live context and its owned continuation"
+)]
+fn response_continuation_retains_branch_execution_across_callbacks() {
+    use std::{sync::Arc, time::Instant};
+
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::Request {
+        headers: HeaderMap::new(),
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+    };
+    let mut context = super::context::build_sub_filter_context(
+        &pipeline,
+        &request,
+        super::context::SubrequestRuntimeResources {
+            client_addr: None,
+            downstream_tls: false,
+            health_registry: pipeline.health_registry(),
+            id_generator: pipeline.id_generator(),
+            kv_stores: pipeline.kv_stores(),
+            session_stores: pipeline.session_stores(),
+            peer_identity: None,
+            request_start: Instant::now(),
+            subrequest_client: None,
+            time_source: pipeline.time_source(),
+        },
+    );
+    context.executed_branch_filters = vec![false, true];
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        Arc::clone(&pipeline),
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::CREATED,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    continuation.with_response_context(|_, context, response| {
+        assert_eq!(context.executed_branch_filters, [false, true]);
+        assert!(context.response_header.is_none());
+        assert_eq!(response.status, http::StatusCode::CREATED);
+    });
+    continuation.with_response_context(|_, context, _| {
+        assert_eq!(context.executed_branch_filters, [false, true]);
+    });
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
     reason = "resource identity assertions are intentionally explicit"
 )]
 fn sub_filter_context_inherits_parent_runtime_resources() {
@@ -1566,6 +1619,7 @@ fn into_parent_extensions_restores_parent_upstream_scope() {
         filter_metadata: crate::FilterMetadata::default(),
         structured_metadata: std::collections::HashMap::new(),
         executed_filter_indices: Vec::new(),
+        executed_branch_filters: Vec::new(),
         body_done_indices: Vec::new(),
         response_body_bytes: 0,
         response_body_mode: crate::body::BodyMode::Stream,
@@ -1625,6 +1679,7 @@ fn into_completion_restores_parent_upstream_scope() {
         filter_metadata: crate::FilterMetadata::default(),
         structured_metadata: std::collections::HashMap::new(),
         executed_filter_indices: Vec::new(),
+        executed_branch_filters: Vec::new(),
         body_done_indices: Vec::new(),
         response_body_bytes: 0,
         response_body_mode: crate::body::BodyMode::Stream,

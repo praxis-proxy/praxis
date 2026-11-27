@@ -71,6 +71,8 @@ pub(crate) struct FilteredSubrequestContinuation {
     pub(super) structured_metadata: HashMap<String, serde_json::Value>,
     /// Tracks which filters executed during request phase.
     pub(super) executed_filter_indices: Vec<bool>,
+    /// Tracks which branch filters executed during request phase.
+    pub(super) executed_branch_filters: Vec<bool>,
     /// Tracks which filters completed their body hooks.
     pub(super) body_done_indices: Vec<bool>,
     /// Accumulated response body bytes seen so far.
@@ -122,6 +124,7 @@ impl FilteredSubrequestContinuation {
             filter_metadata: std::mem::take(&mut ctx.filter_metadata),
             structured_metadata: std::mem::take(&mut ctx.structured_metadata),
             executed_filter_indices: std::mem::take(&mut ctx.executed_filter_indices),
+            executed_branch_filters: std::mem::take(&mut ctx.executed_branch_filters),
             body_done_indices: std::mem::take(&mut ctx.body_done_indices),
             response_body_bytes: ctx.response_body_bytes,
             response_body_mode: ctx.response_body_mode,
@@ -136,6 +139,84 @@ impl FilteredSubrequestContinuation {
             #[cfg(feature = "chain-binding")]
             lease: None,
         }
+    }
+
+    /// Run a synchronous response phase with the retained child context.
+    ///
+    /// Keep the response snapshot separate from the context so callbacks can
+    /// use response evidence without exposing headers to completion observers.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the response context borrows snapshots and moves the retained state in and out"
+    )]
+    pub(super) fn with_response_context<T>(
+        &mut self,
+        run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
+    ) -> T {
+        let mut ctx = crate::filter::HttpFilterContext {
+            grpc_completion: None,
+            buffered_request_body: None,
+            body_done_indices: std::mem::take(&mut self.body_done_indices),
+            branch_iterations: HashMap::new(),
+            client_addr: self.client_addr,
+            cluster: None,
+            current_filter_id: None,
+            downstream_tls: self.downstream_tls,
+            extensions: std::mem::take(&mut self.extensions),
+            executed_branch_filters: std::mem::take(&mut self.executed_branch_filters),
+            executed_filter_indices: std::mem::take(&mut self.executed_filter_indices),
+            extra_request_headers: Vec::new(),
+            filter_metadata: std::mem::take(&mut self.filter_metadata),
+            filter_results: std::mem::take(&mut self.filter_results),
+            filter_state: std::mem::take(&mut self.filter_state),
+            health_registry: self.pipeline.health_registry(),
+            id_generator: self.pipeline.id_generator(),
+            kv_stores: self.pipeline.kv_stores(),
+            metrics_route: None,
+            peer_identity: self.peer_identity.clone(),
+            prior_pre_read_mutations: Vec::new(),
+            pre_read_mutations: Vec::new(),
+            request: &self.request_snapshot,
+            request_body_bytes: 0,
+            request_body_mode: self.pipeline.body_capabilities().request_body_mode,
+            request_headers_to_remove: Vec::new(),
+            request_headers_to_set: Vec::new(),
+            request_header_mutations: Vec::new(),
+            request_start: self.request_start,
+            response_body_bytes: self.response_body_bytes,
+            response_delivery_complete: None,
+            response_body_mode: self.response_body_mode,
+            response_header: None,
+            response_headers_modified: false,
+            upstream_reached: false,
+            rewritten_path: None,
+            selected_endpoint_index: None,
+            attempted_endpoints: Vec::new(),
+            retry_policy: None,
+            route_retry_policy: None,
+            hedge_policy: None,
+            cluster_admission: None,
+            endpoint_reselector: None,
+            pinned_endpoint_address: None,
+            session_stores: self.pipeline.session_stores(),
+            structured_metadata: std::mem::take(&mut self.structured_metadata),
+            subrequest_client: self.pipeline.subrequest_client(),
+            subrequest_response_mode: crate::context::SubRequestResponseMode::Streaming,
+            time_source: self.pipeline.time_source(),
+            upstream: None,
+        };
+
+        let result = run(&self.pipeline, &mut ctx, &self.response_snapshot);
+        self.body_done_indices = ctx.body_done_indices;
+        self.executed_branch_filters = ctx.executed_branch_filters;
+        self.executed_filter_indices = ctx.executed_filter_indices;
+        self.extensions = ctx.extensions;
+        self.filter_metadata = ctx.filter_metadata;
+        self.filter_results = ctx.filter_results;
+        self.filter_state = ctx.filter_state;
+        self.response_body_bytes = ctx.response_body_bytes;
+        self.structured_metadata = ctx.structured_metadata;
+        result
     }
 
     /// Recover caller-owned extensions, dropping executor-owned mechanisms.
