@@ -19,6 +19,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Cluster TLS material can hot-reload: `tls.hot_reload: true` on a
+  `load_balancer` cluster re-reads its `client_cert` and `ca` files when they
+  change on disk and atomically swaps them in, so new upstream connections
+  present and verify with the rotated material without a restart or a
+  pipeline rebuild. The knob is opt-in, requires the `config-reload` build
+  feature and at least one of `tls.client_cert` or `tls.ca`, and reuses a
+  refcounted per-path-set watcher across config reloads. TLS and HTTPS health
+  probes rebuild their connector when the material rotates, so probes never
+  keep presenting an expired identity after the data path has rotated.
+  Existing connections keep their negotiated TLS, matching listener reload
+  semantics. See `docs/operating/tls.md`.
+
 - With `chain-binding`, participating HTTP filters can bind a named or
   inline `outbound_chain` per instance. CloudEvents delivery supports the
   common binding and reads streamed delivery responses to completion. Changes
@@ -74,26 +86,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Core policy-enforcement guide with PPE use cases, integration conditions,
   and links from onboarding, architecture, and security documentation.
-- Experimental `bandwidth` filter-library support for independent upload
-  and download budgets, per downstream connection or source IP, with burst
-  allowances, bounded tracking, and cancellable prefix reservations. Optional
-  `ipv6_prefix_len` groups IPv6 clients by a configured network prefix.
-
 - Expose compact JSON sizing and capped serialization utilities in
   `praxis_filter::json_size` for built-in and external filters.
 - Add cluster-staged callouts behind the experimental `chain-binding` feature
   (#1557). A chain-binding filter resolves a top-level cluster at config load
   with `ChainBindingContext::cluster` and stages it per call with
   `StagedCluster`; the executor picks the endpoint with the cluster's
-  strategy, health, and slow start, pins `ctx.cluster` and `ctx.upstream`,
-  honours the cluster's `retry_policy`, and reports each attempt to passive
-  health. `credential_injection` now applies inside such callouts' outbound
-  chains.
-- Pin a cluster-staged callout to one endpoint behind the experimental
-  `chain-binding` feature (#1645). `StagedCluster::with_endpoint` dials the
-  named endpoint instead of the cluster's strategy, even when unhealthy, and
-  retries on it; the callout fails when the endpoint left the cluster.
-  `DialedEndpoint` reports which endpoint a callout dialed.
+  strategy, health, and slow start, and pins `ctx.cluster` and
+  `ctx.upstream`. `credential_injection` now applies inside such callouts'
+  outbound chains.
 
 - Policy request metadata now carries the exported root HTTP request span's
   trace ID when the `otel` feature is compiled in and an exporter is
@@ -125,41 +126,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   are rejected at startup. Unrepresentable clock values leave the timestamp unset.
 
 
-- Experimental `runtime.overload_actions` (requires
-  `runtime.overload_gauges` and the `overload-actions` Cargo feature)
-  requests allocator purging under memory pressure when a callback is registered,
-  disables HTTP/1
-  keep-alive above 50% pressure with recovery at 40%, and fails
-  `/ready` after sustained saturation. It now includes validated per-resource
-  bands, server-scoped transport admission, connect/header timeout scaling,
-  and idle pool aging, with
-  `praxis_overload_action` exposing the applied policy.
-  The Unix binary registers its jemalloc callback automatically; embedded hosts
-  must register an allocator callback themselves.
-  `runtime.overload_purge: false` disables explicit allocator purging while
-  retaining the other overload actions; changing it requires a restart.
-
-- `praxis_filter_active{filter}` reports running or awaiting HTTP and TCP filter
-  hooks, including branch request hooks. `praxis_body_buffer_bytes` reports
-  retained body payload through buffer freezing and shared body ownership.
-  Both metrics are independent of overload protection.
-
 ### Changed
-
-- **Breaking:** `metrics.labels` takes one `true`/`false` setting per
-  dimension instead of the `disabled` list. The list could only remove a
-  dimension, so the new off-by-default `status_code` would have needed a
-  second, opposite list; one setting per dimension adds it without adding
-  a config surface. Omitted dimensions keep their defaults. A config using
-  `disabled` is rejected at startup with a message naming its replacement;
-  configs that never set `metrics.labels` are unaffected. Migrate
-  `disabled: [route, endpoint]` to `route: false` and `endpoint: false`.
-  A dimension set more than once is rejected rather than resolved to the
-  last value, matching how every other config struct treats a repeated
-  field.
-
-- Document proposed application protocol identifiers for routed Embeddings,
-  Decisions, and System One APIs, using a shared vLLM upstream address.
 
 - Update the policy engine from PPE 0.6.0 to 0.7.0, including Limitador
   0.14.1. This removes `heapless` and its nine temporary RustSec advisory
@@ -278,9 +245,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Streaming callouts release their admission slot within the stream deadline
-  even when returning the connection to the pool stalls after EOF.
-
 - Deprecation warnings describe settings in the candidate configuration without
   implying that the configuration is already active.
 - Validate the final WebSocket handshake after response filters and reject
@@ -297,39 +261,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Return gRPC `DEADLINE_EXCEEDED` when Pingora's rounded upstream timeout fires just before the call's exact deadline, while preserving earlier transport timeouts.
 - Strip reserved and hop-by-hop headers from preformatted gRPC rejections while retaining safe gRPC fields, and frame empty HTTP/1 responses with one correct zero length even when filters supply stale or conflicting lengths.
 - Preserve final body-filter bytes with forwarded trailers on Hyper; abort Pingora delivery when both outputs cannot be represented or EOF filtering fails, while retaining ordinary trailers and deliberate conversion.
-
-- Record Hyper subrequest forwarding at dispatch rather than header staging,
-  while preserving Pingora's header-write evidence during upload admission.
-
-- Scale bounded zero-burst callout prefixes with the byte rate to amortize
-  timer resolution, and preserve available upstream rejections after paced upload failures.
-- Upgrade `url` to 2.5.9 to prevent stack overflow when deriving origins from
-  nested `blob:` URLs (RUSTSEC-2026-0592).
-- Check every logical subrequest output against its size limit before pacing,
-  including output following empty emissions or consuming callbacks.
-
-- Bound buffered IRR emissions retained across steps by the overall request
-  deadline rather than the timeout of their completed producing step.
-
-- Pace chunks emitted by buffered IRR steps using their originating download
-  budgets, including selected abnormal terminal output.
-
-- Preserve bandwidth accounting for successful body-consuming transforms,
-  reject ordinary IRR output above its ceiling before pacing, and allow
-  independent writers to use burst allowance not held by pending writes.
-
-- Keep transformed bandwidth charges as unreserved plans until each bounded
-  portion is admitted, preventing oversized shared debt when another writer
-  reserves concurrently.
-
-- Pace strongly shrinking bodies without oversized admission stalls, isolate
-  nested-body bandwidth attachments, and check completion output limits before
-  pacing. Completion output within an available burst survives a step timeout.
-- Preserve bandwidth charges across body transformations and release streaming
-  completion output in refundable, bounded prefixes. HTTP `per_connection`
-  library hosts must supply a stable identity and a live `ConnectionAlive` watch.
-- Resolve the pinned Pingora upload APIs for external source consumers without
-  requiring their workspaces to inherit dependency patches.
 - Keep requests streaming when any repeated Accept field contains text/event-stream.
 - Correct the multi-listener body example description to match its field extraction and routing behavior.
 - Clarify request ID handling, rewrite scope, and routing order in the logging and transformation examples.
@@ -413,10 +344,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and `ring_hash` instead of silently hashing by request path.
 - **Breaking:** Reject HTTP-only downstream read and keepalive timeouts on TCP
   listeners instead of silently ignoring them.
-- Config watcher shutdown releases the live overload controller even when a
-  downstream reload validator or file-permission check stalls; completed late
-  builds cannot publish.
-  Reloads now warn when changing the restart-only `runtime.overload_purge` flag.
 
 - **Breaking:** statically buffered request pipelines now reject a finite
   `body_limits.max_request_bytes` above `body_limits.max_buffer_bytes` at
@@ -434,15 +361,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
-- With the `spiffe` feature, a certificate is rejected when its subject
-  alternative name holds a name the parser cannot read, such as a URI that is
-  not UTF-8. Such a name went uncounted, so a certificate with a valid SPIFFE
-  URI and a second, unreadable URI passed the one-URI rule of the X509-SVID
-  standard.
-- With the `spiffe` feature, an intermediate whose `keyUsage` is present
-  without `keyCertSign` no longer issues peer certificates on a
-  `require_named` listener or a pinned upstream. rustls-webpki ignores
-  `keyUsage` when it validates a path.
 - Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
 - Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
 - Count pending TCP TLS handshakes against global and listener-group connection
@@ -614,7 +532,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `forward_proxy` block, removes a listener that has one, or changes
   `insecure_options.allow_private_upstreams` while a bound listener has
   an enabled block, is rejected. The CONNECT runtime is a follow-up
-  change; the block is inert until it lands.
+ change; the block is inert until it lands.
 - An experimental network backend behind the `hyper` feature, off by
   default: the proxy data path, TCP forwarder, admin surface and sub-request
   client on hyper 1.x. See `docs/architecture/hyper-backend.md`.
