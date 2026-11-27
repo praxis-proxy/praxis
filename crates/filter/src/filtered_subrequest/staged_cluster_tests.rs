@@ -549,9 +549,14 @@ async fn staged_cluster_releases_before_completion_output_is_drained() {
         panic!("the chain selected streaming");
     };
     assert_eq!(target.active_requests(), 1, "the open upstream holds admission");
+    let mut upstream = Vec::new();
+    while upstream.len() < b"ok".len() {
+        let chunk = body.next_chunk().await.unwrap().expect("upstream payload must arrive");
+        upstream.extend_from_slice(&chunk);
+    }
     assert_eq!(
-        body.next_chunk().await.unwrap().unwrap(),
-        bytes::Bytes::from_static(b"ok")
+        upstream, b"ok",
+        "the backend payload arrives before local terminal output"
     );
     assert_eq!(
         body.next_chunk().await.unwrap().unwrap(),
