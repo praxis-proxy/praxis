@@ -374,18 +374,18 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
     let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
     let driver = tokio::spawn(async move { drop(connection.await) });
     let request = http::Request::get("/").header("host", "localhost").body(()).unwrap();
+    // Start before dispatch so even a slow response cannot make this wait
+    // overlap the five-second callout deadline.
+    let cutoff = Instant::now() + Duration::from_secs(4);
     let (response, mut send_stream) = client.send_request(request, true).unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(5), response)
-        .await
-        .unwrap()
-        .unwrap();
+    let response = tokio::time::timeout_at(cutoff.into(), response).await.unwrap().unwrap();
     assert_eq!(
         response.status(),
         200,
         "the callout's upstream status is already committed"
     );
     let mut body = response.into_body();
-    let prefix_bytes = tokio::time::timeout(Duration::from_secs(2), async {
+    let prefix_bytes = tokio::time::timeout_at(cutoff.into(), async {
         let mut received = 0_usize;
         while received < 8 {
             let data = body.data().await.expect("prefix has not arrived").unwrap();
@@ -400,14 +400,16 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
     send_stream.send_reset(h2::Reason::CANCEL);
     let raw_event = tokio::task::spawn_blocking(move || {
         let event = receiver
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(cutoff.saturating_duration_since(Instant::now()))
             .expect("reset must complete the callout before its transport deadline");
+        assert!(Instant::now() < cutoff, "completion must precede the callout deadline");
         assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
         event
     })
     .await
     .unwrap();
     driver.abort();
+    let _driver_result = driver.await;
     let event: serde_json::Value = serde_json::from_slice(&raw_event).unwrap();
     assert_eq!(event["data"]["cluster"], "weather-mcp");
     assert_eq!(event["data"]["status"], 200);
