@@ -385,12 +385,17 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
         "the callout's upstream status is already committed"
     );
     let mut body = response.into_body();
-    let first = tokio::time::timeout(Duration::from_secs(2), body.data()).await.unwrap();
-    assert_eq!(
-        first.unwrap().unwrap().len(),
-        8,
-        "the client consumed the paused prefix"
-    );
+    let prefix_bytes = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut received = 0_usize;
+        while received < 8 {
+            let data = body.data().await.expect("prefix has not arrived").unwrap();
+            received = received.saturating_add(data.len());
+        }
+        received
+    })
+    .await
+    .expect("the paused prefix must reach the client");
+    assert_eq!(prefix_bytes, 8, "the client consumed the paused prefix");
     assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
     send_stream.send_reset(h2::Reason::CANCEL);
     let raw_event = tokio::task::spawn_blocking(move || {
