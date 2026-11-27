@@ -150,7 +150,11 @@ impl HttpFilter for CompletionProbe {
             .remove_filter_state::<String>()
             .expect("completion retains per-invocation state");
         if path == "/callout" {
-            assert_eq!(ctx.cluster_name(), Some("weather-mcp"));
+            assert_eq!(
+                ctx.cluster_name(),
+                Some("weather-mcp"),
+                "completion retains the staged cluster"
+            );
         }
         self.0.send((path, status)).unwrap();
     }
