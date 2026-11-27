@@ -247,6 +247,7 @@ impl FilterPipeline {
         // Head and pre-read body results belong to their producer's filter ID.
         // Preserve type-keyed direct seeds only where no staged owner exists.
         let (mut staged_results, mut pre_read_results) = take_pre_request_results(ctx);
+        let track_started = self.has_request_completion_observer && super::CompletionResponseHooks::tracks_started(ctx);
         let mut idx = 0;
         while idx < self.filters.len() {
             if let Some(held) = held.take_if(|held| held.index <= idx) {
@@ -285,6 +286,9 @@ impl FilterPipeline {
             }
             if let Some(rejection) = super::upgrade::select_filter_requirements(ctx, pf) {
                 return Ok(FilterAction::Reject(rejection));
+            }
+            if track_started && http_filter.observes_request_completion() {
+                ctx.executed_filter_indices[idx] = true;
             }
             ctx.current_filter_id = Some(pf.filter_id);
             let outcome =

@@ -653,6 +653,10 @@ impl FilteredSubrequestExecutor {
     /// A genuine upstream `502` is delivered as
     /// [`CalloutOutcome::Response`] — overflow is never inferred from status.
     ///
+    /// A classified overflow returns no HTTP response, so its completion
+    /// status is zero. A stream that overflows after opening retains the
+    /// status returned with its headers.
+    ///
     /// # Errors
     ///
     /// Returns [`FilterError`] under the same conditions as [`run`](Self::run),
@@ -823,7 +827,7 @@ impl FilteredSubrequestExecutor {
         enter_nested_upstream_scope(&mut extensions, inherits_binding);
         if inherits_binding && pipeline.has_request_completion_observer() {
             return Err(FilteredSubrequestError::new(
-                "filtered_subrequest: request-completion observers require a listener request"
+                "filtered_subrequest: request-completion observers are unsupported in iterative steps"
                     .to_owned()
                     .into(),
                 extensions,
@@ -1706,6 +1710,7 @@ impl FilteredSubrequestExecutor {
             uri: filter_ctx.request.uri.clone(),
             headers: filter_ctx.request.headers.clone(),
         };
+        let completion = filter_ctx.take_completion();
         let mut continuation = FilteredSubrequestContinuation::capture(
             Arc::clone(pipeline),
             request_snapshot,
@@ -1714,10 +1719,7 @@ impl FilteredSubrequestExecutor {
             completed,
             step_deadline,
         );
-        continuation.completion = filter_ctx.take_completion().map(|mut completion| {
-            completion.detach_response_hooks(&mut continuation.extensions);
-            completion
-        });
+        continuation.completion = completion;
         #[cfg(feature = "chain-binding")]
         {
             continuation.stream_health = stream_health;

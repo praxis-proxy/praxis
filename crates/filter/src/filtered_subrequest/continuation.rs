@@ -17,7 +17,10 @@ use std::{
 
 use bytes::Bytes;
 
-use super::{context::CalloutCompletion, restore_parent_upstream_scope};
+use super::{
+    context::{CalloutCompletion, CompletionContext},
+    restore_parent_upstream_scope,
+};
 use crate::{
     FilterPipeline, StreamTermination,
     context::{PendingStreamChunks, StreamDeadlineCap, StreamReadTimeoutCap},
@@ -148,12 +151,21 @@ impl FilteredSubrequestContinuation {
     ///
     /// Keep the response snapshot separate from the context so callbacks can
     /// use response evidence without exposing headers to completion observers.
+    pub(super) fn with_response_context<T>(
+        &mut self,
+        run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
+    ) -> T {
+        self.with_retained_context(None, run)
+    }
+
+    /// Rebuild the context with optional resources retained for completion.
     #[expect(
         clippy::too_many_lines,
         reason = "the response context borrows snapshots and moves the retained state in and out"
     )]
-    pub(super) fn with_response_context<T>(
+    fn with_retained_context<T>(
         &mut self,
+        completion: Option<&CompletionContext>,
         run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
     ) -> T {
         let mut ctx = crate::filter::HttpFilterContext {
@@ -162,7 +174,7 @@ impl FilteredSubrequestContinuation {
             body_done_indices: std::mem::take(&mut self.body_done_indices),
             branch_iterations: HashMap::new(),
             client_addr: self.client_addr,
-            cluster: None,
+            cluster: completion.and_then(|snapshot| snapshot.cluster.clone()),
             current_filter_id: None,
             downstream_tls: self.downstream_tls,
             extensions: std::mem::take(&mut self.extensions),
@@ -203,8 +215,12 @@ impl FilteredSubrequestContinuation {
             pinned_endpoint_address: None,
             session_stores: self.pipeline.session_stores(),
             structured_metadata: std::mem::take(&mut self.structured_metadata),
-            subrequest_client: self.pipeline.subrequest_client(),
-            subrequest_response_mode: crate::context::SubRequestResponseMode::Streaming,
+            subrequest_client: completion
+                .and_then(|snapshot| snapshot.client.as_ref())
+                .or_else(|| self.pipeline.subrequest_client()),
+            subrequest_response_mode: completion.map_or(crate::SubRequestResponseMode::Streaming, |snapshot| {
+                snapshot.response_mode
+            }),
             time_source: self.pipeline.time_source(),
             upstream: None,
         };
@@ -224,8 +240,11 @@ impl FilteredSubrequestContinuation {
 
     /// Settle the logical callout while the continuation still owns its state.
     pub(super) fn finish_request_completion(&mut self) {
-        if let Some(completion) = self.completion.take() {
-            self.with_response_context(|pipeline, ctx, _| completion.emit_from_continuation(pipeline, ctx));
+        if let Some(mut completion) = self.completion.take() {
+            let context = completion.context.take();
+            self.with_retained_context(context.as_ref(), |pipeline, ctx, _| {
+                completion.emit_from_continuation(pipeline, ctx);
+            });
             self.filter_state.clear();
         }
     }

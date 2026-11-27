@@ -52,7 +52,7 @@ pub(super) async fn stream(mut flight: Flight, terminal: StreamingTerminalRespon
     } = terminal;
     match Box::pin(prepare(&mut flight, source.as_mut(), status, headers)).await {
         Prepared::Reply(reply) => {
-            source.cancel().await;
+            source.cancel_with_extensions(&mut flight.ctx.extensions).await;
             flight.reply(reply).await
         },
         Prepared::Bodyless(response) => bodyless(flight, source.as_mut(), response).await,
@@ -211,7 +211,7 @@ async fn pump(
             Step::Next => {},
             Step::Done => break,
             Step::Cancel => {
-                source.cancel().await;
+                source.cancel_with_extensions(&mut flight.ctx.extensions).await;
                 if flight.error.is_none() {
                     relay.flushed().await;
                 }

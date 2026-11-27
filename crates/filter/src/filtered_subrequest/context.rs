@@ -5,10 +5,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use crate::{
-    FilterPipeline, HttpFilterContext, SubRequestResponseMode, extensions::RequestExtensions,
-    pipeline::CompletionResponseHooks,
-};
+use crate::{FilterPipeline, HttpFilterContext, SubRequestResponseMode, pipeline::CompletionResponseHooks};
 
 /// Runtime resources inherited from the pipeline that owns the executor.
 ///
@@ -48,15 +45,29 @@ pub(super) struct SubrequestRuntimeResources<'a> {
     pub(super) time_source: &'a dyn praxis_core::time::TimeSource,
 }
 
+/// The live callout resources needed by a deferred completion hook.
+pub(super) struct CompletionContext {
+    /// The selected cluster, when the callout targeted one.
+    pub(super) cluster: Option<Arc<str>>,
+    /// The executor's client, which the child pipeline may not carry.
+    pub(super) client: Option<praxis_core::subrequest::SubRequestClient>,
+    /// The response mode selected for the callout.
+    pub(super) response_mode: SubRequestResponseMode,
+}
+
 /// Owns response-hook evidence for one outbound exchange.
 pub(super) struct CalloutCompletion {
     /// Decisions belonging to the caller's pipeline, restored after dispatch.
     parent_hooks: Option<CompletionResponseHooks>,
     /// Final child decisions retained across streaming extension exchanges.
     child_hooks: Option<CompletionResponseHooks>,
+    /// Resources from the live context, captured when a response is opened.
+    pub(super) context: Option<CompletionContext>,
     /// Runtime available when the exchange started. The body can be dropped
     /// by a thread with no current Tokio runtime.
     runtime: Option<tokio::runtime::Handle>,
+    /// Link completion to the request even if another thread drops the body.
+    span: tracing::Span,
     /// Status returned to the caller, or zero before a response is handed over.
     pub(super) status: u16,
 }
@@ -66,16 +77,14 @@ impl CalloutCompletion {
     fn emit(self, pipeline: &FilterPipeline, ctx: &mut HttpFilterContext<'_>) {
         ctx.response_header = None;
         let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
-        pipeline.emit_request_completion(ctx, self.status);
+        if !std::thread::panicking() {
+            let _span = self.span.enter();
+            pipeline.emit_request_completion(ctx, self.status);
+        }
         ctx.extensions.remove::<CompletionResponseHooks>();
         if let Some(hooks) = self.parent_hooks {
             ctx.extensions.insert(hooks);
         }
-    }
-
-    /// Keep child evidence with the continuation when the body swaps extensions.
-    pub(super) fn detach_response_hooks(&mut self, extensions: &mut RequestExtensions) {
-        self.child_hooks = extensions.remove::<CompletionResponseHooks>();
     }
 
     /// Dispatch using the child response evidence, preserving any listener evidence.
@@ -126,12 +135,15 @@ impl<'a> ScopedSubrequestContext<'a> {
     pub(super) fn arm_completion(&mut self, pipeline: &'a FilterPipeline) {
         if pipeline.has_request_completion_observer() {
             let parent_hooks = self.ctx.extensions.remove::<CompletionResponseHooks>();
+            self.ctx.extensions.insert(CompletionResponseHooks::callout());
             self.completion = Some((
                 pipeline,
                 CalloutCompletion {
                     parent_hooks,
                     child_hooks: None,
+                    context: None,
                     runtime: tokio::runtime::Handle::try_current().ok(),
+                    span: tracing::Span::current(),
                     status: 0,
                 },
             ));
@@ -140,7 +152,18 @@ impl<'a> ScopedSubrequestContext<'a> {
 
     /// Transfer completion ownership to the response continuation.
     pub(super) fn take_completion(&mut self) -> Option<CalloutCompletion> {
-        self.completion.take().map(|(_, completion)| completion)
+        self.completion.take().map(|(_, mut completion)| {
+            completion.child_hooks = self.ctx.extensions.remove::<CompletionResponseHooks>();
+            if let Some(hooks) = completion.parent_hooks.take() {
+                self.ctx.extensions.insert(hooks);
+            }
+            completion.context = Some(CompletionContext {
+                cluster: self.ctx.cluster.clone(),
+                client: self.ctx.subrequest_client.cloned(),
+                response_mode: self.ctx.subrequest_response_mode,
+            });
+            completion
+        })
     }
 
     /// Settle an exchange that ended without a caller-visible response.
@@ -184,7 +207,7 @@ pub(super) fn build_sub_filter_context<'a>(
         cluster: None,
         current_filter_id: None,
         downstream_tls: runtime.downstream_tls,
-        extensions: RequestExtensions::default(),
+        extensions: crate::RequestExtensions::default(),
         executed_branch_filters: Vec::new(),
         executed_filter_indices: Vec::new(),
         extra_request_headers: Vec::new(),

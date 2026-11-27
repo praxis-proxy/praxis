@@ -149,6 +149,9 @@ impl HttpFilter for CompletionProbe {
         let path = ctx
             .remove_filter_state::<String>()
             .expect("completion retains per-invocation state");
+        if path == "/callout" {
+            assert_eq!(ctx.cluster_name(), Some("weather-mcp"));
+        }
         self.0.send((path, status)).unwrap();
     }
 }
@@ -261,7 +264,7 @@ fn cluster_callout_and_listener_complete_their_own_filters() {
     let listener = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(child, ("/callout".to_owned(), 202));
     assert_eq!(listener, ("/".to_owned(), 202));
-    assert!(receiver.try_recv().is_err());
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
 #[test]

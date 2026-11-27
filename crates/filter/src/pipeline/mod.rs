@@ -215,22 +215,40 @@ pub struct FilterPipeline {
 
 /// Final response-hook decisions for request-completion observers.
 #[derive(Default)]
-pub(crate) struct CompletionResponseHooks(Vec<Option<bool>>);
+pub(crate) struct CompletionResponseHooks {
+    /// Final response eligibility by invocation ID.
+    decisions: Vec<Option<bool>>,
+    /// A callout can end while its request hook is still in flight.
+    track_started: bool,
+}
 
 impl CompletionResponseHooks {
+    /// Begin isolated tracking for a callout that has completion observers.
+    pub(crate) fn callout() -> Self {
+        Self {
+            track_started: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the request phase should record an observer before awaiting it.
+    fn tracks_started(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions.get::<Self>().is_some_and(|hooks| hooks.track_started)
+    }
+
     /// Record whether one final response hook was eligible.
     fn mark(&mut self, filter_id: usize, eligible: bool) {
-        if self.0.len() <= filter_id {
-            self.0.resize(filter_id.saturating_add(1), None);
+        if self.decisions.len() <= filter_id {
+            self.decisions.resize(filter_id.saturating_add(1), None);
         }
-        if let Some(decision) = self.0.get_mut(filter_id) {
+        if let Some(decision) = self.decisions.get_mut(filter_id) {
             *decision = Some(eligible);
         }
     }
 
     /// The final response decision, or none if no final hook reached it.
     fn decision(&self, filter_id: usize) -> Option<bool> {
-        self.0.get(filter_id).copied().flatten()
+        self.decisions.get(filter_id).copied().flatten()
     }
 }
 

@@ -253,7 +253,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
     let mut resp = match prepare_terminal_response(pipeline, ctx, status, headers).await {
         Ok(resp) => resp,
         Err(rejection) => {
-            streaming_body.cancel().await;
+            streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
             send_rejection_for(session, rejection, ctx).await;
             return;
         },
@@ -263,7 +263,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
     if matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) {
         error!("streaming terminal response is incompatible with StreamBuffer response mode");
         streaming_body.swap_extensions(&mut ctx.extensions);
-        streaming_body.cancel().await;
+        streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
         send_rejection_for(session, Rejection::status(500), ctx).await;
         return;
     }
@@ -282,7 +282,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
     prepare_streaming_headers(&mut resp, false, false, http_version);
     let Some(mut header) = build_streaming_terminal_header(&resp) else {
         streaming_body.swap_extensions(&mut ctx.extensions);
-        streaming_body.cancel().await;
+        streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
         send_rejection_for(session, Rejection::status(500), ctx).await;
         return;
     };
@@ -291,7 +291,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
     if let Err(e) = session.write_response_header(Box::new(header), false).await {
         debug!(error = %e, "failed to write streaming terminal response header");
         streaming_body.swap_extensions(&mut ctx.extensions);
-        streaming_body.cancel().await;
+        streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
         session.as_downstream_mut().shutdown().await;
         return;
     }
@@ -312,7 +312,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
         };
         let Some(source_result) = source_result else {
             streaming_body.swap_extensions(&mut ctx.extensions);
-            streaming_body.cancel().await;
+            streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
             session.as_downstream_mut().shutdown().await;
             return;
         };
@@ -323,7 +323,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut body, false).is_err()
                     || streaming_size_limit_exceeded(ctx, pipeline)
                 {
-                    streaming_body.cancel().await;
+                    streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
@@ -331,7 +331,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 if let Err(e) = session.write_response_body(body, false).await {
                     debug!(error = %e, "failed to write streaming terminal response body");
                     streaming_body.swap_extensions(&mut ctx.extensions);
-                    streaming_body.cancel().await;
+                    streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
@@ -341,7 +341,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut completion_body = None;
                 if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut completion_body, true).is_err() {
-                    streaming_body.cancel().await;
+                    streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
@@ -356,7 +356,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
             Err(e) => {
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 warn!(error = %e, "streaming terminal response source failed after commitment");
-                streaming_body.cancel().await;
+                streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                 session.as_downstream_mut().shutdown().await;
                 return;
             },

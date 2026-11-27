@@ -196,6 +196,7 @@ async fn execute_branch_filters(
     ctx: &mut HttpFilterContext<'_>,
 ) -> Result<FilterAction, FilterError> {
     ensure_branch_trace_context(filters, ctx);
+    let track_started = super::CompletionResponseHooks::tracks_started(ctx);
     for pf in filters {
         let AnyFilter::Http(http_filter) = &pf.filter else {
             continue;
@@ -205,6 +206,9 @@ async fn execute_branch_filters(
         }
         if let Some(rejection) = super::upgrade::select_filter_requirements(ctx, pf) {
             return Ok(FilterAction::Reject(rejection));
+        }
+        if track_started && http_filter.observes_request_completion() {
+            record_executed_branch_filter(&mut ctx.executed_branch_filters, pf.filter_id);
         }
         ctx.current_filter_id = Some(pf.filter_id);
         let result = http_filter.on_request(ctx).await;

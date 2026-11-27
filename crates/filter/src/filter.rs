@@ -242,7 +242,9 @@ pub trait HttpFilter: Send + Sync {
     /// [`FilterPipeline::emit_request_completion`]. The completion context has
     /// no response headers, so retain needed values in `on_response`. A zero
     /// status means no response status was written. Implementations must not
-    /// change the client response or block on outbound work.
+    /// change the client response, block on outbound work, or panic. A
+    /// callout can invoke this hook when its future or stream is dropped,
+    /// including on a thread other than the one that ran the request hook.
     ///
     /// [`FilterPipeline::emit_request_completion`]: crate::FilterPipeline::emit_request_completion
     fn on_request_complete(&self, _ctx: &mut HttpFilterContext<'_>, _status: u16) {}

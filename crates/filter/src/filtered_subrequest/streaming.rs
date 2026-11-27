@@ -404,7 +404,13 @@ impl CalloutStreamingBody {
 
     /// Dispatch an observed terminal error while keeping the transport available for cancellation.
     fn finish_request_completion(&mut self) {
-        if let Some(inner) = self.inner.as_mut() {
+        if let Some(inner) = self.inner.as_mut()
+            && inner.continuation.completion.is_some()
+        {
+            // Suppression may still cancel the transport, but it must not run
+            // another body hook after terminal notification released state.
+            inner.continuation.completed = true;
+            self.finished = true;
             inner.continuation.finish_request_completion();
         }
     }
@@ -535,6 +541,21 @@ impl StreamingResponseBody for CalloutStreamingBody {
             self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
         }
         self.finished = true;
+    }
+
+    async fn cancel_with_extensions(&mut self, extensions: &mut RequestExtensions) {
+        if self
+            .inner
+            .as_ref()
+            .is_some_and(|inner| inner.continuation.completion.is_some())
+        {
+            // Lend the extensions for synchronous completion. Give them back
+            // before awaiting transport cancellation, which can itself be dropped.
+            self.swap_extensions(extensions);
+            self.finish_request_completion();
+            self.swap_extensions(extensions);
+        }
+        self.cancel().await;
     }
 
     fn swap_extensions(&mut self, extensions: &mut RequestExtensions) {
