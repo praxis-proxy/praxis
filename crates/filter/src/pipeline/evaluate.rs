@@ -379,16 +379,10 @@ mod tests {
             let mut task = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(future.as_mut().poll(&mut task).is_pending());
             assert!(
-                handle
-                    .render()
-                    .contains("praxis_filter_active{filter=\"suspended_branch\"} 1")
+                (crate::test_utils::filter_activity_sample(&handle, "suspended_branch") - 1.0).abs() < f64::EPSILON
             );
             drop(future);
-            assert!(
-                handle
-                    .render()
-                    .contains("praxis_filter_active{filter=\"suspended_branch\"} 0")
-            );
+            assert!(crate::test_utils::filter_activity_sample(&handle, "suspended_branch").abs() < f64::EPSILON);
         });
     }
 

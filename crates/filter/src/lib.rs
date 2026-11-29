@@ -310,6 +310,19 @@ pub(crate) mod test_utils {
         })
     }
 
+    /// Parse the complete activity sample, rejecting numeric-prefix matches.
+    #[cfg(test)]
+    pub(crate) fn filter_activity_sample(handle: &metrics_exporter_prometheus::PrometheusHandle, filter: &str) -> f64 {
+        let prefix = format!("praxis_filter_active{{filter=\"{filter}\"}} ");
+        handle
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .expect("the hook must register its activity gauge")
+            .parse()
+            .expect("activity gauge values must be numeric")
+    }
+
     /// Renders the current Prometheus metrics output as a string.
     #[cfg(test)]
     pub(crate) fn render_metrics() -> String {

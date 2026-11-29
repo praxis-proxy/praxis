@@ -110,6 +110,8 @@ impl Drop for BodyBuffer {
 }
 
 /// Frozen body owner; the gauge remains live until the final Bytes clone drops.
+/// `Bytes::from_owner` adds one owner allocation per nonempty frozen body.
+/// Converting these bytes to `BytesMut` copies the payload instead of reclaiming it.
 struct BufferedBody {
     /// Payload storage retained by the zero-copy Bytes owner.
     bytes: Box<[u8]>,

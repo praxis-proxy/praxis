@@ -1073,6 +1073,7 @@ fn emit_completion_entry(entry: &PipelineFilter, ctx: &mut crate::HttpFilterCont
         }
     }
     let previous_filter_id = ctx.current_filter_id.replace(entry.filter_id);
+    let _activity = crate::metrics::FilterActivity::new(entry.filter.name());
     entry.filter.on_request_complete(ctx, status);
     ctx.current_filter_id = previous_filter_id;
 }

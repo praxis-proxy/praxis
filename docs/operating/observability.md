@@ -160,27 +160,31 @@ denominator on its own.
 ### Filter and Body Resource Metrics
 
 `praxis_filter_active{filter}` counts filter hooks currently running or awaiting
-external work. It covers HTTP request, response, head, body, and trailer hooks,
+external work. It covers HTTP request, response, head, body, trailer and completion hooks,
 branch request hooks, and TCP connect/disconnect hooks. Each guard ends with
 its hook, including cancellation and errors. Labels use registered filter
 types, never request paths or client-supplied values.
 
-Response-body hooks resolve their gauge lazily on the first chunk and retain
-that recorder handle in request extensions. Later chunks reuse the handle;
+Request- and response-body hooks resolve their gauge lazily on the first chunk
+and cache it by pipeline filter ID in request extensions. Later chunks reuse it;
 the active guard still ends after each hook. New requests resolve their own
 handles, so pipeline construction cannot capture an uninstalled recorder.
 
-`praxis_body_buffer_bytes` measures retained payload bytes accumulated by
-`BodyBuffer`. Freezing a buffer transfers its accounting to the `Bytes` owner;
+`praxis_body_buffer_bytes` is an unlabeled, process-wide gauge of retained
+payload bytes accumulated by `BodyBuffer`; it does not attribute bytes to
+listeners, routes or filters. Freezing transfers accounting to the `Bytes` owner;
 the gauge decreases only when the final shared owner drops. Cloning a body
 does not double-count its shared payload. Overflow and abandoned buffers
 release their accounting normally. Capacity, allocator overhead, private
 filter allocations, and transport buffers are outside this gauge.
 
-Both gauges are independent of overload flags and filter duration metrics.
+Both gauges are always instrumented, independently of overload flags and
+`metrics.filter_duration`; there is no separate activity-gauge opt-out. Each
+instrumented hook increments and decrements its activity gauge, including each
+body chunk, even when duration metrics are disabled.
 Correlate them with `praxis_http_active_requests`,
 `praxis_tcp_active_connections`, and the optional
-`praxis_filter_duration_seconds` histogram to investigate retained bodies and
+`praxis_filter_duration_seconds` Prometheus summary to investigate retained bodies and
 filter concurrency. Active hooks include I/O waits and do not measure CPU time.
 
 ### Overload and Process Metrics
@@ -329,7 +333,7 @@ response body is interrupted to reclaim idle capacity.
 
 Correlate pressure with `praxis_http_active_requests{listener}` and
 `praxis_tcp_active_connections{listener}` for in-flight work. The existing
-opt-in `praxis_filter_duration_seconds` histogram shows which filter consumes
+opt-in `praxis_filter_duration_seconds` summary shows which filter consumes
 time. Labels use registered filter types and configured listeners, never
 request paths or arbitrary client values.
 

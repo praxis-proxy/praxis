@@ -21,6 +21,7 @@ use crate::{
     any_filter::AnyFilter,
     pipeline::{filter::PipelineFilter, http_utils::run_request_head_filter},
     tcp_filter::{TcpFilter, TcpFilterContext},
+    test_utils::filter_activity_sample,
 };
 
 #[test]
@@ -36,10 +37,20 @@ fn request_body_activity_reuses_handles_within_each_request_and_recorder() {
 /// Reuse one pipeline across requests without reusing their recorder handles.
 fn assert_body_activity_uses_request_recorders(request_body: bool) {
     let recorders = [recorder(), recorder()];
-    let pipeline = make_pipeline(vec![Box::new(HookProbe {
-        filter: "body_activity_probe",
-        handle: recorders[0].1.clone(),
-    })]);
+    let labels = ["body_activity_probe", "other_body_activity_probe"];
+    let mut pipeline = make_pipeline(
+        labels
+            .iter()
+            .map(|filter| -> Box<dyn HttpFilter> {
+                Box::new(HookProbe {
+                    filter,
+                    handle: recorders[0].1.clone(),
+                })
+            })
+            .collect(),
+    );
+    // Branch filters can leave gaps between main-pipeline invocation IDs.
+    pipeline.filters.get_mut(1).unwrap().filter_id = 3;
     for (recorder, handle) in &recorders {
         let request = crate::test_utils::make_request(Method::GET, "/");
         let mut ctx = crate::test_utils::make_filter_context(&request);
@@ -52,17 +63,21 @@ fn assert_body_activity_uses_request_recorders(request_body: bool) {
                 } else {
                     drop(pipeline.execute_http_response_body(&mut ctx, &mut body, false).unwrap());
                 }
-                assert!(sample(handle, "body_activity_probe").abs() < f64::EPSILON);
+                for label in labels {
+                    assert!(filter_activity_sample(handle, label).abs() < f64::EPSILON);
+                }
             }
         });
         assert_eq!(
             recorder.registrations.load(Ordering::Relaxed),
-            1,
-            "both chunks must reuse one handle from this request's recorder"
+            2,
+            "each filter ID must reuse its handle across chunks from this request's recorder"
         );
     }
     for (_, handle) in &recorders {
-        assert!(sample(handle, "body_activity_probe").abs() < f64::EPSILON);
+        for label in labels {
+            assert!(filter_activity_sample(handle, label).abs() < f64::EPSILON);
+        }
     }
 }
 
@@ -81,7 +96,7 @@ fn request_head_activity_is_visible_inside_the_hook_and_cleared_afterward() {
                 .unwrap()
                 .is_none()
         );
-        assert!(sample(&handle, probe.filter).abs() < f64::EPSILON);
+        assert!(filter_activity_sample(&handle, probe.filter).abs() < f64::EPSILON);
     });
 }
 
@@ -103,7 +118,24 @@ fn response_trailer_activity_is_visible_inside_the_hook_and_cleared_afterward() 
                 .unwrap()
                 .is_none()
         );
-        assert!(sample(&handle, "trailer_activity_probe").abs() < f64::EPSILON);
+        assert!(filter_activity_sample(&handle, "trailer_activity_probe").abs() < f64::EPSILON);
+    });
+}
+
+#[test]
+fn completion_activity_is_visible_inside_the_hook_and_cleared_afterward() {
+    let (recorder, handle) = recorder();
+    let mut pipeline = make_pipeline(vec![Box::new(HookProbe {
+        filter: "completion_activity_probe",
+        handle: handle.clone(),
+    })]);
+    pipeline.has_request_completion_observer = true;
+    let request = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    metrics::with_local_recorder(&recorder, || {
+        drop(run_ready(pipeline.execute_http_request(&mut ctx)).unwrap());
+        pipeline.emit_request_completion(&mut ctx, 200);
+        assert!(filter_activity_sample(&handle, "completion_activity_probe").abs() < f64::EPSILON);
     });
 }
 
@@ -116,7 +148,7 @@ fn tcp_connect_activity_is_visible_inside_the_hook_and_cleared_afterward() {
     });
     metrics::with_local_recorder(&recorder, || {
         drop(run_ready(pipeline.execute_tcp_connect(&mut tcp_context())).unwrap());
-        assert!(sample(&handle, "connect_activity_probe").abs() < f64::EPSILON);
+        assert!(filter_activity_sample(&handle, "connect_activity_probe").abs() < f64::EPSILON);
     });
 }
 
@@ -129,7 +161,7 @@ fn tcp_disconnect_activity_is_visible_inside_the_hook_and_cleared_afterward() {
     });
     metrics::with_local_recorder(&recorder, || {
         run_ready(pipeline.execute_tcp_disconnect(&mut tcp_context())).unwrap();
-        assert!(sample(&handle, "disconnect_activity_probe").abs() < f64::EPSILON);
+        assert!(filter_activity_sample(&handle, "disconnect_activity_probe").abs() < f64::EPSILON);
     });
 }
 
@@ -149,13 +181,13 @@ impl HookProbe {
     /// Body hooks inspect the recorder owned by the current request.
     fn assert_body_active(&self, ctx: &HttpFilterContext<'_>) {
         let handle = ctx.extensions.get::<PrometheusHandle>().unwrap();
-        assert!((sample(handle, self.filter) - 1.0).abs() < f64::EPSILON);
+        assert!((filter_activity_sample(handle, self.filter) - 1.0).abs() < f64::EPSILON);
     }
 
     /// Require exactly one active invocation while this hook executes.
     fn assert_active(&self) {
         assert!(
-            (sample(&self.handle, self.filter) - 1.0).abs() < f64::EPSILON,
+            (filter_activity_sample(&self.handle, self.filter) - 1.0).abs() < f64::EPSILON,
             "{} must be active inside its hook",
             self.filter
         );
@@ -216,6 +248,14 @@ impl HttpFilter for HookProbe {
 
     fn response_trailer_access(&self) -> bool {
         true
+    }
+
+    fn observes_request_completion(&self) -> bool {
+        true
+    }
+
+    fn on_request_complete(&self, _ctx: &mut HttpFilterContext<'_>, _status: u16) {
+        self.assert_active();
     }
 }
 
@@ -284,18 +324,6 @@ fn recorder() -> (CountingRecorder, PrometheusHandle) {
         },
         handle,
     )
-}
-
-/// Parse exactly the requested activity series rather than matching a prefix value.
-fn sample(handle: &PrometheusHandle, filter: &str) -> f64 {
-    let prefix = format!("praxis_filter_active{{filter=\"{filter}\"}} ");
-    handle
-        .render()
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .expect("the hook must register its activity gauge")
-        .parse()
-        .expect("activity gauge values must be numeric")
 }
 
 /// Poll hooks that intentionally complete synchronously without a runtime.
