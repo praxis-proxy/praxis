@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- An opt-in `status_code` label on `praxis_http_requests_total`, enabled
+  with `metrics.labels.status_code: true`. It separates an auth
+  rejection from a rate limit, which `status_class` reports as one `4xx`
+  series. Codes outside the allowlist the proxy's own filters return
+  collapse to their class, so the dimension stays at about seventeen
+  values, and `status_class` is unchanged. Off by default, so no existing
+  series move.
+
 - HTTP clusters can declare `input_modalities` for the selected-upstream filters
   that need to check whether a deployment accepts text or images.
 
@@ -70,9 +78,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (#1557). A chain-binding filter resolves a top-level cluster at config load
   with `ChainBindingContext::cluster` and stages it per call with
   `StagedCluster`; the executor picks the endpoint with the cluster's
-  strategy, health, and slow start, and pins `ctx.cluster` and
-  `ctx.upstream`. `credential_injection` now applies inside such callouts'
-  outbound chains.
+  strategy, health, and slow start, pins `ctx.cluster` and `ctx.upstream`,
+  honours the cluster's `retry_policy`, and reports each attempt to passive
+  health. `credential_injection` now applies inside such callouts' outbound
+  chains.
 
 - Policy request metadata now carries the exported root HTTP request span's
   trace ID when the `otel` feature is compiled in and an exporter is
@@ -104,7 +113,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   are rejected at startup. Unrepresentable clock values leave the timestamp unset.
 
 
+- Experimental `runtime.overload_actions` (requires
+  `runtime.overload_gauges` and the `overload-actions` Cargo feature)
+  requests allocator purging under memory pressure when a callback is registered,
+  disables HTTP/1
+  keep-alive above 50% pressure with recovery at 40%, and fails
+  `/ready` after sustained saturation. It now includes validated per-resource
+  bands, server-scoped transport admission, connect/header timeout scaling,
+  and idle pool aging, with
+  `praxis_overload_action` exposing the applied policy.
+  The Unix binary registers its jemalloc callback automatically; embedded hosts
+  must register an allocator callback themselves.
+  `runtime.overload_purge: false` disables explicit allocator purging while
+  retaining the other overload actions; changing it requires a restart.
+
 ### Changed
+
+- **Breaking:** `metrics.labels` takes one `true`/`false` setting per
+  dimension instead of the `disabled` list. The list could only remove a
+  dimension, so the new off-by-default `status_code` would have needed a
+  second, opposite list; one setting per dimension adds it without adding
+  a config surface. Omitted dimensions keep their defaults. A config using
+  `disabled` is rejected at startup with a message naming its replacement;
+  configs that never set `metrics.labels` are unaffected. Migrate
+  `disabled: [route, endpoint]` to `route: false` and `endpoint: false`.
+  A dimension set more than once is rejected rather than resolved to the
+  last value, matching how every other config struct treats a repeated
+  field.
 
 - Document proposed application protocol identifiers for routed Embeddings,
   Decisions, and System One APIs, using a shared vLLM upstream address.
@@ -358,6 +393,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and `ring_hash` instead of silently hashing by request path.
 - **Breaking:** Reject HTTP-only downstream read and keepalive timeouts on TCP
   listeners instead of silently ignoring them.
+- Config watcher shutdown releases the live overload controller even when a
+  downstream reload validator or file-permission check stalls; completed late
+  builds cannot publish.
+  Reloads now warn when changing the restart-only `runtime.overload_purge` flag.
 
 - **Breaking:** statically buffered request pipelines now reject a finite
   `body_limits.max_request_bytes` above `body_limits.max_buffer_bytes` at
@@ -546,7 +585,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `forward_proxy` block, removes a listener that has one, or changes
   `insecure_options.allow_private_upstreams` while a bound listener has
   an enabled block, is rejected. The CONNECT runtime is a follow-up
- change; the block is inert until it lands.
+  change; the block is inert until it lands.
 - An experimental network backend behind the `hyper` feature, off by
   default: the proxy data path, TCP forwarder, admin surface and sub-request
   client on hyper 1.x. See `docs/architecture/hyper-backend.md`.

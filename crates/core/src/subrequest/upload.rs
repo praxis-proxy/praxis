@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::time::Instant;
 
 use super::{
-    SubRequestError,
+    RequestProgress, SubRequestError,
     internals::{classify_timeout, min_timeout, transport_error},
 };
 use crate::egress::Session;
@@ -91,11 +91,20 @@ pub(super) async fn send_controlled<S: Session>(
     control: &Arc<dyn UploadControl>,
     deadline: Instant,
     write_timeout: Option<Duration>,
+    request_progress: Option<&RequestProgress>,
 ) -> Result<(), SubRequestError> {
     while !body.is_empty() {
         let len = prepare(control.as_ref(), body.len(), deadline).await?;
         let prefix = body.split_to(len);
-        send_prefix(session, prefix, control.as_ref(), deadline, write_timeout).await?;
+        send_prefix(
+            session,
+            prefix,
+            control.as_ref(),
+            deadline,
+            write_timeout,
+            request_progress,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -147,6 +156,7 @@ async fn send_prefix<S: Session>(
     control: &dyn UploadControl,
     deadline: Instant,
     write_timeout: Option<Duration>,
+    request_progress: Option<&RequestProgress>,
 ) -> Result<(), SubRequestError> {
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
@@ -171,7 +181,7 @@ async fn send_prefix<S: Session>(
     progress.finish(matches!(result, Ok(Ok(()))));
     result
         .map_err(|_elapsed| classify_timeout(budget, write_timeout, "write"))?
-        .map_err(transport_error)
+        .map_err(|err| transport_error(err, request_progress))
 }
 
 #[cfg(test)]
@@ -217,6 +227,7 @@ mod tests {
     struct PartialSession {
         sent: u64,
         fail: bool,
+        failure: Option<EgressError>,
         headers: HeaderMap,
     }
     impl Session for PartialSession {
@@ -230,6 +241,9 @@ mod tests {
 
         async fn send_request_body(&mut self, chunk: Bytes, _end: bool) -> Result<(), EgressError> {
             self.sent = self.sent.saturating_add(u64::try_from(chunk.len().min(3)).unwrap());
+            if let Some(error) = self.failure.take() {
+                return Err(error);
+            }
             if self.fail {
                 return Err(EgressError::Io("reset after three bytes".into()));
             }
@@ -286,12 +300,45 @@ mod tests {
                 Bytes::from_static(b"abcdefghij"),
                 &control,
                 Instant::now() + Duration::from_secs(1),
-                None
+                None,
+                None,
             )
             .await
             .is_err()
         );
         assert_eq!(*control.sent.lock().unwrap(), vec![3]);
+    }
+
+    /// Retry classification survives a controlled partial write.
+    #[tokio::test]
+    async fn controlled_http2_failure_preserves_progress_and_accepted_bytes() {
+        use super::super::ExchangeFailure;
+
+        for (failure, expected) in [
+            (EgressError::Refused("refused".into()), ExchangeFailure::Refused),
+            (EgressError::Aborted("aborted".into()), ExchangeFailure::Aborted),
+        ] {
+            let control = Arc::new(Control::default());
+            let observer: Arc<dyn UploadControl> = Arc::<Control>::clone(&control);
+            let mut session = PartialSession {
+                failure: Some(failure),
+                ..PartialSession::default()
+            };
+            let witness = RequestProgress::default();
+            let error = send_controlled(
+                &mut session,
+                Bytes::from_static(b"abcdef"),
+                &observer,
+                Instant::now() + Duration::from_secs(1),
+                None,
+                Some(&witness),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, SubRequestError::Io(_)));
+            assert_eq!(witness.exchange_failure(), Some(expected));
+            assert_eq!(*control.sent.lock().unwrap(), vec![3]);
+        }
     }
 
     #[tokio::test]
@@ -305,6 +352,7 @@ mod tests {
                 Bytes::from_static(b"abcdefghij"),
                 &control,
                 Instant::now() + Duration::from_secs(60),
+                None,
                 None,
             ),
         )
@@ -358,6 +406,7 @@ mod tests {
                 &observer,
                 Instant::now() + Duration::from_secs(1),
                 Some(Duration::from_millis(1)),
+                None,
             )
             .await
             .unwrap_err();
@@ -380,6 +429,7 @@ mod tests {
                 &control,
                 Instant::now() + remaining,
                 write_timeout,
+                None,
             )
             .await
             .unwrap_err();

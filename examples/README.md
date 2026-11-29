@@ -62,9 +62,11 @@ Options are in
 | [http-active-requests.yaml](configs/observability/http-active-requests.yaml) | Prometheus gauge for HTTP requests currently in flight per listener |
 | [logging.yaml](configs/observability/logging.yaml) | request_id — ensures every request has a correlation ID |
 | [metric-label-sets.yaml](configs/observability/metric-label-sets.yaml) | Selectively disables individual label dimensions on Prometheus metrics to bound total time-series cardinality |
+| [overload-actions.yaml](configs/observability/overload-actions.yaml) | Purges unused allocator pages under memory pressure, closes HTTP/1 keep-alives, scales transport deadlines and idle pools, and refuses new work at sustained saturation while admitted streams complete |
 | [overload-gauges.yaml](configs/observability/overload-gauges.yaml) | Publishes smoothed `praxis_overload_pressure` gauges for cgroup memory, anonymous resident memory, CPU stall time, connections, and file descriptors |
 | [process-logging.yaml](configs/observability/process-logging.yaml) | Non-blocking process logs written to a file |
 | [route-templates.yaml](configs/observability/route-templates.yaml) | Collapses dynamic path segments in the Prometheus route label into stable templates, so high-variety URLs share one series instead of widening cardinality |
+| [status-code-label.yaml](configs/observability/status-code-label.yaml) | Adds the opt-in `status_code` label to `praxis_http_requests_total`, so a rate limit (429) and a missing route (404) stop sharing one `4xx` series |
 | [tcp-access-log.yaml](configs/observability/tcp-access-log.yaml) | Structured JSON logging of TCP connection events (connect and disconnect) |
 | [tcp-active-connections.yaml](configs/observability/tcp-active-connections.yaml) | Prometheus gauge for TCP connections currently open per listener |
 | [tcp-byte-counters.yaml](configs/observability/tcp-byte-counters.yaml) | Prometheus counters for bytes forwarded over TCP connections in each direction, labeled by listener |
@@ -161,8 +163,8 @@ Options are in
 | [credential-injection.yaml](configs/security/credential-injection.yaml) | Injects per-cluster API credentials into upstream requests |
 | [csrf.yaml](configs/security/csrf.yaml) | Cross-site request forgery protection via origin validation |
 | [downstream-read-timeout.yaml](configs/security/downstream-read-timeout.yaml) | Protects against slow client attacks by limiting how long the proxy waits for data from downstream clients |
-| [forward-proxy-ip-acl.yaml](configs/security/forward-proxy-ip-acl.yaml) | Forward proxy with no destination allowlist: any destination other than a private or reserved address is reachable, and egress control rests on the ip_acl filter gating which clients may open tunnels |
-| [forward-proxy.yaml](configs/security/forward-proxy.yaml) | HTTP listener that doubles as an egress gateway for clients configured with HTTPS_PROXY: CONNECT tunnels reach only the destinations in allow_destinations |
+| [forward-proxy-ip-acl.yaml](configs/security/forward-proxy-ip-acl.yaml) | Forward proxy with no destination allowlist: any destination other than a private or reserved address is reachable, and egress control rests on the ip_acl filter gating which clients may use the proxy |
+| [forward-proxy.yaml](configs/security/forward-proxy.yaml) | HTTP listener that doubles as an egress gateway for clients configured with HTTP_PROXY/HTTPS_PROXY: CONNECT tunnels and absolute-form plain requests reach only the destinations in allow_destinations |
 | [forwarded-headers.yaml](configs/security/forwarded-headers.yaml) | Injects X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host into upstream requests |
 | [guardrails-per-model.yaml](configs/security/guardrails-per-model.yaml) | Runs body-inspecting guardrails only for a model selected from the request body |
 | [guardrails.yaml](configs/security/guardrails.yaml) | Reject requests that match header or body inspection rules |

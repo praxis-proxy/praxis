@@ -86,7 +86,8 @@ watch exists) is applied on the watcher's first pass.
   config-level TLS changes)
 - Startup-only `runtime` settings (`threads`, `work_stealing`,
   `global_queue_interval`, `max_connections`, `max_memory_bytes`,
-  `max_open_files`, `overload_gauges`, `shed_on_fd_pressure`,
+  `max_open_files`, `overload_gauges`, `overload_actions`, `overload_purge`,
+  `overload_thresholds`, `shed_on_fd_pressure`,
   `subrequest_pool_size`, `subrequest_max_connections`,
   `subrequest_circuit_breaker`, `upstream_ca_file`,
   `upstream_keepalive_pool_size`)
@@ -443,6 +444,58 @@ duration for each HTTP filter hook as
 which lists its `filter`, `phase`, and `stream` labels. Enabling it without `admin.metrics_address` logs a
 startup warning: metrics are recorded but not exposed.
 
+### Label Dimensions
+
+`metrics.labels` selects which label dimensions metrics
+carry, bounding total time-series cardinality. Each
+dimension takes its own `true`/`false` setting.
+
+```yaml
+metrics:
+  labels:
+    route: false        # drop a dimension that defaults on
+    endpoint: false
+    status_code: true   # add a dimension that defaults off
+```
+
+A dimension you leave out keeps its default. Six default
+to on (`cluster`, `endpoint`, `listener`, `method`,
+`route`, `status_class`) and one defaults to off
+(`status_code`), so an empty `labels` block emits exactly
+the series Praxis emitted before this setting existed.
+
+Setting a dimension to `false` drops it from every metric
+that carries it. The metric stays available, with the
+series that differed only by that dimension collapsed
+into one. Setting one to the value it already has changes
+nothing.
+
+Each dimension may appear at most once. YAML keeps the
+last value for a repeated key, so a second
+`status_code:` line further down would silently override
+the first; Praxis rejects the config instead, naming the
+repeated dimension.
+
+The exception is `cluster` on the two per-cluster health
+gauges (`praxis_upstream_healthy_endpoints` and
+`praxis_upstream_total_endpoints`), which keep the label
+either way: those gauges are set rather than summed, so
+dropping it would collapse every cluster onto one
+last-writer series instead of lowering cardinality.
+
+Label selection installs once at startup and is not
+hot-reloadable. A reload that changes it is ignored and
+logs a warning; the new set takes effect on restart. For
+the per-dimension table and what enabling `status_code`
+costs, see
+[Metric Label Sets](observability.md#metric-label-sets).
+
+> **Changed:** this setting used to take a `disabled`
+> list, which could only remove a dimension. It was
+> replaced by the per-dimension form above. A config
+> still using `disabled` is rejected at startup with a
+> message naming the replacement.
+
 ## Header and Request Limits
 
 Header and request limits come from Pingora's HTTP/1.x parser. They are
@@ -511,6 +564,33 @@ runtime:
   not `admin.address`. Heap pressure needs `max_memory_bytes`, and connection
   pressure needs `max_connections`. How cgroup pressure is computed is in
   [Observability](observability.md#praxis_overload_pressure-gauge).
+- `overload_purge`: defaults to `true`. With overload actions enabled, set
+  `false` to disable only explicit jemalloc purge calls. Other overload actions
+  and allocator-managed background decay continue independently. Requires a
+  restart; filter reload does not change this setting.
+- `overload_actions`: **experimental.** Requires a binary built with
+  `--features overload-actions` and `overload_gauges: true`.
+  Purges unused jemalloc pages under memory pressure, disables HTTP/1
+  keep-alive above 50% pressure (restoring it at 40%), and fails
+  `/ready` after three consecutive raw saturated samples. Three clear
+  samples restore readiness for that resource. Cgroup memory takes
+  precedence over heap for actions. Saturation refuses new connections
+  before TLS and new HTTP requests with 503; admitted streams complete.
+  Connect, idle, and downstream HTTP/1 header timeouts scale from 100%
+  to 10% of their configured values as effective pressure rises. Body
+  reads/writes and stream/session deadlines are preserved. Returned idle
+  upstream connections expire sooner; an unset upstream idle timeout has
+  a 60-second baseline when actions are enabled. Previously idle entries
+  keep their current expiry. `bool`, defaults to `false`. Changes
+  require a restart. See [Observability](observability.md).
+- `overload_thresholds`: optional per-resource bands under `runtime`.
+  Each pair requires finite `0 <= scaling < saturation <= 1`.
+  Resources are `cgroup_memory` and `heap` (default 0.80/0.95),
+  `cpu` (0.10/0.50), and `connections` and `file_descriptors`
+  (0.70/0.95). For example:
+  `connections: { scaling: 0.60, saturation: 0.85 }`.
+  Omitted resources retain their defaults. Bands require a restart and
+  apply to gauges even when actions are off.
 - `shed_on_fd_pressure`: when open file descriptors near the process limit,
   reject new requests with `503 Service Unavailable` and close new TCP
   connections, keeping a reserve of 5% or 64 descriptors, whichever is
@@ -650,6 +730,15 @@ Active TCP forwarding may continue during a nonzero
 `shutdown_drain_delay_secs`, stops when the runtime signals services to shut
 down, and can stop earlier if SIGINT ends the delay. See
 [Hyper Backend](../architecture/hyper-backend.md#runtime-and-shutdown).
+
+The overload housekeeping runtime stops its periodic loops on shutdown
+and clears its server's action state. After the network runtime's shutdown
+budget, server-owned watcher, housekeeping, and health tasks
+share a two-second cleanup budget. An active jemalloc purge is joined while
+that budget remains. If it expires, cleanup warns and detaches the runtime;
+allocator work is never forcibly interrupted. Returning from an embedded
+server therefore does not guarantee purge completion. Process exit can end
+any remaining background work.
 
 Once runtime shutdown completes, Praxis flushes queued log lines, attempts to
 export pending OTLP spans, and exits `0`. OTLP shutdown errors go to stderr

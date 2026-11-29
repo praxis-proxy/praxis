@@ -3384,6 +3384,11 @@ async fn forwarding_progress_stays_false_before_contact() {
                 !progress.forwarded(),
                 "a blocked admission or failed dial cannot establish affinity"
             );
+            assert_eq!(
+                progress.dial_started(),
+                !admission_blocked,
+                "only admitted attempts dial"
+            );
             drop(permit);
         }
     }
@@ -3598,5 +3603,31 @@ async fn paced_upload_preserves_early_rejection_and_refunds_unaccepted_prefix() 
                 "the response interrupted the upload"
             );
         }
+    }
+}
+
+#[test]
+fn transport_error_keeps_the_http2_class_on_the_attempt() {
+    use crate::egress::EgressError;
+
+    let cases = [
+        (
+            EgressError::Aborted("internal error".to_owned()),
+            Some(ExchangeFailure::Aborted),
+        ),
+        (
+            EgressError::Refused("refused stream".to_owned()),
+            Some(ExchangeFailure::Refused),
+        ),
+        (EgressError::Io("connection reset".to_owned()), None),
+    ];
+    for (error, expected) in cases {
+        let progress = RequestProgress::default();
+        let mapped = transport_error(error, Some(&progress));
+        assert!(
+            matches!(mapped, SubRequestError::Io(_)),
+            "callers keep seeing an I/O error: {mapped}"
+        );
+        assert_eq!(progress.exchange_failure(), expected, "the attempt keeps the class");
     }
 }
