@@ -477,21 +477,17 @@ impl<C: Connector> SubRequestClient<C> {
                 )
             })?
             .map_err(|err| charge(&mut circuit_guard, transport_error(err, progress)))?;
-        if let Some(progress) = progress {
-            session.track_request_dispatch(progress.dispatch_witness());
-        }
+        let write_context = super::upload::WriteContext {
+            deadline,
+            write_timeout,
+            progress,
+        };
+        write_context.track_dispatch(&mut session);
 
         let mut ready_response = false;
         if let Some(control) = &self.upload_control {
-            let written = super::upload::send_controlled(
-                &mut session,
-                request.body.clone(),
-                control,
-                deadline,
-                write_timeout,
-                progress,
-            )
-            .await;
+            let written =
+                super::upload::send_controlled(&mut session, request.body.clone(), control, &write_context).await;
             ready_response = super::upload::prefer_final_response(&mut session, written)
                 .await
                 .map_err(|err| charge(&mut circuit_guard, err))?;

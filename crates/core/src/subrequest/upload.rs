@@ -38,6 +38,25 @@ pub trait UploadControl: Debug + Send + Sync {
     fn admission_failed(&self, _reason: &str) {}
 }
 
+/// Timing and caller-owned progress shared by one request's body writes.
+pub(super) struct WriteContext<'progress> {
+    /// Absolute exchange deadline, including upload admission.
+    pub(super) deadline: Instant,
+    /// Optional timeout for each transport write, excluding admission.
+    pub(super) write_timeout: Option<Duration>,
+    /// Dispatch and HTTP/2 failure evidence for this exchange.
+    pub(super) progress: Option<&'progress RequestProgress>,
+}
+
+impl WriteContext<'_> {
+    /// Observe the backend's dispatch boundary after its header write succeeds.
+    pub(super) fn track_dispatch<S: Session>(&self, session: &mut S) {
+        if let Some(progress) = self.progress {
+            session.track_request_dispatch(progress.dispatch_witness());
+        }
+    }
+}
+
 /// Refund or commit a cancelled in-progress body write using the session counter.
 struct WriteProgress<'write, S: Session> {
     /// Session whose write future is dropped before this guard.
@@ -89,22 +108,12 @@ pub(super) async fn send_controlled<S: Session>(
     session: &mut S,
     mut body: Bytes,
     control: &Arc<dyn UploadControl>,
-    deadline: Instant,
-    write_timeout: Option<Duration>,
-    request_progress: Option<&RequestProgress>,
+    context: &WriteContext<'_>,
 ) -> Result<(), SubRequestError> {
     while !body.is_empty() {
-        let len = prepare(control.as_ref(), body.len(), deadline).await?;
+        let len = prepare(control.as_ref(), body.len(), context.deadline).await?;
         let prefix = body.split_to(len);
-        send_prefix(
-            session,
-            prefix,
-            control.as_ref(),
-            deadline,
-            write_timeout,
-            request_progress,
-        )
-        .await?;
+        send_prefix(session, prefix, control.as_ref(), context).await?;
     }
     Ok(())
 }
@@ -154,11 +163,9 @@ async fn send_prefix<S: Session>(
     session: &mut S,
     prefix: Bytes,
     control: &dyn UploadControl,
-    deadline: Instant,
-    write_timeout: Option<Duration>,
-    request_progress: Option<&RequestProgress>,
+    context: &WriteContext<'_>,
 ) -> Result<(), SubRequestError> {
-    let budget = deadline.saturating_duration_since(Instant::now());
+    let budget = context.deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
         control.sent(0);
         return Err(SubRequestError::DeadlineExceeded);
@@ -174,14 +181,14 @@ async fn send_prefix<S: Session>(
     // Keeping EOS separate forces even a one-prefix Hyper upload through its
     // acknowledged streaming writer rather than an eager full-body dispatch.
     let result = tokio::time::timeout(
-        min_timeout(write_timeout, budget),
+        min_timeout(context.write_timeout, budget),
         progress.session.send_request_body_controlled(prefix, false),
     )
     .await;
     progress.finish(matches!(result, Ok(Ok(()))));
     result
-        .map_err(|_elapsed| classify_timeout(budget, write_timeout, "write"))?
-        .map_err(|err| transport_error(err, request_progress))
+        .map_err(|_elapsed| classify_timeout(budget, context.write_timeout, "write"))?
+        .map_err(|err| transport_error(err, context.progress))
 }
 
 #[cfg(test)]
@@ -299,9 +306,11 @@ mod tests {
                 &mut session,
                 Bytes::from_static(b"abcdefghij"),
                 &control,
-                Instant::now() + Duration::from_secs(1),
-                None,
-                None,
+                &WriteContext {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    write_timeout: None,
+                    progress: None
+                }
             )
             .await
             .is_err()
@@ -329,9 +338,11 @@ mod tests {
                 &mut session,
                 Bytes::from_static(b"abcdef"),
                 &observer,
-                Instant::now() + Duration::from_secs(1),
-                None,
-                Some(&witness),
+                &WriteContext {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    write_timeout: None,
+                    progress: Some(&witness),
+                },
             )
             .await
             .unwrap_err();
@@ -351,9 +362,11 @@ mod tests {
                 &mut session,
                 Bytes::from_static(b"abcdefghij"),
                 &control,
-                Instant::now() + Duration::from_secs(60),
-                None,
-                None,
+                &WriteContext {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    write_timeout: None,
+                    progress: None,
+                },
             ),
         )
         .await
@@ -404,9 +417,11 @@ mod tests {
                 &mut session,
                 Bytes::from_static(b"abcdefghij"),
                 &observer,
-                Instant::now() + Duration::from_secs(1),
-                Some(Duration::from_millis(1)),
-                None,
+                &WriteContext {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    write_timeout: Some(Duration::from_millis(1)),
+                    progress: None,
+                },
             )
             .await
             .unwrap_err();
@@ -427,17 +442,18 @@ mod tests {
                 &mut session,
                 Bytes::from_static(b"abcdefghij"),
                 &control,
-                Instant::now() + remaining,
-                write_timeout,
-                None,
+                &WriteContext {
+                    deadline: Instant::now() + remaining,
+                    write_timeout,
+                    progress: None,
+                },
             )
             .await
             .unwrap_err();
-            if write_timeout.is_some() {
-                assert!(matches!(error, SubRequestError::Io(reason) if reason == "upstream write timeout"));
-            } else {
-                assert!(matches!(error, SubRequestError::DeadlineExceeded));
-            }
+            assert!(match write_timeout {
+                Some(_) => matches!(error, SubRequestError::Io(reason) if reason == "upstream write timeout"),
+                None => matches!(error, SubRequestError::DeadlineExceeded),
+            });
             assert_eq!(
                 *control.sent.lock().unwrap(),
                 vec![accepted],
