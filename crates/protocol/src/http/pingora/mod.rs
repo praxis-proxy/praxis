@@ -102,13 +102,12 @@ impl Protocol for PingoraHttp {
                 ProxyError::Config(format!("no pipeline for listener '{name}'", name = listener.name))
             })?;
 
-            handler::load_http_handler_with_options(
+            handler::load_http_handler_with_overload(
                 server.server_mut(),
                 listener,
                 pipeline,
                 cert_watcher_shutdowns.senders_mut(),
-                lifecycle.clone(),
-                &options,
+                (lifecycle.clone(), pipelines.overload(), &options),
             )?;
         }
 
@@ -394,3 +393,7 @@ mod tests {
         assert!(http_listeners.iter().all(|l| l.protocol == ProtocolKind::Http));
     }
 }
+
+/// Bounded WebSocket messages over the local upgrade transport.
+#[cfg(feature = "managed-websocket")]
+pub mod websocket_session;

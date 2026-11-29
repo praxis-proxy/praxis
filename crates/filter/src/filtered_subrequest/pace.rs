@@ -24,6 +24,9 @@ use crate::{
 pub(super) struct Upload {
     /// Prepared bytes, the current owned prefix, and any admission error.
     state: Mutex<UploadState>,
+    /// Original charges at each limiter position, retained only as a replay template.
+    #[cfg(feature = "chain-binding")]
+    replay: PaceReservation,
     /// Absolute step deadline, including DNS and pacing.
     deadline: Instant,
     /// Distinguishes time spent pacing from time spent dialing or writing.
@@ -54,7 +57,11 @@ impl Upload {
         in_transport: &Arc<AtomicBool>,
     ) -> Option<Arc<Self>> {
         take_upload(extensions).map(|plan| {
+            #[cfg(feature = "chain-binding")]
+            let replay = plan.prepare_replay();
             Arc::new(Self {
+                #[cfg(feature = "chain-binding")]
+                replay,
                 state: Mutex::new(UploadState {
                     plan: Some(plan),
                     prefix: None,
@@ -70,6 +77,14 @@ impl Upload {
     pub(super) fn client(self: &Arc<Self>, client: &SubRequestClient) -> SubRequestClient {
         let control: Arc<dyn UploadControl> = Arc::<Self>::clone(self);
         client.with_upload_control(control)
+    }
+
+    /// A replayed body spends the same shared budgets, without carrying unsent debt.
+    #[cfg(feature = "chain-binding")]
+    pub(super) fn prepare_retry(&self) {
+        let mut state = self.lock();
+        state.prefix = None;
+        state.plan = Some(self.replay.prepare_replay());
     }
 
     /// Recover a pacing failure before response-origin classification.

@@ -271,6 +271,19 @@ impl PaceReservation {
         }
     }
 
+    /// Replay the original limiter-position charges without claiming allowance.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn prepare_replay(&self) -> Self {
+        Self {
+            grants: self
+                .grants
+                .iter()
+                .map(|grant| grant.schedule.prepare(grant.bytes))
+                .collect(),
+            output_bytes: None,
+        }
+    }
+
     /// Prepare another body attempt against these same shared budgets.
     pub fn prepare_again(&self, bytes: u64) -> Self {
         Self {

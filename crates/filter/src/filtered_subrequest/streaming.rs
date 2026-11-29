@@ -476,11 +476,31 @@ impl FilteredStreamingBody {
         Ok(None)
     }
 
+    /// Handle upstream EOF.
+    fn handle_upstream_eof(&mut self) -> Result<Option<Bytes>, FilterError> {
+        #[cfg(feature = "chain-binding")]
+        if let Some(observation) = self.continuation.stream_health.take() {
+            observation.finish(false);
+        }
+        self.finished = true;
+        let completion = self
+            .complete_step()
+            .inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))?;
+        self.deferred_completion_output = self.release_completion(completion)?;
+        Ok(None)
+    }
+
     /// Handle an upstream error.
     async fn handle_upstream_error(
         &mut self,
         e: praxis_core::subrequest::SubRequestError,
     ) -> Result<Option<Bytes>, FilterError> {
+        #[cfg(feature = "chain-binding")]
+        if let Some(observation) = self.continuation.stream_health.take()
+            && endpoint_fault(&e)
+        {
+            observation.finish(true);
+        }
         if let praxis_core::subrequest::SubRequestError::ResponseTooLarge { limit, .. } = &e {
             self.transport_overflow_limit = Some(*limit);
         }
@@ -551,16 +571,7 @@ impl FilteredStreamingBody {
                     Ok(bytes) => bytes,
                     Err(error) => return Box::pin(self.handle_filter_error(error)).await,
                 },
-                Ok(None) => {
-                    self.finished = true;
-                    match self.complete_step() {
-                        Ok(completion) => completion,
-                        Err(error) => {
-                            crate::cancel_download_pace(&mut self.continuation.extensions);
-                            return Err(error);
-                        },
-                    }
-                },
+                Ok(None) => return self.handle_upstream_eof(),
                 Err(e) => return Box::pin(self.handle_upstream_error(e)).await,
             };
             let output = Box::pin(self.release_filtered(body)).await?;
@@ -890,6 +901,20 @@ impl StreamingResponseBody for CalloutStreamingBody {
             std::mem::swap(held, extensions);
         }
     }
+}
+
+/// Whether a stream error says something about the endpoint.
+///
+/// The caller's own limits, the response ceiling and the step deadline, are
+/// not the endpoint's failures. A stream idle timeout is: the endpoint sent
+/// its headers and then nothing for the whole idle window.
+#[cfg(feature = "chain-binding")]
+fn endpoint_fault(error: &praxis_core::subrequest::SubRequestError) -> bool {
+    !matches!(
+        error,
+        praxis_core::subrequest::SubRequestError::ResponseTooLarge { .. }
+            | praxis_core::subrequest::SubRequestError::DeadlineExceeded
+    )
 }
 
 #[cfg(test)]
@@ -1624,6 +1649,29 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "chain-binding")]
+    #[test]
+    fn a_stream_gone_silent_counts_against_its_endpoint() {
+        assert!(
+            super::endpoint_fault(&SubRequestError::StreamIdleTimeout {
+                idle_timeout: Duration::from_secs(30),
+            }),
+            "an endpoint that stops sending after its headers has failed"
+        );
+        assert!(
+            super::endpoint_fault(&SubRequestError::Io("reset".to_owned())),
+            "a transport failure mid-body counts"
+        );
+        assert!(
+            !super::endpoint_fault(&SubRequestError::DeadlineExceeded),
+            "the caller's step deadline is not the endpoint's failure"
+        );
+        assert!(
+            !super::endpoint_fault(&SubRequestError::ResponseTooLarge { actual: 2, limit: 1 }),
+            "the caller's response ceiling is not the endpoint's failure"
+        );
+    }
+
     #[test]
     fn streaming_callout_limit_error_is_typed_and_terminal() {
         let mut body = CalloutStreamingBody {
@@ -1797,6 +1845,8 @@ pub(crate) mod tests {
             step_deadline: Instant::now() + Duration::from_secs(30),
             peer_identity: None,
             #[cfg(feature = "chain-binding")]
+            stream_health: None,
+            #[cfg(feature = "chain-binding")]
             lease: None,
         };
         let mut filtered = FilteredStreamingBody::new(Box::new(response.body), continuation);
@@ -1877,6 +1927,8 @@ pub(crate) mod tests {
             request_start: Instant::now(),
             step_deadline,
             peer_identity: None,
+            #[cfg(feature = "chain-binding")]
+            stream_health: None,
             #[cfg(feature = "chain-binding")]
             lease: None,
         };
