@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use praxis_core::subrequest::SubRequestError;
+
 use super::{
     schedule::{Admission, BandwidthGrant, Schedule},
     table::{Acquired, InFlightGuard},
@@ -629,9 +631,12 @@ fn max_delay(grants: &[BandwidthGrant]) -> Duration {
 }
 
 /// Wait for either an absolute release time or the active writer to settle.
+///
+/// Missing the step deadline is the sub-request's own deadline error, so
+/// callers end the step through the same terminal path as a late upstream.
 async fn wait_for_admission(wait: Admission, deadline: Option<Instant>) -> Result<(), crate::FilterError> {
     if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-        return Err("bandwidth reservation exceeds the step deadline".into());
+        return Err(Box::new(SubRequestError::DeadlineExceeded));
     }
     if matches!(wait, Admission::Overflow) {
         return Err("bandwidth release time exceeds the monotonic clock range".into());
@@ -640,7 +645,7 @@ async fn wait_for_admission(wait: Admission, deadline: Option<Instant>) -> Resul
     if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline.into(), waiting)
             .await
-            .map_err(|_elapsed| -> crate::FilterError { "bandwidth reservation exceeds the step deadline".into() })?;
+            .map_err(|_elapsed| -> crate::FilterError { Box::new(SubRequestError::DeadlineExceeded) })?;
     } else {
         waiting.await;
     }

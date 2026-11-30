@@ -44,12 +44,59 @@ impl HttpFilter for EmitCompletion {
     }
 }
 
+/// Accepts an abnormal stream end without emitting output and publishes
+/// `cause=deadline` for a deadline, so the step's transitions decide what
+/// happens next.
+struct HandleTermination;
+
+#[async_trait::async_trait]
+impl HttpFilter for HandleTermination {
+    fn name(&self) -> &'static str {
+        "test_handle_termination"
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    fn on_response_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        _body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        if end_of_stream {
+            let deadline = ctx
+                .stream_termination()
+                .is_some_and(|end| end.cause() == crate::context::StreamTerminationCause::DeadlineExceeded);
+            if deadline {
+                ctx.filter_results
+                    .entry("test_handle_termination")
+                    .or_default()
+                    .set("cause", "deadline")?;
+            }
+            ctx.mark_stream_termination_handled();
+        }
+        Ok(FilterAction::Continue)
+    }
+}
+
 fn filter(config: &str) -> Box<dyn HttpFilter> {
     let mut registry = super::test_registry();
     registry
         .register(
             "test_emit_completion",
             crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(EmitCompletion)))),
+        )
+        .unwrap();
+    registry
+        .register(
+            "test_handle_termination",
+            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(HandleTermination)))),
         )
         .unwrap();
     super::super::IterativeRequestRouterFilter::from_config_with_registry(
@@ -178,10 +225,10 @@ async fn retained_emissions_survive_the_producing_step_timeout_in_a_terminal_bod
 async fn retained_emissions_still_obey_the_overall_deadline() {
     let started = Instant::now();
     let result = tokio::time::timeout(Duration::from_secs(4), retained_response(false, 2200, 1)).await;
-    assert!(
-        result
-            .is_ok_and(|result| result.is_err_and(|error| error.to_string().contains("bandwidth reservation exceeds")))
-    );
+    assert!(result.is_ok_and(|result| result.is_err_and(|error| matches!(
+        error.downcast_ref::<praxis_core::subrequest::SubRequestError>(),
+        Some(praxis_core::subrequest::SubRequestError::DeadlineExceeded)
+    ))));
     assert!(
         started.elapsed() >= Duration::from_millis(2100),
         "the request must not fail at the producing step's expired deadline"
@@ -242,6 +289,59 @@ steps:
         );
     }
     backend.abort();
+}
+
+#[tokio::test]
+async fn pacing_deadline_takes_the_deadline_transition() {
+    let paced =
+        Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{}", "p".repeat(1000)).into_boxed_str());
+    let (paced_address, paced_backend) = super::spawn_raw_backend(paced).await;
+    let (fallback_address, fallback_backend) =
+        super::spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nfallback").await;
+    let router = filter(&format!(
+        "
+initial_step: paced
+step_timeout_ms: 200
+steps:
+  - name: paced
+    filters:
+      - filter: bandwidth_limit
+        mode: per_ip
+        download_bytes_per_sec: 1000
+        burst_bytes: 10
+      - filter: test_handle_termination
+      - filter: test_streaming_selector
+{}
+    on_result:
+      - {{filter: test_handle_termination, key: cause, value: deadline, next: fallback}}
+      - {{default: true, done: true}}
+  - name: fallback
+    filters:
+      - filter: test_streaming_selector
+{}
+    on_result: [{{default: true, done: true}}]
+",
+        super::routed_step_yaml(paced_address),
+        super::routed_step_yaml(fallback_address),
+    ));
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let client = super::make_client();
+    let mut ctx = super::make_iteration_context(&request, &client, b"");
+    ctx.client_addr = Some("127.0.0.1".parse().unwrap());
+    let FilterAction::StreamingTerminalResponse(mut response) = router.on_request(&mut ctx).await.unwrap() else {
+        panic!("expected a streamed response")
+    };
+    let mut output = Vec::new();
+    while let Some(chunk) = response.body.next_chunk().await.unwrap() {
+        output.extend_from_slice(&chunk);
+    }
+    paced_backend.abort();
+    fallback_backend.abort();
+    assert!(
+        output.ends_with(b"fallback"),
+        "a paced tail missing the step deadline must take the deadline transition"
+    );
+    assert!(output.len() < 1000 + 8, "the unpaced tail must not be delivered");
 }
 
 #[tokio::test]

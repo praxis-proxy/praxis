@@ -17,7 +17,10 @@ use bytes::Bytes;
 use praxis_core::subrequest::SubResponseBody;
 use tracing::warn;
 
-use super::{continuation::FilteredSubrequestContinuation, transport::termination_cause};
+use super::{
+    continuation::FilteredSubrequestContinuation,
+    transport::{is_step_deadline, termination_cause},
+};
 use crate::{
     FilterError, StreamTermination, StreamTerminationCause, actions::StreamingResponseBody,
     context::PendingStreamChunks, extensions::RequestExtensions,
@@ -415,16 +418,25 @@ impl FilteredStreamingBody {
     }
 
     /// Admit the complete logical chunk before spending any of its allowance.
+    ///
+    /// A pacing wait that reaches the step deadline ends the step exactly like
+    /// an upstream read deadline, so deadline completion and transitions run.
     async fn release_pending(&mut self) -> Result<Option<Bytes>, FilterError> {
         let remaining_limit = self.remaining_limit;
-        release_output(
+        let released = release_output(
             &mut self.pending_chunks,
             &mut self.release_in_progress,
             self.continuation.step_deadline,
             |bytes| check_response_limit(remaining_limit, bytes),
         )
         .await
-        .inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))
+        .inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions));
+        match released {
+            Err(error) if !self.finished && is_step_deadline(&*error) => {
+                Box::pin(self.handle_upstream_error(praxis_core::subrequest::SubRequestError::DeadlineExceeded)).await
+            },
+            released => released,
+        }
     }
 
     /// Preserve completion charges until the caller selects and releases output.
@@ -1263,8 +1275,8 @@ pub(crate) mod tests {
             let output = body.filter_upstream_chunk(Bytes::from(vec![b'x'; 1000])).unwrap();
             body.enqueue_filtered(output);
             assert!(
-                body.release_pending().await.is_err(),
-                "the second consumed input cannot bypass pacing"
+                body.release_pending().await.unwrap().is_none() && body.finished,
+                "the second consumed input cannot bypass pacing; its deadline ends the step"
             );
             crate::StreamingResponseBody::cancel(&mut body).await;
             drop(body);
@@ -1372,10 +1384,10 @@ pub(crate) mod tests {
 
     #[cfg(feature = "bandwidth")]
     #[tokio::test]
-    async fn returned_pacing_error_clears_the_release_marker() {
+    async fn pacing_deadline_clears_the_release_marker() {
         let (mut body, schedule) = paced_output(1, 0, 0, 100);
         body.continuation.step_deadline = Instant::now();
-        body.release_pending().await.unwrap_err();
+        assert!(body.release_pending().await.unwrap().is_none());
         assert!(!body.release_in_progress);
         crate::bandwidth::push_download(&mut body.continuation.extensions, schedule.prepare(3));
         let mut completion = body
@@ -1488,6 +1500,42 @@ pub(crate) mod tests {
             schedule.prepare(83).delay() > Duration::ZERO,
             "the delivered completion remains charged"
         );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn pacing_deadline_runs_deadline_completion_and_refunds_the_tail() {
+        let (mut inner, schedule) = paced_output(1, 0, 0, 100);
+        inner.continuation.step_deadline = Instant::now();
+        inner.continuation.pipeline = Arc::new(crate::FilterPipeline::from_filters(vec![
+            crate::pipeline::filter::PipelineFilter::new(
+                0,
+                crate::AnyFilter::Http(Box::new(DeadlineCompletionFilter)),
+                vec![],
+                vec![],
+            ),
+        ]));
+        assert!(
+            inner.release_pending().await.unwrap().is_none(),
+            "a pacing deadline ends the step like an upstream read deadline"
+        );
+        assert!(inner.finished);
+        assert_eq!(
+            inner
+                .continuation
+                .extensions
+                .get::<crate::context::StreamTermination>()
+                .map(crate::context::StreamTermination::cause),
+            Some(crate::context::StreamTerminationCause::DeadlineExceeded)
+        );
+        let (continuation, completion) = inner.into_finished_parts();
+        let completion = completion.expect("the deadline completion filter ran");
+        assert_eq!(
+            completion.chunks.front().map(|chunk| chunk.body.as_ref()),
+            Some(b"timeout completion".as_slice())
+        );
+        drop((continuation, completion));
+        assert!(schedule.is_fresh(), "unsent output is refunded");
     }
 
     #[cfg(feature = "bandwidth")]
