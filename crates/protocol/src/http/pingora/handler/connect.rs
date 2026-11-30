@@ -833,12 +833,15 @@ async fn dial_destination(
         send_rejection_for(session, Rejection::status(403), ctx).await;
         return Ok(None);
     }
-    // The TCP proxy's private/reserved-IP guard, so a CONNECT cannot reach
-    // loopback or RFC 1918 space without
-    // `insecure_options.allow_private_upstreams` or a rule listing the address.
+    // The private/reserved-IP guard, so a CONNECT cannot reach loopback or
+    // RFC 1918 space without `insecure_options.allow_private_upstreams` or a
+    // rule listing the address. It runs here first for its log, which names
+    // the narrow fix; `connect_resolved` applies the TCP proxy's guard again.
     let upstream = match resolve_destination(address, host, port).await {
-        Some(addrs) => connect_resolved(address, &addrs, forward_proxy.private_allowed(host, port)).await,
-        None => None,
+        Some(addrs) if !private_answer_refused(forward_proxy, address, host, port, &addrs) => {
+            connect_resolved(address, &addrs, forward_proxy.private_allowed(host, port)).await
+        },
+        Some(_) | None => None,
     };
     let Some(upstream) = upstream else {
         ctx.stamp_error_type(ERROR_TYPE_UPSTREAM_UNAVAILABLE);
@@ -868,6 +871,53 @@ async fn resolve_destination(address: &str, host: &str, port: u16) -> Option<Vec
         .await
         .inspect_err(|error| warn!(destination = %address, error = %error, "CONNECT destination did not resolve"))
         .ok()
+}
+
+/// What a refused private or reserved IP-literal destination's log says
+/// would allow it, narrowest first.
+const PRIVATE_LITERAL_HINT: &str = "to allow it, list the address and its port in \
+    forward_proxy.allow_destinations (a loopback, link-local, or cloud-metadata address also needs \
+    insecure_options.allow_private_endpoints), or set insecure_options.allow_private_upstreams to \
+    allow every private destination";
+
+/// What a refused name's log says would allow its private or reserved
+/// answer: names keep the guard, so the narrow fix is an IP rule.
+const PRIVATE_ANSWER_HINT: &str = "a name keeps the private-address guard; to allow one address, \
+    list it and its port in forward_proxy.allow_destinations and send requests to the address (a \
+    loopback, link-local, or cloud-metadata address also needs \
+    insecure_options.allow_private_endpoints), or set insecure_options.allow_private_upstreams to \
+    allow every private destination";
+
+/// Whether the private-address guard refuses the destination's resolved
+/// `addrs`, after logging why and what would allow it.
+///
+/// A private or reserved answer is refused unless
+/// [`private_allowed`](ForwardProxyRuntime::private_allowed). The CONNECT
+/// dialer's own guard would refuse the same answers, but its log names only
+/// the global `insecure_options.allow_private_upstreams`.
+fn private_answer_refused(
+    forward_proxy: &ForwardProxyRuntime,
+    address: &str,
+    host: &str,
+    port: u16,
+    addrs: &[std::net::SocketAddr],
+) -> bool {
+    let Some(private) = find_private_addr(addrs).filter(|_| !forward_proxy.private_allowed(host, port)) else {
+        return false;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        warn!(
+            destination = %address,
+            "forward-proxy destination is a private/reserved IP address; {PRIVATE_LITERAL_HINT}"
+        );
+    } else {
+        warn!(
+            destination = %address,
+            ip = %private,
+            "forward-proxy destination resolves to a private/reserved IP address; {PRIVATE_ANSWER_HINT}"
+        );
+    }
+    true
 }
 
 /// Filter metadata key holding how a tunnel closed
@@ -1038,15 +1088,7 @@ async fn checked_dial_address(
 ) -> Option<std::net::SocketAddr> {
     let address = dial_address(destination);
     let addrs = resolve_destination(&address, &destination.host, destination.port).await?;
-    if !forward_proxy.private_allowed(&destination.host, destination.port)
-        && let Some(private) = find_private_addr(&addrs)
-    {
-        warn!(
-            destination = %address,
-            ip = %private,
-            "forward request destination resolves to a private/reserved address; \
-             set insecure_options.allow_private_upstreams to allow"
-        );
+    if private_answer_refused(forward_proxy, &address, &destination.host, destination.port, &addrs) {
         return None;
     }
     addrs
@@ -1266,8 +1308,7 @@ fn refuse_destination(
     if forward_proxy.private_literal_refused(&destination.host, destination.port) {
         warn!(
             destination = %address,
-            "forward request destination is a private/reserved IP address; \
-             set insecure_options.allow_private_upstreams to allow"
+            "forward request destination is a private/reserved IP address; {PRIVATE_LITERAL_HINT}"
         );
         return Some((502, ERROR_TYPE_UPSTREAM_UNAVAILABLE));
     }
@@ -1704,6 +1745,29 @@ allow_destinations:
             assert!(
                 forward_proxy.destination_allowed(&parsed.host, parsed.port),
                 "{target} names a listed address"
+            );
+        }
+    }
+
+    #[test]
+    fn private_answer_refused_spares_only_a_listed_address_on_its_port() {
+        let forward_proxy = runtime_with_listed_loopback();
+        let loopback = ["127.0.0.1:11434".parse().unwrap()];
+        for (host, port, addrs, refused) in [
+            ("127.0.0.1", 11434, &loopback[..], false),
+            ("127.0.0.1", 8080, &["127.0.0.1:8080".parse().unwrap()][..], true),
+            ("localhost", 11434, &loopback[..], true),
+            (
+                "api.example.com",
+                443,
+                &["93.184.215.14:443".parse().unwrap()][..],
+                false,
+            ),
+        ] {
+            assert_eq!(
+                private_answer_refused(&forward_proxy, &format!("{host}:{port}"), host, port, addrs),
+                refused,
+                "{host}:{port}"
             );
         }
     }
