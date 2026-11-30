@@ -251,9 +251,16 @@ pub(crate) const STREAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// A filter can retain the shared signal while its async response hook is
 /// cancelled. A local timeout leaves it neutral; transport entry is a failure
-/// until the transport supplies an actual response outcome.
+/// until the transport supplies an actual response outcome. Waiting for
+/// upload bandwidth is local policy, not transport, so an attempt that ends
+/// there stays neutral.
 #[derive(Clone)]
-pub(crate) struct NestedTransportOutcome(Arc<AtomicU8>);
+pub(crate) struct NestedTransportOutcome {
+    /// Neutral, started, succeeded, or failed.
+    state: Arc<AtomicU8>,
+    /// False while the attempt waits for upload admission.
+    in_transport: Arc<AtomicBool>,
+}
 
 /// Test-only suspension after transport classification but before peer setup.
 #[cfg(test)]
@@ -304,29 +311,39 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
 
 impl NestedTransportOutcome {
     /// Make a neutral signal for the next nested exchange.
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(0)))
+    ///
+    /// `in_transport` is the executor's flag that upload admission clears
+    /// while it waits for bandwidth.
+    pub(crate) fn new(in_transport: &Arc<AtomicBool>) -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(0)),
+            in_transport: Arc::clone(in_transport),
+        }
     }
 
     /// Start an unresolved transport attempt.
     pub(crate) fn start(&self) {
-        self.0.store(1, Ordering::Release);
+        self.state.store(1, Ordering::Release);
     }
 
     /// Record the transport's response classification before async hooks run.
     pub(crate) fn response(&self, status: u16) {
-        self.0
+        self.state
             .store(u8::from(status >= 500).saturating_add(2), Ordering::Release);
     }
 
     /// Whether cancellation should count as an upstream failure.
     pub(crate) fn failed(&self) -> bool {
-        matches!(self.0.load(Ordering::Acquire), 1 | 3)
+        match self.state.load(Ordering::Acquire) {
+            1 => self.in_transport.load(Ordering::Acquire),
+            3 => true,
+            _ => false,
+        }
     }
 
     /// Whether a successful upstream response was observed before cancellation.
     pub(crate) fn succeeded(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 2
+        self.state.load(Ordering::Acquire) == 2
     }
 }
 
@@ -874,7 +891,8 @@ impl FilteredSubrequestExecutor {
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
         filter_ctx.extensions.insert(RetainedFilterResults::default());
-        let transport_outcome = NestedTransportOutcome::new();
+        let in_transport = Arc::new(AtomicBool::new(false));
+        let transport_outcome = NestedTransportOutcome::new(&in_transport);
         filter_ctx.extensions.insert(transport_outcome.clone());
         filter_ctx.enable_stream_chunk_emission(self.max_state_bytes);
         // A callout may stage a pre-resolved upstream (for example a URL prepared
@@ -935,7 +953,6 @@ impl FilteredSubrequestExecutor {
         let step_budget = remaining.min(self.step_timeout);
         let step_started = Instant::now();
         let step_deadline = step_started.checked_add(step_budget).unwrap_or(deadline).min(deadline);
-        let in_transport = Arc::new(AtomicBool::new(false));
         let in_transport_inner = Arc::clone(&in_transport);
         let transport_outcome_inner = transport_outcome.clone();
         let mut forwarding: Option<(Arc<str>, RequestProgress)> = None;
