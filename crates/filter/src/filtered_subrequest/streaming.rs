@@ -1657,13 +1657,16 @@ pub(crate) mod tests {
         for emitted in [false, true] {
             let (mut body, _schedule) = completion_body(1000, 10, 100, emitted);
             let start = Instant::now();
-            let first = crate::StreamingResponseBody::next_chunk(&mut body)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(first.len(), 10);
-            assert!(start.elapsed() < Duration::from_millis(50));
-            let mut total = first.len();
+            let first = std::pin::pin!(crate::StreamingResponseBody::next_chunk(&mut body))
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .map(|chunk| chunk.unwrap());
+            let burst = Bytes::from(vec![if emitted { b'e' } else { b'b' }; 10]);
+            assert_eq!(
+                first,
+                std::task::Poll::Ready(Some(burst)),
+                "the initial burst must be released on the first poll"
+            );
+            let mut total = 10;
             while let Some(chunk) = crate::StreamingResponseBody::next_chunk(&mut body).await.unwrap() {
                 assert!(chunk.len() <= 10);
                 total += chunk.len();
