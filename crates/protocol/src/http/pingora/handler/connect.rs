@@ -111,16 +111,22 @@ pub(super) struct ForwardProxyRuntime {
 impl ForwardProxyRuntime {
     /// Build the runtime from validated configuration.
     ///
+    /// The block is validated again here: a config built in code skips the
+    /// check deserialization runs, and an IP rule without a port would
+    /// otherwise drop out of both lookups instead of failing the listener.
+    /// The listed-address gate on `insecure_options` is not repeated; it
+    /// needs the whole config (see `load_http_handler_with_options`).
+    ///
     /// # Errors
     ///
-    /// Returns [`ProxyError`] when the destination matcher cannot be
-    /// built. The patterns were already validated at config load; a
-    /// failed rebuild fails the listener rather than silently allowing
-    /// every destination.
+    /// Returns [`ProxyError`] when the block fails
+    /// [`ForwardProxyConfig::validate`]. A failed check fails the listener
+    /// rather than silently allowing or dropping destinations.
     pub(super) fn try_from_config(
         config: &ForwardProxyConfig,
         allow_private_upstreams: bool,
     ) -> Result<Self, ProxyError> {
+        config.validate()?;
         Ok(Self {
             allow_all: config.allow_destinations.is_empty(),
             matcher: config.destination_matcher()?,
@@ -1611,6 +1617,35 @@ allow_destinations:
     port: 11434
 "#,
         )
+    }
+
+    #[test]
+    fn runtime_refuses_rules_that_skipped_validation() {
+        // Rules built in code never meet the check deserialization runs.
+        for (rule, error) in [
+            (
+                praxis_core::config::DestinationRule {
+                    host: "10.0.0.5".to_owned(),
+                    port: None,
+                },
+                "needs a port",
+            ),
+            (
+                praxis_core::config::DestinationRule {
+                    host: "64:ff9b::a9fe:a9fe".to_owned(),
+                    port: Some(80),
+                },
+                "NAT64",
+            ),
+        ] {
+            let mut config: ForwardProxyConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+            let host = rule.host.clone();
+            config.allow_destinations.push(rule);
+            let err = ForwardProxyRuntime::try_from_config(&config, false)
+                .err()
+                .expect("an invalid rule fails the listener");
+            assert!(err.to_string().contains(error), "{host}: {err}");
+        }
     }
 
     #[test]
