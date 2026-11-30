@@ -5,7 +5,8 @@
 
 use std::{
     collections::HashSet,
-    net::TcpListener,
+    io,
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::{LazyLock, Mutex, PoisonError},
 };
 
@@ -140,6 +141,29 @@ pub fn free_port_v6() -> u16 {
     panic!("failed to bind a unique IPv6 port after 256 attempts");
 }
 
+// -----------------------------------------------------------------------------
+// Accepting
+// -----------------------------------------------------------------------------
+
+/// Accept one connection on `listener` and return it in blocking mode.
+///
+/// A backend that polls a nonblocking listener (so it can notice a stop
+/// flag) and then reads or writes the accepted socket with timeouts needs
+/// this. On macOS and the BSDs an accepted socket inherits `O_NONBLOCK` from
+/// its listener, where Linux's does not, so without it every read or write
+/// that cannot finish at once fails with `WouldBlock` (os error 35) on macOS
+/// only. A `WouldBlock` from the accept itself is returned as is, for the
+/// caller's polling loop.
+///
+/// # Errors
+///
+/// Returns the accept error, or the error clearing nonblocking mode.
+pub fn accept_blocking(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept()?;
+    stream.set_nonblocking(false)?;
+    Ok((stream, peer))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -149,6 +173,30 @@ pub fn free_port_v6() -> u16 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_sockets_block_whatever_the_listener_mode() {
+        let (listener, port) = bind_unique_port();
+        listener.set_nonblocking(true).unwrap();
+        let _client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (stream, _peer) = loop {
+            match accept_blocking(&listener) {
+                Ok(accepted) => break accepted,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let error = io::Read::read(&mut &stream, &mut [0_u8; 1]).unwrap_err();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(40),
+            "a blocking read waits for its timeout instead of failing at once: {error}"
+        );
+    }
 
     #[test]
     fn bind_unique_port_returns_distinct_ports() {

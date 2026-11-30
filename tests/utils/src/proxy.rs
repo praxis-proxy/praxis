@@ -1730,7 +1730,7 @@ insecure_options:
             let thread_stop = Arc::clone(&stop);
             let endpoint = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Acquire) {
-                    match listener.accept() {
+                    match crate::net::port::accept_blocking(&listener) {
                         Ok((stream, _)) => {
                             sender.send(()).expect("report health probe");
                             drop(stream);

@@ -156,7 +156,7 @@ impl ByteBackend {
         let active = Arc::clone(&running);
         let worker = std::thread::spawn(move || {
             while active.load(Ordering::Acquire) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut stream, _)) => {
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))

@@ -681,7 +681,7 @@ fn bounded_event_receiver() -> (u16, mpsc::Receiver<String>) {
     thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((socket, _)) => {
                     if sender.send(read_event(socket)).is_err() {
                         break;
@@ -759,7 +759,7 @@ fn paused_sse_backend() -> (u16, mpsc::Sender<()>) {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((mut probe, _)) => {
                     let mut reader = BufReader::new(&mut probe);
                     loop {

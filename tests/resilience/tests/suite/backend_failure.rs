@@ -268,7 +268,7 @@ fn client_disconnect_during_slow_response_does_not_crash_proxy() {
     let delayed_backend = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut upstream = loop {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((upstream, _)) => break upstream,
                 Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
