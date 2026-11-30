@@ -689,10 +689,10 @@ mod tests {
         test_utils::{make_filter_context, make_request},
     };
 
-    /// One schedule instant, in nanoseconds, for a sharing check's reservations.
+    /// Fixed schedule instant, in nanoseconds, for debt checks.
     ///
-    /// Both reservations use this instant, so a scheduling pause cannot refill the
-    /// byte the assertion expects to delay.
+    /// It never advances and precedes every real-clock commit, so a scheduling
+    /// pause cannot refill the bytes an assertion expects to delay.
     const RESERVED_AT: i128 = 0;
 
     fn parse(yaml: &str) -> BandwidthLimitFilter {
@@ -727,6 +727,19 @@ mod tests {
             .get::<BandwidthAttachments>()
             .and_then(|items| items.items.iter().find_map(|item| item.upload.as_ref().map(Arc::clone)))
             .expect("the filter attached an upload schedule")
+    }
+
+    /// Download schedule this filter attached while handling `ctx`.
+    fn download_schedule(ctx: &HttpFilterContext<'_>) -> Arc<Schedule> {
+        ctx.extensions
+            .get::<BandwidthAttachments>()
+            .and_then(|items| {
+                items
+                    .items
+                    .iter()
+                    .find_map(|item| item.download.as_ref().map(Arc::clone))
+            })
+            .expect("the filter attached a download schedule")
     }
 
     fn close_reason_of(action: &FilterAction, extensions: &RequestExtensions) -> Option<&'static str> {
@@ -1063,15 +1076,15 @@ mod tests {
         };
         let mut part = Some(Bytes::from(vec![1_u8; 400]));
         expect_continue(&filter.on_request_body(&mut ctx, &mut part, false).await.unwrap());
-        let first = upload_pace_delay(&ctx.extensions).unwrap();
-        commit_upload_pace(&mut ctx.extensions);
+        let first = crate::bandwidth::take_upload(&mut ctx.extensions).unwrap();
+        assert_eq!(first.remaining(), 400, "the streamed chunk is charged in full");
+        first.commit();
         let mut all = Some(Bytes::from(vec![1_u8; 1_000]));
         expect_continue(&filter.on_request_body(&mut ctx, &mut all, true).await.unwrap());
-        let second = upload_pace_delay(&ctx.extensions).unwrap();
-        assert!(second > first, "the aggregate charges only the unseen tail");
-        assert!(
-            second < Duration::from_millis(1_100),
-            "the aggregate does not charge the whole buffer again"
+        assert_eq!(
+            crate::bandwidth::take_upload(&mut ctx.extensions).unwrap().remaining(),
+            600,
+            "the aggregate charges only the unseen tail"
         );
     }
 
@@ -1142,8 +1155,15 @@ mod tests {
             1,
             "reentry reuses the same attachment instead of accumulating inactive guards"
         );
+        assert_eq!(
+            crate::bandwidth::take_download(&mut ctx.extensions)
+                .unwrap()
+                .remaining(),
+            1,
+            "the reattached limiter charges the generated body"
+        );
         assert!(
-            crate::bandwidth::take_download(&mut ctx.extensions).unwrap().delay() > Duration::ZERO,
+            download_schedule(&ctx).reserve_at(1, RESERVED_AT).delay() > Duration::ZERO,
             "reattaching the limiter must preserve the shared table's debt"
         );
         BandwidthLimitFilter::leave_body_scope(&mut ctx.extensions);
@@ -1167,10 +1187,8 @@ mod tests {
             plan.commit();
             BandwidthLimitFilter::leave_body_scope(&mut ctx.extensions);
         }
-        let mut body = Some(Bytes::from(vec![1_u8; 1000]));
-        expect_continue(&filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
         assert!(
-            upload_pace_delay(&ctx.extensions).is_some_and(|wait| !wait.is_zero()),
+            upload_schedule(&ctx).reserve_at(1, RESERVED_AT).delay() > Duration::ZERO,
             "both nested bodies depleted the same burst"
         );
     }
