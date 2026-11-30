@@ -79,10 +79,9 @@ pub(in crate::http) fn record_passive_health_outcome(
         return;
     }
     let upstream_failed = ctx.upstream_response_status.is_some_and(|status| status >= 500);
-    if ctx.response_size_limit_exceeded && !upstream_failed {
-        return;
-    }
-    if ctx.upgrade_failure == Some(crate::http::pingora::context::UpgradeFailure::Local) && !upstream_failed {
+    let local_failure = ctx.response_size_limit_exceeded
+        || ctx.upgrade_failure == Some(crate::http::pingora::context::UpgradeFailure::Local);
+    if local_failure && !upstream_failed {
         return;
     }
 

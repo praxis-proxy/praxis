@@ -88,6 +88,19 @@ pub(in crate::http) fn record_response_size_limit(ctx: &PingoraRequestCtx) {
     );
 }
 
+/// Classify the exchange as a local response-size failure on either backend.
+pub(in crate::http) fn mark_response_size_limit(
+    ctx: &mut PingoraRequestCtx,
+    actual: usize,
+    limit: usize,
+    message: &'static str,
+) {
+    ctx.response_size_limit_exceeded = true;
+    ctx.stamp_error_type(crate::http::pingora::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT);
+    record_response_size_limit(ctx);
+    tracing::warn!(status = 502, content_length = actual, limit, "{message}");
+}
+
 /// Classify and build the local 502 for an oversized response body.
 #[cfg(feature = "pingora")]
 pub(in crate::http) fn local_response_size_error(
@@ -96,10 +109,7 @@ pub(in crate::http) fn local_response_size_error(
     limit: usize,
     message: &'static str,
 ) -> Box<pingora_core::Error> {
-    ctx.response_size_limit_exceeded = true;
-    ctx.stamp_error_type(crate::http::pingora::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT);
-    record_response_size_limit(ctx);
-    tracing::warn!(status = 502, content_length = actual, limit, "{message}");
+    mark_response_size_limit(ctx, actual, limit, message);
     let mut error = pingora_core::Error::explain(
         pingora_core::ErrorType::HTTPStatus(502),
         "upstream response body exceeds the configured size limit",

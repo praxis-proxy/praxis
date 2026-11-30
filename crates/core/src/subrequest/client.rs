@@ -555,7 +555,7 @@ impl<C: Connector> SubRequestClient<C> {
                 candidate.status,
                 candidate.version,
                 sanitize_response_headers(candidate.headers),
-                trustworthy_content_length(candidate.headers),
+                declared_limit.and_then(|_limit| trustworthy_content_length(candidate.headers)),
             );
         };
         record_http_client_status(client_span, status);
@@ -806,7 +806,6 @@ impl<C: Connector> SubRequestClient<C> {
             None,
             framework_headers,
             false,
-            false,
             None,
         )
         .await
@@ -840,7 +839,6 @@ impl<C: Connector> SubRequestClient<C> {
             timeout,
             None,
             framework_headers,
-            false,
             false,
             Some(progress),
         )
@@ -880,7 +878,6 @@ impl<C: Connector> SubRequestClient<C> {
             None,
             framework_headers,
             true,
-            true,
             None,
         )
         .await
@@ -913,7 +910,6 @@ impl<C: Connector> SubRequestClient<C> {
             connect_attempt_cap,
             framework_headers,
             false,
-            false,
             None,
         )
         .await
@@ -935,7 +931,6 @@ impl<C: Connector> SubRequestClient<C> {
         connect_attempt_cap: Option<Duration>,
         framework_headers: Option<&FrameworkHeaders>,
         abandon_neutral: bool,
-        hedge_limits: bool,
         progress: Option<&RequestProgress>,
     ) -> Result<SubResponse, SubRequestError> {
         let effective_limit = max_response_bytes.min(self.max_response_bytes);
@@ -947,7 +942,8 @@ impl<C: Connector> SubRequestClient<C> {
                 connect_attempt_cap,
                 framework_headers,
                 abandon_neutral,
-                hedge_limits.then_some(effective_limit),
+                // Only hedge copies are abandon-neutral and judge declared lengths early.
+                abandon_neutral.then_some(effective_limit),
                 progress,
             )
             .await;
@@ -1012,7 +1008,7 @@ impl<C: Connector> SubRequestClient<C> {
                                 "sub-request response body exceeded limit"
                             );
                             session.shutdown().await;
-                            return Err(if hedge_limits {
+                            return Err(if abandon_neutral {
                                 SubRequestError::ResponseTooLargeWithStatus {
                                     actual,
                                     limit: effective_limit,

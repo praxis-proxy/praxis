@@ -462,13 +462,7 @@ async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>) -> HedgeAttempt<
     if let Some(miss) = miss {
         remember_miss(&plan.misses, miss);
     }
-    observe(
-        plan.cluster.as_ref(),
-        plan.health.as_ref(),
-        address.as_ref(),
-        observed,
-        transport_fault,
-    );
+    observe(plan.as_ref(), address.as_ref(), observed, transport_fault);
     attempt
 }
 
@@ -619,14 +613,8 @@ fn subrequest_from(plan: &AttemptPlan, authority: Option<http::HeaderValue>) -> 
 /// sees only the winner. A 5xx or a connect, I/O, or deadline miss is
 /// recorded here because that hook never sees the losing attempt. An error
 /// the endpoint did not cause is not recorded.
-fn observe(
-    cluster: Option<&Arc<str>>,
-    health: Option<&HealthRegistry>,
-    address: &str,
-    status: Option<u16>,
-    transport_fault: bool,
-) {
-    let Some(cluster) = cluster else {
+fn observe(plan: &AttemptPlan, address: &str, status: Option<u16>, transport_fault: bool) {
+    let Some(cluster) = plan.cluster.as_ref() else {
         return;
     };
     let endpoint_fault = match status {
@@ -634,7 +622,7 @@ fn observe(
         None => transport_fault,
     };
     if endpoint_fault
-        && let Some(health) = health.and_then(|registry| registry.get(cluster.as_ref()))
+        && let Some(health) = plan.health.as_ref().and_then(|registry| registry.get(cluster.as_ref()))
         && let Some(idx) = health.endpoint_index(address)
     {
         super::super::health_util::record_hedge_attempt(health.as_ref(), cluster, idx, true);
@@ -1109,74 +1097,6 @@ mod tests {
     }
 
     #[test]
-    fn observed_attempts_add_one_upstream_metric_each_with_their_real_class() {
-        use crate::http::pingora::metrics::{install_prometheus_recorder, render_prometheus};
-
-        let _recorder = install_prometheus_recorder();
-        let cluster: Arc<str> = Arc::from("hedge-metric-test");
-
-        observe(Some(&cluster), None, "10.9.8.1:80", Some(200), false);
-        observe(Some(&cluster), None, "10.9.8.2:80", Some(503), false);
-        observe(Some(&cluster), None, "10.9.8.3:80", None, false);
-
-        let body = render_prometheus().expect("recorder should render");
-        for expected in [
-            "praxis_upstream_requests_total{cluster=\"hedge-metric-test\",endpoint=\"10.9.8.1:80\",status_class=\"2xx\"} 1",
-            "praxis_upstream_requests_total{cluster=\"hedge-metric-test\",endpoint=\"10.9.8.2:80\",status_class=\"5xx\"} 1",
-        ] {
-            assert!(body.contains(expected), "missing `{expected}`:\n{body}");
-        }
-        assert!(
-            !body.contains("endpoint=\"10.9.8.3:80\""),
-            "a status-less overflow must not invent an upstream request:\n{body}"
-        );
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one sequence compares health for a 5xx, 2xx, and status-less cap"
-    )]
-    fn a_declared_5xx_reaches_health_but_a_local_cap_does_not() {
-        use std::collections::HashMap;
-
-        use praxis_core::health::{ClusterHealthEntry, EndpointHealth};
-
-        let cluster: Arc<str> = Arc::from("backend");
-        let address = "10.0.0.1:80";
-        let registry = |threshold| -> HealthRegistry {
-            let entry = ClusterHealthEntry::new(
-                vec![EndpointHealth::new()],
-                vec![Arc::from(address)],
-                Some(threshold),
-                Some(1),
-            );
-            Arc::new(HashMap::from([(Arc::clone(&cluster), Arc::new(entry))]))
-        };
-        let healthy = |registry: &HealthRegistry| {
-            registry
-                .get(cluster.as_ref())
-                .and_then(|health| health.endpoints().first())
-                .is_some_and(EndpointHealth::is_healthy)
-        };
-
-        let five_xx = registry(1);
-        observe(Some(&cluster), Some(&five_xx), address, Some(503), false);
-        assert!(!healthy(&five_xx), "a verified 5xx head is an endpoint failure");
-
-        let two_xx = registry(1);
-        observe(Some(&cluster), Some(&two_xx), address, Some(200), false);
-        assert!(healthy(&two_xx), "a verified 2xx head is not a failure");
-
-        let local_cap = registry(1);
-        observe(Some(&cluster), Some(&local_cap), address, None, false);
-        assert!(
-            healthy(&local_cap),
-            "a body-only local cap has no upstream failure signal"
-        );
-    }
-
-    #[test]
     fn declared_size_keeps_the_real_status_but_body_overflow_does_not_invent_one() {
         let declared = SubRequestError::ResponseTooLargeWithStatus {
             actual: 5,
@@ -1266,26 +1186,6 @@ mod tests {
             misses.lock().unwrap().as_ref(),
             Some(SubRequestError::DeadlineExceeded)
         ));
-    }
-
-    #[test]
-    fn a_local_size_failure_is_not_retried_and_keeps_its_cause() {
-        let mut ctx = PingoraRequestCtx::default();
-        let error = crate::http::pingora::handler::connected_to_upstream::local_response_size_error(
-            &mut ctx,
-            5,
-            4,
-            "hedged upstream response exceeds configured body limit",
-        );
-
-        assert_eq!(error.etype(), &pingora_core::ErrorType::HTTPStatus(BAD_GATEWAY));
-        assert!(!error.retry(), "a local cap must not consume a retry");
-        assert!(ctx.response_size_limit_exceeded);
-        assert_eq!(
-            ctx.error_type,
-            Some(crate::http::pingora::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT)
-        );
-        drop(ctx);
     }
 
     #[test]

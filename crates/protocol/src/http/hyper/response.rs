@@ -367,11 +367,8 @@ fn declared_response_over_limit(
     pipeline: &FilterPipeline,
     head: &Head,
 ) -> Option<(u64, usize)> {
-    if head.source_bodyless
-        || head.bodyless
-        || head.response.status.is_informational()
-        || is_bodyless(ctx, head.response.status)
-    {
+    // `head.bodyless` already holds `is_bodyless` for every accepted head.
+    if head.source_bodyless || head.bodyless {
         return None;
     }
     let method = &ctx.request_snapshot.as_ref()?.method;
@@ -387,16 +384,13 @@ fn declared_response_over_limit(
 /// Construct a local error reply when the source representation exceeds its limit.
 fn declared_response_limit_reply(flight: &mut Flight, head: &Head) -> Option<reply::LocalReply> {
     let (length, limit) = declared_response_over_limit(&flight.ctx, &flight.pipeline, head)?;
-    flight.ctx.response_size_limit_exceeded = true;
-    flight.ctx.stamp_error_type(metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT);
-    crate::http::pingora::handler::connected_to_upstream::record_response_size_limit(&flight.ctx);
-    flight.error = Some(ErrorOrigin::Other);
-    warn!(
-        status = 502,
-        content_length = length,
+    crate::http::pingora::handler::connected_to_upstream::mark_response_size_limit(
+        &mut flight.ctx,
+        usize::try_from(length).unwrap_or(usize::MAX),
         limit,
-        "upstream response exceeds configured body limit"
+        "upstream response exceeds configured body limit",
     );
+    flight.error = Some(ErrorOrigin::Other);
     let error = crate::http::pingora::handler::fail_to_proxy::response_size_limit_error();
     Some(reply::classified_error(&error, &flight.ctx, flight.version))
 }
@@ -651,7 +645,7 @@ mod tests {
             let mut head = unframed_head(status);
             head.source_bodyless = source_bodyless;
             head.source_content_length = Some(6);
-            head.bodyless = final_bodyless;
+            head.bodyless = final_bodyless || is_bodyless(&ctx, status);
 
             assert_eq!(
                 declared_response_over_limit(&ctx, &pipeline, &head),
