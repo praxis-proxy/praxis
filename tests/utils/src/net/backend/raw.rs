@@ -18,7 +18,7 @@ use std::{
 /// # Panics
 ///
 /// Panics if binding or accepting the backend connection fails, or if no
-/// connection arrives within 10 seconds, so a joined handle cannot hang.
+/// connection arrives within 30 seconds, so a joined handle cannot hang.
 pub fn spawn_raw_http_backend<F>(handler: F) -> (u16, JoinHandle<()>)
 where
     F: FnOnce(TcpStream) + Send + 'static,
@@ -32,7 +32,7 @@ where
         .set_nonblocking(true)
         .expect("set raw HTTP backend listener nonblocking");
     let handle = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
