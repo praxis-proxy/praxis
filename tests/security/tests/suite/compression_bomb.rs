@@ -140,6 +140,7 @@ fn chunked_encoded_response_ceiling_counts_compressed_bytes_only() {
     for limit in [GZIP_1MB_ZEROS.len(), GZIP_1MB_ZEROS.len() - 1] {
         let (prefix_seen, prefix_ack) = mpsc::channel();
         let (backend_port, backend) = spawn_raw_http_backend(move |mut stream| {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             read_http_request(&mut stream);
             stream
                 .write_all(
@@ -154,9 +155,16 @@ fn chunked_encoded_response_ceiling_counts_compressed_bytes_only() {
             write_chunk(&mut stream, &GZIP_1MB_ZEROS[..PREFIX]);
             stream.flush().unwrap();
             prefix_ack.recv_timeout(Duration::from_secs(5)).unwrap();
-            write_chunk(&mut stream, &GZIP_1MB_ZEROS[PREFIX..]);
-            stream.write_all(b"0\r\n\r\n").unwrap();
-            stream.flush().unwrap();
+            let tail = &GZIP_1MB_ZEROS[PREFIX..];
+            write!(stream, "{:x}\r\n", tail.len()).unwrap();
+            stream.write_all(tail).unwrap();
+            let completion = stream
+                .write_all(b"\r\n")
+                .and_then(|()| stream.write_all(b"0\r\n\r\n"))
+                .and_then(|()| stream.flush());
+            if limit == GZIP_1MB_ZEROS.len() {
+                completion.unwrap();
+            }
             let mut ignored = [0_u8; 1];
             while matches!(stream.read(&mut ignored), Ok(count) if count > 0) {}
         });

@@ -635,14 +635,20 @@ fn assert_response_size_limit_trace(spans: &[Span]) {
         Some("response_size_limit"),
         "the event carries only the bounded local policy cause"
     );
-    assert!(
-        event
-            .attributes
-            .iter()
-            .all(|attribute| !attribute.key.contains("body") && !attribute.key.contains("length")),
-        "the event must not expose body or length metadata: {:?}",
-        event.attributes
-    );
+    for attribute in &event.attributes {
+        assert!(
+            [
+                "error.type",
+                "level",
+                "target",
+                "code.file.path",
+                "code.module.name",
+                "code.line.number"
+            ]
+            .contains(&attribute.key.as_str()),
+            "unexpected response-size event attribute: {attribute:?}"
+        );
+    }
 }
 
 fn probe_tls_rejection(endpoint: &str) -> String {

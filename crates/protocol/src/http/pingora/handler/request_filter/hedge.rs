@@ -448,9 +448,10 @@ async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>) -> HedgeAttempt<
         // The peer was never dialed, so this is not a passive-health failure.
         // Keep the miss so a race that never gets an HTTP response is still an
         // upstream connect error for the client.
-        if let Ok(mut slot) = plan.misses.lock() {
-            *slot = Some(SubRequestError::Connect("upstream peer could not be built".to_owned()));
-        }
+        remember_miss(
+            &plan.misses,
+            SubRequestError::Connect("upstream peer could not be built".to_owned()),
+        );
         return missed();
     };
     // Runtime trust anchors apply only where the cluster set no CA of its own;
@@ -458,13 +459,35 @@ async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>) -> HedgeAttempt<
     peer.trust_anchors = plan.client.upstream_ca();
     let (attempt, transport_fault, miss) = Box::pin(exchange(plan.as_ref(), upstream.as_ref(), Box::new(peer))).await;
     let observed = observed_status(attempt.status, miss.as_ref());
-    if let Some(miss) = miss
-        && let Ok(mut slot) = plan.misses.lock()
+    if let Some(miss) = miss {
+        remember_miss(&plan.misses, miss);
+    }
+    observe(
+        plan.cluster.as_ref(),
+        plan.health.as_ref(),
+        address.as_ref(),
+        observed,
+        transport_fault,
+    );
+    attempt
+}
+
+/// Keep a halting response-size failure when a sibling later fails.
+fn remember_miss(misses: &Mutex<Option<SubRequestError>>, miss: SubRequestError) {
+    if let Ok(mut slot) = misses.lock()
+        && !slot.as_ref().is_some_and(halts_for_size)
     {
         *slot = Some(miss);
     }
-    observe(plan.as_ref(), address.as_ref(), observed, transport_fault);
-    attempt
+}
+
+/// Whether a local size failure prevents further hedge attempts.
+fn halts_for_size(error: &SubRequestError) -> bool {
+    match error {
+        SubRequestError::ResponseTooLarge { .. } => true,
+        SubRequestError::ResponseTooLargeWithStatus { status, .. } => !(500..600).contains(status),
+        _ => false,
+    }
 }
 
 /// Send `upstream` and map a transport failure to a missed attempt.
@@ -515,15 +538,10 @@ fn observed_status(status: Option<u16>, miss: Option<&SubRequestError>) -> Optio
     })
 }
 
-/// No HTTP response. An oversized body ends the race; only a connect, I/O,
-/// or deadline failure counts against the endpoint.
+/// No HTTP response. A non-5xx size failure stops new attempts; only a connect,
+/// I/O, or deadline failure counts against the endpoint.
 fn missed_exchange(err: SubRequestError) -> (HedgeAttempt<SubResponse>, bool, Option<SubRequestError>) {
-    let halt = match &err {
-        SubRequestError::ResponseTooLarge { .. } => true,
-        // A real 5xx is a failed attempt, not a reason to stop hedging.
-        SubRequestError::ResponseTooLargeWithStatus { status, .. } => !(500..600).contains(status),
-        _ => false,
-    };
+    let halt = halts_for_size(&err);
     let fault = endpoint_transport_fault(&err);
     (
         HedgeAttempt {
@@ -601,18 +619,7 @@ fn subrequest_from(plan: &AttemptPlan, authority: Option<http::HeaderValue>) -> 
 /// sees only the winner. A 5xx or a connect, I/O, or deadline miss is
 /// recorded here because that hook never sees the losing attempt. An error
 /// the endpoint did not cause is not recorded.
-fn observe(plan: &AttemptPlan, address: &str, status: Option<u16>, transport_fault: bool) {
-    observe_attempt(
-        plan.cluster.as_ref(),
-        plan.health.as_ref(),
-        address,
-        status,
-        transport_fault,
-    );
-}
-
-/// Record one finished attempt against metrics and passive health.
-fn observe_attempt(
+fn observe(
     cluster: Option<&Arc<str>>,
     health: Option<&HealthRegistry>,
     address: &str,
@@ -1108,9 +1115,9 @@ mod tests {
         let _recorder = install_prometheus_recorder();
         let cluster: Arc<str> = Arc::from("hedge-metric-test");
 
-        observe_attempt(Some(&cluster), None, "10.9.8.1:80", Some(200), false);
-        observe_attempt(Some(&cluster), None, "10.9.8.2:80", Some(503), false);
-        observe_attempt(Some(&cluster), None, "10.9.8.3:80", None, false);
+        observe(Some(&cluster), None, "10.9.8.1:80", Some(200), false);
+        observe(Some(&cluster), None, "10.9.8.2:80", Some(503), false);
+        observe(Some(&cluster), None, "10.9.8.3:80", None, false);
 
         let body = render_prometheus().expect("recorder should render");
         for expected in [
@@ -1154,15 +1161,15 @@ mod tests {
         };
 
         let five_xx = registry(1);
-        observe_attempt(Some(&cluster), Some(&five_xx), address, Some(503), false);
+        observe(Some(&cluster), Some(&five_xx), address, Some(503), false);
         assert!(!healthy(&five_xx), "a verified 5xx head is an endpoint failure");
 
         let two_xx = registry(1);
-        observe_attempt(Some(&cluster), Some(&two_xx), address, Some(200), false);
+        observe(Some(&cluster), Some(&two_xx), address, Some(200), false);
         assert!(healthy(&two_xx), "a verified 2xx head is not a failure");
 
         let local_cap = registry(1);
-        observe_attempt(Some(&cluster), Some(&local_cap), address, None, false);
+        observe(Some(&cluster), Some(&local_cap), address, None, false);
         assert!(
             healthy(&local_cap),
             "a body-only local cap has no upstream failure signal"
@@ -1215,6 +1222,50 @@ mod tests {
             "a real 5xx leaves the race free to try another endpoint"
         );
         assert!(missed_exchange(overflow).0.halt, "a body overflow is the local cap");
+    }
+
+    #[test]
+    fn local_size_miss_survives_a_sibling_failure_in_either_order() {
+        for size_first in [false, true] {
+            let misses = Mutex::new(None);
+            let size = SubRequestError::ResponseTooLargeWithStatus {
+                actual: 5,
+                limit: 4,
+                status: 200,
+            };
+            if size_first {
+                remember_miss(&misses, size);
+                remember_miss(&misses, SubRequestError::DeadlineExceeded);
+            } else {
+                remember_miss(&misses, SubRequestError::DeadlineExceeded);
+                remember_miss(&misses, size);
+            }
+            assert!(
+                matches!(
+                    misses.lock().unwrap().as_ref(),
+                    Some(SubRequestError::ResponseTooLargeWithStatus { status: 200, .. })
+                ),
+                "the local size failure must survive, size_first={size_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_upstream_5xx_does_not_override_a_later_transport_error() {
+        let misses = Mutex::new(None);
+        remember_miss(
+            &misses,
+            SubRequestError::ResponseTooLargeWithStatus {
+                actual: 5,
+                limit: 4,
+                status: 503,
+            },
+        );
+        remember_miss(&misses, SubRequestError::DeadlineExceeded);
+        assert!(matches!(
+            misses.lock().unwrap().as_ref(),
+            Some(SubRequestError::DeadlineExceeded)
+        ));
     }
 
     #[test]

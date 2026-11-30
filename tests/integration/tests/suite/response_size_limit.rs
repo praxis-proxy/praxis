@@ -9,7 +9,7 @@ use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     sync::{Arc, mpsc},
     thread,
     thread::JoinHandle,
@@ -21,11 +21,9 @@ use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter, HttpFilterContext,
     Rejection,
 };
-#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
-use praxis_test_utils::bind_unique_port;
 use praxis_test_utils::{
-    H1Completion, H1Response, H2Response, custom_filter_yaml, free_port, h2c_grpc_call, http_get, read_h1_response,
-    read_http_request, spawn_raw_http_backend, start_full_proxy, start_full_proxy_with_registry,
+    H1Completion, H1Response, H2Response, bind_unique_port, custom_filter_yaml, free_port, h2c_grpc_call, http_get,
+    read_h1_response, read_http_request, spawn_raw_http_backend, start_full_proxy, start_full_proxy_with_registry,
     start_recording_backend, wait_for_tcp,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -423,6 +421,13 @@ fn ambiguous_origin_framing_stays_with_existing_http_validation() {
             observed.status.is_some(),
             "{label}: the proxy must either reject the origin response or answer it: {observed:?}"
         );
+        if label == "conflicting Content-Length fields" {
+            assert_eq!(
+                observed.status,
+                Some(502),
+                "RFC 9112 §6.3 requires a proxy to reject an invalid origin Content-Length"
+            );
+        }
         let has_transfer_encoding = observed.headers.iter().any(|(name, _)| name == "transfer-encoding");
         let has_content_length = observed.headers.iter().any(|(name, _)| name == "content-length");
         assert!(
@@ -599,8 +604,12 @@ fn declared_response_limit_cleans_up_a_post_upload_after_the_local_502() {
     let (backend_port, backend) = spawn_raw_http_backend(move |stream| {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(stream);
-        read_h1_request_head(&mut reader);
-        head_sent.send(()).unwrap();
+        let head = read_h1_head(&mut reader).map(|_| ());
+        let complete = head.is_ok();
+        let _sent = head_sent.send(head);
+        if !complete {
+            return;
+        }
 
         let mut prefix = [0; 3];
         reader.read_exact(&mut prefix).unwrap();
@@ -626,7 +635,10 @@ fn declared_response_limit_cleans_up_a_post_upload_after_the_local_502() {
     client
         .write_all(b"POST /oversized HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 8\r\n\r\n")
         .unwrap();
-    head_received.recv_timeout(Duration::from_secs(5)).unwrap();
+    head_received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("the upstream must receive a complete request head");
     client.write_all(b"abc").unwrap();
     assert_eq!(prefix_received.recv_timeout(Duration::from_secs(5)).unwrap(), *b"abc");
     send_response.send(()).unwrap();
@@ -695,8 +707,12 @@ fn hyper_size_limit_closes_a_partial_post_without_reusing_either_connection() {
     let (backend_port, backend) = spawn_raw_http_backend(move |stream| {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(stream);
-        read_h1_request_head(&mut reader);
-        head_sent.send(()).unwrap();
+        let head = read_h1_head(&mut reader).map(|_| ());
+        let complete = head.is_ok();
+        let _sent = head_sent.send(head);
+        if !complete {
+            return;
+        }
 
         let mut prefix = [0; 3];
         reader.read_exact(&mut prefix).unwrap();
@@ -721,7 +737,10 @@ fn hyper_size_limit_closes_a_partial_post_without_reusing_either_connection() {
     client
         .write_all(b"POST /oversized HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 8\r\n\r\n")
         .unwrap();
-    head_received.recv_timeout(Duration::from_secs(5)).unwrap();
+    head_received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("the upstream must receive a complete request head");
     client.write_all(b"abc").unwrap();
     assert_eq!(prefix_received.recv_timeout(Duration::from_secs(5)).unwrap(), *b"abc");
     send_response.send(()).unwrap();
@@ -862,6 +881,7 @@ fn absent_length_keeps_incremental_response_limit_enforcement() {
     let proxy = start_full_proxy(&config(free_port(), backend_port));
     wait_for_tcp(proxy.addr());
     let mut client = TcpStream::connect(proxy.addr()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -869,29 +889,33 @@ fn absent_length_keeps_incremental_response_limit_enforcement() {
     let (body_sent, body_received) = mpsc::channel();
     let reader = thread::spawn(move || {
         let mut reader = BufReader::new(client);
-        let mut header = Vec::new();
-        loop {
-            let mut line = Vec::new();
-            if reader.read_until(b'\n', &mut line).is_err() {
-                break;
-            }
-            let end = line == b"\r\n";
-            header.extend_from_slice(&line);
-            if end {
-                break;
-            }
-        }
-        let _sent = header_sent.send(header);
+        let header = read_h1_head(&mut reader);
+        let header = match header {
+            Ok(header) => {
+                let _sent = header_sent.send(Ok(header.clone()));
+                header
+            },
+            Err(error) => {
+                let _sent = header_sent.send(Err(error));
+                return;
+            },
+        };
         let mut body = Vec::new();
-        let _read = reader.read_to_end(&mut body);
-        let _sent = body_sent.send(body);
+        let mut replay = BufReader::new(std::io::Read::chain(std::io::Cursor::new(header), reader));
+        let response = read_h1_response(&mut replay, false, 1024, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        });
+        let _sent = body_sent.send((response, body));
     });
     head_received.recv_timeout(Duration::from_secs(5)).unwrap();
     let before_release = header_received.recv_timeout(Duration::from_secs(3));
     let received_before_release = before_release.is_ok();
     release_body.send(()).unwrap();
-    let header = before_release.unwrap_or_else(|_| header_received.recv_timeout(Duration::from_secs(5)).unwrap());
-    let body = body_received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let header = before_release
+        .unwrap_or_else(|_| header_received.recv_timeout(Duration::from_secs(5)).unwrap())
+        .expect("the client must receive a complete response head");
+    let (response, body) = body_received.recv_timeout(Duration::from_secs(5)).unwrap();
     reader.join().unwrap();
     backend.join().unwrap();
 
@@ -909,6 +933,12 @@ fn absent_length_keeps_incremental_response_limit_enforcement() {
         !body.windows(b"secret".len()).any(|window| window == b"secret"),
         "the incremental limit must stop the over-limit chunk"
     );
+    assert!(
+        body.len() <= 4,
+        "the response must not exceed the four-byte limit: {response:?}"
+    );
+    assert_eq!(response.completion, None, "{response:?}");
+    assert!(response.abort.is_some(), "{response:?}");
     assert!(
         !body.ends_with(b"0\r\n\r\n"),
         "the incremental overflow must not complete the chunked response"
@@ -1085,6 +1115,116 @@ fn hedged_5xx_with_an_oversized_length_still_lets_a_healthy_copy_win() {
             1,
             "initial={initial_requests}: the healthy copy ran once"
         );
+    }
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+#[test]
+fn hedged_size_error_survives_a_later_sibling_timeout() {
+    let first = CountedHeldBackend::start(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+        b"",
+    );
+    let second = CountedHeldBackend::start(b"", b"");
+    let mut config = hedge_config(
+        free_port(),
+        &[first.port(), second.port()],
+        2,
+        None,
+        "  max_response_bytes: 4\n",
+        false,
+    );
+    let load_balancer = config
+        .filter_chains
+        .iter_mut()
+        .flat_map(|chain| &mut chain.filters)
+        .find(|filter| filter.filter_type == "load_balancer")
+        .unwrap();
+    let cluster = load_balancer
+        .config
+        .get_mut("clusters")
+        .unwrap()
+        .as_sequence_mut()
+        .unwrap()
+        .first_mut()
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    cluster.insert(
+        "retry_policy".into(),
+        serde_yaml::from_str("max_retries: 0\nper_try_timeout_ms: 500").unwrap(),
+    );
+    let proxy = start_full_proxy(&config);
+    wait_for_tcp(proxy.addr());
+    let (status, body) = http_get(proxy.addr(), "/", None);
+
+    assert_eq!(
+        status, 502,
+        "a sibling timeout must not mask the local size policy: {body}"
+    );
+    assert!(
+        body.contains("Upstream response body exceeds the configured size limit"),
+        "the local size cause must survive the later timeout: {body}"
+    );
+    assert_eq!(first.requests(), 1);
+    assert_eq!(second.requests(), 1);
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+#[test]
+fn hedged_size_error_does_not_mask_an_inflight_response() {
+    for (head, status) in [
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nokay"[..],
+            200,
+        ),
+        (
+            &b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nokay"[..],
+            503,
+        ),
+    ] {
+        let (started, sibling_started) = mpsc::channel();
+        let (closed, size_closed) = mpsc::channel();
+        let (oversized_port, oversized) = spawn_raw_http_backend(move |mut stream| {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            read_http_request(&mut stream);
+            sibling_started.recv_timeout(Duration::from_secs(5)).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let result = stream.read(&mut [0; 1]);
+            assert!(
+                matches!(result, Ok(0))
+                    || result
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+                "the oversized upstream must close: {result:?}"
+            );
+            closed.send(()).unwrap();
+        });
+        let (sibling_port, sibling) = spawn_raw_http_backend(move |mut stream| {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            read_http_request(&mut stream);
+            started.send(()).unwrap();
+            size_closed.recv_timeout(Duration::from_secs(5)).unwrap();
+            stream.write_all(head).unwrap();
+        });
+        let config = hedge_config(
+            free_port(),
+            &[oversized_port, sibling_port],
+            2,
+            None,
+            "  max_response_bytes: 4\n",
+            false,
+        );
+        let proxy = start_full_proxy(&config);
+        wait_for_tcp(proxy.addr());
+        let (actual_status, body) = http_get(proxy.addr(), "/", None);
+        oversized.join().unwrap();
+        sibling.join().unwrap();
+
+        assert_eq!(actual_status, status);
+        assert_eq!(body, "okay");
     }
 }
 
@@ -1401,13 +1541,32 @@ fn body_shrinking_registry() -> FilterRegistry {
     registry
 }
 
-/// Read an HTTP/1 request head without consuming an incomplete request body.
-fn read_h1_request_head(reader: &mut BufReader<TcpStream>) {
+#[test]
+fn incomplete_http_head_returns_unexpected_eof() {
+    let mut incomplete = std::io::Cursor::new(b"GET / HTTP/1.1\r\nHost: localhost\r\n");
+    assert_eq!(
+        read_h1_head(&mut incomplete).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(read_h1_head(&mut std::io::Cursor::new(head)).unwrap(), head);
+}
+
+/// Read a complete HTTP/1 head without consuming body bytes.
+fn read_h1_head(reader: &mut impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
     loop {
         let mut line = Vec::new();
-        reader.read_until(b'\n', &mut line).unwrap();
-        if line == b"\r\n" {
-            return;
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection ended before its headers",
+            ));
+        }
+        let complete = line == b"\r\n";
+        head.extend_from_slice(&line);
+        if complete {
+            return Ok(head);
         }
     }
 }
@@ -1421,7 +1580,7 @@ fn held_h2_backend(
     tokio::sync::oneshot::Sender<()>,
     JoinHandle<()>,
 ) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (listener, _) = bind_unique_port();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let (head_sent, head_received) = mpsc::channel();
@@ -1510,10 +1669,17 @@ async fn assert_h2_upstream_rejected_early(downstream_h2: bool) {
         let DownstreamResponse::Http1(response) = response else {
             panic!("expected an HTTP/1 response");
         };
+        let mut body = Vec::new();
+        let observed = read_h1_response(&mut std::io::Cursor::new(&response), false, 1024, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(observed.status, Some(502), "{observed:?}");
+        assert_eq!(observed.completion, Some(H1Completion::ContentLength), "{observed:?}");
+        assert_eq!(observed.abort, None, "{observed:?}");
         assert!(
-            response.starts_with(b"HTTP/1.1 502"),
-            "{}",
-            String::from_utf8_lossy(&response)
+            String::from_utf8_lossy(&body).contains("configured size limit"),
+            "the complete error must identify the size policy: {observed:?}"
         );
         assert!(
             !response.windows(5).any(|window| window == b"leak!"),

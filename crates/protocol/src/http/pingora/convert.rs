@@ -123,11 +123,7 @@ pub(crate) async fn send_rejection_for(
         return send_rejection(session, rejection).await;
     }
     // Path 1: gRPC filter already set grpc-status, just frame it.
-    if rejection
-        .headers
-        .iter()
-        .any(|(name, _value)| name.eq_ignore_ascii_case("grpc-status"))
-    {
+    if rejection_has_grpc_status(&rejection) {
         Box::pin(crate::http::pingora::grpc_trailers::send_grpc_rejection(
             session, &rejection, ctx,
         ))
@@ -151,6 +147,19 @@ pub(crate) async fn send_rejection_for(
     }
     // Path 3: plain HTTP rejection.
     send_rejection(session, rejection).await;
+}
+
+/// Whether a rejection carries a gRPC status in either header representation.
+#[cfg(any(feature = "pingora", feature = "hyper"))]
+pub(in crate::http) fn rejection_has_grpc_status(rejection: &Rejection) -> bool {
+    rejection
+        .headers
+        .iter()
+        .any(|(name, _value)| name.eq_ignore_ascii_case("grpc-status"))
+        || rejection
+            .header_map
+            .as_deref()
+            .is_some_and(|headers| headers.contains_key("grpc-status"))
 }
 
 /// The text to carry as `grpc-message` for a rejection.
@@ -299,6 +308,51 @@ mod tests {
     use http::StatusCode;
 
     use super::*;
+
+    #[tokio::test]
+    async fn rejection_preserves_grpc_status_from_header_map() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        for armed in [false, true] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            client
+                .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/grpc\r\n\r\n")
+                .await
+                .unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let mut ctx = crate::http::pingora::context::PingoraRequestCtx::default();
+            if armed {
+                ctx.extensions.insert(praxis_filter::GrpcErrorMapping::new(
+                    praxis_core::grpc::GrpcKind::Grpc,
+                    true,
+                ));
+            }
+            let status = if armed { 503 } else { 200 };
+            let mut rejection = Rejection::status(status);
+            let mut headers = http::HeaderMap::new();
+            headers.insert("grpc-status", http::HeaderValue::from_static("7"));
+            rejection.header_map = Some(Box::new(headers));
+
+            send_rejection_for(&mut session, rejection, &mut ctx).await;
+
+            assert_eq!(
+                ctx.grpc_completion
+                    .as_ref()
+                    .map(praxis_core::grpc::GrpcCompletion::raw_code),
+                Some(7),
+                "the delivered map-only status must be captured, armed={armed}"
+            );
+            drop(ctx);
+            drop(session);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.to_ascii_lowercase().contains("grpc-status: 7\r\n"),
+                "the explicit status must reach the client, armed={armed}: {response}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn rejection_delivery_preserves_head_metadata_without_payload() {

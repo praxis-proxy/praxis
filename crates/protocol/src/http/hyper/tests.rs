@@ -1107,7 +1107,8 @@ async fn late_first_chunk_streams_behind_an_early_head() {
 
 #[tokio::test]
 async fn declared_oversize_response_is_complete_502_and_does_not_retry() {
-    let backend = Backend::start(Reply::Late("secret")).await;
+    let release = Arc::new(Notify::new());
+    let backend = Backend::start(Reply::Held("secret", Arc::clone(&release))).await;
     let settings = "
             retry_policy:
               max_retries: 1
@@ -1116,9 +1117,9 @@ async fn declared_oversize_response_is_complete_502_and_does_not_retry() {
     let yaml = with_cluster(&routed_yaml(backend.addr, ""), settings);
     let yaml = format!("{yaml}\nbody_limits:\n  max_response_bytes: 4\n");
     let proxy = Proxy::start(&yaml).await;
-    let started = Instant::now();
-
-    let response = proxy.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n").await;
+    let response = tokio::time::timeout(Duration::from_secs(5), proxy.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")).await;
+    release.notify_one();
+    let response = response.expect("the 502 must complete before the upstream body is released");
 
     assert_eq!(response.status, 502, "the uncommitted upstream head becomes a 502");
     assert!(
@@ -1129,10 +1130,6 @@ async fn declared_oversize_response_is_complete_502_and_does_not_retry() {
         response.body
     );
     assert!(!response.body.contains("secret"), "the body must not be exposed");
-    assert!(
-        started.elapsed() < LATE_BODY_DELAY,
-        "the 502 must complete while the upstream still withholds its body"
-    );
     assert_eq!(backend.requests().len(), 1, "the local limit must not trigger a retry");
 }
 
@@ -1838,6 +1835,9 @@ enum Reply {
     /// Write these bytes.
     Fixed(Vec<u8>),
 
+    /// Hold the response body until the test releases it.
+    Held(&'static str, Arc<Notify>),
+
     /// Answer the first request on each connection with these bytes; read a
     /// later one whole, then close the connection without answering it.
     KillOnReuse(Vec<u8>),
@@ -1935,6 +1935,7 @@ async fn serve(mut socket: TcpStream, connection: usize, reply: Reply, log: Arc<
         Reply::AbortMidBody
         | Reply::Dribble
         | Reply::Fixed(_)
+        | Reply::Held(..)
         | Reply::KillOnReuse(_)
         | Reply::Late(_)
         | Reply::PartialHeadAfterWarm
@@ -1983,12 +1984,23 @@ async fn respond(socket: &mut TcpStream, reply: &Reply, turn: Turn) -> bool {
             tokio::time::sleep(LATE_BODY_DELAY).await;
             socket.write_all(body.as_bytes()).await.is_ok()
         },
+        Reply::Held(body, release) => hold_body(socket, body, release).await,
         Reply::Dribble => dribble(socket).await,
         Reply::Absorb | Reply::Deaf | Reply::Early(_) | Reply::Silent => {
             tokio::time::sleep(Duration::from_secs(30)).await;
             true
         },
     }
+}
+
+/// Send the head immediately and hold the body until released.
+async fn hold_body(socket: &mut TcpStream, body: &str, release: &Notify) -> bool {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+    if socket.write_all(head.as_bytes()).await.is_err() {
+        return false;
+    }
+    release.notified().await;
+    socket.write_all(body.as_bytes()).await.is_ok()
 }
 
 /// Keep the warmup connection alive, then fail every later response after

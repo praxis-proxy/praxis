@@ -53,12 +53,12 @@
     reason = "test code"
 )]
 
-use std::{io::Write as _, sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    free_port, http_get, http_post, read_http_request, spawn_raw_http_backend, start_backend_with_shutdown,
-    start_full_proxy, start_proxy, wait_for_tcp,
+    BackendGuard, RequestLog, free_port, http_get, http_post, start_backend_with_shutdown, start_full_proxy,
+    start_proxy, start_recording_backend, wait_for_tcp,
 };
 
 // -----------------------------------------------------------------------------
@@ -88,11 +88,8 @@ fn metric_count(body: &str, metric: &str, labels: &[&str]) -> Option<f64> {
 }
 
 /// Serve one raw response after consuming a request.
-fn raw_response_backend(response: &'static [u8]) -> (u16, std::thread::JoinHandle<()>) {
-    spawn_raw_http_backend(move |mut stream| {
-        read_http_request(&mut stream);
-        stream.write_all(response).unwrap();
-    })
+fn raw_response_backend(response: &'static [u8]) -> (BackendGuard, RequestLog) {
+    start_recording_backend(move |_| response.to_vec())
 }
 
 /// Poll `/metrics` until the `error_type` counter rises above `baseline`,
@@ -334,16 +331,19 @@ insecure_options:
 #[test]
 fn errors_total_counts_declared_response_size_limits() {
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (backend_port, backend) =
+    let (backend, backend_requests) =
         raw_response_backend(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
-    let (ambiguous_transfer_port, ambiguous_transfer_backend) = raw_response_backend(
+    let (ambiguous_transfer_backend, ambiguous_transfer_requests) = raw_response_backend(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n6\r\nsecret\r\n0\r\n\r\n",
     );
-    let (ambiguous_length_port, ambiguous_length_backend) = raw_response_backend(
+    let (ambiguous_length_backend, ambiguous_length_requests) = raw_response_backend(
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
     );
     let proxy_port = free_port();
     let admin_port = free_port();
+    let backend_port = backend.port();
+    let ambiguous_transfer_port = ambiguous_transfer_backend.port();
+    let ambiguous_length_port = ambiguous_length_backend.port();
     let yaml = format!(
         r#"
 admin:
@@ -395,14 +395,29 @@ insecure_options:
     )
     .unwrap_or(0.0);
     let (status, body) = http_get(proxy.addr(), "/oversized", None);
-    backend.join().unwrap();
+    assert_eq!(
+        backend_requests.lock().unwrap().len(),
+        1,
+        "the origin must receive the request"
+    );
     assert_eq!(status, 502, "declared oversized responses become local 502s");
     assert!(
         body.contains("Upstream response body exceeds the configured size limit"),
         "the request must fail through declared-length admission: {body}"
     );
 
-    let scrape = wait_for_error(&admin, "response_size_limit", before);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let scrape = loop {
+        let scrape = http_get(&admin, "/metrics", None).1;
+        if (error_count(&scrape, "response_size_limit") == Some(before + 1.0)
+            && metric_count(&scrape, "praxis_upstream_requests_total{", &upstream_2xx_labels)
+                == Some(before_upstream_2xx + 1.0))
+            || std::time::Instant::now() >= deadline
+        {
+            break scrape;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let after = error_count(&scrape, "response_size_limit").unwrap_or(0.0);
     assert!(
         (after - before - 1.0).abs() < f64::EPSILON,
@@ -425,12 +440,16 @@ insecure_options:
         "a local response-size policy is not an upstream connect failure:\n{scrape}"
     );
 
-    for (path, ambiguous_backend) in [
-        ("/ambiguous-transfer", ambiguous_transfer_backend),
-        ("/ambiguous-length", ambiguous_length_backend),
+    for (path, requests) in [
+        ("/ambiguous-transfer", ambiguous_transfer_requests),
+        ("/ambiguous-length", ambiguous_length_requests),
     ] {
         let (status, body) = http_get(proxy.addr(), path, None);
-        ambiguous_backend.join().unwrap();
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "{path}: the origin must receive the request"
+        );
         assert!(
             (200..=599).contains(&status),
             "{path}: the parser or proxy must return a final HTTP response"

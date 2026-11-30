@@ -266,7 +266,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   that may still hedge.
 - Record the delivered `grpc-status` in access logs for proxy-generated gRPC
   errors, which remain HTTP 200 on the wire, instead of `-`; also clear a
-  stale upstream status when a plain local reply is delivered.
+  stale upstream status when a plain local reply is delivered. Preserve explicit
+  `grpc-status` from filter rejections in either header representation.
 - Deprecation warnings describe settings in the candidate configuration without
   implying that the configuration is already active.
 - Validate the final WebSocket handshake after response filters and reject

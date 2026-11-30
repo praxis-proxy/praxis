@@ -3,8 +3,6 @@
 
 //! Tests for structured error responses on upstream failures.
 
-use std::io::Write as _;
-
 use http::HeaderValue;
 use praxis_core::config::Config;
 use praxis_filter::{
@@ -12,9 +10,9 @@ use praxis_filter::{
     FormattedErrorResponse, HttpFilter, HttpFilterContext,
 };
 use praxis_test_utils::{
-    custom_filter_yaml, free_port, http_get, http_send, parse_body, parse_header, parse_status, read_http_request,
-    registry_with, simple_proxy_yaml, spawn_raw_http_backend, start_full_proxy_with_registry, start_proxy,
-    start_proxy_with_registry, wait_for_tcp,
+    custom_filter_yaml, free_port, http_get, http_send, parse_body, parse_header, parse_status, registry_with,
+    simple_proxy_yaml, start_full_proxy_with_registry, start_proxy, start_proxy_with_registry, start_recording_backend,
+    wait_for_tcp,
 };
 
 // -----------------------------------------------------------------------------
@@ -176,15 +174,12 @@ fn external_filter_controls_error_response_envelope() {
 
 #[test]
 fn oversized_upstream_response_uses_the_formatter_size_cause_without_body_content() {
-    let (backend_port, backend) = spawn_raw_http_backend(|mut stream| {
-        read_http_request(&mut stream);
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret")
-            .unwrap();
+    let (backend, requests) = start_recording_backend(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret".to_vec()
     });
     let yaml = format!(
         "{}\nbody_limits:\n  max_response_bytes: 4\n",
-        custom_filter_yaml(free_port(), backend_port, "test_error_formatter")
+        custom_filter_yaml(free_port(), backend.port(), "test_error_formatter")
     );
     let config = Config::from_yaml(&yaml).unwrap();
     let registry = registry_with("test_error_formatter", || Box::new(InstallErrorFormatterFilter));
@@ -195,7 +190,7 @@ fn oversized_upstream_response_uses_the_formatter_size_cause_without_body_conten
         proxy.addr(),
         "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
-    backend.join().unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1, "the origin must receive the request");
 
     assert_eq!(parse_status(&raw), 502, "the local response size policy is a 502");
     assert_eq!(

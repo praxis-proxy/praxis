@@ -443,6 +443,10 @@ fn gzip_response_ceiling_counts_upstream_content_before_encoding() {
                     "the local error bypasses response compression: {result:?}"
                 );
                 assert!(
+                    String::from_utf8_lossy(&wire).contains("Upstream response body exceeds the configured size limit"),
+                    "the local error must identify the size policy: {result:?}"
+                );
+                assert!(
                     !wire
                         .windows(body.len().min(16))
                         .any(|window| window == &body.as_bytes()[..body.len().min(16)]),
@@ -475,7 +479,7 @@ fn gzip_response_ceiling_counts_unknown_length_upstream_before_encoding() {
             } else {
                 PayloadSpec::binary(u64::try_from(length).unwrap(), 77412).chunk(0, length)
             };
-            let (backend_port, backend) = chunked_bytes_backend(body.clone());
+            let (backend_port, backend) = chunked_bytes_backend(body.clone(), LIMIT);
             let yaml = format!(
                 "body_limits:\n  max_response_bytes: {LIMIT}\n{}",
                 regression_yaml(free_port(), backend_port, "probe", "min_size_bytes: 1")
@@ -650,7 +654,7 @@ fn gzip_configuration_reload_uses_current_levels_and_honors_removal() {
 
 /// Serve `body` as a chunked upstream response with no declared length.
 #[cfg(feature = "pingora")]
-fn chunked_bytes_backend(body: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
+fn chunked_bytes_backend(body: Vec<u8>, limit: usize) -> (u16, std::thread::JoinHandle<()>) {
     use std::io::Write as _;
 
     spawn_raw_http_backend(move |mut stream| {
@@ -664,12 +668,23 @@ fn chunked_bytes_backend(body: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
                   \r\n",
             )
             .unwrap();
+        let mut sent = 0;
         for chunk in body.chunks(65_536) {
-            write!(stream, "{:x}\r\n", chunk.len()).unwrap();
-            stream.write_all(chunk).unwrap();
-            stream.write_all(b"\r\n").unwrap();
+            let result = write!(stream, "{:x}\r\n", chunk.len())
+                .and_then(|()| stream.write_all(chunk))
+                .and_then(|()| stream.write_all(b"\r\n"));
+            if let Err(error) = result {
+                assert!(
+                    body.len() > limit && sent >= limit,
+                    "the backend failed before sending the allowed prefix: {error}"
+                );
+                return;
+            }
+            sent += chunk.len();
         }
-        stream.write_all(b"0\r\n\r\n").unwrap();
+        if let Err(error) = stream.write_all(b"0\r\n\r\n") {
+            assert!(body.len() > limit, "the in-limit backend must finish: {error}");
+        }
     })
 }
 

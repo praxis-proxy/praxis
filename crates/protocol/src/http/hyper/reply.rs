@@ -24,7 +24,7 @@ use tracing::{debug, error, warn};
 use super::{body::ProxyBody, failure::Failure, service::Flight};
 use crate::http::pingora::{
     context::PingoraRequestCtx,
-    convert::grpc_error_message,
+    convert::{grpc_error_message, rejection_has_grpc_status},
     handler::{
         fail_to_proxy::{ProxyError as ClassifiedError, format_error_response, rejection_message},
         hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
@@ -93,11 +93,7 @@ impl LocalReply {
 /// response; anything else is a plain HTTP response. Only error statuses
 /// become gRPC statuses: a successful short-circuit is a real response.
 pub(super) fn rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: Version) -> LocalReply {
-    if rejection
-        .headers
-        .iter()
-        .any(|(name, _value)| name.eq_ignore_ascii_case("grpc-status"))
-    {
+    if rejection_has_grpc_status(&rejection) {
         return grpc_rejection(&rejection, version);
     }
     if let Some(mapping) = ctx
@@ -113,6 +109,9 @@ pub(super) fn rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: 
 /// Render a rejection raised in the response phase, which the Pingora
 /// handler delivers from `fail_to_proxy`.
 pub(super) fn pending_rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: Version) -> LocalReply {
+    if rejection_has_grpc_status(&rejection) {
+        return grpc_rejection(&rejection, version);
+    }
     if let Some(mapping) = ctx
         .extensions
         .get::<GrpcErrorMapping>()
@@ -427,6 +426,33 @@ mod tests {
                 hyper::body::Body::is_end_stream(response.body()),
                 "the header block ends the body"
             );
+        }
+    }
+
+    #[test]
+    fn grpc_rejection_preserves_map_only_status_for_both_response_phases() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(GrpcErrorMapping::new(GrpcKind::Grpc, true));
+        for pending in [false, true] {
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                let mut refusal = Rejection::status(503);
+                let mut headers = HeaderMap::new();
+                headers.insert("grpc-status", HeaderValue::from_static("7"));
+                refusal.header_map = Some(Box::new(headers));
+                let reply = if pending {
+                    pending_rejection(refusal, &ctx, version)
+                } else {
+                    rejection(refusal, &ctx, version)
+                };
+                assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "pending={pending}");
+                assert_eq!(reply.headers.get("grpc-status").unwrap(), "7", "pending={pending}");
+                assert!(reply.body.is_none());
+                assert_eq!(
+                    reply.headers.contains_key(http::header::CONTENT_LENGTH),
+                    version == Version::HTTP_11,
+                    "pending={pending}"
+                );
+            }
         }
     }
 

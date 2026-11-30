@@ -187,7 +187,13 @@ fn released_response_may_exceed_its_transient_buffer_within_the_global_limit() {
         Some(praxis_test_utils::H1Completion::ContentLength),
         "{result:?}"
     );
-    assert_eq!(body.len(), 49_152, "early Release turns buffering into streaming");
+    let mut expected = vec![b'a'; CHUNK];
+    expected.extend(vec![b'b'; CHUNK]);
+    expected.extend(vec![b'c'; CHUNK]);
+    assert_eq!(
+        body, expected,
+        "early Release must preserve the prefix and tail in order"
+    );
 }
 
 #[test]
