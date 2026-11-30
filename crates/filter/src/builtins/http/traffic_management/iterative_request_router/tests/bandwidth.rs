@@ -345,6 +345,27 @@ steps:
 }
 
 #[tokio::test]
+async fn buffered_assembly_refunds_earlier_emissions_when_a_later_one_misses_the_deadline() {
+    let schedule = crate::bandwidth::Schedule::new(1, 100);
+    let mut extensions = crate::RequestExtensions::new();
+    crate::bandwidth::push_download_schedule(&mut extensions, Arc::clone(&schedule));
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let outputs = [100, 1].map(|bytes| {
+        crate::filtered_subrequest::CompletionOutput::generated(Bytes::from(vec![b'e'; bytes]), &extensions, deadline)
+    });
+    let mut held = crate::HeldOutput::default();
+    let mut assembled = Vec::new();
+    super::super::collect_pending_chunks(&mut assembled, outputs.into_iter(), &mut held)
+        .await
+        .unwrap_err();
+    drop(held);
+    assert!(
+        schedule.prepare(100).delay().is_zero(),
+        "emissions discarded with the failed response must not spend the burst"
+    );
+}
+
+#[tokio::test]
 async fn abnormal_buffered_terminal_emissions_are_paced() {
     let address = super::closed_port_addr().await;
     let router = filter(&format!(

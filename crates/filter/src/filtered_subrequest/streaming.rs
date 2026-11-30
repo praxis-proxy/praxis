@@ -146,6 +146,35 @@ impl CompletionOutput {
             .fold(0, usize::saturating_add)
     }
 
+    /// Copy all output for a buffered hand-off, admitting its charges into `held`.
+    #[cfg(feature = "iterative-request-router")]
+    #[cfg_attr(
+        not(feature = "bandwidth"),
+        expect(
+            clippy::unused_async,
+            clippy::needless_pass_by_ref_mut,
+            reason = "only bandwidth output carries charges and waits for admission"
+        )
+    )]
+    pub(crate) async fn collect_into(
+        self,
+        target: &mut Vec<u8>,
+        #[cfg_attr(
+            not(feature = "bandwidth"),
+            expect(unused_variables, reason = "only bandwidth output carries charges")
+        )]
+        held: &mut crate::HeldOutput,
+    ) -> Result<(), FilterError> {
+        for output in self.chunks {
+            #[cfg(feature = "bandwidth")]
+            if let Some(plan) = output.plan {
+                held.admit(plan, self.deadline).await?;
+            }
+            target.extend_from_slice(&output.body);
+        }
+        Ok(())
+    }
+
     /// Return one admitted prefix, refunding all unreturned output on abandonment.
     pub(crate) async fn next_chunk(
         &mut self,

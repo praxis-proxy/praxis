@@ -162,7 +162,11 @@ pub fn fips_crypto_blocker() -> Option<String> {
     Some("this build has no Policy crypto capability evidence for a `policy` filter".to_owned())
 }
 #[cfg(feature = "bandwidth")]
+pub(crate) use bandwidth::HeldOutput;
+#[cfg(feature = "bandwidth")]
 pub use bandwidth::{take_download as take_download_pace, take_upload as take_upload_pace};
+#[cfg(all(not(feature = "bandwidth"), feature = "iterative-request-router"))]
+pub(crate) use bandwidth_absent::HeldOutput;
 #[cfg(feature = "chain-binding")]
 pub use cluster_ref::ClusterRef;
 pub use condition::{should_execute, should_execute_response, should_execute_response_ref};

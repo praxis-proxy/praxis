@@ -885,6 +885,7 @@ impl IterativeRequestRouterFilter {
                             current_step = next_step;
                         },
                         TransitionResult::Done | TransitionResult::NoMatch => {
+                            let mut held = crate::HeldOutput::default();
                             if handled_abnormal_stream_completion {
                                 let Some(combined_bytes) = pending_chunks
                                     .iter()
@@ -909,7 +910,7 @@ impl IterativeRequestRouterFilter {
                                 let mut combined = Vec::with_capacity(combined_bytes);
                                 pending_chunks.extend(completed_pending_chunks);
                                 if let Err(error) =
-                                    collect_pending_chunks(&mut combined, pending_chunks.drain(..)).await
+                                    collect_pending_chunks(&mut combined, pending_chunks.drain(..), &mut held).await
                                 {
                                     ctx.extensions = extensions;
                                     return Err(error);
@@ -928,6 +929,7 @@ impl IterativeRequestRouterFilter {
                                 );
                             }
                             ctx.extensions = extensions;
+                            held.keep();
                             return Ok(FilterAction::TerminalResponse(Box::new(build_terminal_response(
                                 &outcome.response,
                                 current_request.method == http::Method::HEAD,
@@ -970,15 +972,17 @@ fn append_pending_chunks(
     Ok(pending_bytes)
 }
 
-/// A buffered terminal response must settle selected emissions before handoff.
+/// A buffered terminal response admits selected emissions before handoff.
+///
+/// Their charges stay in `held` until the response is handed off, so a later
+/// admission failure refunds the earlier emissions too.
 async fn collect_pending_chunks(
     target: &mut Vec<u8>,
     chunks: impl Iterator<Item = CompletionOutput>,
+    held: &mut crate::HeldOutput,
 ) -> Result<(), FilterError> {
-    for mut output in chunks {
-        while let Some(chunk) = output.next_chunk(|_| Ok(())).await? {
-            target.extend_from_slice(&chunk);
-        }
+    for output in chunks {
+        output.collect_into(target, held).await?;
     }
     Ok(())
 }

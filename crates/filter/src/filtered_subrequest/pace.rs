@@ -146,15 +146,16 @@ pub(super) async fn pace_download(extensions: &mut RequestExtensions, deadline: 
     finish_plan(take_download(extensions), deadline).await
 }
 
-/// Admit already-bounded buffered output a prefix at a time.
+/// Admit buffered output that is handed off as soon as this returns.
+///
+/// A failure or cancellation part way through revokes the prefixes already
+/// admitted, because none of the output reaches the caller.
 pub(super) async fn finish_plan(plan: Option<PaceReservation>, deadline: Instant) -> Result<(), FilterError> {
-    if let Some(mut plan) = plan {
-        while plan.remaining() != 0 {
-            let available = usize::try_from(plan.remaining()).unwrap_or(usize::MAX);
-            let (bytes, prefix) = plan.acquire_prefix(available, Some(deadline)).await?;
-            prefix.commit_bytes(bytes);
-        }
+    let mut held = crate::HeldOutput::default();
+    if let Some(plan) = plan {
+        held.admit(plan, deadline).await?;
     }
+    held.keep();
     Ok(())
 }
 
@@ -163,7 +164,29 @@ pub(super) async fn finish_plan(plan: Option<PaceReservation>, deadline: Instant
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
-    use crate::bandwidth::{Schedule, push_upload};
+    use crate::bandwidth::{Schedule, push_download, push_upload};
+
+    #[tokio::test]
+    async fn buffered_output_missing_its_deadline_refunds_admitted_prefixes() {
+        let schedule = Schedule::new(1, 100);
+        let mut extensions = RequestExtensions::new();
+        push_download(&mut extensions, schedule.prepare(101));
+        let deadline = Instant::now() + std::time::Duration::from_millis(100);
+        pace_download(&mut extensions, deadline).await.unwrap_err();
+        assert!(
+            schedule.prepare(100).delay().is_zero(),
+            "a body that is never returned must not spend the burst"
+        );
+
+        push_download(&mut extensions, schedule.prepare(100));
+        pace_download(&mut extensions, Instant::now() + std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            !schedule.prepare(1).delay().is_zero(),
+            "a returned body keeps its charge"
+        );
+    }
 
     fn test_upload(schedule: &Arc<Schedule>) -> Arc<Upload> {
         let mut extensions = RequestExtensions::new();

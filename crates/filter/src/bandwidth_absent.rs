@@ -43,6 +43,18 @@ pub fn commit_download_pace(_extensions: &mut RequestExtensions) {}
 /// Nothing to refund without the `bandwidth` feature.
 pub fn cancel_upload_pace(_extensions: &mut RequestExtensions) {}
 
+/// Buffered output carries no charges without the `bandwidth` feature.
+#[cfg(feature = "iterative-request-router")]
+#[derive(Default)]
+pub(crate) struct HeldOutput(());
+
+#[cfg(feature = "iterative-request-router")]
+impl HeldOutput {
+    /// Nothing to finalize without the `bandwidth` feature.
+    #[expect(clippy::unused_self, reason = "matches the signature of the bandwidth build")]
+    pub(crate) fn keep(self) {}
+}
+
 /// Nothing to refund without the `bandwidth` feature.
 pub fn cancel_download_pace(_extensions: &mut RequestExtensions) {}
 
