@@ -98,7 +98,8 @@ impl PraxisProcess {
         Self::spawn_inner(config_yaml, ready_addr, None, env)
     }
 
-    /// Like [`PraxisProcess::spawn_with_ulimit`], with a child-only environment.
+    /// Like [`PraxisProcess::spawn_with_ulimit`], also setting the child's
+    /// environment as in [`PraxisProcess::spawn_with_env`].
     ///
     /// # Panics
     ///
