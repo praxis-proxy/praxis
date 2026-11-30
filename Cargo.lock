@@ -3553,6 +3553,7 @@ dependencies = [
  "praxis-proxy-tls",
  "rcgen",
  "rustls",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",

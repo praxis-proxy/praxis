@@ -38,7 +38,7 @@ pub use http2::{
 };
 pub use port::{
     PortGuard, accept_blocking, bind_unique_port, bind_unique_port_on, free_port, free_port_guard, free_port_v6,
-    ipv6_available,
+    ipv6_available, refusing_addr,
 };
 pub use postgres::{PostgresGuard, start_postgres};
 pub use tls::{
