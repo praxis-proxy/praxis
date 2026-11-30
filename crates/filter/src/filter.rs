@@ -238,6 +238,7 @@ pub trait HttpFilter: Send + Sync {
     ///
     /// This hook runs once at the end of a listener request or logical
     /// outbound callout, for an invocation that ran in the request phase.
+    /// In a callout, entering a buffered request-body hook also qualifies.
     /// The dispatcher enforces response conditions; see
     /// [`FilterPipeline::emit_request_completion`]. The completion context has
     /// no response headers, so retain needed values in `on_response`. A zero

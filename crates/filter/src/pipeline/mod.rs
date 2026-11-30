@@ -218,6 +218,8 @@ pub struct FilterPipeline {
 pub(crate) struct CompletionResponseHooks {
     /// Final response eligibility by invocation ID.
     decisions: Vec<Option<bool>>,
+    /// Main-pipeline entries whose buffered request-body hook started before routing.
+    pre_read: Vec<bool>,
     /// A callout can end while its request hook is still in flight.
     track_started: bool,
 }
@@ -703,7 +705,13 @@ impl FilterPipeline {
             return;
         }
         for (index, entry) in self.filters.iter().enumerate() {
-            if ctx.executed_filter_indices.get(index) == Some(&true) {
+            if ctx.executed_filter_indices.get(index) == Some(&true)
+                || ctx
+                    .extensions
+                    .get::<CompletionResponseHooks>()
+                    .and_then(|hooks| hooks.pre_read.get(index))
+                    == Some(&true)
+            {
                 emit_completion_entry(entry, ctx, status);
             }
             for branch in &entry.branches {

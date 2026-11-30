@@ -408,7 +408,7 @@ async fn suppress_after_output_overflow_does_not_reenter_body_hooks() {
 }
 
 /// A request hook that keeps the callout in flight until its future is dropped.
-struct PendingCallout(std::sync::Arc<tokio::sync::Notify>, CalloutCompletionObserver);
+struct PendingCallout(std::sync::Arc<tokio::sync::Notify>, CalloutCompletionObserver, bool);
 
 #[async_trait::async_trait]
 impl crate::HttpFilter for PendingCallout {
@@ -420,7 +420,34 @@ impl crate::HttpFilter for PendingCallout {
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
     ) -> Result<crate::FilterAction, crate::FilterError> {
+        assert!(!self.2, "the buffered hook must precede request dispatch");
         ctx.insert_filter_state(());
+        self.0.notify_one();
+        std::future::pending().await
+    }
+
+    fn request_body_access(&self) -> crate::BodyAccess {
+        if self.2 {
+            crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+        } else {
+            crate::BodyAccess::None
+        }
+    }
+
+    fn request_body_mode(&self) -> crate::BodyMode {
+        crate::BodyMode::StreamBuffer { max_bytes: Some(1024) }
+    }
+
+    async fn on_request_body(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        _end: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        ctx.insert_filter_state(());
+        if ctx.request.uri.path() == "/reject" {
+            return Ok(crate::FilterAction::Reject(crate::Rejection::status(422)));
+        }
         self.0.notify_one();
         std::future::pending().await
     }
@@ -436,6 +463,21 @@ impl crate::HttpFilter for PendingCallout {
 
 #[tokio::test]
 async fn dropping_the_callout_future_completes_with_zero_status() {
+    verify_early_observer_completion(false, "/").await;
+}
+
+#[tokio::test]
+async fn dropping_callout_in_request_body_pre_read_completes_with_zero_status() {
+    verify_early_observer_completion(true, "/").await;
+}
+
+#[tokio::test]
+async fn rejected_callout_in_request_body_pre_read_completes_with_local_status() {
+    verify_early_observer_completion(true, "/reject").await;
+}
+
+/// Observe early completion while the request or pre-read hook owns state.
+async fn verify_early_observer_completion(pre_read: bool, path: &'static str) {
     use std::{
         sync::{Arc, Mutex},
         time::{Duration, Instant},
@@ -453,6 +495,7 @@ async fn dropping_the_callout_future_completes_with_zero_status() {
                 Ok(Box::new(PendingCallout(
                     Arc::clone(&witness),
                     CalloutCompletionObserver(Arc::clone(&recorded)),
+                    pre_read,
                 )))
             })),
         )
@@ -462,7 +505,7 @@ async fn dropping_the_callout_future_completes_with_zero_status() {
     let executor = buffered_executor(1024);
     let request = crate::SubRequest {
         method: http::Method::GET,
-        uri: http::Uri::from_static("/"),
+        uri: http::Uri::from_static(path),
         headers: HeaderMap::new(),
         body: bytes::Bytes::new(),
     };
@@ -472,6 +515,11 @@ async fn dropping_the_callout_future_completes_with_zero_status() {
         crate::RequestExtensions::default(),
         Instant::now() + Duration::from_secs(5),
     ));
+    if path == "/reject" {
+        assert!(matches!(run.await.unwrap(), crate::CalloutResponse::Buffered(response) if response.status == 422));
+        assert_eq!(*statuses.lock().unwrap(), [422]);
+        return;
+    }
     tokio::select! {
         result = &mut run => panic!("callout ended before cancellation: {}", result.is_ok()),
         () = entered.notified() => {},

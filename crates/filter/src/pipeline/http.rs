@@ -579,6 +579,16 @@ impl FilterPipeline {
             if let Some(rejection) = super::upgrade::select_request_body_requirement(ctx, pf.filter_id, http_filter) {
                 return Ok(FilterAction::Reject(rejection));
             }
+            if !request_phase_tracked
+                && self.has_request_completion_observer
+                && http_filter.observes_request_completion()
+                && let Some(hooks) = ctx
+                    .extensions
+                    .get_mut::<super::CompletionResponseHooks>()
+                    .filter(|hooks| hooks.track_started)
+            {
+                super::branch::record_executed_branch_filter(&mut hooks.pre_read, idx);
+            }
             ctx.current_filter_id = Some(pf.filter_id);
             let outcome = run_request_body_filter(
                 http_filter,
