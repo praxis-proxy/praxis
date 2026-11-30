@@ -92,6 +92,32 @@ pub enum EgressError {
     Unavailable,
 }
 
+/// How the message of a failed TCP connect begins: no listener, no route, or
+/// no answer within the connect timeout, before any TLS or HTTP handshake.
+/// [`EgressError::is_tcp_connect_failure`] reads it.
+pub(crate) const TCP_CONNECT_FAILURE: &str = "connecting to ";
+
+impl EgressError {
+    /// Whether the connection failed at the TCP connect, before any TLS or
+    /// HTTP handshake ran, so another address of the same name may answer.
+    ///
+    /// ```
+    /// use praxis_core::egress::EgressError;
+    ///
+    /// let refused =
+    ///     EgressError::Connect("connecting to 10.0.0.1:80 failed: connection refused".to_owned());
+    /// assert!(refused.is_tcp_connect_failure());
+    ///
+    /// let tls =
+    ///     EgressError::Connect("TLS handshake with 10.0.0.1:443 failed: bad certificate".to_owned());
+    /// assert!(!tls.is_tcp_connect_failure());
+    /// ```
+    #[must_use]
+    pub fn is_tcp_connect_failure(&self) -> bool {
+        matches!(self, Self::Connect(message) if message.starts_with(TCP_CONNECT_FAILURE))
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Connector
 // -----------------------------------------------------------------------------

@@ -5,6 +5,7 @@
 
 mod classification;
 mod connection_options;
+pub mod dial;
 mod network;
 /// Address resolution, server-name derivation, and (under the `pingora`
 /// feature) the mapping of connection options and TLS material onto a
@@ -16,7 +17,7 @@ mod upstream;
 
 pub(crate) use classification::classify_without_nat64;
 pub use classification::{IpClassification, classify_ip};
-pub use connection_options::ConnectionOptions;
+pub use connection_options::{ConnectionOptions, DEFAULT_CONNECT_BUDGET};
 pub use network::{CidrRange, is_private_ip, is_private_upstream_ip, normalize_mapped_ipv4};
 pub(crate) use target::URL_TARGET_MARKER;
 pub use target::{
