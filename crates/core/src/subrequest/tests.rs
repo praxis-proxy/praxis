@@ -53,6 +53,24 @@ fn test_connector_with_options(options: SubRequestConnectorOptions) -> SubReques
     SubRequestConnector::with_options(options)
 }
 
+/// Offline candidates can inspect admission settings but cannot open a connection.
+#[tokio::test]
+async fn validation_connector_refuses_egress() {
+    use crate::egress::{Connector as _, EgressError};
+    let connector = SubRequestConnector::for_validation(SubRequestConnectorOptions {
+        keepalive_pool_size: 8,
+        max_connections: Some(2),
+        circuit_breaker: None,
+    });
+    let peer = PeerSpec::plain("127.0.0.1:1".parse().unwrap());
+    let result = Box::pin(connector.connector().connect(&peer, Duration::from_secs(1))).await;
+    assert!(
+        matches!(result, Err(EgressError::Unavailable)),
+        "offline connector must refuse egress"
+    );
+    assert_eq!(connector.configured_max_connections(), Some(2));
+}
+
 /// A body already in its terminal state, on the build's connector.
 fn done_body() -> SubResponseBody {
     SubResponseBody::new_done()
@@ -3366,7 +3384,38 @@ async fn forwarding_progress_stays_false_before_contact() {
                 !progress.forwarded(),
                 "a blocked admission or failed dial cannot establish affinity"
             );
+            assert_eq!(
+                progress.dial_started(),
+                !admission_blocked,
+                "only admitted attempts dial"
+            );
             drop(permit);
         }
+    }
+}
+
+#[test]
+fn transport_error_keeps_the_http2_class_on_the_attempt() {
+    use crate::egress::EgressError;
+
+    let cases = [
+        (
+            EgressError::Aborted("internal error".to_owned()),
+            Some(ExchangeFailure::Aborted),
+        ),
+        (
+            EgressError::Refused("refused stream".to_owned()),
+            Some(ExchangeFailure::Refused),
+        ),
+        (EgressError::Io("connection reset".to_owned()), None),
+    ];
+    for (error, expected) in cases {
+        let progress = RequestProgress::default();
+        let mapped = transport_error(error, Some(&progress));
+        assert!(
+            matches!(mapped, SubRequestError::Io(_)),
+            "callers keep seeing an I/O error: {mapped}"
+        );
+        assert_eq!(progress.exchange_failure(), expected, "the attempt keeps the class");
     }
 }

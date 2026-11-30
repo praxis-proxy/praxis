@@ -39,6 +39,7 @@ mod endpoint_selector;
 mod errors_total;
 #[cfg(target_os = "linux")]
 mod file_descriptor_limits;
+mod filter_resource_metrics;
 #[cfg(feature = "forward-proxy")]
 mod forward_proxy;
 mod grpc_access_log;
@@ -76,8 +77,11 @@ mod logging;
 mod maglev;
 mod max_body_guard;
 mod max_connections;
+mod metric_label_sets;
 mod multi_listener;
 mod operations;
+#[cfg(unix)]
+mod overload_actions;
 #[cfg(unix)]
 mod overload_gauges;
 mod p2c;
@@ -121,6 +125,8 @@ mod policy_llm_request;
 mod policy_query_credential;
 #[cfg(feature = "policy-builtins")]
 mod policy_rate_limit;
+#[cfg(feature = "policy-builtins")]
+mod policy_request_context;
 mod priority_lb;
 mod process_logging;
 mod protocol_examples;
@@ -139,6 +145,7 @@ mod selected_upstream_conditions;
 mod session_affinity;
 mod slow_start;
 mod static_response;
+mod status_code_label;
 mod sticky_sessions;
 mod stream_buffer;
 mod subset_lb;

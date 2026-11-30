@@ -275,6 +275,7 @@ macro_rules! detect_runtime_field_changes {
 /// `subrequest_max_connections` and `subrequest_circuit_breaker` have
 /// dedicated detectors with tailored messages and are excluded here.
 fn detect_startup_only_runtime_changes(old: &Config, new: &Config) {
+    detect_overload_runtime_changes(old, new);
     detect_runtime_field_changes!(
         old,
         new,
@@ -283,7 +284,6 @@ fn detect_startup_only_runtime_changes(old: &Config, new: &Config) {
             max_connections,
             max_memory_bytes,
             max_open_files,
-            overload_gauges,
             shed_on_fd_pressure,
             subrequest_pool_size,
             threads,
@@ -307,6 +307,15 @@ fn detect_shutdown_timing_changes(old: &Config, new: &Config) {
             "shutdown timing changed; requires restart (runtime captures it at startup)"
         );
     }
+}
+
+/// Detect restart-only changes to the overload controller.
+fn detect_overload_runtime_changes(old: &Config, new: &Config) {
+    detect_runtime_field_changes!(
+        old,
+        new,
+        [overload_actions, overload_gauges, overload_purge, overload_thresholds]
+    );
 }
 
 /// Detect changes to the admin endpoint configuration.
@@ -335,17 +344,13 @@ fn detect_logging_change(old: &Config, new: &Config) {
     }
 }
 
-/// Detect `metrics.labels` changes that require a restart.
+/// Warn when `metrics.labels` changed. It needs a restart.
 ///
-/// The selected label set installs once per process: a gauge guard acquired
-/// before a change and released after it would increment one series and
-/// decrement another, so a reload that alters `metrics.labels` is ignored
-/// until restart. Compared as a set, so merely reordering `disabled` does
-/// not warn.
+/// The label set is chosen once, when the proxy starts. A gauge opened
+/// before a change and closed after it would count on two different
+/// series, so a reload must not change it.
 fn detect_metrics_labels_change(old: &Config, new: &Config) {
-    let old_disabled: std::collections::HashSet<_> = old.metrics.labels.disabled.iter().copied().collect();
-    let new_disabled: std::collections::HashSet<_> = new.metrics.labels.disabled.iter().copied().collect();
-    if old_disabled != new_disabled {
+    if old.metrics.labels != new.metrics.labels {
         warn!("metrics.labels changed; requires restart (label selection installs once per process)");
     }
 }
@@ -378,8 +383,8 @@ pub(crate) fn warn_insecure_option_escalations(old: &Config, new: &Config) {
     if !escalated.is_empty() {
         warn!(
             options = ?escalated,
-            "insecure options escalated during reload; \
-             security overrides were newly enabled"
+            "proposed reload would escalate insecure options; \
+             security overrides will be enabled if publication succeeds"
         );
     }
 }
@@ -442,8 +447,8 @@ pub(crate) fn warn_stateful_filter_reset(config: &Config) {
 
     if has_stateful {
         warn!(
-            "stateful filters (rate_limit, circuit_breaker) have been \
-             reset; in-flight requests and open TCP connections retain \
+            "proposed reload would reset stateful filters (rate_limit, circuit_breaker); \
+             in-flight requests and open TCP connections retain \
              the old state via their pinned pipeline generation"
         );
     }
@@ -496,7 +501,7 @@ pub(crate) fn log_config_change_audit(old: &Config, new: &Config) {
         chains_removed = fr,
         chains_modified = fm,
         insecure_options_changed = insecure_changed,
-        "config reload audit"
+        "proposed config reload audit"
     );
 }
 
@@ -543,9 +548,15 @@ pub(crate) fn diff_named_items<T: serde::Serialize>(
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use praxis_core::config::MetricLabelsConfig;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
+
+    /// Parse a `metrics.labels` block from the YAML an operator would write.
+    fn label_settings(yaml: &str) -> MetricLabelsConfig {
+        serde_yaml::from_str(yaml).expect("label settings should parse")
+    }
 
     #[test]
     fn config_value_changed_treats_serialization_failure_as_changed() {
@@ -606,6 +617,27 @@ mod tests {
         let config = config_with_tls_cert("certs/same.pem");
         let warnings = capture_warnings(|| detect_tls_toggles(&config, &config));
         assert!(warnings.is_empty(), "identical TLS blocks should produce no warnings");
+    }
+
+    #[test]
+    fn runtime_overload_threshold_change_requires_restart() {
+        let old = config_with_runtime("");
+        let new = config_with_runtime("runtime:\n  overload_thresholds:\n    cpu: { scaling: 0.2, saturation: 0.6 }\n");
+        let warnings = capture_warnings(|| detect_startup_only_runtime_changes(&old, &new));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("requires restart"));
+    }
+
+    #[test]
+    fn runtime_overload_purge_change_requires_restart() {
+        let enabled = config_with_runtime("");
+        let disabled = config_with_runtime("runtime:\n  overload_purge: false\n");
+        for (old, new) in [(&enabled, &disabled), (&disabled, &enabled)] {
+            let warnings = capture_warnings(|| log_restart_required_changes(old, new));
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("requires restart"));
+        }
+        assert!(capture_warnings(|| log_restart_required_changes(&disabled, &disabled)).is_empty());
     }
 
     #[test]
@@ -807,7 +839,7 @@ mod tests {
     fn metrics_labels_change_warns() {
         let old = config_with_circuit_breaker(None);
         let mut new = old.clone();
-        new.metrics.labels.disabled = vec![praxis_core::config::MetricLabel::Cluster];
+        new.metrics.labels = label_settings("cluster: false");
         let warnings = capture_warnings(|| detect_metrics_labels_change(&old, &new));
         assert_eq!(warnings.len(), 1, "a metrics.labels change should warn once");
         assert!(
@@ -818,16 +850,63 @@ mod tests {
 
     #[test]
     fn metrics_labels_reorder_does_not_warn() {
-        use praxis_core::config::MetricLabel::{Endpoint, Route};
         let mut old = config_with_circuit_breaker(None);
-        old.metrics.labels.disabled = vec![Route, Endpoint];
+        old.metrics.labels = label_settings("route: false\nendpoint: false");
         let mut new = old.clone();
-        new.metrics.labels.disabled = vec![Endpoint, Route];
+        new.metrics.labels = label_settings("endpoint: false\nroute: false");
         let warnings = capture_warnings(|| detect_metrics_labels_change(&old, &new));
         assert!(
             warnings.is_empty(),
-            "a mere reorder of disabled dimensions must not warn"
+            "writing the same dimensions in another order must not warn"
         );
+    }
+
+    #[test]
+    fn metrics_labels_redundant_setting_does_not_warn() {
+        let old = config_with_circuit_breaker(None);
+        let mut new = old.clone();
+        new.metrics.labels = label_settings("route: true\nstatus_code: false");
+        let warnings = capture_warnings(|| detect_metrics_labels_change(&old, &new));
+        assert!(
+            warnings.is_empty(),
+            "spelling out the defaults emits the same labels, so it must not warn"
+        );
+    }
+
+    #[test]
+    fn metrics_labels_opt_in_change_warns() {
+        let old = config_with_circuit_breaker(None);
+        let mut new = old.clone();
+        new.metrics.labels = label_settings("status_code: true");
+        let warnings = capture_warnings(|| detect_metrics_labels_change(&old, &new));
+        assert_eq!(
+            warnings.len(),
+            1,
+            "turning on an off-by-default dimension changes the series key, so it must warn"
+        );
+        assert!(
+            warnings[0].contains("metrics.labels"),
+            "warning should mention metrics.labels"
+        );
+    }
+
+    #[test]
+    fn metrics_labels_opt_in_removal_warns() {
+        let mut old = config_with_circuit_breaker(None);
+        old.metrics.labels = label_settings("status_code: true");
+        let mut new = old.clone();
+        new.metrics.labels = label_settings("{}");
+        let warnings = capture_warnings(|| detect_metrics_labels_change(&old, &new));
+        assert_eq!(warnings.len(), 1, "dropping an opt-in dimension must warn too");
+    }
+
+    #[test]
+    fn metrics_labels_unchanged_does_not_warn() {
+        let mut old = config_with_circuit_breaker(None);
+        old.metrics.labels = label_settings("route: false\nstatus_code: true");
+        let new = old.clone();
+        let warnings = capture_warnings(|| detect_metrics_labels_change(&old, &new));
+        assert!(warnings.is_empty(), "an identical label selection must stay quiet");
     }
 
     // -------------------------------------------------------------------------

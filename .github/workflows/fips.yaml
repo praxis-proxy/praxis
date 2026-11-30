@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@f671c1215f89562d286310a6cabdcbaa5da9605c # v0.4.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@2a0d28ddd3690ed73347ddbe59d08dac02f604ce # v0.5.0
         with:
           # Nothing of the workspace is built on the host; keep this job off
           # the shared cache key and skip caching its target.
@@ -124,9 +124,12 @@ jobs:
   fips-host:
     needs: ubi-image
     # Never a fork's code on the self-hosted runner: pull requests only from
-    # this repository's own branches.
+    # this repository's own branches, and runs only in the praxis-proxy org
+    # that owns the [self-hosted, fips, rhel] runner; any other owner would
+    # queue for a runner that never takes the job.
     if: >-
       needs.ubi-image.result == 'success'
+      && github.repository_owner == 'praxis-proxy'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, fips, rhel]

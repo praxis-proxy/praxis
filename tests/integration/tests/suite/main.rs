@@ -87,6 +87,7 @@ mod iterative_request_router;
 mod json_body_field;
 mod json_rpc;
 mod kv_admin;
+mod metric_labels;
 mod path_rewrite;
 mod payload_processing;
 mod payload_transport;
@@ -112,6 +113,8 @@ mod selected_upstream_body;
 mod selected_upstream_body_subrequests;
 mod selected_upstream_preset_endpoint;
 mod sni_router;
+#[cfg(feature = "chain-binding")]
+mod staged_cluster_callout;
 mod stats_admin;
 mod stdout_sink;
 mod stream_buffer_adapter;
