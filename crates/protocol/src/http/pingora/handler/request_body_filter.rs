@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use praxis_filter::{BodyMode, FilterAction, FilterPipeline, Rejection};
+use praxis_filter::{BodyMode, ErrorResponseFormatterHandle, FilterAction, FilterPipeline, Rejection};
 use tracing::error;
 
 use super::{
@@ -179,7 +179,12 @@ pub(in crate::http) async fn run_request_body(
         ctx.request_body_bytes = attempted;
         return Err(RequestBodyHalt::refused(
             "request body exceeds global body limit",
-            body_limit_rejection(limit, attempted, BodyLimitPhase::Global),
+            body_limit_rejection(
+                limit,
+                attempted,
+                BodyLimitPhase::Global,
+                ctx.extensions.get::<ErrorResponseFormatterHandle>(),
+            ),
         ));
     }
 
@@ -193,7 +198,12 @@ pub(in crate::http) async fn run_request_body(
                 ctx.stamp_error_type(crate::http::pingora::metrics::ERROR_TYPE_FILTER_REJECT);
                 return Err(RequestBodyHalt::refused(
                     "request body exceeds maximum size",
-                    body_limit_rejection(max_bytes, ctx.request_body_bytes, BodyLimitPhase::SizeLimit),
+                    body_limit_rejection(
+                        max_bytes,
+                        ctx.request_body_bytes,
+                        BodyLimitPhase::SizeLimit,
+                        ctx.extensions.get::<ErrorResponseFormatterHandle>(),
+                    ),
                 ));
             }
             return Ok(());
@@ -209,6 +219,7 @@ pub(in crate::http) async fn run_request_body(
                         max_bytes.unwrap_or(praxis_core::config::DEFAULT_MAX_BUFFER_BYTES),
                         attempted,
                         BodyLimitPhase::StreamBuffer,
+                        ctx.extensions.get::<ErrorResponseFormatterHandle>(),
                     ),
                 ));
             }
@@ -408,9 +419,20 @@ mod tests {
             let rejection = halt.rejection.ok_or("the halt must include a response")?;
 
             assert_eq!(rejection.status, 413);
+            let body = rejection
+                .body
+                .as_deref()
+                .ok_or("the halt must include a response body")?;
+            let json: serde_json::Value = serde_json::from_slice(body)
+                .ok()
+                .ok_or("the halt body must be the RFC 9457 problem document")?;
             assert_eq!(
-                rejection.body.as_deref(),
-                Some(b"{\"error\":\"request body too large\"}".as_slice())
+                json.get("status").and_then(serde_json::Value::as_u64),
+                Some(413)
+            );
+            assert_eq!(
+                json.get("detail").and_then(serde_json::Value::as_str),
+                Some("Request body too large")
             );
             assert_eq!(ctx.request_body_bytes, 11);
         }

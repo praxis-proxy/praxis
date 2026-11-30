@@ -248,6 +248,7 @@ impl PreReadPass {
                 overflow.limit,
                 u64::try_from(overflow.attempted).unwrap_or(u64::MAX),
                 BodyLimitPhase::PreRead,
+                ctx.extensions.get::<praxis_filter::ErrorResponseFormatterHandle>(),
             )));
         }
 
@@ -540,8 +541,12 @@ mod tests {
         assert_eq!(rejection.status, 413, "overflow must retain its client-error status");
         let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().ok_or("missing error body")?)?;
         assert_eq!(
-            error.get("error").and_then(serde_json::Value::as_str),
-            Some("request body too large")
+            error.get("status").and_then(serde_json::Value::as_u64),
+            Some(413)
+        );
+        assert_eq!(
+            error.get("detail").and_then(serde_json::Value::as_str),
+            Some("Request body too large")
         );
         assert_eq!(
             ctx.request_body_bytes, 11,

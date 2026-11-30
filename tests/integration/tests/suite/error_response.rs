@@ -172,6 +172,67 @@ fn external_filter_controls_error_response_envelope() {
 }
 
 #[test]
+fn external_filter_controls_body_limit_rejection_envelope() {
+    let dead_port = free_port();
+    let proxy_port = free_port();
+    let yaml = format!(
+        "body_limits:\n  max_request_bytes: 1024\n{}",
+        custom_filter_yaml(proxy_port, dead_port, "test_error_formatter")
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    let registry = registry_with("test_error_formatter", || Box::new(InstallErrorFormatterFilter));
+    let proxy = start_proxy_with_registry(&config, &registry);
+
+    let raw = http_send(&proxy.addr(), &oversized_chunked_upload());
+
+    assert_eq!(
+        parse_status(&raw),
+        413,
+        "an oversized upload must be refused with 413"
+    );
+    assert_eq!(
+        parse_header(&raw, "content-type").as_deref(),
+        Some("application/vnd.praxis.test+json"),
+        "the installed formatter must shape the body-limit rejection"
+    );
+    assert_eq!(
+        parse_body(&raw),
+        r#"{"error":{"code":"request_body_too_large","status":413}}"#,
+        "the body-limit rejection must carry the formatter's envelope"
+    );
+}
+
+#[test]
+fn body_limit_rejection_defaults_to_problem_details() {
+    let dead_port = free_port();
+    let proxy_port = free_port();
+    let yaml = format!(
+        "body_limits:\n  max_request_bytes: 1024\n{}",
+        simple_proxy_yaml(proxy_port, dead_port)
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(&proxy.addr(), &oversized_chunked_upload());
+
+    assert_eq!(
+        parse_status(&raw),
+        413,
+        "an oversized upload must be refused with 413"
+    );
+    assert_eq!(
+        parse_header(&raw, "content-type").as_deref(),
+        Some("application/problem+json"),
+        "without a formatter the body-limit rejection is RFC 9457"
+    );
+    let body = parse_body(&raw);
+    assert!(
+        body.contains(r#""detail":"Request body too large""#),
+        "the problem document must explain the limit: {body}"
+    );
+}
+
+#[test]
 fn error_response_bypasses_compression_module() {
     let dead_port = free_port();
     let proxy_port = free_port();
@@ -227,6 +288,16 @@ insecure_options:
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// A chunked upload larger than the 1024-byte ceiling the body-limit tests
+/// configure, so the streaming size check rejects it mid-body.
+fn oversized_chunked_upload() -> String {
+    let body = "a".repeat(4096);
+    format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    )
+}
 
 /// Filter that installs a test-owned error response formatter.
 struct InstallErrorFormatterFilter;
