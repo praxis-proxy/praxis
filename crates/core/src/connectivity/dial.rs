@@ -23,6 +23,14 @@ use dashmap::DashMap;
 /// Most addresses one attempt dials before the retry policy decides.
 pub const MAX_DIALS_PER_ATTEMPT: usize = 4; // addresses
 
+/// Most dials one request makes: every attempt the retry policy allows
+/// ([`MAX_EFFECTIVE_RETRIES`] retries plus the first), each dialing up to
+/// [`MAX_DIALS_PER_ATTEMPT`] addresses. The proxy loop runs at most this
+/// many times; the retry policy and the dial plan stop well before.
+///
+/// [`MAX_EFFECTIVE_RETRIES`]: crate::config::MAX_EFFECTIVE_RETRIES
+pub const MAX_UPSTREAM_ATTEMPTS: u32 = 64; // (15 retries + 1) × 4 dials
+
 /// How long an address that answered stays first for its endpoint: one DNS
 /// cache TTL, after which the resolver's order is tried again.
 const PREFERENCE_TTL: Duration = Duration::from_secs(60); // 60 s
@@ -405,6 +413,16 @@ mod tests {
             dialed.push(plan.next_dial(now, Duration::from_secs(10)).address.to_string());
         }
         dialed
+    }
+
+    #[test]
+    fn the_proxy_loop_fits_every_dial_the_policy_allows() {
+        let dials = u32::try_from(MAX_DIALS_PER_ATTEMPT).unwrap();
+        assert_eq!(
+            MAX_UPSTREAM_ATTEMPTS,
+            (crate::config::MAX_EFFECTIVE_RETRIES + 1) * dials,
+            "every allowed attempt must be able to dial its full share of addresses"
+        );
     }
 
     #[test]

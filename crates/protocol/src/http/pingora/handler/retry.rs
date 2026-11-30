@@ -53,6 +53,20 @@ pub(super) fn classify_error(e: &pingora_core::Error) -> RetryOutcome {
     }
 }
 
+/// Whether a Pingora connect error happened before any TLS handshake: the
+/// peer refused, had no route, did not answer within the connect timeout,
+/// or the TCP connect failed otherwise. Another address of the same name may
+/// still answer.
+#[cfg(feature = "pingora")]
+#[must_use]
+pub(super) fn is_dial_failure(e: &pingora_core::Error) -> bool {
+    use pingora_core::ErrorType;
+    matches!(
+        e.etype(),
+        ErrorType::ConnectRefused | ErrorType::ConnectNoRoute | ErrorType::ConnectTimedout | ErrorType::ConnectError
+    )
+}
+
 /// Classify an `H2Error` by the underlying [`h2::Error`].
 ///
 /// Only a `REFUSED_STREAM` reset guarantees the upstream did not process the
@@ -148,6 +162,33 @@ mod tests {
         let mut ctx = PingoraRequestCtx::default();
         ctx.request_is_idempotent = true;
         ctx
+    }
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn only_tcp_connect_failures_fall_back() {
+        use pingora_core::{Error, ErrorType};
+
+        for etype in [
+            ErrorType::ConnectRefused,
+            ErrorType::ConnectNoRoute,
+            ErrorType::ConnectTimedout,
+            ErrorType::ConnectError,
+        ] {
+            assert!(is_dial_failure(&Error::new(etype.clone())), "{etype:?}");
+        }
+        for etype in [
+            ErrorType::TLSHandshakeFailure,
+            ErrorType::TLSHandshakeTimedout,
+            ErrorType::ConnectionClosed,
+            ErrorType::ReadError,
+            ErrorType::HTTPStatus(503),
+        ] {
+            assert!(
+                !is_dial_failure(&Error::new(etype.clone())),
+                "{etype:?} happened after the TCP connect"
+            );
+        }
     }
 
     #[test]

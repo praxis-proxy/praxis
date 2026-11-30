@@ -28,7 +28,12 @@ use pingora_proxy::Session;
 use praxis_core::{
     ProxyError,
     config::ForwardProxyConfig,
-    connectivity::{ConnectionOptions, Upstream, is_private_upstream_ip, peer::resolve_client_host},
+    connectivity::{
+        ConnectionOptions, Upstream,
+        dial::{DialPlan, order_candidates},
+        is_private_upstream_ip,
+        peer::resolve_client_host,
+    },
 };
 use praxis_filter::{FilterAction, FilterMetadata, FilterPipeline, Rejection, Request};
 use praxis_tls::{CachedClusterTls, ClusterTls, SniMatcher};
@@ -984,8 +989,8 @@ fn authority_port(authority: &http::uri::Authority, default_port: u16) -> Option
     }
 }
 
-/// Resolve a forward destination to the one address to dial, under the
-/// bounds and checks the CONNECT dialer applies.
+/// Resolve a forward destination to the addresses to dial, in dial order,
+/// under the bounds and checks the CONNECT dialer applies.
 ///
 /// The name is client-chosen, so it resolves through the bounded per-call
 /// resolver (see [`resolve_destination`]), not the shared cached one that
@@ -993,12 +998,13 @@ fn authority_port(authority: &http::uri::Authority, default_port: u16) -> Option
 /// blocking thread per name, and client names never fill the shared cache.
 /// A name with any private or reserved answer is refused unless
 /// `insecure_options.allow_private_upstreams` is set, as the CONNECT dialer
-/// refuses it. IPv4 is preferred, as for configured endpoints. `None`,
-/// after logging why, when there is nothing to dial.
-async fn checked_dial_address(
+/// refuses it. The order is the one configured endpoints dial in
+/// ([`order_candidates`]): the first IPv4 address, then the families
+/// alternating. `None`, after logging why, when there is nothing to dial.
+async fn checked_dial_addresses(
     forward_proxy: &ForwardProxyRuntime,
     destination: &ConnectDestination,
-) -> Option<std::net::SocketAddr> {
+) -> Option<Vec<std::net::SocketAddr>> {
     let address = dial_address(destination);
     let addrs = resolve_destination(&address, &destination.host, destination.port).await?;
     if !forward_proxy.allow_private_upstreams
@@ -1012,11 +1018,7 @@ async fn checked_dial_address(
         );
         return None;
     }
-    addrs
-        .iter()
-        .find(|addr| addr.is_ipv4())
-        .or_else(|| addrs.first())
-        .copied()
+    Some(order_candidates(&addrs)).filter(|ordered| !ordered.is_empty())
 }
 
 /// Connection limits for a client-chosen destination.
@@ -1038,9 +1040,9 @@ fn forward_connection_options(idle_timeout: Duration) -> ConnectionOptions {
 
 /// Build the upstream for a forward destination that dials `dial`.
 ///
-/// `dial` is the checked address from [`checked_dial_address`]; the
-/// upstream connects to it directly, so nothing resolves the client's name
-/// again. The name stays in the `Host` header and, for HTTPS, in the SNI
+/// `dial` is the first checked address from [`checked_dial_addresses`]; the
+/// upstream connects to it directly, and the request's dial plan holds the
+/// rest, so nothing resolves the client's name again. The name stays in the `Host` header and, for HTTPS, in the SNI
 /// that the certificate is verified against. HTTPS destinations originate
 /// TLS with verification against the system roots: no custom CA, no client
 /// certificate.
@@ -1258,8 +1260,9 @@ async fn gate_and_select(
         return Ok(None);
     }
     match select_destination_upstream(forward_proxy, parsed).await {
-        Ok(upstream) => {
+        Ok((upstream, plan)) => {
             ctx.upstream = Some(upstream);
+            ctx.dial_plan = Some(plan);
             ctx.upstream_is_forward_destination = true;
             Ok(None)
         },
@@ -1271,24 +1274,31 @@ async fn gate_and_select(
     }
 }
 
-/// Resolve the destination and build its upstream, or the status and error
-/// type that answer the request instead: 502 when there is nothing safe to
-/// dial, 500 when the HTTPS TLS settings cannot be built.
+/// Resolve the destination and build its upstream and dial plan, or the
+/// status and error type that answer the request instead: 502 when there is
+/// nothing safe to dial, 500 when the HTTPS TLS settings cannot be built.
+///
+/// The upstream dials the first checked address; the plan holds every
+/// checked address, so a refused one falls back to the next.
 async fn select_destination_upstream(
     forward_proxy: &ForwardProxyRuntime,
     parsed: &ForwardDestination,
-) -> Result<Upstream, (u16, &'static str)> {
-    let dial = checked_dial_address(forward_proxy, &parsed.destination)
+) -> Result<(Upstream, DialPlan), (u16, &'static str)> {
+    let unavailable = (502, ERROR_TYPE_UPSTREAM_UNAVAILABLE);
+    let candidates = checked_dial_addresses(forward_proxy, &parsed.destination)
         .await
-        .ok_or((502, ERROR_TYPE_UPSTREAM_UNAVAILABLE))?;
-    build_destination_upstream(parsed, dial, forward_proxy.idle_timeout).map_err(|error| {
+        .ok_or(unavailable)?;
+    let first = *candidates.first().ok_or(unavailable)?;
+    let upstream = build_destination_upstream(parsed, first, forward_proxy.idle_timeout).map_err(|error| {
         warn!(
             destination = %dial_address(&parsed.destination),
             error = %error,
             "forward destination TLS setup failed"
         );
         (500, ERROR_TYPE_INTERNAL)
-    })
+    })?;
+    let plan = DialPlan::for_destination(Arc::clone(&upstream.address), candidates).ok_or(unavailable)?;
+    Ok((upstream, plan))
 }
 
 /// Rewrite an absolute-form request to origin-form for the upstream leg.
@@ -2788,12 +2798,15 @@ allow_destinations:
         let destination = forwarded("http://localhost:8080/").destination;
         let config: ForwardProxyConfig = serde_yaml::from_str("enabled: true\n").unwrap();
         let allowing = ForwardProxyRuntime::try_from_config(&config, true).unwrap();
-        let addr = checked_dial_address(&allowing, &destination)
+        let addrs = checked_dial_addresses(&allowing, &destination)
             .await
             .expect("localhost must resolve");
-        assert!(addr.ip().is_loopback() && addr.port() == 8080, "{addr}");
         assert!(
-            checked_dial_address(&runtime("enabled: true\n"), &destination)
+            addrs.iter().all(|addr| addr.ip().is_loopback() && addr.port() == 8080),
+            "{addrs:?}"
+        );
+        assert!(
+            checked_dial_addresses(&runtime("enabled: true\n"), &destination)
                 .await
                 .is_none(),
             "a name answering with a private address is refused without allow_private_upstreams"
@@ -2808,10 +2821,10 @@ allow_destinations:
             ("http://10.0.0.1:8080/", "10.0.0.1:8080"),
             ("http://[::1]:8080/", "[::1]:8080"),
         ] {
-            let addr = checked_dial_address(&allowing, &forwarded(target).destination)
+            let addrs = checked_dial_addresses(&allowing, &forwarded(target).destination)
                 .await
                 .unwrap();
-            assert_eq!(addr.to_string(), expected, "{target}");
+            assert_eq!(addrs, [expected.parse::<std::net::SocketAddr>().unwrap()], "{target}");
         }
     }
 

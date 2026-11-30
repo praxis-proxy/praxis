@@ -26,10 +26,11 @@ Praxis fails closed on ambiguous configuration:
 - Health check targets reject loopback, link-local, and cloud metadata
   addresses (SSRF protection). Health probes do not run the connect-time
   check below.
-- Upstream hostnames that resolve to private or reserved addresses are
-  refused at connection time on both the TCP and HTTP data planes, so a DNS
-  record that rebinds after startup cannot steer traffic to loopback,
-  RFC 1918, or `169.254.169.254`. See
+- Upstream hostnames with any private or reserved answer are refused at
+  connection time on both the TCP and HTTP data planes, so a DNS record that
+  rebinds after startup cannot steer traffic to loopback, RFC 1918, or
+  `169.254.169.254`. Every answer is checked, because a refused address
+  falls back to the name's next one. See
   [Private upstream endpoints](#private-upstream-endpoints) for the opt-in.
 - Policy engine outbound calls (JWKS, token exchange, CIBA backchannel) share
   the proxy's sub-request connector. Private DNS answers (loopback,

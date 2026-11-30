@@ -265,6 +265,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- HTTP upstreams fall back across the addresses their name resolves to. When
+  a TCP connect is refused, has no route, or times out, the next checked
+  address is dialed within the attempt's connect budget
+  (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer), for up to four addresses, without resolving the name
+  again. Before, only the first IPv4 address was dialed, so a name whose
+  IPv4 address refused (a backend listening on `::1` only, say) failed even
+  when another address answered, and retries dialed the same address. This
+  applies to configured endpoints and to forward-proxy destinations. A
+  fallback is not a retry: it works with `max_retries: 0`, takes no retry
+  budget, and is allowed for non-idempotent methods, since nothing reached
+  the upstream. Retries the policy allows move on to the next address, and
+  later requests to a configured endpoint dial the address that answered
+  first for 60 s. TLS handshake failures do not fall back. Host and SNI are
+  unchanged. (#1599)
+
 - Deprecation warnings describe settings in the candidate configuration without
   implying that the configuration is already active.
 - Validate the final WebSocket handshake after response filters and reject
