@@ -240,46 +240,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_size_event_records_once_on_the_request_span_when_no_exchange_exists() {
-        let capture = EventCapture::default();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
-            let mut ctx = PingoraRequestCtx::default();
-            ctx.request_span = tracing::info_span!("request_span");
+    fn response_size_event_records_once_on_the_exchange_span_or_else_the_request_span() {
+        // A hedged decision has no exchange span; the normal path keeps the event on its attempt.
+        for (has_exchange, expected_span) in [(false, "request_span"), (true, "upstream_exchange")] {
+            let capture = EventCapture::default();
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
+                let mut ctx = PingoraRequestCtx::default();
+                ctx.request_span = tracing::info_span!("request_span");
+                if has_exchange {
+                    ctx.upstream_exchange_span = tracing::info_span!("upstream_exchange");
+                }
 
-            record_response_size_limit(&ctx);
-        });
+                record_response_size_limit(&ctx);
+            });
 
-        assert_eq!(
-            capture.0.lock().expect("event capture lock").as_slice(),
-            [(
-                String::from("response_size_limit"),
-                Some(String::from("request_span")),
-                vec![String::from("error.type")]
-            )],
-            "a hedged decision has no exchange span and must use the request span"
-        );
-    }
-
-    #[test]
-    fn response_size_event_records_once_on_the_exchange_span_when_it_exists() {
-        let capture = EventCapture::default();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
-            let mut ctx = PingoraRequestCtx::default();
-            ctx.request_span = tracing::info_span!("request_span");
-            ctx.upstream_exchange_span = tracing::info_span!("upstream_exchange");
-
-            record_response_size_limit(&ctx);
-        });
-
-        assert_eq!(
-            capture.0.lock().expect("event capture lock").as_slice(),
-            [(
-                String::from("response_size_limit"),
-                Some(String::from("upstream_exchange")),
-                vec![String::from("error.type")]
-            )],
-            "the normal path keeps the event on its attempt span"
-        );
+            assert_eq!(
+                capture.0.lock().expect("event capture lock").as_slice(),
+                [(
+                    String::from("response_size_limit"),
+                    Some(String::from(expected_span)),
+                    vec![String::from("error.type")]
+                )],
+                "has_exchange={has_exchange}"
+            );
+        }
     }
 
     #[test]

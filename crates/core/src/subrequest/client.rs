@@ -1313,7 +1313,7 @@ async fn fail_header_exchange<C: Connector>(
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::too_many_lines, clippy::items_after_statements, reason = "tests")]
-mod tests {
+pub(super) mod tests {
     use std::sync::Mutex;
 
     use super::*;
@@ -1397,8 +1397,9 @@ mod tests {
         );
     }
 
+    /// Captures `Span::record` fields; shared with the exchange tests.
     #[derive(Clone, Default)]
-    struct StatusRecordCapture(Arc<Mutex<Vec<(String, String)>>>);
+    pub(in crate::subrequest) struct StatusRecordCapture(pub(in crate::subrequest) Arc<Mutex<Vec<(String, String)>>>);
 
     impl<S> tracing_subscriber::Layer<S> for StatusRecordCapture
     where

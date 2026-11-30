@@ -935,20 +935,14 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_terminal_replaces_stale_upstream_grpc_completion() {
-        let completion = Box::pin(run_streaming_completion(200, Some("14"))).await;
-        assert_eq!(completion.map(|completion| completion.raw_code()), Some(14));
-    }
-
-    #[tokio::test]
-    async fn plain_streaming_terminal_clears_stale_upstream_grpc_completion() {
-        let completion = Box::pin(run_streaming_completion(200, None)).await;
-        assert!(completion.is_none(), "a plain local stream has no gRPC outcome");
-    }
-
-    #[tokio::test]
-    async fn bodyless_streaming_terminal_clears_stale_upstream_grpc_completion() {
-        let completion = Box::pin(run_streaming_completion(204, None)).await;
-        assert!(completion.is_none(), "a bodyless local stream has no gRPC outcome");
+        for (status, local, expected) in [(200, Some("14"), Some(14)), (200, None, None), (204, None, None)] {
+            let completion = Box::pin(run_streaming_completion(status, local)).await;
+            assert_eq!(
+                completion.map(|completion| completion.raw_code()),
+                expected,
+                "status {status}, local grpc-status {local:?}"
+            );
+        }
     }
 
     /// Run one local streaming head over a stale completion and return the result.

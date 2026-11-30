@@ -15,6 +15,8 @@ use std::{sync::Arc, time::Duration};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 
+#[cfg(feature = "otel")]
+use super::client::tests::StatusRecordCapture;
 use super::{internals::*, types::*};
 use crate::{
     circuit::{CircuitBreakerConfig, CircuitBreakerRegistry, CircuitCheck, PeerKey},
@@ -2542,7 +2544,7 @@ async fn hedge_body_overflow_keeps_the_verified_status_on_the_client_span() {
     for (status, expected_error) in [(200, None), (503, Some("\"503\""))] {
         let response = format!("HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nleakleak\r\n0\r\n\r\n");
         let (addr, backend) = spawn_one_shot_backend(response.into_bytes()).await;
-        let capture = SpanRecordCapture::default();
+        let capture = StatusRecordCapture::default();
         let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let client = super::client::SubRequestClient::new(test_connector(1, None));
         let result = Box::pin(client.execute_abandon_neutral(
@@ -2583,7 +2585,7 @@ async fn non_hedge_body_overflow_keeps_the_generic_body_error() {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nleakleak\r\n0\r\n\r\n".to_vec(),
     )
     .await;
-    let capture = SpanRecordCapture::default();
+    let capture = StatusRecordCapture::default();
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
     let client = super::client::SubRequestClient::new(test_connector(1, None));
     let result = Box::pin(client.execute(
@@ -2607,33 +2609,6 @@ async fn non_hedge_body_overflow_keeps_the_generic_body_error() {
             .any(|(name, value)| name == "error.type" && value == "\"subrequest_body\""),
         "the non-hedge body failure keeps its generic span error: {fields:?}"
     );
-}
-
-/// Captures `Span::record` fields from the real sub-request CLIENT span.
-#[cfg(feature = "otel")]
-#[derive(Clone, Default)]
-struct SpanRecordCapture(Arc<std::sync::Mutex<Vec<(String, String)>>>);
-
-#[cfg(feature = "otel")]
-impl<S> tracing_subscriber::Layer<S> for SpanRecordCapture
-where
-    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
-{
-    fn on_record(
-        &self,
-        _id: &tracing::span::Id,
-        values: &tracing::span::Record<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        struct Visitor<'fields>(&'fields mut Vec<(String, String)>);
-        impl tracing::field::Visit for Visitor<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push((field.name().to_owned(), format!("{value:?}")));
-            }
-        }
-        let mut fields = self.0.lock().unwrap();
-        values.record(&mut Visitor(&mut fields));
-    }
 }
 
 #[tokio::test]

@@ -913,7 +913,7 @@ mod tests {
     #[tokio::test]
     async fn retriable_status_under_a_policy_is_retried() {
         let mut flight = get_flight(limited_pipeline(4));
-        flight.ctx.retry_policy = Some(retrying_503());
+        flight.ctx.retry_policy = Some(retrying(503));
 
         let (outcome, _client) = head_outcome(
             &mut flight,
@@ -951,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn retriable_status_with_a_truncated_body_is_a_proxy_error() {
         let mut flight = get_flight(empty_pipeline());
-        flight.ctx.retry_policy = Some(retrying_503());
+        flight.ctx.retry_policy = Some(retrying(503));
         let (upload, _client) = truncated_upload(&mut flight).await;
         let (_upstream, _connector, session) =
             answered(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n").await;
@@ -995,7 +995,7 @@ mod tests {
     async fn declared_oversize_response_returns_a_local_502_without_retry() {
         let mut flight = get_flight(limited_pipeline(4));
         flight.ctx.request_is_idempotent = true;
-        flight.ctx.retry_policy = Some(retrying_502());
+        flight.ctx.retry_policy = Some(retrying(502));
 
         let (outcome, _client) = head_outcome(&mut flight, b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n").await;
 
@@ -1536,18 +1536,10 @@ mod tests {
         }
     }
 
-    /// A policy that retries a `503` on idempotent requests.
-    fn retrying_503() -> Arc<RetryPolicy> {
+    /// A policy that retries `status` on idempotent requests.
+    fn retrying(status: u16) -> Arc<RetryPolicy> {
         Arc::new(RetryPolicy {
-            retriable_status_codes: vec![HttpStatusCode::try_from(503).unwrap()],
-            ..RetryPolicy::legacy_default()
-        })
-    }
-
-    /// A policy that retries a `502` on idempotent requests.
-    fn retrying_502() -> Arc<RetryPolicy> {
-        Arc::new(RetryPolicy {
-            retriable_status_codes: vec![HttpStatusCode::try_from(502).unwrap()],
+            retriable_status_codes: vec![HttpStatusCode::try_from(status).unwrap()],
             ..RetryPolicy::legacy_default()
         })
     }
