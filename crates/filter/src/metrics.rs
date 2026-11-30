@@ -171,6 +171,55 @@ pub(crate) fn record_cloud_events_skipped(reason: &'static str) {
 }
 
 // -----------------------------------------------------------------------------
+// Filter Activity
+// -----------------------------------------------------------------------------
+
+/// Counts a filter hook while it runs, including time awaiting external work.
+pub(crate) struct FilterActivity(metrics::Gauge);
+
+/// Request-owned handles avoid repeated registry access on body chunks.
+#[derive(Default)]
+struct BodyActivity {
+    /// Recorder handles indexed by pipeline filter ID, including branch gaps.
+    gauges: Vec<Option<metrics::Gauge>>,
+}
+
+impl FilterActivity {
+    /// Begin attribution to a registered filter type.
+    pub(crate) fn new(filter: &'static str) -> Self {
+        Self::from_gauge(gauge!("praxis_filter_active", "filter" => filter))
+    }
+
+    /// Increment a handle retained independently of the current hook guard.
+    fn from_gauge(gauge: metrics::Gauge) -> Self {
+        gauge.increment(1.0);
+        Self(gauge)
+    }
+
+    /// Resolve a body-hook handle lazily and reuse it for this request.
+    pub(crate) fn body(filter: &'static str, ctx: &mut crate::HttpFilterContext<'_>) -> Self {
+        let Some(filter_id) = ctx.current_filter_id else {
+            return Self::new(filter);
+        };
+        let handles = ctx.extensions.get_or_insert_with(BodyActivity::default);
+        if handles.gauges.len() <= filter_id {
+            handles.gauges.resize_with(filter_id.saturating_add(1), || None);
+        }
+        let Some(slot) = handles.gauges.get_mut(filter_id) else {
+            return Self::new(filter);
+        };
+        let gauge = slot.get_or_insert_with(|| gauge!("praxis_filter_active", "filter" => filter));
+        Self::from_gauge(gauge.clone())
+    }
+}
+
+impl Drop for FilterActivity {
+    fn drop(&mut self) {
+        self.0.decrement(1.0);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -179,6 +228,20 @@ pub(crate) fn record_cloud_events_skipped(reason: &'static str) {
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_activity_is_released_with_its_scope() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let active = FilterActivity::new("overload-test-filter");
+            assert!(
+                (crate::test_utils::filter_activity_sample(&handle, "overload-test-filter") - 1.0).abs() < f64::EPSILON
+            );
+            drop(active);
+            assert!(crate::test_utils::filter_activity_sample(&handle, "overload-test-filter").abs() < f64::EPSILON);
+        });
+    }
 
     #[test]
     fn record_emits_correct_metric_name_and_label_keys() {
