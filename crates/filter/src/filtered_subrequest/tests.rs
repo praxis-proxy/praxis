@@ -5196,11 +5196,35 @@ const PACED_BYTES: usize = 1_000;
 #[cfg(feature = "bandwidth")]
 const PACED_BYTE_RATE: u64 = 4_000;
 
-/// Both directions of a 1 KB body. One missing direction finishes well under this.
+/// Lower bound for one paced direction of [`PACED_BYTES`]. An unpaced direction finishes well under it.
 #[cfg(feature = "bandwidth")]
-const BOTH_DIRECTIONS: std::time::Duration = std::time::Duration::from_millis(350);
+const PACED_DIRECTION: std::time::Duration = std::time::Duration::from_millis(200);
 
-// Read a request until its Content-Length body has arrived.
+/// One request as the recording backend received it.
+#[cfg(feature = "bandwidth")]
+struct Recorded {
+    /// Request bytes in arrival order, head included.
+    request: Vec<u8>,
+    /// When the request completed or its connection closed; the response follows it.
+    received: std::time::Instant,
+}
+
+#[cfg(feature = "bandwidth")]
+impl Recorded {
+    /// Body bytes after the request head; empty when the head never completed.
+    fn payload(&self) -> &[u8] {
+        self.request
+            .windows(4)
+            .position(|marker| marker == b"\r\n\r\n")
+            .and_then(|split| self.request.get(split.saturating_add(4)..))
+            .unwrap_or_default()
+    }
+}
+
+/// Whether `buf` holds a whole request.
+///
+/// Only Content-Length framing is understood: a request without that header
+/// is complete at the header terminator.
 #[cfg(feature = "bandwidth")]
 fn request_complete(buf: &[u8]) -> bool {
     let Some(split) = buf.windows(4).position(|marker| marker == b"\r\n\r\n") else {
@@ -5219,39 +5243,54 @@ fn request_complete(buf: &[u8]) -> bool {
     length.is_none_or(|length| buf.len() >= header_end.saturating_add(length))
 }
 
-// Accept one request, record it, and answer with `response`.
+/// Serve connections one at a time, answering each request with `response`.
+///
+/// Each [`Recorded`] is sent once its request completes or its connection
+/// closes, before the response is written, so a received record holds every
+/// byte the backend got for that request.
 #[cfg(feature = "bandwidth")]
 async fn spawn_recording_backend(
     response: Vec<u8>,
-    captured: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+) -> (std::net::SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Recorded>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
-        let mut buf = Vec::new();
-        let mut tmp = [0_u8; 1024];
-        while !request_complete(&buf) && buf.len() < 65_536 {
-            let read = socket.read(&mut tmp).await.unwrap_or(0);
-            if read == 0 {
-                break;
+    let (records, recorded) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut tmp = [0_u8; 1024];
+            while !request_complete(&request) && request.len() < 65_536 {
+                let read = socket.read(&mut tmp).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                if let Some(chunk) = tmp.get(..read) {
+                    request.extend_from_slice(chunk);
+                }
             }
-            if let Some(chunk) = tmp.get(..read) {
-                buf.extend_from_slice(chunk);
+            let received = std::time::Instant::now();
+            if records.send(Recorded { request, received }).is_err() {
+                return;
             }
+            // A caller that gave up on its request may already have closed the socket.
+            socket.write_all(&response).await.unwrap_or_default();
         }
-        if let Ok(mut slot) = captured.lock() {
-            slot.extend_from_slice(&buf);
-        }
-        socket.write_all(&response).await.unwrap();
     });
-    (addr, handle)
+    (addr, recorded)
 }
 
+/// The next request the backend finished observing. A missing record fails the test.
+#[cfg(feature = "bandwidth")]
+async fn next_recorded(recorded: &mut tokio::sync::mpsc::UnboundedReceiver<Recorded>) -> Recorded {
+    tokio::time::timeout(std::time::Duration::from_secs(5), recorded.recv())
+        .await
+        .expect("the backend must finish observing the request")
+        .expect("the backend keeps serving while the test runs")
+}
+
+/// A `200 OK` response carrying `body` with a matching Content-Length.
 #[cfg(feature = "bandwidth")]
 fn http_ok(body: &[u8]) -> Vec<u8> {
     let mut response = format!(
@@ -5263,8 +5302,12 @@ fn http_ok(body: &[u8]) -> Vec<u8> {
     response
 }
 
+/// Chain that paces both directions of one connection, then routes to `addr`.
+///
+/// `streaming` prepends `test_streaming_selector`, so the response body is
+/// pulled as a stream instead of buffered.
 #[cfg(feature = "bandwidth")]
-fn paced_chain(addr: std::net::SocketAddr, rate: u64, streaming: bool) -> String {
+fn paced_chain(addr: std::net::SocketAddr, rate: u64, burst: u64, streaming: bool) -> String {
     let selector = if streaming {
         "- filter: test_streaming_selector\n"
     } else {
@@ -5276,7 +5319,7 @@ fn paced_chain(addr: std::net::SocketAddr, rate: u64, streaming: bool) -> String
   mode: per_connection
   upload_bytes_per_sec: {rate}
   download_bytes_per_sec: {rate}
-  burst_bytes: 0
+  burst_bytes: {burst}
 - filter: router
   routes:
     - path_prefix: \"/\"
@@ -5291,11 +5334,6 @@ fn paced_chain(addr: std::net::SocketAddr, rate: u64, streaming: bool) -> String
 }
 
 #[cfg(feature = "bandwidth")]
-fn contains_slice(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
-}
-
-#[cfg(feature = "bandwidth")]
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn subrequest_pace_waits_for_both_directions() {
@@ -5304,20 +5342,18 @@ async fn subrequest_pace_waits_for_both_directions() {
         time::{Duration, Instant},
     };
 
-    let upload = vec![b'u'; PACED_BYTES];
     let download = vec![b'd'; PACED_BYTES];
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (addr, backend) = spawn_recording_backend(http_ok(&download), Arc::clone(&captured)).await;
+    let (addr, mut recorded) = spawn_recording_backend(http_ok(&download)).await;
     let registry = crate::FilterRegistry::with_builtins();
     let mut entries: Vec<crate::FilterEntry> =
-        serde_yaml::from_str(&paced_chain(addr, PACED_BYTE_RATE, false)).unwrap();
+        serde_yaml::from_str(&paced_chain(addr, PACED_BYTE_RATE, 0, false)).unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let executor = buffered_executor(1_048_576);
     let request = crate::SubRequest {
         method: http::Method::POST,
         uri: http::Uri::from_static("/"),
         headers: HeaderMap::new(),
-        body: bytes::Bytes::from(upload.clone()),
+        body: bytes::Bytes::from(vec![b'u'; PACED_BYTES]),
     };
     let started = Instant::now();
     let response = match executor
@@ -5333,8 +5369,8 @@ async fn subrequest_pace_waits_for_both_directions() {
         crate::CalloutResponse::Buffered(response) => response,
         crate::CalloutResponse::Streaming { .. } => panic!("the chain is buffered"),
     };
-    let elapsed = started.elapsed();
-    backend.abort();
+    let delivered = Instant::now();
+    let upstream = next_recorded(&mut recorded).await;
 
     assert_eq!(response.status, 200);
     assert_eq!(
@@ -5342,13 +5378,17 @@ async fn subrequest_pace_waits_for_both_directions() {
         download.as_slice(),
         "the download must be delivered"
     );
-    assert!(
-        contains_slice(&captured.lock().unwrap(), &upload),
-        "the upload must be sent after its reservation"
+    assert_eq!(
+        upstream.payload(),
+        request.body.as_ref(),
+        "the upload must be delivered"
     );
+    let upload = upstream.received.duration_since(started);
+    assert!(upload >= PACED_DIRECTION, "the upload must be paced, took {upload:?}");
+    let download_wait = delivered.duration_since(upstream.received);
     assert!(
-        elapsed >= BOTH_DIRECTIONS,
-        "upload and download reservations must both be waited, elapsed {elapsed:?}"
+        download_wait >= PACED_DIRECTION,
+        "the download must be paced after the backend answers, took {download_wait:?}"
     );
 }
 
@@ -5361,19 +5401,18 @@ async fn subrequest_pace_streaming_waits_for_both_directions() {
         time::{Duration, Instant},
     };
 
-    let upload = vec![b'u'; PACED_BYTES];
     let download = vec![b'd'; PACED_BYTES];
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (addr, backend) = spawn_recording_backend(http_ok(&download), Arc::clone(&captured)).await;
+    let (addr, mut recorded) = spawn_recording_backend(http_ok(&download)).await;
     let registry = callout_registry();
-    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, PACED_BYTE_RATE, true)).unwrap();
+    let mut entries: Vec<crate::FilterEntry> =
+        serde_yaml::from_str(&paced_chain(addr, PACED_BYTE_RATE, 0, true)).unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let executor = streaming_executor(1_048_576);
     let request = crate::SubRequest {
         method: http::Method::POST,
         uri: http::Uri::from_static("/"),
         headers: HeaderMap::new(),
-        body: bytes::Bytes::from(upload.clone()),
+        body: bytes::Bytes::from(vec![b'u'; PACED_BYTES]),
     };
     let started = Instant::now();
     let mut body = match executor
@@ -5390,17 +5429,21 @@ async fn subrequest_pace_streaming_waits_for_both_directions() {
         crate::CalloutResponse::Buffered(_) => panic!("the chain selected streaming mode"),
     };
     let payload = drain(&mut body).await.expect("the paced download must drain");
-    let elapsed = started.elapsed();
-    backend.abort();
+    let delivered = Instant::now();
+    let upstream = next_recorded(&mut recorded).await;
 
     assert_eq!(payload, download, "the download must be delivered");
-    assert!(
-        contains_slice(&captured.lock().unwrap(), &upload),
-        "the upload must be sent after its reservation"
+    assert_eq!(
+        upstream.payload(),
+        request.body.as_ref(),
+        "the upload must be delivered"
     );
+    let upload = upstream.received.duration_since(started);
+    assert!(upload >= PACED_DIRECTION, "the upload must be paced, took {upload:?}");
+    let download_wait = delivered.duration_since(upstream.received);
     assert!(
-        elapsed >= BOTH_DIRECTIONS,
-        "upload and download reservations must both be waited, elapsed {elapsed:?}"
+        download_wait >= PACED_DIRECTION,
+        "the download must be paced after the backend answers, took {download_wait:?}"
     );
 }
 
@@ -5456,18 +5499,16 @@ async fn subrequest_pace_refunds_when_the_deadline_cannot_cover() {
     };
 
     // The reviewer's case: 8 KB at 1 KB/s is an eight-second reservation.
-    let upload = vec![b'u'; 8192];
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (addr, backend) = spawn_recording_backend(http_ok(b"ok"), Arc::clone(&captured)).await;
+    let (addr, mut recorded) = spawn_recording_backend(http_ok(b"ok")).await;
     let registry = crate::FilterRegistry::with_builtins();
-    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, 1_024, false)).unwrap();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, 1_024, 0, false)).unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let executor = buffered_executor(1_048_576);
     let request = crate::SubRequest {
         method: http::Method::POST,
         uri: http::Uri::from_static("/"),
         headers: HeaderMap::new(),
-        body: bytes::Bytes::from(upload.clone()),
+        body: bytes::Bytes::from(vec![b'u'; 8192]),
     };
     let started = Instant::now();
     let response = executor
@@ -5479,14 +5520,14 @@ async fn subrequest_pace_refunds_when_the_deadline_cannot_cover() {
         )
         .await
         .expect("admission timeout is a local response");
-    backend.abort();
 
     let crate::CalloutResponse::Buffered(response) = response else {
         panic!("local timeout is buffered");
     };
     assert_eq!(response.status, 504, "pacing timeout must be local");
-    assert!(
-        !contains_slice(&captured.lock().unwrap(), &upload),
+    assert_ne!(
+        next_recorded(&mut recorded).await.payload(),
+        request.body.as_ref(),
         "the 8 KB upload must not be sent before its reservation"
     );
     assert!(
@@ -5714,6 +5755,10 @@ mod adaptation_cancellation {
     }
 }
 
+/// Extensions for downstream connection 1 with a live connection watch.
+///
+/// The extensions own the strong socket token, so the watch stays live while
+/// they do; dropping them ends the watch and the connection's budget.
 #[cfg(feature = "bandwidth")]
 fn paced_extensions() -> crate::RequestExtensions {
     let mut extensions = crate::RequestExtensions::new();
@@ -5732,10 +5777,9 @@ async fn high_rate_zero_burst_callout_meets_its_deadline() {
         time::{Duration, Instant},
     };
     let download = vec![b'd'; 16 * 1_048_576];
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (addr, backend) = spawn_recording_backend(http_ok(&download), Arc::clone(&captured)).await;
+    let (addr, _recorded) = spawn_recording_backend(http_ok(&download)).await;
     let registry = crate::FilterRegistry::with_builtins();
-    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, 104_857_600, false)).unwrap();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, 104_857_600, 0, false)).unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let executor = buffered_executor(download.len());
     let request = crate::SubRequest {
@@ -5748,7 +5792,6 @@ async fn high_rate_zero_burst_callout_meets_its_deadline() {
     let response = Box::pin(executor.run(&pipeline, &request, paced_extensions(), deadline))
         .await
         .expect("100 MiB/s must not be limited to one 16 KiB prefix per timer tick");
-    backend.await.unwrap();
     let crate::CalloutResponse::Buffered(response) = response else {
         panic!("buffered response expected");
     };
