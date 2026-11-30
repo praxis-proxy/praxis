@@ -522,7 +522,9 @@ impl FilteredStreamingBody {
         self.continuation
             .extensions
             .insert(StreamTermination::new(termination_cause(&e)));
-        let completion = self.complete_step()?;
+        let completion = self
+            .complete_step()
+            .inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))?;
         self.finished = true;
         self.deferred_completion_output = self.paced_completion(completion)?;
         Ok(None)
@@ -1536,6 +1538,64 @@ pub(crate) mod tests {
         );
         drop((continuation, completion));
         assert!(schedule.is_fresh(), "unsent output is refunded");
+    }
+
+    #[cfg(feature = "bandwidth")]
+    struct FailingCompletionFilter;
+
+    #[cfg(feature = "bandwidth")]
+    #[async_trait]
+    impl crate::HttpFilter for FailingCompletionFilter {
+        fn name(&self) -> &'static str {
+            "failing_completion_test"
+        }
+
+        async fn on_request(
+            &self,
+            _ctx: &mut crate::HttpFilterContext<'_>,
+        ) -> Result<crate::FilterAction, crate::FilterError> {
+            Ok(crate::FilterAction::Continue)
+        }
+
+        fn response_body_access(&self) -> crate::BodyAccess {
+            crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+        }
+
+        fn on_response_body(
+            &self,
+            _ctx: &mut crate::HttpFilterContext<'_>,
+            _body: &mut Option<Bytes>,
+            end_of_stream: bool,
+        ) -> Result<crate::FilterAction, crate::FilterError> {
+            if end_of_stream {
+                return Err("completion rejected".into());
+            }
+            Ok(crate::FilterAction::Continue)
+        }
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn failed_completion_after_upstream_error_refunds_the_download_grant() {
+        let (mut inner, schedule) = paced_output(1, 100, 0, 0);
+        crate::bandwidth::push_download(&mut inner.continuation.extensions, schedule.prepare(100));
+        inner.continuation.pipeline = Arc::new(crate::FilterPipeline::from_filters(vec![
+            crate::pipeline::filter::PipelineFilter::new(
+                0,
+                crate::AnyFilter::Http(Box::new(FailingCompletionFilter)),
+                vec![],
+                vec![],
+            ),
+        ]));
+        inner
+            .handle_upstream_error(SubRequestError::Io("reset".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(crate::bandwidth::take_download(&mut inner.continuation.extensions).is_none());
+        assert!(
+            schedule.prepare(100).delay().is_zero(),
+            "a failed completion must not keep the burst charged"
+        );
     }
 
     #[cfg(feature = "bandwidth")]
