@@ -147,14 +147,12 @@ Proxy errors, by cause in the `type` label.
 | `downstream` | The client connection failed |
 | `internal` | An internal proxy fault |
 
-Declared lengths are admitted before the response is committed on the normal
-path; a hedged request buffers its copies, so an over-cap copy is also counted
-before delivery. A 2xx-4xx overflow is local policy; a 5xx keeps its endpoint
-failure signal and may still be hedged. An unknown-length overflow after a
-normal response commits keeps its incremental enforcement and is not counted
-here. When the request has an armed gRPC mapping, a local size error is
-delivered as HTTP 200 with `grpc-status: 14`; the access log's `grpc_status`
-and `grpc_status_name` fields report that delivered result.
+An unknown-length response that overflows after its headers are sent is
+counted as `internal`, not `response_size_limit`. For a gRPC request, the
+access log's `grpc_status` and `grpc_status_name` report the delivered local
+status. See
+[Payload Size Limits](configuration.md#payload-size-limits) for when each
+outcome applies.
 
 The type is set first-write-wins on the request context at the sites that end
 a request (the terminal failure hook, response preflight, and request- and

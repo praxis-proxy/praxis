@@ -40,13 +40,8 @@ Precedence is `StreamBuffer` > `SizeLimit` > `Stream`: one filter requesting
 default) cap transfers, and buffered bodies also obey
 `body_limits.max_buffer_bytes` (64 MiB by default) and the filters' merged
 `max_bytes`, which is the largest value any filter declares. An oversized
-request returns 413. A validated, unambiguous upstream response length above
-the cumulative limit returns 502 before the final head is committed, as does
-a buffered non-5xx hedged response that exceeds its cap; a real 5xx remains a
-failed attempt that may still hedge. For an armed gRPC request that local 502
-is HTTP 200 with `grpc-status: 14`. Unknown-length overflows stay incremental:
-a first chunk before commit can return 500; after commit the original status
-remains and the response is incomplete or the HTTP/2 stream resets. See
+request returns 413. An oversized response returns 502 when its declared
+length is over the limit, and is aborted otherwise; see
 [Payload Size Limits](../operating/configuration.md#payload-size-limits).
 Removing the transfer limit requires
 `insecure_options.allow_unbounded_body`, and buffering stays clamped to the
