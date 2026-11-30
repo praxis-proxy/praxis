@@ -10,15 +10,17 @@ Each filter declares a delivery mode for request and response bodies through
 
 | Variant | Buffering | Forwarding | Size enforcement |
 |---------|-----------|------------|------------------|
-| `Stream` | None | Immediate | Global ceiling (running count) |
+| `Stream` | None | Immediate | Global ceiling (running count; declared source length is preflighted before commit) |
 | `StreamBuffer` | Accumulate | On `Release` / EOS | `max_bytes`, then global ceiling after `Release` |
-| `SizeLimit` | None | Immediate | Running byte count |
+| `SizeLimit` | None | Immediate | Running byte count; declared source length is preflighted before commit |
 
 `Stream` (the default) passes chunks through filters and forwards them as
 they arrive. The handler still counts bytes against the global `body_limits`
-ceiling and rejects (413 on a request, abort on a response) once the running
-total exceeds it. Only `insecure_options.allow_unbounded_body` lifts the
-ceiling.
+ceiling. A request over the ceiling gets a 413. A response whose validated
+source `Content-Length` is over the ceiling gets a complete 502 before its
+head is committed; without such a length, the response aborts when the
+running total crosses the ceiling. Only `insecure_options.allow_unbounded_body`
+lifts the ceiling.
 
 `StreamBuffer` delivers each chunk to `on_request_body` / `on_response_body`
 as it arrives, but the handler holds the chunks back from the upstream. When a
@@ -32,10 +34,12 @@ A request `StreamBuffer` that the pipeline declares at build time is
 whole body is forwarded at end-of-stream, and a chunk that takes the buffer
 past `max_bytes` returns 413.
 
-`SizeLimit` passes chunks through with a running byte counter and returns 413
-(request) or aborts (response) once the total exceeds `max_bytes`. It never
-buffers. Filters don't declare it: `apply_body_limits` injects it when a
-global ceiling exists but no filter needs body access.
+`SizeLimit` passes chunks through with a running byte counter. A request over
+its `max_bytes` returns 413. A response over its `max_bytes` aborts after its
+head is committed, unless a validated source `Content-Length` exceeds the
+limit first, which returns a complete 502. It never buffers. Filters don't
+declare it: `apply_body_limits` injects it when a global ceiling exists but no
+filter needs body access.
 
 ## Mode Merging
 
@@ -203,12 +207,16 @@ Pingora request_body_filter(chunk, eos)
         Reject: send error response
 ```
 
-The response flow has the same structure, run synchronously. A response
-`StreamBuffer` overflow aborts the connection instead of sending 413, because
-the response headers are already sent. Before that commit, a validated,
-unambiguous upstream `Content-Length` above the cumulative response ceiling
-returns a complete 502. Unknown or ambiguous framing remains incrementally
-enforced, and a `StreamBuffer` threshold is not cumulative after `Release`.
+The response flow has the same structure, run synchronously. Before a final
+response head is committed, a validated, unambiguous upstream
+`Content-Length` above the cumulative response ceiling returns a complete
+502. A buffered non-5xx hedged response that exceeds its cap also returns 502
+before delivery and starts no new copy; a real 5xx keeps its failed-attempt
+role and may still hedge. Unknown or ambiguous framing remains incremental: a
+first chunk that overflows before the head is committed can return 500, while
+an overflow after commit keeps the original status and leaves an HTTP/1
+response incomplete or resets the HTTP/2 stream. A `StreamBuffer` threshold is
+not cumulative after `Release`.
 
 ### Pre-Read Body
 
@@ -233,7 +241,7 @@ routing. The pre-read chunks go into a `VecDeque<Bytes>` that later
 | Aspect | Request | Response |
 |--------|---------|----------|
 | Hook signature | `async fn` | `fn` (sync) |
-| Overflow | 413 to client | Connection abort |
+| Overflow | 413 to client | 502 before commit for a declared source length; otherwise abort after commit |
 | Pre-read | Yes (for routing) | No |
 | Pipeline order | Forward | Reverse |
 

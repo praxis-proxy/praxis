@@ -5,6 +5,8 @@
 
 #[cfg(feature = "pingora")]
 use std::net::Shutdown;
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -19,6 +21,8 @@ use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter, HttpFilterContext,
     Rejection,
 };
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+use praxis_test_utils::bind_unique_port;
 use praxis_test_utils::{
     H1Completion, H1Response, H2Response, custom_filter_yaml, free_port, h2c_grpc_call, http_get, read_h1_response,
     read_http_request, spawn_raw_http_backend, start_full_proxy, start_full_proxy_with_registry,
@@ -158,6 +162,33 @@ fn held_backend(
         let _sent = stream.write_all(body);
     });
     (port, head_received, release_body, backend)
+}
+
+/// Port, head signal, EOF observation, and backend worker.
+type KeepaliveHeldBackend = (u16, mpsc::Receiver<()>, mpsc::Receiver<(bool, Vec<u8>)>, JoinHandle<()>);
+
+/// Hold a keep-alive response body and report whether the proxy closes it.
+fn keepalive_held_backend(head: &'static [u8]) -> KeepaliveHeldBackend {
+    let (head_sent, head_received) = mpsc::channel();
+    let (closed_sent, closed) = mpsc::channel();
+    let (port, backend) = spawn_raw_http_backend(move |mut stream| {
+        read_http_request(&mut stream);
+        stream.write_all(head).unwrap();
+        stream.flush().unwrap();
+        head_sent.send(()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut extra = Vec::new();
+        let mut buf = [0_u8; 1024];
+        let is_closed = loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(count) => extra.extend_from_slice(&buf[..count]),
+                Err(_) => break false,
+            }
+        };
+        let _sent = closed_sent.send((is_closed, extra));
+    });
+    (port, head_received, closed, backend)
 }
 
 /// Read one held response, then release its body after a bounded wait.
@@ -354,9 +385,6 @@ fn source_length_preflight_precedes_body_shrinking_writer_and_status_rewrite() {
 
 #[test]
 fn ambiguous_origin_framing_stays_with_existing_http_validation() {
-    // Both adapters currently return a complete 500 for TE+CL and 502 for
-    // conflicting Content-Length fields; the assertions below keep the
-    // contract on safe framing and classification rather than parser internals.
     for (label, response) in [
         (
             "Transfer-Encoding with Content-Length",
@@ -733,6 +761,32 @@ fn hyper_size_limit_closes_a_partial_post_without_reusing_either_connection() {
 }
 
 #[test]
+fn declared_size_502_does_not_pool_an_unread_keepalive_upstream() {
+    let (backend_port, head_received, closed, backend) =
+        keepalive_held_backend(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+    let proxy = start_full_proxy(&probe_and_oversized_config(free_port(), backend_port));
+    wait_for_tcp(proxy.addr());
+
+    let (status, _body) = http_get(proxy.addr(), "/oversized", None);
+    head_received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (upstream_closed, extra) = closed.recv_timeout(Duration::from_secs(5)).unwrap();
+    backend.join().unwrap();
+
+    assert_eq!(status, 502, "the declared length is rejected locally");
+    assert!(
+        upstream_closed,
+        "an unread keep-alive upstream body must not return to the pool"
+    );
+    assert!(
+        extra.is_empty(),
+        "no second request may be written to the unread upstream connection"
+    );
+    let (probe_status, probe_body) = http_get(proxy.addr(), "/probe", None);
+    assert_eq!(probe_status, 200, "{probe_body}");
+    assert_eq!(probe_body, "probe");
+}
+
+#[test]
 fn declared_response_lengths_one_below_and_at_the_limit_succeed() {
     for length in [3_usize, 4] {
         let expected = vec![b'x'; length];
@@ -858,6 +912,358 @@ fn absent_length_keeps_incremental_response_limit_enforcement() {
     assert!(
         !body.ends_with(b"0\r\n\r\n"),
         "the incremental overflow must not complete the chunked response"
+    );
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+#[test]
+fn hedged_declared_oversize_head_is_a_local_size_error_without_an_extra_copy() {
+    for initial_requests in [1_u32, 2] {
+        let first = CountedHeldBackend::start(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            b"",
+        );
+        let second = CountedHeldBackend::start(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            b"",
+        );
+        let per_try = (initial_requests == 1).then_some(500_u64);
+        let config = hedge_config(
+            free_port(),
+            &[first.port(), second.port()],
+            initial_requests,
+            per_try,
+            "  max_response_bytes: 4\n",
+            false,
+        );
+        let proxy = start_full_proxy(&config);
+        wait_for_tcp(proxy.addr());
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut body = Vec::new();
+        let response = read_h1_response(&mut BufReader::new(client), false, 1024, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        });
+        let contacted = first.requests() + second.requests();
+
+        assert_eq!(response.status, Some(502), "initial={initial_requests}: {response:?}");
+        assert_eq!(
+            response.completion,
+            Some(H1Completion::ContentLength),
+            "initial={initial_requests}: {response:?}"
+        );
+        assert_eq!(response.abort, None, "initial={initial_requests}: {response:?}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("configured size limit"),
+            "initial={initial_requests}: the local size cause must reach the client"
+        );
+        assert_eq!(
+            contacted,
+            usize::try_from(initial_requests).unwrap(),
+            "initial={initial_requests}: the local cap must not start another copy"
+        );
+    }
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+#[test]
+fn hedged_chunked_body_overflow_is_a_local_size_error_without_an_extra_copy() {
+    for limits in [
+        ("  max_response_bytes: 4\n", false),
+        ("  max_response_bytes: null\n  max_buffer_bytes: 4\n", true),
+    ] {
+        for initial_requests in [1_u32, 2] {
+            let first = CountedHeldBackend::start(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                b"5\r\nleak!\r\n0\r\n\r\n",
+            );
+            let second = CountedHeldBackend::start(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                b"5\r\nleak!\r\n0\r\n\r\n",
+            );
+            let per_try = (initial_requests == 1).then_some(500_u64);
+            let config = hedge_config(
+                free_port(),
+                &[first.port(), second.port()],
+                initial_requests,
+                per_try,
+                limits.0,
+                limits.1,
+            );
+            let proxy = start_full_proxy(&config);
+            wait_for_tcp(proxy.addr());
+            let mut client = TcpStream::connect(proxy.addr()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut body = Vec::new();
+            let response = read_h1_response(&mut BufReader::new(client), false, 1024, |chunk| {
+                body.extend_from_slice(chunk);
+                Ok(())
+            });
+            let contacted = first.requests() + second.requests();
+
+            assert_eq!(response.status, Some(502), "limits={limits:?}: {response:?}");
+            assert_eq!(
+                response.completion,
+                Some(H1Completion::ContentLength),
+                "limits={limits:?}: {response:?}"
+            );
+            assert_eq!(response.abort, None, "limits={limits:?}: {response:?}");
+            assert!(
+                String::from_utf8_lossy(&body).contains("configured size limit"),
+                "limits={limits:?}: the local size cause must reach the client"
+            );
+            assert_eq!(
+                contacted,
+                usize::try_from(initial_requests).unwrap(),
+                "limits={limits:?}: the body overflow must not start another copy"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+#[test]
+fn hedged_5xx_with_an_oversized_length_still_lets_a_healthy_copy_win() {
+    for initial_requests in [1_u32, 2] {
+        let first = CountedHeldBackend::start(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            b"",
+        );
+        let second = CountedHeldBackend::start(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+            b"okay",
+        );
+        let per_try = (initial_requests == 1).then_some(500_u64);
+        let config = hedge_config(
+            free_port(),
+            &[first.port(), second.port()],
+            initial_requests,
+            per_try,
+            "  max_response_bytes: 4\n",
+            false,
+        );
+        let proxy = start_full_proxy(&config);
+        wait_for_tcp(proxy.addr());
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut body = Vec::new();
+        let response = read_h1_response(&mut BufReader::new(client), false, 1024, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        });
+
+        assert_eq!(
+            response.status,
+            Some(200),
+            "initial={initial_requests}: a real 5xx must not stop the race: {response:?}"
+        );
+        assert_eq!(body, b"okay", "initial={initial_requests}");
+        if initial_requests == 1 {
+            assert_eq!(
+                first.requests(),
+                1,
+                "initial={initial_requests}: the 5xx attempt ran before the copy"
+            );
+        } else {
+            assert!(
+                first.requests() <= 1,
+                "initial={initial_requests}: the 5xx attempt is cancelled at most once"
+            );
+        }
+        assert_eq!(
+            second.requests(),
+            1,
+            "initial={initial_requests}: the healthy copy ran once"
+        );
+    }
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+#[test]
+fn hedged_chunked_5xx_overflow_still_lets_a_healthy_copy_win() {
+    for initial_requests in [1_u32, 2] {
+        let first = CountedHeldBackend::start(
+            b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            b"8\r\nleakleak\r\n0\r\n\r\n",
+        );
+        let second = CountedHeldBackend::start(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+            b"okay",
+        );
+        let per_try = (initial_requests == 1).then_some(500_u64);
+        let config = hedge_config(
+            free_port(),
+            &[first.port(), second.port()],
+            initial_requests,
+            per_try,
+            "  max_response_bytes: 4\n",
+            false,
+        );
+        let proxy = start_full_proxy(&config);
+        wait_for_tcp(proxy.addr());
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut body = Vec::new();
+        let response = read_h1_response(&mut BufReader::new(client), false, 1024, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        });
+
+        assert_eq!(
+            response.status,
+            Some(200),
+            "initial={initial_requests}: a chunked 5xx overflow must not stop the race: {response:?}"
+        );
+        assert_eq!(body, b"okay", "initial={initial_requests}");
+        if initial_requests == 1 {
+            assert_eq!(
+                first.requests(),
+                1,
+                "initial={initial_requests}: the 5xx attempt ran before the copy"
+            );
+        } else {
+            assert!(
+                first.requests() <= 1,
+                "initial={initial_requests}: the 5xx attempt is cancelled at most once"
+            );
+        }
+        assert_eq!(
+            second.requests(),
+            1,
+            "initial={initial_requests}: the healthy copy ran once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn h2_downstream_connection_survives_a_local_size_502() {
+    let (backend_port, head_received, release_body, backend) = held_backend(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+        b"leak!",
+    );
+    let proxy = start_full_proxy(&probe_and_oversized_config(free_port(), backend_port));
+    wait_for_tcp(proxy.addr());
+    let address = proxy.addr().parse::<SocketAddr>().unwrap();
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
+    let driver = tokio::spawn(connection);
+
+    let oversized = h2_response(&mut client, "/oversized").await;
+    assert_eq!(oversized.status, Some(502), "{oversized:?}");
+    assert!(oversized.end_stream, "{oversized:?}");
+    release_body.send(()).unwrap();
+    tokio::task::spawn_blocking(move || {
+        head_received.recv_timeout(Duration::from_secs(5)).unwrap();
+        backend.join().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let probe = h2_response(&mut client, "/probe").await;
+    assert_eq!(
+        probe.status,
+        Some(200),
+        "the same HTTP/2 connection must remain usable: {probe:?}"
+    );
+    assert!(probe.end_stream, "{probe:?}");
+    driver.abort();
+}
+
+#[test]
+fn h2_upstream_without_content_length_keeps_committed_status_and_aborts() {
+    let (backend_address, _head_received, release_body, backend) = held_h2_backend(false);
+    let proxy = start_full_proxy(&h2_upstream_config(free_port(), backend_address));
+    wait_for_tcp(proxy.addr());
+    let mut client = TcpStream::connect(proxy.addr()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let (head_sent, head_received) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::new(client);
+        let mut head = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).unwrap();
+            let end = line == b"\r\n";
+            head.extend_from_slice(&line);
+            if end {
+                break;
+            }
+        }
+        let _sent = head_sent.send(head.clone());
+        let mut tail = Vec::new();
+        let _read = reader.read_to_end(&mut tail);
+        (head, tail)
+    });
+    head_received.recv_timeout(Duration::from_secs(5)).unwrap();
+    release_body.send(()).unwrap();
+    let (head, tail) = reader.join().unwrap();
+    backend.join().unwrap();
+
+    assert!(head.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&head));
+    assert!(
+        !tail.windows(5).any(|window| window == b"leak!"),
+        "the over-limit body must not reach the client"
+    );
+    assert!(
+        !tail.ends_with(b"0\r\n\r\n"),
+        "the incremental overflow must not complete the response: {}",
+        String::from_utf8_lossy(&tail)
+    );
+}
+
+#[test]
+fn finite_content_length_event_stream_under_the_limit_stays_incremental() {
+    let (advance, wait) = mpsc::channel();
+    let (port, worker) = spawn_raw_http_backend(move |mut stream| {
+        read_http_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 28\r\nConnection: close\r\n\r\ndata: 000000\n\n")
+            .unwrap();
+        stream.flush().unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        stream.write_all(b"data: 111111\n\n").unwrap();
+    });
+    let proxy = start_full_proxy(&config_with_limit(free_port(), port, "28", false));
+    wait_for_tcp(proxy.addr());
+    let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut body = Vec::new();
+    let mut acknowledged = false;
+    let response = read_h1_response(&mut BufReader::new(stream), false, 1024, |chunk| {
+        body.extend_from_slice(chunk);
+        if body.len() == 14 && !acknowledged {
+            advance.send(()).unwrap();
+            acknowledged = true;
+        }
+        Ok(())
+    });
+    worker.join().unwrap();
+
+    assert_eq!(response.status, Some(200), "{response:?}");
+    assert!(acknowledged, "the first event must arrive before the tail is released");
+    assert_eq!(body, b"data: 000000\n\ndata: 111111\n\n");
+    assert!(
+        response.completion.is_some(),
+        "the complete event stream must finish cleanly: {response:?}"
     );
 }
 
@@ -1006,8 +1412,10 @@ fn read_h1_request_head(reader: &mut BufReader<TcpStream>) {
     }
 }
 
-/// Serve one HTTP/2 response whose declared body waits for the test to release it.
-fn held_h2_backend() -> (
+/// Serve one HTTP/2 response whose body waits for the test to release it.
+fn held_h2_backend(
+    declared_length: bool,
+) -> (
     SocketAddr,
     mpsc::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
@@ -1030,12 +1438,11 @@ fn held_h2_backend() -> (
             let Some(Ok((_request, mut respond))) = connection.accept().await else {
                 return;
             };
-            let response = http::Response::builder()
-                .status(200)
-                .header(http::header::CONTENT_LENGTH, "5")
-                .body(())
-                .unwrap();
-            let mut send = respond.send_response(response, false).unwrap();
+            let mut response = http::Response::builder().status(200);
+            if declared_length {
+                response = response.header(http::header::CONTENT_LENGTH, "5");
+            }
+            let mut send = respond.send_response(response.body(()).unwrap(), false).unwrap();
             let driver = tokio::spawn(async move {
                 while let Some(result) = connection.accept().await {
                     if result.is_err() {
@@ -1055,7 +1462,7 @@ fn held_h2_backend() -> (
 
 /// Check an HTTP/2 upstream response against either downstream protocol.
 async fn assert_h2_upstream_rejected_early(downstream_h2: bool) {
-    let (backend_address, head_received, release_body, backend) = held_h2_backend();
+    let (backend_address, head_received, release_body, backend) = held_h2_backend(true);
     let config = h2_upstream_config(free_port(), backend_address);
     let proxy = start_full_proxy(&config);
     wait_for_tcp(proxy.addr());
@@ -1201,4 +1608,185 @@ enum DownstreamResponse {
     Http1(Vec<u8>),
     /// An HTTP/2 response, including stream completion.
     Http2(Box<H2Response>, Vec<u8>),
+}
+
+/// Configure static `/probe` and an oversized `/oversized` upstream.
+fn probe_and_oversized_config(proxy_port: u16, backend_port: u16) -> Config {
+    Config::from_yaml(&format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        conditions:
+          - when:
+              path: /probe
+        status: 200
+        body: probe
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: oversized
+      - filter: load_balancer
+        clusters:
+          - name: oversized
+            endpoints: ["127.0.0.1:{backend_port}"]
+body_limits:
+  max_response_bytes: 4
+insecure_options:
+  allow_private_endpoints: true
+"#
+    ))
+    .unwrap()
+}
+
+/// Configure a route that hedges across `endpoints`.
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder names each hedge and body-limit axis"
+)]
+fn hedge_config(
+    proxy_port: u16,
+    endpoints: &[u16],
+    initial_requests: u32,
+    per_try_ms: Option<u64>,
+    body_limits: &str,
+    allow_unbounded: bool,
+) -> Config {
+    let endpoints = endpoints
+        .iter()
+        .map(|port| format!("              - \"127.0.0.1:{port}\"\n"))
+        .collect::<String>();
+    let per_try = per_try_ms.map_or_else(String::new, |ms| format!("              per_try_timeout_ms: {ms}\n"));
+    Config::from_yaml(&format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+            hedge_policy:
+              initial_requests: {initial_requests}
+              max_attempts: 2
+{per_try}              budget_percent: 100
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            load_balancer_strategy: round_robin
+            endpoints:
+{endpoints}body_limits:
+{body_limits}insecure_options:
+  allow_private_endpoints: true
+  allow_unbounded_body: {allow_unbounded}
+"#
+    ))
+    .unwrap()
+}
+
+/// Send one request on an existing HTTP/2 client connection.
+async fn h2_response(client: &mut h2::client::SendRequest<bytes::Bytes>, path: &str) -> H2Response {
+    let request = http::Request::get(path).header("host", "localhost").body(()).unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .expect("HTTP/2 response head arrives")
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        praxis_test_utils::read_h2_response(Ok(response), 1024, |_chunk| Ok(())),
+    )
+    .await
+    .expect("HTTP/2 response completes")
+}
+
+/// An upstream that answers with `head`, then holds the connection open.
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+struct CountedHeldBackend {
+    /// Listening port.
+    port: u16,
+    /// Connections accepted so far.
+    requests: Arc<AtomicUsize>,
+    /// Stops the accept loop during teardown.
+    stop: Arc<AtomicBool>,
+    /// Accept loop, joined on drop.
+    worker: Option<JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+impl CountedHeldBackend {
+    /// Start the backend with a fixed response head and optional immediate body.
+    fn start(head: &'static [u8], body: &'static [u8]) -> Self {
+        let (listener, port) = bind_unique_port();
+        listener.set_nonblocking(true).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::clone(&requests);
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            while !worker_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        serve_held(stream, head, body);
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    },
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    /// The listening port.
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Connections accepted so far.
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+impl Drop for CountedHeldBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _joined = worker.join();
+        }
+    }
+}
+
+/// Answer one request with `head`, an optional `body`, then hold the socket.
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+fn serve_held(mut stream: TcpStream, head: &[u8], body: &[u8]) {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    read_http_request(&mut stream);
+    stream.write_all(head).unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).unwrap();
+    }
+    stream.flush().unwrap();
+    let mut byte = [0_u8; 1];
+    while matches!(stream.read(&mut byte), Ok(count) if count > 0) {}
 }

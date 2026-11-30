@@ -33,6 +33,12 @@ pub(in crate::http) fn capture(headers: &http::HeaderMap, ctx: &mut PingoraReque
     ctx.grpc_completion = Some(completion);
 }
 
+/// Replace any upstream completion with a local response's headers.
+pub(in crate::http) fn replace_local(headers: &http::HeaderMap, ctx: &mut PingoraRequestCtx) {
+    ctx.grpc_completion = None;
+    capture(headers, ctx);
+}
+
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(

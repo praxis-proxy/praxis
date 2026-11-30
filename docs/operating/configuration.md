@@ -405,19 +405,25 @@ memory across concurrent requests.
 For a final body-bearing response, Praxis compares a validated, unambiguous
 upstream `Content-Length` with the effective cumulative response limit before
 committing the final response. A larger length returns a complete proxy error
-(HTTP 502, or the configured gRPC trailers-only mapping) without forwarding
-upstream body bytes; a length exactly at the limit is accepted. Custom error
-formatters receive the stable code `response_body_too_large`. The comparison
-uses the upstream length before response filters can replace or remove it.
+without forwarding upstream body bytes; a length exactly at the limit is
+accepted. The error is HTTP 502 normally, or HTTP 200 with
+`grpc-status: 14` for an armed gRPC request. Custom error formatters receive
+the stable code `response_body_too_large`. A hedged route returns the same
+local error for a buffered non-5xx copy over its response buffer or transfer
+cap and starts no new copy; a real 5xx remains a failed attempt that may
+still hedge. The comparison uses the upstream length before response filters
+can replace or remove it.
 `HEAD`, 204, 304, informational and 101 responses, and successful CONNECT
 tunnels carry no response body for this check. Missing, transfer-encoded, or
 ambiguous lengths are not used for preflight. Protocol validation still
 rejects malformed framing; unknown or under-reported bodies keep the
-incremental response limit, which may abort after headers are committed. A
+incremental response limit. If the first over-limit chunk arrives before the
+head is committed, that can return 500; after commit the original status
+remains and an HTTP/1 response is incomplete or the HTTP/2 stream resets. A
 `StreamBuffer` threshold is not a cumulative response limit after `Release`.
 An unknown-length overflow detected after commit can still count as a
-passive-health failure for a tracked endpoint; the pre-commit declared-length
-rejection does not, unless the upstream response itself was a 5xx.
+passive-health failure for a tracked endpoint; a local 2xx-4xx size rejection
+does not, while a 5xx still does.
 
 ### Rejections and Unread Uploads
 

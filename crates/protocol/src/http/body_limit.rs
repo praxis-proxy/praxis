@@ -3,31 +3,8 @@
 
 //! Shared HTTP body limit diagnostics and declared-length admission.
 
+pub(in crate::http) use praxis_core::next_hop_headers::trustworthy_content_length;
 use praxis_filter::{BodyMode, FilterPipeline, Rejection};
-
-/// Return one validated, unambiguous response length when no transfer
-/// encoding makes it unsuitable for early size admission.
-pub(in crate::http) fn trustworthy_content_length(headers: &http::HeaderMap) -> Option<u64> {
-    if headers.contains_key(http::header::TRANSFER_ENCODING) {
-        return None;
-    }
-
-    let mut length = None;
-    for value in &headers.get_all(http::header::CONTENT_LENGTH) {
-        for item in value.to_str().ok()?.split(',') {
-            let item = item.trim();
-            if item.is_empty() || !item.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            let parsed = item.parse::<u64>().ok()?;
-            if length.is_some_and(|previous| previous != parsed) {
-                return None;
-            }
-            length = Some(parsed);
-        }
-    }
-    length
-}
 
 /// Return the enforced cumulative response limit when `length` exceeds it.
 ///

@@ -75,24 +75,31 @@ pub(super) async fn execute(
     if let Some(rejection) = pending_rejection {
         return handle_pending_rejection(session, rejection, ctx).await;
     }
-    let formatter = ctx.extensions.get::<ErrorResponseFormatterHandle>();
-    let grpc = ctx.extensions.get::<praxis_filter::GrpcErrorMapping>();
+    let formatter = ctx.extensions.get::<ErrorResponseFormatterHandle>().cloned();
+    let grpc = ctx.extensions.get::<praxis_filter::GrpcErrorMapping>().cloned();
 
     if ctx.response_size_limit_exceeded {
         if final_response_written(session) {
             return done(502);
         }
         ctx.rejection_cleanup_pending = true;
-        return write_error_response(session, response_size_limit_error(), formatter, grpc).await;
+        return write_error_response(
+            session,
+            response_size_limit_error(),
+            formatter.as_ref(),
+            grpc.as_ref(),
+            ctx,
+        )
+        .await;
     }
 
     if let ErrorType::HTTPStatus(code) = etype {
-        return handle_http_status(session, code, formatter, grpc).await;
+        return handle_http_status(session, code, formatter.as_ref(), grpc.as_ref(), ctx).await;
     }
 
     let source = e.esource();
     if matches!(source, pingora_core::ErrorSource::Downstream) {
-        return handle_downstream(session, &etype, formatter, grpc).await;
+        return handle_downstream(session, &etype, formatter.as_ref(), grpc.as_ref(), ctx).await;
     }
 
     // An upstream timeout on a call whose gRPC deadline has passed is that
@@ -103,7 +110,7 @@ pub(super) async fn execute(
         && let Some(rejection) = deadline_timeout_rejection(&etype, ctx).await
     {
         warn!("upstream attempt cancelled by the gRPC deadline");
-        crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection).await;
+        crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection, ctx).await;
         return done(200);
     }
 
@@ -129,7 +136,7 @@ pub(super) async fn execute(
         return done(err.status);
     }
 
-    write_error_response(session, err, formatter, grpc).await
+    write_error_response(session, err, formatter.as_ref(), grpc.as_ref(), ctx).await
 }
 
 // -----------------------------------------------------------------------------
@@ -222,6 +229,7 @@ async fn handle_http_status(
     code: u16,
     formatter: Option<&ErrorResponseFormatterHandle>,
     grpc: Option<&praxis_filter::GrpcErrorMapping>,
+    ctx: &mut PingoraRequestCtx,
 ) -> FailToProxy {
     if final_response_written(session) {
         return done(code);
@@ -231,7 +239,7 @@ async fn handle_http_status(
         message: status_title(code),
         status: code,
     };
-    write_error_response(session, err, formatter, grpc).await
+    write_error_response(session, err, formatter, grpc, ctx).await
 }
 
 /// Deliver a rejection raised during body processing with its full
@@ -294,6 +302,7 @@ async fn handle_downstream(
     etype: &ErrorType,
     formatter: Option<&ErrorResponseFormatterHandle>,
     grpc: Option<&praxis_filter::GrpcErrorMapping>,
+    ctx: &mut PingoraRequestCtx,
 ) -> FailToProxy {
     if is_connection_dead(etype) {
         debug!("downstream connection dead, skipping error response");
@@ -307,7 +316,7 @@ async fn handle_downstream(
         message: "Request error",
         status: 400,
     };
-    write_error_response(session, err, formatter, grpc).await
+    write_error_response(session, err, formatter, grpc, ctx).await
 }
 
 /// Whether the downstream connection is too broken to write a response.
@@ -330,11 +339,12 @@ async fn write_error_response(
     err: ProxyError,
     formatter: Option<&ErrorResponseFormatterHandle>,
     grpc: Option<&praxis_filter::GrpcErrorMapping>,
+    ctx: &mut PingoraRequestCtx,
 ) -> FailToProxy {
-    // A gRPC client cannot read a problem+json body: its error envelope
-    // is a header block with a grpc-status.
+    // A local error replaces any upstream completion captured from the head.
+    ctx.grpc_completion = None;
     if let Some(grpc) = grpc {
-        crate::http::pingora::grpc_trailers::send_trailers_only(session, grpc, err.status, err.message).await;
+        crate::http::pingora::grpc_trailers::send_trailers_only(session, grpc, err.status, err.message, ctx).await;
         return done(err.status);
     }
 
@@ -685,6 +695,28 @@ mod tests {
         assert!(
             should_suppress_response_size_error(&session, &error, &ctx),
             "only the expected error after a final response is written is suppressed"
+        );
+        drop(ctx);
+    }
+
+    #[tokio::test]
+    async fn plain_error_response_replaces_a_captured_upstream_grpc_completion() {
+        let (mut session, _client) = session_with_request().await;
+        let mut ctx = PingoraRequestCtx::default();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("7"));
+        ctx.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
+        let err = ProxyError {
+            code: "proxy_status_error",
+            message: "Bad Gateway",
+            status: 502,
+        };
+
+        let _result = write_error_response(&mut session, err, None, None, &mut ctx).await;
+
+        assert!(
+            ctx.grpc_completion.is_none(),
+            "a plain local 502 must not report the upstream gRPC outcome"
         );
         drop(ctx);
     }

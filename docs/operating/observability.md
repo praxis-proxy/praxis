@@ -140,15 +140,21 @@ Proxy errors, by cause in the `type` label.
 | `type` | Meaning |
 | ---------------------- | ---------------------------------------- |
 | `filter_reject` | A filter or a request-body limit rejected the request |
-| `response_size_limit` | A final body-bearing response declares an unambiguous upstream `Content-Length` above its effective response size limit |
+| `response_size_limit` | A response exceeded its local size policy before delivery: a validated upstream `Content-Length` refused before commit, or a buffered hedged response that could not be retained |
 | `timeout` | An upstream connect, read or write timed out |
 | `upstream_unavailable` | The upstream could not be reached |
 | `upstream_protocol` | The upstream was reached but the exchange failed |
 | `downstream` | The client connection failed |
 | `internal` | An internal proxy fault |
 
-`response_size_limit` is declared-length preflight admission only. Unknown or
-under-reported bodies keep incremental enforcement after the response starts.
+Declared lengths are admitted before the response is committed on the normal
+path; a hedged request buffers its copies, so an over-cap copy is also counted
+before delivery. A 2xx-4xx overflow is local policy; a 5xx keeps its endpoint
+failure signal and may still be hedged. An unknown-length overflow after a
+normal response commits keeps its incremental enforcement and is not counted
+here. When the request has an armed gRPC mapping, a local size error is
+delivered as HTTP 200 with `grpc-status: 14`; the access log's `grpc_status`
+and `grpc_status_name` fields report that delivered result.
 
 The type is set first-write-wins on the request context at the sites that end
 a request (the terminal failure hook, response preflight, and request- and

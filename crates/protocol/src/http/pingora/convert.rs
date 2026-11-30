@@ -101,12 +101,15 @@ pub(crate) fn response_header_from_pingora(upstream: &pingora_http::ResponseHead
 /// 2xx, gRPC's included, says the tunnel is open. Deciding here, as the
 /// answer is sent, covers every phase that can refuse a CONNECT.
 #[cfg(feature = "pingora")]
+#[expect(clippy::too_many_lines, reason = "linear three-path rejection dispatch")]
 pub(crate) async fn send_rejection_for(
     session: &mut Session,
     rejection: Rejection,
     ctx: &mut crate::http::pingora::context::PingoraRequestCtx,
 ) {
     ctx.rejection_cleanup_pending = true;
+    // A local rejection replaces any upstream completion; gRPC branches recapture.
+    ctx.grpc_completion = None;
     if ctx
         .lifecycle
         .as_ref()
@@ -125,15 +128,25 @@ pub(crate) async fn send_rejection_for(
         .iter()
         .any(|(name, _value)| name.eq_ignore_ascii_case("grpc-status"))
     {
-        crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection).await;
+        Box::pin(crate::http::pingora::grpc_trailers::send_grpc_rejection(
+            session, &rejection, ctx,
+        ))
+        .await;
         return;
     }
 
     // Path 2: GrpcErrorMapping armed and status is an error, map to gRPC.
-    let mapping = ctx.extensions.get::<praxis_filter::GrpcErrorMapping>();
-    if let Some(mapping) = mapping.filter(|_mapping| rejection.status >= 400) {
+    let mapping = ctx.extensions.get::<praxis_filter::GrpcErrorMapping>().cloned();
+    if let Some(mapping) = mapping.as_ref().filter(|_mapping| rejection.status >= 400) {
         let message = grpc_error_message(&rejection);
-        crate::http::pingora::grpc_trailers::send_trailers_only(session, mapping, rejection.status, message).await;
+        Box::pin(crate::http::pingora::grpc_trailers::send_trailers_only(
+            session,
+            mapping,
+            rejection.status,
+            message,
+            ctx,
+        ))
+        .await;
         return;
     }
     // Path 3: plain HTTP rejection.

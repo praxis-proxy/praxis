@@ -293,6 +293,20 @@ pub enum SubRequestError {
         /// Configured limit.
         limit: usize,
     },
+
+    /// A buffered response overflowed after a verified response head.
+    #[error(
+        "sub-request response body exceeded limit \
+         ({actual} > {limit} bytes, status {status})"
+    )]
+    ResponseTooLargeWithStatus {
+        /// Advertised or received representation length.
+        actual: usize,
+        /// Configured limit.
+        limit: usize,
+        /// Verified upstream response status that opened the body.
+        status: u16,
+    },
 }
 
 /// Failure while preparing or executing a bounded URL sub-request.

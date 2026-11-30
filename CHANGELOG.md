@@ -260,7 +260,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Return a complete 502 before committing a final response whose validated,
   unambiguous upstream `Content-Length` exceeds the cumulative response limit.
   Formatters receive `response_body_too_large`; bodyless metadata and unknown
-  or ambiguous framing keep their existing handling.
+  or ambiguous framing keep their existing handling. Hedged routes apply the
+  same local cap to buffered copies; a 2xx-4xx overflow starts no new copy and
+  does not fail endpoint health, while a real 5xx remains a failed attempt
+  that may still hedge.
+- Record the delivered `grpc-status` in access logs for proxy-generated gRPC
+  errors, which remain HTTP 200 on the wire, instead of `-`; also clear a
+  stale upstream status when a plain local reply is delivered.
 - Deprecation warnings describe settings in the candidate configuration without
   implying that the configuration is already active.
 - Validate the final WebSocket handshake after response filters and reject

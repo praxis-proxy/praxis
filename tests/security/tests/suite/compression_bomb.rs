@@ -18,7 +18,8 @@ use std::{
 use praxis_core::config::Config;
 use praxis_test_utils::{
     H1Completion, bind_unique_port, free_port, http_send, parse_body, parse_header, parse_status, read_h1_response,
-    start_backend_with_shutdown, start_full_proxy, start_gzip_encoded_backend, start_proxy, wait_for_tcp,
+    read_http_request, spawn_raw_http_backend, start_backend_with_shutdown, start_full_proxy,
+    start_gzip_encoded_backend, start_proxy, wait_for_tcp,
 };
 
 // -----------------------------------------------------------------------------
@@ -134,6 +135,91 @@ fn encoded_response_ceiling_counts_gzip_bytes_not_decompressed_bytes() {
 }
 
 #[test]
+fn chunked_encoded_response_ceiling_counts_compressed_bytes_only() {
+    const PREFIX: usize = 500;
+    for limit in [GZIP_1MB_ZEROS.len(), GZIP_1MB_ZEROS.len() - 1] {
+        let (prefix_seen, prefix_ack) = mpsc::channel();
+        let (backend_port, backend) = spawn_raw_http_backend(move |mut stream| {
+            read_http_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: application/octet-stream\r\n\
+                      Content-Encoding: gzip\r\n\
+                      Transfer-Encoding: chunked\r\n\
+                      Connection: close\r\n\
+                      \r\n",
+                )
+                .unwrap();
+            write_chunk(&mut stream, &GZIP_1MB_ZEROS[..PREFIX]);
+            stream.flush().unwrap();
+            prefix_ack.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_chunk(&mut stream, &GZIP_1MB_ZEROS[PREFIX..]);
+            stream.write_all(b"0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+            let mut ignored = [0_u8; 1];
+            while matches!(stream.read(&mut ignored), Ok(count) if count > 0) {}
+        });
+        let mut config = Config::from_yaml(&compression_proxy_yaml(free_port(), backend_port)).unwrap();
+        config.body_limits.max_response_bytes = Some(limit);
+        let proxy = start_full_proxy(&config);
+        wait_for_tcp(proxy.addr());
+        let mut socket = TcpStream::connect(proxy.addr()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let (received_sent, received) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut body = Vec::new();
+            let response = read_h1_response(
+                &mut BufReader::new(socket),
+                false,
+                u64::try_from(GZIP_1MB_ZEROS.len()).unwrap(),
+                |part| {
+                    body.extend_from_slice(part);
+                    if body.len() >= PREFIX {
+                        let _sent = prefix_seen.send(());
+                    }
+                    Ok(())
+                },
+            );
+            let _sent = received_sent.send((response, body));
+        });
+        let (response, body) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        reader.join().unwrap();
+        backend.join().unwrap();
+
+        let encoding = response
+            .headers
+            .iter()
+            .find(|(name, _value)| name == "content-encoding")
+            .map(|(_name, value)| value.as_str());
+        assert_eq!(response.status, Some(200), "{response:?}");
+        assert_eq!(
+            encoding,
+            Some("gzip"),
+            "the encoded upstream stays encoded: {response:?}"
+        );
+        if limit == GZIP_1MB_ZEROS.len() {
+            assert_eq!(response.completion, Some(H1Completion::Chunked), "{response:?}");
+            assert_eq!(body, GZIP_1MB_ZEROS, "the exact compressed-byte cap must pass intact");
+        } else {
+            assert_eq!(
+                response.completion, None,
+                "the unknown-length overflow must not complete: {response:?}"
+            );
+            assert!(response.abort.is_some(), "{response:?}");
+            assert_eq!(
+                body,
+                &GZIP_1MB_ZEROS[..PREFIX],
+                "only the upstream prefix below the cap may be delivered"
+            );
+        }
+    }
+}
+
+#[test]
 fn encoded_requests_remain_opaque_and_cannot_promote_json_fields() {
     let backend = recording_backend(2);
     let promoted = start_backend_with_shutdown("unexpected-promoted-route");
@@ -229,6 +315,13 @@ fn recording_backend_cancels_idle_and_incomplete_requests() {
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Write one chunked-transfer-encoding chunk.
+fn write_chunk(stream: &mut TcpStream, data: &[u8]) {
+    write!(stream, "{:x}\r\n", data.len()).unwrap();
+    stream.write_all(data).unwrap();
+    stream.write_all(b"\r\n").unwrap();
+}
 
 /// Enable compression while testing preservation of an already encoded response.
 fn compression_proxy_yaml(proxy_port: u16, backend_port: u16) -> String {

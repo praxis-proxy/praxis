@@ -80,9 +80,12 @@ including its synthetic hop ID and `x-request-id` correlation.
 - Each proxied HTTP attempt and framework sub-request emits a `CLIENT` span.
   The `upstream_exchange` span stays an `INTERNAL` child carrying connection
   and response details.
-- A declared response-size rejection emits a bounded `response_size_limit`
-  event on `upstream_exchange`; the `CLIENT` span keeps the upstream status,
-  while the `SERVER` span records the local 502.
+- A response-size rejection emits a bounded `response_size_limit` event on
+  `upstream_exchange`, or on the request span for a hedged decision that has
+  no attempt span yet. When an upstream CLIENT span exists, it keeps the
+  upstream status. The delivered local result is HTTP 502, or HTTP 200 with
+  `grpc-status: 14` when the request has an armed gRPC mapping; the `SERVER`
+  span and access log record that result.
 - Filter execution emits bounded `filter` spans when debug-level tracing is
   on (see [Log Level Overrides](observability.md#log-level-overrides)).
 - The `iterative-request-router` build feature emits `filtered_subrequest`

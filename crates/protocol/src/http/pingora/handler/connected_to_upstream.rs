@@ -68,17 +68,44 @@ pub(super) fn record_connected(reused: bool, digest: Option<&Digest>, ctx: &Ping
 
 /// Record a local response-body policy event without marking the valid
 /// upstream HTTP response as failed.
+///
+/// Record the event on the exchange span, or the request span for a hedge.
 pub(in crate::http) fn record_response_size_limit(ctx: &PingoraRequestCtx) {
-    if ctx.upstream_exchange_span.is_disabled() {
+    let span = if ctx.upstream_exchange_span.is_disabled() {
+        &ctx.request_span
+    } else {
+        &ctx.upstream_exchange_span
+    };
+    if span.is_disabled() {
         return;
     }
 
     tracing::event!(
         name: "response_size_limit",
-        parent: &ctx.upstream_exchange_span,
+        parent: span,
         tracing::Level::INFO,
         "error.type" = crate::http::pingora::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT
     );
+}
+
+/// Classify and build the local 502 for an oversized response body.
+#[cfg(feature = "pingora")]
+pub(in crate::http) fn local_response_size_error(
+    ctx: &mut PingoraRequestCtx,
+    actual: usize,
+    limit: usize,
+    message: &'static str,
+) -> Box<pingora_core::Error> {
+    ctx.response_size_limit_exceeded = true;
+    ctx.stamp_error_type(crate::http::pingora::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT);
+    record_response_size_limit(ctx);
+    tracing::warn!(status = 502, content_length = actual, limit, "{message}");
+    let mut error = pingora_core::Error::explain(
+        pingora_core::ErrorType::HTTPStatus(502),
+        "upstream response body exceeds the configured size limit",
+    );
+    error.set_retry(false);
+    error
 }
 
 /// Record a bounded upstream error and close the failed attempt spans.
@@ -196,7 +223,54 @@ fn peer_address_and_port(peer: &HttpPeer) -> (String, u16) {
     reason = "tests"
 )]
 mod tests {
+    use std::sync::Arc;
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     use super::*;
+
+    #[test]
+    fn response_size_event_records_once_on_the_request_span_when_no_exchange_exists() {
+        let capture = EventCapture::default();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
+            let mut ctx = PingoraRequestCtx::default();
+            ctx.request_span = tracing::info_span!("request_span");
+
+            record_response_size_limit(&ctx);
+        });
+
+        assert_eq!(
+            capture.0.lock().expect("event capture lock").as_slice(),
+            [(
+                String::from("response_size_limit"),
+                Some(String::from("request_span")),
+                vec![String::from("error.type")]
+            )],
+            "a hedged decision has no exchange span and must use the request span"
+        );
+    }
+
+    #[test]
+    fn response_size_event_records_once_on_the_exchange_span_when_it_exists() {
+        let capture = EventCapture::default();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
+            let mut ctx = PingoraRequestCtx::default();
+            ctx.request_span = tracing::info_span!("request_span");
+            ctx.upstream_exchange_span = tracing::info_span!("upstream_exchange");
+
+            record_response_size_limit(&ctx);
+        });
+
+        assert_eq!(
+            capture.0.lock().expect("event capture lock").as_slice(),
+            [(
+                String::from("response_size_limit"),
+                Some(String::from("upstream_exchange")),
+                vec![String::from("error.type")]
+            )],
+            "the normal path keeps the event on its attempt span"
+        );
+    }
 
     #[test]
     fn noop_when_request_span_disabled() {
@@ -374,6 +448,34 @@ mod tests {
     // Test Utilities
     // -------------------------------------------------------------------------
 
+    /// One captured event: name, span name, field names.
+    type CapturedEvent = (String, Option<String>, Vec<String>);
+
+    /// Captures event names, their span, and their field names.
+    #[derive(Clone, Default)]
+    struct EventCapture(Arc<std::sync::Mutex<Vec<CapturedEvent>>>);
+
+    impl<S> tracing_subscriber::Layer<S> for EventCapture
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+            struct Fields(Vec<String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {
+                    self.0.push(field.name().to_owned());
+                }
+            }
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0.lock().expect("event capture lock").push((
+                event.metadata().name().to_owned(),
+                ctx.event_span(event).map(|span| span.name().to_owned()),
+                fields.0,
+            ));
+        }
+    }
+
     /// Create a test [`HttpPeer`] with the given address (no TLS).
     fn make_peer(address: &str) -> HttpPeer {
         HttpPeer::new(address, false, String::new())
@@ -381,8 +483,6 @@ mod tests {
 
     /// Create a [`Digest`] with a TLS version for tests.
     fn make_tls_digest(version: &'static str) -> Digest {
-        use std::sync::Arc;
-
         use pingora_core::protocols::tls::digest::SslDigest;
 
         let ssl = SslDigest::new("AES256-GCM-SHA384", version, None, None, Vec::new());

@@ -41,6 +41,7 @@ use crate::{
     circuit::CircuitCheck,
     connectivity::{UrlResolutionPolicy, UrlTargetError, prepare_url_target_with_policy},
     egress::{Completion, Connector, PeerSpec, RequestHead, Session as _},
+    next_hop_headers::trustworthy_content_length,
 };
 
 // -----------------------------------------------------------------------------
@@ -321,6 +322,7 @@ impl<C: Connector> SubRequestClient<C> {
         connect_attempt_cap: Option<Duration>,
         framework_headers: Option<&FrameworkHeaders>,
         abandon_neutral: bool,
+        declared_limit: Option<usize>,
         progress: Option<&RequestProgress>,
     ) -> Result<RawExchange<'conn, 'conn, C>, SubRequestError> {
         #[cfg(feature = "otel")]
@@ -337,11 +339,16 @@ impl<C: Connector> SubRequestClient<C> {
                 framework_headers,
                 &client_span,
                 abandon_neutral,
+                declared_limit,
                 progress,
             )
             .instrument(client_span.clone())
             .await;
-        if result.is_err() && !client_span.is_disabled() {
+        // A verified 5xx is already ERROR; a 2xx-4xx local policy is not.
+        if let Err(error) = &result
+            && !client_span.is_disabled()
+            && !matches!(error, SubRequestError::ResponseTooLargeWithStatus { .. })
+        {
             client_span.record("otel.status_code", "ERROR");
             client_span.record("error.type", "subrequest");
         }
@@ -363,6 +370,7 @@ impl<C: Connector> SubRequestClient<C> {
         framework_headers: Option<&FrameworkHeaders>,
         client_span: &Span,
         abandon_neutral: bool,
+        declared_limit: Option<usize>,
         progress: Option<&RequestProgress>,
     ) -> Result<RawExchange<'conn, 'conn, C>, SubRequestError> {
         let exchange_started = tokio::time::Instant::now();
@@ -514,7 +522,7 @@ impl<C: Connector> SubRequestClient<C> {
         // not interim.
         let read_timeout = peer.connection.read_timeout;
         let mut interim_count = 0_u32;
-        let (status, version, resp_headers) = loop {
+        let (status, version, resp_headers, declared_length) = loop {
             let read_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
             if read_budget.is_zero() {
                 session.shutdown().await;
@@ -542,10 +550,12 @@ impl<C: Connector> SubRequestClient<C> {
                 }
                 continue;
             }
+            // Read the raw length before sanitization strips framing headers.
             break (
                 candidate.status,
                 candidate.version,
                 sanitize_response_headers(candidate.headers),
+                trustworthy_content_length(candidate.headers),
             );
         };
         record_http_client_status(client_span, status);
@@ -555,6 +565,25 @@ impl<C: Connector> SubRequestClient<C> {
             return Err(charge(
                 &mut circuit_guard,
                 SubRequestError::Io(format!("upstream returned unsupported HTTP status {status}")),
+            ));
+        }
+
+        if let (Some(limit), Some(length)) = (declared_limit, declared_length)
+            && !response_body_forbidden(&request.method, status)
+            && length > u64::try_from(limit).unwrap_or(u64::MAX)
+        {
+            warn!(
+                declared = length,
+                limit, "sub-request response body exceeds limit at its headers"
+            );
+            session.shutdown().await;
+            return Err(charge(
+                &mut circuit_guard,
+                SubRequestError::ResponseTooLargeWithStatus {
+                    actual: usize::try_from(length).unwrap_or(usize::MAX),
+                    limit,
+                    status,
+                },
             ));
         }
 
@@ -641,7 +670,7 @@ impl<C: Connector> SubRequestClient<C> {
         // bounds the whole connect-plus-header phase. Cancellation still records
         // a circuit failure; only a hedged attempt is neutral on drop.
         let mut exchange = self
-            .open_exchange(peer, request, timeout, None, framework_headers, false, progress)
+            .open_exchange(peer, request, timeout, None, framework_headers, false, None, progress)
             .await?;
 
         // Hold the circuit guard until the header-time outcome is known.
@@ -777,6 +806,7 @@ impl<C: Connector> SubRequestClient<C> {
             None,
             framework_headers,
             false,
+            false,
             None,
         )
         .await
@@ -811,6 +841,7 @@ impl<C: Connector> SubRequestClient<C> {
             None,
             framework_headers,
             false,
+            false,
             Some(progress),
         )
         .await
@@ -821,6 +852,9 @@ impl<C: Connector> SubRequestClient<C> {
     /// Dropping this future after the exchange has started releases the circuit
     /// slot without recording success or failure. A connect, I/O, or deadline
     /// error still records a failure.
+    ///
+    /// A trustworthy response `Content-Length` above the effective limit is
+    /// refused as soon as its headers arrive, before any body bytes are read.
     ///
     /// # Errors
     ///
@@ -845,6 +879,7 @@ impl<C: Connector> SubRequestClient<C> {
             timeout,
             None,
             framework_headers,
+            true,
             true,
             None,
         )
@@ -878,6 +913,7 @@ impl<C: Connector> SubRequestClient<C> {
             connect_attempt_cap,
             framework_headers,
             false,
+            false,
             None,
         )
         .await
@@ -899,8 +935,10 @@ impl<C: Connector> SubRequestClient<C> {
         connect_attempt_cap: Option<Duration>,
         framework_headers: Option<&FrameworkHeaders>,
         abandon_neutral: bool,
+        hedge_limits: bool,
         progress: Option<&RequestProgress>,
     ) -> Result<SubResponse, SubRequestError> {
+        let effective_limit = max_response_bytes.min(self.max_response_bytes);
         let exchange = self
             .open_exchange(
                 peer,
@@ -909,6 +947,7 @@ impl<C: Connector> SubRequestClient<C> {
                 connect_attempt_cap,
                 framework_headers,
                 abandon_neutral,
+                hedge_limits.then_some(effective_limit),
                 progress,
             )
             .await;
@@ -928,8 +967,6 @@ impl<C: Connector> SubRequestClient<C> {
             Ok(ex) => ex,
             Err(err) => return Err(err),
         };
-
-        let effective_limit = max_response_bytes.min(self.max_response_bytes);
 
         // Enforce the overall deadline on body collection, and the peer
         // `read_timeout` on each chunk. A stall between chunks must stop at
@@ -967,6 +1004,7 @@ impl<C: Connector> SubRequestClient<C> {
                 match tokio::time::timeout(read_wait, session.read_response_body()).await {
                     Ok(Ok(Some(chunk))) => {
                         if body_buf.len().saturating_add(chunk.len()) > effective_limit {
+                            let actual = body_buf.len().saturating_add(chunk.len());
                             warn!(
                                 current = body_buf.len(),
                                 chunk = chunk.len(),
@@ -974,9 +1012,17 @@ impl<C: Connector> SubRequestClient<C> {
                                 "sub-request response body exceeded limit"
                             );
                             session.shutdown().await;
-                            return Err(SubRequestError::ResponseTooLarge {
-                                actual: body_buf.len().saturating_add(chunk.len()),
-                                limit: effective_limit,
+                            return Err(if hedge_limits {
+                                SubRequestError::ResponseTooLargeWithStatus {
+                                    actual,
+                                    limit: effective_limit,
+                                    status,
+                                }
+                            } else {
+                                SubRequestError::ResponseTooLarge {
+                                    actual,
+                                    limit: effective_limit,
+                                }
                             });
                         }
                         body_buf.extend_from_slice(&chunk);
@@ -1016,7 +1062,10 @@ impl<C: Connector> SubRequestClient<C> {
         .unwrap_or_else(|_elapsed| Err(SubRequestError::DeadlineExceeded));
 
         // Finalize circuit guard with full-exchange outcome.
-        if body_result.is_err() {
+        // A verified status already classified the CLIENT span.
+        if let Err(error) = &body_result
+            && !matches!(error, SubRequestError::ResponseTooLargeWithStatus { .. })
+        {
             record_subrequest_client_error(&client_span, "subrequest_body");
         }
         let result = body_result.map(|body| SubResponse {
@@ -1143,6 +1192,16 @@ fn inject_subrequest_trace_context(headers: &mut HeaderMap, client_span: &Span) 
 // Private Utilities
 // -----------------------------------------------------------------------------
 
+/// Whether `method` and `status` carry no response body to size.
+///
+/// Mirrors the protocol's bodyless-response rules so size admission cannot
+/// reject meaningful metadata on a `HEAD`, 1xx, 204, 304, or CONNECT tunnel.
+fn response_body_forbidden(method: &http::Method, status: u16) -> bool {
+    method == http::Method::HEAD
+        || matches!(status, 100..=199 | 204 | 304)
+        || (method == http::Method::CONNECT && (200..300).contains(&status))
+}
+
 /// Record `err` against the circuit guard, then return it.
 ///
 /// Taking the guard here means a later drop cannot record the same attempt again.
@@ -1234,7 +1293,8 @@ fn redact_url_exchange_error(error: SubRequestError) -> SubRequestError {
         | SubRequestError::DeadlineExceeded
         | SubRequestError::StreamIdleTimeout { .. }
         | SubRequestError::CircuitOpen { .. }
-        | SubRequestError::ResponseTooLarge { .. }) => other,
+        | SubRequestError::ResponseTooLarge { .. }
+        | SubRequestError::ResponseTooLargeWithStatus { .. }) => other,
     }
 }
 

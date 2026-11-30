@@ -21,6 +21,8 @@ use tracing::{error, warn};
 #[cfg(feature = "pingora")]
 use super::super::super::convert::send_rejection_for;
 #[cfg(feature = "pingora")]
+use super::super::response_trailers;
+#[cfg(feature = "pingora")]
 use super::super::with_body::add_drain_connection_close;
 #[cfg(feature = "pingora")]
 use super::super::with_body::close_keepalive_under_overload;
@@ -287,6 +289,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
         return;
     };
     add_terminal_drain_connection_close(session, &mut header, ctx);
+    response_trailers::replace_local(&header.headers, ctx);
     close_keepalive_under_overload(session, ctx.overload.as_deref());
     if let Err(e) = session.write_response_header(Box::new(header), false).await {
         debug!(error = %e, "failed to write streaming terminal response header");
@@ -389,6 +392,7 @@ async fn suppress_streaming_terminal_response(
         return;
     };
     add_terminal_drain_connection_close(session, &mut header, ctx);
+    response_trailers::replace_local(&header.headers, ctx);
     close_keepalive_under_overload(session, ctx.overload.as_deref());
     if let Err(e) = session.write_response_header(Box::new(header), true).await {
         debug!(error = %e, "failed to write suppressed streaming terminal response");
@@ -536,6 +540,7 @@ async fn send_terminal_to_session(
         return;
     };
     add_terminal_drain_connection_close(session, &mut header, ctx);
+    response_trailers::replace_local(&header.headers, ctx);
     let send_body = !is_head && !body_prohibited;
     if let Err(e) = session
         .write_response_header(Box::new(header), !send_body || body.is_none())
@@ -926,5 +931,73 @@ mod tests {
             streaming_size_limit_exceeded(&ctx, &empty_pipeline()),
             "SizeLimit mode should enforce limit"
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_terminal_replaces_stale_upstream_grpc_completion() {
+        let completion = Box::pin(run_streaming_completion(200, Some("14"))).await;
+        assert_eq!(completion.map(|completion| completion.raw_code()), Some(14));
+    }
+
+    #[tokio::test]
+    async fn plain_streaming_terminal_clears_stale_upstream_grpc_completion() {
+        let completion = Box::pin(run_streaming_completion(200, None)).await;
+        assert!(completion.is_none(), "a plain local stream has no gRPC outcome");
+    }
+
+    #[tokio::test]
+    async fn bodyless_streaming_terminal_clears_stale_upstream_grpc_completion() {
+        let completion = Box::pin(run_streaming_completion(204, None)).await;
+        assert!(completion.is_none(), "a bodyless local stream has no gRPC outcome");
+    }
+
+    /// Run one local streaming head over a stale completion and return the result.
+    async fn run_streaming_completion(
+        status: u16,
+        grpc_status: Option<&str>,
+    ) -> Option<praxis_core::grpc::GrpcCompletion> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        let mut ctx = make_ctx();
+        ctx.request_snapshot = Some(praxis_filter::Request {
+            method: http::Method::GET,
+            uri: http::Uri::from_static("/"),
+            headers: HeaderMap::new(),
+        });
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("7"));
+        ctx.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
+        let mut headers = HeaderMap::new();
+        if let Some(grpc_status) = grpc_status {
+            headers.insert("grpc-status", http::HeaderValue::from_str(grpc_status).unwrap());
+        }
+        let terminal = StreamingTerminalResponse::new(status, Box::new(EmptyStreamBody)).with_headers(headers);
+
+        run_streaming_terminal_response(&empty_pipeline(), &mut session, &mut ctx, terminal).await;
+
+        ctx.grpc_completion
+    }
+
+    /// An empty local streaming source.
+    struct EmptyStreamBody;
+
+    #[async_trait::async_trait]
+    impl praxis_filter::StreamingResponseBody for EmptyStreamBody {
+        async fn next_chunk(&mut self) -> Result<Option<Bytes>, praxis_filter::FilterError> {
+            Ok(None)
+        }
+
+        async fn suppress(&mut self) -> Result<(), praxis_filter::FilterError> {
+            Ok(())
+        }
+
+        async fn cancel(&mut self) {}
     }
 }

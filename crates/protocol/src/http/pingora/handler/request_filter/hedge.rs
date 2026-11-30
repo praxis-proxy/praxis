@@ -150,7 +150,18 @@ pub(in crate::http) async fn dispatch(
     } = &delivery
     {
         end_lease(ctx);
-        return Err(upstream_failure(miss));
+        return Err(match miss {
+            Some(
+                SubRequestError::ResponseTooLargeWithStatus { actual, limit, .. }
+                | SubRequestError::ResponseTooLarge { actual, limit },
+            ) => super::super::connected_to_upstream::local_response_size_error(
+                ctx,
+                actual,
+                limit,
+                "hedged upstream response exceeds configured body limit",
+            ),
+            miss => upstream_failure(miss),
+        });
     }
     note_delivery_winner(ctx, &delivery);
     end_lease(ctx);
@@ -446,12 +457,13 @@ async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>) -> HedgeAttempt<
     // the backend makes that call when it dials.
     peer.trust_anchors = plan.client.upstream_ca();
     let (attempt, transport_fault, miss) = Box::pin(exchange(plan.as_ref(), upstream.as_ref(), Box::new(peer))).await;
+    let observed = observed_status(attempt.status, miss.as_ref());
     if let Some(miss) = miss
         && let Ok(mut slot) = plan.misses.lock()
     {
         *slot = Some(miss);
     }
-    observe(plan.as_ref(), address.as_ref(), attempt.status, transport_fault);
+    observe(plan.as_ref(), address.as_ref(), observed, transport_fault);
     attempt
 }
 
@@ -495,10 +507,23 @@ fn answered(response: SubResponse) -> (HedgeAttempt<SubResponse>, bool, Option<S
     )
 }
 
+/// The verified upstream head status, when one was reported.
+fn observed_status(status: Option<u16>, miss: Option<&SubRequestError>) -> Option<u16> {
+    status.or(match miss {
+        Some(SubRequestError::ResponseTooLargeWithStatus { status, .. }) => Some(*status),
+        _ => None,
+    })
+}
+
 /// No HTTP response. An oversized body ends the race; only a connect, I/O,
 /// or deadline failure counts against the endpoint.
 fn missed_exchange(err: SubRequestError) -> (HedgeAttempt<SubResponse>, bool, Option<SubRequestError>) {
-    let halt = matches!(err, SubRequestError::ResponseTooLarge { .. });
+    let halt = match &err {
+        SubRequestError::ResponseTooLarge { .. } => true,
+        // A real 5xx is a failed attempt, not a reason to stop hedging.
+        SubRequestError::ResponseTooLargeWithStatus { status, .. } => !(500..600).contains(status),
+        _ => false,
+    };
     let fault = endpoint_transport_fault(&err);
     (
         HedgeAttempt {
@@ -577,7 +602,24 @@ fn subrequest_from(plan: &AttemptPlan, authority: Option<http::HeaderValue>) -> 
 /// recorded here because that hook never sees the losing attempt. An error
 /// the endpoint did not cause is not recorded.
 fn observe(plan: &AttemptPlan, address: &str, status: Option<u16>, transport_fault: bool) {
-    let Some(cluster) = plan.cluster.as_ref() else {
+    observe_attempt(
+        plan.cluster.as_ref(),
+        plan.health.as_ref(),
+        address,
+        status,
+        transport_fault,
+    );
+}
+
+/// Record one finished attempt against metrics and passive health.
+fn observe_attempt(
+    cluster: Option<&Arc<str>>,
+    health: Option<&HealthRegistry>,
+    address: &str,
+    status: Option<u16>,
+    transport_fault: bool,
+) {
+    let Some(cluster) = cluster else {
         return;
     };
     let endpoint_fault = match status {
@@ -585,7 +627,7 @@ fn observe(plan: &AttemptPlan, address: &str, status: Option<u16>, transport_fau
         None => transport_fault,
     };
     if endpoint_fault
-        && let Some(health) = plan.health.as_ref().and_then(|registry| registry.get(cluster.as_ref()))
+        && let Some(health) = health.and_then(|registry| registry.get(cluster.as_ref()))
         && let Some(idx) = health.endpoint_index(address)
     {
         super::super::health_util::record_hedge_attempt(health.as_ref(), cluster, idx, true);
@@ -846,9 +888,11 @@ fn upstream_failure(miss: Option<SubRequestError>) -> Box<pingora_core::Error> {
         Some(SubRequestError::Io(message)) if io_is_timeout(&message) => {
             pingora_core::Error::new_up(ErrorType::ReadTimedout)
         },
-        Some(SubRequestError::Io(_) | SubRequestError::ResponseTooLarge { .. }) => {
-            pingora_core::Error::new_up(ErrorType::ReadError)
-        },
+        Some(
+            SubRequestError::Io(_)
+            | SubRequestError::ResponseTooLarge { .. }
+            | SubRequestError::ResponseTooLargeWithStatus { .. },
+        ) => pingora_core::Error::new_up(ErrorType::ReadError),
         Some(SubRequestError::CircuitOpen { .. } | SubRequestError::AdmissionTimeout { .. }) => {
             pingora_core::Error::new_up(ErrorType::ConnectError)
         },
@@ -1055,6 +1099,142 @@ mod tests {
         drop(ctx);
         assert_eq!(asterisk.to_string(), "*", "the asterisk target is not prefixed");
         assert_eq!(resource.to_string(), "/api/users?page=2", "a resource target still is");
+    }
+
+    #[test]
+    fn observed_attempts_add_one_upstream_metric_each_with_their_real_class() {
+        use crate::http::pingora::metrics::{install_prometheus_recorder, render_prometheus};
+
+        let _recorder = install_prometheus_recorder();
+        let cluster: Arc<str> = Arc::from("hedge-metric-test");
+
+        observe_attempt(Some(&cluster), None, "10.9.8.1:80", Some(200), false);
+        observe_attempt(Some(&cluster), None, "10.9.8.2:80", Some(503), false);
+        observe_attempt(Some(&cluster), None, "10.9.8.3:80", None, false);
+
+        let body = render_prometheus().expect("recorder should render");
+        for expected in [
+            "praxis_upstream_requests_total{cluster=\"hedge-metric-test\",endpoint=\"10.9.8.1:80\",status_class=\"2xx\"} 1",
+            "praxis_upstream_requests_total{cluster=\"hedge-metric-test\",endpoint=\"10.9.8.2:80\",status_class=\"5xx\"} 1",
+        ] {
+            assert!(body.contains(expected), "missing `{expected}`:\n{body}");
+        }
+        assert!(
+            !body.contains("endpoint=\"10.9.8.3:80\""),
+            "a status-less overflow must not invent an upstream request:\n{body}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence compares health for a 5xx, 2xx, and status-less cap"
+    )]
+    fn a_declared_5xx_reaches_health_but_a_local_cap_does_not() {
+        use std::collections::HashMap;
+
+        use praxis_core::health::{ClusterHealthEntry, EndpointHealth};
+
+        let cluster: Arc<str> = Arc::from("backend");
+        let address = "10.0.0.1:80";
+        let registry = |threshold| -> HealthRegistry {
+            let entry = ClusterHealthEntry::new(
+                vec![EndpointHealth::new()],
+                vec![Arc::from(address)],
+                Some(threshold),
+                Some(1),
+            );
+            Arc::new(HashMap::from([(Arc::clone(&cluster), Arc::new(entry))]))
+        };
+        let healthy = |registry: &HealthRegistry| {
+            registry
+                .get(cluster.as_ref())
+                .and_then(|health| health.endpoints().first())
+                .is_some_and(EndpointHealth::is_healthy)
+        };
+
+        let five_xx = registry(1);
+        observe_attempt(Some(&cluster), Some(&five_xx), address, Some(503), false);
+        assert!(!healthy(&five_xx), "a verified 5xx head is an endpoint failure");
+
+        let two_xx = registry(1);
+        observe_attempt(Some(&cluster), Some(&two_xx), address, Some(200), false);
+        assert!(healthy(&two_xx), "a verified 2xx head is not a failure");
+
+        let local_cap = registry(1);
+        observe_attempt(Some(&cluster), Some(&local_cap), address, None, false);
+        assert!(
+            healthy(&local_cap),
+            "a body-only local cap has no upstream failure signal"
+        );
+    }
+
+    #[test]
+    fn declared_size_keeps_the_real_status_but_body_overflow_does_not_invent_one() {
+        let declared = SubRequestError::ResponseTooLargeWithStatus {
+            actual: 5,
+            limit: 4,
+            status: 200,
+        };
+        assert_eq!(observed_status(None, Some(&declared)), Some(200));
+        assert_eq!(
+            observed_status(
+                None,
+                Some(&SubRequestError::ResponseTooLargeWithStatus {
+                    actual: 5,
+                    limit: 4,
+                    status: 503,
+                })
+            ),
+            Some(503)
+        );
+        assert_eq!(
+            observed_status(None, Some(&SubRequestError::ResponseTooLarge { actual: 5, limit: 4 })),
+            None,
+            "a body-only overflow has no verified head status to report"
+        );
+    }
+
+    #[test]
+    fn a_declared_5xx_does_not_halt_the_race_but_a_local_cap_does() {
+        let ok = SubRequestError::ResponseTooLargeWithStatus {
+            actual: 5,
+            limit: 4,
+            status: 200,
+        };
+        let unavailable = SubRequestError::ResponseTooLargeWithStatus {
+            actual: 5,
+            limit: 4,
+            status: 503,
+        };
+        let overflow = SubRequestError::ResponseTooLarge { actual: 5, limit: 4 };
+
+        assert!(missed_exchange(ok).0.halt, "a local cap does not start another copy");
+        assert!(
+            !missed_exchange(unavailable).0.halt,
+            "a real 5xx leaves the race free to try another endpoint"
+        );
+        assert!(missed_exchange(overflow).0.halt, "a body overflow is the local cap");
+    }
+
+    #[test]
+    fn a_local_size_failure_is_not_retried_and_keeps_its_cause() {
+        let mut ctx = PingoraRequestCtx::default();
+        let error = crate::http::pingora::handler::connected_to_upstream::local_response_size_error(
+            &mut ctx,
+            5,
+            4,
+            "hedged upstream response exceeds configured body limit",
+        );
+
+        assert_eq!(error.etype(), &pingora_core::ErrorType::HTTPStatus(BAD_GATEWAY));
+        assert!(!error.retry(), "a local cap must not consume a retry");
+        assert!(ctx.response_size_limit_exceeded);
+        assert_eq!(
+            ctx.error_type,
+            Some(crate::http::pingora::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT)
+        );
+        drop(ctx);
     }
 
     #[test]

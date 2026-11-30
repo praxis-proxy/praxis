@@ -277,21 +277,12 @@ fn preflight_response_size_limit(
         return Ok(());
     };
 
-    ctx.response_size_limit_exceeded = true;
-    ctx.stamp_error_type(crate::http::pingora::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT);
-    super::connected_to_upstream::record_response_size_limit(ctx);
-    warn!(
-        status = 502,
-        content_length = length,
+    Err(super::connected_to_upstream::local_response_size_error(
+        ctx,
+        usize::try_from(length).unwrap_or(usize::MAX),
         limit,
-        "upstream response exceeds configured body limit"
-    );
-    let mut error = pingora_core::Error::explain(
-        pingora_core::ErrorType::HTTPStatus(502),
-        "upstream response body exceeds the configured size limit",
-    );
-    error.set_retry(false);
-    Err(error)
+        "upstream response exceeds configured body limit",
+    ))
 }
 
 /// A successful CONNECT switches to tunnel bytes instead of a response body.

@@ -9,6 +9,8 @@ use praxis_test_utils::{
     Backend, ReloadableProxyGuard, bind_unique_port, free_port, http_send, parse_header, parse_status,
     start_backend_with_shutdown, start_proxy, start_reloadable_proxy,
 };
+#[cfg(feature = "pingora")]
+use praxis_test_utils::{read_http_request, spawn_raw_http_backend, start_full_proxy, wait_for_tcp};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -454,6 +456,102 @@ fn gzip_response_ceiling_counts_upstream_content_before_encoding() {
     }
 }
 
+#[cfg(feature = "pingora")]
+#[test]
+fn gzip_response_ceiling_counts_unknown_length_upstream_before_encoding() {
+    use std::{
+        io::{BufReader, Write as _},
+        net::TcpStream,
+        time::Duration,
+    };
+
+    use praxis_test_utils::{H1Completion, PayloadSpec, read_h1_response};
+
+    const LIMIT: usize = 262_144;
+    for compressible in [true, false] {
+        for length in [LIMIT, LIMIT + 1] {
+            let body: Vec<u8> = if compressible {
+                vec![b'a'; length]
+            } else {
+                PayloadSpec::binary(u64::try_from(length).unwrap(), 77412).chunk(0, length)
+            };
+            let (backend_port, backend) = chunked_bytes_backend(body.clone());
+            let yaml = format!(
+                "body_limits:\n  max_response_bytes: {LIMIT}\n{}",
+                regression_yaml(free_port(), backend_port, "probe", "min_size_bytes: 1")
+            );
+            let proxy = start_full_proxy(&Config::from_yaml(&yaml).unwrap());
+            wait_for_tcp(proxy.addr());
+            let mut socket = TcpStream::connect(proxy.addr()).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            socket
+                .write_all(
+                    b"GET /upstream HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let mut wire = Vec::new();
+            let result = read_h1_response(
+                &mut BufReader::new(socket),
+                false,
+                u64::try_from(LIMIT * 2).unwrap(),
+                |chunk| {
+                    wire.extend_from_slice(chunk);
+                    Ok(())
+                },
+            );
+            backend.join().unwrap();
+            let encoding = result
+                .headers
+                .iter()
+                .find(|(name, _value)| name == "content-encoding")
+                .map(|(_name, value)| value.as_str());
+            if length == LIMIT {
+                assert_eq!(
+                    result.status,
+                    Some(200),
+                    "{result:?}: {}",
+                    String::from_utf8_lossy(&wire)
+                );
+                assert_eq!(encoding, Some("gzip"), "{result:?}");
+                assert_eq!(result.completion, Some(H1Completion::Chunked), "{result:?}");
+                let decoded = Algorithm::Gzip.decompressor(true).unwrap().encode(&wire, true).unwrap();
+                assert_eq!(decoded.as_ref(), body);
+                if compressible {
+                    assert!(wire.len() < length / 10);
+                } else {
+                    assert!(
+                        wire.len() > length,
+                        "the compressed output exceeds the cap; only upstream content was counted"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    result.status,
+                    Some(200),
+                    "the unknown-length response commits before its body overflows: {result:?}"
+                );
+                assert_eq!(encoding, Some("gzip"), "{result:?}");
+                assert_eq!(
+                    result.completion, None,
+                    "the overflow must not complete the response: {result:?}"
+                );
+                assert!(result.abort.is_some(), "{result:?}");
+                let complete = match Algorithm::Gzip.decompressor(true).unwrap().encode(&wire, true) {
+                    Ok(decoded) => decoded.as_ref() == body.as_slice(),
+                    Err(_) => false,
+                };
+                assert!(
+                    !complete,
+                    "an overflowing response must not deliver a complete decoded body"
+                );
+            }
+            let (headers, clean) = send_and_read_body(proxy.addr(), "/static", None);
+            assert_eq!(parse_status(&headers), 200);
+            assert_eq!(clean, b"probe");
+        }
+    }
+}
+
 #[test]
 fn gzip_compresses_the_final_response_after_early_hints() {
     use std::{
@@ -549,6 +647,31 @@ fn gzip_configuration_reload_uses_current_levels_and_honors_removal() {
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Serve `body` as a chunked upstream response with no declared length.
+#[cfg(feature = "pingora")]
+fn chunked_bytes_backend(body: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::Write as _;
+
+    spawn_raw_http_backend(move |mut stream| {
+        read_http_request(&mut stream);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\n\
+                  Content-Type: text/plain\r\n\
+                  Transfer-Encoding: chunked\r\n\
+                  Connection: close\r\n\
+                  \r\n",
+            )
+            .unwrap();
+        for chunk in body.chunks(65_536) {
+            write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+            stream.write_all(chunk).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+        }
+        stream.write_all(b"0\r\n\r\n").unwrap();
+    })
+}
 
 fn regression_yaml(proxy_port: u16, backend_port: u16, body: &str, settings: &str) -> String {
     let body = serde_json::to_string(body).unwrap();
