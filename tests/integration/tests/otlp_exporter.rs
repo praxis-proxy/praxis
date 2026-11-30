@@ -71,7 +71,7 @@ use opentelemetry_proto::tonic::{
         trace_service_client::TraceServiceClient,
         trace_service_server::{TraceService, TraceServiceServer},
     },
-    common::v1::any_value::Value,
+    common::v1::{KeyValue, any_value::Value},
     trace::v1::{Span, span::SpanKind},
 };
 use praxis_core::config::Config;
@@ -619,7 +619,7 @@ fn assert_response_size_limit_trace(spans: &[Span]) {
         "the local policy is an exchange event, not a rewritten upstream status"
     );
     assert!(
-        string_attribute(client, "error.type").is_none(),
+        string_attribute(&client.attributes, "error.type").is_none(),
         "the valid upstream 200 must not be mislabeled as a failed HTTP request"
     );
 
@@ -631,7 +631,7 @@ fn assert_response_size_limit_trace(spans: &[Span]) {
     assert_eq!(policy_events.len(), 1, "the exchange records one local policy event");
     let event = policy_events.first().expect("one policy event");
     assert_eq!(
-        event_string_attribute(event, "error.type"),
+        string_attribute(&event.attributes, "error.type"),
         Some("response_size_limit"),
         "the event carries only the bounded local policy cause"
     );
@@ -735,7 +735,7 @@ fn example_config_delivers_spans() {
     assert_eq!(matching.len(), 1, "one matching sampled request SERVER span expected");
     let span = &matching[0];
     assert_eq!(
-        string_attribute(span, "url.path"),
+        string_attribute(&span.attributes, "url.path"),
         Some(EXAMPLE_PATH),
         "SERVER span must describe the actual example request: {span:?}"
     );
@@ -775,8 +775,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn string_attribute<'span>(span: &'span Span, key: &str) -> Option<&'span str> {
-    span.attributes
+fn string_attribute<'attr>(attributes: &'attr [KeyValue], key: &str) -> Option<&'attr str> {
+    attributes
         .iter()
         .find(|attribute| attribute.key == key)
         .and_then(|attribute| attribute.value.as_ref())
@@ -796,22 +796,6 @@ fn int_attribute(span: &Span, key: &str) -> Option<i64> {
         .and_then(|value| match value {
             Value::IntValue(value) => Some(*value),
             Value::StringValue(value) => value.parse().ok(),
-            _ => None,
-        })
-}
-
-fn event_string_attribute<'event>(
-    event: &'event opentelemetry_proto::tonic::trace::v1::span::Event,
-    key: &str,
-) -> Option<&'event str> {
-    event
-        .attributes
-        .iter()
-        .find(|attribute| attribute.key == key)
-        .and_then(|attribute| attribute.value.as_ref())
-        .and_then(|value| value.value.as_ref())
-        .and_then(|value| match value {
-            Value::StringValue(value) => Some(value.as_str()),
             _ => None,
         })
 }

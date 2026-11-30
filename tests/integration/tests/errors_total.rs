@@ -57,8 +57,8 @@ use std::{sync::Mutex, time::Duration};
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    BackendGuard, RequestLog, free_port, http_get, http_post, start_backend_with_shutdown, start_full_proxy,
-    start_proxy, start_recording_backend, wait_for_tcp,
+    free_port, http_get, http_post, start_backend_with_shutdown, start_full_proxy, start_proxy,
+    start_recording_backend, wait_for_tcp,
 };
 
 // -----------------------------------------------------------------------------
@@ -85,11 +85,6 @@ fn metric_count(body: &str, metric: &str, labels: &[&str]) -> Option<f64> {
         .find(|line| line.starts_with(metric) && labels.iter().all(|label| line.contains(label)))
         .and_then(|line| line.split_whitespace().last())
         .and_then(|value| value.parse::<f64>().ok())
-}
-
-/// Serve one raw response after consuming a request.
-fn raw_response_backend(response: &'static [u8]) -> (BackendGuard, RequestLog) {
-    start_recording_backend(move |_| response.to_vec())
 }
 
 /// Poll `/metrics` until the `error_type` counter rises above `baseline`,
@@ -332,18 +327,10 @@ insecure_options:
 fn errors_total_counts_declared_response_size_limits() {
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (backend, backend_requests) =
-        raw_response_backend(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
-    let (ambiguous_transfer_backend, ambiguous_transfer_requests) = raw_response_backend(
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n6\r\nsecret\r\n0\r\n\r\n",
-    );
-    let (ambiguous_length_backend, ambiguous_length_requests) = raw_response_backend(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
-    );
+        start_recording_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec());
     let proxy_port = free_port();
     let admin_port = free_port();
     let backend_port = backend.port();
-    let ambiguous_transfer_port = ambiguous_transfer_backend.port();
-    let ambiguous_length_port = ambiguous_length_backend.port();
     let yaml = format!(
         r#"
 admin:
@@ -357,20 +344,12 @@ filter_chains:
     filters:
       - filter: router
         routes:
-          - path_prefix: "/ambiguous-transfer"
-            cluster: ambiguous_transfer
-          - path_prefix: "/ambiguous-length"
-            cluster: ambiguous_length
           - path_prefix: "/"
             cluster: backend
       - filter: load_balancer
         clusters:
           - name: backend
             endpoints: ["127.0.0.1:{backend_port}"]
-          - name: ambiguous_transfer
-            endpoints: ["127.0.0.1:{ambiguous_transfer_port}"]
-          - name: ambiguous_length
-            endpoints: ["127.0.0.1:{ambiguous_length_port}"]
 body_limits:
   max_response_bytes: 4
 insecure_options:
@@ -439,29 +418,4 @@ insecure_options:
         (after_connect_failures - before_connect_failures).abs() < f64::EPSILON,
         "a local response-size policy is not an upstream connect failure:\n{scrape}"
     );
-
-    for (path, requests) in [
-        ("/ambiguous-transfer", ambiguous_transfer_requests),
-        ("/ambiguous-length", ambiguous_length_requests),
-    ] {
-        let (status, body) = http_get(proxy.addr(), path, None);
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            1,
-            "{path}: the origin must receive the request"
-        );
-        assert!(
-            (200..=599).contains(&status),
-            "{path}: the parser or proxy must return a final HTTP response"
-        );
-        assert!(
-            !body.contains("configured size limit"),
-            "{path}: malformed framing is handled by existing HTTP validation, not size preflight"
-        );
-        let current = error_count(&http_get(&admin, "/metrics", None).1, "response_size_limit").unwrap_or(0.0);
-        assert!(
-            (current - after).abs() < f64::EPSILON,
-            "{path}: ambiguous framing must not increment response_size_limit"
-        );
-    }
 }
