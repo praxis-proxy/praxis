@@ -641,6 +641,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::print_stderr, reason = "explains a skipped test")]
     async fn a_refused_address_falls_back_to_the_names_next_address() {
         let Ok(backend) = TcpListener::bind("[::1]:0").await else {
             eprintln!("skipping: no IPv6 loopback in this environment");
