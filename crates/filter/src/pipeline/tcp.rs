@@ -67,6 +67,7 @@ impl FilterPipeline {
                 AnyFilter::Tcp(f) => f.as_ref(),
                 AnyFilter::Http(_) => continue,
             };
+            let _activity = crate::metrics::FilterActivity::new(tcp_filter.name());
             trace!(filter = tcp_filter.name(), "on_connect");
             #[cfg(feature = "bandwidth")]
             let result = match state.as_deref_mut() {
@@ -84,9 +85,7 @@ impl FilterPipeline {
                     | FilterAction::StreamingTerminalResponse(_),
                 ) => {},
                 Ok(FilterAction::Reject(r)) => return Ok(FilterAction::Reject(r)),
-                Err(e) => {
-                    check_failure_mode(tcp_filter.name(), e, "tcp connect", pf.failure_mode)?;
-                },
+                Err(e) => check_failure_mode(tcp_filter.name(), e, "tcp connect", pf.failure_mode)?,
             }
         }
 
@@ -109,6 +108,7 @@ impl FilterPipeline {
                 AnyFilter::Tcp(f) => f.as_ref(),
                 AnyFilter::Http(_) => continue,
             };
+            let _activity = crate::metrics::FilterActivity::new(tcp_filter.name());
             trace!(filter = tcp_filter.name(), "on_disconnect");
             if let Err(e) = tcp_filter.on_disconnect(ctx).await
                 && let Err(closed) = check_failure_mode(tcp_filter.name(), e, "tcp disconnect", pf.failure_mode)
