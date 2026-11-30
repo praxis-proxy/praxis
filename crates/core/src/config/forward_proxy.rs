@@ -32,7 +32,9 @@
 //! must be DNS names, so no pattern matches an IP literal. An IP-literal
 //! rule instead lists one exact address and port (`host: 127.0.0.1`,
 //! `port: 11434`); any other IP literal is denied whenever a destination
-//! rule list is configured.
+//! rule list is configured. A NAT64 address (`64:ff9b::/96`,
+//! `64:ff9b:1::/48`) cannot be listed: it reaches the IPv4 address it
+//! embeds, so the rule lists that address instead.
 //!
 //! Private and reserved destination IPs, literal or resolved, are refused
 //! unless `insecure_options.allow_private_upstreams` is set, except an
@@ -88,9 +90,9 @@ pub struct DestinationRule {
     /// Destination host pattern or IP address.
     ///
     /// A DNS name, a `*.`-prefixed wildcard, or an IP literal (IPv6
-    /// without brackets). An IP literal matches only that address, on the
-    /// rule's port; numeric patterns such as `*.0.1` are rejected, so no
-    /// wildcard can match an address.
+    /// without brackets, and not NAT64). An IP literal matches only that
+    /// address, on the rule's port; numeric patterns such as `*.0.1` are
+    /// rejected, so no wildcard can match an address.
     pub host: String,
 
     /// Destination port this rule covers.
@@ -159,16 +161,19 @@ pub struct ForwardProxyConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_duration_secs: Option<u64>,
 
-    /// Destination host/port patterns a CONNECT or absolute-form request may
-    /// target.
+    /// Destinations a CONNECT or absolute-form request may target: host
+    /// patterns with an optional port, and IP addresses with a port.
     ///
     /// Entries sharing a host (case-insensitively) merge their ports; a
-    /// portless entry makes that host any-port. An empty list allows
-    /// every destination and relies on filters (`ip_acl`, `policy`) for
-    /// egress control; listener validation requires one or the other.
-    /// That check is structural — it verifies a control is configured,
-    /// not that it restricts egress, so what the control actually permits
-    /// remains the operator's responsibility.
+    /// portless entry makes that host any-port. An IP entry admits only its
+    /// address on its port, and that address skips the runtime
+    /// private-address guard; a loopback, link-local, or cloud-metadata
+    /// address needs `insecure_options.allow_private_endpoints`. An empty
+    /// list allows every destination and relies on filters (`ip_acl`,
+    /// `policy`) for egress control; listener validation requires one or
+    /// the other. That check is structural — it verifies a control is
+    /// configured, not that it restricts egress, so what the control
+    /// actually permits remains the operator's responsibility.
     pub allow_destinations: Vec<DestinationRule>,
 }
 

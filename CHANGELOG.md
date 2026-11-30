@@ -490,7 +490,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   private-address guard; a loopback, link-local, or cloud-metadata entry
   needs `insecure_options.allow_private_endpoints` instead, the config-time
   flag cluster endpoints use, so `allow_private_upstreams` can stay off for
-  the destinations clients choose. An IP entry without a port is rejected.
+  the destinations clients choose. An IP entry without a port, or in a
+  NAT64 prefix (`64:ff9b::/96`, `64:ff9b:1::/48`), is rejected.
   Example config: `security/forward-proxy-local-service.yaml`.
 - `praxis_filter::ClusterNotContacted`, a request extension an HTTP
   adapter publishes for a request that will not reach the cluster a
