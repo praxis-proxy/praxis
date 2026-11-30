@@ -76,6 +76,8 @@ use crate::http::pingora::{context::PingoraRequestCtx, metrics};
 /// [`BodyAccess`]: praxis_filter::BodyAccess
 /// [`ArcSwap`]: arc_swap::ArcSwap
 pub struct PingoraHttpHandler {
+    /// Server-scoped overload controller.
+    pub(super) overload: Arc<praxis_core::overload::Signal>,
     /// Compression configuration snapshot for module registration.
     ///
     /// Used only by [`init_downstream_modules`] to register the
@@ -132,6 +134,7 @@ impl PingoraHttpHandler {
     ) -> Self {
         let compression = pipeline.load().compression_config().cloned();
         Self {
+            overload: Arc::default(),
             compression,
             connection_semaphore,
             downstream_keepalive_timeout_secs,
@@ -207,9 +210,21 @@ fn record_streaming_writer(pipeline: &FilterPipeline, body: Option<&Bytes>, end:
 impl ProxyHttp for PingoraHttpHandler {
     type CTX = PingoraRequestCtx;
 
+    fn on_connection_reuse(
+        &self,
+        _session: &mut Session,
+        _ctx: &mut Self::CTX,
+        previous: Box<dyn std::any::Any + Send + Sync>,
+    ) {
+        if let Ok(parsed) = previous.downcast::<crate::overload::HeaderParsed>() {
+            parsed.0.notify_one();
+        }
+    }
+
     fn new_ctx(&self) -> Self::CTX {
         PingoraRequestCtx {
             listener_name: self.listener_name.clone(),
+            overload: Some(Arc::clone(&self.overload)),
             ..PingoraRequestCtx::default()
         }
     }
@@ -240,6 +255,10 @@ impl ProxyHttp for PingoraHttpHandler {
         // requests today; this is belt-and-suspenders that keeps the invariant
         // true before every rejection path (the 503s below and the early exits in
         // request_filter) should context reuse ever be enabled.
+        #[cfg(feature = "test-support")]
+        if let Some(signal) = &ctx.overload {
+            ctx.extensions.insert(Arc::clone(signal));
+        }
         ctx.upstream_for_retry = None;
         ctx.upstream_contacted = false;
         // Record the client's HTTP version before the admission checks below
@@ -247,6 +266,10 @@ impl ProxyHttp for PingoraHttpHandler {
         // request_filter assigns the same value later from the same source.
         ctx.client_http_version = Some(session.req_header().version);
 
+        if self.overload.is_saturated() {
+            metrics::record_overload_reject("pressure");
+            return reject_503(session, "1", "sustained resource pressure", ctx, &self.lifecycle).await;
+        }
         if praxis_core::memory::is_exceeded() {
             metrics::record_overload_reject(metrics::OVERLOAD_REASON_MEMORY);
             return reject_503(session, "5", "memory pressure exceeded", ctx, &self.lifecycle).await;
@@ -283,6 +306,9 @@ impl ProxyHttp for PingoraHttpHandler {
 
         ctx._active_request = Some(metrics::ActiveRequestGuard::acquire(self.listener_name.clone()));
 
+        if !session.is_http2() && self.downstream_read_timeout.is_none() {
+            session.set_read_timeout(Some(Duration::from_secs(60)));
+        }
         if let Some(timeout) = self.downstream_read_timeout {
             debug!(
                 timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
@@ -293,10 +319,17 @@ impl ProxyHttp for PingoraHttpHandler {
 
         // Bound a keep-alive the client and protocol already allow, never turn one
         // on: an HTTP/1.0 client without `Connection: keep-alive` must still be closed.
-        if let Some(secs) = self.downstream_keepalive_timeout_secs
-            && session.get_keepalive().is_some()
-        {
-            session.set_keepalive(Some(secs));
+        if session.get_keepalive().is_some() {
+            if !session.is_http2() && self.overload.should_disable_keepalive() {
+                // Under pressure, close the connection after the response so
+                // descriptors are freed sooner. Only affects HTTP/1; HTTP/2
+                // multiplexes over a single connection.
+                session.set_keepalive(None);
+            } else if let Some(secs) = self.downstream_keepalive_timeout_secs {
+                session.set_keepalive(Some(
+                    self.overload.scale_timeout(Duration::from_secs(secs)).as_secs().max(1),
+                ));
+            }
         }
 
         // Pingora parses Accept-Encoding after this hook, before request_filter.
@@ -489,7 +522,10 @@ impl ProxyHttp for PingoraHttpHandler {
         // Even ReusedOnly errors bypassing the policy engine must not replay
         // an oversized original or final body. An empty retained adaptation
         // can be just a phase marker when its output exceeded the buffer cap.
-        if ctx.pending_rejection.is_some()
+        // Invalid upgrades also remain final because Pingora may already have
+        // switched the downstream to opaque tunnel mode after a 101.
+        if ctx.upgrade_failure.is_some()
+            || ctx.pending_rejection.is_some()
             || super::retry::streaming_writer_cannot_replay(ctx)
             || super::retry::replay_body_size(ctx) > praxis_core::config::MAX_RETRY_BODY_LIMIT_BYTES
             || session.response_written().is_some_and(fail_to_proxy::is_final_response)
@@ -603,17 +639,16 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        close_keepalive_under_overload(session, ctx.overload.as_deref());
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
         let client_span = ctx.upstream_client_span.clone();
         let exchange_span = ctx.upstream_exchange_span.clone();
         let upstream_ver = upstream_response.version;
-        let result = response_filter::execute(&pipeline, upstream_response, ctx)
-            .instrument(exchange_span)
-            .instrument(client_span)
-            .instrument(span)
-            .await;
-        if result.is_ok() {
+        async {
+            let result = response_filter::execute(&pipeline, upstream_response, ctx).await;
+            close_keepalive_under_overload(session, ctx.overload.as_deref());
+            result?;
             add_drain_connection_close(session, upstream_response, ctx, &self.lifecycle)?;
             // RFC 9110 §7.6.3: the response Via received-protocol is the leg this
             // proxy received the response on — the upstream connection — not the
@@ -621,8 +656,15 @@ impl ProxyHttp for PingoraHttpHandler {
             // the header.
             via::append_response_via(upstream_response, upstream_ver);
             adjust_compression(session, upstream_response, pipeline.compression_config());
+            if ctx.connection_upgraded {
+                super::logging_util::log_accepted_upgrade(&pipeline, ctx);
+            }
+            Ok(())
         }
-        result
+        .instrument(exchange_span)
+        .instrument(client_span)
+        .instrument(span)
+        .await
     }
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
@@ -688,6 +730,13 @@ impl ProxyHttp for PingoraHttpHandler {
         if std::mem::take(&mut ctx.rejection_cleanup_pending) {
             crate::http::pingora::rejection_cleanup::finish_rejection(session).await;
         }
+    }
+}
+
+/// Close HTTP/1 keep-alive when pressure rose after request admission.
+pub(super) fn close_keepalive_under_overload(session: &mut Session, signal: Option<&praxis_core::overload::Signal>) {
+    if !session.is_http2() && signal.is_some_and(praxis_core::overload::Signal::should_disable_keepalive) {
+        session.set_keepalive(None);
     }
 }
 
@@ -983,5 +1032,69 @@ mod replay_tests {
         } else {
             VecDeque::from([Bytes::from(vec![b'x'; len])])
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "test module uses concise Pingora fixture unwraps"
+)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test fixtures use valid static HTTP data"
+)]
+mod tests {
+    use praxis_core::config::{RetriableCondition, RetryPolicy};
+    use praxis_filter::FilterRegistry;
+
+    use super::*;
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise the complete Pingora response-retry lifecycle"
+    )]
+    async fn invalid_websocket_101_is_not_retried_under_status_5xx_policy() {
+        let pipeline = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
+        let handler = PingoraHttpHandler::new(
+            Arc::new(ArcSwap::from_pointee(pipeline)),
+            None,
+            None,
+            None,
+            ::metrics::SharedString::const_str("review"),
+            #[cfg(feature = "forward-proxy")]
+            None,
+            LifecycleHandle::new(),
+        );
+        let request = b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        let mut session = Session::new_h1(Box::new(std::io::Cursor::new(request.to_vec())));
+        session.read_request().await.unwrap();
+        let mut ctx = handler.new_ctx();
+        assert!(!handler.request_filter(&mut session, &mut ctx).await.unwrap());
+        ctx.retry_policy = Some(Arc::new(RetryPolicy {
+            retriable_conditions: vec![RetriableCondition::Status5xx],
+            ..RetryPolicy::legacy_default()
+        }));
+
+        let mut response = pingora_http::ResponseHeader::build(101, None).unwrap();
+        response.insert_header("connection", "Upgrade").unwrap();
+        response.insert_header("upgrade", "websocket").unwrap();
+        response.insert_header("sec-websocket-accept", "invalid").unwrap();
+        let error = handler
+            .response_filter(&mut session, &mut response, &mut ctx)
+            .await
+            .unwrap_err();
+        let peer = HttpPeer::new("127.0.0.1:80", false, String::new());
+
+        let error = handler.error_while_proxy(&peer, &mut session, error, &mut ctx, false);
+
+        assert!(
+            !error.retry(),
+            "invalid WebSocket negotiation must not be retried as a 5xx"
+        );
+        assert_eq!(ctx.retries, 0, "invalid WebSocket negotiation must not consume a retry");
+        drop(ctx);
     }
 }

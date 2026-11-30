@@ -135,11 +135,34 @@ fn classify_io_returns_502() {
 }
 
 #[test]
-fn classify_invalid_request_falls_through_to_io() {
+fn classify_invalid_request_is_a_local_failure() {
     let error = praxis_core::subrequest::SubRequestError::InvalidRequest("bad uri".to_owned());
     let (status, kind) = super::transport::classify_transport_failure(&error);
-    assert_eq!(status, 502, "InvalidRequest wildcard should return 502");
-    assert_eq!(kind, super::TransportFailure::Io);
+    assert_eq!(status, 502, "InvalidRequest should return 502");
+    assert_eq!(kind, super::TransportFailure::InvalidRequest);
+}
+
+#[tokio::test]
+async fn peer_construction_is_bounded_by_the_attempt_deadline() {
+    let upstream = praxis_core::connectivity::Upstream {
+        address: std::sync::Arc::from("slow-dns.example:80"),
+        authority: None,
+        base_path: None,
+        connection: std::sync::Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+
+    let peers = super::transport::build_peers_with(&upstream, &[], deadline, |_| std::future::pending()).await;
+
+    assert!(
+        peers.is_none(),
+        "a peer still being built at the attempt deadline is cut off"
+    );
+    assert!(
+        std::time::Instant::now() < deadline + std::time::Duration::from_secs(1),
+        "the cut-off comes at the deadline, not after the construction"
+    );
 }
 
 #[test]
@@ -1226,7 +1249,7 @@ impl crate::HttpFilter for SelectedProviderRecorderFilter {
             tls: None,
         });
         if let Some(provider) = self.publish {
-            ctx.publish_selected_application(None, Some(std::sync::Arc::from(provider)));
+            ctx.publish_selected_application(None, Some(std::sync::Arc::from(provider)), None);
         }
         Ok(crate::FilterAction::Continue)
     }
@@ -1286,8 +1309,9 @@ async fn selected_upstream_phase_does_not_inherit_parent_provider() {
         crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
 
     let mut extensions = crate::RequestExtensions::default();
-    extensions
-        .insert(crate::extensions::SelectedClusterApplication::new(None, Some(Arc::from("parent-provider"))).unwrap());
+    extensions.insert(
+        crate::extensions::SelectedClusterApplication::new(None, Some(Arc::from("parent-provider")), None).unwrap(),
+    );
 
     let request = crate::SubRequest {
         method: http::Method::POST,
@@ -1390,7 +1414,7 @@ fn nested_upstream_extensions() -> crate::RequestExtensions {
         Some(Arc::from("child_provider")),
     ));
     extensions.remove::<crate::extensions::BoundUpstreamFrozen>();
-    extensions.insert(crate::extensions::SelectedClusterApplication::new(None, Some(Arc::from("leak"))).unwrap());
+    extensions.insert(crate::extensions::SelectedClusterApplication::new(None, Some(Arc::from("leak")), None).unwrap());
 
     extensions
 }
@@ -1477,7 +1501,8 @@ fn nested_upstream_scope_restores_parent_binding_and_freeze() {
     super::enter_nested_upstream_scope(&mut extensions, true);
     extensions.insert(crate::extensions::BoundUpstream::new(Arc::from("child"), None, None));
     extensions.remove::<crate::extensions::BoundUpstreamFrozen>();
-    extensions.insert(crate::extensions::SelectedClusterApplication::new(None, Some(Arc::from("child"))).unwrap());
+    extensions
+        .insert(crate::extensions::SelectedClusterApplication::new(None, Some(Arc::from("child")), None).unwrap());
 
     super::restore_parent_upstream_scope(&mut extensions);
 
@@ -1550,6 +1575,10 @@ fn into_parent_extensions_restores_parent_upstream_scope() {
         request_start: std::time::Instant::now(),
         step_deadline: std::time::Instant::now(),
         peer_identity: None,
+        #[cfg(feature = "chain-binding")]
+        stream_health: None,
+        #[cfg(feature = "chain-binding")]
+        lease: None,
     };
 
     let extensions = continuation.into_parent_extensions();
@@ -1605,6 +1634,10 @@ fn into_completion_restores_parent_upstream_scope() {
         request_start: std::time::Instant::now(),
         step_deadline: std::time::Instant::now(),
         peer_identity: None,
+        #[cfg(feature = "chain-binding")]
+        stream_health: None,
+        #[cfg(feature = "chain-binding")]
+        lease: None,
     };
 
     let completion = continuation.into_completion();
@@ -2626,7 +2659,7 @@ impl crate::HttpFilter for RejectOnCompletionFilter {
 struct CalloutParentMarker(&'static str);
 
 // Build a registry with the builtins plus the streaming callout test filters.
-fn callout_registry() -> crate::FilterRegistry {
+pub(super) fn callout_registry() -> crate::FilterRegistry {
     let mut registry = crate::FilterRegistry::with_builtins();
     registry
         .register(
@@ -2656,7 +2689,7 @@ fn callout_registry() -> crate::FilterRegistry {
 }
 
 // Spawn a raw TCP backend that replies with a fixed response for each accept.
-async fn spawn_raw_backend(response: &'static str) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+pub(super) async fn spawn_raw_backend(response: &'static str) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2776,7 +2809,7 @@ fn dual_limit_executor(buffered_bytes: usize, streaming_bytes: usize) -> crate::
 }
 
 // Drain a streaming body to completion, returning the concatenated payload.
-async fn drain(body: &mut Box<dyn crate::StreamingResponseBody>) -> Result<Vec<u8>, crate::FilterError> {
+pub(super) async fn drain(body: &mut Box<dyn crate::StreamingResponseBody>) -> Result<Vec<u8>, crate::FilterError> {
     let mut out = Vec::new();
     while let Some(chunk) = body.next_chunk().await? {
         out.extend_from_slice(&chunk);
@@ -3581,6 +3614,7 @@ async fn outer_deadline_settles_nested_circuit() {
     };
     let first_pipeline = Arc::clone(&pipeline);
     let first_gate = gate.clone();
+    let executor = buffered_executor(1_048_576);
     let worker = tokio::spawn(async move {
         let request = crate::SubRequest {
             method: http::Method::GET,
@@ -3596,7 +3630,7 @@ async fn outer_deadline_settles_nested_circuit() {
             Instant::now() + Duration::from_millis(150),
             extensions,
         );
-        let super::OpenedSubrequest { continuation, kind } = match buffered_executor(1_048_576).execute(input).await {
+        let super::OpenedSubrequest { continuation, kind } = match executor.execute(input).await {
             Ok(opened) => opened,
             Err(error) => panic!("nested circuit timeout failed: {}", error.into_parts().0),
         };

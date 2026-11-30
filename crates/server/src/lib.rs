@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024 Praxis Contributors
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![cfg_attr(not(all(unix, feature = "overload-actions")), forbid(unsafe_code))]
 
 //! Server bootstrap for the Praxis proxy.
 //!
@@ -18,6 +19,7 @@
 //!   crates are discovered at build time via `[package.metadata.praxis-filters]`.
 //! - Pipeline resolution: named chains are concatenated into per-listener [`FilterPipeline`]s at startup
 //!   ([`resolve_pipelines`]).
+//! - Validation of an unpublished configuration candidate ([`validate_config_with_composition`]).
 //! - Running the server ([`try_run_server`], [`try_run_server_with_registry`], or the never-returning [`run_server`]
 //!   and [`run_server_with_registry`]) and the file-watching hot-reload path that rebuilds and atomically swaps
 //!   pipelines when the config file changes.
@@ -39,6 +41,9 @@ compile_error!(
      `--no-default-features --features hyper`"
 );
 
+/// Jemalloc integration for the opt-in overload manager.
+#[cfg(all(unix, feature = "overload-actions"))]
+pub mod allocator;
 mod composition;
 mod fd_limit;
 pub(crate) mod pipelines;
@@ -62,7 +67,7 @@ pub use praxis_filter::{PipelineExtension, RequestExtensions};
 pub use server::{
     StartupError, check_root_privilege, fatal, install_crypto_provider, report_fatal, resolve_config_path, run_server,
     run_server_with_composition, run_server_with_registry, try_run_server, try_run_server_with_composition,
-    try_run_server_with_registry,
+    try_run_server_with_registry, validate_config, validate_config_with_composition, validate_parsed_config_pipelines,
 };
 pub use startup_checks::fips_blocker;
 #[cfg(feature = "admin-api")]
