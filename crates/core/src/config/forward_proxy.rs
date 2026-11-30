@@ -50,7 +50,10 @@ use std::{
 use praxis_tls::{SniMatcher, WildcardMatch};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-use crate::{connectivity::normalize_mapped_ipv4, errors::ProxyError};
+use crate::{
+    connectivity::{is_nat64, normalize_mapped_ipv4},
+    errors::ProxyError,
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -216,8 +219,8 @@ impl ForwardProxyConfig {
     /// # Errors
     ///
     /// Returns [`ProxyError::Config`] when a bound is exceeded, a port is
-    /// zero, an IP-literal destination has no port, or a destination host
-    /// pattern is malformed.
+    /// zero, an IP-literal destination has no port or is a NAT64 address,
+    /// or a destination host pattern is malformed.
     pub fn validate(&self) -> Result<(), ProxyError> {
         if self.idle_timeout_ms == 0 || self.idle_timeout_ms > MAX_IDLE_TIMEOUT_MS {
             return Err(ProxyError::Config(format!(
@@ -296,8 +299,8 @@ fn ip_literal(host: &str) -> Option<IpAddr> {
     host.parse().ok()
 }
 
-/// Reject a destination rule with port 0, an IP literal without a port, or
-/// a host whose last label starts with a digit.
+/// Reject a destination rule with port 0, an IP literal without a port or
+/// in a NAT64 prefix, or a host whose last label starts with a digit.
 ///
 /// An IP literal names one address, so it is allowlisted one port at a
 /// time, and only by its own rule. The [`SniMatcher`] pattern check only
@@ -315,20 +318,37 @@ fn validate_destination_rule(rule: &DestinationRule) -> Result<(), ProxyError> {
             "forward_proxy: destination '{host}' has port 0"
         )));
     }
-    if ip_literal(host).is_some() {
-        if rule.port.is_none() {
-            return Err(ProxyError::Config(format!(
-                "forward_proxy: IP destination '{host}' needs a port; \
-                 an address is allowlisted one port at a time"
-            )));
-        }
-        return Ok(());
+    if let Some(ip) = ip_literal(host) {
+        return validate_ip_rule(host, &ip, rule.port);
     }
     let last_label = host.rsplit('.').next().unwrap_or_default();
     if last_label.starts_with(|first: char| first.is_ascii_digit()) {
         return Err(ProxyError::Config(format!(
             "forward_proxy: destination '{host}' ends in a numeric label; \
              host patterns must be DNS names, not IP addresses"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject an IP-literal rule without a port, or in a NAT64 prefix.
+///
+/// A NAT64 address reaches the IPv4 address it embeds through a translator:
+/// `64:ff9b::a9fe:a9fe` is cloud metadata at `169.254.169.254`. The
+/// config-time gate on listed addresses would see an ordinary IPv6 address,
+/// and a listed address skips the runtime guard that unwraps NAT64, so the
+/// rule must name the IPv4 address itself.
+fn validate_ip_rule(host: &str, ip: &IpAddr, port: Option<u16>) -> Result<(), ProxyError> {
+    if port.is_none() {
+        return Err(ProxyError::Config(format!(
+            "forward_proxy: IP destination '{host}' needs a port; \
+             an address is allowlisted one port at a time"
+        )));
+    }
+    if is_nat64(ip) {
+        return Err(ProxyError::Config(format!(
+            "forward_proxy: IP destination '{host}' is a NAT64 address, which reaches the \
+             IPv4 address it embeds; list that IPv4 address instead"
         )));
     }
     Ok(())
@@ -495,6 +515,20 @@ allow_destinations:
             assert!(
                 err.to_string().contains("needs a port"),
                 "'{host}' without a port must be rejected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_nat64_ip_destination() {
+        // Each reaches an IPv4 address through a translator: cloud metadata,
+        // loopback, and metadata behind the local-use prefix.
+        for host in ["64:ff9b::a9fe:a9fe", "64:ff9b::127.0.0.1", "64:ff9b:1::a9fe:a9fe"] {
+            let yaml = format!("enabled: true\nallow_destinations:\n  - host: \"{host}\"\n    port: 80\n");
+            let err = serde_yaml::from_str::<ForwardProxyConfig>(&yaml).unwrap_err();
+            assert!(
+                err.to_string().contains("NAT64"),
+                "'{host}' must be rejected as a NAT64 address: {err}"
             );
         }
     }

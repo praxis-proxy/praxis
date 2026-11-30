@@ -496,6 +496,18 @@ filter_chains:
 
     #[cfg(feature = "forward-proxy")]
     #[test]
+    fn nat64_listed_address_fails_to_load_even_with_allow_private_endpoints() {
+        // 64:ff9b::a9fe:a9fe is cloud metadata behind NAT64. The sensitivity
+        // check would see an ordinary IPv6 address, so the rule is refused
+        // outright rather than gated by the flag.
+        let err = parse_with_destination("64:ff9b::a9fe:a9fe", 80, "allow_private_endpoints: true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NAT64"), "{err}");
+    }
+
+    #[cfg(feature = "forward-proxy")]
+    #[test]
     fn private_network_listed_address_needs_no_flag() {
         parse_with_destination("10.0.0.5", 8080, "")
             .expect("RFC 1918 addresses pass, as they do for cluster endpoints");
