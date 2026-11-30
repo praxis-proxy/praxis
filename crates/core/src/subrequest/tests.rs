@@ -2617,7 +2617,7 @@ struct SpanRecordCapture(Arc<std::sync::Mutex<Vec<(String, String)>>>);
 #[cfg(feature = "otel")]
 impl<S> tracing_subscriber::Layer<S> for SpanRecordCapture
 where
-    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
 {
     fn on_record(
         &self,
@@ -2625,7 +2625,7 @@ where
         values: &tracing::span::Record<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        struct Visitor<'a>(&'a mut Vec<(String, String)>);
+        struct Visitor<'fields>(&'fields mut Vec<(String, String)>);
         impl tracing::field::Visit for Visitor<'_> {
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
                 self.0.push((field.name().to_owned(), format!("{value:?}")));

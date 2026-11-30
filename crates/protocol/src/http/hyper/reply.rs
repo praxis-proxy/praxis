@@ -24,7 +24,7 @@ use tracing::{debug, error, warn};
 use super::{body::ProxyBody, failure::Failure, service::Flight};
 use crate::http::pingora::{
     context::PingoraRequestCtx,
-    convert::{grpc_error_message, rejection_has_grpc_status},
+    convert::{grpc_error_message, is_final_grpc_rejection},
     handler::{
         fail_to_proxy::{ProxyError as ClassifiedError, format_error_response, rejection_message},
         hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
@@ -93,7 +93,7 @@ impl LocalReply {
 /// response; anything else is a plain HTTP response. Only error statuses
 /// become gRPC statuses: a successful short-circuit is a real response.
 pub(super) fn rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: Version) -> LocalReply {
-    if rejection_has_grpc_status(&rejection) {
+    if is_final_grpc_rejection(&rejection) {
         return grpc_rejection(&rejection, version);
     }
     if let Some(mapping) = ctx
@@ -109,7 +109,7 @@ pub(super) fn rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: 
 /// Render a rejection raised in the response phase, which the Pingora
 /// handler delivers from `fail_to_proxy`.
 pub(super) fn pending_rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: Version) -> LocalReply {
-    if rejection_has_grpc_status(&rejection) {
+    if is_final_grpc_rejection(&rejection) {
         return grpc_rejection(&rejection, version);
     }
     if let Some(mapping) = ctx
@@ -453,6 +453,23 @@ mod tests {
                     "pending={pending}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn non_final_grpc_rejection_becomes_500_for_both_response_phases() {
+        for pending in [false, true] {
+            let refusal = Rejection::status(101).with_header("grpc-status", "7");
+            let reply = if pending {
+                pending_rejection(refusal, &PingoraRequestCtx::default(), Version::HTTP_11)
+            } else {
+                rejection(refusal, &PingoraRequestCtx::default(), Version::HTTP_11)
+            };
+            assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "pending={pending}");
+            assert!(
+                !reply.keepalive,
+                "the plain path closes the connection, pending={pending}"
+            );
         }
     }
 

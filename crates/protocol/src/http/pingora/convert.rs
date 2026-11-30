@@ -123,7 +123,7 @@ pub(crate) async fn send_rejection_for(
         return send_rejection(session, rejection).await;
     }
     // Path 1: gRPC filter already set grpc-status, just frame it.
-    if rejection_has_grpc_status(&rejection) {
+    if is_final_grpc_rejection(&rejection) {
         Box::pin(crate::http::pingora::grpc_trailers::send_grpc_rejection(
             session, &rejection, ctx,
         ))
@@ -149,17 +149,22 @@ pub(crate) async fn send_rejection_for(
     send_rejection(session, rejection).await;
 }
 
-/// Whether a rejection carries a gRPC status in either header representation.
+/// Whether a rejection with a final status carries a gRPC status in either
+/// header representation.
+///
+/// A 1xx status cannot end a response, so such a rejection falls through to
+/// the plain path, which replaces it with 500.
 #[cfg(any(feature = "pingora", feature = "hyper"))]
-pub(in crate::http) fn rejection_has_grpc_status(rejection: &Rejection) -> bool {
-    rejection
-        .headers
-        .iter()
-        .any(|(name, _value)| name.eq_ignore_ascii_case("grpc-status"))
-        || rejection
-            .header_map
-            .as_deref()
-            .is_some_and(|headers| headers.contains_key("grpc-status"))
+pub(in crate::http) fn is_final_grpc_rejection(rejection: &Rejection) -> bool {
+    (200..=599).contains(&rejection.status)
+        && (rejection
+            .headers
+            .iter()
+            .any(|(name, _value)| name.eq_ignore_ascii_case("grpc-status"))
+            || rejection
+                .header_map
+                .as_deref()
+                .is_some_and(|headers| headers.contains_key("grpc-status")))
 }
 
 /// The text to carry as `grpc-message` for a rejection.

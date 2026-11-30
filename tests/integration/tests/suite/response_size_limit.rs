@@ -978,7 +978,7 @@ fn hedged_declared_oversize_head_is_a_local_size_error_without_an_extra_copy() {
             body.extend_from_slice(chunk);
             Ok(())
         });
-        let contacted = first.requests() + second.requests();
+        let contacted = settled_requests(&first, &second, initial_requests);
 
         assert_eq!(response.status, Some(502), "initial={initial_requests}: {response:?}");
         assert_eq!(
@@ -1036,7 +1036,7 @@ fn hedged_chunked_body_overflow_is_a_local_size_error_without_an_extra_copy() {
                 body.extend_from_slice(chunk);
                 Ok(())
             });
-            let contacted = first.requests() + second.requests();
+            let contacted = settled_requests(&first, &second, initial_requests);
 
             assert_eq!(response.status, Some(502), "limits={limits:?}: {response:?}");
             assert_eq!(
@@ -1929,6 +1929,21 @@ impl CountedHeldBackend {
     /// Connections accepted so far.
     fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
+    }
+}
+
+/// Combined accepted connections once they reach `initial_requests`, or
+/// after a 5-second deadline, so a copy still connecting is not missed.
+#[cfg(all(feature = "pingora", feature = "hedged-requests"))]
+fn settled_requests(first: &CountedHeldBackend, second: &CountedHeldBackend, initial_requests: u32) -> usize {
+    let expected = usize::try_from(initial_requests).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let contacted = first.requests() + second.requests();
+        if contacted >= expected || std::time::Instant::now() >= deadline {
+            return contacted;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
