@@ -392,7 +392,7 @@ mod tests {
             )];
             let req = crate::test_utils::make_request(Method::GET, "/");
             let mut ctx = crate::test_utils::make_filter_context(&req);
-            let mut future = Box::pin(execute_branch_filters(&filters, &mut ctx));
+            let mut future = Box::pin(execute_branch_filters(&filters, &mut ctx, false));
             let mut task = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(future.as_mut().poll(&mut task).is_pending());
             assert!(
