@@ -54,7 +54,8 @@ pub(crate) fn record_tcp_connection_accepted(listener: SharedString) {
 ///
 /// The `reason` label captures the disconnect cause. Sessions that reached
 /// the forwarding phase report the `TcpCloseReason` they ended on
-/// (`completed`, `error`, `shutdown`, `session_timeout`, `max_duration`);
+/// (`completed`, `error`, `shutdown`, `session_timeout`, `idle_timeout`,
+/// `max_duration`);
 /// early closes report `sni_timeout`, `filter_rejection`, `connect_failure`
 /// or `peeked_write_error`.
 ///
@@ -213,11 +214,11 @@ mod tests {
     #[test]
     fn forwarding_phase_reasons_appear_in_scrape() {
         crate::http::pingora::metrics::install_prometheus_recorder();
-        for reason in ["error", "shutdown", "session_timeout", "max_duration"] {
+        for reason in ["error", "shutdown", "session_timeout", "idle_timeout", "max_duration"] {
             record_tcp_connection_duration(SharedString::const_str("reason-listener"), reason, 0.5);
         }
         let body = crate::http::pingora::metrics::render_prometheus().expect("recorder should render");
-        for reason in ["error", "shutdown", "session_timeout", "max_duration"] {
+        for reason in ["error", "shutdown", "session_timeout", "idle_timeout", "max_duration"] {
             let needle = format!("reason=\"{reason}\"");
             assert!(
                 body.contains(&needle),
@@ -234,6 +235,7 @@ mod tests {
             "error",
             "shutdown",
             "session_timeout",
+            "idle_timeout",
             "max_duration",
             "sni_timeout",
             "filter_rejection",

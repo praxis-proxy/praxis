@@ -8,9 +8,10 @@ L4. The upstream comes from one of two places:
 - **Filter-routed**: no upstream is configured, and TCP filters (e.g.
   `sni_router`, `tcp_load_balancer`) set it during `on_connect`.
 
-TCP listeners with the same `(upstream, cluster, timeout, max_duration)` tuple
-share one Pingora `Service`. Listeners in a group must use identical
-`filter_chains` and `max_connections`; a mismatch fails startup.
+TCP listeners with the same `(upstream, cluster, session_timeout,
+idle_timeout, max_duration)` tuple share one Pingora `Service`. Listeners in a
+group must use identical `filter_chains` and `max_connections`; a mismatch
+fails startup.
 
 ## Connection Lifecycle
 
@@ -88,14 +89,21 @@ Static-upstream mode skips the peek and the `ClientHello` flows through
 |-- TLS --|-- SNI peek --|-- filters --|-- connect --|-- forward --|
 |--------------------- max duration -----------------------------|
                                            |-- session timeout --|
+                                           |-- idle timeout -----|
 ```
 
 | Timeout | Value | Covers |
 | ------- | ----- | ------ |
 | SNI peek | 5 seconds, fixed | The `ClientHello` read, filter-routed mode only. On expiry the connection closes without running filters. It stops a slow-drip client from holding a connection and semaphore permit. |
 | Session (`tcp_session_timeout_ms`) | per listener | The `copy_bidirectional` phase. Active connections end at the deadline even with data in flight. |
+| Idle (`tcp_idle_timeout_ms`) | per listener, default 1 hour | The `copy_bidirectional` phase. Any byte read or written in either direction resets the clock. On expiry both write halves shut down with FIN rather than RST. |
 | Max duration (`tcp_max_duration_secs`) | per listener | Everything from admission: shared setup, forwarding, and Hyper's TLS handshake. |
 | Upstream connect | 10 seconds, fixed | DNS resolution and TCP connect, wrapped in `tokio::time::timeout`. |
+
+The session and idle timers start when forwarding starts. The earliest
+deadline wins. Setting `tcp_idle_timeout_ms` explicitly suppresses the
+five-minute session-timeout default, so an idle-only policy does not also
+get a hard five-minute cap.
 
 Pingora's pre-TLS callback starts the max-duration budget before its
 handshake, but Pingora fixes that handshake's own timeout at 60 seconds. A

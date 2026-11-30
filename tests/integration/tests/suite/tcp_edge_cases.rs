@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Integration tests for TCP proxy edge cases: session timeouts,
+//! Integration tests for TCP proxy edge cases: idle and session timeouts,
 //! maximum session duration, and connect-filter rejections.
 
 use std::{
@@ -89,6 +89,39 @@ fn tcp_session_timeout_closes_idle_session() {
         elapsed < Duration::from_secs(4),
         "the session timeout should close the connection promptly, took {elapsed:?}, buf={:?}",
         String::from_utf8_lossy(&buf)
+    );
+}
+
+#[test]
+fn tcp_idle_timeout_closes_idle_session() {
+    let backend_port = start_holding_backend();
+    let proxy_port = free_port();
+    let yaml = tcp_yaml(proxy_port, backend_port, "    tcp_idle_timeout_ms: 300", "");
+    let config = Config::from_yaml(&yaml).unwrap();
+    assert_eq!(
+        config.listeners[0].tcp_session_timeout_ms, None,
+        "an explicit idle timeout must suppress the session-timeout default"
+    );
+    let _proxy = start_full_proxy(&config);
+    wait_for_tcp(&format!("127.0.0.1:{proxy_port}"));
+
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("TCP connect failed");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+
+    // Enter forwarding, then go quiet. The idle clock, not the hard session
+    // deadline, must close the connection.
+    stream.write_all(b"idle-preamble").expect("TCP write failed");
+    let started = Instant::now();
+    let mut buf = Vec::new();
+    let read = stream.read_to_end(&mut buf);
+    let elapsed = started.elapsed();
+
+    assert!(read.is_ok(), "the proxy should close the connection cleanly: {read:?}");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the idle timeout should close the connection promptly, took {elapsed:?}"
     );
 }
 

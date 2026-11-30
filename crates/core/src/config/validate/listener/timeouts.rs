@@ -18,6 +18,9 @@ use crate::{
 /// Default TCP session timeout in milliseconds (5 minutes).
 const DEFAULT_TCP_SESSION_TIMEOUT_MS: u64 = 300_000;
 
+/// Default TCP idle timeout in milliseconds (1 hour).
+const DEFAULT_TCP_IDLE_TIMEOUT_MS: u64 = 3_600_000;
+
 /// Maximum allowed TCP max duration in seconds (24 hours).
 const MAX_TCP_DURATION_SECS: u64 = 86_400;
 
@@ -25,9 +28,26 @@ const MAX_TCP_DURATION_SECS: u64 = 86_400;
 // Timeout Defaults
 // -----------------------------------------------------------------------------
 
-/// Apply default TCP session timeout when not explicitly configured.
+/// Apply default TCP timeouts when not explicitly configured.
+///
+/// An explicit idle timeout suppresses the session-timeout default so the
+/// idle timer can govern a session that stays active past five minutes. A
+/// listener that sets neither keeps the historical five-minute session
+/// deadline.
 pub(super) fn apply_tcp_defaults(listener: &mut Listener) {
-    if listener.protocol == ProtocolKind::Tcp && listener.tcp_session_timeout_ms.is_none() {
+    if listener.protocol != ProtocolKind::Tcp {
+        return;
+    }
+    let idle_configured = listener.tcp_idle_timeout_ms.is_some();
+    if listener.tcp_idle_timeout_ms.is_none() {
+        debug!(
+            listener = %listener.name,
+            default_ms = DEFAULT_TCP_IDLE_TIMEOUT_MS,
+            "applying default TCP idle timeout"
+        );
+        listener.tcp_idle_timeout_ms = Some(DEFAULT_TCP_IDLE_TIMEOUT_MS);
+    }
+    if listener.tcp_session_timeout_ms.is_none() && !idle_configured {
         debug!(
             listener = %listener.name,
             default_ms = DEFAULT_TCP_SESSION_TIMEOUT_MS,
@@ -47,6 +67,7 @@ pub(super) fn validate_listener_timeouts(listener: &Listener) -> Result<(), Prox
 
     for (field, value) in [
         ("tcp_session_timeout_ms", listener.tcp_session_timeout_ms),
+        ("tcp_idle_timeout_ms", listener.tcp_idle_timeout_ms),
         ("downstream_read_timeout_ms", listener.downstream_read_timeout_ms),
         (
             "downstream_keepalive_timeout_ms",
@@ -125,7 +146,7 @@ filter_chains:
     }
 
     #[test]
-    fn reject_tcp_idle_timeout_exceeding_maximum() {
+    fn reject_tcp_session_timeout_exceeding_maximum() {
         let yaml = r#"
 listeners:
   - name: db
@@ -137,7 +158,41 @@ listeners:
         let err = Config::from_yaml(yaml).unwrap_err();
         assert!(
             err.to_string().contains("exceeds maximum"),
+            "should reject TCP session timeout > 1 hour, got: {err}"
+        );
+    }
+
+    #[test]
+    fn reject_tcp_idle_timeout_exceeding_maximum() {
+        let yaml = r#"
+listeners:
+  - name: db
+    address: "0.0.0.0:5432"
+    protocol: tcp
+    upstream: "10.0.0.1:5432"
+    tcp_idle_timeout_ms: 7200000
+"#;
+        let err = Config::from_yaml(yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum"),
             "should reject TCP idle timeout > 1 hour, got: {err}"
+        );
+    }
+
+    #[test]
+    fn reject_zero_tcp_idle_timeout() {
+        let yaml = r#"
+listeners:
+  - name: db
+    address: "0.0.0.0:5432"
+    protocol: tcp
+    upstream: "10.0.0.1:5432"
+    tcp_idle_timeout_ms: 0
+"#;
+        let err = Config::from_yaml(yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("tcp_idle_timeout_ms must be > 0"),
+            "a zero idle timeout would close every session at once: {err}"
         );
     }
 
@@ -209,7 +264,7 @@ filter_chains:
     }
 
     #[test]
-    fn tcp_listener_gets_default_idle_timeout() {
+    fn tcp_listener_gets_default_timeouts() {
         let yaml = r#"
 listeners:
   - name: db
@@ -221,7 +276,34 @@ listeners:
         assert_eq!(
             config.listeners[0].tcp_session_timeout_ms,
             Some(300_000),
-            "TCP listener should get default 5-minute idle timeout"
+            "TCP listener should get the historical 5-minute session deadline"
+        );
+        assert_eq!(
+            config.listeners[0].tcp_idle_timeout_ms,
+            Some(3_600_000),
+            "TCP listener should get a 1-hour idle timeout"
+        );
+    }
+
+    #[test]
+    fn explicit_idle_timeout_suppresses_session_default() {
+        let yaml = r#"
+listeners:
+  - name: db
+    address: "0.0.0.0:5432"
+    protocol: tcp
+    upstream: "10.0.0.1:5432"
+    tcp_idle_timeout_ms: 1800000
+"#;
+        let config = Config::from_yaml(yaml).unwrap();
+        assert_eq!(
+            config.listeners[0].tcp_idle_timeout_ms,
+            Some(1_800_000),
+            "explicit idle timeout is preserved"
+        );
+        assert_eq!(
+            config.listeners[0].tcp_session_timeout_ms, None,
+            "setting an idle timeout must not silently impose the 5-minute session deadline"
         );
     }
 
@@ -255,7 +337,7 @@ listeners:
     }
 
     #[test]
-    fn tcp_listener_preserves_explicit_idle_timeout() {
+    fn tcp_listener_preserves_explicit_session_timeout() {
         let yaml = r#"
 listeners:
   - name: db
@@ -268,7 +350,12 @@ listeners:
         assert_eq!(
             config.listeners[0].tcp_session_timeout_ms,
             Some(60000),
-            "explicit idle timeout should be preserved"
+            "explicit session timeout should be preserved"
+        );
+        assert_eq!(
+            config.listeners[0].tcp_idle_timeout_ms,
+            Some(3_600_000),
+            "the idle timeout default still applies"
         );
     }
 
@@ -308,7 +395,7 @@ listeners:
     }
 
     #[test]
-    fn accept_tcp_idle_timeout_at_maximum() {
+    fn accept_tcp_session_timeout_at_maximum() {
         let yaml = r#"
 listeners:
   - name: db
@@ -320,6 +407,24 @@ listeners:
         let config = Config::from_yaml(yaml).unwrap();
         assert_eq!(
             config.listeners[0].tcp_session_timeout_ms,
+            Some(3_600_000),
+            "TCP session timeout at maximum should be accepted"
+        );
+    }
+
+    #[test]
+    fn accept_tcp_idle_timeout_at_maximum() {
+        let yaml = r#"
+listeners:
+  - name: db
+    address: "0.0.0.0:5432"
+    protocol: tcp
+    upstream: "10.0.0.1:5432"
+    tcp_idle_timeout_ms: 3600000
+"#;
+        let config = Config::from_yaml(yaml).unwrap();
+        assert_eq!(
+            config.listeners[0].tcp_idle_timeout_ms,
             Some(3_600_000),
             "TCP idle timeout at maximum should be accepted"
         );

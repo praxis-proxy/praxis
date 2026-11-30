@@ -175,6 +175,7 @@ mod tests {
             job_queue: None,
             max_connections: None,
             tcp_max_duration_secs: None,
+            tcp_idle_timeout_ms: None,
             tcp_session_timeout_ms: None,
             tls: None,
             upstream: None,
