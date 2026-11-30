@@ -5519,17 +5519,22 @@ async fn sibling_local_response_does_not_inherit_the_previous_chains_bandwidth()
 
 #[cfg(feature = "bandwidth")]
 #[tokio::test]
-#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn subrequest_pace_refunds_when_the_deadline_cannot_cover() {
     use std::{
         sync::Arc,
         time::{Duration, Instant},
     };
 
-    // The reviewer's case: 8 KB at 1 KB/s is an eight-second reservation.
+    /// One-second burst and refill rate for the shared upload budget.
+    const RATE: u64 = 1_024;
+    /// Step deadline far shorter than the 7 s the upload needs after its burst.
+    const DEADLINE: Duration = Duration::from_millis(200);
+    /// Most upload bytes admitted by [`DEADLINE`]: the burst plus its refill.
+    const ADMITTED: usize = 1_229; // 1_024 + 1_024 * 0.2 s, rounded up
+
     let (addr, mut recorded) = spawn_recording_backend(http_ok(b"ok")).await;
     let registry = crate::FilterRegistry::with_builtins();
-    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, 1_024, 0, false)).unwrap();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, RATE, RATE, false)).unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let executor = buffered_executor(1_048_576);
     let request = crate::SubRequest {
@@ -5539,29 +5544,53 @@ async fn subrequest_pace_refunds_when_the_deadline_cannot_cover() {
         body: bytes::Bytes::from(vec![b'u'; 8192]),
     };
     let started = Instant::now();
-    let response = executor
-        .run(
-            &pipeline,
-            &request,
-            paced_extensions(),
-            started + Duration::from_millis(200),
-        )
-        .await
-        .expect("admission timeout is a local response");
-
-    let crate::CalloutResponse::Buffered(response) = response else {
-        panic!("local timeout is buffered");
-    };
-    assert_eq!(response.status, 504, "pacing timeout must be local");
-    assert_ne!(
-        next_recorded(&mut recorded).await.payload(),
-        request.body.as_ref(),
-        "the 8 KB upload must not be sent before its reservation"
+    let (timed_out, extensions) =
+        run_keeping_extensions(&executor, &pipeline, &request, paced_extensions(), started + DEADLINE).await;
+    assert_eq!(
+        timed_out.expect("admission timeout is a local response").status,
+        504,
+        "pacing timeout must be local"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the executor must not sleep out a reservation the deadline cannot cover"
     );
+    let sent = next_recorded(&mut recorded).await;
+    assert!(
+        sent.payload().len() <= ADMITTED,
+        "the backend received {} upload bytes, beyond the admitted prefix",
+        sent.payload().len()
+    );
+    assert!(
+        request.body.starts_with(sent.payload()),
+        "the backend received an upload prefix"
+    );
+
+    // A full burst on the same budget waits for the refill the sent prefix
+    // spent, but not for the refunded remainder.
+    let follow_up = crate::SubRequest {
+        method: http::Method::POST,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::from(vec![b'u'; 1_024]),
+    };
+    let resumed = Instant::now();
+    let (accepted, _) = run_keeping_extensions(
+        &executor,
+        &pipeline,
+        &follow_up,
+        extensions,
+        resumed + Duration::from_secs(3),
+    )
+    .await;
+    let waited = resumed.elapsed();
+    let accepted = accepted.expect("the unsent remainder must be refunded");
+    assert_eq!(accepted.status, 200);
+    assert!(
+        waited >= Duration::from_millis(500),
+        "bytes the transport accepted must stay charged, waited {waited:?}"
+    );
+    assert_eq!(next_recorded(&mut recorded).await.payload(), follow_up.body.as_ref());
 }
 
 mod adaptation_cancellation {
