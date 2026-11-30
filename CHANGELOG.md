@@ -125,6 +125,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking:** an HTTP cluster endpoint hostname is refused (502) when any
+  of its DNS answers is private or reserved, not only the address dialed, as
+  TCP upstreams and forward-proxy destinations already were. A fallback to
+  the next address could otherwise dial a private answer. A name that
+  returns a public IPv4 address alongside a private IPv6 one, which worked
+  before, now needs `trusted_private_endpoints` (RFC 1918 and unique-local
+  answers) or `insecure_options.allow_private_upstreams`. (#1599)
+
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
   dimension, so the new off-by-default `status_code` would have needed a
