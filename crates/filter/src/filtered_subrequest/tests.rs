@@ -5333,6 +5333,35 @@ fn paced_chain(addr: std::net::SocketAddr, rate: u64, burst: u64, streaming: boo
     )
 }
 
+/// Run a buffered chain and hand back its outcome with the caller's extensions.
+///
+/// Passing the extensions to the next run keeps the same per-connection budget.
+#[cfg(feature = "bandwidth")]
+async fn run_keeping_extensions(
+    executor: &crate::FilteredSubrequestExecutor,
+    pipeline: &std::sync::Arc<crate::FilterPipeline>,
+    request: &crate::SubRequest,
+    extensions: crate::RequestExtensions,
+    deadline: std::time::Instant,
+) -> (
+    Result<praxis_core::subrequest::SubResponse, crate::FilterError>,
+    crate::RequestExtensions,
+) {
+    let input = super::FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
+    match Box::pin(executor.execute(input)).await {
+        Ok(super::OpenedSubrequest { continuation, kind }) => {
+            let super::OpenedResponse::Complete(outcome) = kind else {
+                panic!("the chain is buffered")
+            };
+            (Ok(outcome.response), continuation.into_parent_extensions())
+        },
+        Err(error) => {
+            let (error, extensions) = error.into_parts();
+            (Err(error), extensions)
+        },
+    }
+}
+
 #[cfg(feature = "bandwidth")]
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
@@ -5468,25 +5497,24 @@ async fn sibling_local_response_does_not_inherit_the_previous_chains_bandwidth()
         headers: HeaderMap::new(),
         body: bytes::Bytes::new(),
     };
-    let mut extensions = paced_extensions();
-    for pipeline in [&limited, &unlimited] {
-        let input = super::FilteredSubrequestInput::callout(
-            pipeline,
-            &request,
-            Instant::now() + Duration::from_millis(200),
-            extensions,
-        );
-        let super::OpenedSubrequest { continuation, kind } = Box::pin(executor.execute(input))
-            .await
-            .map_err(|error| error.into_parts().0)
-            .expect("local sibling chain must complete");
-        extensions = continuation.into_parent_extensions();
-        let super::OpenedResponse::Complete(outcome) = kind else {
-            panic!("local response is buffered")
-        };
-        assert_eq!(outcome.response.status, http::StatusCode::OK);
-        assert_eq!(outcome.response.body, bytes::Bytes::from_static(b"ok"));
-    }
+    let deadline = || Instant::now() + Duration::from_millis(200);
+
+    let (first, extensions) =
+        run_keeping_extensions(&executor, &limited, &request, paced_extensions(), deadline()).await;
+    let first = first.expect("the burst covers the first response");
+    assert_eq!(first.status, http::StatusCode::OK);
+    assert_eq!(first.body, bytes::Bytes::from_static(b"ok"));
+    let (spent, extensions) = run_keeping_extensions(&executor, &limited, &request, extensions, deadline()).await;
+    let spent = spent.expect_err("the first response must spend the two-byte burst");
+    assert!(spent.to_string().contains("deadline exceeded"), "{spent}");
+    let (sibling, _) = run_keeping_extensions(&executor, &unlimited, &request, extensions, deadline()).await;
+    let sibling = sibling.expect("an unlimited sibling must not wait on the spent budget");
+    assert_eq!(
+        sibling.status,
+        http::StatusCode::OK,
+        "an unlimited sibling must not wait on the spent budget"
+    );
+    assert_eq!(sibling.body, bytes::Bytes::from_static(b"ok"));
 }
 
 #[cfg(feature = "bandwidth")]
