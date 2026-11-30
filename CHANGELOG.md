@@ -120,6 +120,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Body-limit `413` rejections now go through the shared error-response
+  formatting path. A filter that installed an `ErrorResponseFormatter`
+  shapes these rejections like every other proxy rejection, and the
+  default body is the RFC 9457 Problem Details document
+  (`application/problem+json`) instead of the previous
+  `{"error":"request body too large"}` JSON. Clients that parse the old
+  envelope must read `detail` instead of `error`.
+
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
   dimension, so the new off-by-default `status_code` would have needed a
