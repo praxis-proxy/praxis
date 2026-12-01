@@ -4,6 +4,7 @@
 //! Tests for pipeline construction, body capabilities, execution, and ordering warnings.
 
 mod activity_metrics;
+mod body_participation;
 
 use std::{
     collections::HashMap,

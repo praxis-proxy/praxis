@@ -154,7 +154,7 @@ pub(in crate::http) async fn execute(
     record_exported_trace_id(&ctx.request_span, &mut ctx.extensions);
 
     let caps = pipeline.body_capabilities();
-    ctx.request_body_mode = caps.request_body_mode;
+    ctx.request_body_mode = pipeline.request_body_mode_for(&request);
     ctx.response_body_mode = caps.response_body_mode;
 
     let span = ctx.request_span.clone();
@@ -165,7 +165,7 @@ pub(in crate::http) async fn execute(
         return Ok(true);
     }
 
-    if matches!(caps.request_body_mode, BodyMode::StreamBuffer { .. }) {
+    if matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. }) {
         tracing::debug!("pre-reading request body for StreamBuffer inspection");
         let span = ctx.request_span.clone();
         match super::stream_buffer::pre_read_body(pipeline, session, ctx, &request)

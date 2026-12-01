@@ -494,6 +494,33 @@ impl FilterPipeline {
         &self.body_capabilities
     }
 
+    /// Request delivery mode after excluding inapplicable pre-read body filters.
+    ///
+    /// Call before reading the body. Other filters, post-routing body phases,
+    /// listener transfer ceilings, and the buffering cap remain authoritative.
+    /// Static capabilities remain the conservative build-time inventory.
+    #[must_use]
+    pub fn request_body_mode_for(&self, request: &crate::Request) -> BodyMode {
+        if self.request_body_filter_indices.iter().all(|idx| {
+            self.filters.get(*idx).is_none_or(
+                |pf| !matches!(&pf.filter, AnyFilter::Http(filter) if !filter.request_body_applies(request)),
+            )
+        }) {
+            return self.body_capabilities.request_body_mode;
+        }
+        let caps = body::request_body_capabilities_for(&self.filters, request);
+        let mode = caps.request_body_mode;
+        let mode = self
+            .request_body_ceiling
+            .map_or(mode, |ceiling| clamp_body_mode(mode, ceiling, caps.needs_request_body));
+        match mode {
+            BodyMode::StreamBuffer { max_bytes } => BodyMode::StreamBuffer {
+                max_bytes: Some(max_bytes.unwrap_or(self.buffer_cap).min(self.buffer_cap)),
+            },
+            BodyMode::Stream | BodyMode::SizeLimit { .. } => mode,
+        }
+    }
+
     /// Reset request-body completion flags before replaying an upstream attempt.
     pub fn clear_request_body_done(&self, body_done_indices: &mut [bool]) {
         for &idx in &self.request_body_filter_indices {

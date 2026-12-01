@@ -333,6 +333,7 @@ pub(super) async fn handle(
         return Ok(true);
     };
     prepare_context(pipeline, session, ctx);
+    ctx.request_body_mode = pipeline.request_body_mode_for(&request);
     let span = ctx.request_span.clone();
     serve_connect(forward_proxy, pipeline, session, ctx, request, parsed)
         .instrument(span)
@@ -454,7 +455,7 @@ async fn pre_read_empty_body(
     request: &mut Request,
     ctx: &mut PingoraRequestCtx,
 ) -> Result<(), Rejection> {
-    let Some(mut pass) = PreReadPass::new(pipeline) else {
+    let Some(mut pass) = PreReadPass::new(pipeline, pipeline.request_body_mode_for(request)) else {
         return Ok(());
     };
     match Box::pin(pass.feed(pipeline, ctx, request, None)).await {

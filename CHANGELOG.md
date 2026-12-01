@@ -24,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   common binding and reads streamed delivery responses to completion. Changes
   to policy files referenced by an outbound chain at startup trigger reloads.
 
+- Filter authors can exclude unsupported requests from pre-read body processing
+  with `HttpFilter::request_body_applies`. Excluded filters neither require
+  buffering nor receive body hooks; other filters and body limits still apply.
+
 - Filters in outbound HTTP chains can observe request completion. The hook
   runs once per callout, including when the caller drops a streaming response.
 

@@ -80,6 +80,26 @@ pub(super) fn compute_body_capabilities(filters: &[PipelineFilter]) -> BodyCapab
     caps
 }
 
+/// Merge the request's participating pre-read filters and all post-routing phases.
+pub(super) fn request_body_capabilities_for(filters: &[PipelineFilter], request: &crate::Request) -> BodyCapabilities {
+    let mut caps = BodyCapabilities::default();
+    for pf in filters {
+        let AnyFilter::Http(filter) = &pf.filter else { continue };
+        match effective_request_body_phase(pf) {
+            RequestBodyPhase::PreRead if filter.request_body_applies(request) => {
+                accumulate_request_body(&mut caps, filter.as_ref());
+            },
+            RequestBodyPhase::BoundUpstream => {
+                #[cfg(feature = "bound-upstream-request-body")]
+                accumulate_bound_upstream_request_body(&mut caps, filter.as_ref());
+            },
+            RequestBodyPhase::PreRead | RequestBodyPhase::None => {},
+        }
+        accumulate_selected_upstream_request_body(&mut caps, filter.as_ref());
+    }
+    caps
+}
+
 /// Precompute the pipeline indices of filters that declared body access.
 ///
 /// The body-chunk loops run once per chunk; walking only these indices

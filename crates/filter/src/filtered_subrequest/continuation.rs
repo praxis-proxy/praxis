@@ -198,7 +198,7 @@ impl FilteredSubrequestContinuation {
             pre_read_mutations: Vec::new(),
             request: &self.request_snapshot,
             request_body_bytes: completion.map_or(0, |snapshot| snapshot.request_body_bytes),
-            request_body_mode: self.pipeline.body_capabilities().request_body_mode,
+            request_body_mode: self.pipeline.request_body_mode_for(&self.request_snapshot),
             request_headers_to_remove: Vec::new(),
             request_headers_to_set: Vec::new(),
             request_header_mutations: Vec::new(),

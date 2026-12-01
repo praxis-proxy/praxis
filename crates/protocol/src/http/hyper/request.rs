@@ -133,13 +133,15 @@ fn capture_client(flight: &mut Flight, connection: &ConnectionFacts, parts: Part
     record_exported_trace_id(&flight.ctx.request_span, &mut flight.ctx.extensions);
 
     let caps = flight.pipeline.body_capabilities();
-    flight.ctx.request_body_mode = caps.request_body_mode;
+
     flight.ctx.response_body_mode = caps.response_body_mode;
-    Request {
+    let request = Request {
         method: parts.method,
         uri: parts.uri,
         headers: parts.headers,
-    }
+    };
+    flight.ctx.request_body_mode = flight.pipeline.request_body_mode_for(&request);
+    request
 }
 
 /// Prepare the request head and reject an oversized declared input body.
@@ -147,10 +149,13 @@ async fn head_phase(flight: &mut Flight, request: &mut Request) -> Result<(), Re
     if flight.pipeline.has_request_head_phase() {
         run_head_phase(flight, request).await?;
     }
-    let rejection = flight
-        .ctx
-        .request_span
-        .in_scope(|| crate::http::body_limit::declared_body_rejection(&request.headers, &flight.pipeline));
+    let rejection = flight.ctx.request_span.in_scope(|| {
+        crate::http::body_limit::declared_body_rejection(
+            &request.headers,
+            &flight.pipeline,
+            flight.ctx.request_body_mode,
+        )
+    });
     if let Some(rejection) = rejection {
         flight.ctx.stamp_error_type(metrics::ERROR_TYPE_FILTER_REJECT);
         return Err(refuse(flight, request, rejection));
@@ -218,7 +223,7 @@ async fn read_body(
     request: &Request,
     body: &mut DownstreamBody,
 ) -> Result<PreReadMutations, PreReadEnd> {
-    let Some(mut pass) = PreReadPass::new(&flight.pipeline) else {
+    let Some(mut pass) = PreReadPass::new(&flight.pipeline, flight.ctx.request_body_mode) else {
         return Ok(PreReadMutations { mutations: Vec::new() });
     };
     loop {

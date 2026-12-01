@@ -1060,14 +1060,14 @@ impl FilteredSubrequestExecutor {
             tokio::time::timeout_at(step_deadline.into(), async {
             let mut request_body = Some(current_request.body.clone());
             if body_exceeds_limit(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 request_body.as_ref().map_or(0, Bytes::len),
             ) {
                 return Ok(RawResponse::Rejected(Rejection::status(413)));
             }
 
             let pre_read_body = matches!(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 crate::BodyMode::StreamBuffer { .. }
             );
 

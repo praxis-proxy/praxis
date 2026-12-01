@@ -587,6 +587,21 @@ pub trait HttpFilter: Send + Sync {
         BodyMode::Stream
     }
 
+    /// Whether this request participates in the pre-read request-body hook.
+    ///
+    /// Returning `false` excludes this filter's pre-read buffering requirement
+    /// and skips `on_request_body`, even when another filter buffers the body.
+    /// Request/response hooks and post-routing body phases are unaffected.
+    /// The default preserves existing pipeline-wide body participation.
+    ///
+    /// Overrides must be deterministic, depend only on the original method/URI,
+    /// and enable [`needs_request_context`](Self::needs_request_context). Core
+    /// evaluates this before pre-reading and again when dispatching body hooks;
+    /// promoted headers and filter state must not influence the result.
+    fn request_body_applies(&self, _request: &crate::Request) -> bool {
+        true
+    }
+
     /// Declares the delivery mode for response body chunks.
     ///
     /// [`BodyMode::Stream`] (the default) delivers chunks as they

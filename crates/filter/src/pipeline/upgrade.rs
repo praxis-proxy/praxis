@@ -99,13 +99,17 @@ pub(super) fn select_filter_requirements(
         return incompatible_upgrade_rejection(&ctx.extensions);
     };
     let (request_body_access, request_body_phase) = super::body::effective_request_body_requirement(pf);
-    record_if_required(
-        &mut ctx.extensions,
-        pf.filter_id,
-        filter.name(),
-        request_body_phase,
-        request_body_access,
-    );
+    if super::body::effective_request_body_phase(pf) != super::body::RequestBodyPhase::PreRead
+        || filter.request_body_applies(ctx.request)
+    {
+        record_if_required(
+            &mut ctx.extensions,
+            pf.filter_id,
+            filter.name(),
+            request_body_phase,
+            request_body_access,
+        );
+    }
     select_response_requirement(ctx, pf, filter.as_ref());
     incompatible_upgrade_rejection(&ctx.extensions)
 }

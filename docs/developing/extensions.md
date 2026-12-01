@@ -6,6 +6,30 @@ context access, and short-circuit behavior. For a first filter, follow the
 filter crate. The [filter system documentation](../filters/README.md) is the
 API reference.
 
+## Request-specific body processing
+
+A filter that buffers only selected endpoints can override
+`HttpFilter::request_body_applies` and enable `needs_request_context`.
+Base the predicate only on the original request method and URI. Returning
+`false` removes the filter's pre-read buffering requirement and skips its
+`on_request_body` hook, including when another filter buffers the body.
+Header hooks, response processing, and post-routing body phases still run.
+Other filters' requirements and configured transfer/buffer limits still apply.
+Protocol adapters must use `FilterPipeline::request_body_mode_for` before
+reading a request body; `body_capabilities` is the static inventory.
+
+For example, inside a custom filter's `HttpFilter` implementation:
+
+```rust,ignore
+fn request_body_applies(&self, request: &praxis_filter::Request) -> bool {
+    request.method == http::Method::POST && request.uri.path() == "/inspect"
+}
+
+fn needs_request_context(&self) -> bool {
+    true
+}
+```
+
 ## Auto-Discovery (Recommended)
 
 An external filter crate registers itself at build time. Praxis needs a

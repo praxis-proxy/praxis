@@ -244,7 +244,7 @@ pub(super) fn build_sub_filter_context<'a>(
         pre_read_mutations: Vec::new(),
         request,
         request_body_bytes: 0,
-        request_body_mode: pipeline.body_capabilities().request_body_mode,
+        request_body_mode: pipeline.request_body_mode_for(request),
         request_headers_to_remove: Vec::new(),
         request_headers_to_set: Vec::new(),
         request_header_mutations: Vec::new(),

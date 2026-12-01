@@ -142,7 +142,7 @@ pub(super) async fn pre_read_body(
     ctx: &mut PingoraRequestCtx,
     request: &Request,
 ) -> Result<PreReadMutations, PreReadError> {
-    let Some(mut pass) = PreReadPass::new(pipeline) else {
+    let Some(mut pass) = PreReadPass::new(pipeline, ctx.request_body_mode) else {
         return Ok(PreReadMutations { mutations: Vec::new() });
     };
 
@@ -198,8 +198,8 @@ pub(in crate::http) struct PreReadPass {
 impl PreReadPass {
     /// Start a pre-read when the pipeline buffers request bodies in
     /// `StreamBuffer` mode; `None` otherwise.
-    pub(in crate::http) fn new(pipeline: &FilterPipeline) -> Option<Self> {
-        let BodyMode::StreamBuffer { max_bytes } = pipeline.body_capabilities().request_body_mode else {
+    pub(in crate::http) fn new(pipeline: &FilterPipeline, mode: BodyMode) -> Option<Self> {
+        let BodyMode::StreamBuffer { max_bytes } = mode else {
             return None;
         };
         let max_bytes = max_bytes
@@ -521,7 +521,8 @@ mod tests {
     async fn pre_read_overflow_returns_json_413_and_accounts_for_rejected_chunk()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let pipeline = limited_pipeline()?;
-        let mut pass = PreReadPass::new(&pipeline).ok_or("expected StreamBuffer pre-read")?;
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode)
+            .ok_or("expected StreamBuffer pre-read")?;
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
 
@@ -579,7 +580,7 @@ mod tests {
                     serde_yaml::from_str("- filter: release_test\n- filter: rewrite_test\n").unwrap();
                 let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
                 pipeline.apply_body_limits(Some(8), None, false).unwrap();
-                let mut pass = PreReadPass::new(&pipeline).unwrap();
+                let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode).unwrap();
                 let mut ctx = PingoraRequestCtx::default();
                 let request = post_request();
                 let bytes: Vec<_> = (0..size).map(|index| b'a' + u8::try_from(index).unwrap()).collect();
@@ -733,7 +734,7 @@ mod tests {
             .unwrap();
         let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str("- filter: pending_test").unwrap();
         let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
-        let mut pass = PreReadPass::new(&pipeline).unwrap();
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode).unwrap();
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
         let owner: Arc<[u8]> = vec![b'x'; 4].into();
@@ -822,7 +823,7 @@ mod tests {
             2,
             "test and installed filter own the backing"
         );
-        let mut pass = PreReadPass::new(&pipeline).unwrap();
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode).unwrap();
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
         assert!(matches!(
@@ -885,7 +886,8 @@ mod tests {
     async fn pre_read_overflow_logs_warning_with_limit_and_attempted_size()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let pipeline = limited_pipeline()?;
-        let mut pass = PreReadPass::new(&pipeline).ok_or("expected StreamBuffer pre-read")?;
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode)
+            .ok_or("expected StreamBuffer pre-read")?;
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
         let output = tempfile::NamedTempFile::new()?;
