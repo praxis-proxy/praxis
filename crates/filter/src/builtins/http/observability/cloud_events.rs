@@ -142,10 +142,10 @@ pub struct CloudEventsFilter {
 struct CloudEventsFilterConfig {
     /// Choose `response_complete` for a final bodyless response or response-body
     /// end-of-stream, and `request_complete` for terminal success, aborts, or
-    /// early failures. `request_complete` is supported only in listener
-    /// pipelines. Response conditions use the final response at this filter's
-    /// position; if unavailable, header-dependent conditions skip publication
-    /// and status-only conditions require a known written status. For
+    /// early failures. `request_complete` is supported in listener pipelines
+    /// and outbound callouts. Iterative router steps do not support it.
+    /// Response conditions use the final response at this filter's position; if unavailable, header-dependent
+    /// conditions skip publication and status-only conditions require a known written status. For
     /// `request_complete`, `response.status` is unavailable when no status was
     /// written; a required mapping then suppresses the event.
     on: CloudEventsPhase,

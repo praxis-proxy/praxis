@@ -31,6 +31,10 @@ const MIB: u64 = 1_048_576;
 /// Deadline for an individual socket or backend receipt.
 const WAIT: Duration = Duration::from_secs(30);
 
+/// Bound allocator arena reservations independently of the runner's CPU count.
+pub(super) const LIMITED_ALLOCATOR_ENV: &[(&str, &str)] =
+    &[("_RJEM_MALLOC_CONF", "narenas:2"), ("MALLOC_ARENA_MAX", "2")];
+
 /// Prevent resource tests in this binary from perturbing each other's samples.
 static RESOURCE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1710,7 +1714,7 @@ fn proc_status_bytes(pid: u32, field: &str) -> u64 {
 /// Glibc's CPU-dependent arena reservations can otherwise consume the startup
 /// headroom without representing payload allocations, especially under coverage.
 pub(super) fn metadata_proxy(yaml: &str, addr: &str) -> PraxisProcess {
-    PraxisProcess::spawn_with_ulimit_and_env(yaml, addr, Some("-S -v 983040"), &[("MALLOC_ARENA_MAX", "2")])
+    PraxisProcess::spawn_with_ulimit_and_env(yaml, addr, Some("-S -v 983040"), LIMITED_ALLOCATOR_ENV)
 }
 
 /// Confirm the child actually has the requested address-space limit and
