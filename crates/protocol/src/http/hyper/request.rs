@@ -148,14 +148,7 @@ async fn head_phase(flight: &mut Flight, request: &mut Request) -> Result<(), Re
         run_head_phase(flight, request).await?;
     }
     let rejection = flight.ctx.request_span.in_scope(|| {
-        crate::http::body_limit::declared_body_rejection(
-            &request.headers,
-            &flight.pipeline,
-            flight
-                .ctx
-                .extensions
-                .get::<praxis_filter::ErrorResponseFormatterHandle>(),
-        )
+        crate::http::body_limit::declared_body_rejection(&request.headers, &flight.pipeline, &flight.ctx.extensions)
     });
     if let Some(rejection) = rejection {
         flight.ctx.stamp_error_type(metrics::ERROR_TYPE_FILTER_REJECT);

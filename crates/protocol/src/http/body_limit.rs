@@ -5,7 +5,7 @@
 
 use praxis_filter::{BodyMode, ErrorResponseFormatterHandle, FilterPipeline, FormattedErrorResponse, Rejection};
 
-use crate::http::pingora::handler::fail_to_proxy::{ProxyError, format_error_response};
+use crate::http::proxy_error::{ProxyError, format_error_response};
 
 /// The stage that refused a request body.
 #[derive(Clone, Copy, Debug)]
@@ -31,13 +31,14 @@ pub(in crate::http) enum BodyLimitPhase {
 ///
 /// `attempted` is the rejected size, including the overflowing chunk. For
 /// declared-length admission it is the advertised size; no body was read.
-/// `formatter`, when a filter installed one, shapes the denial; without one
-/// the rejection carries the default RFC 9457 Problem Details body.
+/// An [`ErrorResponseFormatterHandle`] in `extensions` shapes the denial;
+/// without one the rejection carries the default RFC 9457 Problem Details
+/// body.
 pub(in crate::http) fn body_limit_rejection(
     limit: usize,
     attempted: u64,
     phase: BodyLimitPhase,
-    formatter: Option<&ErrorResponseFormatterHandle>,
+    extensions: &praxis_filter::RequestExtensions,
 ) -> Rejection {
     let bytes_seen = if matches!(phase, BodyLimitPhase::DeclaredLength) {
         0
@@ -57,7 +58,8 @@ pub(in crate::http) fn body_limit_rejection(
         message: "Request body too large",
         status: 413,
     };
-    let FormattedErrorResponse { body, content_type } = format_error_response(&err, formatter);
+    let FormattedErrorResponse { body, content_type } =
+        format_error_response(&err, extensions.get::<ErrorResponseFormatterHandle>());
     let content_type = content_type.to_str().unwrap_or("application/problem+json");
     Rejection::status(413)
         .with_header("content-type", content_type)
@@ -69,12 +71,12 @@ pub(in crate::http) fn body_limit_rejection(
 /// Chunked requests are checked as they arrive. An unbounded streaming
 /// pipeline has no declared-length admission ceiling.
 /// Backends validate that duplicate lengths agree, so the first
-/// comma-separated value is the effective length. `formatter` shapes the
-/// rejection when a filter installed one during the request-head phase.
+/// comma-separated value is the effective length. An
+/// [`ErrorResponseFormatterHandle`] in `extensions` shapes the rejection.
 pub(in crate::http) fn declared_body_rejection(
     headers: &http::HeaderMap,
     pipeline: &FilterPipeline,
-    formatter: Option<&ErrorResponseFormatterHandle>,
+    extensions: &praxis_filter::RequestExtensions,
 ) -> Option<Rejection> {
     if headers.contains_key(http::header::TRANSFER_ENCODING) {
         return None;
@@ -90,7 +92,7 @@ pub(in crate::http) fn declared_body_rejection(
         .parse::<u64>()
         .ok()?;
     (length > u64::try_from(limit).unwrap_or(u64::MAX))
-        .then(|| body_limit_rejection(limit, length, BodyLimitPhase::DeclaredLength, formatter))
+        .then(|| body_limit_rejection(limit, length, BodyLimitPhase::DeclaredLength, extensions))
 }
 
 /// Resolve the baseline input limit without imposing buffering on streams.
@@ -129,7 +131,8 @@ mod tests {
             ] {
                 headers.insert(http::header::CONTENT_LENGTH, value.parse()?);
                 assert_eq!(
-                    declared_body_rejection(&headers, &pipeline, None).map(|rejection| rejection.status),
+                    declared_body_rejection(&headers, &pipeline, &praxis_filter::RequestExtensions::new())
+                        .map(|rejection| rejection.status),
                     (size > 10).then_some(413),
                     "only lengths above the limit must be rejected: {value:?}"
                 );
@@ -146,12 +149,13 @@ mod tests {
             let pipeline = buffered_pipeline(buffer, listener)?;
             headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("11"));
             assert_eq!(
-                declared_body_rejection(&headers, &pipeline, None).map(|rejection| rejection.status),
+                declared_body_rejection(&headers, &pipeline, &praxis_filter::RequestExtensions::new())
+                    .map(|rejection| rejection.status),
                 Some(413)
             );
 
             headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("10"));
-            assert!(declared_body_rejection(&headers, &pipeline, None).is_none());
+            assert!(declared_body_rejection(&headers, &pipeline, &praxis_filter::RequestExtensions::new()).is_none());
         }
         Ok(())
     }
@@ -161,20 +165,24 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("11"));
-        assert!(declared_body_rejection(&headers, &pipeline(None)?, None).is_none());
+        assert!(
+            declared_body_rejection(&headers, &pipeline(None)?, &praxis_filter::RequestExtensions::new()).is_none()
+        );
 
         headers.insert(
             http::header::TRANSFER_ENCODING,
             http::HeaderValue::from_static("chunked"),
         );
-        assert!(declared_body_rejection(&headers, &pipeline(Some(10))?, None).is_none());
+        assert!(
+            declared_body_rejection(&headers, &pipeline(Some(10))?, &praxis_filter::RequestExtensions::new()).is_none()
+        );
         Ok(())
     }
 
     #[test]
     fn shared_body_limit_rejections_have_a_problem_details_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     {
-        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, None);
+        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &praxis_filter::RequestExtensions::new());
         let body = rejection.body.as_deref().ok_or("expected a rejection body")?;
         let json: serde_json::Value = serde_json::from_slice(body)?;
 
@@ -197,8 +205,9 @@ mod tests {
 
     #[test]
     fn body_limit_rejection_uses_the_installed_formatter() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let handle = ErrorResponseFormatterHandle::new(TagFormatter);
-        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, Some(&handle));
+        let mut extensions = praxis_filter::RequestExtensions::new();
+        extensions.insert(ErrorResponseFormatterHandle::new(TagFormatter));
+        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &extensions);
 
         assert_eq!(rejection.status, 413);
         let body = rejection.body.as_deref().ok_or("expected a formatted rejection body")?;

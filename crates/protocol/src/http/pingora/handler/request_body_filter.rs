@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use praxis_filter::{BodyMode, ErrorResponseFormatterHandle, FilterAction, FilterPipeline, Rejection};
+use praxis_filter::{BodyMode, FilterAction, FilterPipeline, Rejection};
 use tracing::error;
 
 use super::{
@@ -179,12 +179,7 @@ pub(in crate::http) async fn run_request_body(
         ctx.request_body_bytes = attempted;
         return Err(RequestBodyHalt::refused(
             "request body exceeds global body limit",
-            body_limit_rejection(
-                limit,
-                attempted,
-                BodyLimitPhase::Global,
-                ctx.extensions.get::<ErrorResponseFormatterHandle>(),
-            ),
+            body_limit_rejection(limit, attempted, BodyLimitPhase::Global, &ctx.extensions),
         ));
     }
 
@@ -202,7 +197,7 @@ pub(in crate::http) async fn run_request_body(
                         max_bytes,
                         ctx.request_body_bytes,
                         BodyLimitPhase::SizeLimit,
-                        ctx.extensions.get::<ErrorResponseFormatterHandle>(),
+                        &ctx.extensions,
                     ),
                 ));
             }
@@ -219,7 +214,7 @@ pub(in crate::http) async fn run_request_body(
                         max_bytes.unwrap_or(praxis_core::config::DEFAULT_MAX_BUFFER_BYTES),
                         attempted,
                         BodyLimitPhase::StreamBuffer,
-                        ctx.extensions.get::<ErrorResponseFormatterHandle>(),
+                        &ctx.extensions,
                     ),
                 ));
             }

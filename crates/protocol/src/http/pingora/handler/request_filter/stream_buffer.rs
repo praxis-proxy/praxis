@@ -248,7 +248,7 @@ impl PreReadPass {
                 overflow.limit,
                 u64::try_from(overflow.attempted).unwrap_or(u64::MAX),
                 BodyLimitPhase::PreRead,
-                ctx.extensions.get::<praxis_filter::ErrorResponseFormatterHandle>(),
+                &ctx.extensions,
             )));
         }
 
