@@ -60,6 +60,8 @@ pub(crate) struct FilteredSubrequestContinuation {
     pub(super) pipeline: Arc<FilterPipeline>,
     /// Snapshot of the request for filter context reconstruction.
     pub(super) request_snapshot: crate::Request,
+    /// Request body mode selected once for the retained pipeline and snapshot.
+    pub(super) request_body_mode: crate::body::BodyMode,
     /// Snapshot of the response headers for filter context reconstruction.
     pub(super) response_snapshot: crate::Response,
     /// Request extensions that persist across body chunks.
@@ -122,9 +124,11 @@ impl FilteredSubrequestContinuation {
         completed: bool,
         step_deadline: std::time::Instant,
     ) -> Self {
+        let request_body_mode = pipeline.request_body_mode_for(&request_snapshot);
         Self {
             pipeline,
             request_snapshot,
+            request_body_mode,
             response_snapshot,
             #[cfg(feature = "chain-binding")]
             outbound_depth: ctx.extensions.outbound.depth,
@@ -198,7 +202,7 @@ impl FilteredSubrequestContinuation {
             pre_read_mutations: Vec::new(),
             request: &self.request_snapshot,
             request_body_bytes: completion.map_or(0, |snapshot| snapshot.request_body_bytes),
-            request_body_mode: self.pipeline.request_body_mode_for(&self.request_snapshot),
+            request_body_mode: self.request_body_mode,
             request_headers_to_remove: Vec::new(),
             request_headers_to_set: Vec::new(),
             request_header_mutations: Vec::new(),

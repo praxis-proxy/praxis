@@ -5,14 +5,12 @@
 
 use super::*;
 use crate::{
-    BodyRequirement, Request,
+    BodyRequirement,
     test_utils::{make_filter_context, make_request},
 };
 
-/// Buffered reader with optional endpoint scoping and an invocation counter.
+/// Buffered reader with an invocation counter.
 struct ScopedBuffer {
-    /// Whether only the inspection endpoint participates.
-    scoped: bool,
     /// Number of body-hook invocations across requests.
     calls: Arc<AtomicUsize>,
 }
@@ -35,10 +33,6 @@ impl HttpFilter for ScopedBuffer {
         BodyMode::StreamBuffer { max_bytes: Some(128) }
     }
 
-    fn request_body_applies(&self, request: &Request) -> bool {
-        !self.scoped || (request.method == Method::POST && request.uri.path() == "/inspect")
-    }
-
     fn needs_request_context(&self) -> bool {
         true
     }
@@ -57,7 +51,7 @@ impl HttpFilter for ScopedBuffer {
 #[test]
 fn request_body_participation_preserves_transfer_and_buffer_limits() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut pipeline = make_pipeline(vec![Box::new(ScopedBuffer { scoped: true, calls })]);
+    let mut pipeline = make_pipeline_with_conditions(vec![(Box::new(ScopedBuffer { calls }), inspection_conditions())]);
     pipeline.apply_body_limits(Some(64), None, false).unwrap();
     for (method, path, expected) in [
         (
@@ -79,10 +73,12 @@ fn request_body_participation_preserves_transfer_and_buffer_limits() {
 
 #[tokio::test]
 async fn request_body_participation_does_not_block_unrelated_opaque_upgrades() {
-    let pipeline = make_pipeline(vec![Box::new(ScopedBuffer {
-        scoped: true,
-        calls: Arc::new(AtomicUsize::new(0)),
-    })]);
+    let pipeline = make_pipeline_with_conditions(vec![(
+        Box::new(ScopedBuffer {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        inspection_conditions(),
+    )]);
     for (path, blocked) in [("/other", false), ("/inspect", true)] {
         let request = make_request(Method::POST, path);
         let mut ctx = make_filter_context(&request);
@@ -96,15 +92,19 @@ async fn request_body_participation_does_not_block_unrelated_opaque_upgrades() {
 async fn request_body_participation_skips_hooks_even_when_another_filter_buffers() {
     let scoped = Arc::new(AtomicUsize::new(0));
     let unscoped = Arc::new(AtomicUsize::new(0));
-    let pipeline = make_pipeline(vec![
-        Box::new(ScopedBuffer {
-            scoped: true,
-            calls: Arc::clone(&scoped),
-        }),
-        Box::new(ScopedBuffer {
-            scoped: false,
-            calls: Arc::clone(&unscoped),
-        }),
+    let pipeline = make_pipeline_with_conditions(vec![
+        (
+            Box::new(ScopedBuffer {
+                calls: Arc::clone(&scoped),
+            }),
+            inspection_conditions(),
+        ),
+        (
+            Box::new(ScopedBuffer {
+                calls: Arc::clone(&unscoped),
+            }),
+            vec![],
+        ),
     ]);
     let request = make_request(Method::POST, "/other");
     assert_eq!(
@@ -121,4 +121,31 @@ async fn request_body_participation_skips_hooks_even_when_another_filter_buffers
     assert_eq!(scoped.load(Ordering::SeqCst), 0);
     assert_eq!(unscoped.load(Ordering::SeqCst), 1);
     assert_eq!(body.as_deref(), Some(b"unmodified".as_slice()));
+}
+
+/// Existing operator conditions shared by the endpoint-scoped tests.
+fn inspection_conditions() -> Vec<praxis_core::config::Condition> {
+    serde_yaml::from_str("- when:\n    methods: [POST]\n    path: /inspect").unwrap()
+}
+
+#[test]
+fn request_body_participation_keeps_static_adapter_inventory_conservative() {
+    let pipeline = make_pipeline_with_conditions(vec![(
+        Box::new(ScopedBuffer {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        inspection_conditions(),
+    )]);
+    assert_eq!(
+        pipeline.body_capabilities().request_body_mode,
+        BodyMode::StreamBuffer { max_bytes: Some(128) }
+    );
+    assert_eq!(
+        pipeline.request_body_mode_for(&make_request(Method::GET, "/other")),
+        BodyMode::Stream
+    );
+    assert_eq!(
+        pipeline.request_body_mode_for(&make_request(Method::POST, "/inspect")),
+        BodyMode::StreamBuffer { max_bytes: Some(128) }
+    );
 }

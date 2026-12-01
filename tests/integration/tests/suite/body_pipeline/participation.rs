@@ -4,15 +4,15 @@
 //! Partial uploads prove pre-read participation before the client sends EOF.
 
 use std::{
-    io::{BufRead as _, Read as _, Write as _},
-    net::{TcpListener, TcpStream},
+    io::{Read as _, Write as _},
+    net::TcpStream,
     sync::{Arc, mpsc},
     time::Duration,
 };
 
 use super::{
-    BodyAccess, BodyMode, BufReader, Bytes, Config, FilterAction, FilterError, FilterFactory, FilterRegistry,
-    HttpFilter, HttpFilterContext, parse_status, start_proxy_with_registry,
+    BodyAccess, BodyMode, Bytes, Config, FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter,
+    HttpFilterContext, parse_status, start_proxy_with_registry,
 };
 
 /// Complete-body rewrite limited to the inspection endpoint.
@@ -34,10 +34,6 @@ impl HttpFilter for ScopedUppercase {
 
     fn request_body_mode(&self) -> BodyMode {
         BodyMode::StreamBuffer { max_bytes: Some(128) }
-    }
-
-    fn request_body_applies(&self, request: &praxis_filter::Request) -> bool {
-        request.method == http::Method::POST && request.uri.path() == "/inspect"
     }
 
     fn needs_request_context(&self) -> bool {
@@ -80,30 +76,9 @@ fn request_body_participation_buffers_matching_request_before_routing()
 /// Hold the upload tail until upstream receipt proves streaming or buffering.
 fn split_upload(path: &str, expected: &[u8], bypass: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let proxy_port = praxis_test_utils::free_port();
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let backend = listener.local_addr()?;
-    let (tx, rx) = mpsc::channel();
-    let worker = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let (mut socket, _) = listener.accept()?;
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut reader = BufReader::new(&mut socket);
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let mut prefix = [0; 3];
-        reader.read_exact(&mut prefix)?;
-        tx.send(prefix).map_err(std::io::Error::other)?;
-        let mut tail = [0; 3];
-        reader.read_exact(&mut tail)?;
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
-        Ok([prefix, tail].concat())
-    });
+    let spec = praxis_test_utils::PayloadSpec::padded(6, expected, b"", b' ').ok_or("invalid payload")?;
+    let backend = praxis_test_utils::start_counting_backend(spec, "upload", 128);
+    let endpoint = format!("127.0.0.1:{}", backend.port);
     let config = Config::from_yaml(&format!(
         r#"
 listeners:
@@ -114,6 +89,10 @@ filter_chains:
   - name: incoming
     filters:
       - filter: scoped_uppercase
+        conditions:
+          - when:
+              methods: [POST]
+              path: /inspect
       - filter: router
         routes:
           - path_prefix: "{path}"
@@ -121,7 +100,7 @@ filter_chains:
       - filter: load_balancer
         clusters:
           - name: backend
-            endpoints: ["{backend}"]
+            endpoints: ["{endpoint}"]
 insecure_options:
   allow_private_endpoints: true
 "#
@@ -139,15 +118,11 @@ insecure_options:
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc"
     )?;
     if bypass {
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5))?,
-            *b"abc",
-            "upstream must receive the prefix before the tail exists"
-        );
+        backend.first_byte.recv_timeout(Duration::from_secs(5))?;
     } else {
         assert!(
             matches!(
-                rx.recv_timeout(Duration::from_millis(150)),
+                backend.first_byte.recv_timeout(Duration::from_millis(150)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ),
             "matching requests must not reach upstream before the tail is sent"
@@ -157,10 +132,10 @@ insecure_options:
     let mut response = String::new();
     client.read_to_string(&mut response)?;
     assert_eq!(parse_status(&response), 200, "{response}");
-    assert_eq!(
-        worker.join().map_err(|_panic| "backend worker panicked")??,
-        expected,
-        "upstream must receive the expected complete body"
-    );
+    let receipt = backend.receipt.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(receipt.bytes, 6, "upstream must receive the complete body");
+    assert_eq!(receipt.verified_bytes, 6, "upstream must receive the expected bytes");
+    assert_eq!(receipt.abort, None, "request framing must complete");
+    backend.join();
     Ok(())
 }

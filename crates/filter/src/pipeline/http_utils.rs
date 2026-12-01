@@ -88,9 +88,6 @@ pub(super) fn as_request_body_filter<'a>(
     let AnyFilter::Http(http_filter) = &pf.filter else {
         return Ok(None);
     };
-    if !http_filter.request_body_applies(ctx.request) {
-        return Ok(None);
-    }
     if !conditions_resolved && !pf.conditions.is_empty() {
         let run = should_execute_from(
             &pf.conditions,

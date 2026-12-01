@@ -8,27 +8,35 @@ API reference.
 
 ## Request-specific body processing
 
-A filter that buffers only selected endpoints can override
-`HttpFilter::request_body_applies` and enable `needs_request_context`.
-Base the predicate only on the original request method and URI. Returning
-`false` removes the filter's pre-read buffering requirement and skips its
-`on_request_body` hook, including when another filter buffers the body.
-Header hooks, response processing, and post-routing body phases still run.
-Other filters' requirements and configured transfer/buffer limits still apply.
-Protocol adapters must use `FilterPipeline::request_body_mode_for` before
-reading a request body; `body_capabilities` is the static inventory.
+Use existing filter conditions to limit full-body inspection to an endpoint:
 
-For example, inside a custom filter's `HttpFilter` implementation:
-
-```rust,ignore
-fn request_body_applies(&self, request: &praxis_filter::Request) -> bool {
-    request.method == http::Method::POST && request.uri.path() == "/inspect"
-}
-
-fn needs_request_context(&self) -> bool {
-    true
-}
+```yaml
+- filter: my_inspector
+  conditions:
+    - when:
+        methods: [POST]
+        path: /inspect
 ```
+
+Before reading a request body, Core excludes pre-read requirements proven
+inactive by the original method/path. The normal condition dispatcher also
+skips their hooks when another filter requires buffering. A matching `unless`
+excludes a filter only when its whole predicate is decidable at this point.
+Header, gRPC, and upstream predicates remain conservative because early
+method/path evaluation cannot settle them. Other filters, post-routing body
+requirements, and configured transfer/buffer limits still apply.
+
+Custom protocol adapters must call
+`pipeline.request_body_mode_for(&request)` before reading a request body.
+`pipeline.body_capabilities().request_body_mode` remains the conservative
+static inventory: existing adapters still compile and retain legacy buffering
+and buffer limits until migrated. Response capabilities still use the inventory.
+
+Matching full-JSON inspections still wait for end-of-stream. A prefix can
+contain a useful field while later bytes contain malformed JSON or duplicate
+members. This API does not introduce early forwarding: the current pre-read
+pass records `Release` but continues reading to end-of-stream. An early-release
+implementation must preserve other readers, writers, limits, and retry replay.
 
 ## Auto-Discovery (Recommended)
 

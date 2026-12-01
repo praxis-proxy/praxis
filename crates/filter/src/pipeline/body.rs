@@ -86,7 +86,7 @@ pub(super) fn request_body_capabilities_for(filters: &[PipelineFilter], request:
     for pf in filters {
         let AnyFilter::Http(filter) = &pf.filter else { continue };
         match effective_request_body_phase(pf) {
-            RequestBodyPhase::PreRead if filter.request_body_applies(request) => {
+            RequestBodyPhase::PreRead if crate::condition::may_execute_before_body(&pf.conditions, request) => {
                 accumulate_request_body(&mut caps, filter.as_ref());
             },
             RequestBodyPhase::BoundUpstream => {

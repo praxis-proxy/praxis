@@ -112,7 +112,12 @@ pub struct FilterPipeline {
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
 
-    /// Pre-computed body processing capabilities for this pipeline.
+    /// Pre-computed, conservative body capabilities for the entire pipeline.
+    ///
+    /// This inventory includes conditionally inactive filters. Protocol adapters
+    /// must use [`Self::request_body_mode_for`] before reading a request body.
+    /// Using this static request mode preserves legacy buffering and limits,
+    /// including on requests whose method/path conditions exclude body readers.
     body_capabilities: BodyCapabilities,
 
     /// Whether any top-level or branch HTTP filter requests terminal observation.
@@ -502,9 +507,9 @@ impl FilterPipeline {
     #[must_use]
     pub fn request_body_mode_for(&self, request: &crate::Request) -> BodyMode {
         if self.request_body_filter_indices.iter().all(|idx| {
-            self.filters.get(*idx).is_none_or(
-                |pf| !matches!(&pf.filter, AnyFilter::Http(filter) if !filter.request_body_applies(request)),
-            )
+            self.filters
+                .get(*idx)
+                .is_none_or(|pf| crate::condition::may_execute_before_body(&pf.conditions, request))
         }) {
             return self.body_capabilities.request_body_mode;
         }
