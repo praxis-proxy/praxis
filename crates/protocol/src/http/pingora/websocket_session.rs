@@ -6,6 +6,7 @@
 use std::io::{self, Read, Write};
 
 use bytes::{Buf as _, Bytes};
+use futures::FutureExt as _;
 use tungstenite::{
     Error, Message, WebSocket,
     protocol::{Role, WebSocketConfig},
@@ -72,6 +73,14 @@ pub struct WebSocketSession<'a> {
     terminal: bool,
 }
 
+/// A complete inbound message, peer closure, or application work ready to send.
+pub(super) enum ReadEvent<T> {
+    /// The codec received a data message or observed closure.
+    Receive(Option<Message>),
+    /// The application submitted outbound work.
+    Outbound(T),
+}
+
 impl<'a> WebSocketSession<'a> {
     /// Start message I/O after a successful local upgrade.
     pub fn new(transport: LocalWebSocket<'a>) -> Self {
@@ -91,10 +100,27 @@ impl<'a> WebSocketSession<'a> {
     /// # Errors
     /// Returns a transport or protocol error. End the request on error.
     pub async fn receive(&mut self) -> tungstenite::Result<Option<Message>> {
+        match self
+            .receive_or(std::future::pending::<std::convert::Infallible>())
+            .await?
+        {
+            ReadEvent::Receive(message) => Ok(message),
+            ReadEvent::Outbound(impossible) => match impossible {},
+        }
+    }
+
+    /// Poll application work before decoding buffered frames or waiting for input.
+    pub(super) async fn receive_or<T>(
+        &mut self,
+        outbound: impl Future<Output = T>,
+    ) -> tungstenite::Result<ReadEvent<T>> {
+        tokio::pin!(outbound);
         while !self.terminal {
-            let event = self.codec.read();
-            match event {
-                Ok(Message::Text(_) | Message::Binary(_)) => return event.map(Some),
+            if let Some(work) = outbound.as_mut().now_or_never() {
+                return Ok(ReadEvent::Outbound(work));
+            }
+            match self.codec.read() {
+                Ok(message @ (Message::Text(_) | Message::Binary(_))) => return Ok(ReadEvent::Receive(Some(message))),
                 Ok(Message::Close(_)) | Err(Error::ConnectionClosed) => {
                     self.flush_codec().await?;
                     self.terminal = true;
@@ -104,7 +130,10 @@ impl<'a> WebSocketSession<'a> {
                 },
                 Err(Error::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
                     self.flush_output().await?;
-                    self.read_wire().await?;
+                    tokio::select! {
+                        work = &mut outbound => return Ok(ReadEvent::Outbound(work)),
+                        result = self.read_wire() => result?,
+                    }
                 },
                 Err(err) => {
                     self.terminal = true;
@@ -112,7 +141,7 @@ impl<'a> WebSocketSession<'a> {
                 },
             }
         }
-        Ok(None)
+        Ok(ReadEvent::Receive(None))
     }
 
     /// Send a complete text or binary message directly to the downstream.
@@ -136,6 +165,24 @@ impl<'a> WebSocketSession<'a> {
         self.terminal = true;
         self.codec.send(message)?;
         self.flush_output().await
+    }
+
+    /// Send a server-initiated Close when the wire remains writable.
+    pub(super) async fn close(
+        &mut self,
+        code: tungstenite::protocol::frame::coding::CloseCode,
+    ) -> tungstenite::Result<()> {
+        if self.terminal {
+            return Ok(());
+        }
+        self.terminal = true;
+        self.codec.close(Some(tungstenite::protocol::CloseFrame {
+            code,
+            reason: "".into(),
+        }))?;
+        self.flush_output().await?;
+        self.terminal = true;
+        Ok(())
     }
 
     /// Supply another wire chunk or terminate on transport failure.
@@ -193,6 +240,25 @@ mod tests {
         header.extend_from_slice(&length.to_be_bytes());
         header.extend_from_slice(&[0; 4]);
         header
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used, reason = "fixture setup must succeed")]
+    async fn ready_outbound_work_precedes_buffered_client_frames() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut client, server) = tokio::io::duplex(2048);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x81\x80abcd\x81\x80abcd").await.unwrap();
+        let mut session = pingora_proxy::Session::new_h1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        let transport = LocalWebSocket::commit(&mut session).await.unwrap();
+        let mut socket = WebSocketSession::new(transport);
+        assert!(matches!(socket.receive().await.unwrap(), Some(Message::Text(_))));
+        assert!(matches!(
+            socket.receive_or(std::future::ready(())).await.unwrap(),
+            ReadEvent::Outbound(())
+        ));
+        assert!(matches!(socket.receive().await.unwrap(), Some(Message::Text(_))));
     }
 
     #[test]

@@ -126,6 +126,9 @@ pub(in crate::http) async fn execute(
     if admit_websocket_upgrade(pipeline, session, &request, ctx).await? {
         return Ok(true);
     }
+    #[cfg(feature = "managed-websocket")]
+    let managed_offer = (ctx.admitted_websocket.is_some() && pipeline.managed_websocket_claimants().next().is_some())
+        .then(|| crate::http::pingora::local_upgrade::PreparedLocalWebSocket::prepare(session));
     ctx.client_addr = session
         .client_addr()
         .and_then(|a| a.as_inet())
@@ -240,6 +243,10 @@ pub(in crate::http) async fn execute(
             }
             if reject_mutated_websocket(session, ctx).await {
                 return Ok(true);
+            }
+            #[cfg(feature = "managed-websocket")]
+            if let Some(offer) = managed_offer {
+                return super::managed_websocket::dispatch(pipeline, session, ctx, offer).await;
             }
             Ok(false)
         },
@@ -1299,6 +1306,156 @@ mod tests {
             failure_mode: FailureMode::default(),
         }];
         FilterPipeline::build(&mut entries, &registry).unwrap()
+    }
+
+    #[cfg(feature = "managed-websocket")]
+    mod managed_claim {
+        use praxis_filter::{
+            HttpFilter, HttpFilterContext,
+            managed_websocket::{
+                ManagedWebSocketApplication, ManagedWebSocketContext, ManagedWebSocketDecision, ManagedWebSocketIo,
+                ManagedWebSocketMessage,
+            },
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::*;
+
+        /// A filter which claims an upgrade after the HTTP request phase.
+        struct Claim;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for Claim {
+            fn name(&self) -> &'static str {
+                "managed_claim"
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+
+            fn can_claim_managed_websocket(&self) -> bool {
+                true
+            }
+
+            async fn on_managed_websocket(&self, context: &ManagedWebSocketContext) -> ManagedWebSocketDecision {
+                match context.target().path() {
+                    "/pass" => ManagedWebSocketDecision::Pass,
+                    "/reject" => ManagedWebSocketDecision::Reject(Rejection::status(403)),
+                    _ => ManagedWebSocketDecision::Claim(Box::new(Self)),
+                }
+            }
+
+            async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                if ctx.request.uri.path() == "/response-reject" {
+                    return Ok(FilterAction::Reject(Rejection::status(403)));
+                }
+                Ok(FilterAction::Continue)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ManagedWebSocketApplication for Claim {
+            async fn run(
+                self: Box<Self>,
+                context: ManagedWebSocketContext,
+                io: &mut dyn ManagedWebSocketIo,
+            ) -> Result<(), FilterError> {
+                if context.target().path() == "/pending" {
+                    return std::future::pending().await;
+                }
+                assert_eq!(context.target().path(), "/ws");
+                assert!(matches!(io.receive().await?, Some(ManagedWebSocketMessage::Text(text)) if text.is_empty()));
+                io.send(ManagedWebSocketMessage::Text("ok".into())).await
+            }
+        }
+
+        #[tokio::test]
+        async fn request_pipeline_handles_managed_websocket_decisions() {
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            for (path, framing, status) in [
+                ("/pass", "Content-Length: 0\r\n", None),
+                ("/reject", "", Some(http::StatusCode::FORBIDDEN)),
+                ("/response-reject", "", Some(http::StatusCode::FORBIDDEN)),
+            ] {
+                let (mut client, server) = tokio::io::duplex(2048);
+                let head = format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{framing}\r\n"
+                );
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                assert_eq!(
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                        .await
+                        .unwrap(),
+                    status.is_some()
+                );
+                assert_eq!(session.response_written().map(|response| response.status), status);
+            }
+        }
+
+        #[tokio::test]
+        async fn websocket_claim_is_rejected_during_shutdown() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let mut ctx = make_ctx();
+            let lifecycle = praxis_core::server::LifecycleHandle::new();
+            assert!(lifecycle.begin_drain());
+            ctx.lifecycle = Some(lifecycle);
+            assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+            assert_eq!(
+                session.response_written().unwrap().status,
+                http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+
+        #[tokio::test]
+        async fn disconnect_cancels_waiting_websocket_application() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /pending HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let mut context = make_ctx();
+            let close_peer = async move {
+                let mut status = [0; 12];
+                client.read_exact(&mut status).await.unwrap();
+                assert_eq!(&status, b"HTTP/1.1 101");
+            };
+            let server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let (handled, ()) =
+                tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, close_peer) })
+                    .await
+                    .unwrap();
+            assert!(handled.unwrap());
+        }
+
+        #[tokio::test]
+        async fn request_pipeline_runs_claimed_websocket() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x81\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            );
+            drop(session);
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            assert!(wire.starts_with(b"HTTP/1.1 101 "));
+            assert!(wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8"));
+        }
     }
 
     /// Minimal selected upstream for gating the phase in unit tests.

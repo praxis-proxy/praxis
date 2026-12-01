@@ -56,6 +56,48 @@ impl PreparedLocalWebSocket {
     /// Returns an error if the request changed or if the response cannot be written.
     /// If a write fails or is cancelled, terminate the connection without retry.
     pub async fn commit(self, session: &mut Session) -> Result<LocalWebSocket<'_>> {
+        self.validate(session)?;
+        LocalWebSocket::write_switch(session, self.offer.into_accept()).await
+    }
+
+    /// Build the protocol-owned handshake headers for response filters.
+    pub(super) fn response_headers(&self) -> Result<http::HeaderMap> {
+        Ok(LocalWebSocket::switch_head(self.offer.expected_accept())?
+            .headers
+            .clone())
+    }
+
+    /// Commit the filtered handshake after checking the protocol invariants.
+    pub(super) async fn commit_filtered(
+        self,
+        session: &mut Session,
+        response: praxis_filter::Response,
+    ) -> Result<LocalWebSocket<'_>> {
+        self.validate(session)?;
+        upgrade::validate_response(&self.offer, &response.headers)
+            .map_err(|reason| Error::explain(ErrorType::InternalError, reason))?;
+        if response.status != StatusCode::SWITCHING_PROTOCOLS
+            || [
+                header::CONTENT_LENGTH,
+                header::TRANSFER_ENCODING,
+                header::SEC_WEBSOCKET_PROTOCOL,
+                header::SEC_WEBSOCKET_EXTENSIONS,
+            ]
+            .iter()
+            .any(|name| response.headers.contains_key(name))
+        {
+            return Error::e_explain(ErrorType::InternalError, "invalid filtered local WebSocket handshake");
+        }
+        let mut head = ResponseHeader::build(response.status, Some(response.headers.len()))?;
+        head.set_version(Version::HTTP_11);
+        for (name, value) in &response.headers {
+            head.append_header(name.clone(), value.clone())?;
+        }
+        LocalWebSocket::write_head(session, head).await
+    }
+
+    /// Confirm the request still matches the captured offer before committing the upgrade.
+    pub(super) fn validate(&self, session: &Session) -> Result<()> {
         check_upgrade_state(session)?;
         let request = session.req_header();
         let raw_target = self
@@ -69,8 +111,7 @@ impl PreparedLocalWebSocket {
             return Error::e_explain(ErrorType::InternalError, "managed WebSocket request target changed");
         }
         upgrade::validate_forwarded_request(&self.offer, &request.method, &request.headers, request.version)
-            .map_err(|reason| Error::explain(ErrorType::InternalError, reason))?;
-        LocalWebSocket::write_switch(session, self.offer.into_accept()).await
+            .map_err(|reason| Error::explain(ErrorType::InternalError, reason))
     }
 }
 
@@ -128,11 +169,21 @@ impl<'a> LocalWebSocket<'a> {
 
     /// Emit the already validated acceptance on the downstream connection.
     async fn write_switch(session: &'a mut Session, accept: String) -> Result<Self> {
+        Self::write_head(session, Self::switch_head(&accept)?).await
+    }
+
+    /// Build the unfiltered handshake head.
+    fn switch_head(accept: &str) -> Result<ResponseHeader> {
         let mut head = ResponseHeader::build(StatusCode::SWITCHING_PROTOCOLS, None)?;
         head.set_version(Version::HTTP_11);
         head.insert_header(header::CONNECTION, "Upgrade")?;
         head.insert_header(header::UPGRADE, "websocket")?;
         head.insert_header(header::SEC_WEBSOCKET_ACCEPT, accept)?;
+        Ok(head)
+    }
+
+    /// Write the validated handshake head.
+    async fn write_head(session: &'a mut Session, head: ResponseHeader) -> Result<Self> {
         session
             .as_downstream_mut()
             .write_response_header(Box::new(head))
