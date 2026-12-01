@@ -783,14 +783,16 @@ async fn owner_resolve<L: BlockingLookup>(
     drop(tx.send(Some(payload)));
 }
 
-/// Resolve an upstream address, rejecting DNS answers that point at a
-/// private or reserved range.
+/// Resolve an upstream address to its first address in dial order,
+/// rejecting DNS answers that point at a private or reserved range.
 ///
 /// Wraps [`resolve_address`] with the runtime SSRF / DNS-rebinding control
 /// documented for `insecure_options.allow_private_upstreams`: a hostname
-/// that resolves into loopback, RFC 1918, link-local (including
+/// with any answer in loopback, RFC 1918, link-local (including
 /// `169.254.169.254`), CGNAT, the unspecified address, or IPv6
-/// unique-local space is refused unless `allow_private` is `true`.
+/// unique-local space is refused unless `allow_private` is `true`. Every
+/// answer is checked, not only the one returned, because a caller that falls
+/// back across the answers may dial any of them.
 ///
 /// Literal socket addresses bypass the check. They are not forgeable,
 /// the operator wrote the exact address Praxis connects to, and they are
@@ -823,7 +825,7 @@ async fn owner_resolve<L: BlockingLookup>(
 ///     });
 /// ```
 pub async fn resolve_address_checked(address: &str, allow_private: bool) -> Result<SocketAddr, AddressResolutionError> {
-    resolve_checked(address, allow_private, &[]).await
+    first_candidate(address, &resolve_candidates(address, allow_private, &[]).await?)
 }
 
 /// [`resolve_address_checked`] honouring the upstream's `trusted_private_endpoints`.
@@ -835,7 +837,30 @@ pub async fn resolve_upstream_checked(
     upstream: &crate::connectivity::Upstream,
     allow_private: bool,
 ) -> Result<SocketAddr, AddressResolutionError> {
-    resolve_checked(
+    first_candidate(
+        &upstream.address,
+        &resolve_upstream_candidates(upstream, allow_private).await?,
+    )
+}
+
+/// Every address an upstream may be dialed at, in dial order
+/// ([`order_candidates`]), under the checks of [`resolve_upstream_checked`].
+///
+/// A literal socket address is its only candidate. Hostnames resolve through
+/// the shared cache, and the whole answer set is refused when any answer is
+/// private or reserved and neither `allow_private` nor the upstream's
+/// `trusted_private_endpoints` allows it.
+///
+/// # Errors
+///
+/// As [`resolve_upstream_checked`].
+///
+/// [`order_candidates`]: super::dial::order_candidates
+pub async fn resolve_upstream_candidates(
+    upstream: &crate::connectivity::Upstream,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, AddressResolutionError> {
+    resolve_candidates(
         &upstream.address,
         allow_private,
         &upstream.connection.trusted_private_endpoints,
@@ -843,27 +868,58 @@ pub async fn resolve_upstream_checked(
     .await
 }
 
-/// Resolve `address`, refusing a private answer unless allowed or trusted.
-async fn resolve_checked(
+/// The first of `candidates`, or [`AddressResolutionError::Empty`].
+fn first_candidate(address: &str, candidates: &[SocketAddr]) -> Result<SocketAddr, AddressResolutionError> {
+    candidates
+        .first()
+        .copied()
+        .ok_or_else(|| AddressResolutionError::Empty(address.to_owned()))
+}
+
+/// Resolve `address` to its dial order, refusing the set when any answer is
+/// private unless allowed or trusted.
+async fn resolve_candidates(
     address: &str,
     allow_private: bool,
     trusted: &[Box<str>],
-) -> Result<SocketAddr, AddressResolutionError> {
+) -> Result<Vec<SocketAddr>, AddressResolutionError> {
     if let Some(literal) = literal_socket_addr(address) {
-        return Ok(literal);
+        return Ok(vec![literal]);
     }
 
-    let resolved = resolve_address(address).await?;
-    let ip = resolved.ip();
-    if allow_private || !crate::connectivity::is_private_upstream_ip(&ip) {
-        return Ok(resolved);
+    let resolved = resolve_addresses(address).await?;
+    if !allow_private {
+        check_answers(address, &resolved, trusted)?;
     }
+    let candidates = super::dial::order_candidates(&resolved);
+    if candidates.is_empty() {
+        return Err(AddressResolutionError::Empty(address.to_owned()));
+    }
+    Ok(candidates)
+}
+
+/// Refuse `resolved` when any answer is private or reserved, unless the host
+/// is trusted and every private answer is in a range a trusted host may reach.
+fn check_answers(address: &str, resolved: &[SocketAddr], trusted: &[Box<str>]) -> Result<(), AddressResolutionError> {
+    let mut private = resolved
+        .iter()
+        .map(SocketAddr::ip)
+        .filter(crate::connectivity::is_private_upstream_ip);
+    let Some(first_private) = private.next() else {
+        return Ok(());
+    };
     let listed =
         !trusted.is_empty() && split_host_port(address).is_some_and(|(host, _)| is_trusted_host(trusted, host));
-    if listed && trusted_host_may_reach(&ip) {
-        return Ok(resolved);
+    if !listed {
+        return Err(refuse_private(address, first_private, false));
     }
-    Err(refuse_private(address, ip, listed))
+    match std::iter::once(first_private)
+        .chain(private)
+        .find(|ip| !trusted_host_may_reach(ip))
+    {
+        Some(unreachable) => Err(refuse_private(address, unreachable, true)),
+        None => Ok(()),
+    }
 }
 
 /// Log and build the refusal for a private answer.
@@ -1498,6 +1554,65 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_private_answer_anywhere_in_the_set_refuses_the_name() {
+        let host = "mixed.p1599.invalid";
+        let answers: Vec<IpAddr> = ["93.184.216.34", "10.0.0.7"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        insert_cached(host, Ok(Arc::from(answers.as_slice())));
+
+        let got = resolve_upstream_candidates(&upstream_in_cluster(&format!("{host}:80"), &[]), false).await;
+        assert!(
+            matches!(got, Err(AddressResolutionError::PrivateAddress { ip, .. }) if ip.to_string() == "10.0.0.7"),
+            "a fallback could dial the private answer, so the whole set is refused: {got:?}"
+        );
+        assert!(
+            resolve_upstream_checked(&upstream_in_cluster(&format!("{host}:80"), &[]), false)
+                .await
+                .is_err(),
+            "the single-address check refuses the set too, though the public answer comes first"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trusted_host_needs_every_private_answer_in_reach() {
+        let host = "trusted-mixed.p1599.invalid";
+        let answers: Vec<IpAddr> = ["10.0.0.8", "127.0.0.1"].iter().map(|ip| ip.parse().unwrap()).collect();
+        insert_cached(host, Ok(Arc::from(answers.as_slice())));
+
+        let got = resolve_upstream_candidates(&upstream_in_cluster(&format!("{host}:80"), &[host]), false).await;
+        assert!(
+            matches!(got, Err(AddressResolutionError::UntrustedRange { ip, .. }) if ip.is_loopback()),
+            "a trusted host may reach RFC 1918 but not loopback: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn candidates_come_in_dial_order_with_the_port_applied() {
+        let host = "dual.p1599.invalid";
+        let answers: Vec<IpAddr> = ["fd00::1", "10.0.0.9", "10.0.0.10"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        insert_cached(host, Ok(Arc::from(answers.as_slice())));
+
+        let candidates = resolve_upstream_candidates(&upstream_in_cluster(&format!("{host}:8443"), &[]), true)
+            .await
+            .unwrap();
+        let rendered: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+        assert_eq!(rendered, ["10.0.0.9:8443", "[fd00::1]:8443", "10.0.0.10:8443"]);
+    }
+
+    #[tokio::test]
+    async fn a_literal_upstream_is_its_only_candidate() {
+        let candidates = resolve_upstream_candidates(&upstream_in_cluster("127.0.0.1:9000", &[]), false)
+            .await
+            .unwrap();
+        assert_eq!(candidates, ["127.0.0.1:9000".parse::<SocketAddr>().unwrap()]);
     }
 
     #[tokio::test]

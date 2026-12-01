@@ -9,13 +9,13 @@
 //! `error_while_proxy` hooks: the retry policy for connect and exchange
 //! failures, and no retry once the replay copy of the body is truncated.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use http::{Response, Version};
 use praxis_core::{
-    connectivity::ConnectionOptions,
+    connectivity::{ConnectionOptions, dial::MAX_UPSTREAM_ATTEMPTS},
     egress::{
-        Connector as _, PeerSpec, Session as _,
+        Connector as _, PeerSpec, Session as _, UpstreamPeerError,
         hyper::{HyperConnector, HyperSession},
     },
 };
@@ -38,24 +38,12 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
-        retry_util::connect_failure_retry,
+        retry_util::{connect_failure_retry, fall_back_to_next_address},
         upstream_peer::prepare_attempt,
         upstream_request::reseed_retry_body,
     },
     metrics,
 };
-
-// -----------------------------------------------------------------------------
-// Constants
-// -----------------------------------------------------------------------------
-
-/// Connection setup budget when a cluster sets no connect timeout, the same
-/// default the TCP proxy uses.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10); // 10 s
-
-/// Most attempts one request makes, as Pingora's default `max_retries`
-/// bounds its retry loop; the retry policy usually stops well before.
-const MAX_ATTEMPTS: u32 = 16; // attempts
 
 // -----------------------------------------------------------------------------
 // Proxying
@@ -78,7 +66,7 @@ pub(super) async fn proxy(
         attempts = attempts.saturating_add(1);
         match Box::pin(attempt(listener, &mut flight, &mut upload)).await {
             Outcome::Answered(answer) => return Ok(Box::pin(response::commit(listener, flight, upload, *answer)).await),
-            Outcome::Retry(_) if attempts < MAX_ATTEMPTS => {},
+            Outcome::Retry(_) if attempts < MAX_UPSTREAM_ATTEMPTS => {},
             Outcome::Retry(failure) | Outcome::Failed(failure) => return fail(flight, &failure).await,
             Outcome::Reply(reply) => return Ok(flight.reply(reply).await),
         }
@@ -147,14 +135,20 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
 /// Choose this attempt's upstream and resolve it into a peer to dial.
 async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<PeerSpec, Failure> {
     let span = flight.ctx.request_span.clone();
-    let target = prepare_attempt(&mut flight.ctx)
+    let mut target = prepare_attempt(&mut flight.ctx)
         .instrument(span)
         .await
         .map_err(Failure::internal)?;
-    let mut peer = PeerSpec::from_upstream(target.upstream, target.allow_private)
+    let dial = target
+        .dial()
         .await
-        .map_err(|err| Failure::peer(&err))?;
+        .map_err(|err| Failure::peer(&UpstreamPeerError::from(err)))?;
+    let mut peer = PeerSpec::at_address(target.upstream, dial.address)
+        .map_err(|err| Failure::peer(&UpstreamPeerError::from(err)))?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
+    if let Some(remaining) = dial.remaining {
+        Arc::make_mut(&mut peer.connection).limit_connect_to(remaining);
+    }
     peer.trust_anchors.clone_from(&listener.trust_anchors);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
     Ok(peer)
@@ -167,7 +161,7 @@ async fn connect(
     upload: &Upload,
     peer: &PeerSpec,
 ) -> Result<HyperSession, Outcome> {
-    match Box::pin(listener.connector.connect(peer, connect_budget(&peer.connection))).await {
+    match Box::pin(listener.connector.connect(peer, peer.connection.connect_budget())).await {
         Ok(mut session) => {
             if listener.overload.is_enabled() {
                 session.set_idle_overload(Arc::clone(&listener.overload));
@@ -181,6 +175,11 @@ async fn connect(
             // A truncated replay copy means a retry would resend part of the body.
             if upload.is_truncated() {
                 return Err(Outcome::Failed(failure));
+            }
+            // A refused address is not the endpoint's verdict when its name
+            // has other addresses: dial the next before the policy decides.
+            if err.is_tcp_connect_failure() && fall_back_to_next_address(&mut flight.ctx) {
+                return Err(Outcome::Retry(failure));
             }
             if connect_failure_retry(&mut flight.ctx, failure.retry_outcome()) {
                 Err(Outcome::Retry(failure))
@@ -204,6 +203,9 @@ fn connected(ctx: &mut PingoraRequestCtx, session: &HyperSession) {
     }
     if ctx.retries > 0 {
         metrics::record_upstream_retry(cluster, metrics::RETRY_RESULT_SUCCESS);
+    }
+    if let Some(plan) = ctx.dial_plan.as_ref() {
+        plan.record_connected();
     }
     if ctx.upstream_client_span.is_disabled() {
         return;
@@ -298,21 +300,11 @@ pub(super) fn record_attempt_failure(failure: &Failure, ctx: &mut PingoraRequest
     close_attempt(ctx);
 }
 
-/// The connection setup budget: the cluster's total connection timeout,
-/// else its TCP connect timeout or the default, whichever is longer.
-fn connect_budget(options: &ConnectionOptions) -> Duration {
-    options.total_connection_timeout.unwrap_or_else(|| {
-        options
-            .connection_timeout
-            .map_or(DEFAULT_CONNECT_TIMEOUT, |connect| connect.max(DEFAULT_CONNECT_TIMEOUT))
-    })
-}
-
 /// Materialize Hyper's effective budget before scaling, including its default.
 fn apply_overload_connection(options: &mut Arc<ConnectionOptions>, signal: &praxis_core::overload::Signal) {
     let idle_baseline = options.idle_timeout;
     if signal.is_enabled() {
-        let budget = connect_budget(options);
+        let budget = options.connect_budget();
         Arc::make_mut(options).total_connection_timeout = Some(budget);
     }
     crate::overload::scale_connection(options, signal);
@@ -336,6 +328,7 @@ fn apply_overload_connection(options: &mut Arc<ConnectionOptions>, signal: &prax
     reason = "tests"
 )]
 mod tests {
+    use std::time::Duration;
 
     use http::StatusCode;
     use praxis_core::{
@@ -359,35 +352,6 @@ mod tests {
     };
 
     #[test]
-    fn connect_budget_prefers_the_total_timeout() {
-        let options = ConnectionOptions {
-            connection_timeout: Some(Duration::from_secs(1)),
-            total_connection_timeout: Some(Duration::from_secs(3)),
-            ..ConnectionOptions::default()
-        };
-
-        assert_eq!(connect_budget(&options), Duration::from_secs(3), "the total bound wins");
-    }
-
-    #[test]
-    fn connect_budget_defaults_to_ten_seconds() {
-        assert_eq!(
-            connect_budget(&ConnectionOptions::default()),
-            DEFAULT_CONNECT_TIMEOUT,
-            "no timeout configured means the default"
-        );
-        let slow = ConnectionOptions {
-            connection_timeout: Some(Duration::from_secs(30)),
-            ..ConnectionOptions::default()
-        };
-        assert_eq!(
-            connect_budget(&slow),
-            Duration::from_secs(30),
-            "a longer TCP connect timeout stretches the budget"
-        );
-    }
-
-    #[test]
     fn overload_scales_the_effective_default_connect_budget() {
         let signal = praxis_core::overload::Signal::default();
         let mut options = Arc::new(ConnectionOptions::default());
@@ -397,7 +361,7 @@ mod tests {
             signal.update(praxis_core::overload::EngagedActions::default(), pressure);
             let mut options = Arc::new(ConnectionOptions::default());
             apply_overload_connection(&mut options, &signal);
-            assert_eq!(connect_budget(&options), Duration::from_millis(millis));
+            assert_eq!(options.connect_budget(), Duration::from_millis(millis));
             assert!(options.read_timeout.is_none());
             assert!(options.write_timeout.is_none());
         }
@@ -414,7 +378,7 @@ mod tests {
                 ..Default::default()
             });
             apply_overload_connection(&mut options, &signal);
-            assert_eq!(connect_budget(&options), Duration::from_millis(millis));
+            assert_eq!(options.connect_budget(), Duration::from_millis(millis));
         }
     }
 
@@ -677,6 +641,43 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::print_stderr, reason = "explains a skipped test")]
+    async fn a_refused_address_falls_back_to_the_names_next_address() {
+        let Ok(backend) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("skipping: no IPv6 loopback in this environment");
+            return;
+        };
+        let port = backend.local_addr().unwrap().port();
+        praxis_core::connectivity::peer::seed_dns(
+            "dual.hyper-fallback.test",
+            &["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+        );
+        let (mut flight, upload, _client) = routed_to(&format!("\"dual.hyper-fallback.test:{port}\""), true).await;
+        let listener = listener_shared();
+
+        let first = select_peer(&listener, &mut flight).await.unwrap();
+        assert_eq!(
+            first.address.to_string(),
+            format!("127.0.0.1:{port}"),
+            "IPv4 is dialed first"
+        );
+        let refused = connect(&listener, &mut flight, &upload, &first).await;
+        assert!(
+            matches!(refused, Err(Outcome::Retry(_))),
+            "nothing listens on the IPv4 address"
+        );
+        assert_eq!(flight.ctx.retries, 0, "a fallback is not a retry");
+
+        let second = select_peer(&listener, &mut flight).await.unwrap();
+        assert_eq!(second.address.to_string(), format!("[::1]:{port}"));
+        assert!(
+            connect(&listener, &mut flight, &upload, &second).await.is_ok(),
+            "the IPv6 address answers"
+        );
+        drop(backend);
+    }
+
+    #[tokio::test]
     async fn nothing_to_dial_is_an_internal_failure() {
         let mut flight = Flight::for_tests(empty_pipeline());
 
@@ -708,12 +709,22 @@ mod tests {
         let second_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first = first_socket.local_addr().unwrap();
         let second = second_socket.local_addr().unwrap();
+        let routed = routed_to(&format!("\"{first}\", \"{second}\""), false).await;
+        drop((first_socket, second_socket));
+        routed
+    }
+
+    /// A GET routed to a cluster of `endpoints` (a YAML list body) that
+    /// retries connect failures, under a pipeline allowing private upstreams
+    /// when `allow_private` is set.
+    async fn routed_to(endpoints: &str, allow_private: bool) -> (Flight, Upload, Client) {
         let yaml = format!(
-            "- filter: router\n  routes:\n    - path_prefix: \"/\"\n      cluster: backend\n- filter: load_balancer\n  clusters:\n    - name: backend\n      endpoints: [\"{first}\", \"{second}\"]\n      retry_policy:\n        max_retries: 2\n        retriable_conditions: [connect_failure]\n"
+            "- filter: router\n  routes:\n    - path_prefix: \"/\"\n      cluster: backend\n- filter: load_balancer\n  clusters:\n    - name: backend\n      endpoints: [{endpoints}]\n      retry_policy:\n        max_retries: 2\n        retriable_conditions: [connect_failure]\n"
         );
         let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).unwrap();
-        let mut flight =
-            Flight::for_tests(FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).unwrap());
+        let mut pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).unwrap();
+        pipeline.set_allow_private_upstreams(allow_private);
+        let mut flight = Flight::for_tests(pipeline);
         let (request, client) = client_request(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n").await;
         let (parts, incoming) = request.into_parts();
         let mut body = DownstreamBody::new(incoming, None);
@@ -727,7 +738,6 @@ mod tests {
 
         assert!(matches!(phase, RequestPhase::Proxy), "the request is routed upstream");
         let upload = Upload::new(body, &flight.ctx);
-        drop((first_socket, second_socket));
         (flight, upload, client)
     }
 

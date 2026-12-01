@@ -436,6 +436,13 @@ pub struct PingoraRequestCtx {
     /// Saved upstream for retry (cloned before first use).
     pub upstream_for_retry: Option<Upstream>,
 
+    /// The checked addresses of the upstream being dialed and where this
+    /// request is in them, so a refused address falls back to the next one
+    /// without resolving the name again. Built on the first dial of an
+    /// upstream (or with the destination, for a forward request) and
+    /// replaced when a retry reselects another endpoint.
+    pub dial_plan: Option<praxis_core::connectivity::dial::DialPlan>,
+
     /// Whether the upstream was contacted (a peer was resolved for at least
     /// one attempt) during this request. Unlike `upstream_for_retry`, which a
     /// retry decision clears to force reselection, this stays set once the
@@ -738,6 +745,7 @@ impl Default for PingoraRequestCtx {
             reselect_on_retry: false,
             upstream: None,
             upstream_for_retry: None,
+            dial_plan: None,
             upstream_contacted: false,
             upstream_is_forward_destination: false,
             ended_by_client: false,

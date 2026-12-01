@@ -40,7 +40,7 @@ use super::{
 use crate::{
     config::UpstreamHttpVersion,
     connectivity::ConnectionOptions,
-    egress::{EgressError, PeerSpec},
+    egress::{EgressError, PeerSpec, session::TCP_CONNECT_FAILURE},
 };
 
 // -----------------------------------------------------------------------------
@@ -441,11 +441,11 @@ async fn connect_tcp(address: SocketAddr, limit: Duration) -> Result<TcpStream, 
         .await
         .map_err(|_elapsed| {
             EgressError::Connect(format!(
-                "connection timeout ({} ms) expired connecting to {address}",
+                "{TCP_CONNECT_FAILURE}{address}: connection timeout ({} ms) expired",
                 limit.as_millis()
             ))
         })?
-        .map_err(|err| EgressError::Connect(format!("connecting to {address} failed: {err}")))?;
+        .map_err(|err| EgressError::Connect(format!("{TCP_CONNECT_FAILURE}{address} failed: {err}")))?;
 
     if let Err(err) = stream.set_nodelay(true) {
         debug!(peer = %address, error = %err, "could not set TCP_NODELAY on the upstream socket");
@@ -714,6 +714,22 @@ mod tests {
             "already idle entries retain their deadline"
         );
         driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_unanswered_tcp_connect_is_a_tcp_connect_failure() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let refused = connect_tcp(address, Duration::from_secs(5)).await.unwrap_err();
+        assert!(refused.is_tcp_connect_failure(), "{refused}");
+
+        // TEST-NET-1 never answers; with no time to connect, the limit
+        // expires (or the host reports no route) before any handshake.
+        let unanswered = connect_tcp("192.0.2.1:80".parse().unwrap(), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(unanswered.is_tcp_connect_failure(), "{unanswered}");
     }
 
     #[test]

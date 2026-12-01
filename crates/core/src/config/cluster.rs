@@ -289,8 +289,12 @@ pub struct Cluster {
     ///
     /// Applies to the TCP handshake only (before TLS). When
     /// exceeded, the connection attempt fails and the load
-    /// balancer may retry on the next endpoint. `None` (the
+    /// balancer may retry on the next endpoint. For HTTP, the next
+    /// address of the endpoint's name is dialed first while
+    /// [`total_connection_timeout_ms`] leaves time. `None` (the
     /// default) uses Pingora's built-in timeout.
+    ///
+    /// [`total_connection_timeout_ms`]: Cluster::total_connection_timeout_ms
     #[serde(default)]
     pub connection_timeout_ms: Option<u64>,
 
@@ -370,6 +374,14 @@ pub struct Cluster {
     /// client gets a 504 once any retries are used up. Prefer
     /// this over [`connection_timeout_ms`] for TLS-enabled
     /// clusters where the handshake dominates latency.
+    ///
+    /// For HTTP it is also the attempt's budget across the
+    /// addresses an endpoint's name resolves to: an address that
+    /// refuses or stalls falls back to the next while time is
+    /// left. Unset, the budget is [`connection_timeout_ms`] or
+    /// 10 s, whichever is longer, so a shorter
+    /// [`connection_timeout_ms`] lets a stalled address fall
+    /// through.
     ///
     /// [`connection_timeout_ms`]: Cluster::connection_timeout_ms
     #[serde(default)]

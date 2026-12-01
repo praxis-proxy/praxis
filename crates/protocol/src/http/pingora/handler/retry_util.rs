@@ -8,7 +8,7 @@
 //! connect failures and response statuses, including backoff,
 //! endpoint reselection, and budget exhaustion tracking.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use praxis_core::{config::RetryPolicy, retry::AdmissionLease};
 use tracing::{debug, warn};
@@ -21,6 +21,40 @@ pub(super) fn legacy_default_policy() -> Arc<RetryPolicy> {
     static LEGACY_DEFAULT: std::sync::LazyLock<Arc<RetryPolicy>> =
         std::sync::LazyLock::new(|| Arc::new(RetryPolicy::legacy_default()));
     Arc::clone(&LEGACY_DEFAULT)
+}
+
+/// Move a failed TCP connect on to the upstream's next checked address,
+/// within the attempt's connect budget.
+///
+/// The fallback continues the attempt the retry policy already allowed, so
+/// it counts no retry, takes no budget token, waits no backoff, and keeps the
+/// endpoint. Nothing reached the upstream, so it is allowed for any method.
+/// `false` when the attempt has no address left or its budget is spent, or
+/// when a streamed writer's output could not be replayed. The caller checks
+/// that the replay copy of the body is intact.
+pub(in crate::http) fn fall_back_to_next_address(ctx: &mut PingoraRequestCtx) -> bool {
+    if retry::streaming_writer_cannot_replay(ctx) {
+        return false;
+    }
+    let Some(plan) = ctx.dial_plan.as_mut() else {
+        return false;
+    };
+    let failed = plan.current();
+    if !plan.fall_back(Instant::now()) {
+        return false;
+    }
+    debug!(
+        upstream = %plan.endpoint(),
+        failed = %failed,
+        next = %plan.current(),
+        "upstream address did not connect; dialing the next address"
+    );
+    let cluster = ctx.metrics_cluster_shared.clone().unwrap_or_else(metrics::cluster_none);
+    if let Some(start) = ctx.upstream_connect_start.take() {
+        metrics::record_upstream_connect_duration(cluster.clone(), start.elapsed().as_secs_f64());
+    }
+    metrics::record_upstream_connect_failure(cluster);
+    true
 }
 
 /// Handle upstream connect failures with the policy-aware retry engine.

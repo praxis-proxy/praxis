@@ -111,7 +111,20 @@ impl PeerSpec {
     /// refused, or when TLS is on without a server name.
     pub async fn from_upstream(upstream: &Upstream, allow_private: bool) -> Result<Self, UpstreamPeerError> {
         let address = resolve_upstream_checked(upstream, allow_private).await?;
+        Ok(Self::at_address(upstream, address)?)
+    }
 
+    /// A peer for a configured [`Upstream`] dialed at `address`, one of its
+    /// checked addresses.
+    ///
+    /// The server name comes from the cluster's TLS config or is derived from
+    /// the upstream's own address, never from `address`, so every address of
+    /// a name presents and verifies the same name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MissingServerName`] when TLS is on without a server name.
+    pub fn at_address(upstream: &Upstream, address: SocketAddr) -> Result<Self, MissingServerName> {
         let sni = upstream
             .tls
             .as_ref()

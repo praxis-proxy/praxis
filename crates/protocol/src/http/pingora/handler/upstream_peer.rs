@@ -16,9 +16,11 @@ use std::{sync::Arc, time::Instant};
 
 #[cfg(feature = "pingora")]
 use pingora_core::upstreams::peer::{HttpPeer, HttpUpstreamRequestPolicy};
-use praxis_core::connectivity::Upstream;
-#[cfg(feature = "pingora")]
-use praxis_core::connectivity::peer as peer_utils;
+use praxis_core::connectivity::{
+    Upstream,
+    dial::{Dial, DialPlan},
+    peer::{self as peer_utils, AddressResolutionError},
+};
 use tracing::debug;
 
 use super::super::context::PingoraRequestCtx;
@@ -116,15 +118,21 @@ fn wait_for_upstream_retry_gate(retries: u32) {
 #[cfg(feature = "pingora")]
 pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result<Box<HttpPeer>> {
     let signal = ctx.overload.clone().filter(|signal| signal.is_enabled());
-    let target = prepare_attempt(ctx)
+    let mut target = prepare_attempt(ctx)
         .await
         .map_err(|message| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, message))?;
-    let Some(signal) = signal else {
-        return build_peer(target.upstream, target.allow_private).await;
-    };
+    let dial = target.dial().await.map_err(|error| resolution_error(&error))?;
+    if signal.is_none() && dial.remaining.is_none() {
+        return peer_at(target.upstream, dial.address);
+    }
     let mut upstream = target.upstream.clone();
-    crate::overload::scale_connection(&mut upstream.connection, &signal);
-    build_peer(&upstream, target.allow_private).await
+    if let Some(signal) = signal {
+        crate::overload::scale_connection(&mut upstream.connection, &signal);
+    }
+    if let Some(remaining) = dial.remaining {
+        Arc::make_mut(&mut upstream.connection).limit_connect_to(remaining);
+    }
+    peer_at(&upstream, dial.address)
 }
 
 /// What one upstream attempt dials.
@@ -133,8 +141,40 @@ pub(in crate::http) struct AttemptTarget<'ctx> {
     /// (`insecure_options.allow_private_upstreams` on the pinned pipeline).
     pub(in crate::http) allow_private: bool,
 
+    /// The request's dial plan, built on the first dial of `upstream`.
+    plan: &'ctx mut Option<DialPlan>,
+
     /// The upstream this attempt connects to.
     pub(in crate::http) upstream: &'ctx Upstream,
+}
+
+impl AttemptTarget<'_> {
+    /// The address this dial connects to, from the request's dial plan.
+    ///
+    /// The first dial of an upstream resolves its checked addresses and
+    /// builds the plan; later dials, a fallback after a refused address or a
+    /// retry the policy allowed, take the next address from it without
+    /// resolving again.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the upstream has nothing to dial: its name did not
+    /// resolve, or an answer was refused as private or reserved.
+    pub(in crate::http) async fn dial(&mut self) -> Result<Dial, AddressResolutionError> {
+        let now = Instant::now();
+        let budget = self.upstream.connection.connect_budget();
+        if let Some(plan) = self
+            .plan
+            .as_mut()
+            .filter(|plan| plan.belongs_to(&self.upstream.address))
+        {
+            return Ok(plan.next_dial(now, budget));
+        }
+        let candidates = peer_utils::resolve_upstream_candidates(self.upstream, self.allow_private).await?;
+        let plan = DialPlan::for_endpoint(Arc::clone(&self.upstream.address), candidates)
+            .ok_or_else(|| AddressResolutionError::Empty(self.upstream.address.to_string()))?;
+        Ok(self.plan.insert(plan).next_dial(now, budget))
+    }
 }
 
 /// Choose and prepare the upstream for the next attempt: the backend-neutral
@@ -227,6 +267,7 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
 
     Ok(AttemptTarget {
         allow_private,
+        plan: &mut ctx.dial_plan,
         upstream,
     })
 }
@@ -299,26 +340,22 @@ fn apply_per_try_timeout(ctx: &PingoraRequestCtx, upstream: &mut Upstream) {
     opts.write_timeout = Some(timeout);
 }
 
-/// Parse the upstream address and build an [`HttpPeer`] with TLS/SNI config.
+/// Build an [`HttpPeer`] dialing `addr`, one of the upstream's checked
+/// addresses, with the upstream's TLS/SNI config.
 ///
 /// TLS certificates are already pre-parsed in the [`CachedClusterTls`]
 /// attached to the upstream, so this performs no filesystem I/O.
 ///
-/// When `sni` is `None`, derives it from the upstream address: a hostname
-/// endpoint is verified by name, an IP endpoint by its certificate's IP SAN.
-/// A TLS upstream that ends up with no name at all is refused with a
-/// connect error instead of being dialed.
-///
-/// `allow_private` mirrors `insecure_options.allow_private_upstreams`:
-/// when it is `false`, an upstream hostname that resolves into a private
-/// or reserved range is refused instead of connected to.
+/// When `sni` is `None`, derives it from the upstream address, not from
+/// `addr`: a hostname endpoint is verified by name on every address it
+/// resolves to, an IP endpoint by its certificate's IP SAN. A TLS upstream
+/// that ends up with no name at all is refused with a connect error instead
+/// of being dialed.
 ///
 /// [`HttpPeer`]: pingora_core::upstreams::peer::HttpPeer
 /// [`CachedClusterTls`]: praxis_tls::CachedClusterTls
 #[cfg(feature = "pingora")]
-pub(super) async fn build_peer(upstream: &Upstream, allow_private: bool) -> pingora_core::Result<Box<HttpPeer>> {
-    let addr: SocketAddr = resolve_upstream(upstream, allow_private).await?;
-
+fn peer_at(upstream: &Upstream, addr: SocketAddr) -> pingora_core::Result<Box<HttpPeer>> {
     let tls_enabled = upstream.tls.is_some();
     let sni = upstream
         .tls
@@ -351,38 +388,32 @@ pub(super) async fn build_peer(upstream: &Upstream, allow_private: bool) -> ping
 // Resolution
 // -----------------------------------------------------------------------------
 
-/// Resolve an upstream address to a [`SocketAddr`] with caching and a
-/// private/reserved-range check.
+/// The Pingora error for an upstream that has nothing to dial.
 ///
-/// Tries direct [`SocketAddr`] parsing first. For hostname addresses,
-/// checks a process-wide cache (60 s TTL) before falling back to DNS
-/// via [`spawn_blocking`].
-///
-/// When DNS returns multiple records, prefers IPv4 to avoid
-/// connectivity issues in dual-stack environments.
-///
-/// A resolved (as opposed to literal) address in a private or reserved
-/// range is rejected unless `allow_private` is set or the host is trusted, the
-/// runtime half of the DNS-rebinding / SSRF control. The check runs per request,
-/// so a cached answer is re-validated rather than trusted for its TTL.
+/// Resolution ([`AttemptTarget::dial`]) parses a literal [`SocketAddr`]
+/// directly; a hostname is looked up in a process-wide cache (60 s TTL)
+/// before DNS runs via [`spawn_blocking`]. A resolved (as opposed to
+/// literal) answer in a private or reserved range refuses the whole answer
+/// set unless `allow_private` is set or the host is trusted, the runtime half
+/// of the DNS-rebinding / SSRF control. The check runs per request, so a
+/// cached answer is re-validated rather than trusted for its TTL.
 ///
 /// [`SocketAddr`]: std::net::SocketAddr
 /// [`spawn_blocking`]: tokio::task::spawn_blocking
 #[cfg(feature = "pingora")]
-async fn resolve_upstream(upstream: &Upstream, allow_private: bool) -> pingora_core::Result<SocketAddr> {
-    peer_utils::resolve_upstream_checked(upstream, allow_private)
-        .await
-        .map_err(|error| {
-            // A refused private/reserved address is an upstream reachability
-            // verdict, not a proxy fault, so it surfaces as 502 rather than
-            // the 500 every other resolution failure maps to.
-            let etype = match error {
-                peer_utils::AddressResolutionError::PrivateAddress { .. }
-                | peer_utils::AddressResolutionError::UntrustedRange { .. } => pingora_core::ErrorType::ConnectError,
-                _ => pingora_core::ErrorType::InternalError,
-            };
-            pingora_core::Error::explain(etype, error.to_string())
-        })
+fn resolution_error(error: &AddressResolutionError) -> Box<pingora_core::Error> {
+    // A refused private/reserved address is an upstream reachability
+    // verdict, not a proxy fault, so it surfaces as 502 rather than the 500
+    // every other resolution failure maps to.
+    let etype = if matches!(
+        *error,
+        AddressResolutionError::PrivateAddress { .. } | AddressResolutionError::UntrustedRange { .. }
+    ) {
+        pingora_core::ErrorType::ConnectError
+    } else {
+        pingora_core::ErrorType::InternalError
+    };
+    pingora_core::Error::explain(etype, error.to_string())
 }
 
 // -----------------------------------------------------------------------------
@@ -764,6 +795,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_address_falls_back_to_the_next_without_a_retry() {
+        let connection = ConnectionOptions {
+            connection_timeout: Some(std::time::Duration::from_secs(1)),
+            total_connection_timeout: Some(std::time::Duration::from_secs(5)),
+            ..ConnectionOptions::default()
+        };
+        let mut ctx = ctx_dialing("refused.fallback.test:8080", &["10.0.0.1", "10.0.0.2"], connection);
+
+        let first = execute(&mut ctx).await.expect("the first address should build a peer");
+        assert_eq!(first._address.to_string(), "10.0.0.1:8080");
+        assert_eq!(
+            first.options.total_connection_timeout,
+            Some(std::time::Duration::from_secs(5)),
+            "the first dial keeps the upstream's own timeouts"
+        );
+
+        assert!(
+            super::super::retry_util::fall_back_to_next_address(&mut ctx),
+            "a refused first address falls back to the second"
+        );
+        let second = execute(&mut ctx).await.expect("the second address should build a peer");
+        assert_eq!(second._address.to_string(), "10.0.0.2:8080");
+        assert!(
+            second
+                .options
+                .total_connection_timeout
+                .is_some_and(|total| total <= std::time::Duration::from_secs(5)),
+            "the second dial gets what is left of the attempt's budget"
+        );
+        assert_eq!(
+            second.options.connection_timeout,
+            Some(std::time::Duration::from_secs(1)),
+            "the shorter TCP connect timeout still applies"
+        );
+        assert_eq!(ctx.retries, 0, "a fallback is not a retry");
+        assert!(ctx.pending_backoff.is_none(), "a fallback waits no backoff");
+
+        assert!(
+            !super::super::retry_util::fall_back_to_next_address(&mut ctx),
+            "the attempt stops after the last address"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_address_of_a_tls_name_presents_the_name() {
+        let mut ctx = ctx_dialing(
+            "tls.fallback.test:443",
+            &["10.0.0.3", "10.0.0.4"],
+            ConnectionOptions::default(),
+        );
+        ctx.upstream.as_mut().unwrap().tls = tls_upstream("tls.fallback.test:443", None).tls;
+
+        let first = execute(&mut ctx).await.unwrap();
+        assert!(super::super::retry_util::fall_back_to_next_address(&mut ctx));
+        let second = execute(&mut ctx).await.unwrap();
+
+        assert_eq!(second._address.to_string(), "10.0.0.4:443");
+        assert_eq!(first.sni, "tls.fallback.test");
+        assert_eq!(second.sni, "tls.fallback.test", "the fallback verifies the same name");
+    }
+
+    #[tokio::test]
+    async fn an_unreplayable_streamed_body_does_not_fall_back() {
+        let mut ctx = ctx_dialing(
+            "stream.fallback.test:80",
+            &["10.0.0.5", "10.0.0.6"],
+            ConnectionOptions::default(),
+        );
+        execute(&mut ctx).await.unwrap();
+        ctx.streaming_request_writer_ran = true;
+
+        assert!(
+            !super::super::retry_util::fall_back_to_next_address(&mut ctx),
+            "a streamed writer's output that was not kept cannot be replayed to the next address"
+        );
+    }
+
+    #[test]
+    fn no_dial_plan_means_no_fallback() {
+        let mut ctx = PingoraRequestCtx::default();
+        assert!(!super::super::retry_util::fall_back_to_next_address(&mut ctx));
+    }
+
+    #[tokio::test]
+    async fn reselection_replaces_the_dial_plan() {
+        let mut ctx = ctx_dialing(
+            "first.fallback.test:80",
+            &["10.0.0.7", "10.0.0.8"],
+            ConnectionOptions::default(),
+        );
+        execute(&mut ctx).await.unwrap();
+        peer_utils::seed_dns("second.fallback.test", &[std::net::IpAddr::from([10, 0, 0, 9])]);
+        ctx.upstream_for_retry = Some(make_upstream("second.fallback.test:80"));
+
+        let peer = execute(&mut ctx).await.unwrap();
+        assert_eq!(
+            peer._address.to_string(),
+            "10.0.0.9:80",
+            "a new endpoint resolves its own addresses"
+        );
+        assert!(ctx.dial_plan.as_ref().unwrap().belongs_to("second.fallback.test:80"));
+    }
+
+    #[tokio::test]
     async fn invalid_address_returns_error() {
         assert!(
             build_peer(&make_upstream("invalid host:8080"), false).await.is_err(),
@@ -1095,6 +1230,37 @@ clusters:
         "localhost:8080"
             .to_socket_addrs()
             .is_ok_and(|mut addrs| addrs.next().is_some())
+    }
+
+    /// A context about to dial `address` (`host:port`), whose host DNS
+    /// answers with `ips`, under a pipeline that allows private upstreams.
+    fn ctx_dialing(address: &str, ips: &[&str], connection: ConnectionOptions) -> PingoraRequestCtx {
+        let (host, _port) = address.rsplit_once(':').unwrap();
+        let ips: Vec<std::net::IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+        peer_utils::seed_dns(host, &ips);
+        let mut pipeline =
+            praxis_filter::FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+        pipeline.set_allow_private_upstreams(true);
+        let mut upstream = make_upstream(address);
+        upstream.connection = Arc::new(connection);
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.pinned_pipeline = Some(Arc::new(pipeline));
+        ctx.upstream = Some(upstream);
+        ctx
+    }
+
+    /// Resolve `upstream` to its first checked address, mapping a failure to
+    /// the error `upstream_peer` returns.
+    async fn resolve_upstream(upstream: &Upstream, allow_private: bool) -> pingora_core::Result<SocketAddr> {
+        peer_utils::resolve_upstream_checked(upstream, allow_private)
+            .await
+            .map_err(|error| resolution_error(&error))
+    }
+
+    /// Resolve `upstream` to its first checked address and build its peer,
+    /// as an attempt's first dial does.
+    async fn build_peer(upstream: &Upstream, allow_private: bool) -> pingora_core::Result<Box<HttpPeer>> {
+        peer_at(upstream, resolve_upstream(upstream, allow_private).await?)
     }
 
     /// Create a test upstream with the given address (no TLS).

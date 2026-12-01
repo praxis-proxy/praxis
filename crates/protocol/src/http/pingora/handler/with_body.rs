@@ -38,7 +38,8 @@ use super::{
     metrics_util::emit_request_metrics,
     request_body_filter, request_filter, response_body_filter, response_filter, response_trailer_filter,
     response_trailers,
-    retry_util::{handle_connect_failure, release_retry_state},
+    retry::is_dial_failure,
+    retry_util::{fall_back_to_next_address, handle_connect_failure, release_retry_state},
     span_util::record_response_span_attributes,
     upstream_peer, upstream_request, via,
 };
@@ -504,6 +505,13 @@ impl ProxyHttp for PingoraHttpHandler {
             e.set_retry(false);
             return e;
         }
+        // A refused address is not the endpoint's verdict when its name has
+        // other addresses: dial the next one before the retry policy decides.
+        if is_dial_failure(&e) && fall_back_to_next_address(ctx) {
+            let mut e = e;
+            e.set_retry(true);
+            return e;
+        }
         handle_connect_failure(ctx, e)
     }
 
@@ -698,6 +706,9 @@ impl ProxyHttp for PingoraHttpHandler {
         }
         if ctx.retries > 0 {
             metrics::record_upstream_retry(cluster, metrics::RETRY_RESULT_SUCCESS);
+        }
+        if let Some(plan) = ctx.dial_plan.as_ref() {
+            plan.record_connected();
         }
         connected_to_upstream::record_connected(reused, digest, ctx);
         Ok(())

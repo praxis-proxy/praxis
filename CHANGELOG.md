@@ -128,6 +128,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking:** an HTTP cluster endpoint hostname is refused (502) when any
+  of its DNS answers is private or reserved, not only the address dialed, as
+  TCP upstreams and forward-proxy destinations already were. A fallback to
+  the next address could otherwise dial a private answer. A name that
+  returns a public IPv4 address alongside a private IPv6 one, which worked
+  before, now needs `trusted_private_endpoints` (RFC 1918 and unique-local
+  answers) or `insecure_options.allow_private_upstreams`. (#1599)
+
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
   dimension, so the new off-by-default `status_code` would have needed a
@@ -259,6 +267,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   CORS/CSRF settings.
 
 ### Fixed
+
+- HTTP upstreams fall back across the addresses their name resolves to. When
+  a TCP connect is refused, has no route, or times out, the next checked
+  address is dialed within the attempt's connect budget
+  (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer), for up to four addresses, without resolving the name
+  again. Before, only the first IPv4 address was dialed, so a name whose
+  IPv4 address refused (a backend listening on `::1` only, say) failed even
+  when another address answered, and retries dialed the same address. This
+  applies to configured endpoints and to forward-proxy destinations. A
+  fallback is not a retry: it works with `max_retries: 0`, takes no retry
+  budget, and is allowed for non-idempotent methods, since nothing reached
+  the upstream. Retries the policy allows move on to the next address, and
+  later requests to a configured endpoint dial the address that answered
+  first for 60 s. TLS handshake failures do not fall back. Host and SNI are
+  unchanged. (#1599)
 
 - Deprecation warnings describe settings in the candidate configuration without
   implying that the configuration is already active.

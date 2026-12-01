@@ -456,7 +456,7 @@ mod tests {
                 "upstream_connect_refused",
             ),
             (
-                "connection timeout (100 ms) expired connecting to 10.0.0.1:80",
+                "connecting to 10.0.0.1:80: connection timeout (100 ms) expired",
                 504,
                 "upstream_connect_timeout",
             ),
