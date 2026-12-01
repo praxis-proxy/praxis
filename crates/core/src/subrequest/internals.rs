@@ -17,7 +17,7 @@ use metrics::{counter, histogram};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
-use super::types::{SubRequestError, SubResponse};
+use super::types::{ExchangeFailure, RequestProgress, SubRequestError, SubResponse};
 use crate::{
     backend,
     circuit::{CircuitBreakerConfig, CircuitBreakerRegistry, CircuitToken, PeerKey},
@@ -30,6 +30,8 @@ use crate::{
 
 /// Metric name for total streaming sub-request count (with termination label).
 pub(super) const SUBREQUEST_STREAMS_TOTAL: &str = "praxis_subrequest_streams_total";
+/// Metric name for clean streams that time out waiting to return a pooled connection.
+pub(super) const SUBREQUEST_POOL_RELEASE_TIMEOUTS_TOTAL: &str = "praxis_subrequest_pool_release_timeouts_total";
 /// Metric name for streaming sub-request duration histogram.
 pub(super) const SUBREQUEST_STREAM_DURATION_SECONDS: &str = "praxis_subrequest_stream_duration_seconds";
 /// Metric name for streaming sub-request total bytes counter.
@@ -293,6 +295,8 @@ pub(super) struct CircuitGuard<'reg> {
     token: Option<CircuitToken>,
     /// Drop releases the slot instead of recording a failure.
     neutral_on_drop: bool,
+    /// Admission waits are client policy, not upstream circuit failures.
+    upload_control: Option<Arc<dyn super::UploadControl>>,
 }
 
 impl<'reg> CircuitGuard<'reg> {
@@ -303,7 +307,20 @@ impl<'reg> CircuitGuard<'reg> {
             peer,
             token: Some(token),
             neutral_on_drop: false,
+            upload_control: None,
         }
+    }
+
+    /// Observe the exchange's phase without holding a lock while it waits.
+    pub(super) fn observe_upload(&mut self, control: Option<Arc<dyn super::UploadControl>>) {
+        self.upload_control = control;
+    }
+
+    /// Whether the current interruption is caused by policy admission.
+    fn in_admission(&self) -> bool {
+        self.upload_control
+            .as_ref()
+            .is_some_and(|control| control.in_admission())
     }
 
     /// A later drop releases the slot without a success or a failure.
@@ -319,7 +336,9 @@ impl<'reg> CircuitGuard<'reg> {
         let Some(token) = self.token.take() else {
             return;
         };
-        if matches!(
+        if self.in_admission() {
+            self.registry.release(&self.peer, token);
+        } else if matches!(
             err,
             SubRequestError::Connect(_) | SubRequestError::Io(_) | SubRequestError::DeadlineExceeded
         ) {
@@ -355,7 +374,7 @@ impl<'reg> CircuitGuard<'reg> {
 impl Drop for CircuitGuard<'_> {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
-            if self.neutral_on_drop {
+            if self.neutral_on_drop || self.in_admission() {
                 self.registry.release(&self.peer, token);
             } else {
                 self.registry.record_failure(&self.peer, token);
@@ -453,12 +472,25 @@ pub(super) fn ensure_host_header(headers: &mut HeaderMap, address: SocketAddr) -
 /// Map a transport failure onto the sub-request error it means.
 ///
 /// Message text is carried through unchanged so callers keep seeing the
-/// transport's own diagnostics.
-pub(super) fn transport_error(err: EgressError) -> SubRequestError {
+/// transport's own diagnostics. An HTTP/2 refusal or abort is reported as
+/// [`SubRequestError::Io`] and its class recorded on `progress`.
+pub(super) fn transport_error(err: EgressError, progress: Option<&RequestProgress>) -> SubRequestError {
+    let failure = match &err {
+        EgressError::Refused(_) => Some(ExchangeFailure::Refused),
+        EgressError::Aborted(_) => Some(ExchangeFailure::Aborted),
+        EgressError::InvalidRequest(_) | EgressError::Connect(_) | EgressError::Io(_) | EgressError::Unavailable => {
+            None
+        },
+    };
+    if let Some((progress, failure)) = progress.zip(failure) {
+        progress.record_exchange_failure(failure);
+    }
     match err {
         EgressError::InvalidRequest(message) => SubRequestError::InvalidRequest(message),
         EgressError::Connect(message) => SubRequestError::Connect(message),
-        EgressError::Io(message) => SubRequestError::Io(message),
+        EgressError::Io(message) | EgressError::Refused(message) | EgressError::Aborted(message) => {
+            SubRequestError::Io(message)
+        },
         unavailable @ EgressError::Unavailable => SubRequestError::Connect(unavailable.to_string()),
     }
 }

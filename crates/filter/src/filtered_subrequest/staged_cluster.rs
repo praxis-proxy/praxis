@@ -95,7 +95,7 @@ pub(super) fn repin_cluster(ctx: &mut HttpFilterContext<'_>, pinned: Option<&Pin
     let Some(pinned) = pinned else {
         return;
     };
+    ctx.selected_endpoint_index = Some(pinned.lease.index);
     ctx.cluster = Some(std::sync::Arc::clone(pinned.cluster.name_arc()));
-    let (protocol, provider) = pinned.cluster.entry().application();
-    ctx.publish_selected_application(protocol, provider);
+    pinned.cluster.entry().publish_application(ctx);
 }

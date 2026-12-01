@@ -19,8 +19,8 @@ use tracing::{Instrument as _, debug, warn};
 
 use super::{
     internals::{
-        SUBREQUEST_STREAM_BYTES_TOTAL, SUBREQUEST_STREAM_DURATION_SECONDS, SUBREQUEST_STREAMS_TOTAL,
-        SubRequestConnector, transport_error,
+        SUBREQUEST_POOL_RELEASE_TIMEOUTS_TOTAL, SUBREQUEST_STREAM_BYTES_TOTAL, SUBREQUEST_STREAM_DURATION_SECONDS,
+        SUBREQUEST_STREAMS_TOTAL, SubRequestConnector, transport_error,
     },
     types::{SubRequestError, SubResponseBody},
 };
@@ -177,7 +177,7 @@ impl<C: Connector> SubResponseBody<C> {
                     Ok(Completion::Incomplete) => {},
                     Err(err) => {
                         self.shutdown_and_done("h2_error").await;
-                        return Err(transport_error(err));
+                        return Err(transport_error(err, None));
                     },
                 }
 
@@ -196,13 +196,13 @@ impl<C: Connector> SubResponseBody<C> {
                     },
                     Err(err) => {
                         self.shutdown_and_done("io_error").await;
-                        Err(transport_error(err))
+                        Err(transport_error(err, None))
                     },
                 }
             },
             Ok(Err(err)) => {
                 self.shutdown_and_done("io_error").await;
-                Err(transport_error(err))
+                Err(transport_error(err, None))
             },
             Err(_elapsed) => {
                 // Distinguish stream deadline, read timeout, and idle timeout.
@@ -229,8 +229,7 @@ impl<C: Connector> SubResponseBody<C> {
     ///
     /// `done` is set before the first `.await`, so cancellation of
     /// the cleanup future leaves the body in a valid terminal state.
-    /// The permit is moved into the boxed future so cancellation
-    /// releases it immediately.
+    /// Cancellation drops the owned session and admission permit.
     async fn shutdown_and_done(&mut self, termination: &'static str) {
         debug!(
             termination,
@@ -244,11 +243,13 @@ impl<C: Connector> SubResponseBody<C> {
         if let Some(session) = self.session.take() {
             let permit = self.permit.take();
             let connector = self.connector.take();
-            Box::pin(async move {
-                dispose_abnormal(session, connector.as_ref()).await;
-                drop(permit);
-            })
-            .await;
+            let deadline = self.stream_deadline;
+            let cleanup = async move {
+                let _permit = permit;
+                let _result = finish_within_deadline(deadline, dispose_abnormal(session, connector.as_ref())).await;
+            };
+            // The original termination remains authoritative if cleanup stalls.
+            Box::pin(cleanup).await;
         }
         self.connector.take();
     }
@@ -257,26 +258,35 @@ impl<C: Connector> SubResponseBody<C> {
     ///
     /// `done` is set before the first `.await`, so cancellation of
     /// the release future leaves the body in a valid terminal state.
-    /// The permit is moved into the boxed future so cancellation
-    /// releases it immediately.
+    /// Cancellation drops the owned session and admission permit.
     async fn release_session(&mut self) {
-        debug!(
-            duration_s = self.stream_started_at.elapsed().as_secs_f64(),
-            bytes = self.received_bytes,
-            chunks = self.chunk_count,
-            "sub-request: stream completed"
-        );
-        self.record_stream_metrics("eof");
         self.done = true;
-        if let (Some(session), Some(connector)) = (self.session.take(), self.connector.as_ref()) {
-            let permit = self.permit.take();
-            Box::pin(async move {
-                connector.inner.release(session, true).await;
-                drop(permit);
-            })
-            .await;
+        let session = self.session.take();
+        let connector = self.connector.take();
+        let _permit = self.permit.take();
+        let deadline = self.stream_deadline;
+        let mut metrics = ReleaseMetrics {
+            body: self,
+            termination: "cancel",
+        };
+        let result = if let (Some(session), Some(connector)) = (session, connector) {
+            let release = Box::pin(connector.inner.release(session, true));
+            finish_within_deadline(deadline, release).await
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            counter!(SUBREQUEST_POOL_RELEASE_TIMEOUTS_TOTAL).increment(1);
         }
-        self.connector.take();
+        metrics.termination = "eof";
+        debug!(
+            release_timed_out = result.is_err(),
+            duration_s = metrics.body.stream_started_at.elapsed().as_secs_f64(),
+            bytes = metrics.body.received_bytes,
+            chunks = metrics.body.chunk_count,
+            "sub-request: stream release finished"
+        );
+        drop(metrics);
     }
 
     /// Explicitly cancel the streaming response.
@@ -321,8 +331,10 @@ impl<C: Connector> Drop for SubResponseBody<C> {
         let connector = self.connector.take();
         let permit = self.permit.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let deadline = self.stream_deadline;
             handle.spawn(async move {
-                Box::pin(dispose_abnormal(session, connector.as_ref())).await;
+                let cleanup = Box::pin(dispose_abnormal(session, connector.as_ref()));
+                let _result = finish_within_deadline(deadline, cleanup).await;
                 drop(permit);
             });
         }
@@ -332,6 +344,35 @@ impl<C: Connector> Drop for SubResponseBody<C> {
 // -----------------------------------------------------------------------------
 // Utilities
 // -----------------------------------------------------------------------------
+
+/// Record one terminal outcome even when a caller cancels during pool release.
+struct ReleaseMetrics<'body, C: Connector> {
+    /// Body with final byte and duration counters.
+    body: &'body mut SubResponseBody<C>,
+    /// Cancellation until the release future returns a terminal outcome.
+    termination: &'static str,
+}
+
+impl<C: Connector> Drop for ReleaseMetrics<'_, C> {
+    fn drop(&mut self) {
+        self.body.record_stream_metrics(self.termination);
+    }
+}
+
+/// Bound connector cleanup by the stream lifetime even after the last body read.
+async fn finish_within_deadline(
+    deadline: Option<tokio::time::Instant>,
+    cleanup: impl Future<Output = ()>,
+) -> Result<(), SubRequestError> {
+    if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, cleanup)
+            .await
+            .map_err(|_elapsed| SubRequestError::DeadlineExceeded)
+    } else {
+        cleanup.await;
+        Ok(())
+    }
+}
 
 /// Dispose of a session after abnormal termination (cancel, timeout,
 /// error): hand it back to its connector without keepalive, so the backend

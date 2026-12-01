@@ -25,6 +25,7 @@
 )]
 #![allow(let_underscore_drop, reason = "development tooling")]
 
+mod artifact_path;
 #[cfg(feature = "dev")]
 mod benchmark;
 #[cfg(feature = "dev")]
@@ -35,6 +36,7 @@ mod features;
 #[cfg(feature = "dev")]
 mod filter_docs;
 mod fips;
+mod library_consumer;
 mod lint_deps;
 mod lint_doc_links;
 mod lint_example_tests;
@@ -62,6 +64,9 @@ struct Cli {
 /// Available xtask subcommands.
 #[derive(Subcommand)]
 enum Command {
+    /// Print the praxis executable from Cargo JSON messages on standard input.
+    ArtifactPath,
+
     /// Start a quick HTTP test server returning a static
     /// response to every request.
     #[cfg(feature = "dev")]
@@ -91,6 +96,9 @@ enum Command {
     /// Check that workspace dependency versions use
     /// three-component semver.
     LintDeps(lint_deps::Args),
+
+    /// Check a standalone library consumer without workspace patches.
+    CheckLibraryConsumer,
 
     /// Check that relative Markdown links resolve to files
     /// that exist on disk.
@@ -125,6 +133,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Command::ArtifactPath => artifact_path::run(),
         #[cfg(feature = "dev")]
         Command::Echo(args) => echo::run(args),
         #[cfg(feature = "dev")]
@@ -143,6 +152,7 @@ fn main() {
         Command::Features(args) => features::run(&args),
         Command::Fips(args) => fips::run(args),
         Command::LintDeps(args) => lint_deps::run(args),
+        Command::CheckLibraryConsumer => library_consumer::run(),
         Command::LintDocLinks(args) => lint_doc_links::run(args),
         Command::LintExampleTests(args) => lint_example_tests::run(args),
         Command::Publish(args) => publish::run(&args),

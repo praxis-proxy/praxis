@@ -14,7 +14,7 @@ use praxis_core::{config::Cluster, subrequest::SubRequestClient};
 
 use super::{
     StagedCluster, StagedUpstream,
-    tests::{callout_registry, drain, spawn_raw_backend},
+    tests::{callout_registry, drain, register_completion_observer, spawn_raw_backend},
 };
 use crate::{
     CalloutResponse, ClusterRef, FilterAction, FilterError, FilterFactory, FilterPipeline, FilterRegistry,
@@ -359,6 +359,38 @@ async fn staged_cluster_repins_after_a_retargeting_filter() {
     );
 }
 
+/// Re-pinning restores the declaration after the executor clears selected metadata.
+#[test]
+fn staged_cluster_repin_restores_image_modality() {
+    use praxis_core::config::InputModality::Image;
+
+    let declared = cluster(
+        &["127.0.0.1:8080".parse().unwrap()],
+        "http:\n  input_modalities: [image]\n",
+    );
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.extensions = staged(&target);
+    let (upstream, pinned) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
+    assert!(
+        ctx.selected_input_modality_declared(Image),
+        "staging publishes image support"
+    );
+
+    super::repin_staged_upstream(&mut ctx, Some(&upstream));
+    assert!(
+        !ctx.selected_input_modality_declared(Image),
+        "restoring the endpoint clears metadata"
+    );
+
+    super::staged_cluster::repin_cluster(&mut ctx, Some(&pinned));
+    assert!(
+        ctx.selected_input_modality_declared(Image),
+        "re-pinning restores image support"
+    );
+}
+
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn staged_cluster_and_staged_upstream_conflict() {
@@ -488,6 +520,59 @@ async fn staged_cluster_releases_on_every_exit() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::large_futures,
+    reason = "opens a staged stream and leaves its final output pending"
+)]
+async fn staged_cluster_releases_before_completion_output_is_drained() {
+    let (addr, backend) = spawn_raw_backend(OK).await;
+    let declared = cluster(&[addr], "max_connections: 1\n");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let streaming = pipeline(
+        "- filter: test_streaming_selector\n- filter: callout_completion_observer\n- filter: test_terminal_event",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
+    let opened = executor(Duration::from_secs(5))
+        .run(
+            &streaming,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { mut body, .. } = opened else {
+        panic!("the chain selected streaming");
+    };
+    assert_eq!(target.active_requests(), 1, "the open upstream holds admission");
+    let mut upstream = Vec::new();
+    while upstream.len() < b"ok".len() {
+        let chunk = body.next_chunk().await.unwrap().expect("upstream payload must arrive");
+        upstream.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        upstream, b"ok",
+        "the backend payload arrives before local terminal output"
+    );
+    assert_eq!(
+        body.next_chunk().await.unwrap().unwrap(),
+        bytes::Bytes::from_static(b"data: [DONE]\n\n")
+    );
+    assert_eq!(target.active_requests(), 0, "local output holds no upstream admission");
+    assert!(
+        statuses.lock().unwrap().is_empty(),
+        "the caller has not finished draining"
+    );
+    assert_eq!(body.next_chunk().await.unwrap(), None);
+    assert_eq!(*statuses.lock().unwrap(), [200]);
+    backend.abort();
+}
+
+#[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn staged_cluster_streams() {
     let (addr, backend) =
@@ -598,4 +683,1018 @@ async fn staged_cluster_sheds_a_callout_at_max_connections() {
     let reopened = executor.run(&streaming, &get(), staged(&target), deadline).await;
     backend.abort();
     assert!(reopened.is_ok(), "the released slot admits the next callout");
+}
+
+// -----------------------------------------------------------------------------
+// Retries and Passive Health
+// -----------------------------------------------------------------------------
+
+/// `503` with an empty body.
+const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+
+/// An address nothing listens on, refused immediately.
+async fn closed_addr() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// Retry policy YAML retrying `conditions`, with optional extra lines.
+fn retry_policy(conditions: &str, extra: &str) -> String {
+    format!("retry_policy:\n  max_retries: 2\n  retriable_conditions: [{conditions}]\n{extra}")
+}
+
+/// A `POST /` sub-request with a small body.
+fn post() -> SubRequest {
+    SubRequest {
+        method: http::Method::POST,
+        body: bytes::Bytes::from_static(b"{}"),
+        ..get()
+    }
+}
+
+#[tokio::test]
+async fn cluster_callout_retries_connect_failure_on_another_endpoint() {
+    let dead = closed_addr().await;
+    let (live, live_hits, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[dead, live], &retry_policy("connect_failure", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+
+    assert_eq!(response.status, 200, "the retry reached the live endpoint");
+    assert_eq!(hits(&live_hits), 1, "the live endpoint answered once");
+}
+
+#[tokio::test]
+async fn cluster_callout_retries_retriable_status() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let seen: Seen = Arc::default();
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("- filter: test_cluster_recorder\n", &registry(&seen, live), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 200, "the 503 was retried on the other endpoint");
+    assert_eq!((hits(&failing_hits), hits(&live_hits)), (1, 1), "one attempt each");
+    let response_phases: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(phase, ..)| *phase == "response")
+        .map(|(_, _, upstream)| upstream.clone())
+        .collect();
+    assert_eq!(
+        response_phases,
+        vec![Some(live.to_string())],
+        "response filters run once, on the final attempt"
+    );
+}
+
+#[tokio::test]
+async fn cluster_callout_does_not_retry_post_without_opt_in() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &post(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 503, "a POST is not replayed without opt-in");
+    assert_eq!((hits(&failing_hits), hits(&live_hits)), (1, 0), "only one attempt");
+}
+
+#[tokio::test]
+async fn cluster_callout_retries_post_with_allow_non_idempotent() {
+    let (failing, _failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, _live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(
+        &[failing, live],
+        &retry_policy("status_5xx", "  allow_non_idempotent: true\n"),
+    );
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &post(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 200, "an opted-in POST is replayed");
+}
+
+#[tokio::test]
+async fn cluster_callout_respects_retry_budget() {
+    let (failing, _failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let budget = "  retry_budget:\n    percent: 0.0\n    min_retries_per_second: 0\n";
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", budget));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 503, "an empty retry budget admits no retry");
+    assert_eq!(hits(&live_hits), 0, "the other endpoint was never dialed");
+}
+
+#[tokio::test]
+async fn cluster_callout_stops_at_step_deadline() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let backoff = "  backoff:\n    base_interval_ms: 5000\n    max_interval_ms: 5000\n";
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", backoff));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let short = executor(Duration::from_millis(300));
+    let started = Instant::now();
+    let response = run_buffered(&short, &pipeline, &get(), staged(&target)).await.unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "no backoff runs past the step deadline: took {:?}, status {}, hits {} / {}",
+        started.elapsed(),
+        response.status,
+        hits(&failing_hits),
+        hits(&live_hits)
+    );
+    assert!(
+        matches!(response.status, 200 | 503 | 504),
+        "the callout ends with a retry, the failed attempt, or the deadline: {}",
+        response.status
+    );
+}
+
+#[tokio::test]
+async fn cluster_callout_stops_when_credentials_would_change() {
+    let (failing, _failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (other, other_hits, other_backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[failing, other], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let mut extensions = staged(&target);
+    let mut pending = crate::PendingCredentials::new();
+    pending.push(
+        crate::DeferredCredential::new(
+            &failing.to_string(),
+            http::header::AUTHORIZATION,
+            "Bearer only-for-the-first".to_owned(),
+        )
+        .unwrap(),
+    );
+    extensions.insert(pending);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), extensions)
+        .await
+        .unwrap();
+    failing_backend.abort();
+    other_backend.abort();
+
+    assert_eq!(response.status, 503, "the failed attempt's result is returned");
+    assert_eq!(
+        hits(&other_hits),
+        0,
+        "an endpoint with different credentials is never dialed"
+    );
+}
+
+#[tokio::test]
+async fn cluster_callout_streaming_retries_before_headers() {
+    let (failing, _failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, live_backend) =
+        spawn_raw_backend("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("- filter: test_streaming_selector\n", &callout_registry(), &[declared]);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let opened = executor(Duration::from_secs(5))
+        .run(&pipeline, &get(), staged(&target), deadline)
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { response, mut body } = opened else {
+        panic!("the chain selected streaming mode");
+    };
+    let payload = drain(&mut body).await.unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 200, "the 503 was retried before streaming began");
+    assert_eq!(payload, b"hello", "the stream comes from the retried endpoint");
+}
+
+#[tokio::test]
+async fn truncated_stream_counts_as_an_endpoint_failure() {
+    let (peer, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort").await;
+    let health = "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
+    let declared = cluster(&[peer], health);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("- filter: test_streaming_selector\n", &callout_registry(), &[declared]);
+    let opened = executor(Duration::from_secs(5))
+        .run(
+            &pipeline,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { response, mut body } = opened else {
+        panic!("the chain selected streaming mode");
+    };
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert_eq!(response.status, 200);
+    assert!(state.endpoints()[0].is_healthy());
+    let _result = drain(&mut body).await;
+    assert!(!state.endpoints()[0].is_healthy());
+    backend.abort();
+}
+
+#[tokio::test]
+async fn cluster_callout_records_passive_health_per_attempt() {
+    let (failing, _failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, _live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let health = "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
+    let declared = cluster(&[failing, live], &format!("{health}{}", retry_policy("status_5xx", "")));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let pipeline = pipeline(
+        "- filter: callout_completion_observer",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 200, "the retry succeeded");
+    assert_eq!(*statuses.lock().unwrap(), [200], "attempts share one completion");
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(
+        !state.endpoints()[0].is_healthy(),
+        "the failed attempt ejected its endpoint"
+    );
+    assert!(
+        state.endpoints()[1].is_healthy(),
+        "the successful endpoint stays healthy"
+    );
+}
+
+#[tokio::test]
+async fn staged_upstream_is_never_retried() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let pipeline = pipeline("[]", &callout_registry(), &[]);
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(failing.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    }));
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), extensions)
+        .await
+        .unwrap();
+    failing_backend.abort();
+
+    assert_eq!(response.status, 503, "a staged upstream returns its response as is");
+    assert_eq!(hits(&failing_hits), 1, "a staged upstream is dialed once");
+}
+
+#[tokio::test]
+async fn cluster_callout_caps_each_attempt_at_per_try_timeout() {
+    let (silent, silent_backend) = spawn_silent_backend().await;
+    let per_try = "retry_policy:\n  per_try_timeout_ms: 100\n";
+    let declared = cluster(&[silent], per_try);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let slow_step = executor(Duration::from_secs(3));
+
+    let started = Instant::now();
+    let response = run_buffered(&slow_step, &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    silent_backend.abort();
+
+    assert_eq!(response.status, 504, "the stalled attempt timed out");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "per_try_timeout_ms ends the attempt long before the 3 s step: took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn cluster_callout_oversized_response_does_not_eject_the_endpoint() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789").await;
+    let health = "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
+    let declared = cluster(&[addr], health);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), std::slice::from_ref(&declared));
+    let client = SubRequestClient::new(crate::test_support::connector(4, None));
+    let downstream = SubrequestRuntime::new(None, false, None, Instant::now());
+    let tight = FilteredSubrequestExecutor::for_callout(client, downstream, 0, 4, Duration::from_secs(5));
+
+    let outcome = tight
+        .run_classified(
+            &pipeline,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    backend.abort();
+
+    assert!(matches!(
+        outcome.unwrap(),
+        crate::CalloutOutcome::ResponseTooLarge { limit: 4, .. }
+    ));
+
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(
+        state.endpoints()[0].is_healthy(),
+        "a response over the caller's own limit says nothing about the endpoint"
+    );
+}
+
+#[test]
+fn caller_side_outcomes_are_not_endpoint_observations() {
+    use super::{
+        attempt::{AttemptResult, facts},
+        types::{ResponseOrigin, TransportFailure},
+    };
+
+    let synthesized = |failure: TransportFailure| {
+        AttemptResult::Buffered(Box::new((
+            crate::SubResponse {
+                version: http::Version::HTTP_11,
+                status: 503,
+                headers: HeaderMap::new(),
+                body: bytes::Bytes::new(),
+            },
+            ResponseOrigin::Transport,
+            Some(failure),
+        )))
+    };
+    for failure in [
+        TransportFailure::AdmissionTimeout,
+        TransportFailure::CircuitOpen,
+        TransportFailure::ResponseTooLarge { actual: 10, limit: 4 },
+    ] {
+        assert!(
+            !facts(&synthesized(failure), true, None).contacted,
+            "{failure:?} is decided on the caller side and must not reach passive health"
+        );
+    }
+    for failure in [
+        TransportFailure::Connect,
+        TransportFailure::Io,
+        TransportFailure::DeadlineExceeded,
+    ] {
+        let observed = facts(&synthesized(failure), true, None);
+        assert!(
+            observed.contacted && observed.failure,
+            "{failure:?} counts against the endpoint"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cluster_callout_request_timeout_bounds_the_whole_callout() {
+    let (silent, silent_backend) = spawn_silent_backend().await;
+    let declared = cluster(&[silent], "retry_policy:\n  request_timeout_ms: 150\n");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let slow_step = executor(Duration::from_secs(3));
+
+    let started = Instant::now();
+    let response = run_buffered(&slow_step, &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    silent_backend.abort();
+
+    assert_eq!(response.status, 504, "the callout timed out");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "request_timeout_ms ends the callout long before the 3 s step: took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn cluster_callout_redial_is_charged_to_the_retry_budget() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let budget = "  retry_budget:\n    percent: 0.0\n    min_retries_per_second: 1\n";
+    let declared = cluster(&[failing], &retry_policy("status_5xx", budget));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+
+    assert_eq!(response.status, 503, "every attempt failed");
+    assert_eq!(
+        hits(&failing_hits),
+        2,
+        "the one token paid for one redial, then the budget stopped it"
+    );
+    assert!(
+        !target.entry().retry_state().budget().try_acquire(),
+        "the redial spent the token"
+    );
+}
+
+#[tokio::test]
+async fn ring_hash_fallback_to_a_tried_endpoint_is_a_redial() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let strategy = "load_balancer_strategy:\n  ring_hash: {}\n";
+    let declared = cluster(&[failing], &format!("{strategy}{}", retry_policy("status_5xx", "")));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+
+    assert_eq!(response.status, 503, "the failure is returned");
+    assert_eq!(
+        hits(&failing_hits),
+        3,
+        "the hashed endpoint got the attempt and both retries"
+    );
+    assert_eq!(target.active_requests(), 0, "no selection lease is left behind");
+}
+
+#[test]
+fn a_cancelled_attempt_is_an_endpoint_failure() {
+    let facts = super::attempt::AttemptFacts::cancelled();
+    assert!(facts.contacted, "the cancelled attempt had dialed its endpoint");
+    assert!(facts.failure, "it counts against that endpoint");
+    assert_eq!(
+        facts.outcome,
+        praxis_core::retry::RetryOutcome::Other,
+        "it is never retried"
+    );
+}
+
+#[test]
+fn local_request_errors_are_not_endpoint_observations() {
+    use praxis_core::{retry::RetryOutcome, subrequest::SubRequestError};
+
+    use super::{
+        attempt::{AttemptResult, facts},
+        transport::classify_transport_failure,
+        types::TransportFailure,
+    };
+
+    let error = SubRequestError::InvalidRequest("bad authority".to_owned());
+    let (_, kind) = classify_transport_failure(&error);
+    assert_eq!(kind, TransportFailure::InvalidRequest, "a local error keeps its class");
+
+    let streaming = facts(&AttemptResult::Streaming(Box::new(Err(error))), true, None);
+    let buffered = facts(
+        &AttemptResult::Buffered(Box::new((
+            crate::SubResponse {
+                version: http::Version::HTTP_11,
+                status: 502,
+                headers: HeaderMap::new(),
+                body: bytes::Bytes::new(),
+            },
+            super::types::ResponseOrigin::Transport,
+            Some(kind),
+        ))),
+        true,
+        None,
+    );
+    for (mode, observed) in [("streaming", streaming), ("buffered", buffered)] {
+        assert!(
+            !observed.contacted,
+            "{mode}: a local error must not reach passive health"
+        );
+        assert_eq!(
+            observed.outcome,
+            RetryOutcome::Other,
+            "{mode}: a local error is never retried"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cluster_callout_retry_reuses_its_admission_slot() {
+    let dead = closed_addr().await;
+    let (live, live_hits, backend) = spawn_counting_backend(OK).await;
+    let extra = format!("max_connections: 1\n{}", retry_policy("connect_failure", ""));
+    let declared = cluster(&[dead, live], &extra);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+
+    assert_eq!(response.status, 200, "the retry ran within the callout's one slot");
+    assert_eq!(hits(&live_hits), 1, "the live endpoint answered once");
+    assert_eq!(target.active_requests(), 0, "the slot went back afterwards");
+}
+
+#[tokio::test]
+async fn cluster_callout_does_not_retry_delete_without_opt_in() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let delete = SubRequest {
+        method: http::Method::DELETE,
+        ..get()
+    };
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &delete, staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 503, "a DELETE is not replayed without opt-in");
+    assert_eq!((hits(&failing_hits), hits(&live_hits)), (1, 0), "only one attempt");
+}
+
+#[tokio::test]
+async fn cluster_callout_step_deadline_counts_the_stalled_attempt_against_its_endpoint() {
+    let (silent, silent_backend) = spawn_silent_backend().await;
+    let health = "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
+    let declared = cluster(&[silent], health);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), std::slice::from_ref(&declared));
+
+    let response = run_buffered(
+        &executor(Duration::from_millis(300)),
+        &pipeline,
+        &get(),
+        staged(&target),
+    )
+    .await
+    .unwrap();
+    silent_backend.abort();
+
+    assert_eq!(response.status, 504, "the step deadline ended the stalled attempt");
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(
+        !state.endpoints()[0].is_healthy(),
+        "the attempt the deadline cancelled still counts as an endpoint failure"
+    );
+}
+
+/// Replaces the request body with `{}` in the request-body phase.
+struct ShrinkBodyFilter;
+
+#[async_trait::async_trait]
+impl HttpFilter for ShrinkBodyFilter {
+    fn name(&self) -> &'static str {
+        "test_shrink_body"
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn request_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
+    }
+
+    async fn on_request_body(
+        &self,
+        _ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<bytes::Bytes>,
+        _end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        *body = Some(bytes::Bytes::from_static(b"{}"));
+        Ok(FilterAction::Continue)
+    }
+}
+
+#[tokio::test]
+async fn cluster_callout_replay_limit_counts_the_original_body() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (live, live_hits, live_backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(
+        &[failing, live],
+        &retry_policy(
+            "status_5xx",
+            "  allow_non_idempotent: true\n  retry_body_limit_bytes: 16\n",
+        ),
+    );
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_shrink_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(ShrinkBodyFilter)))),
+        )
+        .unwrap();
+    let pipeline = pipeline("- filter: test_shrink_body\n", &registry, &[declared]);
+    let oversized = SubRequest {
+        body: bytes::Bytes::from(vec![b'x'; 64]),
+        ..post()
+    };
+
+    let response = run_buffered(
+        &executor(Duration::from_secs(5)),
+        &pipeline,
+        &oversized,
+        staged(&target),
+    )
+    .await
+    .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 503, "a body over the replay limit is not replayed");
+    assert_eq!((hits(&failing_hits), hits(&live_hits)), (1, 0), "only one attempt");
+}
+
+/// A raw backend that sends `response` and then holds the connection open.
+async fn spawn_stalling_backend(response: &'static str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let _bytes_read = socket.read(&mut buf).await;
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+/// Passive health that ejects an endpoint after one failure.
+const EJECT_ON_FIRST_FAILURE: &str =
+    "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
+
+#[tokio::test]
+async fn retried_streaming_attempt_is_not_charged_for_the_final_stream() {
+    let (limited, limited_backend) =
+        spawn_raw_backend("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n").await;
+    let (truncated, truncated_backend) =
+        spawn_raw_backend("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 20\r\n\r\nshort").await;
+    let policy = retry_policy("", "  retriable_status_codes: [429]\n");
+    let declared = cluster(&[limited, truncated], &format!("{EJECT_ON_FIRST_FAILURE}{policy}"));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline(
+        "- filter: test_streaming_selector\n",
+        &callout_registry(),
+        std::slice::from_ref(&declared),
+    );
+
+    let opened = executor(Duration::from_secs(5))
+        .run(
+            &pipeline,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { response, mut body } = opened else {
+        panic!("the chain selected streaming mode");
+    };
+    let _truncated = drain(&mut body).await;
+    limited_backend.abort();
+    truncated_backend.abort();
+
+    assert_eq!(response.status, 503, "the 429 was retried and the 503 is final");
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(
+        state.endpoints()[0].is_healthy(),
+        "the retried endpoint is not charged for the final stream's truncation"
+    );
+    assert!(
+        !state.endpoints()[1].is_healthy(),
+        "the 503 counts against its own endpoint"
+    );
+}
+
+#[tokio::test]
+async fn stream_outliving_the_step_deadline_is_not_an_endpoint_failure() {
+    let (slow, backend) = spawn_stalling_backend("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort").await;
+    let declared = cluster(&[slow], EJECT_ON_FIRST_FAILURE);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline(
+        "- filter: test_streaming_selector\n",
+        &callout_registry(),
+        std::slice::from_ref(&declared),
+    );
+
+    let opened = executor(Duration::from_millis(300))
+        .run(
+            &pipeline,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { mut body, .. } = opened else {
+        panic!("the chain selected streaming mode");
+    };
+    let ended = drain(&mut body).await;
+    backend.abort();
+
+    assert!(ended.is_err(), "the step deadline ends the stream");
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(
+        state.endpoints()[0].is_healthy(),
+        "the caller's own deadline is not the endpoint's fault"
+    );
+}
+
+#[tokio::test]
+async fn attempt_that_never_reached_an_endpoint_is_not_retried() {
+    // Hostnames resolving to loopback are refused before any dial.
+    let declared: Cluster = serde_yaml::from_str(&format!(
+        "name: weather-mcp\nendpoints: [\"localhost:9\", \"localhost:10\"]\n{}",
+        retry_policy(
+            "connect_failure",
+            "  retry_budget:\n    percent: 0.0\n    min_retries_per_second: 1\n"
+        )
+    ))
+    .unwrap();
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let budget = target.entry().retry_state().budget();
+    assert_eq!(budget.available(), 1, "one retry token to start with");
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, 502, "the refused peer fails the callout");
+    assert_eq!(
+        budget.available(),
+        1,
+        "no retry was spent on a peer that was never dialed"
+    );
+}
+
+/// Rewrites the request body for the selected endpoint, as a
+/// body-authenticated provider would.
+struct EndpointBodyFilter;
+
+#[async_trait::async_trait]
+impl HttpFilter for EndpointBodyFilter {
+    fn name(&self) -> &'static str {
+        "test_endpoint_body"
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn selected_upstream_request_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
+    }
+
+    fn request_body_mode(&self) -> crate::BodyMode {
+        crate::BodyMode::StreamBuffer { max_bytes: Some(64) }
+    }
+
+    async fn on_selected_upstream_request_body(
+        &self,
+        _ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<bytes::Bytes>,
+    ) -> Result<crate::SelectedUpstreamBodyOutcome, FilterError> {
+        *body = Some(bytes::Bytes::from_static(b"{\"key\":\"for-this-endpoint\"}"));
+        Ok(crate::SelectedUpstreamBodyOutcome::Continue)
+    }
+}
+
+#[tokio::test]
+async fn body_adapted_for_one_endpoint_is_never_sent_to_another() {
+    let (failing, failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let (other, other_hits, other_backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[failing, other], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let pipeline = pipeline("- filter: test_endpoint_body\n", &registry, &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    failing_backend.abort();
+    other_backend.abort();
+
+    assert_eq!(response.status, 503, "the retries stayed on the first endpoint");
+    assert_eq!(hits(&other_hits), 0, "the adapted body never reached another endpoint");
+    assert_eq!(hits(&failing_hits), 3, "the endpoint it was adapted for was retried");
+}
+
+#[tokio::test]
+async fn single_endpoint_cluster_retries_the_same_endpoint() {
+    let (failing, failing_hits, backend) = spawn_counting_backend(UNAVAILABLE).await;
+    let declared = cluster(&[failing], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+
+    assert_eq!(response.status, 503, "every attempt failed");
+    assert_eq!(
+        hits(&failing_hits),
+        3,
+        "the only endpoint got the first attempt and both retries"
+    );
+}
+
+#[test]
+fn http2_failures_keep_their_retry_class() {
+    use praxis_core::{
+        retry::RetryOutcome,
+        subrequest::{ExchangeFailure, SubRequestError},
+    };
+
+    use super::{
+        attempt::{AttemptResult, facts},
+        types::{ResponseOrigin, TransportFailure},
+    };
+
+    let streaming: fn() -> AttemptResult =
+        || AttemptResult::Streaming(Box::new(Err(SubRequestError::Io("h2 reset".to_owned()))));
+    let buffered: fn() -> AttemptResult = || {
+        AttemptResult::Buffered(Box::new((
+            crate::SubResponse {
+                version: http::Version::HTTP_2,
+                status: 502,
+                headers: HeaderMap::new(),
+                body: bytes::Bytes::new(),
+            },
+            ResponseOrigin::Transport,
+            Some(TransportFailure::Io),
+        )))
+    };
+    for (mode, result) in [("streaming", streaming), ("buffered", buffered)] {
+        let cases = [
+            (None, RetryOutcome::Reset),
+            (Some(ExchangeFailure::Refused), RetryOutcome::RefusedStream),
+            (Some(ExchangeFailure::Aborted), RetryOutcome::Other),
+        ];
+        for (exchange, expected) in cases {
+            let observed = facts(&result(), true, exchange);
+            assert_eq!(observed.outcome, expected, "{mode}: {exchange:?}");
+            assert!(observed.failure, "{mode}: {exchange:?} is an endpoint failure");
+        }
+    }
+}
+
+/// Retried uploads retain pacing and charge every copy accepted by the transport.
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+async fn cluster_retry_paces_each_buffered_and_streaming_upload() {
+    use bytes::Bytes;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use crate::bandwidth::{Schedule, push_upload};
+
+    for streaming in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let backend = tokio::spawn(async move {
+            for response in [UNAVAILABLE, OK] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let mut body = [0; 100];
+                socket.read_exact(&mut body).await.unwrap();
+                assert_eq!(body, [b'x'; 100], "each attempt received the complete body");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let declared = cluster(&[address], &retry_policy("status_5xx", ""));
+        let target = ClusterRef::resolve(&declared).unwrap();
+        let yaml = if streaming {
+            "- filter: test_streaming_selector\n"
+        } else {
+            "[]"
+        };
+        let pipeline = pipeline(yaml, &callout_registry(), &[declared]);
+        let schedule = Schedule::new(1, 200);
+        let before_transform = Schedule::new(1, 400);
+        let mut extensions = staged(&target);
+        push_upload(&mut extensions, schedule.prepare(100));
+        push_upload(&mut extensions, before_transform.prepare(200));
+        let mut request = get();
+        request.body = Bytes::from(vec![b'x'; 100]);
+        request
+            .headers
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("100"));
+        let response = executor(Duration::from_secs(5))
+            .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        match response {
+            CalloutResponse::Buffered(response) => {
+                assert_eq!(response.status, 200);
+                assert_eq!(response.body, "ok");
+            },
+            CalloutResponse::Streaming { response, mut body } => {
+                assert_eq!(response.status, 200);
+                assert_eq!(drain(&mut body).await.unwrap(), b"ok");
+            },
+        }
+        backend.await.unwrap();
+        assert!(
+            before_transform.prepare(100).delay() > Duration::from_secs(90),
+            "retries preserve the pre-transform charge"
+        );
+        assert!(
+            schedule.prepare(1).delay() > Duration::from_millis(500),
+            "both attempts spent the shared burst"
+        );
+    }
+}
+
+/// Waiting for shared upload allowance must not eject a healthy endpoint.
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+async fn cluster_upload_admission_deadline_is_not_an_endpoint_failure() {
+    use bytes::Bytes;
+
+    use crate::bandwidth::{Schedule, push_upload};
+
+    let (address, backend) = spawn_stalling_backend(OK).await;
+    let declared = cluster(&[address], EJECT_ON_FIRST_FAILURE);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let schedule = Schedule::new(1, 100);
+    let mut held_extensions = RequestExtensions::default();
+    push_upload(&mut held_extensions, schedule.prepare(100));
+    let mut blocker = crate::bandwidth::take_upload(&mut held_extensions).unwrap();
+    let (_, held) = blocker.acquire_prefix(100, None).await.unwrap();
+    let mut extensions = staged(&target);
+    push_upload(&mut extensions, schedule.prepare(1));
+    let mut request = get();
+    request.body = Bytes::from_static(b"x");
+    request
+        .headers
+        .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("1"));
+    let response = run_buffered(&executor(Duration::from_millis(100)), &pipeline, &request, extensions)
+        .await
+        .unwrap();
+    backend.abort();
+    drop(held);
+    assert_eq!(response.status, 504, "upload admission exceeded the step deadline");
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(
+        state.endpoints()[0].is_healthy(),
+        "local pacing cannot eject the endpoint"
+    );
 }
