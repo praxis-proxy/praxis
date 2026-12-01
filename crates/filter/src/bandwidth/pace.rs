@@ -317,6 +317,14 @@ impl TcpBandwidthPacer {
     }
 }
 
+impl std::fmt::Debug for PaceReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaceReservation")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
+}
+
 impl PaceReservation {
     /// A plan over `grants` with no output mapping, for focused tests.
     #[cfg(test)]
@@ -348,8 +356,7 @@ impl PaceReservation {
     }
 
     /// Replay the original limiter-position charges without claiming allowance.
-    #[cfg(feature = "chain-binding")]
-    pub(crate) fn prepare_replay(&self) -> Self {
+    pub fn prepare_replay(&self) -> Self {
         Self {
             settled: Vec::new(),
             grants: self
@@ -378,13 +385,29 @@ impl PaceReservation {
     ///
     /// # Errors
     /// Returns an error if the prefix cannot be released before `deadline`.
-    pub async fn acquire_prefix(
+    pub fn acquire_prefix(
         &mut self,
         available: usize,
         deadline: Option<Instant>,
+    ) -> impl Future<Output = Result<(usize, Self), crate::FilterError>> {
+        self.acquire_frame_prefix(available, available, deadline)
+    }
+
+    /// Acquire up to one frame from a plan spanning several output frames.
+    ///
+    /// # Errors
+    /// Returns an error when the frame exceeds the remaining output, or admission times out.
+    pub async fn acquire_frame_prefix(
+        &mut self,
+        frame: usize,
+        remaining: usize,
+        deadline: Option<Instant>,
     ) -> Result<(usize, Self), crate::FilterError> {
+        if frame > remaining {
+            return Err("bandwidth frame exceeds remaining output".into());
+        }
         loop {
-            let prefix = self.mapped_prefix(available);
+            let prefix = self.mapped_prefix(frame, remaining);
             let bytes = prefix.output_bytes.unwrap_or_default();
             let mut pending = PendingPrefix {
                 parent: self,
@@ -405,8 +428,10 @@ impl PaceReservation {
     }
 
     /// Map output to limiter-position charges without reserving an oversized debt.
-    fn mapped_prefix(&mut self, available: usize) -> Self {
-        let bytes = self.prefix_size(available);
+    fn mapped_prefix(&mut self, frame: usize, available: usize) -> Self {
+        let bytes = self
+            .prefix_size(available)
+            .min(u64::try_from(frame).unwrap_or(u64::MAX));
         let grants = self
             .grants
             .iter_mut()
@@ -597,9 +622,10 @@ pub fn download_pace_delay(extensions: &RequestExtensions) -> Option<Duration> {
 
 /// Move upload grants into a reservation that refunds if its wait is cancelled.
 pub fn take_upload(extensions: &mut RequestExtensions) -> Option<PaceReservation> {
-    extensions.get_mut::<UploadPace>().map(|pace| PaceReservation {
+    let pace = extensions.remove::<UploadPace>()?;
+    (!pace.grants.is_empty()).then_some(PaceReservation {
         settled: Vec::new(),
-        grants: std::mem::take(&mut pace.grants),
+        grants: pace.grants,
         output_bytes: None,
     })
 }
@@ -804,6 +830,34 @@ fn direction_schedule(leg: &Leg, upload: bool) -> Option<Arc<Schedule>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn taking_a_body_plan_leaves_no_empty_plan_for_the_retry() {
+        let mut extensions = RequestExtensions::default();
+        let schedule = Schedule::new(1, 10);
+        push_upload(&mut extensions, schedule.prepare(5));
+        assert_eq!(take_upload(&mut extensions).unwrap().remaining(), 5);
+        assert!(take_upload(&mut extensions).is_none());
+    }
+
+    #[tokio::test]
+    async fn replay_spreads_transformed_charges_across_frames() {
+        let first = Schedule::new(1, 1000);
+        let second = Schedule::new(1, 1000);
+        let original = PaceReservation::planned(vec![first.prepare(100), second.prepare(20)]);
+        let mut replay = original.prepare_replay();
+        let (bytes, permit) = replay.acquire_frame_prefix(3, 10, None).await.unwrap();
+        assert_eq!(bytes, 3);
+        permit.commit_bytes(bytes);
+        assert_eq!(replay.remaining(), 70);
+        assert!(first.prepare(970).delay().is_zero());
+        assert!(second.prepare(994).delay().is_zero());
+        let (bytes, permit) = replay.acquire_frame_prefix(7, 7, None).await.unwrap();
+        assert_eq!(bytes, 7);
+        permit.commit_bytes(bytes);
+        assert!(first.prepare(901).delay() > Duration::ZERO);
+        assert!(second.prepare(981).delay() > Duration::ZERO);
+    }
+
     #[tokio::test]
     async fn transformed_output_preserves_each_stacked_charge_and_partial_settlement() {
         for (output, written) in [(100, 100), (100, 50), (2000, 2000)] {
@@ -882,7 +936,7 @@ mod tests {
     async fn resizing_a_prefix_uses_allowance_left_by_a_concurrent_writer() {
         let schedule = Schedule::new(1, 1000);
         let mut large = PaceReservation::planned(vec![schedule.prepare(1000)]);
-        let mut selected = large.mapped_prefix(1000);
+        let mut selected = large.mapped_prefix(1000, 1000);
         let mut small = PaceReservation::planned(vec![schedule.prepare(1)]);
         let (_, held) = small.acquire_prefix(1, None).await.unwrap();
         assert!(
@@ -913,7 +967,7 @@ mod tests {
     async fn intervening_writer_does_not_inherit_the_full_transformed_charge() {
         let schedule = Schedule::new(1000, 100);
         let mut plan = PaceReservation::planned(vec![schedule.prepare(1000)]);
-        let mut mapped = plan.mapped_prefix(1);
+        let mut mapped = plan.mapped_prefix(1, 1);
         let intervening = schedule.reserve(1);
         assert!(
             intervening.delay().is_zero(),
@@ -941,7 +995,7 @@ mod tests {
     fn dropping_a_mapped_plan_does_not_leave_debt_behind_an_intervening_writer() {
         let schedule = Schedule::new(1, 100);
         let mut plan = PaceReservation::planned(vec![schedule.prepare(1000)]);
-        let mapped = plan.mapped_prefix(1);
+        let mapped = plan.mapped_prefix(1, 1);
         let intervening = schedule.reserve(1);
         drop(mapped);
         drop(plan);
