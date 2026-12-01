@@ -36,3 +36,6 @@ pub(in crate::http) mod validation;
 pub(in crate::http) use hedge::dispatch as dispatch_hedged;
 #[cfg(feature = "pingora")]
 pub(in crate::http) use pipeline::execute;
+
+#[cfg(feature = "managed-websocket")]
+mod managed_websocket;

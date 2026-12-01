@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Filters in outbound HTTP chains can observe request completion. The hook
   runs once per callout, including when the caller drops a streaming response.
 
+- Experimental Pingora builds with `managed-websocket` can dispatch a local
+  WebSocket upgrade to a filter-provided application.
+
 - An opt-in `status_code` label on `praxis_http_requests_total`, enabled
   with `metrics.labels.status_code: true`. It separates an auth
   rejection from a rate limit, which `status_class` reports as one `4xx`
