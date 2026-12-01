@@ -14,7 +14,7 @@ use praxis_core::{config::Cluster, subrequest::SubRequestClient};
 
 use super::{
     StagedCluster, StagedUpstream,
-    tests::{callout_registry, drain, spawn_raw_backend},
+    tests::{callout_registry, drain, register_completion_observer, spawn_raw_backend},
 };
 use crate::{
     CalloutResponse, ClusterRef, FilterAction, FilterError, FilterFactory, FilterPipeline, FilterRegistry,
@@ -520,6 +520,59 @@ async fn staged_cluster_releases_on_every_exit() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::large_futures,
+    reason = "opens a staged stream and leaves its final output pending"
+)]
+async fn staged_cluster_releases_before_completion_output_is_drained() {
+    let (addr, backend) = spawn_raw_backend(OK).await;
+    let declared = cluster(&[addr], "max_connections: 1\n");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let streaming = pipeline(
+        "- filter: test_streaming_selector\n- filter: callout_completion_observer\n- filter: test_terminal_event",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
+    let opened = executor(Duration::from_secs(5))
+        .run(
+            &streaming,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { mut body, .. } = opened else {
+        panic!("the chain selected streaming");
+    };
+    assert_eq!(target.active_requests(), 1, "the open upstream holds admission");
+    let mut upstream = Vec::new();
+    while upstream.len() < b"ok".len() {
+        let chunk = body.next_chunk().await.unwrap().expect("upstream payload must arrive");
+        upstream.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        upstream, b"ok",
+        "the backend payload arrives before local terminal output"
+    );
+    assert_eq!(
+        body.next_chunk().await.unwrap().unwrap(),
+        bytes::Bytes::from_static(b"data: [DONE]\n\n")
+    );
+    assert_eq!(target.active_requests(), 0, "local output holds no upstream admission");
+    assert!(
+        statuses.lock().unwrap().is_empty(),
+        "the caller has not finished draining"
+    );
+    assert_eq!(body.next_chunk().await.unwrap(), None);
+    assert_eq!(*statuses.lock().unwrap(), [200]);
+    backend.abort();
+}
+
+#[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn staged_cluster_streams() {
     let (addr, backend) =
@@ -886,7 +939,14 @@ async fn cluster_callout_records_passive_health_per_attempt() {
     let health = "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
     let declared = cluster(&[failing, live], &format!("{health}{}", retry_policy("status_5xx", "")));
     let target = ClusterRef::resolve(&declared).unwrap();
-    let pipeline = pipeline("[]", &callout_registry(), std::slice::from_ref(&declared));
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let pipeline = pipeline(
+        "- filter: callout_completion_observer",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
 
     let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
         .await
@@ -895,6 +955,7 @@ async fn cluster_callout_records_passive_health_per_attempt() {
     live_backend.abort();
 
     assert_eq!(response.status, 200, "the retry succeeded");
+    assert_eq!(*statuses.lock().unwrap(), [200], "attempts share one completion");
     let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
     assert!(
         !state.endpoints()[0].is_healthy(),

@@ -590,13 +590,6 @@ impl<'a> ChainBindingContext<'a> {
         entries: &[FilterEntry],
         chain_label: &str,
     ) -> Result<(), FilterError> {
-        if pipeline.has_request_completion_observer() {
-            return Err(format!(
-                "outbound chain '{chain_label}' contains a request-completion observer; \
-                 terminal completion runs only for listener requests"
-            )
-            .into());
-        }
         let errors = pipeline.ordering_errors(
             entries,
             self.insecure.allow_open_security_filters,
@@ -1529,7 +1522,7 @@ mod tests {
 
     #[cfg(feature = "cloud-events-filter")]
     #[test]
-    fn outbound_chain_with_request_completion_observer_rejected() {
+    fn outbound_chain_with_request_completion_observer_is_accepted() {
         let mut registry = FilterRegistry::with_builtins();
         register_outbound_callout(&mut registry);
         let mut top = entries(
@@ -1546,13 +1539,8 @@ mod tests {
 ",
         );
         let chains = HashMap::new();
-        let err = FilterPipeline::build_with_chains(&mut top, &registry, &chains, &InsecureOptions::default(), &[])
-            .err()
-            .expect("completion observer in an outbound chain must be rejected");
-        assert!(
-            err.to_string().contains("request-completion observer"),
-            "unexpected error: {err}"
-        );
+        FilterPipeline::build_with_chains(&mut top, &registry, &chains, &InsecureOptions::default(), &[])
+            .expect("an outbound chain can contain completion observers");
     }
 
     #[cfg(feature = "cloud-events-filter")]
