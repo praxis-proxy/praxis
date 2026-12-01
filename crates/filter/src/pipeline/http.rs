@@ -288,7 +288,7 @@ impl FilterPipeline {
                 return Ok(FilterAction::Reject(rejection));
             }
             if track_started && http_filter.observes_request_completion() {
-                ctx.executed_filter_indices[idx] = true;
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
             }
             ctx.current_filter_id = Some(pf.filter_id);
             let outcome =
@@ -582,12 +582,8 @@ impl FilterPipeline {
             if !request_phase_tracked
                 && self.has_request_completion_observer
                 && http_filter.observes_request_completion()
-                && let Some(hooks) = ctx
-                    .extensions
-                    .get_mut::<super::CompletionResponseHooks>()
-                    .filter(|hooks| hooks.track_started)
             {
-                super::branch::record_executed_branch_filter(&mut hooks.pre_read, idx);
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
             }
             ctx.current_filter_id = Some(pf.filter_id);
             let outcome = run_request_body_filter(
@@ -820,6 +816,9 @@ impl FilterPipeline {
                 break;
             }
             ctx.current_filter_id = Some(pf.filter_id);
+            if self.has_request_completion_observer && http_filter.observes_request_completion() {
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
+            }
             body = body.filter(|bytes| !bytes.is_empty());
             let outcome = super::http_utils::run_bound_upstream_request_body_filter(
                 http_filter.as_ref(),

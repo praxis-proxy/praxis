@@ -80,8 +80,18 @@ async fn local_callout_completes_its_executed_observer_once() {
     let statuses = Arc::new(Mutex::new(Vec::new()));
     let mut registry = crate::FilterRegistry::with_builtins();
     register_completion_observer(&mut registry, &statuses);
+    let nonmatching = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&nonmatching);
+    registry
+        .register(
+            "nonmatching_observer",
+            crate::FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(CalloutCompletionObserver(Arc::clone(&recorded))))
+            })),
+        )
+        .unwrap();
     let mut entries: Vec<crate::FilterEntry> =
-        serde_yaml::from_str("- filter: callout_completion_observer\n  response_conditions: [{when: {status: [201]}}]\n- filter: callout_completion_observer\n  response_conditions: [{when: {status: [202]}}]\n- filter: static_response\n  status: 201")
+        serde_yaml::from_str("- filter: callout_completion_observer\n  response_conditions: [{when: {status: [201]}}]\n- filter: nonmatching_observer\n  response_conditions: [{when: {status: [202]}}]\n- filter: static_response\n  status: 201")
             .unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let client = praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(1, None));
@@ -105,6 +115,8 @@ async fn local_callout_completes_its_executed_observer_once() {
         .expect("an outbound chain can observe completion");
     assert!(matches!(result, crate::CalloutResponse::Buffered(response) if response.status == 201));
     assert_eq!(*statuses.lock().unwrap(), [201]);
+
+    assert!(nonmatching.lock().unwrap().is_empty());
 
     let mut step = super::FilteredSubrequestInput::callout(
         &pipeline,
@@ -3557,6 +3569,7 @@ async fn streaming_transport_overflow_returns_typed_callout_error() {
         Some(4),
         "the typed error must report the transport ceiling"
     );
+    assert_eq!(*statuses.lock().unwrap(), [200], "the error completes the callout");
     assert!(
         body.next_chunk().await.unwrap().is_none(),
         "no later chunk may escape after breach"

@@ -211,7 +211,7 @@ async fn execute_branch_filters(
             return Ok(FilterAction::Reject(rejection));
         }
         if track_started && http_filter.observes_request_completion() {
-            record_executed_branch_filter(&mut ctx.executed_branch_filters, pf.filter_id);
+            super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
         }
         ctx.current_filter_id = Some(pf.filter_id);
         let result = run_branch_request_hook(http_filter.as_ref(), ctx).await;

@@ -413,6 +413,7 @@ async fn suppress_streaming_terminal_response(
 ) {
     if let Err(e) = streaming_body.suppress().await {
         error!(error = %e, "failed to suppress streaming terminal response");
+        streaming_body.swap_extensions(&mut ctx.extensions);
         streaming_body.cancel().await;
         send_rejection_for(session, Rejection::status(500), ctx).await;
         return;

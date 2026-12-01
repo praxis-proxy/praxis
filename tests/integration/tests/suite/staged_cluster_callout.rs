@@ -359,7 +359,7 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
         b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec()
     });
     let outbound = format!(
-        "\n            - filter: test_streaming_selector\n            - filter: cloud_events\n              on: request_complete\n              destination: http://127.0.0.1:{}/events\n              source: urn:praxis:test\n              type: test.callout.complete\n              context_fields: [cluster]\n              data:\n                cluster: {{value: context.cluster, type: string, required: true}}\n                status: {{value: response.status, type: integer, required: true}}",
+        "\n            - filter: test_streaming_selector\n            - filter: test_callout_completion\n            - filter: cloud_events\n              on: request_complete\n              destination: http://127.0.0.1:{}/events\n              source: urn:praxis:test\n              type: test.callout.complete\n              context_fields: [cluster]\n              data:\n                cluster: {{value: context.cluster, type: string, required: true}}\n                status: {{value: response.status, type: integer, required: true}}",
         event_sink.port(),
     );
     let config = config(
@@ -368,7 +368,15 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
         &cluster_yaml(&[backend.port], ""),
         Mode::Streaming,
     );
-    let proxy = start_full_proxy_with_registry(&config, &registry());
+    let (probe_sender, probe_receiver) = mpsc::channel();
+    let mut registry = registry();
+    registry
+        .register(
+            "test_callout_completion",
+            praxis_filter::FilterFactory::Http(Arc::new(move |_| Ok(Box::new(CompletionProbe(probe_sender.clone()))))),
+        )
+        .unwrap();
+    let proxy = start_full_proxy_with_registry(&config, &registry);
     praxis_test_utils::wait_for_tcp(proxy.addr());
     let socket = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
     let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
@@ -386,6 +394,7 @@ async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
             prefix_bytes = prefix_bytes.saturating_add(data.len());
         }
         let before_reset = receiver.try_recv();
+        assert!(matches!(probe_receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
         send_stream.send_reset(h2::Reason::CANCEL);
         Ok::<_, Box<dyn std::error::Error>>((status, prefix_bytes, before_reset))
     })

@@ -124,6 +124,7 @@ async fn bodyless(
 ) -> Response<ProxyBody> {
     if let Err(err) = source.suppress().await {
         error!(error = %err, "failed to suppress streaming terminal response");
+        source.swap_extensions(&mut flight.ctx.extensions);
         source.cancel().await;
         let refusal = reply::rejection(Rejection::status(500), &flight.ctx, flight.version);
         return flight.reply(refusal).await;

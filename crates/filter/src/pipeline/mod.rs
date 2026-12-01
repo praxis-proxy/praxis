@@ -218,8 +218,8 @@ pub struct FilterPipeline {
 pub(crate) struct CompletionResponseHooks {
     /// Final response eligibility by invocation ID.
     decisions: Vec<Option<bool>>,
-    /// Main-pipeline entries whose buffered request-body hook started before routing.
-    pre_read: Vec<bool>,
+    /// Invocation IDs whose request hook started in an outbound callout.
+    started: Vec<bool>,
     /// A callout can end while its request hook is still in flight.
     track_started: bool,
 }
@@ -236,6 +236,20 @@ impl CompletionResponseHooks {
     /// Whether the request phase should record an observer before awaiting it.
     fn tracks_started(ctx: &crate::HttpFilterContext<'_>) -> bool {
         ctx.extensions.get::<Self>().is_some_and(|hooks| hooks.track_started)
+    }
+
+    /// Record entry independently of response hook eligibility.
+    fn record_started(ctx: &mut crate::HttpFilterContext<'_>, filter_id: usize) {
+        if let Some(hooks) = ctx.extensions.get_mut::<Self>().filter(|hooks| hooks.track_started) {
+            branch::record_executed_branch_filter(&mut hooks.started, filter_id);
+        }
+    }
+
+    /// Whether a callout entered this invocation.
+    fn started(ctx: &crate::HttpFilterContext<'_>, filter_id: usize) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .is_some_and(|hooks| branch::branch_filter_executed(&hooks.started, filter_id))
     }
 
     /// Record whether one final response hook was eligible.
@@ -706,17 +720,15 @@ impl FilterPipeline {
         }
         for (index, entry) in self.filters.iter().enumerate() {
             if ctx.executed_filter_indices.get(index) == Some(&true)
-                || ctx
-                    .extensions
-                    .get::<CompletionResponseHooks>()
-                    .and_then(|hooks| hooks.pre_read.get(index))
-                    == Some(&true)
+                || CompletionResponseHooks::started(ctx, entry.filter_id)
             {
                 emit_completion_entry(entry, ctx, status);
             }
             for branch in &entry.branches {
                 for_each_pipeline_filter(&branch.filters, &mut |child| {
-                    if branch::branch_filter_executed(&ctx.executed_branch_filters, child.filter_id) {
+                    if branch::branch_filter_executed(&ctx.executed_branch_filters, child.filter_id)
+                        || CompletionResponseHooks::started(ctx, child.filter_id)
+                    {
                         emit_completion_entry(child, ctx, status);
                     }
                 });
