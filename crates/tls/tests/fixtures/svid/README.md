@@ -39,6 +39,21 @@ own section.
 
 When the standards change, add or edit rows first, then the cases.
 
+## Differential check
+
+The `svid_differential` integration test runs every fixture through
+[go-spiffe], built from `tests/integration/svid-differential` into a container.
+It reads both manifests and compares verdicts one way:
+
+- go-spiffe must not reject a case the corpus accepts.
+- Where the corpus rejects and go-spiffe accepts, the case must be listed in
+  `go-spiffe-divergences.tsv` with a reason.
+- A listed case must still diverge.
+
+go-spiffe gets the same authorities for every trust domain, as a listener with
+one client CA bundle does. The test needs `docker` or `podman`, and network
+access for the first build.
+
 ## Regenerating
 
 After changing the table, rewrite the files:
@@ -51,3 +66,4 @@ Signatures are not deterministic, so every file changes on each run.
 
 [X509-SVID]: https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID.md
 [SPIFFE-ID]: https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE-ID.md
+[go-spiffe]: https://github.com/spiffe/go-spiffe
