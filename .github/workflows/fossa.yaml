@@ -16,8 +16,12 @@ permissions: {}
 jobs:
   analyze:
     # Fork and Dependabot pull requests do not receive the upload secret.
+    # The key, project, and team belong to the praxis-proxy organization's
+    # CNCF account, so only that owner runs the analysis; every other owner
+    # holds no usable key and skips the job.
     if: >-
-      github.actor != 'dependabot[bot]'
+      github.repository_owner == 'praxis-proxy'
+      && github.actor != 'dependabot[bot]'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
