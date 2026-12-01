@@ -42,9 +42,13 @@ pub(super) fn stage_cluster(
     if conflicting {
         return Err("filtered_subrequest: both StagedCluster and StagedUpstream were staged".into());
     }
+    let pin = endpoint
+        .as_deref()
+        .map(|address| cluster.endpoint(address))
+        .transpose()?;
     let admission = cluster.admit()?;
-    let (upstream, lease) = match endpoint.as_deref() {
-        Some(address) => cluster.select_endpoint(ctx, address, &admission)?,
+    let (upstream, lease) = match pin {
+        Some(address) => cluster.select_endpoint(ctx, address, &admission),
         None => cluster.select(ctx, &[], &admission)?,
     };
     ctx.upstream = Some(upstream.clone());

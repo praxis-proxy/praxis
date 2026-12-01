@@ -901,6 +901,12 @@ impl FilteredSubrequestExecutor {
             mut extensions,
             inherits_binding,
         } = input;
+        // Clear a caller-staged report first, so no early return below leaves a
+        // reused handle naming an earlier callout's endpoint.
+        #[cfg(feature = "chain-binding")]
+        if let Some(dialed) = extensions.get::<DialedEndpoint>() {
+            dialed.clear();
+        }
         // Every error below is handed back through `into_parts`, which restores
         // one parent checkpoint, so enter the scope before the first of them.
         enter_nested_upstream_scope(&mut extensions, inherits_binding);
@@ -1004,13 +1010,9 @@ impl FilteredSubrequestExecutor {
             .map(|fallback| fallback.0)
             .unwrap_or_default();
         // A caller-staged report of the dialed endpoint, taken out before the
-        // request phase so chain filters can neither read nor replace it, and
-        // cleared so a reused handle never reports an earlier callout.
+        // request phase so chain filters can neither read nor replace it.
         #[cfg(feature = "chain-binding")]
-        let dialed = filter_ctx
-            .extensions
-            .remove::<DialedEndpoint>()
-            .inspect(DialedEndpoint::clear);
+        let dialed = filter_ctx.extensions.remove::<DialedEndpoint>();
         // A callout may instead stage a named cluster. Its endpoint is selected
         // here, before the request phase, and pinned exactly like a staged
         // upstream; the cluster name is pinned with it so `ctx.cluster`
@@ -1295,7 +1297,7 @@ impl FilteredSubrequestExecutor {
                 let peers = built.unwrap_or_default();
                 filter_ctx.upstream_reached = true;
                 #[cfg(feature = "chain-binding")]
-                if let Some(dialed) = dialed.as_ref().filter(|_| !peers.is_empty()) {
+                if let Some(dialed) = dialed.as_ref().filter(|_| peers.iter().any(|(_, peer)| peer.is_ok())) {
                     dialed.set(Arc::clone(&upstream.address));
                 }
                 let mut sub_headers = header_base.clone();

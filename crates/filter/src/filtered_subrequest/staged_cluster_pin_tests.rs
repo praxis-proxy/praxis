@@ -294,8 +294,6 @@ async fn pinned_callout_takes_a_max_connections_slot() {
     assert_eq!(target.active_requests(), 0, "the held slot goes back with the stream");
 }
 
-// A pinned lease takes no strategy in-flight count, so dropping it must not
-// release a count another callout holds.
 #[test]
 fn pinned_lease_leaves_least_connections_counts_alone() {
     let address = "127.0.0.1:8080";
@@ -310,7 +308,7 @@ fn pinned_lease_leaves_least_connections_counts_alone() {
 
     let (_, counted) = target.select(&ctx, &[], &admission).unwrap();
     assert_eq!(target.entry().least_connections_load(address), 1, "the pick is counted");
-    let (upstream, pin) = target.select_endpoint(&ctx, address, &admission).unwrap();
+    let (upstream, pin) = target.select_endpoint(&ctx, target.endpoint(address).unwrap(), &admission);
     assert_eq!(&*upstream.address, address, "the pin builds the named endpoint");
     assert_eq!(
         target.entry().least_connections_load(address),
@@ -479,5 +477,69 @@ fn pinned_upstream_carries_the_cluster_authority_and_connection_options() {
         ctx.cluster.as_deref(),
         Some("weather-mcp"),
         "ctx.cluster is the staged cluster"
+    );
+}
+
+#[tokio::test]
+async fn reused_dialed_endpoint_is_cleared_when_the_deadline_has_passed() {
+    let (addr, backend) = spawn_raw_backend(OK).await;
+    let declared = cluster(&[addr], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let executor = executor(Duration::from_secs(5));
+    let dialed = DialedEndpoint::default();
+    run_buffered(
+        &executor,
+        &pipeline,
+        &get(),
+        pinned(&target, &endpoint(addr), Some(&dialed)),
+    )
+    .await
+    .unwrap();
+
+    let expired = executor
+        .run(
+            &pipeline,
+            &get(),
+            pinned(&target, &endpoint(addr), Some(&dialed)),
+            std::time::Instant::now(),
+        )
+        .await;
+    backend.abort();
+
+    assert!(expired.is_err(), "a callout past its deadline fails");
+    assert_eq!(dialed.get(), None, "the early return still clears the reused handle");
+}
+
+#[tokio::test]
+async fn stale_pin_on_a_saturated_cluster_names_the_pin() {
+    let (addr, backend) =
+        spawn_raw_backend("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
+    let declared = cluster(&[addr], "max_connections: 1\n");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let streaming = pipeline(
+        "- filter: test_streaming_selector\n",
+        &callout_registry(),
+        std::slice::from_ref(&declared),
+    );
+    let executor = executor(Duration::from_secs(5));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let held = executor
+        .run(&streaming, &get(), pinned(&target, &endpoint(addr), None), deadline)
+        .await
+        .unwrap();
+
+    let stale = executor
+        .run(&streaming, &get(), pinned(&target, "127.0.0.1:1", None), deadline)
+        .await;
+    drop(held);
+    backend.abort();
+
+    let Err(error) = stale else {
+        panic!("a pin outside the cluster must fail");
+    };
+    assert!(
+        error.to_string().contains("is not in cluster"),
+        "the stale pin is reported, not the full cluster: {error}"
     );
 }

@@ -46,11 +46,11 @@ struct ClusterRefInner {
     /// Interned cluster name, used as `ctx.cluster` and the health key.
     name: Arc<str>,
 
-    /// Resolved cluster state, built by the load balancer's own constructor.
-    entry: ClusterEntry,
-
     /// The cluster's endpoint addresses, as configured, for pinned callouts.
     endpoints: Box<[Arc<str>]>,
+
+    /// Resolved cluster state, built by the load balancer's own constructor.
+    entry: ClusterEntry,
 
     /// Slow-start ramp for this cluster, when it configures one.
     #[cfg(feature = "slow-start")]
@@ -68,12 +68,12 @@ impl ClusterRef {
         Ok(Self {
             inner: Arc::new(ClusterRefInner {
                 name: Arc::clone(&cluster.name),
-                entry: build_cluster_entry(cluster)?,
                 endpoints: cluster
                     .endpoints
                     .iter()
                     .map(|endpoint| Arc::from(endpoint.address()))
                     .collect(),
+                entry: build_cluster_entry(cluster)?,
                 #[cfg(feature = "slow-start")]
                 ramp: crate::load_balancing::slow_start::binding_for_cluster(cluster),
             }),
@@ -140,29 +140,20 @@ impl ClusterRef {
         let health = ctx.health_registry.and_then(|registry| registry.get(self.name()));
         let weights = self.slow_start_weights(health);
         let address = entry.pick(ctx, health, weights.as_ref(), exclude)?;
-        Ok(self.lease(ctx, address, admission, false))
+        Ok(self.lease(ctx, health, address, admission))
     }
 
-    /// Select `endpoint` for a callout admitted under `admission`, bypassing
-    /// the cluster's strategy.
+    /// The configured endpoint address equal to `endpoint`.
     ///
-    /// The endpoint is used whatever its health: health decides where new
-    /// state lands, not where existing state lives. Like a `load_balancer`
-    /// pin from session affinity, the pick takes no strategy in-flight count,
-    /// so load-tracking strategies do not see it. Admission still applies.
+    /// Checked before admission, so a stale pin fails as a caller error and
+    /// never as a `max_connections` shed.
     ///
     /// # Errors
     ///
     /// Returns [`FilterError`] when `endpoint` is not one of the cluster's
     /// endpoints, for example after a config reload removed it.
-    pub(crate) fn select_endpoint(
-        &self,
-        ctx: &HttpFilterContext<'_>,
-        endpoint: &str,
-        admission: &Arc<AdmissionLease>,
-    ) -> Result<(Upstream, ClusterLease), FilterError> {
-        let address = self
-            .inner
+    pub(crate) fn endpoint(&self, endpoint: &str) -> Result<Arc<str>, FilterError> {
+        self.inner
             .endpoints
             .iter()
             .find(|candidate| candidate.as_ref() == endpoint)
@@ -173,24 +164,38 @@ impl ClusterRef {
                     self.name()
                 )
                 .into()
-            })?;
-        Ok(self.lease(ctx, address, admission, true))
+            })
     }
 
-    /// Build the upstream for `address` and the lease that holds it.
+    /// Select `address`, a configured endpoint from [`Self::endpoint`], for a
+    /// callout admitted under `admission`, bypassing the cluster's strategy.
     ///
-    /// `pinned` marks a pick that bypassed the strategy, which then has no
-    /// in-flight count to release.
-    fn lease(
+    /// The endpoint is used whatever its health: health decides where new
+    /// state lands, not where existing state lives. Like a `load_balancer`
+    /// pin from session affinity, the pick takes no strategy in-flight count,
+    /// so load-tracking strategies do not see it. Admission still applies.
+    pub(crate) fn select_endpoint(
         &self,
         ctx: &HttpFilterContext<'_>,
         address: Arc<str>,
         admission: &Arc<AdmissionLease>,
-        pinned: bool,
     ) -> (Upstream, ClusterLease) {
-        let index = ctx
-            .health_registry
-            .and_then(|registry| registry.get(self.name()))
+        let health = ctx.health_registry.and_then(|registry| registry.get(self.name()));
+        let (upstream, mut lease) = self.lease(ctx, health, address, admission);
+        lease.pinned = true;
+        (upstream, lease)
+    }
+
+    /// Build the upstream for `address` and the lease that holds it, as a
+    /// strategy pick; [`Self::select_endpoint`] marks its lease pinned.
+    fn lease(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        health: Option<&praxis_core::health::ClusterHealthState>,
+        address: Arc<str>,
+        admission: &Arc<AdmissionLease>,
+    ) -> (Upstream, ClusterLease) {
+        let index = health
             .and_then(|state| state.endpoint_index(&address))
             .unwrap_or(usize::MAX);
         let upstream = self.entry().build_upstream(Arc::clone(&address), ctx);
@@ -199,7 +204,7 @@ impl ClusterRef {
             address,
             index,
             admission: Arc::clone(admission),
-            pinned,
+            pinned: false,
         };
         (upstream, lease)
     }

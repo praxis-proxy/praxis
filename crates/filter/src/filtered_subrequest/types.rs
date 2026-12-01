@@ -478,9 +478,9 @@ impl StagedCluster {
 /// Stage a clone in the callout's extensions and keep the original; after
 /// the executor returns, [`get`](Self::get) holds the endpoint address the
 /// last transport attempt dialed, whether or not its connection succeeded,
-/// or `None` when no attempt got as far as dialing (the executor clears it
-/// when the callout starts, so a reused handle never reports an earlier
-/// callout):
+/// or `None` when no attempt got as far as dialing (for example a refused
+/// private address or a failed lookup). The executor clears it when the
+/// callout starts, so a reused handle never reports an earlier callout:
 ///
 /// ```ignore
 /// let dialed = DialedEndpoint::default();
@@ -503,6 +503,11 @@ pub struct DialedEndpoint(Arc<parking_lot::Mutex<Option<Arc<str>>>>);
 
 #[cfg(feature = "chain-binding")]
 impl DialedEndpoint {
+    /// Forget any endpoint an earlier callout recorded.
+    pub(crate) fn clear(&self) {
+        *self.0.lock() = None;
+    }
+
     /// The endpoint the last attempt dialed, if any.
     #[must_use]
     pub fn get(&self) -> Option<Arc<str>> {
@@ -512,10 +517,5 @@ impl DialedEndpoint {
     /// Record `endpoint` as dialed.
     pub(crate) fn set(&self, endpoint: Arc<str>) {
         *self.0.lock() = Some(endpoint);
-    }
-
-    /// Forget any endpoint an earlier callout recorded.
-    pub(crate) fn clear(&self) {
-        *self.0.lock() = None;
     }
 }
