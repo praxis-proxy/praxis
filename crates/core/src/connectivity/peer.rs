@@ -843,6 +843,36 @@ pub async fn resolve_upstream_checked(
     .await
 }
 
+/// Every address an upstream may be dialed at, in dial order
+/// ([`order_candidates`]).
+///
+/// The first is the address [`resolve_upstream_checked`] returns, refused the
+/// same way. A later answer is kept only when it passes the same check.
+///
+/// # Errors
+///
+/// As [`resolve_upstream_checked`].
+///
+/// [`order_candidates`]: super::dial::order_candidates
+pub async fn resolve_upstream_candidates(
+    upstream: &crate::connectivity::Upstream,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, AddressResolutionError> {
+    let address = &*upstream.address;
+    if let Some(literal) = literal_socket_addr(address) {
+        return Ok(vec![literal]);
+    }
+    let trusted = &upstream.connection.trusted_private_endpoints;
+    let mut ordered = super::dial::order_candidates(&resolve_addresses(address).await?).into_iter();
+    let first = ordered
+        .next()
+        .ok_or_else(|| AddressResolutionError::Empty(address.to_owned()))?;
+    check_answer(address, first.ip(), allow_private, trusted)?;
+    Ok(std::iter::once(first)
+        .chain(ordered.filter(|candidate| may_dial(address, &candidate.ip(), allow_private, trusted)))
+        .collect())
+}
+
 /// Resolve `address`, refusing a private answer unless allowed or trusted.
 async fn resolve_checked(
     address: &str,
@@ -854,16 +884,35 @@ async fn resolve_checked(
     }
 
     let resolved = resolve_address(address).await?;
-    let ip = resolved.ip();
-    if allow_private || !crate::connectivity::is_private_upstream_ip(&ip) {
-        return Ok(resolved);
+    check_answer(address, resolved.ip(), allow_private, trusted)?;
+    Ok(resolved)
+}
+
+/// Refuse `ip`, an answer for `address`, unless [`may_dial`] allows it.
+fn check_answer(
+    address: &str,
+    ip: IpAddr,
+    allow_private: bool,
+    trusted: &[Box<str>],
+) -> Result<(), AddressResolutionError> {
+    if may_dial(address, &ip, allow_private, trusted) {
+        return Ok(());
     }
-    let listed =
-        !trusted.is_empty() && split_host_port(address).is_some_and(|(host, _)| is_trusted_host(trusted, host));
-    if listed && trusted_host_may_reach(&ip) {
-        return Ok(resolved);
-    }
-    Err(refuse_private(address, ip, listed))
+    Err(refuse_private(address, ip, is_listed(address, trusted)))
+}
+
+/// Whether `ip`, an answer for `address`, may be dialed: it is public,
+/// private answers are allowed, or the host is trusted and `ip` is in a
+/// range a trusted host may reach.
+fn may_dial(address: &str, ip: &IpAddr, allow_private: bool, trusted: &[Box<str>]) -> bool {
+    allow_private
+        || !crate::connectivity::is_private_upstream_ip(ip)
+        || (is_listed(address, trusted) && trusted_host_may_reach(ip))
+}
+
+/// Whether the host of `address` is in `trusted`.
+fn is_listed(address: &str, trusted: &[Box<str>]) -> bool {
+    !trusted.is_empty() && split_host_port(address).is_some_and(|(host, _)| is_trusted_host(trusted, host))
 }
 
 /// Log and build the refusal for a private answer.
@@ -1498,6 +1547,80 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn candidates_come_in_dial_order_with_the_port_applied() {
+        let host = "dual.p1599.invalid";
+        seed(host, &["fd00::1", "10.0.0.9", "10.0.0.10"]);
+
+        let candidates = resolve_upstream_candidates(&upstream_in_cluster(&format!("{host}:8443"), &[]), true)
+            .await
+            .unwrap();
+        let rendered: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+        assert_eq!(rendered, ["10.0.0.9:8443", "[fd00::1]:8443", "10.0.0.10:8443"]);
+    }
+
+    #[tokio::test]
+    async fn a_literal_upstream_is_its_only_candidate() {
+        let candidates = resolve_upstream_candidates(&upstream_in_cluster("127.0.0.1:9000", &[]), false)
+            .await
+            .unwrap();
+        assert_eq!(candidates, ["127.0.0.1:9000".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_private_fallback_answer_is_skipped_not_dialed() {
+        let host = "mixed.p1599.invalid";
+        seed(host, &["93.184.216.34", "10.0.0.7", "2606:2800:220:1::1946"]);
+        let upstream = upstream_in_cluster(&format!("{host}:80"), &[]);
+
+        let candidates = resolve_upstream_candidates(&upstream, false).await.unwrap();
+        let rendered: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            ["93.184.216.34:80", "[2606:2800:220:1::1946]:80"],
+            "the private answer is never a fallback"
+        );
+        assert_eq!(
+            resolve_upstream_checked(&upstream, false).await.unwrap(),
+            candidates.first().copied().unwrap(),
+            "the single-address check still admits the public answer it always dialed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_first_answer_is_refused_as_before() {
+        let host = "private-first.p1599.invalid";
+        seed(host, &["10.0.0.8", "93.184.216.35"]);
+
+        let got = resolve_upstream_candidates(&upstream_in_cluster(&format!("{host}:80"), &[]), false).await;
+        assert!(
+            matches!(got, Err(AddressResolutionError::PrivateAddress { ip, .. }) if ip.to_string() == "10.0.0.8"),
+            "the address a single dial would use is refused, not skipped: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trusted_host_falls_back_only_within_its_ranges() {
+        let host = "trusted-mixed.p1599.invalid";
+        seed(host, &["10.0.0.11", "127.0.0.1", "10.0.0.12"]);
+
+        let candidates = resolve_upstream_candidates(&upstream_in_cluster(&format!("{host}:80"), &[host]), false)
+            .await
+            .unwrap();
+        let rendered: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            ["10.0.0.11:80", "10.0.0.12:80"],
+            "a trusted host may reach RFC 1918 but not loopback"
+        );
+    }
+
+    /// Cache `answers` (IP literals) as the DNS answer for `host`.
+    fn seed(host: &str, answers: &[&str]) {
+        let ips: Vec<IpAddr> = answers.iter().map(|ip| ip.parse().unwrap()).collect();
+        insert_cached(host, Ok(Arc::from(ips.as_slice())));
     }
 
     #[tokio::test]
