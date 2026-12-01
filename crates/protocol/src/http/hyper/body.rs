@@ -137,6 +137,9 @@ enum Source {
 enum Piece {
     /// A data chunk.
     Data(Bytes),
+    /// An admitted frame whose charge follows it into the transport.
+    #[cfg(feature = "bandwidth")]
+    Paced(Bytes, praxis_filter::PaceReservation),
 
     /// The end of the body.
     End,
@@ -189,6 +192,12 @@ impl Relay {
             return Ok(());
         }
         self.send(Piece::Data(chunk)).await
+    }
+
+    /// Transfer a prefix with its refundable allowance to the response body.
+    #[cfg(feature = "bandwidth")]
+    pub(super) async fn paced(&self, chunk: Bytes, permit: praxis_filter::PaceReservation) -> Result<(), ClientGone> {
+        self.send(Piece::Paced(chunk, permit)).await
     }
 
     /// Mark the end of the body.
@@ -265,6 +274,11 @@ fn poll_relay(
         return Poll::Pending;
     };
     Poll::Ready(match piece {
+        #[cfg(feature = "bandwidth")]
+        Some(Piece::Paced(chunk, permit)) => {
+            permit.commit_bytes(chunk.len());
+            Some(Ok(Frame::data(chunk)))
+        },
         Some(Piece::Data(chunk)) => Some(Ok(Frame::data(chunk))),
         Some(Piece::Trailers(trailers)) => {
             *ended = true;
@@ -359,6 +373,22 @@ mod tests {
             "trailers reach the body"
         );
         assert_eq!(collected.to_bytes(), "a", "data reaches the body");
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn dropping_the_body_refunds_only_unpolled_frames() {
+        let pacer = praxis_filter::TcpBandwidthPacer::new(None, Some(1), 8);
+        let (relay, mut body) = Relay::new();
+        for bytes in [b"abcd", b"efgh"] {
+            let (_, permit) = pacer.reserve_download(4).acquire_prefix(4, None).await.unwrap();
+            relay.paced(Bytes::from_static(bytes), permit).await.unwrap();
+        }
+        let delivered = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(delivered.as_ref(), b"abcd");
+        drop(body);
+        assert!(pacer.reserve_download(4).delay().is_zero());
+        assert!(pacer.reserve_download(5).delay() > Duration::ZERO);
     }
 
     #[tokio::test]

@@ -30,6 +30,7 @@ use tracing::{Instrument as _, debug};
 #[cfg(feature = "forward-proxy")]
 use super::connect;
 use super::{
+    bandwidth,
     compression::{adjust_compression, configure_compression},
     connected_to_upstream, fail_to_proxy,
     health_util::{ended_by_client, record_passive_health},
@@ -378,6 +379,16 @@ impl ProxyHttp for PingoraHttpHandler {
         Ok(false)
     }
 
+    #[cfg(feature = "bandwidth")]
+    fn request_body_pacer(
+        &self,
+        _session: &mut Session,
+        bytes: usize,
+        ctx: &mut Self::CTX,
+    ) -> Option<Box<dyn pingora_proxy::RequestBodyPacer>> {
+        super::upload_prefix::take(&mut ctx.extensions, bytes, ctx.retained_adapted_request_body.is_some())
+    }
+
     async fn request_body_filter(
         &self,
         _session: &mut Session,
@@ -454,12 +465,12 @@ impl ProxyHttp for PingoraHttpHandler {
             },
         };
         hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
-        Ok(complete_trailer_task(session, upstream_trailers, ctx, produced).await)
+        complete_trailer_task(session, upstream_trailers, ctx, produced).await
     }
 
     async fn response_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut Self::CTX,
@@ -483,7 +494,14 @@ impl ProxyHttp for PingoraHttpHandler {
         let span = ctx.request_span.clone();
         let _entered = span.enter();
         let pipeline = ctx.pipeline(&self.pipeline);
-        response_body_filter::execute(&pipeline, body, end_of_stream, ctx)
+        #[cfg(feature = "bandwidth")]
+        super::body_prefix::restore_compression(session, &mut ctx.extensions);
+        let wait = filter_response_chunk(session, &pipeline, body, end_of_stream, ctx)?;
+        #[cfg(feature = "bandwidth")]
+        if super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await? {
+            return Ok(None);
+        }
+        bandwidth::finish_response_body_wait(session, ctx, wait).await
     }
 
     fn fail_to_connect(
@@ -673,6 +691,8 @@ impl ProxyHttp for PingoraHttpHandler {
             // the header.
             via::append_response_via(upstream_response, upstream_ver);
             adjust_compression(session, upstream_response, pipeline.compression_config());
+            bandwidth::remember_response_head(ctx, upstream_response);
+            bandwidth::flush_limited_head(session, upstream_response, &ctx.extensions);
             if ctx.connection_upgraded {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
             }
@@ -742,6 +762,8 @@ impl ProxyHttp for PingoraHttpHandler {
             release_retry_state(ctx);
             ctx.ended_by_client = ended_by_client(e, ctx.upstream_response_status);
             logging_cleanup(&pipeline, ctx).await;
+            bandwidth::settle_download_send(session.as_downstream().body_bytes_sent(), &mut ctx.extensions);
+            praxis_filter::settle_bandwidth(&mut ctx.extensions, e.is_none());
             emit_completion_observers(&pipeline, written_status, ctx);
         }
         .instrument(span)
@@ -789,14 +811,41 @@ fn inject_upstream_trace_context(
 // Utilities
 // -----------------------------------------------------------------------------
 
+/// Run one response-body hook and keep download grants tied to bytes already sent.
+fn filter_response_chunk(
+    session: &Session,
+    pipeline: &FilterPipeline,
+    body: &mut Option<Bytes>,
+    end_of_stream: bool,
+    ctx: &mut PingoraRequestCtx,
+) -> Result<Option<Duration>> {
+    let sent = session.as_downstream().body_bytes_sent();
+    bandwidth::commit_sent_download(sent, &mut ctx.extensions);
+    let filtered = response_body_filter::execute(pipeline, body, end_of_stream, ctx);
+    bandwidth::note_download_grants(session.as_downstream().body_bytes_sent(), &mut ctx.extensions);
+    filtered
+}
+
 /// Complete the one task Pingora allows this callback to return.
 async fn complete_trailer_task(
     session: &mut Session,
     trailers: &http::HeaderMap,
     ctx: &mut PingoraRequestCtx,
     outcome: response_trailer_filter::TrailerOutcome,
-) -> Option<Bytes> {
-    match outcome {
+) -> Result<Option<Bytes>> {
+    #[cfg(feature = "bandwidth")]
+    if super::body_prefix::restore_compression(session, &mut ctx.extensions) {
+        let (payload, end_with_body) = match outcome {
+            response_trailer_filter::TrailerOutcome::Forward(body) => (body, false),
+            response_trailer_filter::TrailerOutcome::Convert(body) => (Some(body), true),
+        };
+        if let Err(error) = super::body_prefix::finish_before_trailers(session, &mut ctx.extensions, payload).await {
+            abort_trailer_delivery(session, ctx).await;
+            return Err(error);
+        }
+        return Ok(end_with_body.then(Bytes::new));
+    }
+    Ok(match outcome {
         response_trailer_filter::TrailerOutcome::Forward(Some(bytes)) if !bytes.is_empty() && !trailers.is_empty() => {
             debug!("synthetic EOF bytes and trailers require separate Pingora tasks; aborting downstream");
             abort_trailer_delivery(session, ctx).await;
@@ -805,7 +854,7 @@ async fn complete_trailer_task(
         response_trailer_filter::TrailerOutcome::Forward(Some(bytes)) if bytes.is_empty() => None,
         response_trailer_filter::TrailerOutcome::Forward(bytes) => bytes,
         response_trailer_filter::TrailerOutcome::Convert(bytes) => Some(bytes),
-    }
+    })
 }
 
 /// Mark trailer delivery incomplete and terminate the downstream message.
@@ -1070,6 +1119,35 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn saved_h2_head_and_body_write_an_http1_response() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
+        head.set_version(http::Version::HTTP_2);
+        head.insert_header("content-length", "2").unwrap();
+        let mut ctx = PingoraRequestCtx::default();
+        bandwidth::remember_response_head(&mut ctx, &head);
+        assert!(bandwidth::send_flushed_head(&mut session, &mut ctx).await.unwrap());
+        session
+            .write_response_body(Some(Bytes::from_static(b"ok")), true)
+            .await
+            .unwrap();
+        drop(session);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        assert!(wire.starts_with(b"HTTP/1.1 200"));
+        assert!(wire.ends_with(b"\r\n\r\nok"));
+    }
 
     #[tokio::test]
     #[expect(
