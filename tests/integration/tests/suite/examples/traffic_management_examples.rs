@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "candidate-constraints")]
+use praxis_core::config::{Cluster, Config};
 #[cfg(feature = "upstream-binding")]
 use praxis_test_utils::start_full_proxy;
 use praxis_test_utils::{
@@ -237,6 +239,51 @@ fn cluster_application_metadata_example_reports_selected_modalities() {
     }
 }
 
+#[cfg(feature = "candidate-constraints")]
+#[test]
+fn cluster_candidate_labels_example_proxies_request() {
+    let backend_guard = start_backend_with_shutdown("eu-model");
+    let proxy_port = free_port();
+    let config = super::load_example_config(
+        "traffic-management/cluster-candidate-labels.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3001", backend_guard.port())]),
+    );
+
+    let clusters = inline_clusters(&config, "main", "load_balancer");
+    let cluster = clusters
+        .iter()
+        .find(|cluster| &*cluster.name == "eu_model")
+        .expect("example should define the eu_model cluster");
+    assert_eq!(
+        cluster.http.labels.get("region").map(String::as_str),
+        Some("eu"),
+        "region label should survive parsing on the logical cluster"
+    );
+    assert_eq!(
+        cluster.http.labels.get("data_class").map(String::as_str),
+        Some("restricted"),
+        "custom labels should survive parsing on the logical cluster"
+    );
+
+    let proxy = start_proxy(&config);
+    let response = http_send(
+        proxy.addr(),
+        "GET /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+
+    assert_eq!(
+        parse_status(&response),
+        200,
+        "labelled-cluster example should proxy successfully"
+    );
+    assert_eq!(
+        praxis_test_utils::parse_body(&response),
+        "eu-model",
+        "the labelled logical cluster should reach its backend"
+    );
+}
+
 #[cfg(feature = "upstream-binding")]
 #[test]
 fn bound_upstream_condition_example_gates_on_bound_cluster() {
@@ -281,4 +328,35 @@ fn bound_upstream_condition_example_gates_on_bound_cluster() {
         None,
         "the bound_upstream condition must not match the untagged cluster, so no provider header"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test Utilities
+// ---------------------------------------------------------------------------
+
+/// Read back the inline `clusters:` list of one filter entry.
+///
+/// Example clusters are declared inside the load balancer's opaque filter
+/// config rather than the top-level `clusters:` block, so recovering the
+/// typed [`Cluster`] means re-deserializing that YAML value — the same way
+/// `validate_inline_clusters` reaches them.
+#[cfg(feature = "candidate-constraints")]
+fn inline_clusters(config: &Config, chain_name: &str, filter_type: &str) -> Vec<Cluster> {
+    let chain = config
+        .filter_chains
+        .iter()
+        .find(|chain| chain.name == chain_name)
+        .unwrap_or_else(|| panic!("chain '{chain_name}' not found"));
+    let entry = chain
+        .filters
+        .iter()
+        .find(|filter| filter.filter_type == filter_type)
+        .unwrap_or_else(|| panic!("filter '{filter_type}' not found in chain '{chain_name}'"));
+    let serde_yaml::Value::Mapping(mapping) = &entry.config else {
+        panic!("filter '{filter_type}' config should be a mapping");
+    };
+    let clusters = mapping
+        .get("clusters")
+        .unwrap_or_else(|| panic!("filter '{filter_type}' should declare inline clusters"));
+    serde_yaml::from_value(clusters.clone()).expect("inline clusters should deserialize")
 }
