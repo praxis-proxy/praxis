@@ -57,6 +57,13 @@ fn every_example_resolves_its_pipelines() {
         if path.file_name().is_some_and(|name| name == "slow-start.yaml") {
             continue;
         }
+        #[cfg(not(feature = "candidate-constraints"))]
+        if path
+            .file_name()
+            .is_some_and(|name| name == "cluster-candidate-labels.yaml")
+        {
+            continue;
+        }
         #[cfg(not(feature = "forward-proxy"))]
         if path
             .file_name()

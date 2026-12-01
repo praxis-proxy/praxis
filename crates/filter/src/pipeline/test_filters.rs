@@ -33,6 +33,28 @@ pub(in crate::pipeline) fn lb_filter(clusters: &[&str]) -> PipelineFilter {
     })
 }
 
+/// A filter stand-in that assigns a concrete upstream endpoint.
+#[cfg(feature = "candidate-constraints")]
+pub(in crate::pipeline) fn endpoint_selector_filter(name: &'static str) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name,
+        selects_upstream_endpoint: true,
+        ..CapabilityFilter::default()
+    })
+}
+
+/// A policy-candidate publisher stand-in: it filters and publishes names but
+/// deliberately does not choose an endpoint.
+#[cfg(feature = "candidate-constraints")]
+pub(in crate::pipeline) fn policy_candidate_publisher(clusters: &[&str]) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        load_balancer_clusters: owned(clusters),
+        name: "load_balancer",
+        publishes_policy_candidates: true,
+        ..CapabilityFilter::default()
+    })
+}
+
 pub(in crate::pipeline) fn noop_filter(name: &'static str) -> PipelineFilter {
     capability_filter(CapabilityFilter {
         name,
@@ -195,8 +217,11 @@ fn capability_filter(filter: CapabilityFilter) -> PipelineFilter {
 struct CapabilityFilter {
     name: &'static str,
     selects_cluster: bool,
+    selects_upstream_endpoint: bool,
     selected_clusters: Vec<String>,
     load_balancer_clusters: Vec<String>,
+    #[cfg(feature = "candidate-constraints")]
+    publishes_policy_candidates: bool,
     #[cfg(feature = "upstream-binding")]
     binds_upstream: bool,
     #[cfg(feature = "upstream-binding")]
@@ -225,12 +250,21 @@ impl HttpFilter for CapabilityFilter {
         self.selects_cluster
     }
 
+    fn selects_upstream_endpoint(&self) -> bool {
+        self.selects_upstream_endpoint
+    }
+
     fn selected_clusters(&self) -> Vec<String> {
         self.selected_clusters.clone()
     }
 
     fn load_balancer_clusters(&self) -> Vec<String> {
         self.load_balancer_clusters.clone()
+    }
+
+    #[cfg(feature = "candidate-constraints")]
+    fn publishes_policy_candidates(&self) -> bool {
+        self.publishes_policy_candidates
     }
 
     #[cfg(feature = "upstream-binding")]

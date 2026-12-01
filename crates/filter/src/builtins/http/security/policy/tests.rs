@@ -3674,6 +3674,412 @@ async fn response_phase_without_request_identity_fails_closed() {
 }
 
 // -----------------------------------------------------------------------------
+// publish_candidate_constraint
+// -----------------------------------------------------------------------------
+
+/// Add an APL restriction to an existing authenticated fixture. Keeping the
+/// identity setup from the fixture makes the test exercise the same dispatch
+/// path that serves authenticated proxy traffic.
+fn add_candidate_constraint(path: &str) {
+    let yaml = std::fs::read_to_string(path).expect("read policy fixture");
+    let step = yaml
+        .lines()
+        .find(|line| line.contains("- \"require(authenticated)\""))
+        .expect("the fixture must contain an authenticated authorization step")
+        .to_owned();
+    let indentation = step.trim_end_matches("- \"require(authenticated)\"");
+    let restriction = format!("{step}\n{indentation}- restrict: {{ allow_regions: [eu] }}");
+    let yaml = yaml.replacen(&step, &restriction, 1);
+    std::fs::write(path, yaml).expect("write policy fixture");
+}
+
+/// Assert the region restriction that the policy fixtures emit after PPE
+/// authorizes the request.
+fn assert_published_candidate_regions(ctx: &crate::HttpFilterContext<'_>, expected: &[&str]) {
+    let expected: Vec<String> = expected.iter().map(|region| (*region).to_owned()).collect();
+    assert_eq!(
+        ctx.policy_candidate_constraint()
+            .and_then(|constraint| constraint.allow_regions.as_deref()),
+        Some(expected.as_slice()),
+        "the request context must expose PPE's candidate restriction"
+    );
+}
+
+/// The generic HTTP authorization dispatch must carry PPE's `restrict`
+/// extension into the request context for a later candidate publisher.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_authz_dispatch_publishes_candidate_constraint() {
+    let (_dir, path) = write_l7_global_config();
+    add_candidate_constraint(&path);
+    let filter = build_filter(path);
+
+    let mut req = request_for_alice();
+    req.method = Method::GET;
+    let mut ctx = make_filter_context(&req);
+
+    let action = filter.on_request(&mut ctx).await.expect("filter ran");
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "expected Continue; got {action:?}"
+    );
+    assert_published_candidate_regions(&ctx, &["eu"]);
+}
+
+/// The JSON-RPC CMF dispatch must carry PPE's `restrict` extension into the
+/// request context after it authorizes a tool call.
+#[tokio::test(flavor = "multi_thread")]
+async fn json_rpc_dispatch_publishes_candidate_constraint() {
+    let (_dir, path) = write_tool_route_config();
+    add_candidate_constraint(&path);
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    ctx.filter_metadata
+        .insert("mcp.method", "tools/call")
+        .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert("mcp.name", "echo")
+        .expect("entry must fit in the filter's metadata");
+    let mut body = Some(bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#,
+    ));
+
+    let action = filter
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .expect("filter ran");
+    assert!(
+        matches!(action, FilterAction::BodyDone),
+        "expected BodyDone; got {action:?}"
+    );
+    assert_published_candidate_regions(&ctx, &["eu"]);
+}
+
+/// The LLM CMF dispatch must carry PPE's `restrict` extension into the
+/// request context after it authorizes an inference request.
+#[tokio::test(flavor = "multi_thread")]
+async fn llm_dispatch_publishes_candidate_constraint() {
+    let (_dir, path) = write_llm_route_config();
+    add_candidate_constraint(&path);
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let mut body = Some(bytes::Bytes::from_static(br#"{"model":"allowed-model","messages":[]}"#));
+
+    let action = filter
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .expect("filter ran");
+    assert!(
+        matches!(action, FilterAction::BodyDone),
+        "expected BodyDone; got {action:?}"
+    );
+    assert_published_candidate_regions(&ctx, &["eu"]);
+}
+
+#[test]
+fn publish_candidate_constraint_exposes_a_non_empty_policy_restriction() {
+    use std::sync::Arc;
+
+    use ppe::praxis_policy_core::extensions::{CandidateConstraintExtension, container::Extensions};
+
+    use super::filter::publish_candidate_constraint;
+
+    let extensions = Extensions {
+        candidate_constraint: Some(Arc::new(CandidateConstraintExtension {
+            allow_regions: Some(vec!["eu".to_owned()]),
+            ..CandidateConstraintExtension::default()
+        })),
+        ..Extensions::default()
+    };
+    let request = make_request(Method::POST, "/");
+    let mut ctx = make_filter_context(&request);
+
+    publish_candidate_constraint(&mut ctx, Some(&extensions));
+    assert_published_candidate_regions(&ctx, &["eu"]);
+}
+
+#[test]
+fn publish_candidate_constraint_warns_without_a_candidate_publisher() {
+    use std::sync::Arc;
+
+    use ppe::praxis_policy_core::extensions::{CandidateConstraintExtension, container::Extensions};
+
+    use super::filter::publish_candidate_constraint;
+
+    let extensions = Extensions {
+        candidate_constraint: Some(Arc::new(CandidateConstraintExtension {
+            allow_regions: Some(vec!["eu".to_owned()]),
+            ..CandidateConstraintExtension::default()
+        })),
+        ..Extensions::default()
+    };
+    let request = make_request(Method::POST, "/");
+    let mut ctx = make_filter_context(&request);
+
+    let logs = capture_warnings(|| publish_candidate_constraint(&mut ctx, Some(&extensions)));
+
+    assert!(
+        logs.contains("no policy_candidates publisher is configured"),
+        "a non-empty constraint without a publisher must be visible to the operator; got {logs}",
+    );
+}
+
+#[cfg(feature = "candidate-constraints")]
+#[test]
+fn publish_candidate_constraint_does_not_warn_with_a_candidate_publisher() {
+    use std::sync::Arc;
+
+    use ppe::praxis_policy_core::extensions::{CandidateConstraintExtension, container::Extensions};
+
+    use super::filter::publish_candidate_constraint;
+    use crate::extensions::PolicyCandidatePublisherConfigured;
+
+    let extensions = Extensions {
+        candidate_constraint: Some(Arc::new(CandidateConstraintExtension {
+            allow_regions: Some(vec!["eu".to_owned()]),
+            ..CandidateConstraintExtension::default()
+        })),
+        ..Extensions::default()
+    };
+    let request = make_request(Method::POST, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.extensions.insert(PolicyCandidatePublisherConfigured);
+
+    let logs = capture_warnings(|| publish_candidate_constraint(&mut ctx, Some(&extensions)));
+
+    assert!(
+        !logs.contains("no policy_candidates publisher is configured"),
+        "a configured publisher must not produce a discarded-constraint warning; got {logs}",
+    );
+}
+
+#[cfg(feature = "candidate-constraints")]
+#[test]
+fn replacement_constraint_clears_an_earlier_eligible_list() {
+    use std::sync::Arc;
+
+    use ppe::praxis_policy_core::extensions::{CandidateConstraintExtension, container::Extensions};
+
+    use super::filter::publish_candidate_constraint;
+
+    let extensions = Extensions {
+        candidate_constraint: Some(Arc::new(CandidateConstraintExtension {
+            allow_regions: Some(vec!["eu".to_owned()]),
+            ..CandidateConstraintExtension::default()
+        })),
+        ..Extensions::default()
+    };
+    let request = make_request(Method::POST, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.publish_policy_eligible_clusters(vec![Arc::from("us")]);
+
+    publish_candidate_constraint(&mut ctx, Some(&extensions));
+
+    assert!(
+        ctx.policy_eligible_clusters().is_none(),
+        "a list computed for the previous restriction must not survive its replacement"
+    );
+}
+
+/// An IRR step must not receive candidate names that an outer publisher
+/// computed before the step's policy evaluation replaced the restriction.
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "full outer-pipeline and nested-IRR regression setup"
+)]
+async fn irr_policy_replacement_hides_the_outer_eligible_list_from_the_step() {
+    use std::sync::Mutex;
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let seen = Arc::new(Mutex::new(None));
+    let mut registry = FilterRegistry::with_builtins();
+    register_irr_candidate_regression_filters(&mut registry, Arc::clone(&seen));
+
+    let mut outer_entries: Vec<FilterEntry> = serde_yaml::from_str("- filter: test_outer_candidate_publisher").unwrap();
+    let outer_pipeline = FilterPipeline::build(&mut outer_entries, &registry).unwrap();
+    let irr_config: serde_yaml::Value = serde_yaml::from_str(
+        "
+initial_step: policy_step
+steps:
+  - name: policy_step
+    filters:
+      - filter: test_replace_policy_constraint
+      - filter: test_record_policy_eligible_clusters
+      - filter: static_response
+        status: 200
+    on_result:
+      - default: true
+        done: true
+",
+    )
+    .unwrap();
+    let irr = crate::builtins::IterativeRequestRouterFilter::from_config_with_registry(&irr_config, &registry).unwrap();
+    let request = make_request(Method::POST, "/");
+    let client = SubRequestClient::new(crate::test_support::connector(1, None));
+    let mut ctx = make_filter_context(&request);
+    ctx.buffered_request_body = Some(bytes::Bytes::new());
+    ctx.subrequest_client = Some(&client);
+
+    let outer_action = outer_pipeline.execute_http_request(&mut ctx).await.unwrap();
+    assert!(matches!(outer_action, FilterAction::Continue));
+    assert_eq!(
+        eligible_cluster_names(&ctx),
+        Some(vec!["eu_fra".to_owned(), "eu_ams".to_owned()]),
+        "the outer publisher must expose its list before the IRR starts"
+    );
+
+    let action = irr.on_request(&mut ctx).await.unwrap();
+
+    assert!(matches!(action, FilterAction::TerminalResponse(_)));
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        Some(None),
+        "the IRR step must not observe the list published by the outer pipeline after policy replaces the constraint"
+    );
+    assert!(
+        ctx.policy_eligible_clusters().is_none(),
+        "the parent context must not retain the outer list after the replacement"
+    );
+}
+
+/// Register the minimal publisher, policy replacement, and reader used by the
+/// IRR stale-list regression.
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+fn register_irr_candidate_regression_filters(registry: &mut FilterRegistry, seen: EligibleClusterObservation) {
+    registry
+        .register(
+            "test_outer_candidate_publisher",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(TestOuterCandidatePublisher)))),
+        )
+        .unwrap();
+    registry
+        .register(
+            "test_replace_policy_constraint",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(TestPolicyConstraintReplacement)))),
+        )
+        .unwrap();
+    registry
+        .register(
+            "test_record_policy_eligible_clusters",
+            FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(TestPolicyEligibleClusterRecorder {
+                    seen: Arc::clone(&seen),
+                }))
+            })),
+        )
+        .unwrap();
+}
+
+/// Shared observation produced by the IRR step's candidate-list reader.
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+type EligibleClusterObservation = Arc<Mutex<Option<Option<Vec<String>>>>>;
+
+/// Return a test-friendly copy of the published logical-cluster names.
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+fn eligible_cluster_names(ctx: &crate::HttpFilterContext<'_>) -> Option<Vec<String>> {
+    ctx.policy_eligible_clusters()
+        .map(|clusters| clusters.iter().map(ToString::to_string).collect())
+}
+
+/// Stand in for the outer policy-candidate publisher that has already narrowed
+/// the parent request to EU clusters.
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+struct TestOuterCandidatePublisher;
+
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+#[async_trait::async_trait]
+impl crate::HttpFilter for TestOuterCandidatePublisher {
+    fn name(&self) -> &'static str {
+        "test_outer_candidate_publisher"
+    }
+
+    async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        ctx.publish_policy_eligible_clusters(vec![Arc::from("eu_fra"), Arc::from("eu_ams")]);
+        Ok(FilterAction::Continue)
+    }
+}
+
+/// Use the production policy helper to replace the inherited PPE constraint.
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+struct TestPolicyConstraintReplacement;
+
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+#[async_trait::async_trait]
+impl crate::HttpFilter for TestPolicyConstraintReplacement {
+    fn name(&self) -> &'static str {
+        "test_replace_policy_constraint"
+    }
+
+    async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        use ppe::praxis_policy_core::extensions::{CandidateConstraintExtension, container::Extensions};
+
+        let output = Extensions {
+            candidate_constraint: Some(Arc::new(CandidateConstraintExtension {
+                allow_regions: Some(vec!["us".to_owned()]),
+                ..CandidateConstraintExtension::default()
+            })),
+            ..Extensions::default()
+        };
+        super::filter::publish_candidate_constraint(ctx, Some(&output));
+        Ok(FilterAction::Continue)
+    }
+}
+
+/// Record exactly what the IRR step can read after policy replacement.
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+struct TestPolicyEligibleClusterRecorder {
+    seen: EligibleClusterObservation,
+}
+
+#[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
+#[async_trait::async_trait]
+impl crate::HttpFilter for TestPolicyEligibleClusterRecorder {
+    fn name(&self) -> &'static str {
+        "test_record_policy_eligible_clusters"
+    }
+
+    async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        *self.seen.lock().unwrap() = Some(eligible_cluster_names(ctx));
+        Ok(FilterAction::Continue)
+    }
+}
+
+#[test]
+fn publish_candidate_constraint_ignores_absent_and_empty_policy_restrictions() {
+    use std::sync::Arc;
+
+    use ppe::praxis_policy_core::extensions::{CandidateConstraintExtension, container::Extensions};
+
+    use super::filter::publish_candidate_constraint;
+
+    let request = make_request(Method::POST, "/");
+    let mut ctx = make_filter_context(&request);
+
+    publish_candidate_constraint(&mut ctx, None);
+    assert!(
+        ctx.policy_candidate_constraint().is_none(),
+        "absent output must not publish a constraint"
+    );
+
+    let extensions = Extensions {
+        candidate_constraint: Some(Arc::new(CandidateConstraintExtension::default())),
+        ..Extensions::default()
+    };
+    publish_candidate_constraint(&mut ctx, Some(&extensions));
+
+    assert!(
+        ctx.policy_candidate_constraint().is_none(),
+        "empty output must not publish a constraint"
+    );
+}
+
+// -----------------------------------------------------------------------------
 // attach_delegated_tokens — outbound header collision handling
 // -----------------------------------------------------------------------------
 
