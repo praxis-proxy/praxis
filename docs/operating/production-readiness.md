@@ -35,8 +35,10 @@ launch that are easy to miss, not every option in the configuration.
 
 - [ ] Bind public listeners to the intended interface and port.
   [Network binding](configuration.md#network-binding)
-- [ ] Keep the admin API on loopback or a private network, and leave
-  `allow_public_admin` off. [Admin](configuration.md#admin)
+- [ ] Bind `admin.address` to loopback, or to a private interface with
+  `insecure_options.allow_public_admin: true` when remote administration is
+  required. Do not expose the admin API publicly.
+  [Admin](configuration.md#admin)
 - [ ] Keep the metrics and health endpoints off the public listener.
   [Admin and metrics endpoints](observability.md#admin-and-metrics-endpoints)
 - [ ] Review private upstream access and the SSRF defaults.
