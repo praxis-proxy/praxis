@@ -112,6 +112,19 @@ fn take_pre_request_results(
     reason = "pipeline concerns are split across modules"
 )]
 impl FilterPipeline {
+    /// Visit claim-capable top-level HTTP filters in pipeline order.
+    #[cfg(feature = "managed-websocket")]
+    #[doc(hidden)]
+    pub fn managed_websocket_claimants(&self) -> impl Iterator<Item = (usize, &(dyn crate::HttpFilter + 'static))> {
+        self.filters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.filter {
+                AnyFilter::Http(filter) if filter.can_claim_managed_websocket() => Some((index, filter.as_ref())),
+                AnyFilter::Http(_) | AnyFilter::Tcp(_) => None,
+            })
+    }
+
     /// Whether a main-path request-body writer can run in this body phase.
     ///
     /// Request-phase execution indices already encode conditions and branch

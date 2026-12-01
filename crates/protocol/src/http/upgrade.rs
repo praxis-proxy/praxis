@@ -26,6 +26,11 @@ pub(crate) struct WebSocketOffer {
 
 #[cfg(feature = "managed-websocket")]
 impl WebSocketOffer {
+    /// Borrow the acceptance value for response filtering.
+    pub(crate) fn expected_accept(&self) -> &str {
+        &self.expected_accept
+    }
+
     /// Consume the validated offer and return its acceptance header value.
     pub(crate) fn into_accept(self) -> String {
         self.expected_accept
