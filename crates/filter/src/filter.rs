@@ -251,6 +251,14 @@ pub trait HttpFilter: Send + Sync {
         Vec::new()
     }
 
+    /// Whether this filter publishes policy-eligible logical cluster names.
+    ///
+    /// A publisher does not itself set the request's selected cluster; a later
+    /// AI routing filter consumes the names and makes that decision.
+    fn publishes_policy_candidates(&self) -> bool {
+        false
+    }
+
     /// The handle this router publishes its [`RouteDecision`] through.
     ///
     /// A router that returns one is a decision publisher. A pipeline with a
