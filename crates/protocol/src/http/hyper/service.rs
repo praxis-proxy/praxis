@@ -363,7 +363,13 @@ mod tests {
     /// Hold one download reservation on a shared source-IP budget.
     #[cfg(feature = "bandwidth")]
     fn reserved_flight(pipelines: &ArcSwap<FilterPipeline>) -> Flight {
-        let mut flight = Flight::new(pipelines, Method::GET, Version::HTTP_11, LifecycleHandle::new());
+        let mut flight = Flight::new(
+            pipelines,
+            Method::GET,
+            Version::HTTP_11,
+            LifecycleHandle::new(),
+            Arc::default(),
+        );
         flight.ctx.client_addr = Some("127.0.0.1".parse().unwrap());
         flight.ctx.request_snapshot = Some(praxis_filter::Request {
             method: Method::GET,

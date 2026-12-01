@@ -85,6 +85,21 @@ Response:  [F3] <- [F2] <- [F1] <- [F0] <- upstream
 
 [Life of a Request](life-of-a-request.md) walks through every step.
 
+## Outbound callout completion
+
+Filters in a bound outbound callout chain can observe request completion.
+Iterative request router steps are continuations of the listener request and
+reject completion observers. The callout executor
+dispatches completion once for the logical callout, after all retry attempts.
+For a streaming response, the body owns the child context until the caller
+reaches EOF, receives a terminal error, cancels, or drops the body.
+
+Completion reports the status the caller received, including a synthesized
+gateway response. A failure after headers keeps that status. An error or
+cancellation that returns no HTTP response reports zero. Response conditions
+use the outbound chain's own response evidence and the same dispatcher as
+listener requests. Nested calls each have their own completion scope.
+
 ## Filter Results
 
 Filters report outcomes without knowing about branches: a filter writes

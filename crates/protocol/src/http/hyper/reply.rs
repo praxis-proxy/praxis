@@ -306,6 +306,7 @@ pub(super) async fn terminal(flight: &mut Flight, terminal: TerminalResponse) ->
         &mut flight.ctx,
         terminal.status,
         terminal.headers,
+        None,
     ))
     .await;
     let mut response = match prepared {
