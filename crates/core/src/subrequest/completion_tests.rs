@@ -67,6 +67,8 @@ enum WriteFailure {
 /// Observable connection lifecycle counters.
 #[derive(Debug, Default)]
 struct Lifecycle {
+    /// Simulated wait to release the transport.
+    release_delay: Duration,
     /// Number of response body reads.
     reads: AtomicUsize,
     /// Number of normal response-head reads.
@@ -552,6 +554,9 @@ impl Connector for ChunkConnector {
     }
 
     async fn release(&self, _session: ChunkSession, keepalive: bool) {
+        if !self.lifecycle.release_delay.is_zero() {
+            tokio::time::sleep(self.lifecycle.release_delay).await;
+        }
         let counter = if keepalive {
             &self.lifecycle.reused
         } else {
@@ -614,6 +619,132 @@ impl Session for ChunkSession {
     async fn shutdown(&mut self) {
         self.connector.lifecycle.shutdowns.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// Both empty EOF and the final data chunk may wait for connection readiness.
+#[tokio::test(start_paused = true)]
+#[expect(clippy::unwrap_used, reason = "fixed test setup")]
+async fn stream_deadline_bounds_clean_session_release() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    for chunks in [Vec::new(), vec![Bytes::from_static(b"last")]] {
+        let budget = Duration::from_millis(25);
+        let expected = chunks.first().cloned();
+        let (mut body, admission, lifecycle) = delayed_release_body(chunks, budget).await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(body.next_chunk().await.unwrap(), expected);
+        assert_eq!(start.elapsed(), budget);
+        assert!(body.is_done());
+        assert_eq!(body.next_chunk().await.unwrap(), None);
+        assert_eq!(admission.available_permits(), 1);
+        assert_eq!(lifecycle.reused.load(Ordering::SeqCst), 0);
+    }
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.contains(r#"praxis_subrequest_streams_total{termination="eof"} 2"#),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("praxis_subrequest_pool_release_timeouts_total 2"),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"termination="deadline_exceeded""#), "{metrics}");
+}
+
+/// Dropping an unread body retains admission only until its deadline.
+#[tokio::test(start_paused = true)]
+async fn dropped_stream_cleanup_obeys_deadline() {
+    let budget = Duration::from_millis(25);
+    let (body, admission, lifecycle) = delayed_release_body(vec![Bytes::from_static(b"unread")], budget).await;
+    let start = tokio::time::Instant::now();
+    drop(body);
+    let permit = tokio::time::timeout(Duration::from_millis(50), admission.acquire()).await;
+    assert!(matches!(&permit, Ok(Ok(_))));
+    drop(permit);
+    assert_eq!(start.elapsed(), budget);
+    assert_eq!(lifecycle.discarded.load(Ordering::SeqCst), 0);
+}
+
+/// Dropping an in-flight read records cancellation and returns its permit.
+#[tokio::test(start_paused = true)]
+async fn cancelled_pool_release_records_cancel_and_returns_admission() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let (mut body, admission, lifecycle) =
+        delayed_release_body(vec![Bytes::from_static(b"last")], Duration::from_millis(25)).await;
+    let mut read = Box::pin(body.next_chunk());
+    assert!(
+        read.as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(admission.available_permits(), 0);
+    drop(read);
+    assert!(body.is_done());
+    assert_eq!(admission.available_permits(), 1);
+    assert_eq!(lifecycle.reused.load(Ordering::SeqCst), 0);
+    drop(body);
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.contains(r#"praxis_subrequest_streams_total{termination="cancel"} 1"#),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"termination="eof""#), "{metrics}");
+}
+
+/// The cleanup deadline preserves an error already observed before release.
+#[tokio::test(start_paused = true)]
+async fn stream_deadline_preserves_the_failure_that_started_cleanup() {
+    let budget = Duration::from_millis(25);
+    let (mut body, admission, _lifecycle) = delayed_release_body(vec![Bytes::from_static(b"large")], budget).await;
+    body.max_total_bytes = Some(1);
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        body.next_chunk().await,
+        Err(SubRequestError::ResponseTooLarge { limit: 1, actual: 5 })
+    ));
+    assert_eq!(start.elapsed(), budget);
+    assert_eq!(admission.available_permits(), 1);
+}
+
+/// Open a body whose connector waits 500 ms for keepalive readiness.
+#[expect(clippy::unwrap_used, reason = "fixed test setup")]
+async fn delayed_release_body(
+    chunks: Vec<Bytes>,
+    budget: Duration,
+) -> (
+    super::SubResponseBody<ChunkConnector>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<Lifecycle>,
+) {
+    let lifecycle = Arc::new(Lifecycle {
+        release_delay: Duration::from_millis(500),
+        ..Default::default()
+    });
+    let backend = ChunkConnector {
+        chunks,
+        advertised: None,
+        lifecycle: Arc::clone(&lifecycle),
+    };
+    let connector = SubRequestConnector::with_connector(backend, Some(1), None);
+    let admission = Arc::clone(connector.admission.as_ref().unwrap());
+    let client = SubRequestClient::new(connector);
+    let peer = PeerSpec::plain("127.0.0.1:8080".parse().unwrap());
+    let request = SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+    };
+    let limits = StreamLimits {
+        idle_timeout: Duration::from_secs(1),
+        max_stream_duration: Some(budget),
+        max_total_bytes: None,
+    };
+    let response = Box::pin(client.send_streaming(&peer, &request, Duration::from_secs(1), limits, None))
+        .await
+        .unwrap();
+    (response.body, admission, lifecycle)
 }
 
 /// Execute one synthetic response with independently chosen length metadata.

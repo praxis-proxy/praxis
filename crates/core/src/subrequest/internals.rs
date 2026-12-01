@@ -30,6 +30,8 @@ use crate::{
 
 /// Metric name for total streaming sub-request count (with termination label).
 pub(super) const SUBREQUEST_STREAMS_TOTAL: &str = "praxis_subrequest_streams_total";
+/// Metric name for clean streams that time out waiting to return a pooled connection.
+pub(super) const SUBREQUEST_POOL_RELEASE_TIMEOUTS_TOTAL: &str = "praxis_subrequest_pool_release_timeouts_total";
 /// Metric name for streaming sub-request duration histogram.
 pub(super) const SUBREQUEST_STREAM_DURATION_SECONDS: &str = "praxis_subrequest_stream_duration_seconds";
 /// Metric name for streaming sub-request total bytes counter.
