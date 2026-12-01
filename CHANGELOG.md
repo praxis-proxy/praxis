@@ -265,6 +265,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Streaming callouts release their admission slot within the stream deadline
+  even when returning the connection to the pool stalls after EOF.
+
 - Deprecation warnings describe settings in the candidate configuration without
   implying that the configuration is already active.
 - Validate the final WebSocket handshake after response filters and reject

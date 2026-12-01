@@ -629,12 +629,10 @@ async fn stream_deadline_bounds_clean_session_release() {
     let _local_recorder = metrics::set_default_local_recorder(&recorder);
     for chunks in [Vec::new(), vec![Bytes::from_static(b"last")]] {
         let budget = Duration::from_millis(25);
+        let expected = chunks.first().cloned();
         let (mut body, admission, lifecycle) = delayed_release_body(chunks, budget).await;
         let start = tokio::time::Instant::now();
-        assert!(matches!(
-            body.next_chunk().await,
-            Err(SubRequestError::DeadlineExceeded)
-        ));
+        assert_eq!(body.next_chunk().await.unwrap(), expected);
         assert_eq!(start.elapsed(), budget);
         assert!(body.is_done());
         assert_eq!(body.next_chunk().await.unwrap(), None);
@@ -643,10 +641,10 @@ async fn stream_deadline_bounds_clean_session_release() {
     }
     let metrics = recorder.handle().render();
     assert!(
-        metrics.contains(r#"praxis_subrequest_streams_total{termination="deadline_exceeded"} 2"#),
+        metrics.contains(r#"praxis_subrequest_streams_total{termination="eof"} 2"#),
         "{metrics}"
     );
-    assert!(!metrics.contains(r#"termination="eof""#), "{metrics}");
+    assert!(!metrics.contains(r#"termination="deadline_exceeded""#), "{metrics}");
 }
 
 /// The cleanup deadline preserves an error already observed before release.
