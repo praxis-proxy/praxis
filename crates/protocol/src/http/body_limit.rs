@@ -4,7 +4,8 @@
 //! Shared request-body limit diagnostics and declared-length admission.
 
 use praxis_filter::{BodyMode, ErrorResponseFormatterHandle, FilterPipeline, FormattedErrorResponse, Rejection};
-use crate::http::pingora::handler::fail_to_proxy::{format_error_response, ProxyError};
+
+use crate::http::pingora::handler::fail_to_proxy::{ProxyError, format_error_response};
 
 /// The stage that refused a request body.
 #[derive(Clone, Copy, Debug)]
@@ -57,9 +58,7 @@ pub(in crate::http) fn body_limit_rejection(
         status: 413,
     };
     let FormattedErrorResponse { body, content_type } = format_error_response(&err, formatter);
-    let content_type = content_type
-        .to_str()
-        .unwrap_or("application/problem+json");
+    let content_type = content_type.to_str().unwrap_or("application/problem+json");
     Rejection::status(413)
         .with_header("content-type", content_type)
         .with_body(body)
@@ -130,8 +129,7 @@ mod tests {
             ] {
                 headers.insert(http::header::CONTENT_LENGTH, value.parse()?);
                 assert_eq!(
-                    declared_body_rejection(&headers, &pipeline, None)
-                        .map(|rejection| rejection.status),
+                    declared_body_rejection(&headers, &pipeline, None).map(|rejection| rejection.status),
                     (size > 10).then_some(413),
                     "only lengths above the limit must be rejected: {value:?}"
                 );
@@ -148,8 +146,7 @@ mod tests {
             let pipeline = buffered_pipeline(buffer, listener)?;
             headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("11"));
             assert_eq!(
-                declared_body_rejection(&headers, &pipeline, None)
-                    .map(|rejection| rejection.status),
+                declared_body_rejection(&headers, &pipeline, None).map(|rejection| rejection.status),
                 Some(413)
             );
 
@@ -175,17 +172,14 @@ mod tests {
     }
 
     #[test]
-    fn shared_body_limit_rejections_have_a_problem_details_body()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    fn shared_body_limit_rejections_have_a_problem_details_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    {
         let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, None);
         let body = rejection.body.as_deref().ok_or("expected a rejection body")?;
         let json: serde_json::Value = serde_json::from_slice(body)?;
 
         assert_eq!(rejection.status, 413);
-        assert_eq!(
-            json.get("status").and_then(serde_json::Value::as_u64),
-            Some(413)
-        );
+        assert_eq!(json.get("status").and_then(serde_json::Value::as_u64), Some(413));
         assert_eq!(
             json.get("detail").and_then(serde_json::Value::as_str),
             Some("Request body too large")
@@ -202,12 +196,12 @@ mod tests {
     }
 
     #[test]
-    fn body_limit_rejection_uses_the_installed_formatter() {
+    fn body_limit_rejection_uses_the_installed_formatter() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let handle = ErrorResponseFormatterHandle::new(TagFormatter);
         let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, Some(&handle));
 
         assert_eq!(rejection.status, 413);
-        let body = rejection.body.as_deref().expect("test rejection body");
+        let body = rejection.body.as_deref().ok_or("expected a formatted rejection body")?;
         assert_eq!(body, b"tag:request_body_too_large");
         assert_eq!(
             rejection
@@ -217,6 +211,7 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("application/vnd.praxis.test+json")
         );
+        Ok(())
     }
 
     // -------------------------------------------------------------------------

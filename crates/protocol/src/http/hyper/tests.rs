@@ -770,9 +770,8 @@ async fn oversized_declared_body_is_rejected_before_upload() {
         response.status, 413,
         "the oversized declaration is refused before upload"
     );
-    let problem: serde_json::Value = serde_json::from_str(&response.body)
-        .ok()
-        .expect("header admission uses the RFC 9457 problem document");
+    let problem: serde_json::Value =
+        serde_json::from_str(&response.body).expect("header admission uses the RFC 9457 problem document");
     assert_eq!(
         problem.get("detail").and_then(serde_json::Value::as_str),
         Some("Request body too large"),

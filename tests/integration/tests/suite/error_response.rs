@@ -11,7 +11,7 @@ use praxis_filter::{
 };
 use praxis_test_utils::{
     custom_filter_yaml, free_port, http_get, http_send, parse_body, parse_header, parse_status, registry_with,
-    simple_proxy_yaml, start_proxy, start_proxy_with_registry,
+    simple_proxy_yaml, start_backend_with_shutdown, start_proxy, start_proxy_with_registry,
 };
 
 // -----------------------------------------------------------------------------
@@ -173,23 +173,19 @@ fn external_filter_controls_error_response_envelope() {
 
 #[test]
 fn external_filter_controls_body_limit_rejection_envelope() {
-    let dead_port = free_port();
+    let backend = start_backend_with_shutdown("ok");
     let proxy_port = free_port();
     let yaml = format!(
         "body_limits:\n  max_request_bytes: 1024\n{}",
-        custom_filter_yaml(proxy_port, dead_port, "test_error_formatter")
+        custom_filter_yaml(proxy_port, backend.port(), "test_error_formatter")
     );
     let config = Config::from_yaml(&yaml).unwrap();
     let registry = registry_with("test_error_formatter", || Box::new(InstallErrorFormatterFilter));
     let proxy = start_proxy_with_registry(&config, &registry);
 
-    let raw = http_send(&proxy.addr(), &oversized_chunked_upload());
+    let raw = http_send(proxy.addr(), &oversized_chunked_upload());
 
-    assert_eq!(
-        parse_status(&raw),
-        413,
-        "an oversized upload must be refused with 413"
-    );
+    assert_eq!(parse_status(&raw), 413, "an oversized upload must be refused with 413");
     assert_eq!(
         parse_header(&raw, "content-type").as_deref(),
         Some("application/vnd.praxis.test+json"),
@@ -204,22 +200,18 @@ fn external_filter_controls_body_limit_rejection_envelope() {
 
 #[test]
 fn body_limit_rejection_defaults_to_problem_details() {
-    let dead_port = free_port();
+    let backend = start_backend_with_shutdown("ok");
     let proxy_port = free_port();
     let yaml = format!(
         "body_limits:\n  max_request_bytes: 1024\n{}",
-        simple_proxy_yaml(proxy_port, dead_port)
+        simple_proxy_yaml(proxy_port, backend.port())
     );
     let config = Config::from_yaml(&yaml).unwrap();
     let proxy = start_proxy(&config);
 
-    let raw = http_send(&proxy.addr(), &oversized_chunked_upload());
+    let raw = http_send(proxy.addr(), &oversized_chunked_upload());
 
-    assert_eq!(
-        parse_status(&raw),
-        413,
-        "an oversized upload must be refused with 413"
-    );
+    assert_eq!(parse_status(&raw), 413, "an oversized upload must be refused with 413");
     assert_eq!(
         parse_header(&raw, "content-type").as_deref(),
         Some("application/problem+json"),

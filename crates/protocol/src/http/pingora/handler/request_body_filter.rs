@@ -426,10 +426,7 @@ mod tests {
             let json: serde_json::Value = serde_json::from_slice(body)
                 .ok()
                 .ok_or("the halt body must be the RFC 9457 problem document")?;
-            assert_eq!(
-                json.get("status").and_then(serde_json::Value::as_u64),
-                Some(413)
-            );
+            assert_eq!(json.get("status").and_then(serde_json::Value::as_u64), Some(413));
             assert_eq!(
                 json.get("detail").and_then(serde_json::Value::as_str),
                 Some("Request body too large")

@@ -121,7 +121,7 @@ async fn stream_buffer_http2_rejection_keeps_the_connection_usable() {
         assert_eq!(response.status(), 413, "an oversized HTTP/2 stream must receive 413");
         assert_eq!(
             response.headers().get("content-type").unwrap(),
-            "application/json",
+            "application/problem+json",
             "the rejection must declare its JSON media type"
         );
         let mut body = Vec::new();
@@ -238,7 +238,7 @@ fn assert_large_upload_rejected(chunked: bool) {
         "rejected connections must not be reused"
     );
     assert!(
-        head.to_ascii_lowercase().contains("content-type: application/json"),
+        head.to_ascii_lowercase().contains("content-type: application/problem+json"),
         "the rejection must declare its JSON media type"
     );
     let length = head
