@@ -5,7 +5,7 @@ san-uri-absent.der	X509-SVID 2	must	reject	-
 san-uri-two-spiffe.der	X509-SVID 2	must	reject	-
 san-uri-duplicate.der	X509-SVID 2	must	reject	-
 san-uri-spiffe-and-https.der	X509-SVID 2	must	reject	-
-san-uri-second-not-utf8.der	X509-SVID 2	open	accept	spiffe://example.org/workload
+san-uri-second-not-utf8.der	X509-SVID 2	must	reject	-
 san-spiffe-id-as-dns.der	X509-SVID 2	must	reject	-
 path-root.der	X509-SVID 3.1	must	reject	-
 path-multi-segment.der	X509-SVID 3.1	must	accept	spiffe://example.org/ns/prod/sa/api

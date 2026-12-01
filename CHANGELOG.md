@@ -418,6 +418,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- With the `spiffe` feature, a certificate is rejected when its subject
+  alternative name holds a name the parser cannot read, such as a URI that is
+  not UTF-8. Such a name went uncounted, so a certificate with a valid SPIFFE
+  URI and a second, unreadable URI passed the one-URI rule of the X509-SVID
+  standard.
 - Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
 - Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
 - Count pending TCP TLS handshakes against global and listener-group connection

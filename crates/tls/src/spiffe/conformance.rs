@@ -57,7 +57,7 @@ const CASES: &[Case] = &[
     id_case("san-uri-two-spiffe", "X509-SVID 2", Reject, &[ID, "spiffe://example.org/other"]),
     id_case("san-uri-duplicate", "X509-SVID 2", Reject, &[ID, ID]),
     id_case("san-uri-spiffe-and-https", "X509-SVID 2", Reject, &[ID, "https://example.org/workload"]),
-    open("san-uri-second-not-utf8", "X509-SVID 2", Accept, Spec { uris: Uris::SecondNotUtf8(ID), ..BASE }),
+    case("san-uri-second-not-utf8", "X509-SVID 2", Reject, Spec { uris: Uris::SecondNotUtf8(ID), ..BASE }),
     case("san-spiffe-id-as-dns", "X509-SVID 2", Reject, Spec { uris: Uris::List(&[]), dns: &["spiffe.example.org"], ..BASE }),
     // X509-SVID 3.1: a leaf names a workload, and an empty subject needs a critical SAN.
     id_case("path-root", "X509-SVID 3.1", Reject, &[TRUST_DOMAIN]),

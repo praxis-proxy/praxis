@@ -96,7 +96,7 @@ fn validated_svid_id_from_der(leaf_der: &[u8]) -> Option<String> {
 /// both serverAuth and clientAuth. A malformed extension or unmet rule yields
 /// `None` (fail closed). Chain and validity are the caller's trust-anchor check.
 fn validated_svid_id<'cert>(cert: &'cert X509Certificate<'cert>) -> Option<&'cert str> {
-    if has_unusable_extension(cert) {
+    if has_unusable_extension(cert) || has_unreadable_name(cert) {
         return None;
     }
     // 4.1 / 5: a leaf MUST NOT set cA true. A malformed extension rejects; an
@@ -143,6 +143,20 @@ fn has_unusable_extension(cert: &X509Certificate<'_>) -> bool {
         let parsed = ext.parsed_extension();
         matches!(parsed, ParsedExtension::ParseError { .. })
             || (ext.critical && matches!(parsed, ParsedExtension::UnsupportedExtension { .. }))
+    })
+}
+
+/// Whether the subject alternative name holds a name the parser could not read,
+/// such as a URI whose bytes are not UTF-8.
+///
+/// x509-parser reports such a name as invalid and keeps its type tag, so it
+/// would otherwise go uncounted by the one-URI rule (X509-SVID section 2).
+fn has_unreadable_name(cert: &X509Certificate<'_>) -> bool {
+    cert.subject_alternative_name().ok().flatten().is_some_and(|san| {
+        san.value
+            .general_names
+            .iter()
+            .any(|name| matches!(name, GeneralName::Invalid(..)))
     })
 }
 
