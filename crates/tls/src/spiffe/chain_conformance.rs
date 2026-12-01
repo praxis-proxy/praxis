@@ -69,7 +69,7 @@ const CASES: &[Case] = &[
     case("root-as-leaf", "X509-SVID 3.2", Reject, Chain { id: TRUST_DOMAIN, signer: Signer::Itself, ..BASE }),
     case("issuer-not-ca", "X509-SVID 4.1", Reject, Chain { signer: Signer::Intermediate(Int::NotCa), ..BASE }),
     case("issuer-path-length-exceeded", "X509-SVID 4.1", Reject, Chain { signer: Signer::Intermediate(Int::BelowPathLenZero), ..BASE }),
-    open("issuer-no-key-cert-sign", "X509-SVID 4.3", Accept, Chain { signer: Signer::Intermediate(Int::NoKeyCertSign), ..BASE }),
+    case("issuer-no-key-cert-sign", "X509-SVID 4.3", Reject, Chain { signer: Signer::Intermediate(Int::NoKeyCertSign), ..BASE }),
     open("issuer-key-usage-absent", "X509-SVID 4.3", Accept, Chain { signer: Signer::Intermediate(Int::NoKeyUsage), ..BASE }),
     case("issuer-path-length-zero", "X509-SVID 4.1", Accept, Chain { signer: Signer::Intermediate(Int::PathLenZero), ..BASE }),
     case("issuer-key-cert-sign-only", "X509-SVID 4.3", Accept, Chain { signer: Signer::Intermediate(Int::KeyCertSignOnly), ..BASE }),

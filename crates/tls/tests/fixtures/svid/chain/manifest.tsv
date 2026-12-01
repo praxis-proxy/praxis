@@ -12,7 +12,7 @@ intermediate-unknown-critical-extension.leaf.der	intermediate-unknown-critical-e
 root-as-leaf.leaf.der	-	X509-SVID 3.2	must	reject	spiffe://example.org
 issuer-not-ca.leaf.der	issuer-not-ca.intermediate-1.der	X509-SVID 4.1	must	reject	spiffe://example.org/workload
 issuer-path-length-exceeded.leaf.der	issuer-path-length-exceeded.intermediate-1.der,issuer-path-length-exceeded.intermediate-2.der	X509-SVID 4.1	must	reject	spiffe://example.org/workload
-issuer-no-key-cert-sign.leaf.der	issuer-no-key-cert-sign.intermediate-1.der	X509-SVID 4.3	open	accept	spiffe://example.org/workload
+issuer-no-key-cert-sign.leaf.der	issuer-no-key-cert-sign.intermediate-1.der	X509-SVID 4.3	must	reject	spiffe://example.org/workload
 issuer-key-usage-absent.leaf.der	issuer-key-usage-absent.intermediate-1.der	X509-SVID 4.3	open	accept	spiffe://example.org/workload
 issuer-path-length-zero.leaf.der	issuer-path-length-zero.intermediate-1.der	X509-SVID 4.1	must	accept	spiffe://example.org/workload
 issuer-key-cert-sign-only.leaf.der	issuer-key-cert-sign-only.intermediate-1.der	X509-SVID 4.3	must	accept	spiffe://example.org/workload

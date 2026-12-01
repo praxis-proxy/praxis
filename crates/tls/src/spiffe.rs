@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use rustls::pki_types::CertificateDer;
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer as _};
 
 /// The URI subject alternative names of an already-parsed certificate (the
@@ -144,6 +145,36 @@ fn has_unusable_extension(cert: &X509Certificate<'_>) -> bool {
         matches!(parsed, ParsedExtension::ParseError { .. })
             || (ext.critical && matches!(parsed, ParsedExtension::UnsupportedExtension { .. }))
     })
+}
+
+/// The presented intermediates that may sign certificates.
+///
+/// RFC 5280 section 6.1.4 (n) and X509-SVID section 4.3: a certificate whose
+/// keyUsage is present without keyCertSign cannot issue. rustls-webpki ignores
+/// keyUsage when it validates a path, so such a certificate is withheld from
+/// path building here. An absent keyUsage is left to the chain check.
+pub(crate) fn signing_intermediates<'der>(intermediates: &'der [CertificateDer<'_>]) -> Vec<CertificateDer<'der>> {
+    intermediates
+        .iter()
+        .filter(|der| may_sign(der))
+        .map(|der| CertificateDer::from(der.as_ref()))
+        .collect()
+}
+
+/// Whether the certificate parses and its keyUsage, when present, sets keyCertSign.
+fn may_sign(der: &[u8]) -> bool {
+    let signs = X509Certificate::from_der(der)
+        .ok()
+        .and_then(|(_, cert)| {
+            cert.key_usage()
+                .ok()
+                .map(|ku| ku.is_none_or(|ku| ku.value.key_cert_sign()))
+        })
+        .unwrap_or(false);
+    if !signs {
+        tracing::debug!("withholding a presented intermediate that may not sign certificates");
+    }
+    signs
 }
 
 /// Whether the subject alternative name holds a name the parser could not read,
@@ -620,7 +651,7 @@ mod tests {
         use rcgen::Issuer;
         use rustls::{
             ClientConfig, ClientConnection, RootCertStore, ServerConnection,
-            pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _},
+            pki_types::{PrivateKeyDer, ServerName, pem::PemObject as _},
         };
 
         use super::*;

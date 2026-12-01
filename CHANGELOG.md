@@ -423,6 +423,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   not UTF-8. Such a name went uncounted, so a certificate with a valid SPIFFE
   URI and a second, unreadable URI passed the one-URI rule of the X509-SVID
   standard.
+- With the `spiffe` feature, an intermediate whose `keyUsage` is present
+  without `keyCertSign` no longer issues peer certificates on a
+  `require_named` listener or a pinned upstream. rustls-webpki ignores
+  `keyUsage` when it validates a path.
 - Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
 - Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
 - Count pending TCP TLS handshakes against global and listener-group connection
