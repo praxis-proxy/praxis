@@ -283,6 +283,7 @@ impl<C: Connector> SubResponseBody<C> {
             chunks = metrics.body.chunk_count,
             "sub-request: stream release finished"
         );
+        drop(metrics);
     }
 
     /// Explicitly cancel the streaming response.
