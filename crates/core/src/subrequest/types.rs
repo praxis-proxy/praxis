@@ -13,7 +13,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -26,12 +26,13 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::internals::SubRequestConnector;
 use crate::{backend, egress::Connector};
 
-/// Per-exchange evidence that a connected transport accepted the request head.
+/// Per-exchange evidence that the transport dispatched the request.
 ///
 /// Create a fresh witness for each attempt. Clones observe the same attempt,
 /// including after its future is cancelled. A true value does not prove that
 /// the backend processed the request; it preserves that possibility after a
-/// response read fails. Admission, validation and failed dials leave it false.
+/// response read fails. Validation, connection admission and failed dials leave
+/// it false. Upload admission retains any head already dispatched.
 ///
 /// It also keeps how an HTTP/2 exchange failed ([`ExchangeFailure`]), which
 /// [`SubRequestError::Io`] does not carry: for a buffered exchange, through
@@ -43,17 +44,19 @@ pub struct RequestProgress(Arc<Witness>);
 /// The shared state behind a [`RequestProgress`].
 #[derive(Debug, Default)]
 struct Witness {
-    /// 0 before dialing, 1 once dialing started, 2 once the head was sent.
+    /// 0 before dialing, 1 once dialing started.
     stage: AtomicU8,
+    /// Shared with the backend that owns the request dispatch boundary.
+    dispatched: Arc<AtomicBool>,
     /// 0 for none, then [`ExchangeFailure::Refused`] (1) or `Aborted` (2).
     failure: AtomicU8,
 }
 
 impl RequestProgress {
-    /// Whether this attempt successfully sent its request head.
+    /// Whether this attempt reached the backend's request dispatch boundary.
     #[must_use]
     pub fn forwarded(&self) -> bool {
-        self.0.stage.load(Ordering::Acquire) == 2
+        self.0.dispatched.load(Ordering::Acquire)
     }
 
     /// Whether the transport began dialing after local admission.
@@ -86,9 +89,9 @@ impl RequestProgress {
         self.0.stage.store(1, Ordering::Release);
     }
 
-    /// Publish forwarding only after the transport's head write succeeds.
-    pub(super) fn mark_forwarded(&self) {
-        self.0.stage.store(2, Ordering::Release);
+    /// Share the witness with the backend that owns the dispatch boundary.
+    pub(super) fn dispatch_witness(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.dispatched)
     }
 }
 
