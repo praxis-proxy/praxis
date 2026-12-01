@@ -823,13 +823,13 @@ impl CalloutStreamingBody {
             .into_finished_parts();
         let completion = continuation.into_completion();
         self.held_extensions = Some(completion.extensions);
-        if let Some(termination) = completion.termination.as_ref().filter(|t| !t.is_handled()) {
+        if let Some(termination) = completion.termination.filter(|t| !t.is_handled()) {
             let cause = termination.cause();
             self.deferred_error = Some(match transport_overflow_limit {
                 Some(limit) if cause == StreamTerminationCause::ResponseTooLarge => {
                     Box::new(CalloutResponseTooLarge { limit })
                 },
-                _ => format!("filtered_subrequest: unhandled upstream stream termination: {cause:?}").into(),
+                _ => Box::new(cause),
             });
             return Ok(());
         }
@@ -1978,6 +1978,8 @@ pub(crate) mod tests {
             response_body_bytes: 0,
             response_body_mode: crate::BodyMode::Stream,
             completed: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_depth: 0,
             completion: None,
             client_addr: None,
             downstream_tls: false,
@@ -2063,6 +2065,8 @@ pub(crate) mod tests {
             response_body_bytes: 0,
             response_body_mode: crate::BodyMode::Stream,
             completed: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_depth: 0,
             completion: None,
             client_addr: None,
             downstream_tls: false,
@@ -2074,36 +2078,28 @@ pub(crate) mod tests {
             #[cfg(feature = "chain-binding")]
             lease: None,
         };
-        let mut filtered = FilteredStreamingBody::new(Box::new(response.body), continuation);
+        let mut callout = CalloutStreamingBody::new(
+            FilteredStreamingBody::new(Box::new(response.body), continuation),
+            usize::MAX,
+        );
         assert_eq!(
-            crate::actions::StreamingResponseBody::next_chunk(&mut filtered)
-                .await
-                .unwrap(),
+            crate::StreamingResponseBody::next_chunk(&mut callout).await.unwrap(),
             Some(Bytes::from_static(b"hello")),
             "the first chunk arrives before the step deadline"
         );
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::StreamingResponseBody::next_chunk(&mut callout),
+        )
+        .await
+        .expect("the stalled read must end by the constructor's step deadline")
+        .unwrap_err();
+        drop(callout);
         assert_eq!(
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                crate::actions::StreamingResponseBody::next_chunk(&mut filtered),
-            )
-            .await
-            .expect("the stalled read must end by the constructor's step deadline")
-            .unwrap(),
-            None,
-            "deadline termination is handled by the streaming completion path"
-        );
-        assert!(filtered.finished, "the expired step must finish the stream");
-        assert_eq!(
-            filtered
-                .continuation
-                .extensions
-                .get::<crate::StreamTermination>()
-                .map(crate::StreamTermination::cause),
+            error.downcast_ref::<crate::StreamTerminationCause>().copied(),
             Some(crate::StreamTerminationCause::DeadlineExceeded),
-            "the inner SubResponseBody must report its own step deadline"
+            "the underlying read deadline must reach the caller after completion"
         );
-        drop(filtered);
         backend.abort();
     }
 

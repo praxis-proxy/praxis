@@ -6686,6 +6686,37 @@ async fn identity_none_after_request_rejection() {
     );
 }
 
+/// A filter whose request hook never completes.
+struct PendingFilter;
+
+#[async_trait]
+impl HttpFilter for PendingFilter {
+    fn name(&self) -> &'static str {
+        "pending"
+    }
+
+    async fn on_request(&self, _ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn identity_restored_when_request_hook_is_cancelled() {
+    let pipeline = make_pipeline(vec![Box::new(PendingFilter)]);
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(10),
+        pipeline.execute_http_request(&mut ctx),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the hook should still be pending");
+    assert!(
+        ctx.current_filter_id.is_none(),
+        "identity should be restored when the hook future is dropped"
+    );
+}
+
 #[tokio::test]
 async fn identity_none_after_request_error_closed() {
     let pipeline = make_pipeline(vec![Box::new(AllPhaseErrorFilter)]);
