@@ -1,0 +1,27 @@
+leaf	intermediates	section	status	expect	spiffe_id
+direct.leaf.der	-	X509-SVID 5.1	must	accept	spiffe://example.org/workload
+via-intermediate.leaf.der	via-intermediate.intermediate-1.der	X509-SVID 5.1	must	accept	spiffe://example.org/workload
+via-two-intermediates.leaf.der	via-two-intermediates.intermediate-1.der,via-two-intermediates.intermediate-2.der	X509-SVID 3.2	must	accept	spiffe://example.org/workload
+intermediate-not-presented.leaf.der	-	X509-SVID 5.1	must	reject	spiffe://example.org/workload
+untrusted-root.leaf.der	-	X509-SVID 5.1	must	reject	spiffe://example.org/workload
+leaf-expired.leaf.der	-	X509-SVID 5.1	must	reject	spiffe://example.org/workload
+leaf-not-yet-valid.leaf.der	-	X509-SVID 5.1	must	reject	spiffe://example.org/workload
+leaf-signature-corrupt.leaf.der	-	X509-SVID 5.1	must	reject	spiffe://example.org/workload
+intermediate-expired.leaf.der	intermediate-expired.intermediate-1.der	X509-SVID 5.1	must	reject	spiffe://example.org/workload
+intermediate-unknown-critical-extension.leaf.der	intermediate-unknown-critical-extension.intermediate-1.der	RFC 5280 4.2	must	reject	spiffe://example.org/workload
+root-as-leaf.leaf.der	-	X509-SVID 3.2	must	reject	spiffe://example.org
+issuer-not-ca.leaf.der	issuer-not-ca.intermediate-1.der	X509-SVID 4.1	must	reject	spiffe://example.org/workload
+issuer-path-length-exceeded.leaf.der	issuer-path-length-exceeded.intermediate-1.der,issuer-path-length-exceeded.intermediate-2.der	X509-SVID 4.1	must	reject	spiffe://example.org/workload
+issuer-no-key-cert-sign.leaf.der	issuer-no-key-cert-sign.intermediate-1.der	X509-SVID 4.3	open	accept	spiffe://example.org/workload
+issuer-key-usage-absent.leaf.der	issuer-key-usage-absent.intermediate-1.der	X509-SVID 4.3	open	accept	spiffe://example.org/workload
+issuer-path-length-zero.leaf.der	issuer-path-length-zero.intermediate-1.der	X509-SVID 4.1	must	accept	spiffe://example.org/workload
+issuer-key-cert-sign-only.leaf.der	issuer-key-cert-sign-only.intermediate-1.der	X509-SVID 4.3	must	accept	spiffe://example.org/workload
+issuer-key-usage-non-critical.leaf.der	issuer-key-usage-non-critical.intermediate-1.der	X509-SVID 4.3	open	accept	spiffe://example.org/workload
+issuer-with-eku.leaf.der	issuer-with-eku.intermediate-1.der	X509-SVID 4.4	must	accept	spiffe://example.org/workload
+issuer-not-an-svid.leaf.der	issuer-not-an-svid.intermediate-1.der	X509-SVID 3.2	open	accept	spiffe://example.org/workload
+issuer-foreign-trust-domain.leaf.der	issuer-foreign-trust-domain.intermediate-1.der	X509-SVID 3.2	open	accept	spiffe://example.org/workload
+issuer-id-with-path.leaf.der	issuer-id-with-path.intermediate-1.der	X509-SVID 3.2	open	accept	spiffe://example.org/workload
+name-constraint-uri-permitted-match.leaf.der	name-constraint-uri-permitted-match.intermediate-1.der	X509-SVID 4.2	open	reject	spiffe://example.org/workload
+name-constraint-uri-permitted-mismatch.leaf.der	name-constraint-uri-permitted-mismatch.intermediate-1.der	X509-SVID 4.2	must	reject	spiffe://example.org/workload
+name-constraint-uri-excluded-match.leaf.der	name-constraint-uri-excluded-match.intermediate-1.der	X509-SVID 4.2	must	reject	spiffe://example.org/workload
+leaf-foreign-trust-domain.leaf.der	-	Trust Domain and Bundle 3	open	accept	spiffe://other.example/workload
