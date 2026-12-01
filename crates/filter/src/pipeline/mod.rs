@@ -215,22 +215,56 @@ pub struct FilterPipeline {
 
 /// Final response-hook decisions for request-completion observers.
 #[derive(Default)]
-struct CompletionResponseHooks(Vec<Option<bool>>);
+pub(crate) struct CompletionResponseHooks {
+    /// Final response eligibility by invocation ID.
+    decisions: Vec<Option<bool>>,
+    /// Invocation IDs whose request hook started in an outbound callout.
+    started: Vec<bool>,
+    /// A callout can end while its request hook is still in flight.
+    track_started: bool,
+}
 
 impl CompletionResponseHooks {
+    /// Begin isolated tracking for a callout that has completion observers.
+    pub(crate) fn callout() -> Self {
+        Self {
+            track_started: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the request phase should record an observer before awaiting it.
+    fn tracks_started(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions.get::<Self>().is_some_and(|hooks| hooks.track_started)
+    }
+
+    /// Record entry independently of response hook eligibility.
+    fn record_started(ctx: &mut crate::HttpFilterContext<'_>, filter_id: usize) {
+        if let Some(hooks) = ctx.extensions.get_mut::<Self>().filter(|hooks| hooks.track_started) {
+            branch::record_executed_branch_filter(&mut hooks.started, filter_id);
+        }
+    }
+
+    /// Whether a callout entered this invocation.
+    fn started(ctx: &crate::HttpFilterContext<'_>, filter_id: usize) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .is_some_and(|hooks| branch::branch_filter_executed(&hooks.started, filter_id))
+    }
+
     /// Record whether one final response hook was eligible.
     fn mark(&mut self, filter_id: usize, eligible: bool) {
-        if self.0.len() <= filter_id {
-            self.0.resize(filter_id.saturating_add(1), None);
+        if self.decisions.len() <= filter_id {
+            self.decisions.resize(filter_id.saturating_add(1), None);
         }
-        if let Some(decision) = self.0.get_mut(filter_id) {
+        if let Some(decision) = self.decisions.get_mut(filter_id) {
             *decision = Some(eligible);
         }
     }
 
     /// The final response decision, or none if no final hook reached it.
     fn decision(&self, filter_id: usize) -> Option<bool> {
-        self.0.get(filter_id).copied().flatten()
+        self.decisions.get(filter_id).copied().flatten()
     }
 }
 
@@ -685,12 +719,16 @@ impl FilterPipeline {
             return;
         }
         for (index, entry) in self.filters.iter().enumerate() {
-            if ctx.executed_filter_indices.get(index) == Some(&true) {
+            if ctx.executed_filter_indices.get(index) == Some(&true)
+                || CompletionResponseHooks::started(ctx, entry.filter_id)
+            {
                 emit_completion_entry(entry, ctx, status);
             }
             for branch in &entry.branches {
                 for_each_pipeline_filter(&branch.filters, &mut |child| {
-                    if branch::branch_filter_executed(&ctx.executed_branch_filters, child.filter_id) {
+                    if branch::branch_filter_executed(&ctx.executed_branch_filters, child.filter_id)
+                        || CompletionResponseHooks::started(ctx, child.filter_id)
+                    {
                         emit_completion_entry(child, ctx, status);
                     }
                 });
@@ -1073,6 +1111,7 @@ fn emit_completion_entry(entry: &PipelineFilter, ctx: &mut crate::HttpFilterCont
         }
     }
     let previous_filter_id = ctx.current_filter_id.replace(entry.filter_id);
+    let _activity = crate::metrics::FilterActivity::new(entry.filter.name());
     entry.filter.on_request_complete(ctx, status);
     ctx.current_filter_id = previous_filter_id;
 }

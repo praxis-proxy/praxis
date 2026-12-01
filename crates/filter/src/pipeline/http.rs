@@ -112,6 +112,19 @@ fn take_pre_request_results(
     reason = "pipeline concerns are split across modules"
 )]
 impl FilterPipeline {
+    /// Visit claim-capable top-level HTTP filters in pipeline order.
+    #[cfg(feature = "managed-websocket")]
+    #[doc(hidden)]
+    pub fn managed_websocket_claimants(&self) -> impl Iterator<Item = (usize, &(dyn crate::HttpFilter + 'static))> {
+        self.filters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.filter {
+                AnyFilter::Http(filter) if filter.can_claim_managed_websocket() => Some((index, filter.as_ref())),
+                AnyFilter::Http(_) | AnyFilter::Tcp(_) => None,
+            })
+    }
+
     /// Whether a main-path request-body writer can run in this body phase.
     ///
     /// Request-phase execution indices already encode conditions and branch
@@ -247,6 +260,7 @@ impl FilterPipeline {
         // Head and pre-read body results belong to their producer's filter ID.
         // Preserve type-keyed direct seeds only where no staged owner exists.
         let (mut staged_results, mut pre_read_results) = take_pre_request_results(ctx);
+        let track_started = self.has_request_completion_observer && super::CompletionResponseHooks::tracks_started(ctx);
         let mut idx = 0;
         while idx < self.filters.len() {
             if let Some(held) = held.take_if(|held| held.index <= idx) {
@@ -286,6 +300,9 @@ impl FilterPipeline {
             if let Some(rejection) = super::upgrade::select_filter_requirements(ctx, pf) {
                 return Ok(FilterAction::Reject(rejection));
             }
+            if track_started && http_filter.observes_request_completion() {
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
+            }
             ctx.current_filter_id = Some(pf.filter_id);
             let outcome =
                 run_request_filter(http_filter, ctx, pf.failure_mode, self.record_filter_duration_metrics).await;
@@ -317,7 +334,7 @@ impl FilterPipeline {
                 }
             }
             let upstream_before = ctx.upstream.as_ref().map(|upstream| Arc::clone(&upstream.address));
-            match super::evaluate::evaluate_branches(&pf.branches, ctx).await? {
+            match super::evaluate::evaluate_branches(&pf.branches, ctx, track_started).await? {
                 BranchOutcome::Continue => idx += 1,
                 BranchOutcome::Terminal => {
                     if branch_selected_upstream(upstream_before.as_ref(), ctx) {
@@ -575,6 +592,12 @@ impl FilterPipeline {
             if let Some(rejection) = super::upgrade::select_request_body_requirement(ctx, pf.filter_id, http_filter) {
                 return Ok(FilterAction::Reject(rejection));
             }
+            if !request_phase_tracked
+                && self.has_request_completion_observer
+                && http_filter.observes_request_completion()
+            {
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
+            }
             ctx.current_filter_id = Some(pf.filter_id);
             let outcome = run_request_body_filter(
                 http_filter,
@@ -806,6 +829,9 @@ impl FilterPipeline {
                 break;
             }
             ctx.current_filter_id = Some(pf.filter_id);
+            if self.has_request_completion_observer && http_filter.observes_request_completion() {
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
+            }
             body = body.filter(|bytes| !bytes.is_empty());
             let outcome = super::http_utils::run_bound_upstream_request_body_filter(
                 http_filter.as_ref(),
@@ -957,6 +983,7 @@ impl FilterPipeline {
                 continue;
             };
             ctx.current_filter_id = Some(pf.filter_id);
+            let _activity = crate::metrics::FilterActivity::new(http_filter.name());
             let produced = http_filter.on_response_trailers(ctx, trailers);
             ctx.current_filter_id = None;
             if let Some(bytes) = produced? {

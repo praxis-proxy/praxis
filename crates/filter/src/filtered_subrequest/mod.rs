@@ -11,6 +11,10 @@
 //! either buffered or streaming mode, and captures a
 //! [`FilteredSubrequestContinuation`] the caller drives to completion.
 //!
+//! With the `bandwidth` feature, `bandwidth_limit` only reserves bytes and this
+//! executor waits for those reservations before it sends a request body or
+//! releases response bytes. A reservation it does not release is refunded.
+//!
 //! The executor owns three transient extension mechanisms end-to-end
 //! ([`RetainedFilterResults`], [`PendingStreamChunks`], and
 //! [`StreamTermination`]) and recognizes three framework-defined caller-staged
@@ -41,6 +45,8 @@
 mod attempt;
 mod context;
 mod continuation;
+#[cfg(feature = "bandwidth")]
+mod pace;
 mod sanitize;
 #[cfg(feature = "chain-binding")]
 mod staged_cluster;
@@ -92,7 +98,7 @@ use tracing::{Instrument as _, warn};
 pub use self::types::StagedCluster;
 use self::{
     attempt::AttemptResult,
-    context::{SubrequestRuntimeResources, build_sub_filter_context},
+    context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
     sanitize::{
         apply_request_header_mutations, body_exceeds_limit, ensure_destination_host, fold_pending_into,
         response_body_overflow_limit, sanitize_subrequest_headers, sanitize_subresponse_headers, set_authority_host,
@@ -109,7 +115,9 @@ pub(crate) use self::{
     },
 };
 #[cfg(feature = "iterative-request-router")]
-pub(crate) use self::{continuation::SubrequestCompletion, sanitize::normalize_response_status};
+pub(crate) use self::{
+    continuation::SubrequestCompletion, sanitize::normalize_response_status, streaming::CompletionOutput,
+};
 pub use self::{
     streaming::{CalloutResponseTooLarge, StreamBodySuppressed},
     types::{CalloutOutcome, CalloutResponse, StagedUpstream, StagedUpstreamFallback, SubrequestRuntime},
@@ -124,6 +132,7 @@ use crate::{
     FilterAction, FilterError, FilterPipeline, StreamTermination, StreamTerminationCause, SubRequest,
     SubRequestResponseMode, SubResponse,
     actions::Rejection,
+    cancel_bandwidth,
     context::PendingStreamChunks,
     extensions::{RequestExtensions, SelectedClusterApplication},
     results::RetainedFilterResults,
@@ -242,9 +251,16 @@ pub(crate) const STREAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// A filter can retain the shared signal while its async response hook is
 /// cancelled. A local timeout leaves it neutral; transport entry is a failure
-/// until the transport supplies an actual response outcome.
+/// until the transport supplies an actual response outcome. Waiting for
+/// upload bandwidth is local policy, not transport, so an attempt that ends
+/// there stays neutral.
 #[derive(Clone)]
-pub(crate) struct NestedTransportOutcome(Arc<AtomicU8>);
+pub(crate) struct NestedTransportOutcome {
+    /// Neutral, started, succeeded, or failed.
+    state: Arc<AtomicU8>,
+    /// False while the attempt waits for upload admission.
+    in_transport: Arc<AtomicBool>,
+}
 
 /// Test-only suspension after transport classification but before peer setup.
 #[cfg(test)]
@@ -262,6 +278,8 @@ struct ParentTransportOutcomes(Vec<(Option<NestedTransportOutcome>, Option<crate
 
 /// Keep child cancellation from changing its parent's circuit outcome.
 fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
+    #[cfg(feature = "bandwidth")]
+    crate::BandwidthLimitFilter::enter_body_scope(extensions);
     let parent = extensions.remove::<NestedTransportOutcome>();
     let mut stack = extensions.remove::<ParentTransportOutcomes>().unwrap_or_default();
     let forwarded = extensions.remove::<crate::UpstreamForwardedEndpoint>();
@@ -271,6 +289,8 @@ fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
 
 /// Restore the signal owned by the containing sub-request.
 fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
+    #[cfg(feature = "bandwidth")]
+    crate::BandwidthLimitFilter::leave_body_scope(extensions);
     extensions.remove::<NestedTransportOutcome>();
     extensions.remove::<crate::UpstreamForwardedEndpoint>();
     let Some(mut stack) = extensions.remove::<ParentTransportOutcomes>() else {
@@ -291,29 +311,39 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
 
 impl NestedTransportOutcome {
     /// Make a neutral signal for the next nested exchange.
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(0)))
+    ///
+    /// `in_transport` is the executor's flag that upload admission clears
+    /// while it waits for bandwidth.
+    pub(crate) fn new(in_transport: &Arc<AtomicBool>) -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(0)),
+            in_transport: Arc::clone(in_transport),
+        }
     }
 
     /// Start an unresolved transport attempt.
     pub(crate) fn start(&self) {
-        self.0.store(1, Ordering::Release);
+        self.state.store(1, Ordering::Release);
     }
 
     /// Record the transport's response classification before async hooks run.
     pub(crate) fn response(&self, status: u16) {
-        self.0
+        self.state
             .store(u8::from(status >= 500).saturating_add(2), Ordering::Release);
     }
 
     /// Whether cancellation should count as an upstream failure.
     pub(crate) fn failed(&self) -> bool {
-        matches!(self.0.load(Ordering::Acquire), 1 | 3)
+        match self.state.load(Ordering::Acquire) {
+            1 => self.in_transport.load(Ordering::Acquire),
+            3 => true,
+            _ => false,
+        }
     }
 
     /// Whether a successful upstream response was observed before cancellation.
     pub(crate) fn succeeded(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 2
+        self.state.load(Ordering::Acquire) == 2
     }
 }
 
@@ -351,10 +381,14 @@ impl FilteredSubrequestError {
     /// Only the executor-owned mechanisms are stripped; caller-injected
     /// extension types remain for the caller to remove before returning them
     /// to the parent request context.
-    fn capture(error: FilterError, ctx: &mut crate::HttpFilterContext<'_>) -> Self {
+    fn capture(error: FilterError, ctx: &mut ScopedSubrequestContext<'_>) -> Self {
+        ctx.finish_without_response();
         ctx.extensions.remove::<PendingStreamChunks>();
         ctx.extensions.remove::<RetainedFilterResults>();
         ctx.extensions.remove::<StreamTermination>();
+        // A failed step did not release its body. Dropping the grants here
+        // returns the unsent bytes to the shared schedule immediately.
+        cancel_bandwidth(&mut ctx.extensions);
         Self::new(error, std::mem::take(&mut ctx.extensions))
     }
 
@@ -539,8 +573,9 @@ impl FilteredSubrequestExecutor {
     /// the transition-time headers and a pull-based body that keeps applying the
     /// chain's response-body filters as chunks flow; otherwise the fully
     /// filtered response is returned as [`CalloutResponse::Buffered`].
-    /// A pipeline declaring terminal request-completion observers is rejected:
-    /// a subrequest has no listener completion callback for that hook.
+    /// Completion observers run once when the callout ends, including when a
+    /// streaming body is dropped. They receive the status returned to the
+    /// caller, or zero if no HTTP response was returned.
     ///
     /// # Errors
     ///
@@ -650,6 +685,10 @@ impl FilteredSubrequestExecutor {
     ///
     /// A genuine upstream `502` is delivered as
     /// [`CalloutOutcome::Response`] — overflow is never inferred from status.
+    ///
+    /// A classified overflow returns no HTTP response, so its completion
+    /// status is zero. A stream that overflows after opening retains the
+    /// status returned with its headers.
     ///
     /// # Errors
     ///
@@ -769,7 +808,14 @@ impl FilteredSubrequestExecutor {
     /// Map an opened sub-request onto the buffered/streaming callout response,
     /// shared by [`run`](Self::run) and [`run_classified`](Self::run_classified).
     fn callout_response_from(&self, opened: OpenedSubrequest) -> CalloutResponse {
-        let OpenedSubrequest { continuation, kind } = opened;
+        let OpenedSubrequest { mut continuation, kind } = opened;
+        if let Some(completion) = continuation.completion.as_mut() {
+            completion.status = match &kind {
+                OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. } => {
+                    outcome.response.status
+                },
+            };
+        }
         match kind {
             OpenedResponse::Complete(outcome) => CalloutResponse::Buffered(outcome.response),
             OpenedResponse::Streaming { body, outcome } => CalloutResponse::Streaming {
@@ -812,9 +858,9 @@ impl FilteredSubrequestExecutor {
         // Every error below is handed back through `into_parts`, which restores
         // one parent checkpoint, so enter the scope before the first of them.
         enter_nested_upstream_scope(&mut extensions, inherits_binding);
-        if pipeline.has_request_completion_observer() {
+        if inherits_binding && pipeline.has_request_completion_observer() {
             return Err(FilteredSubrequestError::new(
-                "filtered_subrequest: request-completion observers require a listener request"
+                "filtered_subrequest: request-completion observers are unsupported in iterative steps"
                     .to_owned()
                     .into(),
                 extensions,
@@ -857,8 +903,10 @@ impl FilteredSubrequestExecutor {
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
+        filter_ctx.arm_completion(pipeline);
         filter_ctx.extensions.insert(RetainedFilterResults::default());
-        let transport_outcome = NestedTransportOutcome::new();
+        let in_transport = Arc::new(AtomicBool::new(false));
+        let transport_outcome = NestedTransportOutcome::new(&in_transport);
         filter_ctx.extensions.insert(transport_outcome.clone());
         filter_ctx.enable_stream_chunk_emission(self.max_state_bytes);
         // A callout may stage a pre-resolved upstream (for example a URL prepared
@@ -919,7 +967,6 @@ impl FilteredSubrequestExecutor {
         let step_budget = remaining.min(self.step_timeout);
         let step_started = Instant::now();
         let step_deadline = step_started.checked_add(step_budget).unwrap_or(deadline).min(deadline);
-        let in_transport = Arc::new(AtomicBool::new(false));
         let in_transport_inner = Arc::clone(&in_transport);
         let transport_outcome_inner = transport_outcome.clone();
         let mut forwarding: Option<(Arc<str>, RequestProgress)> = None;
@@ -1111,6 +1158,13 @@ impl FilteredSubrequestExecutor {
                 .map_or(Duration::MAX, Duration::from_millis);
             #[cfg(not(feature = "chain-binding"))]
             let per_try_cap = Duration::MAX;
+            // Keep the original preparation time across DNS and connection setup.
+            #[cfg(feature = "bandwidth")]
+            let upload = pace::Upload::from_extensions(&mut filter_ctx.extensions, step_deadline, &in_transport_inner);
+            #[cfg(feature = "bandwidth")]
+            let request_client = upload.as_ref().map_or_else(|| self.client.clone(), |upload| upload.client(&self.client));
+            #[cfg(not(feature = "bandwidth"))]
+            let request_client = &self.client;
             in_transport_inner.store(true, Ordering::Release);
             transport_outcome_inner.start();
             #[cfg(test)]
@@ -1249,7 +1303,7 @@ impl FilteredSubrequestExecutor {
                         }
                         response = match peer {
                             Ok(peer) => {
-                                self.client
+                                request_client
                                     .send_streaming_with_progress(peer, &request, attempt_budget, limits.clone(), Some(&framework_headers), Some(&progress))
                                     .await
                             },
@@ -1285,8 +1339,7 @@ impl FilteredSubrequestExecutor {
                         }
                         let outcome = match peer {
                             Ok(peer) => {
-                                match self
-                                    .client
+                                match request_client
                                     .execute_with_progress(peer, &request, self.max_response_bytes.min(pipeline.response_buffer_limit()), attempt_budget, Some(&framework_headers), &progress)
                                     .await
                                 {
@@ -1335,6 +1388,10 @@ impl FilteredSubrequestExecutor {
                         )
                     })))
                 };
+                #[cfg(feature = "bandwidth")]
+                if upload.as_ref().and_then(|upload| upload.take_error()).is_some() {
+                    return Ok(RawResponse::Rejected(Rejection::status(504)));
+                }
                 // A cluster-staged callout reports every attempt to passive
                 // health, then retries under the cluster's policy when it allows.
                 #[cfg(feature = "chain-binding")]
@@ -1374,6 +1431,10 @@ impl FilteredSubrequestExecutor {
                                 observation.finish(false);
                             }
                             result.discard().await;
+                            #[cfg(feature = "bandwidth")]
+                            if let Some(upload) = upload.as_ref() {
+                                upload.prepare_retry();
+                            }
                             retries = retries.saturating_add(1);
                             tracing::debug!(
                                 step = label,
@@ -1515,6 +1576,8 @@ impl FilteredSubrequestExecutor {
                             message: "filtered_subrequest: transformed step response exceeds configured body limit",
                         });
                     }
+                    #[cfg(feature = "bandwidth")]
+                    pace::pace_download(&mut filter_ctx.extensions, step_deadline).await?;
                     response.body = body.unwrap_or_default();
                     if let Some(metadata) = filter_ctx.response_header.as_deref() {
                         response.status = metadata.status.as_u16();
@@ -1536,6 +1599,7 @@ impl FilteredSubrequestExecutor {
         #[cfg(feature = "chain-binding")]
         if outer_deadline
             && outstanding
+            && in_transport.load(Ordering::Acquire)
             && forwarding.as_ref().is_some_and(|(_, progress)| progress.dial_started())
             && let Some(pinned) = pinned_cluster.as_ref()
         {
@@ -1623,9 +1687,13 @@ impl FilteredSubrequestExecutor {
                 });
                 return Err(error);
             }
+            #[cfg(feature = "bandwidth")]
+            pace::pace_download(&mut filter_ctx.extensions, step_deadline)
+                .await
+                .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
             outcome.response.body = completion_body.unwrap_or_default();
         }
-        if outer_deadline {
+        if outer_deadline && !pipeline.has_request_completion_observer() {
             // The async response-header phase has no remaining budget. Body
             // completion has already run where applicable; dropping the
             // remaining per-filter state settles cancellation guards before
@@ -1656,6 +1724,17 @@ impl FilteredSubrequestExecutor {
                         actual: Some(response.body.len()),
                         limit,
                     }));
+                }
+                #[cfg(feature = "bandwidth")]
+                {
+                    cancel_bandwidth(&mut filter_ctx.extensions);
+                    crate::reserve_generated_download(
+                        &mut filter_ctx.extensions,
+                        u64::try_from(response.body.len()).unwrap_or(u64::MAX),
+                    );
+                    pace::pace_download(&mut filter_ctx.extensions, step_deadline)
+                        .await
+                        .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
                 }
                 let snapshot = crate::Response {
                     status: http::StatusCode::from_u16(response.status).unwrap_or(http::StatusCode::BAD_GATEWAY),
@@ -1696,10 +1775,11 @@ impl FilteredSubrequestExecutor {
             uri: filter_ctx.request.uri.clone(),
             headers: filter_ctx.request.headers.clone(),
         };
-        #[cfg_attr(
-            not(feature = "chain-binding"),
-            expect(unused_mut, reason = "only a staged cluster attaches a lease")
-        )]
+        // Commit already removed reservations whose bytes were released.
+        // Anything still stored was not sent; return it to the schedule
+        // before the continuation keeps the extensions alive.
+        cancel_bandwidth(&mut filter_ctx.extensions);
+        let completion = filter_ctx.take_completion();
         let mut continuation = FilteredSubrequestContinuation::capture(
             Arc::clone(pipeline),
             request_snapshot,
@@ -1708,6 +1788,7 @@ impl FilteredSubrequestExecutor {
             completed,
             step_deadline,
         );
+        continuation.completion = completion;
         #[cfg(feature = "chain-binding")]
         {
             continuation.stream_health = stream_health;
@@ -1716,3 +1797,6 @@ impl FilteredSubrequestExecutor {
         Ok(OpenedSubrequest { continuation, kind })
     }
 }
+
+#[cfg(all(test, feature = "bandwidth", feature = "iterative-request-router"))]
+pub(crate) use streaming::tests::paced_output as paced_test_output;
