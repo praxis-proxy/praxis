@@ -19,8 +19,8 @@ use tracing::{Instrument as _, debug, warn};
 
 use super::{
     internals::{
-        SUBREQUEST_STREAM_BYTES_TOTAL, SUBREQUEST_STREAM_DURATION_SECONDS, SUBREQUEST_STREAMS_TOTAL,
-        SubRequestConnector, transport_error,
+        SUBREQUEST_POOL_RELEASE_TIMEOUTS_TOTAL, SUBREQUEST_STREAM_BYTES_TOTAL, SUBREQUEST_STREAM_DURATION_SECONDS,
+        SUBREQUEST_STREAMS_TOTAL, SubRequestConnector, transport_error,
     },
     types::{SubRequestError, SubResponseBody},
 };
@@ -275,6 +275,9 @@ impl<C: Connector> SubResponseBody<C> {
         } else {
             Ok(())
         };
+        if result.is_err() {
+            counter!(SUBREQUEST_POOL_RELEASE_TIMEOUTS_TOTAL).increment(1);
+        }
         metrics.termination = "eof";
         debug!(
             release_timed_out = result.is_err(),
@@ -328,8 +331,10 @@ impl<C: Connector> Drop for SubResponseBody<C> {
         let connector = self.connector.take();
         let permit = self.permit.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let deadline = self.stream_deadline;
             handle.spawn(async move {
-                Box::pin(dispose_abnormal(session, connector.as_ref())).await;
+                let cleanup = Box::pin(dispose_abnormal(session, connector.as_ref()));
+                let _result = finish_within_deadline(deadline, cleanup).await;
                 drop(permit);
             });
         }

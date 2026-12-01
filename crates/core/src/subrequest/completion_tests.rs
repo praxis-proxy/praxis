@@ -644,7 +644,52 @@ async fn stream_deadline_bounds_clean_session_release() {
         metrics.contains(r#"praxis_subrequest_streams_total{termination="eof"} 2"#),
         "{metrics}"
     );
+    assert!(
+        metrics.contains("praxis_subrequest_pool_release_timeouts_total 2"),
+        "{metrics}"
+    );
     assert!(!metrics.contains(r#"termination="deadline_exceeded""#), "{metrics}");
+}
+
+/// Dropping an unread body retains admission only until its deadline.
+#[tokio::test(start_paused = true)]
+async fn dropped_stream_cleanup_obeys_deadline() {
+    let budget = Duration::from_millis(25);
+    let (body, admission, lifecycle) = delayed_release_body(vec![Bytes::from_static(b"unread")], budget).await;
+    let start = tokio::time::Instant::now();
+    drop(body);
+    let permit = tokio::time::timeout(Duration::from_millis(50), admission.acquire()).await;
+    assert!(matches!(&permit, Ok(Ok(_))));
+    drop(permit);
+    assert_eq!(start.elapsed(), budget);
+    assert_eq!(lifecycle.discarded.load(Ordering::SeqCst), 0);
+}
+
+/// Dropping an in-flight read records cancellation and returns its permit.
+#[tokio::test(start_paused = true)]
+async fn cancelled_pool_release_records_cancel_and_returns_admission() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let (mut body, admission, lifecycle) =
+        delayed_release_body(vec![Bytes::from_static(b"last")], Duration::from_millis(25)).await;
+    let mut read = Box::pin(body.next_chunk());
+    assert!(
+        read.as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(admission.available_permits(), 0);
+    drop(read);
+    assert!(body.is_done());
+    assert_eq!(admission.available_permits(), 1);
+    assert_eq!(lifecycle.reused.load(Ordering::SeqCst), 0);
+    drop(body);
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.contains(r#"praxis_subrequest_streams_total{termination="cancel"} 1"#),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"termination="eof""#), "{metrics}");
 }
 
 /// The cleanup deadline preserves an error already observed before release.

@@ -257,7 +257,9 @@ pub(crate) struct FilteredStreamingBody {
 
 impl FilteredStreamingBody {
     /// Create a new streaming body for a sub-request's response.
-    pub(crate) fn new(upstream: Box<SubResponseBody>, continuation: FilteredSubrequestContinuation) -> Self {
+    pub(crate) fn new(mut upstream: Box<SubResponseBody>, continuation: FilteredSubrequestContinuation) -> Self {
+        // Attach the deadline before the caller can cancel or drop an unread body.
+        upstream.cap_stream_deadline(std_instant_to_tokio(continuation.step_deadline));
         Self {
             upstream: Some(upstream),
             continuation,
@@ -515,7 +517,6 @@ impl FilteredStreamingBody {
         // its timeout cleanup and record DeadlineExceeded on the CLIENT
         // span. The body also enforces its own read/idle limits, so this
         // cap is the single authoritative bound for the next read.
-        upstream.cap_stream_deadline(std_instant_to_tokio(self.continuation.step_deadline));
         Ok(upstream.next_chunk().await)
     }
 
