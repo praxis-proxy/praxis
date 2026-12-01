@@ -35,6 +35,8 @@ use super::{
         skip_by_response_conditions,
     },
 };
+#[cfg(feature = "candidate-constraints")]
+use crate::extensions::PolicyCandidatePublisherConfigured;
 use crate::{
     FilterError, FilterResultSet,
     actions::{FilterAction, Rejection, SelectedUpstreamBodyOutcome},
@@ -112,6 +114,19 @@ fn take_pre_request_results(
     reason = "pipeline concerns are split across modules"
 )]
 impl FilterPipeline {
+    /// Mark request state when this pipeline has a validated candidate publisher.
+    #[cfg(feature = "candidate-constraints")]
+    fn mark_policy_candidate_publisher(&self, ctx: &mut HttpFilterContext<'_>) {
+        ctx.extensions.remove::<PolicyCandidatePublisherConfigured>();
+        if self
+            .filters
+            .iter()
+            .any(|filter| filter.filter.publishes_policy_candidates())
+        {
+            ctx.extensions.insert(PolicyCandidatePublisherConfigured);
+        }
+    }
+
     /// Whether a main-path request-body writer can run in this body phase.
     ///
     /// Request-phase execution indices already encode conditions and branch
@@ -154,6 +169,8 @@ impl FilterPipeline {
         &self,
         ctx: &mut HttpFilterContext<'_>,
     ) -> Result<FilterAction, FilterError> {
+        #[cfg(feature = "candidate-constraints")]
+        self.mark_policy_candidate_publisher(ctx);
         for &idx in &self.request_head_filter_indices {
             let Some(pf) = self.filters.get(idx) else {
                 continue;
@@ -214,6 +231,8 @@ impl FilterPipeline {
     ///
     /// [`FilterError`]: crate::FilterError
     pub async fn execute_http_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        #[cfg(feature = "candidate-constraints")]
+        self.mark_policy_candidate_publisher(ctx);
         let mut held = ctx.extensions.remove::<HeldRejection>();
         let action = self.run_request_filters(ctx, &mut held).await?;
         // A branch that skipped past the holder must not admit the request.
@@ -539,6 +558,8 @@ impl FilterPipeline {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
+        #[cfg(feature = "candidate-constraints")]
+        self.mark_policy_candidate_publisher(ctx);
         ensure_body_done_indices(ctx, self.filters.len());
         accumulate_body_bytes(&mut ctx.request_body_bytes, body.as_ref());
         let request_phase_tracked = request_phase_tracked(ctx, self.filters.len());
