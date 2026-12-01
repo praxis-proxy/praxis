@@ -10,7 +10,7 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use praxis_core::config::{ChainRef, Config, InsecureOptions};
 use praxis_filter::{
     CalloutResponse, ChainBindingContext, ClusterRef, FilterAction, FilterError, FilterPipeline, FilterRegistry,
-    FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions, StagedCluster, SubRequest,
-    SubRequestResponseMode, SubrequestRuntime,
+    FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions, StagedCluster,
+    StreamingTerminalResponse, SubRequest, SubRequestResponseMode, SubrequestRuntime,
 };
 use praxis_test_utils::{
     BackendGuard, free_port, http_get, start_full_proxy_with_registry, start_header_echo_backend,
@@ -44,12 +44,12 @@ struct ClusterCalloutFilter {
 }
 
 impl ClusterCalloutFilter {
-    /// Run the callout and collect its status and body.
+    /// Open the callout and verify the expected response framing.
     #[expect(
         clippy::large_stack_frames,
-        reason = "owns an executor and drains a streaming body in one frame"
+        reason = "opens a filtered subrequest using a stack-owned executor"
     )]
-    async fn call(&self, ctx: &HttpFilterContext<'_>) -> Result<(u16, Vec<u8>), FilterError> {
+    async fn call(&self, ctx: &HttpFilterContext<'_>) -> Result<CalloutResponse, FilterError> {
         let client = ctx.subrequest_client.ok_or("no sub-request client")?.clone();
         let downstream = SubrequestRuntime::new(
             ctx.client_addr,
@@ -74,14 +74,7 @@ impl ClusterCalloutFilter {
             CalloutResponse::Streaming { .. } if !self.expect_streaming => {
                 Err("expected a buffered callout response, got a streaming one".into())
             },
-            CalloutResponse::Buffered(response) => Ok((response.status, response.body.to_vec())),
-            CalloutResponse::Streaming { response, mut body } => {
-                let mut collected = Vec::new();
-                while let Some(chunk) = body.next_chunk().await? {
-                    collected.extend_from_slice(&chunk);
-                }
-                Ok((response.status, collected))
-            },
+            response @ (CalloutResponse::Buffered(_) | CalloutResponse::Streaming { .. }) => Ok(response),
         }
     }
 }
@@ -103,8 +96,14 @@ impl HttpFilter for ClusterCalloutFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let (status, body) = Box::pin(self.call(ctx)).await?;
-        Ok(FilterAction::Reject(Rejection::status(status).with_body(body)))
+        Ok(match Box::pin(self.call(ctx)).await? {
+            CalloutResponse::Buffered(response) => {
+                FilterAction::Reject(Rejection::status(response.status).with_body(response.body))
+            },
+            CalloutResponse::Streaming { response, body } => FilterAction::StreamingTerminalResponse(Box::new(
+                StreamingTerminalResponse::new(response.status, body).with_headers(response.headers),
+            )),
+        })
     }
 }
 
@@ -124,6 +123,39 @@ impl HttpFilter for StreamingSelector {
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         ctx.set_subrequest_response_mode(SubRequestResponseMode::Streaming);
         Ok(FilterAction::Continue)
+    }
+}
+
+/// Records which HTTP exchange a request-completion invocation belongs to.
+struct CompletionProbe(mpsc::Sender<(String, u16)>);
+
+#[async_trait]
+impl HttpFilter for CompletionProbe {
+    fn name(&self) -> &'static str {
+        "test_callout_completion"
+    }
+
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        ctx.insert_filter_state(ctx.request.uri.path().to_owned());
+        Ok(FilterAction::Continue)
+    }
+
+    fn observes_request_completion(&self) -> bool {
+        true
+    }
+
+    fn on_request_complete(&self, ctx: &mut HttpFilterContext<'_>, status: u16) {
+        let path = ctx
+            .remove_filter_state::<String>()
+            .expect("completion retains per-invocation state");
+        if path == "/callout" {
+            assert_eq!(
+                ctx.cluster_name(),
+                Some("weather-mcp"),
+                "completion retains the staged cluster"
+            );
+        }
+        self.0.send((path, status)).unwrap();
     }
 }
 
@@ -210,6 +242,35 @@ fn start_raw_backend(response: &'static str) -> BackendGuard {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn cluster_callout_and_listener_complete_their_own_filters() {
+    let backend = start_raw_backend("HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\nok");
+    let mut config = config(
+        free_port(),
+        "[{filter: test_callout_completion}]",
+        &cluster_yaml(&[backend.port()], ""),
+        Mode::Buffered,
+    );
+    let observer = serde_yaml::from_str("filter: test_callout_completion").unwrap();
+    config.filter_chains.first_mut().unwrap().filters.insert(0, observer);
+    let (sender, receiver) = mpsc::channel();
+    let mut registry = registry();
+    registry
+        .register(
+            "test_callout_completion",
+            praxis_filter::FilterFactory::Http(Arc::new(move |_| Ok(Box::new(CompletionProbe(sender.clone()))))),
+        )
+        .unwrap();
+    let proxy = start_full_proxy_with_registry(&config, &registry);
+
+    assert_eq!(http_get(proxy.addr(), "/", None), (202, "ok".to_owned()));
+    let child = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    let listener = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(child, ("/callout".to_owned(), 202));
+    assert_eq!(listener, ("/".to_owned(), 202));
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
 fn cluster_callout_reaches_cluster_backend() {
     let backend = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nforecast");
     let proxy_port = free_port();
@@ -282,6 +343,86 @@ fn cluster_callout_streams_sse() {
 
     assert_eq!(status, 200, "the streaming callout opened against the cluster");
     assert_eq!(body, "data: one\n\ndata: two\n\n", "every event arrived");
+}
+
+#[cfg(feature = "cloud-events-filter")]
+#[tokio::test]
+async fn cancelling_a_terminal_callout_publishes_a_cloud_event() {
+    let backend = praxis_test_utils::start_payload_response_backend(
+        praxis_test_utils::PayloadSpec::binary(4096, 42),
+        praxis_test_utils::PayloadResponseFraming::Chunked,
+        Some(8),
+    );
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (event_sink, _) = start_recording_backend(move |request| {
+        let _sent = sender.send((Instant::now(), request.body.clone()));
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec()
+    });
+    let outbound = format!(
+        "\n            - filter: test_streaming_selector\n            - filter: test_callout_completion\n            - filter: cloud_events\n              on: request_complete\n              destination: http://127.0.0.1:{}/events\n              source: urn:praxis:test\n              type: test.callout.complete\n              context_fields: [cluster]\n              data:\n                cluster: {{value: context.cluster, type: string, required: true}}\n                status: {{value: response.status, type: integer, required: true}}",
+        event_sink.port(),
+    );
+    let config = config(
+        free_port(),
+        &outbound,
+        &cluster_yaml(&[backend.port], ""),
+        Mode::Streaming,
+    );
+    let (probe_sender, probe_receiver) = mpsc::channel();
+    let mut registry = registry();
+    registry
+        .register(
+            "test_callout_completion",
+            praxis_filter::FilterFactory::Http(Arc::new(move |_| Ok(Box::new(CompletionProbe(probe_sender.clone()))))),
+        )
+        .unwrap();
+    let proxy = start_full_proxy_with_registry(&config, &registry);
+    praxis_test_utils::wait_for_tcp(proxy.addr());
+    let socket = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
+    let driver = tokio::spawn(async move { drop(connection.await) });
+    let request = http::Request::get("/").header("host", "localhost").body(()).unwrap();
+    let cutoff = Instant::now() + Duration::from_secs(4);
+    let reset = tokio::time::timeout_at(cutoff.into(), async {
+        let (response, mut send_stream) = client.send_request(request, true)?;
+        let response = response.await?;
+        let status = response.status();
+        let mut body = response.into_body();
+        let mut prefix_bytes = 0_usize;
+        while prefix_bytes < 8 {
+            let data = body.data().await.ok_or("stream ended before the prefix arrived")??;
+            prefix_bytes = prefix_bytes.saturating_add(data.len());
+        }
+        let before_reset = receiver.try_recv();
+        assert!(matches!(probe_receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        send_stream.send_reset(h2::Reason::CANCEL);
+        Ok::<_, Box<dyn std::error::Error>>((status, prefix_bytes, before_reset))
+    })
+    .await;
+    let received = if matches!(reset, Ok(Ok(_))) {
+        match tokio::time::timeout_at(cutoff.into(), receiver.recv()).await {
+            Ok(event) => event,
+            Err(_elapsed) => receiver.try_recv().ok(),
+        }
+    } else {
+        None
+    };
+    driver.abort();
+    let _driver_result = driver.await;
+
+    let (status, prefix_bytes, before_reset) = reset.expect("headers and prefix must arrive before cutoff").unwrap();
+    assert_eq!(status, 200, "the callout's upstream status is already committed");
+    assert_eq!(prefix_bytes, 8, "the client consumed the paused prefix");
+    assert_eq!(before_reset, Err(tokio::sync::mpsc::error::TryRecvError::Empty));
+    let (received_at, raw_event) = received.expect("reset must publish an event before the four-second cutoff");
+    assert!(
+        received_at < cutoff,
+        "the event must arrive before the cutoff, which precedes the five-second callout deadline"
+    );
+    assert_eq!(receiver.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty));
+    let event: serde_json::Value = serde_json::from_slice(&raw_event).unwrap();
+    assert_eq!(event["data"]["cluster"], "weather-mcp");
+    assert_eq!(event["data"]["status"], 200);
 }
 
 #[test]

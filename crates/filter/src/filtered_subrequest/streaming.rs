@@ -7,10 +7,7 @@
 //! filters, accumulates state in the owned [`FilteredSubrequestContinuation`],
 //! and runs the completion lifecycle exactly once after upstream EOF.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    time::Duration,
-};
+use std::{collections::VecDeque, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -87,86 +84,13 @@ impl FilteredStreamingBody {
     }
 
     /// Run the sub-request's response-body filters on a single chunk.
-    #[expect(clippy::too_many_lines, reason = "context reconstruction requires many fields")]
     fn run_step_body_filters(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> Result<(), FilterError> {
-        let remaining_read_timeout;
-        let stream_deadline;
-        let result = {
-            let cont = &mut self.continuation;
-            let mut ctx = crate::filter::HttpFilterContext {
-                grpc_completion: None,
-                buffered_request_body: None,
-                body_done_indices: std::mem::take(&mut cont.body_done_indices),
-                branch_iterations: HashMap::new(),
-                client_addr: cont.client_addr,
-                cluster: None,
-                current_filter_id: None,
-                downstream_tls: cont.downstream_tls,
-                extensions: std::mem::take(&mut cont.extensions),
-                executed_branch_filters: Vec::new(),
-                executed_filter_indices: std::mem::take(&mut cont.executed_filter_indices),
-                extra_request_headers: Vec::new(),
-                filter_metadata: std::mem::take(&mut cont.filter_metadata),
-                filter_results: std::mem::take(&mut cont.filter_results),
-                filter_state: std::mem::take(&mut cont.filter_state),
-                health_registry: cont.pipeline.health_registry(),
-                id_generator: cont.pipeline.id_generator(),
-                kv_stores: cont.pipeline.kv_stores(),
-                metrics_route: None,
-                peer_identity: cont.peer_identity.clone(),
-                prior_pre_read_mutations: Vec::new(),
-                pre_read_mutations: Vec::new(),
-                request: &cont.request_snapshot,
-                request_body_bytes: 0,
-                request_body_mode: cont.pipeline.body_capabilities().request_body_mode,
-                request_headers_to_remove: Vec::new(),
-                request_headers_to_set: Vec::new(),
-                request_header_mutations: Vec::new(),
-                request_start: cont.request_start,
-                response_body_bytes: cont.response_body_bytes,
-                response_delivery_complete: None,
-                response_body_mode: cont.response_body_mode,
-                response_header: None,
-                response_headers_modified: false,
-                upstream_reached: false,
-                rewritten_path: None,
-                selected_endpoint_index: None,
-                attempted_endpoints: Vec::new(),
-                retry_policy: None,
-                route_retry_policy: None,
-                hedge_policy: None,
-                cluster_admission: None,
-                endpoint_reselector: None,
-                pinned_endpoint_address: None,
-                session_stores: cont.pipeline.session_stores(),
-                structured_metadata: std::mem::take(&mut cont.structured_metadata),
-                subrequest_client: cont.pipeline.subrequest_client(),
-                subrequest_response_mode: crate::context::SubRequestResponseMode::Streaming,
-                time_source: cont.pipeline.time_source(),
-                upstream: None,
-            };
-
-            let result = cont.pipeline.execute_http_response_body_with_response_header(
-                &mut ctx,
-                body,
-                end_of_stream,
-                Some(&cont.response_snapshot),
-            );
-
-            remaining_read_timeout = leftover_stream_read_timeout(&mut ctx);
-            stream_deadline = leftover_stream_deadline(&mut ctx);
-
-            cont.body_done_indices = ctx.body_done_indices;
-            cont.executed_filter_indices = ctx.executed_filter_indices;
-            cont.extensions = ctx.extensions;
-            cont.filter_metadata = ctx.filter_metadata;
-            cont.filter_results = ctx.filter_results;
-            cont.filter_state = ctx.filter_state;
-            cont.response_body_bytes = ctx.response_body_bytes;
-            cont.structured_metadata = ctx.structured_metadata;
-
-            result
-        };
+        let (result, remaining_read_timeout, stream_deadline) =
+            self.continuation.with_response_context(|pipeline, ctx, response| {
+                let result =
+                    pipeline.execute_http_response_body_with_response_header(ctx, body, end_of_stream, Some(response));
+                (result, leftover_stream_read_timeout(ctx), leftover_stream_deadline(ctx))
+            });
 
         if let crate::actions::FilterAction::Reject(_) = result? {
             return Err("filtered_subrequest: step body filter rejected during stream"
@@ -453,6 +377,7 @@ impl CalloutStreamingBody {
         if outcome.is_err() {
             self.finished = true;
             self.pending.clear();
+            self.finish_request_completion();
         }
         outcome
     }
@@ -477,9 +402,62 @@ impl CalloutStreamingBody {
         Ok(Some(chunk))
     }
 
+    /// Dispatch an observed terminal error while keeping the transport available for cancellation.
+    fn finish_request_completion(&mut self) {
+        if let Some(inner) = self.inner.as_mut()
+            && inner.continuation.completion.is_some()
+        {
+            // Suppression may still cancel the transport, but it must not run
+            // another body hook after terminal notification released state.
+            inner.continuation.completed = true;
+            self.finished = true;
+            inner.continuation.finish_request_completion();
+        }
+    }
+
+    /// Recover extensions and dispatch completion after the last body output.
+    fn finish_drained(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
+        }
+    }
+
+    /// Hold an observer's context until buffered terminal output is read or dropped.
+    fn defer_completion_for_pending_output(&mut self) -> bool {
+        let Some(inner) = self.inner.as_mut() else {
+            return false;
+        };
+        let continuation = &mut inner.continuation;
+        if continuation.completion.is_none()
+            || continuation
+                .extensions
+                .get::<StreamTermination>()
+                .is_some_and(|termination| !termination.is_handled())
+        {
+            return false;
+        }
+        // Upstream EOF ends admission even if a final local chunk remains.
+        #[cfg(feature = "chain-binding")]
+        drop(continuation.lease.take());
+        if let Some(chunks) = continuation.extensions.remove::<PendingStreamChunks>() {
+            self.pending.extend(chunks.into_chunks());
+        }
+        self.pending.extend(
+            inner
+                .deferred_completion_output
+                .take()
+                .filter(|bytes| !bytes.is_empty()),
+        );
+        self.finished = !self.pending.is_empty();
+        self.finished
+    }
+
     /// Consume the inner body at EOF, queueing completion output or recording an
     /// unhandled termination to surface after buffered chunks drain.
     fn drain_completion(&mut self) -> Result<(), FilterError> {
+        if self.defer_completion_for_pending_output() {
+            return Ok(());
+        }
         let transport_overflow_limit = self.inner.as_ref().and_then(|inner| inner.transport_overflow_limit);
         let (continuation, completion_output) = self
             .inner
@@ -518,15 +496,24 @@ impl StreamingResponseBody for CalloutStreamingBody {
                 return Err(error);
             }
             if self.finished {
+                if self.inner.as_ref().is_some_and(|inner| inner.finished) {
+                    self.finish_drained();
+                }
                 return Ok(None);
             }
-            let inner = self
+            match self
                 .inner
                 .as_mut()
-                .ok_or_else(|| -> FilterError { "filtered_subrequest: streaming body has no active source".into() })?;
-            match inner.next_chunk().await? {
-                Some(chunk) => return self.checked(chunk),
-                None => self.drain_completion()?,
+                .ok_or_else(|| -> FilterError { "filtered_subrequest: streaming body has no active source".into() })?
+                .next_chunk()
+                .await
+            {
+                Ok(Some(chunk)) => return self.checked(chunk),
+                Ok(None) => self.drain_completion()?,
+                Err(error) => {
+                    self.finish_request_completion();
+                    return Err(error);
+                },
             }
         }
     }
@@ -557,6 +544,21 @@ impl StreamingResponseBody for CalloutStreamingBody {
             self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
         }
         self.finished = true;
+    }
+
+    async fn cancel_with_extensions(&mut self, extensions: &mut RequestExtensions) {
+        if self
+            .inner
+            .as_ref()
+            .is_some_and(|inner| inner.continuation.completion.is_some())
+        {
+            // Lend the extensions for synchronous completion. Give them back
+            // before awaiting transport cancellation, which can itself be dropped.
+            self.swap_extensions(extensions);
+            self.finish_request_completion();
+            self.swap_extensions(extensions);
+        }
+        self.cancel().await;
     }
 
     fn swap_extensions(&mut self, extensions: &mut RequestExtensions) {
@@ -763,10 +765,12 @@ mod tests {
             filter_metadata: crate::FilterMetadata::default(),
             structured_metadata: HashMap::new(),
             executed_filter_indices: vec![true],
+            executed_branch_filters: Vec::new(),
             body_done_indices: vec![false],
             response_body_bytes: 0,
             response_body_mode: crate::BodyMode::Stream,
             completed: false,
+            completion: None,
             client_addr: None,
             downstream_tls: false,
             request_start: Instant::now(),
@@ -846,10 +850,12 @@ mod tests {
             filter_metadata: crate::FilterMetadata::default(),
             structured_metadata: HashMap::new(),
             executed_filter_indices: Vec::new(),
+            executed_branch_filters: Vec::new(),
             body_done_indices: Vec::new(),
             response_body_bytes: 0,
             response_body_mode: crate::BodyMode::Stream,
             completed: false,
+            completion: None,
             client_addr: None,
             downstream_tls: false,
             request_start: Instant::now(),

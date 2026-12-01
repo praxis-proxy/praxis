@@ -11,7 +11,7 @@
 use bytes::Bytes;
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
-use praxis_filter::{BodyMode, FilterAction, FilterPipeline, Rejection};
+use praxis_filter::{BodyMode, FilterAction, FilterPipeline, HttpFilterContext, Rejection, StreamingResponseBody};
 #[cfg(feature = "pingora")]
 use praxis_filter::{ClientResponseHeadersCommitted, StreamingTerminalResponse, TerminalResponse};
 #[cfg(feature = "pingora")]
@@ -38,13 +38,12 @@ pub(in crate::http) async fn run_terminal_response(
     ctx: &mut PingoraRequestCtx,
     terminal: TerminalResponse,
 ) {
-    let prepared = Box::pin(prepare_terminal_response(
-        pipeline,
-        ctx,
-        terminal.status,
-        terminal.headers,
-    ))
-    .await;
+    let TerminalResponse {
+        status,
+        headers,
+        mut body,
+    } = terminal;
+    let prepared = Box::pin(prepare_terminal_response(pipeline, ctx, status, headers, None)).await;
     let mut resp = match prepared {
         Ok(resp) => resp,
         Err(rejection) => {
@@ -52,7 +51,6 @@ pub(in crate::http) async fn run_terminal_response(
             return;
         },
     };
-    let mut body = terminal.body;
     let is_bodyless = ctx
         .request_snapshot
         .as_ref()
@@ -76,6 +74,7 @@ pub(in crate::http) async fn prepare_terminal_response(
     ctx: &mut PingoraRequestCtx,
     status: u16,
     headers: http::HeaderMap,
+    mut source: Option<&mut dyn StreamingResponseBody>,
 ) -> Result<praxis_filter::Response, Rejection> {
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR),
@@ -86,6 +85,9 @@ pub(in crate::http) async fn prepare_terminal_response(
     let baseline_response_body_mode = ctx.response_body_mode;
 
     let Some(_) = ctx.request_snapshot else {
+        if let Some(source) = source.as_mut() {
+            source.swap_extensions(&mut ctx.extensions);
+        }
         warn!("request snapshot not set for terminal response; sending as-is");
         return Ok(resp);
     };
@@ -106,7 +108,9 @@ pub(in crate::http) async fn prepare_terminal_response(
         let mut fctx = ctx
             .filter_context_for(pipeline, Some(&mut resp))
             .expect("request snapshot checked above");
-        let result = pipeline.execute_http_response(&mut fctx).await;
+        let loan = TerminalExtensionLoan::new(&mut fctx, source);
+        let result = pipeline.execute_http_response(loan.context).await;
+        loan.keep_with_listener();
         (
             result,
             fctx.response_body_mode,
@@ -149,6 +153,40 @@ pub(in crate::http) async fn prepare_terminal_response(
     #[cfg(feature = "forward-proxy")]
     let outcome = super::super::connect::refuse_unopened_tunnel(ctx, outcome);
     outcome
+}
+
+/// Lend source extensions to listener response hooks, returning them on interruption.
+struct TerminalExtensionLoan<'borrow, 'request> {
+    /// The live listener context owns the extensions during the header hooks.
+    context: &'borrow mut HttpFilterContext<'request>,
+    /// Source to recover its extensions if the header-hook future is dropped.
+    source: Option<&'borrow mut dyn StreamingResponseBody>,
+}
+
+impl<'borrow, 'request> TerminalExtensionLoan<'borrow, 'request> {
+    /// Exchange extension sets once the listener filter context is ready.
+    fn new(
+        context: &'borrow mut HttpFilterContext<'request>,
+        mut source: Option<&'borrow mut dyn StreamingResponseBody>,
+    ) -> Self {
+        if let Some(source) = source.as_mut() {
+            source.swap_extensions(&mut context.extensions);
+        }
+        Self { context, source }
+    }
+
+    /// Leave extensions with the listener after a normal header-hook result.
+    fn keep_with_listener(mut self) {
+        self.source = None;
+    }
+}
+
+impl Drop for TerminalExtensionLoan<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.as_mut() {
+            source.swap_extensions(&mut self.context.extensions);
+        }
+    }
 }
 
 /// Run one parent response-body filter invocation and persist its state.
@@ -249,11 +287,11 @@ pub(in crate::http) async fn run_streaming_terminal_response(
         headers,
         body: mut streaming_body,
     } = terminal;
-    streaming_body.swap_extensions(&mut ctx.extensions);
-    let mut resp = match prepare_terminal_response(pipeline, ctx, status, headers).await {
+    let mut resp = match prepare_terminal_response(pipeline, ctx, status, headers, Some(streaming_body.as_mut())).await
+    {
         Ok(resp) => resp,
         Err(rejection) => {
-            streaming_body.cancel().await;
+            streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
             send_rejection_for(session, rejection, ctx).await;
             return;
         },
@@ -263,7 +301,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
     if matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) {
         error!("streaming terminal response is incompatible with StreamBuffer response mode");
         streaming_body.swap_extensions(&mut ctx.extensions);
-        streaming_body.cancel().await;
+        streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
         send_rejection_for(session, Rejection::status(500), ctx).await;
         return;
     }
@@ -282,7 +320,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
     prepare_streaming_headers(&mut resp, false, false, http_version);
     let Some(mut header) = build_streaming_terminal_header(&resp) else {
         streaming_body.swap_extensions(&mut ctx.extensions);
-        streaming_body.cancel().await;
+        streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
         send_rejection_for(session, Rejection::status(500), ctx).await;
         return;
     };
@@ -291,7 +329,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
     if let Err(e) = session.write_response_header(Box::new(header), false).await {
         debug!(error = %e, "failed to write streaming terminal response header");
         streaming_body.swap_extensions(&mut ctx.extensions);
-        streaming_body.cancel().await;
+        streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
         session.as_downstream_mut().shutdown().await;
         return;
     }
@@ -312,7 +350,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
         };
         let Some(source_result) = source_result else {
             streaming_body.swap_extensions(&mut ctx.extensions);
-            streaming_body.cancel().await;
+            streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
             session.as_downstream_mut().shutdown().await;
             return;
         };
@@ -323,7 +361,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut body, false).is_err()
                     || streaming_size_limit_exceeded(ctx, pipeline)
                 {
-                    streaming_body.cancel().await;
+                    streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
@@ -331,7 +369,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 if let Err(e) = session.write_response_body(body, false).await {
                     debug!(error = %e, "failed to write streaming terminal response body");
                     streaming_body.swap_extensions(&mut ctx.extensions);
-                    streaming_body.cancel().await;
+                    streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
@@ -341,7 +379,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut completion_body = None;
                 if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut completion_body, true).is_err() {
-                    streaming_body.cancel().await;
+                    streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
@@ -356,7 +394,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
             Err(e) => {
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 warn!(error = %e, "streaming terminal response source failed after commitment");
-                streaming_body.cancel().await;
+                streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                 session.as_downstream_mut().shutdown().await;
                 return;
             },
@@ -370,11 +408,12 @@ async fn suppress_streaming_terminal_response(
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
     resp: &mut praxis_filter::Response,
-    streaming_body: &mut dyn praxis_filter::StreamingResponseBody,
+    streaming_body: &mut dyn StreamingResponseBody,
     is_head: bool,
 ) {
     if let Err(e) = streaming_body.suppress().await {
         error!(error = %e, "failed to suppress streaming terminal response");
+        streaming_body.swap_extensions(&mut ctx.extensions);
         streaming_body.cancel().await;
         send_rejection_for(session, Rejection::status(500), ctx).await;
         return;
