@@ -34,6 +34,8 @@ enum EndState {
 /// Observable connection lifecycle counters.
 #[derive(Debug, Default)]
 struct Lifecycle {
+    /// Simulated wait to release the transport.
+    release_delay: Duration,
     /// Number of response body reads.
     reads: AtomicUsize,
     /// Number of transport shutdowns.
@@ -454,6 +456,9 @@ impl Connector for ChunkConnector {
     }
 
     async fn release(&self, _session: ChunkSession, keepalive: bool) {
+        if !self.lifecycle.release_delay.is_zero() {
+            tokio::time::sleep(self.lifecycle.release_delay).await;
+        }
         let counter = if keepalive {
             &self.lifecycle.reused
         } else {
@@ -516,6 +521,89 @@ impl Session for ChunkSession {
     async fn shutdown(&mut self) {
         self.connector.lifecycle.shutdowns.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// Both empty EOF and the final data chunk may wait for connection readiness.
+#[tokio::test(start_paused = true)]
+#[expect(clippy::unwrap_used, reason = "fixed test setup")]
+async fn stream_deadline_bounds_clean_session_release() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    for chunks in [Vec::new(), vec![Bytes::from_static(b"last")]] {
+        let budget = Duration::from_millis(25);
+        let (mut body, admission, lifecycle) = delayed_release_body(chunks, budget).await;
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            body.next_chunk().await,
+            Err(SubRequestError::DeadlineExceeded)
+        ));
+        assert_eq!(start.elapsed(), budget);
+        assert!(body.is_done());
+        assert_eq!(body.next_chunk().await.unwrap(), None);
+        assert_eq!(admission.available_permits(), 1);
+        assert_eq!(lifecycle.reused.load(Ordering::SeqCst), 0);
+    }
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.contains(r#"praxis_subrequest_streams_total{termination="deadline_exceeded"} 2"#),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"termination="eof""#), "{metrics}");
+}
+
+/// The cleanup deadline preserves an error already observed before release.
+#[tokio::test(start_paused = true)]
+async fn stream_deadline_preserves_the_failure_that_started_cleanup() {
+    let budget = Duration::from_millis(25);
+    let (mut body, admission, _lifecycle) = delayed_release_body(vec![Bytes::from_static(b"large")], budget).await;
+    body.max_total_bytes = Some(1);
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        body.next_chunk().await,
+        Err(SubRequestError::ResponseTooLarge { limit: 1, actual: 5 })
+    ));
+    assert_eq!(start.elapsed(), budget);
+    assert_eq!(admission.available_permits(), 1);
+}
+
+/// Open a body whose connector waits 500 ms for keepalive readiness.
+#[expect(clippy::unwrap_used, reason = "fixed test setup")]
+async fn delayed_release_body(
+    chunks: Vec<Bytes>,
+    budget: Duration,
+) -> (
+    super::SubResponseBody<ChunkConnector>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<Lifecycle>,
+) {
+    let lifecycle = Arc::new(Lifecycle {
+        release_delay: Duration::from_millis(500),
+        ..Default::default()
+    });
+    let backend = ChunkConnector {
+        chunks,
+        advertised: None,
+        lifecycle: Arc::clone(&lifecycle),
+    };
+    let connector = SubRequestConnector::with_connector(backend, Some(1), None);
+    let admission = Arc::clone(connector.admission.as_ref().unwrap());
+    let client = SubRequestClient::new(connector);
+    let peer = PeerSpec::plain("127.0.0.1:8080".parse().unwrap());
+    let request = SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+    };
+    let limits = StreamLimits {
+        idle_timeout: Duration::from_secs(1),
+        max_stream_duration: Some(budget),
+        max_total_bytes: None,
+    };
+    let response = Box::pin(client.send_streaming(&peer, &request, Duration::from_secs(1), limits, None))
+        .await
+        .unwrap();
+    (response.body, admission, lifecycle)
 }
 
 /// Execute one synthetic response with independently chosen length metadata.
