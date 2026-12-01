@@ -63,6 +63,20 @@ mod staged_cluster;
     clippy::large_stack_frames,
     reason = "tests"
 )]
+mod staged_cluster_pin_tests;
+#[cfg(test)]
+#[cfg(feature = "chain-binding")]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::large_futures,
+    clippy::large_stack_frames,
+    reason = "tests"
+)]
 mod staged_cluster_tests;
 mod streaming;
 #[cfg(test)]
@@ -95,7 +109,7 @@ use praxis_core::{
 use tracing::{Instrument as _, warn};
 
 #[cfg(feature = "chain-binding")]
-pub use self::types::StagedCluster;
+pub use self::types::{DialedEndpoint, StagedCluster};
 #[cfg(feature = "chain-binding")]
 pub use self::types::TransportFailure;
 #[cfg(not(feature = "chain-binding"))]
@@ -989,6 +1003,14 @@ impl FilteredSubrequestExecutor {
             .remove::<StagedUpstreamFallback>()
             .map(|fallback| fallback.0)
             .unwrap_or_default();
+        // A caller-staged report of the dialed endpoint, taken out before the
+        // request phase so chain filters can neither read nor replace it, and
+        // cleared so a reused handle never reports an earlier callout.
+        #[cfg(feature = "chain-binding")]
+        let dialed = filter_ctx
+            .extensions
+            .remove::<DialedEndpoint>()
+            .inspect(DialedEndpoint::clear);
         // A callout may instead stage a named cluster. Its endpoint is selected
         // here, before the request phase, and pinned exactly like a staged
         // upstream; the cluster name is pinned with it so `ctx.cluster`
@@ -1272,6 +1294,10 @@ impl FilteredSubrequestExecutor {
                 let peers_timed_out = built.is_none();
                 let peers = built.unwrap_or_default();
                 filter_ctx.upstream_reached = true;
+                #[cfg(feature = "chain-binding")]
+                if let Some(dialed) = dialed.as_ref().filter(|_| !peers.is_empty()) {
+                    dialed.set(Arc::clone(&upstream.address));
+                }
                 let mut sub_headers = header_base.clone();
                 apply_request_header_mutations(&mut sub_headers, &filter_ctx);
                 // Mirror the normal proxy path (`apply_authority_override`): a
