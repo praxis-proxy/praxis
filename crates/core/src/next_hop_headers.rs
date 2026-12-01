@@ -163,6 +163,34 @@ pub fn is_forbidden_client_response_header(name: &str) -> bool {
 }
 
 // -----------------------------------------------------------------------------
+// Declared Length
+// -----------------------------------------------------------------------------
+
+/// Return one unambiguous `Content-Length`; malformed, conflicting, or
+/// transfer-encoded values are unknown.
+pub fn trustworthy_content_length(headers: &HeaderMap) -> Option<u64> {
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return None;
+    }
+
+    let mut length = None;
+    for value in &headers.get_all(http::header::CONTENT_LENGTH) {
+        for item in value.to_str().ok()?.split(',') {
+            let item = item.trim();
+            if item.is_empty() || !item.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = item.parse::<u64>().ok()?;
+            if length.is_some_and(|previous| previous != parsed) {
+                return None;
+            }
+            length = Some(parsed);
+        }
+    }
+    length
+}
+
+// -----------------------------------------------------------------------------
 // WebSocket upgrade detection
 // -----------------------------------------------------------------------------
 

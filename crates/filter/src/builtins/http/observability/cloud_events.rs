@@ -804,7 +804,9 @@ fn cloud_events_failure_class(error: &praxis_core::subrequest::SubRequestError) 
         SubRequestError::DeadlineExceeded | SubRequestError::StreamIdleTimeout { .. } => "timeout",
         SubRequestError::CircuitOpen { .. } => "circuit_open",
         SubRequestError::InvalidRequest(_) => "request",
-        SubRequestError::ResponseTooLarge { .. } => "response_too_large",
+        SubRequestError::ResponseTooLarge { .. } | SubRequestError::ResponseTooLargeWithStatus { .. } => {
+            "response_too_large"
+        },
         _ => "transport",
     }
 }

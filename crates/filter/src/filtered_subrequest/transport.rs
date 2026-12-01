@@ -87,7 +87,8 @@ pub(super) fn classify_transport_failure(error: &SubRequestError) -> (u16, Trans
         SubRequestError::Connect(_) => (502, TransportFailure::Connect),
         SubRequestError::InvalidRequest(_) => (502, TransportFailure::InvalidRequest),
         SubRequestError::DeadlineExceeded => (504, TransportFailure::DeadlineExceeded),
-        SubRequestError::ResponseTooLarge { actual, limit } => (
+        SubRequestError::ResponseTooLarge { actual, limit }
+        | SubRequestError::ResponseTooLargeWithStatus { actual, limit, .. } => (
             502,
             TransportFailure::ResponseTooLarge {
                 actual: *actual,

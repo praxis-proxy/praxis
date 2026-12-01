@@ -56,7 +56,10 @@
 use std::{sync::Mutex, time::Duration};
 
 use praxis_core::config::Config;
-use praxis_test_utils::{free_port, http_get, http_post, start_backend_with_shutdown, start_proxy, wait_for_tcp};
+use praxis_test_utils::{
+    free_port, http_get, http_post, start_backend_with_shutdown, start_full_proxy, start_proxy,
+    start_recording_backend, wait_for_tcp,
+};
 
 // -----------------------------------------------------------------------------
 // Statics
@@ -72,6 +75,14 @@ static SERIAL: Mutex<()> = Mutex::new(());
 fn error_count(body: &str, error_type: &str) -> Option<f64> {
     body.lines()
         .find(|line| line.starts_with(&format!("praxis_errors_total{{type=\"{error_type}\"}}")))
+        .and_then(|line| line.split_whitespace().last())
+        .and_then(|value| value.parse::<f64>().ok())
+}
+
+/// Read one counter series whose exposition line contains the requested labels.
+fn metric_count(body: &str, metric: &str, labels: &[&str]) -> Option<f64> {
+    body.lines()
+        .find(|line| line.starts_with(metric) && labels.iter().all(|label| line.contains(label)))
         .and_then(|line| line.split_whitespace().last())
         .and_then(|value| value.parse::<f64>().ok())
 }
@@ -309,5 +320,102 @@ insecure_options:
     assert!(
         error_count(&body, "filter_reject").is_some_and(|count| count > before),
         "a request-body-phase rejection must be counted as type=filter_reject:\n{body}"
+    );
+}
+
+#[test]
+fn errors_total_counts_declared_response_size_limits() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (backend, backend_requests) =
+        start_recording_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec());
+    let proxy_port = free_port();
+    let admin_port = free_port();
+    let backend_port = backend.port();
+    let yaml = format!(
+        r#"
+admin:
+  metrics_address: "127.0.0.1:{admin_port}"
+listeners:
+  - name: errors-response-size
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints: ["127.0.0.1:{backend_port}"]
+body_limits:
+  max_response_bytes: 4
+insecure_options:
+  allow_private_endpoints: true
+"#
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    let proxy = start_full_proxy(&config);
+    let admin = format!("127.0.0.1:{admin_port}");
+    wait_for_tcp(&admin);
+
+    let before_scrape = http_get(&admin, "/metrics", None).1;
+    let before = error_count(&before_scrape, "response_size_limit").unwrap_or(0.0);
+    let endpoint_label = format!("endpoint=\"127.0.0.1:{backend_port}\"");
+    let upstream_2xx_labels = ["cluster=\"backend\"", endpoint_label.as_str(), "status_class=\"2xx\""];
+    let before_upstream_2xx =
+        metric_count(&before_scrape, "praxis_upstream_requests_total{", &upstream_2xx_labels).unwrap_or(0.0);
+    let before_connect_failures = metric_count(
+        &before_scrape,
+        "praxis_upstream_connect_failures_total{",
+        &["cluster=\"backend\""],
+    )
+    .unwrap_or(0.0);
+    let (status, body) = http_get(proxy.addr(), "/oversized", None);
+    assert_eq!(
+        backend_requests.lock().unwrap().len(),
+        1,
+        "the origin must receive the request"
+    );
+    assert_eq!(status, 502, "declared oversized responses become local 502s");
+    assert!(
+        body.contains("Upstream response body exceeds the configured size limit"),
+        "the request must fail through declared-length admission: {body}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let scrape = loop {
+        let scrape = http_get(&admin, "/metrics", None).1;
+        if (error_count(&scrape, "response_size_limit") == Some(before + 1.0)
+            && metric_count(&scrape, "praxis_upstream_requests_total{", &upstream_2xx_labels)
+                == Some(before_upstream_2xx + 1.0))
+            || std::time::Instant::now() >= deadline
+        {
+            break scrape;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let after = error_count(&scrape, "response_size_limit").unwrap_or(0.0);
+    assert!(
+        (after - before - 1.0).abs() < f64::EPSILON,
+        "one declared-length rejection must increment type=response_size_limit exactly once:\n{scrape}"
+    );
+    let after_upstream_2xx =
+        metric_count(&scrape, "praxis_upstream_requests_total{", &upstream_2xx_labels).unwrap_or(0.0);
+    let after_connect_failures = metric_count(
+        &scrape,
+        "praxis_upstream_connect_failures_total{",
+        &["cluster=\"backend\""],
+    )
+    .unwrap_or(0.0);
+    assert!(
+        (after_upstream_2xx - before_upstream_2xx - 1.0).abs() < f64::EPSILON,
+        "the upstream's actual 200 remains in the 2xx denominator:\n{scrape}"
+    );
+    assert!(
+        (after_connect_failures - before_connect_failures).abs() < f64::EPSILON,
+        "a local response-size policy is not an upstream connect failure:\n{scrape}"
     );
 }

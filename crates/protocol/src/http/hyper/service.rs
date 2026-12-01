@@ -203,6 +203,8 @@ impl Flight {
         let draining = self.lifecycle.phase() == LifecyclePhase::Draining;
         let closes = (draining || !reply.keepalive) && self.version != Version::HTTP_2;
         let mut response = reply.into_response(is_head);
+        // A local result replaces any upstream completion captured earlier.
+        crate::http::pingora::handler::response_trailers::replace_local(response.headers(), &mut self.ctx);
         if closes {
             response
                 .headers_mut()
@@ -299,6 +301,52 @@ mod tests {
 
     use super::*;
     use crate::http::hyper::test_utils::{client_request, empty_pipeline, listener_shared};
+
+    #[test]
+    fn local_plain_reply_clears_a_captured_upstream_grpc_status() {
+        let mut flight = Flight::for_tests(empty_pipeline());
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("7"));
+        flight.ctx.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
+
+        let response = flight.local_response(LocalReply::status(502));
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            flight.ctx.grpc_completion.is_none(),
+            "a plain local error must not report the upstream gRPC outcome"
+        );
+    }
+
+    #[test]
+    fn local_grpc_reply_replaces_a_captured_upstream_grpc_status() {
+        let mut flight = Flight::for_tests(empty_pipeline());
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("7"));
+        flight.ctx.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
+        flight.ctx.extensions.insert(praxis_filter::GrpcErrorMapping::new(
+            praxis_core::grpc::GrpcKind::Grpc,
+            true,
+        ));
+        let error = crate::http::pingora::handler::fail_to_proxy::response_size_limit_error();
+
+        let response = flight.local_response(crate::http::hyper::reply::classified_error(
+            &error,
+            &flight.ctx,
+            Version::HTTP_2,
+        ));
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            flight
+                .ctx
+                .grpc_completion
+                .as_ref()
+                .map(praxis_core::grpc::GrpcCompletion::raw_code),
+            Some(14),
+            "the delivered local status must replace the upstream one"
+        );
+    }
 
     #[test]
     fn reply_without_keepalive_closes_an_http1_connection() {

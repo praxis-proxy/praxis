@@ -175,7 +175,9 @@ impl FilteredStreamingBody {
         {
             observation.finish(true);
         }
-        if let praxis_core::subrequest::SubRequestError::ResponseTooLarge { limit, .. } = &e {
+        if let praxis_core::subrequest::SubRequestError::ResponseTooLarge { limit, .. }
+        | praxis_core::subrequest::SubRequestError::ResponseTooLargeWithStatus { limit, .. } = &e
+        {
             self.transport_overflow_limit = Some(*limit);
         }
         if let Some(upstream_body) = self.upstream.take() {

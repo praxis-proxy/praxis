@@ -30,6 +30,15 @@ pub(in crate::http) struct ProxyError {
     pub(in crate::http) status: u16,
 }
 
+/// The local policy error for an upstream response that exceeds its limit.
+pub(in crate::http) fn response_size_limit_error() -> ProxyError {
+    ProxyError {
+        code: "response_body_too_large",
+        message: "Upstream response body exceeds the configured size limit",
+        status: 502,
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Public Entry Point
 // -----------------------------------------------------------------------------
@@ -66,16 +75,31 @@ pub(super) async fn execute(
     if let Some(rejection) = pending_rejection {
         return handle_pending_rejection(session, rejection, ctx).await;
     }
-    let formatter = ctx.extensions.get::<ErrorResponseFormatterHandle>();
-    let grpc = ctx.extensions.get::<praxis_filter::GrpcErrorMapping>();
+    let formatter = ctx.extensions.get::<ErrorResponseFormatterHandle>().cloned();
+    let grpc = ctx.extensions.get::<praxis_filter::GrpcErrorMapping>().cloned();
+
+    if ctx.response_size_limit_exceeded {
+        if final_response_written(session) {
+            return done(502);
+        }
+        ctx.rejection_cleanup_pending = true;
+        return write_error_response(
+            session,
+            response_size_limit_error(),
+            formatter.as_ref(),
+            grpc.as_ref(),
+            ctx,
+        )
+        .await;
+    }
 
     if let ErrorType::HTTPStatus(code) = etype {
-        return handle_http_status(session, code, formatter, grpc).await;
+        return handle_http_status(session, code, formatter.as_ref(), grpc.as_ref(), ctx).await;
     }
 
     let source = e.esource();
     if matches!(source, pingora_core::ErrorSource::Downstream) {
-        return handle_downstream(session, &etype, formatter, grpc).await;
+        return handle_downstream(session, &etype, formatter.as_ref(), grpc.as_ref(), ctx).await;
     }
 
     // An upstream timeout on a call whose gRPC deadline has passed is that
@@ -86,7 +110,7 @@ pub(super) async fn execute(
         && let Some(rejection) = deadline_timeout_rejection(&etype, ctx).await
     {
         warn!("upstream attempt cancelled by the gRPC deadline");
-        crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection).await;
+        crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection, ctx).await;
         return done(200);
     }
 
@@ -112,7 +136,7 @@ pub(super) async fn execute(
         return done(err.status);
     }
 
-    write_error_response(session, err, formatter, grpc).await
+    write_error_response(session, err, formatter.as_ref(), grpc.as_ref(), ctx).await
 }
 
 // -----------------------------------------------------------------------------
@@ -205,6 +229,7 @@ async fn handle_http_status(
     code: u16,
     formatter: Option<&ErrorResponseFormatterHandle>,
     grpc: Option<&praxis_filter::GrpcErrorMapping>,
+    ctx: &mut PingoraRequestCtx,
 ) -> FailToProxy {
     if final_response_written(session) {
         return done(code);
@@ -214,7 +239,7 @@ async fn handle_http_status(
         message: status_title(code),
         status: code,
     };
-    write_error_response(session, err, formatter, grpc).await
+    write_error_response(session, err, formatter, grpc, ctx).await
 }
 
 /// Deliver a rejection raised during body processing with its full
@@ -243,6 +268,18 @@ pub(super) fn expected_filter_rejection(error: &pingora_core::Error, ctx: &Pingo
         && ctx.error_type == Some(crate::http::pingora::metrics::ERROR_TYPE_FILTER_REJECT)
 }
 
+/// Whether the expected local response-size failure was written as a final response.
+#[cfg(feature = "pingora")]
+pub(super) fn should_suppress_response_size_error(
+    session: &Session,
+    error: &pingora_core::Error,
+    ctx: &PingoraRequestCtx,
+) -> bool {
+    ctx.response_size_limit_exceeded
+        && matches!(error.etype(), ErrorType::HTTPStatus(502))
+        && final_response_written(session)
+}
+
 /// The text to carry as `grpc-message` for a rejection.
 #[cfg(feature = "hyper")]
 pub(in crate::http) fn rejection_message(rejection: &Rejection) -> &str {
@@ -265,6 +302,7 @@ async fn handle_downstream(
     etype: &ErrorType,
     formatter: Option<&ErrorResponseFormatterHandle>,
     grpc: Option<&praxis_filter::GrpcErrorMapping>,
+    ctx: &mut PingoraRequestCtx,
 ) -> FailToProxy {
     if is_connection_dead(etype) {
         debug!("downstream connection dead, skipping error response");
@@ -278,7 +316,7 @@ async fn handle_downstream(
         message: "Request error",
         status: 400,
     };
-    write_error_response(session, err, formatter, grpc).await
+    write_error_response(session, err, formatter, grpc, ctx).await
 }
 
 /// Whether the downstream connection is too broken to write a response.
@@ -301,11 +339,12 @@ async fn write_error_response(
     err: ProxyError,
     formatter: Option<&ErrorResponseFormatterHandle>,
     grpc: Option<&praxis_filter::GrpcErrorMapping>,
+    ctx: &mut PingoraRequestCtx,
 ) -> FailToProxy {
-    // A gRPC client cannot read a problem+json body: its error envelope
-    // is a header block with a grpc-status.
+    // A local error replaces any upstream completion captured from the head.
+    ctx.grpc_completion = None;
     if let Some(grpc) = grpc {
-        crate::http::pingora::grpc_trailers::send_trailers_only(session, grpc, err.status, err.message).await;
+        crate::http::pingora::grpc_trailers::send_trailers_only(session, grpc, err.status, err.message, ctx).await;
         return done(err.status);
     }
 
@@ -456,6 +495,8 @@ fn classify_error_tuple(etype: &ErrorType, source: &pingora_core::ErrorSource) -
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
 
     /// Make an attempt whose phase limits all have `phase_timeout`.
@@ -612,6 +653,106 @@ mod tests {
         }
     }
 
+    /// Build a live Pingora H1 session with one parsed request.
+    async fn session_with_request() -> (Session, tokio::io::DuplexStream) {
+        let (mut client, server) = tokio::io::duplex(1024);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        (session, client)
+    }
+
+    #[tokio::test]
+    async fn response_size_error_log_suppression_requires_a_written_expected_error() {
+        let (mut session, _client) = session_with_request().await;
+        let ctx = PingoraRequestCtx {
+            response_size_limit_exceeded: true,
+            ..PingoraRequestCtx::default()
+        };
+        let error = pingora_core::Error::explain(
+            ErrorType::HTTPStatus(502),
+            "upstream response body exceeds the configured size limit",
+        );
+        assert!(
+            !should_suppress_response_size_error(&session, &error, &ctx),
+            "a failed or pending response write must stay visible"
+        );
+
+        let header = pingora_http::ResponseHeader::build(502, None).unwrap();
+        session
+            .as_downstream_mut()
+            .write_error_response(header, Bytes::new())
+            .await
+            .unwrap();
+        let unexpected = pingora_core::Error::new(ErrorType::WriteError);
+        assert!(
+            !should_suppress_response_size_error(&session, &unexpected, &ctx),
+            "an unexpected write error must stay visible"
+        );
+        assert!(
+            should_suppress_response_size_error(&session, &error, &ctx),
+            "only the expected error after a final response is written is suppressed"
+        );
+        drop(ctx);
+    }
+
+    #[tokio::test]
+    async fn plain_error_response_replaces_a_captured_upstream_grpc_completion() {
+        let (mut session, _client) = session_with_request().await;
+        let mut ctx = PingoraRequestCtx::default();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("7"));
+        ctx.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
+        let err = ProxyError {
+            code: "proxy_status_error",
+            message: "Bad Gateway",
+            status: 502,
+        };
+
+        let _result = write_error_response(&mut session, err, None, None, &mut ctx).await;
+
+        assert!(
+            ctx.grpc_completion.is_none(),
+            "a plain local 502 must not report the upstream gRPC outcome"
+        );
+        drop(ctx);
+    }
+
+    #[tokio::test]
+    async fn response_size_error_does_not_overwrite_an_existing_final_response() {
+        let (mut session, mut client) = session_with_request().await;
+        let mut ctx = PingoraRequestCtx {
+            response_size_limit_exceeded: true,
+            ..PingoraRequestCtx::default()
+        };
+        let error = pingora_core::Error::explain(
+            ErrorType::HTTPStatus(502),
+            "upstream response body exceeds the configured size limit",
+        );
+        let header = pingora_http::ResponseHeader::build(502, None).unwrap();
+        session
+            .as_downstream_mut()
+            .write_error_response(header, Bytes::new())
+            .await
+            .unwrap();
+
+        let result = execute(&mut session, &error, &mut ctx).await;
+        assert_eq!(result.error_code, 502);
+
+        drop(ctx);
+        drop(session);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        let response_count = wire
+            .windows(b"HTTP/1.1 502".len())
+            .filter(|window| *window == b"HTTP/1.1 502")
+            .count();
+        assert_eq!(response_count, 1, "a final response must never be written twice");
+    }
+
     #[test]
     fn problem_details_body_has_rfc9457_fields() {
         let err = ProxyError {
@@ -652,6 +793,19 @@ mod tests {
         assert_eq!(
             response.content_type,
             HeaderValue::from_static("application/vnd.praxis.test+json")
+        );
+    }
+
+    #[test]
+    fn response_size_error_has_a_stable_502_formatter_cause() {
+        let err = response_size_limit_error();
+        let formatter = ErrorResponseFormatterHandle::new(TestFormatter);
+
+        assert_eq!(err.code, "response_body_too_large");
+        assert_eq!(err.status, 502);
+        assert_eq!(
+            format_error_response(&err, Some(&formatter)).body,
+            Bytes::from_static(br#"{"code":"response_body_too_large","status":502}"#)
         );
     }
 

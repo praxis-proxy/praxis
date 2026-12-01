@@ -4,9 +4,10 @@
 //! Raw HTTP backends for integration tests that need precise wire behavior.
 
 use std::{
-    io::Read as _,
+    io::{ErrorKind, Read as _},
     net::TcpStream,
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 /// Start a one-request backend with direct control of its TCP response.
@@ -16,7 +17,8 @@ use std::{
 ///
 /// # Panics
 ///
-/// Panics if binding or accepting the backend connection fails.
+/// Panics if binding or accepting the backend connection fails, or if no
+/// connection arrives within 30 seconds, so a joined handle cannot hang.
 pub fn spawn_raw_http_backend<F>(handler: F) -> (u16, JoinHandle<()>)
 where
     F: FnOnce(TcpStream) + Send + 'static,
@@ -26,8 +28,23 @@ where
     // handed out, and a test treating that port as a dead backend then
     // reaches this one.
     let (listener, port) = crate::net::port::bind_unique_port();
+    listener
+        .set_nonblocking(true)
+        .expect("set raw HTTP backend listener nonblocking");
     let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("accept raw HTTP backend request");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                },
+                Err(error) => panic!("raw HTTP backend on port {port} got no connection: {error}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("set raw HTTP backend stream blocking");
         handler(stream);
     });
     (port, handle)

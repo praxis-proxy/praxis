@@ -11,12 +11,18 @@
 //! than silently logging `-`.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write as _},
     net::TcpStream,
     process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
 };
 
-use praxis_test_utils::{GrpcBackend, GrpcBackendGuard, free_port, praxis_bin, start_grpc_backend, wait_for_tcp};
+use praxis_test_utils::{
+    GrpcBackend, GrpcBackendGuard, PraxisProcess, free_port, h2c_grpc_call, http_get, praxis_bin, read_http_request,
+    spawn_raw_http_backend, start_grpc_backend, wait_for_tcp,
+};
 
 // -----------------------------------------------------------------------------
 // Utilities
@@ -36,6 +42,146 @@ fn call_grpc(port: u16) {
     .expect("write gRPC request");
     let mut buf = Vec::new();
     let _read = io::Read::read_to_end(&mut stream, &mut buf);
+}
+
+#[test]
+#[cfg_attr(
+    coverage,
+    ignore = "spawns the praxis binary; deadlocks on exit under llvm-cov instrumentation"
+)]
+fn access_log_records_the_local_grpc_size_error() {
+    let (response, log) = size_limited_access_log(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+        "      - filter: grpc_status\n",
+        |addr| h2c_grpc_call(addr, "/", &[]),
+    );
+
+    assert_eq!(response.status, 200, "gRPC reports proxy errors as HTTP 200");
+    assert_eq!(
+        response.grpc_header("grpc-status").as_deref(),
+        Some("14"),
+        "a local 502 maps to UNAVAILABLE on the wire"
+    );
+    assert!(
+        log.contains(r#""grpc_status":"14""#),
+        "the synthetic gRPC status must reach the access log: {log}"
+    );
+    assert!(
+        log.contains(r#""grpc_status_name":"UNAVAILABLE""#),
+        "the canonical name must be rendered: {log}"
+    );
+    assert!(
+        log.contains(r#""status":"200""#),
+        "the HTTP transport status stays 200: {log}"
+    );
+    assert!(
+        !log.contains(r#""status":"502""#),
+        "the local HTTP mapping must not be logged as the gRPC transport status: {log}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    coverage,
+    ignore = "spawns the praxis binary; deadlocks on exit under llvm-cov instrumentation"
+)]
+fn access_log_does_not_report_an_upstream_grpc_status_on_a_plain_local_error() {
+    let ((status, _body), log) = size_limited_access_log(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nGrpc-Status: 7\r\nConnection: close\r\n\r\n",
+        "",
+        |addr| http_get(addr, "/", None),
+    );
+
+    assert_eq!(status, 502, "the plain request gets the local HTTP size error");
+    assert!(
+        log.contains(r#""status":"502""#),
+        "the plain local error must be logged with its HTTP status: {log}"
+    );
+    assert!(
+        log.contains(r#""grpc_status":"-""#) && log.contains(r#""grpc_status_name":"-""#),
+        "an upstream grpc-status must not survive a plain local reply: {log}"
+    );
+    assert!(
+        !log.contains(r#""grpc_status":"7""#),
+        "the undelivered upstream gRPC status must not be reported: {log}"
+    );
+}
+
+/// Send one request through a proxy whose 4-byte response limit rejects
+/// the backend's declared 5-byte body, and return the reply `send` read
+/// with the access log contents.
+///
+/// The backend answers with `upstream_head`, then holds the body until the
+/// proxy has replied. `extra_filter` is YAML inserted before the router.
+fn size_limited_access_log<T>(
+    upstream_head: &'static [u8],
+    extra_filter: &str,
+    send: impl FnOnce(&str) -> T,
+) -> (T, String) {
+    let (head_sent, head_received) = mpsc::channel();
+    let (release_body, body_release) = mpsc::channel();
+    let (backend_port, backend) = spawn_raw_http_backend(move |mut stream| {
+        read_http_request(&mut stream);
+        stream.write_all(upstream_head).unwrap();
+        stream.flush().unwrap();
+        let _sent = head_sent.send(());
+        let _released = body_release.recv_timeout(Duration::from_secs(10));
+        let _sent = stream.write_all(b"leak!");
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_path = dir.path().join("proxy.log");
+    let addr = format!("127.0.0.1:{}", free_port());
+    let config = format!(
+        r#"
+runtime:
+  logging:
+    output: file
+    file_path: {log}
+    non_blocking: false
+
+shutdown_timeout_secs: 1
+
+listeners:
+  - name: main
+    address: "{addr}"
+    filter_chains: [main]
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: access_log
+        sample_rate: 1.0
+        fields:
+          - status
+          - grpc_status
+          - grpc_status_name
+        conditions:
+          status_classes: [5xx]
+{extra_filter}      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:{backend_port}"
+
+body_limits:
+  max_response_bytes: 4
+
+insecure_options:
+  allow_private_endpoints: true
+"#,
+        log = log_path.display(),
+    );
+    let mut proxy = PraxisProcess::spawn_with_env(&config, &addr, &[("RUST_LOG", "info")]);
+    let reply = send(&addr);
+    head_received.recv_timeout(Duration::from_secs(5)).unwrap();
+    release_body.send(()).unwrap();
+    let _exit = proxy.terminate();
+    backend.join().unwrap();
+    (reply, fs::read_to_string(&log_path).unwrap_or_default())
 }
 
 /// Stop the proxy so its non-blocking log writer flushes to disk.

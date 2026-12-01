@@ -150,7 +150,18 @@ pub(in crate::http) async fn dispatch(
     } = &delivery
     {
         end_lease(ctx);
-        return Err(upstream_failure(miss));
+        return Err(match miss {
+            Some(
+                SubRequestError::ResponseTooLargeWithStatus { actual, limit, .. }
+                | SubRequestError::ResponseTooLarge { actual, limit },
+            ) => super::super::connected_to_upstream::local_response_size_error(
+                ctx,
+                actual,
+                limit,
+                "hedged upstream response exceeds configured body limit",
+            ),
+            miss => upstream_failure(miss),
+        });
     }
     note_delivery_winner(ctx, &delivery);
     end_lease(ctx);
@@ -437,22 +448,40 @@ async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>) -> HedgeAttempt<
         // The peer was never dialed, so this is not a passive-health failure.
         // Keep the miss so a race that never gets an HTTP response is still an
         // upstream connect error for the client.
-        if let Ok(mut slot) = plan.misses.lock() {
-            *slot = Some(SubRequestError::Connect("upstream peer could not be built".to_owned()));
-        }
+        remember_miss(
+            &plan.misses,
+            SubRequestError::Connect("upstream peer could not be built".to_owned()),
+        );
         return missed();
     };
     // Runtime trust anchors apply only where the cluster set no CA of its own;
     // the backend makes that call when it dials.
     peer.trust_anchors = plan.client.upstream_ca();
     let (attempt, transport_fault, miss) = Box::pin(exchange(plan.as_ref(), upstream.as_ref(), Box::new(peer))).await;
-    if let Some(miss) = miss
-        && let Ok(mut slot) = plan.misses.lock()
+    let observed = observed_status(attempt.status, miss.as_ref());
+    if let Some(miss) = miss {
+        remember_miss(&plan.misses, miss);
+    }
+    observe(plan.as_ref(), address.as_ref(), observed, transport_fault);
+    attempt
+}
+
+/// Keep a halting response-size failure when a sibling later fails.
+fn remember_miss(misses: &Mutex<Option<SubRequestError>>, miss: SubRequestError) {
+    if let Ok(mut slot) = misses.lock()
+        && !slot.as_ref().is_some_and(halts_for_size)
     {
         *slot = Some(miss);
     }
-    observe(plan.as_ref(), address.as_ref(), attempt.status, transport_fault);
-    attempt
+}
+
+/// Whether a local size failure prevents further hedge attempts.
+fn halts_for_size(error: &SubRequestError) -> bool {
+    match error {
+        SubRequestError::ResponseTooLarge { .. } => true,
+        SubRequestError::ResponseTooLargeWithStatus { status, .. } => !(500..600).contains(status),
+        _ => false,
+    }
 }
 
 /// Send `upstream` and map a transport failure to a missed attempt.
@@ -495,10 +524,18 @@ fn answered(response: SubResponse) -> (HedgeAttempt<SubResponse>, bool, Option<S
     )
 }
 
-/// No HTTP response. An oversized body ends the race; only a connect, I/O,
-/// or deadline failure counts against the endpoint.
+/// The verified upstream head status, when one was reported.
+fn observed_status(status: Option<u16>, miss: Option<&SubRequestError>) -> Option<u16> {
+    status.or(match miss {
+        Some(SubRequestError::ResponseTooLargeWithStatus { status, .. }) => Some(*status),
+        _ => None,
+    })
+}
+
+/// No HTTP response. A non-5xx size failure stops new attempts; only a connect,
+/// I/O, or deadline failure counts against the endpoint.
 fn missed_exchange(err: SubRequestError) -> (HedgeAttempt<SubResponse>, bool, Option<SubRequestError>) {
-    let halt = matches!(err, SubRequestError::ResponseTooLarge { .. });
+    let halt = halts_for_size(&err);
     let fault = endpoint_transport_fault(&err);
     (
         HedgeAttempt {
@@ -846,9 +883,11 @@ fn upstream_failure(miss: Option<SubRequestError>) -> Box<pingora_core::Error> {
         Some(SubRequestError::Io(message)) if io_is_timeout(&message) => {
             pingora_core::Error::new_up(ErrorType::ReadTimedout)
         },
-        Some(SubRequestError::Io(_) | SubRequestError::ResponseTooLarge { .. }) => {
-            pingora_core::Error::new_up(ErrorType::ReadError)
-        },
+        Some(
+            SubRequestError::Io(_)
+            | SubRequestError::ResponseTooLarge { .. }
+            | SubRequestError::ResponseTooLargeWithStatus { .. },
+        ) => pingora_core::Error::new_up(ErrorType::ReadError),
         Some(SubRequestError::CircuitOpen { .. } | SubRequestError::AdmissionTimeout { .. }) => {
             pingora_core::Error::new_up(ErrorType::ConnectError)
         },
@@ -1055,6 +1094,98 @@ mod tests {
         drop(ctx);
         assert_eq!(asterisk.to_string(), "*", "the asterisk target is not prefixed");
         assert_eq!(resource.to_string(), "/api/users?page=2", "a resource target still is");
+    }
+
+    #[test]
+    fn declared_size_keeps_the_real_status_but_body_overflow_does_not_invent_one() {
+        let declared = SubRequestError::ResponseTooLargeWithStatus {
+            actual: 5,
+            limit: 4,
+            status: 200,
+        };
+        assert_eq!(observed_status(None, Some(&declared)), Some(200));
+        assert_eq!(
+            observed_status(
+                None,
+                Some(&SubRequestError::ResponseTooLargeWithStatus {
+                    actual: 5,
+                    limit: 4,
+                    status: 503,
+                })
+            ),
+            Some(503)
+        );
+        assert_eq!(
+            observed_status(None, Some(&SubRequestError::ResponseTooLarge { actual: 5, limit: 4 })),
+            None,
+            "a body-only overflow has no verified head status to report"
+        );
+    }
+
+    #[test]
+    fn a_declared_5xx_does_not_halt_the_race_but_a_local_cap_does() {
+        let ok = SubRequestError::ResponseTooLargeWithStatus {
+            actual: 5,
+            limit: 4,
+            status: 200,
+        };
+        let unavailable = SubRequestError::ResponseTooLargeWithStatus {
+            actual: 5,
+            limit: 4,
+            status: 503,
+        };
+        let overflow = SubRequestError::ResponseTooLarge { actual: 5, limit: 4 };
+
+        assert!(missed_exchange(ok).0.halt, "a local cap does not start another copy");
+        assert!(
+            !missed_exchange(unavailable).0.halt,
+            "a real 5xx leaves the race free to try another endpoint"
+        );
+        assert!(missed_exchange(overflow).0.halt, "a body overflow is the local cap");
+    }
+
+    #[test]
+    fn local_size_miss_survives_a_sibling_failure_in_either_order() {
+        for size_first in [false, true] {
+            let misses = Mutex::new(None);
+            let size = SubRequestError::ResponseTooLargeWithStatus {
+                actual: 5,
+                limit: 4,
+                status: 200,
+            };
+            if size_first {
+                remember_miss(&misses, size);
+                remember_miss(&misses, SubRequestError::DeadlineExceeded);
+            } else {
+                remember_miss(&misses, SubRequestError::DeadlineExceeded);
+                remember_miss(&misses, size);
+            }
+            assert!(
+                matches!(
+                    misses.lock().unwrap().as_ref(),
+                    Some(SubRequestError::ResponseTooLargeWithStatus { status: 200, .. })
+                ),
+                "the local size failure must survive, size_first={size_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_upstream_5xx_does_not_override_a_later_transport_error() {
+        let misses = Mutex::new(None);
+        remember_miss(
+            &misses,
+            SubRequestError::ResponseTooLargeWithStatus {
+                actual: 5,
+                limit: 4,
+                status: 503,
+            },
+        );
+        remember_miss(&misses, SubRequestError::DeadlineExceeded);
+        assert!(matches!(
+            misses.lock().unwrap().as_ref(),
+            Some(SubRequestError::DeadlineExceeded)
+        ));
     }
 
     #[test]

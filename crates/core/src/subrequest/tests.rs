@@ -15,6 +15,8 @@ use std::{sync::Arc, time::Duration};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 
+#[cfg(feature = "otel")]
+use super::client::tests::StatusRecordCapture;
 use super::{internals::*, types::*};
 use crate::{
     circuit::{CircuitBreakerConfig, CircuitBreakerRegistry, CircuitCheck, PeerKey},
@@ -2480,6 +2482,133 @@ async fn execute_rejects_body_exceeding_per_call_limit() {
         },
         other => panic!("expected ResponseTooLarge, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn execute_abandon_neutral_rejects_an_oversized_declared_body_at_the_head() {
+    let (addr, backend) = spawn_one_shot_backend(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n".to_vec()).await;
+
+    let client = super::client::SubRequestClient::new(test_connector(1, None));
+    let result = Box::pin(client.execute_abandon_neutral(
+        &peer_for(addr),
+        &get_request("/big"),
+        16,
+        Duration::from_secs(5),
+        None,
+    ))
+    .await;
+    backend.abort();
+
+    assert!(
+        matches!(
+            result,
+            Err(SubRequestError::ResponseTooLargeWithStatus {
+                actual: 64,
+                limit: 16,
+                status: 200
+            })
+        ),
+        "a trusted oversized length must fail before its body arrives: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn execute_abandon_neutral_leaves_bodyless_declared_metadata_alone() {
+    for (method, response) in [
+        (
+            http::Method::HEAD,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n".as_slice(),
+        ),
+        (
+            http::Method::GET,
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 64\r\n\r\n".as_slice(),
+        ),
+    ] {
+        let (addr, backend) = spawn_one_shot_backend(response.to_vec()).await;
+        let client = super::client::SubRequestClient::new(test_connector(1, None));
+        let mut request = get_request("/metadata");
+        request.method = method.clone();
+        let result =
+            Box::pin(client.execute_abandon_neutral(&peer_for(addr), &request, 16, Duration::from_secs(5), None)).await;
+        backend.abort();
+
+        assert!(result.is_ok(), "{method} metadata is not a body to size: {result:?}");
+    }
+}
+
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn hedge_body_overflow_keeps_the_verified_status_on_the_client_span() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    for (status, expected_error) in [(200, None), (503, Some("\"503\""))] {
+        let response = format!("HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nleakleak\r\n0\r\n\r\n");
+        let (addr, backend) = spawn_one_shot_backend(response.into_bytes()).await;
+        let capture = StatusRecordCapture::default();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let client = super::client::SubRequestClient::new(test_connector(1, None));
+        let result = Box::pin(client.execute_abandon_neutral(
+            &peer_for(addr),
+            &get_request("/overflow"),
+            4,
+            Duration::from_secs(5),
+            None,
+        ))
+        .await;
+        backend.abort();
+
+        assert!(
+            matches!(
+                result,
+                Err(SubRequestError::ResponseTooLargeWithStatus { status: found, .. }) if found == status
+            ),
+            "{status}: verified body overflow expected: {result:?}"
+        );
+        let fields = capture.0.lock().unwrap().clone();
+        let error_type = fields
+            .iter()
+            .find(|(name, _)| name == "error.type")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            error_type, expected_error,
+            "{status}: body overflow must not invent or overwrite the upstream status"
+        );
+    }
+}
+
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn non_hedge_body_overflow_keeps_the_generic_body_error() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let (addr, backend) = spawn_one_shot_backend(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nleakleak\r\n0\r\n\r\n".to_vec(),
+    )
+    .await;
+    let capture = StatusRecordCapture::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let client = super::client::SubRequestClient::new(test_connector(1, None));
+    let result = Box::pin(client.execute(
+        &peer_for(addr),
+        &get_request("/overflow"),
+        4,
+        Duration::from_secs(5),
+        None,
+    ))
+    .await;
+    backend.abort();
+
+    assert!(
+        matches!(result, Err(SubRequestError::ResponseTooLarge { .. })),
+        "the non-hedge path keeps its existing error: {result:?}"
+    );
+    let fields = capture.0.lock().unwrap().clone();
+    assert!(
+        fields
+            .iter()
+            .any(|(name, value)| name == "error.type" && value == "\"subrequest_body\""),
+        "the non-hedge body failure keeps its generic span error: {fields:?}"
+    );
 }
 
 #[tokio::test]

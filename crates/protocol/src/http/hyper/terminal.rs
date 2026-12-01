@@ -22,9 +22,12 @@ use super::{
     reply::{self, LocalReply},
     service::Flight,
 };
-use crate::http::pingora::handler::request_filter::terminal_responses::{
-    prepare_streaming_headers, prepare_terminal_response, run_parent_terminal_body_filters,
-    streaming_size_limit_exceeded,
+use crate::http::pingora::handler::{
+    request_filter::terminal_responses::{
+        prepare_streaming_headers, prepare_terminal_response, run_parent_terminal_body_filters,
+        streaming_size_limit_exceeded,
+    },
+    response_trailers,
 };
 
 /// Mark an HTTP/1 connection for close when the process is draining.
@@ -134,6 +137,7 @@ async fn bodyless(
     let is_not_modified = response.status == StatusCode::NOT_MODIFIED;
     prepare_streaming_headers(&mut response, is_head, is_not_modified, Version::HTTP_10);
     add_drain_connection_close(&flight, &mut response.headers);
+    response_trailers::replace_local(&response.headers, &mut flight.ctx);
     if !(200..=599).contains(&response.status.as_u16()) {
         source.cancel().await;
         let refusal = reply::rejection(Rejection::status(500), &flight.ctx, flight.version);
@@ -160,6 +164,7 @@ fn commit(
     let version = flight.version;
     prepare_streaming_headers(&mut response, false, false, version);
     add_drain_connection_close(&flight, &mut response.headers);
+    response_trailers::replace_local(&response.headers, &mut flight.ctx);
     // The status is fixed from here even if the first pull fails; the
     // source sees that before its next step runs.
     source.swap_extensions(&mut flight.ctx.extensions);
@@ -456,6 +461,47 @@ mod tests {
             ["suppress"],
             "the source is suppressed, not pulled"
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop covers bodyful status replacement, clearing, and bodyless delivery"
+    )]
+    async fn streaming_local_completion_replaces_stale_upstream_status() {
+        for (status, local_status, expected) in [
+            (StatusCode::OK, Some("14"), Some(14)),
+            (StatusCode::OK, None, None),
+            (StatusCode::NO_CONTENT, None, None),
+        ] {
+            let observed = Arc::new(Mutex::new(None));
+            let pipeline = completion_pipeline(&observed);
+            let mut flight = get_flight(pipeline);
+            flight.ctx.cached_executed_filter_indices = vec![true];
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", HeaderValue::from_static("7"));
+            flight.ctx.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
+            let (source, _calls) = Source::new(&[Pull::End]);
+            let mut headers = HeaderMap::new();
+            if let Some(local_status) = local_status {
+                headers.insert("grpc-status", HeaderValue::from_str(local_status).unwrap());
+            }
+
+            let response = stream(flight, terminal(status.as_u16(), source).with_headers(headers)).await;
+            let _body = read_body(response.into_body()).await;
+            for _ in 0..1000 {
+                let current = *observed.lock().unwrap();
+                if let Some(completion) = current {
+                    assert_eq!(completion, expected, "status {status}, local {local_status:?}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                observed.lock().unwrap().is_some(),
+                "completion observer must run for a local streaming head"
+            );
+        }
     }
 
     #[tokio::test]
@@ -956,6 +1002,51 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         false
+    }
+
+    /// Completion status captured by the terminal streaming test observer.
+    type CompletionCapture = Arc<Mutex<Option<Option<u32>>>>;
+
+    /// Filter that records the delivered gRPC completion at request completion.
+    struct CompletionObserver(CompletionCapture);
+
+    #[async_trait::async_trait]
+    impl HttpFilter for CompletionObserver {
+        fn name(&self) -> &'static str {
+            "completion_observer"
+        }
+
+        async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            Ok(FilterAction::Continue)
+        }
+
+        fn observes_request_completion(&self) -> bool {
+            true
+        }
+
+        fn on_request_complete(&self, ctx: &mut HttpFilterContext<'_>, _status: u16) {
+            *self.0.lock().unwrap() = Some(
+                ctx.grpc_completion
+                    .as_ref()
+                    .map(praxis_core::grpc::GrpcCompletion::raw_code),
+            );
+        }
+    }
+
+    /// Build a pipeline with the terminal completion observer.
+    fn completion_pipeline(captured: &CompletionCapture) -> FilterPipeline {
+        let captured = Arc::clone(captured);
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register(
+                "completion_observer",
+                FilterFactory::Http(Arc::new(move |_config| {
+                    Ok(Box::new(CompletionObserver(Arc::clone(&captured))))
+                })),
+            )
+            .unwrap();
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str("- filter: completion_observer").unwrap();
+        FilterPipeline::build(&mut entries, &registry).unwrap()
     }
 
     /// A `GET` running `pipeline`, with its request recorded as the response

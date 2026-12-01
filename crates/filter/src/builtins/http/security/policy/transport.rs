@@ -353,7 +353,8 @@ fn map_error(error: &SubRequestError) -> HttpTransportError {
         SubRequestError::StreamIdleTimeout { idle_timeout } => {
             HttpTransportError::Io(format!("upstream stream idle for {idle_timeout:?}"))
         },
-        SubRequestError::ResponseTooLarge { actual, limit } => HttpTransportError::ResponseTooLarge {
+        SubRequestError::ResponseTooLarge { actual, limit }
+        | SubRequestError::ResponseTooLargeWithStatus { actual, limit, .. } => HttpTransportError::ResponseTooLarge {
             actual: *actual,
             limit: *limit,
         },

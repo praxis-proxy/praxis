@@ -205,7 +205,9 @@ Pingora request_body_filter(chunk, eos)
 
 The response flow has the same structure, run synchronously. A response
 `StreamBuffer` overflow aborts the connection instead of sending 413, because
-the response headers are already sent.
+the response headers are already sent. A declared upstream length over the
+limit is refused with a 502 before the headers are sent; see
+[Payload Size Limits](../operating/configuration.md#payload-size-limits).
 
 ### Pre-Read Body
 
@@ -230,7 +232,7 @@ routing. The pre-read chunks go into a `VecDeque<Bytes>` that later
 | Aspect | Request | Response |
 |--------|---------|----------|
 | Hook signature | `async fn` | `fn` (sync) |
-| Overflow | 413 to client | Connection abort |
+| Overflow | 413 to client | 502 before commit for a declared source length; otherwise abort after commit |
 | Pre-read | Yes (for routing) | No |
 | Pipeline order | Forward | Reverse |
 

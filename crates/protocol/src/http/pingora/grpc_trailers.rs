@@ -12,6 +12,8 @@ use praxis_core::{
 use praxis_filter::GrpcErrorMapping;
 use tracing::debug;
 
+use super::{context::PingoraRequestCtx, handler::response_trailers};
+
 // -----------------------------------------------------------------------------
 // Writer
 // -----------------------------------------------------------------------------
@@ -36,11 +38,15 @@ pub(crate) async fn send_trailers_only(
     mapping: &GrpcErrorMapping,
     http_status: u16,
     message: &str,
+    ctx: &mut PingoraRequestCtx,
 ) {
     let grpc_status = GrpcStatusCode::from_http_status(http_status);
     let Some(header) = build_header(session, mapping, grpc_status, message) else {
         return;
     };
+    // This local result is what the client receives, so it replaces any
+    // upstream completion before capturing its own gRPC status.
+    response_trailers::replace_local(&header.headers, ctx);
     debug!(
         http_status,
         grpc_status = grpc_status.as_u32(),
@@ -55,10 +61,15 @@ pub(crate) async fn send_trailers_only(
 /// filter's `DEADLINE_EXCEEDED`, which no HTTP status maps to. Framing
 /// still has to go through the `END_STREAM` path, or an HTTP/2 client
 /// loses the status.
-pub(crate) async fn send_grpc_rejection(session: &mut Session, rejection: &praxis_filter::Rejection) {
+pub(crate) async fn send_grpc_rejection(
+    session: &mut Session,
+    rejection: &praxis_filter::Rejection,
+    ctx: &mut PingoraRequestCtx,
+) {
     let Some(header) = build_grpc_rejection_header(rejection, session.req_header().version) else {
         return;
     };
+    response_trailers::replace_local(&header.headers, ctx);
     debug!("sending gRPC rejection as a trailers-only response");
     write_header_only(session, header).await;
 }

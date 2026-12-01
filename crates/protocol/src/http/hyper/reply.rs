@@ -24,7 +24,7 @@ use tracing::{debug, error, warn};
 use super::{body::ProxyBody, failure::Failure, service::Flight};
 use crate::http::pingora::{
     context::PingoraRequestCtx,
-    convert::grpc_error_message,
+    convert::{grpc_error_message, is_final_grpc_rejection},
     handler::{
         fail_to_proxy::{ProxyError as ClassifiedError, format_error_response, rejection_message},
         hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
@@ -93,11 +93,7 @@ impl LocalReply {
 /// response; anything else is a plain HTTP response. Only error statuses
 /// become gRPC statuses: a successful short-circuit is a real response.
 pub(super) fn rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: Version) -> LocalReply {
-    if rejection
-        .headers
-        .iter()
-        .any(|(name, _value)| name.eq_ignore_ascii_case("grpc-status"))
-    {
+    if is_final_grpc_rejection(&rejection) {
         return grpc_rejection(&rejection, version);
     }
     if let Some(mapping) = ctx
@@ -113,6 +109,9 @@ pub(super) fn rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: 
 /// Render a rejection raised in the response phase, which the Pingora
 /// handler delivers from `fail_to_proxy`.
 pub(super) fn pending_rejection(rejection: Rejection, ctx: &PingoraRequestCtx, version: Version) -> LocalReply {
+    if is_final_grpc_rejection(&rejection) {
+        return grpc_rejection(&rejection, version);
+    }
     if let Some(mapping) = ctx
         .extensions
         .get::<GrpcErrorMapping>()
@@ -432,6 +431,50 @@ mod tests {
     }
 
     #[test]
+    fn grpc_rejection_preserves_map_only_status_for_both_response_phases() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(GrpcErrorMapping::new(GrpcKind::Grpc, true));
+        for pending in [false, true] {
+            for version in [Version::HTTP_11, Version::HTTP_2] {
+                let mut refusal = Rejection::status(503);
+                let mut headers = HeaderMap::new();
+                headers.insert("grpc-status", HeaderValue::from_static("7"));
+                refusal.header_map = Some(Box::new(headers));
+                let reply = if pending {
+                    pending_rejection(refusal, &ctx, version)
+                } else {
+                    rejection(refusal, &ctx, version)
+                };
+                assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "pending={pending}");
+                assert_eq!(reply.headers.get("grpc-status").unwrap(), "7", "pending={pending}");
+                assert!(reply.body.is_none());
+                assert_eq!(
+                    reply.headers.contains_key(http::header::CONTENT_LENGTH),
+                    version == Version::HTTP_11,
+                    "pending={pending}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_final_grpc_rejection_becomes_500_for_both_response_phases() {
+        for pending in [false, true] {
+            let refusal = Rejection::status(101).with_header("grpc-status", "7");
+            let reply = if pending {
+                pending_rejection(refusal, &PingoraRequestCtx::default(), Version::HTTP_11)
+            } else {
+                rejection(refusal, &PingoraRequestCtx::default(), Version::HTTP_11)
+            };
+            assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "pending={pending}");
+            assert!(
+                !reply.keepalive,
+                "the plain path closes the connection, pending={pending}"
+            );
+        }
+    }
+
+    #[test]
     fn grpc_rejection_normalizes_untrusted_lengths() {
         for (strings, maps) in [
             (vec![], vec![]),
@@ -664,6 +707,29 @@ mod tests {
             body.len().to_string().as_str(),
             "the length matches the body"
         );
+    }
+
+    #[test]
+    fn response_size_error_uses_the_existing_grpc_unavailable_mapping() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(GrpcErrorMapping::new(GrpcKind::Grpc, true));
+        let error = crate::http::pingora::handler::fail_to_proxy::response_size_limit_error();
+
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            let reply = classified_error(&error, &ctx, version);
+            assert_eq!(reply.status, StatusCode::OK, "gRPC errors use HTTP 200");
+            assert_eq!(
+                reply.headers.get("grpc-status").unwrap(),
+                "14",
+                "502 maps to UNAVAILABLE"
+            );
+            assert!(reply.body.is_none(), "gRPC mapping does not expose an HTTP body");
+            assert_eq!(
+                reply.headers.get(http::header::CONTENT_LENGTH).is_some(),
+                version != Version::HTTP_2,
+                "only HTTP/1 needs an explicit empty-body length"
+            );
+        }
     }
 
     #[test]
