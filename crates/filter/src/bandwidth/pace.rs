@@ -14,8 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use praxis_core::subrequest::SubRequestError;
+
 use super::{
-    schedule::{Admission, BandwidthGrant, Schedule},
+    schedule::{Admission, BandwidthGrant, CommittedCharge, Schedule},
     table::{Acquired, InFlightGuard},
 };
 #[cfg(test)]
@@ -113,6 +115,7 @@ pub(crate) fn generated_download_plan(extensions: &RequestExtensions, bytes: u64
         .map(|schedule| schedule.prepare(bytes))
         .collect();
     Some(PaceReservation {
+        settled: Vec::new(),
         grants,
         output_bytes: None,
     })
@@ -149,6 +152,25 @@ pub struct PaceReservation {
     grants: Vec<BandwidthGrant>,
     /// Output length represented by an acquired prefix, for partial-write settlement.
     output_bytes: Option<u64>,
+    /// Transformed input already committed while admitting this prefix.
+    ///
+    /// Dropping keeps these charges; only a [`HeldOutput`] revokes them.
+    settled: Vec<CommittedCharge>,
+}
+
+/// Buffered output admitted with every charge still revocable.
+///
+/// Each prefix is committed so the next one sees refill, but nothing reaches
+/// the client until the whole body is handed off. Call [`HeldOutput::keep`]
+/// at hand-off; dropping it, including on error or cancellation, revokes the
+/// charges and refunds the unadmitted rest.
+#[derive(Default)]
+#[must_use = "call keep() when the output is handed off, or drop it to refund"]
+pub(crate) struct HeldOutput {
+    /// Plan being admitted, retained so a cancelled admission is revoked too.
+    admitting: Option<PaceReservation>,
+    /// Committed prefixes, oldest first.
+    charges: Vec<CommittedCharge>,
 }
 
 /// A cancelled admission restores its tentative charge to the caller's plan.
@@ -165,6 +187,48 @@ impl Drop for PendingPrefix<'_> {
             for grant in prefix.grants {
                 append_charge(&mut self.parent.grants, grant);
             }
+            self.parent.settled.extend(prefix.settled);
+        }
+    }
+}
+
+impl HeldOutput {
+    /// Admit all of `plan` before `deadline`, keeping its charges revocable.
+    ///
+    /// # Errors
+    /// Returns an error if the output cannot be admitted before `deadline`.
+    pub(crate) async fn admit(&mut self, plan: PaceReservation, deadline: Instant) -> Result<(), crate::FilterError> {
+        let Self { admitting, charges } = self;
+        let plan = admitting.insert(plan);
+        let admitted = async {
+            while plan.remaining() != 0 {
+                let available = usize::try_from(plan.remaining()).unwrap_or(usize::MAX);
+                let (bytes, prefix) = plan.acquire_prefix(available, Some(deadline)).await?;
+                prefix.settle_bytes(bytes, |charge| charges.push(charge));
+            }
+            Ok(())
+        }
+        .await;
+        if let Some(plan) = admitting.take() {
+            charges.extend(plan.settled);
+        }
+        admitted
+    }
+
+    /// The output was handed off; its charges are final.
+    pub(crate) fn keep(mut self) {
+        self.charges.clear();
+        if let Some(plan) = self.admitting.as_mut() {
+            plan.settled.clear();
+        }
+    }
+}
+
+impl Drop for HeldOutput {
+    fn drop(&mut self) {
+        let interrupted = self.admitting.take().map(|plan| plan.settled).unwrap_or_default();
+        for charge in interrupted.into_iter().rev().chain(self.charges.drain(..).rev()) {
+            charge.revoke();
         }
     }
 }
@@ -217,6 +281,7 @@ impl TcpBandwidthPacer {
             .map(|schedule| schedule.reserve_at(bytes, now))
             .collect();
         PaceReservation {
+            settled: Vec::new(),
             grants,
             output_bytes: None,
         }
@@ -232,6 +297,7 @@ impl TcpBandwidthPacer {
         let schedules = self.schedules(upload);
         let grants = schedules.iter().map(|schedule| schedule.prepare(bytes)).collect();
         PaceReservation {
+            settled: Vec::new(),
             grants,
             output_bytes: None,
         }
@@ -252,6 +318,16 @@ impl TcpBandwidthPacer {
 }
 
 impl PaceReservation {
+    /// A plan over `grants` with no output mapping, for focused tests.
+    #[cfg(test)]
+    fn planned(grants: Vec<BandwidthGrant>) -> Self {
+        Self {
+            grants,
+            output_bytes: None,
+            settled: Vec::new(),
+        }
+    }
+
     /// Longest remaining wait across independent budgets on this reservation.
     #[must_use]
     pub fn delay(&self) -> Duration {
@@ -275,6 +351,7 @@ impl PaceReservation {
     #[cfg(feature = "chain-binding")]
     pub(crate) fn prepare_replay(&self) -> Self {
         Self {
+            settled: Vec::new(),
             grants: self
                 .grants
                 .iter()
@@ -287,6 +364,7 @@ impl PaceReservation {
     /// Prepare another body attempt against these same shared budgets.
     pub fn prepare_again(&self, bytes: u64) -> Self {
         Self {
+            settled: Vec::new(),
             grants: self.grants.iter().map(|grant| grant.schedule.prepare(bytes)).collect(),
             output_bytes: None,
         }
@@ -338,6 +416,7 @@ impl PaceReservation {
         Self {
             grants,
             output_bytes: Some(bytes),
+            settled: Vec::new(),
         }
     }
 
@@ -357,7 +436,9 @@ impl PaceReservation {
                 continue;
             }
             if let Some(portion) = pending.prefix.take() {
-                portion.commit();
+                for grant in portion.grants {
+                    pending.parent.settled.extend(grant.commit());
+                }
             }
         }
         Ok(())
@@ -378,6 +459,7 @@ impl PaceReservation {
             })
             .collect();
         (!grants.is_empty()).then_some(Self {
+            settled: Vec::new(),
             grants,
             output_bytes: None,
         })
@@ -406,14 +488,22 @@ impl PaceReservation {
 
     /// Commit the portion accepted by a writer and refund the unsent tail.
     pub fn commit_bytes(self, bytes: usize) {
+        self.settle_bytes(bytes, drop);
+    }
+
+    /// Commit the accepted portion, handing each committed charge to `charged`.
+    fn settle_bytes(self, bytes: usize, mut charged: impl FnMut(CommittedCharge)) {
         let written = u64::try_from(bytes).unwrap_or(u64::MAX);
         let output = self.output_bytes.unwrap_or_else(|| self.remaining()).max(1);
         for grant in self.grants {
-            let charged = u128::from(grant.bytes)
+            let accepted = u128::from(grant.bytes)
                 .saturating_mul(u128::from(written))
                 .div_ceil(u128::from(output));
-            grant.commit_partial(u64::try_from(charged).unwrap_or(u64::MAX));
+            if let Some(charge) = grant.commit_partial(u64::try_from(accepted).unwrap_or(u64::MAX)) {
+                charged(charge);
+            }
         }
+        self.settled.into_iter().for_each(charged);
     }
 
     /// Acquire every leg, or request remapping if concurrent claims reduce capacity.
@@ -508,6 +598,7 @@ pub fn download_pace_delay(extensions: &RequestExtensions) -> Option<Duration> {
 /// Move upload grants into a reservation that refunds if its wait is cancelled.
 pub fn take_upload(extensions: &mut RequestExtensions) -> Option<PaceReservation> {
     extensions.get_mut::<UploadPace>().map(|pace| PaceReservation {
+        settled: Vec::new(),
         grants: std::mem::take(&mut pace.grants),
         output_bytes: None,
     })
@@ -516,6 +607,7 @@ pub fn take_upload(extensions: &mut RequestExtensions) -> Option<PaceReservation
 /// Move download grants into a reservation that refunds if its wait is cancelled.
 pub fn take_download(extensions: &mut RequestExtensions) -> Option<PaceReservation> {
     extensions.get_mut::<DownloadPace>().map(|pace| PaceReservation {
+        settled: Vec::new(),
         grants: std::mem::take(&mut pace.grants),
         output_bytes: None,
     })
@@ -629,9 +721,12 @@ fn max_delay(grants: &[BandwidthGrant]) -> Duration {
 }
 
 /// Wait for either an absolute release time or the active writer to settle.
+///
+/// Missing the step deadline is the sub-request's own deadline error, so
+/// callers end the step through the same terminal path as a late upstream.
 async fn wait_for_admission(wait: Admission, deadline: Option<Instant>) -> Result<(), crate::FilterError> {
     if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-        return Err("bandwidth reservation exceeds the step deadline".into());
+        return Err(Box::new(SubRequestError::DeadlineExceeded));
     }
     if matches!(wait, Admission::Overflow) {
         return Err("bandwidth release time exceeds the monotonic clock range".into());
@@ -640,7 +735,7 @@ async fn wait_for_admission(wait: Admission, deadline: Option<Instant>) -> Resul
     if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline.into(), waiting)
             .await
-            .map_err(|_elapsed| -> crate::FilterError { "bandwidth reservation exceeds the step deadline".into() })?;
+            .map_err(|_elapsed| -> crate::FilterError { Box::new(SubRequestError::DeadlineExceeded) })?;
     } else {
         waiting.await;
     }
@@ -714,10 +809,7 @@ mod tests {
         for (output, written) in [(100, 100), (100, 50), (2000, 2000)] {
             let first = Schedule::new(1, 2000);
             let second = Schedule::new(1, 2000);
-            let mut plan = PaceReservation {
-                grants: vec![first.prepare(1000), second.prepare(100)],
-                output_bytes: None,
-            };
+            let mut plan = PaceReservation::planned(vec![first.prepare(1000), second.prepare(100)]);
             let (bytes, permit) = plan.acquire_prefix(output, None).await.unwrap();
             assert_eq!(bytes, output);
             permit.commit_bytes(written);
@@ -730,18 +822,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one trace checks transformed charges and overlapping stacked budgets"
-    )]
     async fn shrinking_to_one_byte_drains_charges_larger_than_the_burst() {
         let first = Schedule::new(1000, 100);
         let second = Schedule::new(1, 100);
         let stacked = Schedule::new(1000, 100);
-        let mut plan = PaceReservation {
-            grants: vec![first.prepare(1000), second.prepare(1), stacked.prepare(1000)],
-            output_bytes: None,
-        };
+        let mut plan = PaceReservation::planned(vec![first.prepare(1000), second.prepare(1), stacked.prepare(1000)]);
         let started = Instant::now();
         let (bytes, permit) = plan
             .acquire_prefix(1, Some(started + Duration::from_secs(2)))
@@ -772,21 +857,12 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_claim_wakes_a_writer_waiting_for_refill() {
         let schedule = Schedule::new(1, 1000);
-        let mut used = PaceReservation {
-            grants: vec![schedule.prepare(999)],
-            output_bytes: None,
-        };
+        let mut used = PaceReservation::planned(vec![schedule.prepare(999)]);
         let (_, permit) = used.acquire_prefix(999, None).await.unwrap();
         permit.commit_bytes(999);
-        let mut pending = PaceReservation {
-            grants: vec![schedule.prepare(1)],
-            output_bytes: None,
-        };
+        let mut pending = PaceReservation::planned(vec![schedule.prepare(1)]);
         let (_, held) = pending.acquire_prefix(1, None).await.unwrap();
-        let mut sibling = PaceReservation {
-            grants: vec![schedule.prepare(1)],
-            output_bytes: None,
-        };
+        let mut sibling = PaceReservation::planned(vec![schedule.prepare(1)]);
         let release = async {
             tokio::time::sleep(Duration::from_millis(10)).await;
             drop(held);
@@ -803,21 +879,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one trace verifies remapping and refund around an outstanding write"
-    )]
     async fn resizing_a_prefix_uses_allowance_left_by_a_concurrent_writer() {
         let schedule = Schedule::new(1, 1000);
-        let mut large = PaceReservation {
-            grants: vec![schedule.prepare(1000)],
-            output_bytes: None,
-        };
+        let mut large = PaceReservation::planned(vec![schedule.prepare(1000)]);
         let mut selected = large.mapped_prefix(1000);
-        let mut small = PaceReservation {
-            grants: vec![schedule.prepare(1)],
-            output_bytes: None,
-        };
+        let mut small = PaceReservation::planned(vec![schedule.prepare(1)]);
         let (_, held) = small.acquire_prefix(1, None).await.unwrap();
         assert!(
             !selected.wait_ready(None).await.unwrap(),
@@ -846,10 +912,7 @@ mod tests {
     #[tokio::test]
     async fn intervening_writer_does_not_inherit_the_full_transformed_charge() {
         let schedule = Schedule::new(1000, 100);
-        let mut plan = PaceReservation {
-            grants: vec![schedule.prepare(1000)],
-            output_bytes: None,
-        };
+        let mut plan = PaceReservation::planned(vec![schedule.prepare(1000)]);
         let mut mapped = plan.mapped_prefix(1);
         let intervening = schedule.reserve(1);
         assert!(
@@ -877,10 +940,7 @@ mod tests {
     #[test]
     fn dropping_a_mapped_plan_does_not_leave_debt_behind_an_intervening_writer() {
         let schedule = Schedule::new(1, 100);
-        let mut plan = PaceReservation {
-            grants: vec![schedule.prepare(1000)],
-            output_bytes: None,
-        };
+        let mut plan = PaceReservation::planned(vec![schedule.prepare(1000)]);
         let mapped = plan.mapped_prefix(1);
         let intervening = schedule.reserve(1);
         drop(mapped);
@@ -900,10 +960,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_shrinking_output_keeps_only_admitted_input_charged() {
         let schedule = Schedule::new(1, 1);
-        let mut plan = PaceReservation {
-            grants: vec![schedule.prepare(3)],
-            output_bytes: None,
-        };
+        let mut plan = PaceReservation::planned(vec![schedule.prepare(3)]);
         let wait = tokio::time::timeout(Duration::from_millis(20), plan.acquire_prefix(1, None)).await;
         assert!(wait.is_err(), "the second input portion must wait for refill");
         assert_eq!(plan.remaining(), 2, "the unadmitted remainder stays refundable");
@@ -923,10 +980,7 @@ mod tests {
     async fn zero_byte_prefix_releases_its_claim_on_commit_or_drop() {
         for commit in [false, true] {
             let schedule = Schedule::new(100, 100);
-            let mut plan = PaceReservation {
-                grants: vec![schedule.prepare(1)],
-                output_bytes: None,
-            };
+            let mut plan = PaceReservation::planned(vec![schedule.prepare(1)]);
             let (bytes, permit) = plan.acquire_prefix(0, None).await.unwrap();
             assert_eq!(bytes, 0);
             if commit {
@@ -952,10 +1006,7 @@ mod tests {
     async fn oversized_output_releases_the_initial_prefix_then_refilled_prefixes() {
         let started = Instant::now();
         let schedule = Schedule::new(100, 10);
-        let mut plan = PaceReservation {
-            grants: vec![schedule.prepare(40)],
-            output_bytes: None,
-        };
+        let mut plan = PaceReservation::planned(vec![schedule.prepare(40)]);
         let (first, permit) = plan.acquire_prefix(40, None).await.unwrap();
         let first_at = started.elapsed();
         assert_eq!(first, 10, "initial burst must be released before the tail");
@@ -999,10 +1050,7 @@ mod tests {
     #[tokio::test]
     async fn no_burst_prefixes_progress_and_cancelled_waits_restore_the_plan() {
         let schedule = Schedule::new(100, 0);
-        let mut plan = PaceReservation {
-            grants: vec![schedule.prepare(100)],
-            output_bytes: None,
-        };
+        let mut plan = PaceReservation::planned(vec![schedule.prepare(100)]);
         let pending = tokio::time::timeout(Duration::from_millis(1), plan.acquire_prefix(100, None)).await;
         assert!(pending.is_err());
         assert_eq!(
@@ -1018,10 +1066,7 @@ mod tests {
     #[tokio::test]
     async fn partial_write_preserves_sent_bytes_and_refunds_the_unsent_tail() {
         let schedule = Schedule::new(1, 1000);
-        let mut plan = PaceReservation {
-            grants: vec![schedule.prepare(1000)],
-            output_bytes: None,
-        };
+        let mut plan = PaceReservation::planned(vec![schedule.prepare(1000)]);
         let (bytes, permit) = plan.acquire_prefix(1000, None).await.unwrap();
         assert_eq!(bytes, 1000);
         permit.commit_bytes(3);

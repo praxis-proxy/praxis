@@ -467,29 +467,140 @@ fn make_two_cluster_filter(threshold: u32, recovery_secs: u64) -> CircuitBreaker
 }
 
 #[tokio::test]
-async fn cancelled_transport_guard_records_failure() {
-    let filter = make_filter(1, 30);
-    let request = crate::test_utils::make_request(http::Method::GET, "/");
-    let mut ctx = crate::test_utils::make_filter_context(&request);
-    ctx.cluster = Some(Arc::from("backend"));
-    ctx.current_filter_id = Some(0);
-    let outcome = crate::filtered_subrequest::NestedTransportOutcome::new();
-    ctx.extensions.insert(outcome.clone());
-    assert!(matches!(
-        filter.on_request(&mut ctx).await.unwrap(),
-        FilterAction::Continue
-    ));
+async fn cancelled_transport_guard_records_failure_but_not_during_upload_admission() {
+    for in_transport in [true, false] {
+        let filter = make_filter(1, 30);
+        let request = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        ctx.cluster = Some(Arc::from("backend"));
+        ctx.current_filter_id = Some(0);
+        let outcome = crate::filtered_subrequest::NestedTransportOutcome::new(&Arc::new(
+            std::sync::atomic::AtomicBool::new(in_transport),
+        ));
+        ctx.extensions.insert(outcome.clone());
+        assert!(matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
 
-    outcome.start();
-    drop(ctx);
+        outcome.start();
+        drop(ctx);
 
-    let mut next = crate::test_utils::make_filter_context(&request);
-    next.cluster = Some(Arc::from("backend"));
-    next.current_filter_id = Some(0);
-    assert!(
-        matches!(filter.on_request(&mut next).await.unwrap(), FilterAction::Reject(_)),
-        "a cancelled transport attempt must record the failure exactly once"
-    );
+        let mut next = crate::test_utils::make_filter_context(&request);
+        next.cluster = Some(Arc::from("backend"));
+        next.current_filter_id = Some(0);
+        let action = filter.on_request(&mut next).await.unwrap();
+        if in_transport {
+            assert!(
+                matches!(action, FilterAction::Reject(_)),
+                "a cancelled transport attempt must record the failure exactly once"
+            );
+        } else {
+            assert!(
+                matches!(action, FilterAction::Continue),
+                "waiting for upload bandwidth is not an upstream failure"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+#[expect(
+    clippy::large_futures,
+    reason = "drives a real nested executor through upload admission"
+)]
+async fn upload_admission_timeout_is_not_a_nested_circuit_failure() {
+    use std::time::{Duration, Instant};
+
+    use crate::bandwidth::{Schedule, push_upload, take_upload};
+
+    // Paced: a live backend, but another request holds the whole upload
+    // burst. Control: a refused port, which must still open the circuit.
+    for paced in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let backend = paced.then(|| {
+            tokio::spawn(async move {
+                // Accept and hold connections without ever reading the upload.
+                let mut connections = tokio::task::JoinSet::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    connections.spawn(async move {
+                        let _held = socket;
+                        std::future::pending::<()>().await;
+                    });
+                }
+            })
+        });
+        let filter = Arc::new(make_filter(1, 30));
+        let breaker = Arc::clone(filter.breakers.get("backend").unwrap());
+        let mut registry = crate::FilterRegistry::with_builtins();
+        registry
+            .register(
+                "shared_circuit",
+                crate::FilterFactory::Http(Arc::new(move |_| {
+                    Ok(Box::new(SharedCircuitFilter(Arc::clone(&filter))))
+                })),
+            )
+            .unwrap();
+        let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&format!(
+            "- filter: router\n  routes:\n    - path_prefix: /\n      cluster: backend\n\
+             - filter: load_balancer\n  clusters:\n    - name: backend\n      endpoints: [\"{address}\"]\n\
+             - filter: shared_circuit\n"
+        ))
+        .unwrap();
+        let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+        let schedule = Schedule::new(1, 100);
+        let mut held_extensions = crate::RequestExtensions::default();
+        push_upload(&mut held_extensions, schedule.prepare(100));
+        let (_, held) = take_upload(&mut held_extensions)
+            .unwrap()
+            .acquire_prefix(100, None)
+            .await
+            .unwrap();
+        let mut extensions = crate::RequestExtensions::default();
+        if paced {
+            push_upload(&mut extensions, schedule.prepare(1));
+        }
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("1"));
+        let request = crate::SubRequest {
+            method: http::Method::POST,
+            uri: http::Uri::from_static("/"),
+            headers,
+            body: bytes::Bytes::from_static(b"x"),
+        };
+        let executor = crate::FilteredSubrequestExecutor::for_callout(
+            praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(4, None)),
+            crate::SubrequestRuntime::new(None, false, None, Instant::now()),
+            0,
+            1024,
+            Duration::from_millis(100),
+        );
+        let response = executor
+            .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        if let Some(backend) = backend {
+            backend.abort();
+        }
+        drop(held);
+        let crate::CalloutResponse::Buffered(response) = response else {
+            panic!("a failed callout cannot stream");
+        };
+        assert!(response.status >= 500, "status {}", response.status);
+        assert_eq!(breaker.inner.in_flight(), 0, "the token is released");
+        let expected = if paced {
+            praxis_core::circuit::CircuitState::Closed
+        } else {
+            praxis_core::circuit::CircuitState::Open
+        };
+        assert_eq!(
+            breaker.inner.state(),
+            expected,
+            "only a transport failure opens the circuit (paced: {paced})"
+        );
+    }
 }
 
 /// Delegate to a real shared breaker so executor tests can inspect token counts.
@@ -648,7 +759,8 @@ async fn cancelled_response_hook_uses_observed_upstream_result() {
     let mut ctx = crate::test_utils::make_filter_context(&request);
     ctx.cluster = Some(Arc::from("backend"));
     ctx.current_filter_id = Some(0);
-    let outcome = crate::filtered_subrequest::NestedTransportOutcome::new();
+    let outcome =
+        crate::filtered_subrequest::NestedTransportOutcome::new(&Arc::new(std::sync::atomic::AtomicBool::new(true)));
     ctx.extensions.insert(outcome.clone());
     assert!(matches!(
         filter.on_request(&mut ctx).await.unwrap(),

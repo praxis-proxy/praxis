@@ -123,6 +123,14 @@ pub(super) fn termination_cause(error: &SubRequestError) -> StreamTerminationCau
     }
 }
 
+/// Whether a filter error is the step deadline expiring.
+pub(super) fn is_step_deadline(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<SubRequestError>(),
+        Some(SubRequestError::DeadlineExceeded)
+    )
+}
+
 /// Publish only the current attempt's observed forwarding, including cancellation.
 pub(super) fn publish_forwarding(
     ctx: &mut crate::HttpFilterContext<'_>,

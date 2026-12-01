@@ -48,6 +48,26 @@ struct ScheduleInner {
     claimed_ns: i128,
 }
 
+/// A committed charge that its owner may still withdraw.
+///
+/// Buffered output is admitted a prefix at a time, and each prefix must be
+/// committed so the next one sees refill. When the response is never handed
+/// off, revoking these charges returns the allowance.
+///
+/// A charge is withdrawn only while the accepted-write ledger still ends
+/// with it. A later commit may have been appended rather than clamped to the
+/// refill floor only because this charge's debt was there, so subtracting
+/// beneath it could refund that writer's bytes. The charge stays instead,
+/// which never admits more than the configured rate and burst.
+pub(crate) struct CommittedCharge {
+    /// Ledger the charge was committed to.
+    schedule: Arc<Schedule>,
+    /// Accepted-write ledger before the commit.
+    before: Option<i128>,
+    /// Accepted-write ledger after the commit.
+    after: i128,
+}
+
 /// Prepared charge or owned reservation for one bounded prefix.
 pub(crate) struct BandwidthGrant {
     /// Shared owner of this charge.
@@ -294,15 +314,24 @@ impl BandwidthGrant {
     }
 
     /// Commit bytes accepted by the writer; dropping the rest refunds it.
-    pub(crate) fn commit(mut self) {
+    ///
+    /// Callers that hand the bytes off immediately ignore the returned charge.
+    pub(crate) fn commit(mut self) -> Option<CommittedCharge> {
         if self.cost_ns == 0 {
             self.unclaim();
-            return;
+            return None;
         }
         self.reserve();
         let now = self.now_ns();
         let mut inner = self.schedule.lock();
-        inner.committed_tat = Some(self.accepted_release(&inner, now));
+        let before = inner.committed_tat;
+        let after = self.accepted_release(&inner, now);
+        inner.committed_tat = Some(after);
+        let charge = CommittedCharge {
+            schedule: Arc::clone(&self.schedule),
+            before,
+            after,
+        };
         inner.outstanding = inner.outstanding.saturating_sub(1);
         finish_planning(&mut inner);
         inner.claimed_ns = inner.claimed_ns.saturating_sub(self.claimed_ns);
@@ -310,6 +339,7 @@ impl BandwidthGrant {
         self.claimed_ns = 0;
         drop(inner);
         self.schedule.changed.send_replace(());
+        Some(charge)
     }
 
     /// Rebuild non-refundable debt from accepted writes using the actual clock.
@@ -332,13 +362,13 @@ impl BandwidthGrant {
     }
 
     /// Keep only the accepted portion of a prefix; dropping an empty write refunds it.
-    pub(super) fn commit_partial(mut self, bytes: u64) {
+    pub(super) fn commit_partial(mut self, bytes: u64) -> Option<CommittedCharge> {
         if bytes == 0 {
-            return;
+            return None;
         }
         self.bytes = self.bytes.min(bytes);
         self.cost_ns = bytes_to_ns(self.bytes, self.schedule.rate);
-        self.commit();
+        self.commit()
     }
 
     /// Record this prefix in planned debt exactly once.
@@ -423,6 +453,24 @@ impl BandwidthGrant {
 impl Drop for BandwidthGrant {
     fn drop(&mut self) {
         self.refund();
+    }
+}
+
+impl CommittedCharge {
+    /// Withdraw bytes that were committed but never handed off.
+    ///
+    /// Revoke a sequence newest first so each charge is the tail again.
+    /// Planned debt held by other outstanding reservations is left alone and
+    /// collapses to the accepted ledger once they settle.
+    pub(super) fn revoke(self) {
+        let mut inner = self.schedule.lock();
+        if inner.committed_tat != Some(self.after) {
+            return;
+        }
+        inner.committed_tat = self.before;
+        finish_planning(&mut inner);
+        drop(inner);
+        self.schedule.changed.send_replace(());
     }
 }
 
@@ -518,6 +566,83 @@ mod tests {
             0,
             "all unfinished writes refund their held allowance"
         );
+    }
+
+    /// Nanoseconds per byte at 1,000 B/s.
+    const MS: i128 = 1_000_000;
+
+    #[test]
+    fn revoking_a_sequence_newest_first_restores_a_clamped_ledger() {
+        let schedule = Schedule::new(1000, 0);
+        let first = schedule.reserve_at(100, 0).commit().unwrap();
+        // Arrives after the first finished: the no-burst floor clamps it.
+        let second = schedule.reserve_at(100, 150 * MS).commit().unwrap();
+        assert_eq!(schedule.lock().committed_tat, Some(250 * MS));
+        second.revoke();
+        first.revoke();
+        assert_eq!(schedule.lock().committed_tat, None);
+        assert!(schedule.is_fresh_at(0));
+    }
+
+    #[test]
+    fn revoking_beneath_a_later_writer_keeps_every_charge() {
+        for later_at in [0, 5_000 * MS] {
+            let schedule = Schedule::new(1000, 1000);
+            let revoked = schedule.reserve_at(100, 0).commit().unwrap();
+            schedule.reserve_at(100, later_at).commit();
+            let ledger = schedule.lock().committed_tat;
+            revoked.revoke();
+            assert_eq!(
+                schedule.lock().committed_tat,
+                ledger,
+                "a later writer's bytes are never refunded"
+            );
+        }
+    }
+
+    /// Accepted-write ledger from only the `(at, cost, revoked)` commits never revoked.
+    fn replay_surviving(commits: &[(i128, i128, bool)], burst_ns: i128) -> Option<i128> {
+        commits
+            .iter()
+            .filter(|(_, _, revoked)| !revoked)
+            .fold(None, |ledger, (at, cost, _)| {
+                let floor = at.saturating_sub(burst_ns);
+                Some(ledger.map_or(floor, |tat: i128| tat.max(floor)).saturating_add(*cost))
+            })
+    }
+
+    #[test]
+    fn revocation_never_refunds_bytes_it_did_not_add() {
+        for burst in [0_u64, 100] {
+            let schedule = Schedule::new(1000, burst);
+            let burst_ns = bytes_to_ns(burst, 1000);
+            let mut live: Vec<(usize, CommittedCharge)> = Vec::new();
+            let mut commits: Vec<(i128, i128, bool)> = Vec::new();
+            let mut random = 29_u64;
+            for step in 0_i128..2000 {
+                let now = step.saturating_mul(7 * MS);
+                random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                if random.rotate_left(5).is_multiple_of(3) && !live.is_empty() {
+                    let index = usize::try_from(random.rem_euclid(u64::try_from(live.len()).unwrap())).unwrap();
+                    let (commit, charge) = live.swap_remove(index);
+                    charge.revoke();
+                    commits[commit].2 = true;
+                } else {
+                    let bytes = random.rotate_right(13).rem_euclid(20).saturating_add(1);
+                    let charge = schedule.reserve_at(bytes, now).commit().unwrap();
+                    live.push((commits.len(), charge));
+                    commits.push((now, bytes_to_ns(bytes, 1000), false));
+                }
+                let surviving = replay_surviving(&commits, burst_ns);
+                let floor = now.saturating_sub(burst_ns);
+                let actual = schedule.lock().committed_tat.map_or(floor, |tat| tat.max(floor));
+                let model = surviving.map_or(floor, |tat| tat.max(floor));
+                assert!(
+                    actual >= model,
+                    "burst {burst}, step {step}: revocation refunded surviving bytes"
+                );
+            }
+        }
     }
 
     #[test]
