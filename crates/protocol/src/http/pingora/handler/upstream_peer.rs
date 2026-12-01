@@ -122,17 +122,21 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     let mut target = prepare_attempt(ctx)
         .await
         .map_err(|message| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, message))?;
-    let dial = resolve_upstream(&mut target).await?;
+    // Overload scaling shortens the attempt's budget as well as each dial's
+    // timeouts, so fallback dials share the scaled budget.
+    let mut connection = Arc::clone(&target.upstream.connection);
+    if let Some(signal) = &signal {
+        crate::overload::scale_connection(&mut connection, signal);
+    }
+    let dial = resolve_upstream(&mut target, connection.connect_budget()).await?;
     if signal.is_none() && dial.remaining.is_none() {
         return peer_at(target.upstream, dial.address);
     }
-    let mut upstream = target.upstream.clone();
-    if let Some(signal) = signal {
-        crate::overload::scale_connection(&mut upstream.connection, &signal);
-    }
     if let Some(remaining) = dial.remaining {
-        Arc::make_mut(&mut upstream.connection).limit_connect_to(remaining);
+        Arc::make_mut(&mut connection).limit_connect_to(remaining);
     }
+    let mut upstream = target.upstream.clone();
+    upstream.connection = connection;
     peer_at(&upstream, dial.address)
 }
 
@@ -155,24 +159,25 @@ impl AttemptTarget<'_> {
     /// The address this dial connects to, from the request's dial plan,
     /// which the first dial of an upstream builds from its checked addresses.
     ///
+    /// A new attempt gets `budget`, counted from when its first dial starts,
+    /// after any DNS resolution, as the dial's own connect timeouts are.
+    ///
     /// # Errors
     ///
     /// Returns why the upstream has nothing to dial: its name did not
     /// resolve, or an answer was refused as private or reserved.
-    pub(in crate::http) async fn dial(&mut self) -> Result<Dial, AddressResolutionError> {
-        let now = Instant::now();
-        let budget = self.upstream.connection.connect_budget();
+    pub(in crate::http) async fn dial(&mut self, budget: std::time::Duration) -> Result<Dial, AddressResolutionError> {
         if let Some(plan) = self
             .plan
             .as_mut()
             .filter(|plan| plan.belongs_to(&self.upstream.address))
         {
-            return Ok(plan.next_dial(now, budget));
+            return Ok(plan.next_dial(Instant::now(), budget));
         }
         let candidates = peer_utils::resolve_upstream_candidates(self.upstream, self.allow_private).await?;
         let plan = DialPlan::new(Arc::clone(&self.upstream.address), candidates)
             .ok_or_else(|| AddressResolutionError::Empty(self.upstream.address.to_string()))?;
-        Ok(self.plan.insert(plan).next_dial(now, budget))
+        Ok(self.plan.insert(plan).next_dial(Instant::now(), budget))
     }
 }
 
@@ -404,8 +409,8 @@ fn peer_at(upstream: &Upstream, addr: SocketAddr) -> pingora_core::Result<Box<Ht
 /// [`SocketAddr`]: std::net::SocketAddr
 /// [`spawn_blocking`]: tokio::task::spawn_blocking
 #[cfg(feature = "pingora")]
-async fn resolve_upstream(target: &mut AttemptTarget<'_>) -> pingora_core::Result<Dial> {
-    target.dial().await.map_err(|error| resolution_error(&error))
+async fn resolve_upstream(target: &mut AttemptTarget<'_>, budget: std::time::Duration) -> pingora_core::Result<Dial> {
+    target.dial(budget).await.map_err(|error| resolution_error(&error))
 }
 
 /// The Pingora error for an upstream that has nothing to dial.
@@ -876,6 +881,40 @@ mod tests {
         assert!(
             !super::super::retry_util::fall_back_to_next_address(&mut ctx),
             "a streamed writer's output that was not kept cannot be replayed to the next address"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_dials_share_the_overload_scaled_budget() {
+        let configured = std::time::Duration::from_secs(5);
+        let connection = ConnectionOptions {
+            connection_timeout: Some(configured),
+            total_connection_timeout: Some(configured),
+            ..ConnectionOptions::default()
+        };
+        let mut ctx = ctx_dialing("overload.fallback.test:80", &["10.0.0.12", "10.0.0.13"], connection);
+        let signal = Arc::new(praxis_core::overload::Signal::default());
+        signal.update(praxis_core::overload::EngagedActions::default(), 1.0);
+        let scaled = signal.scale_timeout(configured);
+        ctx.overload = Some(signal);
+
+        let first = execute(&mut ctx).await.unwrap();
+        assert_eq!(
+            first.options.total_connection_timeout,
+            Some(scaled),
+            "pressure shortens the first dial"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(super::super::retry_util::fall_back_to_next_address(&mut ctx));
+        let second = execute(&mut ctx).await.unwrap();
+
+        assert!(
+            second
+                .options
+                .total_connection_timeout
+                .is_some_and(|total| total < scaled),
+            "the fallback gets what is left of the scaled budget, not of the configured one: {:?}",
+            second.options.total_connection_timeout
         );
     }
 
