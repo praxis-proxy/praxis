@@ -238,7 +238,8 @@ fn assert_large_upload_rejected(chunked: bool) {
         "rejected connections must not be reused"
     );
     assert!(
-        head.to_ascii_lowercase().contains("content-type: application/problem+json"),
+        head.to_ascii_lowercase()
+            .contains("content-type: application/problem+json"),
         "the rejection must declare its JSON media type"
     );
     let length = head

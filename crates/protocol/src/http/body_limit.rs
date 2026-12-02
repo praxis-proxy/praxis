@@ -60,10 +60,13 @@ pub(in crate::http) fn body_limit_rejection(
     };
     let FormattedErrorResponse { body, content_type } =
         format_error_response(&err, extensions.get::<ErrorResponseFormatterHandle>());
-    let content_type = content_type.to_str().unwrap_or("application/problem+json");
-    Rejection::status(413)
-        .with_header("content-type", content_type)
-        .with_body(body)
+    // `header_map` keeps the formatter's value byte for byte; the String
+    // headers would have to drop or replace obs-text values.
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::CONTENT_TYPE, content_type);
+    let mut rejection = Rejection::status(413).with_body(body);
+    rejection.header_map = Some(Box::new(headers));
+    rejection
 }
 
 /// Reject a validated declared length that exceeds the effective input limit.
@@ -193,12 +196,8 @@ mod tests {
             Some("Request body too large")
         );
         assert_eq!(
-            rejection
-                .headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                .map(|(_, value)| value.as_str()),
-            Some("application/problem+json")
+            content_type(&rejection),
+            Some(&http::HeaderValue::from_static("application/problem+json"))
         );
         Ok(())
     }
@@ -213,19 +212,50 @@ mod tests {
         let body = rejection.body.as_deref().ok_or("expected a formatted rejection body")?;
         assert_eq!(body, b"tag:request_body_too_large");
         assert_eq!(
-            rejection
-                .headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                .map(|(_, value)| value.as_str()),
-            Some("application/vnd.praxis.test+json")
+            content_type(&rejection),
+            Some(&http::HeaderValue::from_static("application/vnd.praxis.test+json"))
         );
         Ok(())
+    }
+
+    #[test]
+    fn body_limit_rejection_keeps_an_obs_text_content_type() {
+        let mut extensions = praxis_filter::RequestExtensions::new();
+        extensions.insert(ErrorResponseFormatterHandle::new(ObsTextFormatter));
+        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &extensions);
+
+        assert_eq!(
+            content_type(&rejection).map(http::HeaderValue::as_bytes),
+            Some(OBS_TEXT_CONTENT_TYPE),
+            "a non-ASCII formatter content type must reach the client unchanged, never as problem+json"
+        );
     }
 
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// A content type that is a valid header value but not visible ASCII.
+    const OBS_TEXT_CONTENT_TYPE: &[u8] = b"application/vnd.caf\xe9+json";
+
+    /// The rejection's `content-type`, from the byte-preserving headers.
+    fn content_type(rejection: &Rejection) -> Option<&http::HeaderValue> {
+        rejection
+            .header_map
+            .as_deref()
+            .and_then(|headers| headers.get(http::header::CONTENT_TYPE))
+    }
+
+    /// A formatter whose content type contains obs-text.
+    struct ObsTextFormatter;
+
+    impl praxis_filter::ErrorResponseFormatter for ObsTextFormatter {
+        fn format(&self, context: &praxis_filter::ErrorResponseContext<'_>) -> FormattedErrorResponse {
+            let content_type = http::HeaderValue::from_bytes(OBS_TEXT_CONTENT_TYPE)
+                .unwrap_or_else(|_| http::HeaderValue::from_static("invalid"));
+            FormattedErrorResponse::new(format!("obs:{}", context.code), content_type)
+        }
+    }
 
     /// A formatter that echoes the error code, for asserting the installed
     /// formatter shapes body-limit rejections.
