@@ -1,0 +1,13 @@
+# Differential check of the X.509-SVID conformance fixtures against go-spiffe.
+# The svid_differential integration test builds and runs this image.
+FROM docker.io/library/golang:1.26-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY main.go ./
+RUN CGO_ENABLED=0 go build -trimpath -o /svid-differential .
+
+FROM scratch
+COPY --from=build /svid-differential /svid-differential
+ENTRYPOINT ["/svid-differential"]
+CMD ["/fixtures", "/fixtures/go-spiffe-divergences.tsv"]
