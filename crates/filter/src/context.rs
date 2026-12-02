@@ -230,7 +230,9 @@ pub enum SubRequestResponseMode {
 }
 
 /// Provider-neutral reason an owned streaming source terminated abnormally.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Callout bodies return this error when completion filters leave the termination unhandled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("filtered_subrequest: unhandled upstream stream termination: {self:?}")]
 pub enum StreamTerminationCause {
     /// Admission capacity was not acquired in time.
     AdmissionTimeout,
@@ -627,6 +629,14 @@ impl StreamDeadlineCap {
 }
 
 impl HttpFilterContext<'_> {
+    /// Get an owned client for this invocation's configured outbound chain.
+    /// An unconfigured invocation can continue using its direct transport.
+    #[cfg(feature = "chain-binding")]
+    #[must_use]
+    pub fn outbound_http(&self) -> Option<crate::OutboundHttpClient> {
+        crate::OutboundHttpClient::from_context(self)
+    }
+
     /// Return admission and the selected endpoint once the final response is accepted.
     ///
     /// Call only after deciding against a retry, before conditional response hooks.

@@ -67,6 +67,10 @@ pub(crate) struct PipelineFilter {
     /// [`SecurityClass::Security`]: crate::SecurityClass::Security
     pub(crate) is_security: bool,
 
+    /// Chain bound by Core for this filter instance.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) outbound_http: Option<crate::outbound_http::BoundOutboundHttp>,
+
     /// Response-phase conditions.
     pub(crate) response_conditions: Vec<ResponseCondition>,
 }
@@ -85,7 +89,74 @@ impl fmt::Debug for PipelineFilter {
 /// Built-in filters that always answer the request themselves.
 pub(super) const ANSWERING_FILTERS: &[&str] = &["iterative_request_router", "redirect", "static_response"];
 
+/// Context values replaced for the duration of a filter hook.
+pub(super) struct PreviousInvocation {
+    /// Invocation identity before entering the hook.
+    filter_id: Option<usize>,
+    /// Binding that was active before entering the hook.
+    #[cfg(feature = "chain-binding")]
+    outbound_http: Option<crate::outbound_http::BoundOutboundHttp>,
+}
+
+impl PreviousInvocation {
+    /// Restore the caller's invocation scope after a hook.
+    fn restore(self, ctx: &mut crate::HttpFilterContext<'_>) {
+        ctx.current_filter_id = self.filter_id;
+        #[cfg(feature = "chain-binding")]
+        {
+            ctx.extensions.outbound.binding = self.outbound_http;
+        }
+    }
+}
+
+/// A filter hook's invocation scope, restored when dropped.
+///
+/// Restoring on drop keeps the caller's scope intact when the hook future is
+/// cancelled at an `.await`, not only when it completes.
+pub(super) struct InvocationScope<'s, 'c> {
+    /// Context the hook runs against.
+    ctx: &'s mut crate::HttpFilterContext<'c>,
+    /// Scope to put back on drop; always `Some` until then.
+    previous: Option<PreviousInvocation>,
+}
+
+impl<'c> std::ops::Deref for InvocationScope<'_, 'c> {
+    type Target = crate::HttpFilterContext<'c>;
+
+    fn deref(&self) -> &Self::Target {
+        self.ctx
+    }
+}
+
+impl std::ops::DerefMut for InvocationScope<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.ctx
+    }
+}
+
+impl Drop for InvocationScope<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            previous.restore(self.ctx);
+        }
+    }
+}
+
 impl PipelineFilter {
+    /// Make this instance and its outbound chain active until the returned
+    /// scope drops.
+    pub(super) fn enter<'s, 'c>(&self, ctx: &'s mut crate::HttpFilterContext<'c>) -> InvocationScope<'s, 'c> {
+        let previous = PreviousInvocation {
+            filter_id: ctx.current_filter_id.replace(self.filter_id),
+            #[cfg(feature = "chain-binding")]
+            outbound_http: std::mem::replace(&mut ctx.extensions.outbound.binding, self.outbound_http.clone()),
+        };
+        InvocationScope {
+            ctx,
+            previous: Some(previous),
+        }
+    }
+
     /// Whether this filter or any of its branches can end the request phase.
     pub(crate) fn can_end_request(&self) -> bool {
         matches!(&self.filter, AnyFilter::Http(filter) if filter.may_end_request() || filter.produces_terminal_response())
@@ -111,6 +182,8 @@ impl PipelineFilter {
             filter,
             filter_id,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             response_conditions,
         }
     }

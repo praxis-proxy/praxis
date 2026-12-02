@@ -66,6 +66,13 @@ pub type FilterContext<'a> = HttpFilterContext<'a>;
 /// ```
 #[async_trait]
 pub trait HttpFilter: Send + Sync {
+    /// Opt into Core's per-instance outbound HTTP chain binding.
+    #[cfg(feature = "chain-binding")]
+    fn outbound_http_requirements(&self) -> Option<crate::OutboundHttpRequirements> {
+        None
+    }
+
+
     /// Unique name identifying this filter type (e.g. `"router"`, `"rate_limit"`).
     fn name(&self) -> &'static str;
 
@@ -181,6 +188,14 @@ pub trait HttpFilter: Send + Sync {
     /// [`admits_at_request_head`]: HttpFilter::admits_at_request_head
     fn may_end_request(&self) -> bool {
         true
+    }
+
+    /// Whether this filter serves local HTTP callout responses through
+    /// [`FilterAction::Reject`], as `static_response` does.
+    /// Filters that only deny requests leave this disabled.
+    #[cfg(feature = "chain-binding")]
+    fn answers_outbound_requests(&self) -> bool {
+        false
     }
 
     /// Whether [`on_request`] provides all request-head behavior too.

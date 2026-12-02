@@ -96,6 +96,10 @@ use tracing::{Instrument as _, warn};
 
 #[cfg(feature = "chain-binding")]
 pub use self::types::StagedCluster;
+#[cfg(feature = "chain-binding")]
+pub use self::types::TransportFailure;
+#[cfg(not(feature = "chain-binding"))]
+pub(crate) use self::types::TransportFailure;
 use self::{
     attempt::AttemptResult,
     context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
@@ -111,7 +115,7 @@ pub(crate) use self::{
     streaming::{CalloutStreamingBody, FilteredStreamingBody},
     types::{
         FilteredSubrequestError, FilteredSubrequestInput, OpenedResponse, OpenedSubrequest, RawResponse,
-        ResponseOrigin, ResponseTooLargeInfo, SubrequestOutcome, TransportFailure,
+        ResponseOrigin, ResponseTooLargeInfo, SubrequestOutcome,
     },
 };
 #[cfg(feature = "iterative-request-router")]
@@ -383,6 +387,10 @@ impl FilteredSubrequestError {
     /// to the parent request context.
     fn capture(error: FilterError, ctx: &mut ScopedSubrequestContext<'_>) -> Self {
         ctx.finish_without_response();
+        #[cfg(feature = "chain-binding")]
+        {
+            ctx.extensions.outbound = std::mem::take(&mut ctx.parent_scope);
+        }
         ctx.extensions.remove::<PendingStreamChunks>();
         ctx.extensions.remove::<RetainedFilterResults>();
         ctx.extensions.remove::<StreamTermination>();
@@ -778,28 +786,52 @@ impl FilteredSubrequestExecutor {
         deadline: Instant,
     ) -> Result<CalloutOutcome, FilterError> {
         let input = FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
-        match self.execute(input).await {
+        self.classify_callout(self.execute(input).await)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Keep the transport future off the calling filter's async frame.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn execute_boxed<'call>(
+        &'call self,
+        input: FilteredSubrequestInput<'call>,
+    ) -> impl Future<Output = Result<OpenedSubrequest, FilteredSubrequestError>> + 'call {
+        Box::pin(self.execute(input))
+    }
+
+    /// Retain the transport cause alongside the response seen by the caller.
+    pub(crate) fn classify_callout(
+        &self,
+        opened: Result<OpenedSubrequest, FilteredSubrequestError>,
+    ) -> Result<(CalloutOutcome, Option<TransportFailure>), FilterError> {
+        match opened {
             Ok(opened) => {
                 // A transport-level overflow rides in the completed outcome's
                 // transport classification; surface it as the typed outcome
                 // rather than the synthesized gateway response `run` returns.
-                if let OpenedResponse::Complete(outcome) = &opened.kind
-                    && let Some(TransportFailure::ResponseTooLarge { actual, limit }) = outcome.transport_error
-                {
-                    return Ok(CalloutOutcome::ResponseTooLarge {
-                        actual: Some(actual),
-                        limit,
-                    });
+                let (OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. }) = &opened.kind;
+                let failure = outcome.transport_error;
+                if let Some(TransportFailure::ResponseTooLarge { actual, limit }) = failure {
+                    return Ok((
+                        CalloutOutcome::ResponseTooLarge {
+                            actual: Some(actual),
+                            limit,
+                        },
+                        failure,
+                    ));
                 }
-                Ok(CalloutOutcome::Response(self.callout_response_from(opened)))
+                Ok((CalloutOutcome::Response(self.callout_response_from(opened)), failure))
             },
             // An executor-side body-limit breach carries the typed detail on the
             // error; every other error stays a plain `FilterError`.
             Err(error) => match error.too_large() {
-                Some(info) => Ok(CalloutOutcome::ResponseTooLarge {
-                    actual: info.actual,
-                    limit: info.limit,
-                }),
+                Some(info) => Ok((
+                    CalloutOutcome::ResponseTooLarge {
+                        actual: info.actual,
+                        limit: info.limit,
+                    },
+                    None,
+                )),
                 None => Err(error.into_parts().0),
             },
         }
@@ -903,6 +935,24 @@ impl FilteredSubrequestExecutor {
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
+        #[cfg(feature = "chain-binding")]
+        let response_mode = filter_ctx
+            .extensions
+            .remove::<crate::outbound_http::CalloutMode>()
+            .map(|mode| mode.0);
+        #[cfg(feature = "chain-binding")]
+        if let Some(mode) = response_mode {
+            filter_ctx.subrequest_response_mode = mode;
+        }
+        #[cfg(feature = "chain-binding")]
+        {
+            let child_depth = if inherits_binding {
+                filter_ctx.extensions.outbound.depth
+            } else {
+                self.depth.saturating_add(1)
+            };
+            filter_ctx.parent_scope = filter_ctx.extensions.outbound.enter(child_depth);
+        }
         filter_ctx.arm_completion(pipeline);
         filter_ctx.extensions.insert(RetainedFilterResults::default());
         let in_transport = Arc::new(AtomicBool::new(false));
@@ -1130,6 +1180,10 @@ impl FilteredSubrequestExecutor {
             let mut framework_headers = FrameworkHeaders::new();
             framework_headers.set_depth(self.depth.saturating_add(1));
             filter_ctx.apply_trace_propagation(&mut framework_headers);
+            #[cfg(feature = "chain-binding")]
+            if let Some(mode) = response_mode {
+                filter_ctx.subrequest_response_mode = mode;
+            }
             let streaming = filter_ctx.subrequest_response_mode == SubRequestResponseMode::Streaming;
             if streaming
                 && matches!(
@@ -1791,6 +1845,7 @@ impl FilteredSubrequestExecutor {
         continuation.completion = completion;
         #[cfg(feature = "chain-binding")]
         {
+            continuation.extensions.outbound = std::mem::take(&mut filter_ctx.parent_scope);
             continuation.stream_health = stream_health;
             continuation.lease = pinned_cluster.map(|pinned| pinned.lease);
         }

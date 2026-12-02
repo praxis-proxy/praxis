@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- With `chain-binding`, participating HTTP filters can bind a named or
+  inline `outbound_chain` per instance. CloudEvents delivery supports the
+  common binding and reads streamed delivery responses to completion. Changes
+  to policy files referenced by an outbound chain at startup trigger reloads.
+
 - Filters in outbound HTTP chains can observe request completion. The hook
   runs once per callout, including when the caller drops a streaming response.
 
