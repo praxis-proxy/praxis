@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
+  `cmf.llm_input` allows an inference request and before the upstream call,
+  keyed on the resolved model and identity. Denial is HTTP 429 with
+  `Retry-After`; a request the content policy denies is never counted.
+
 - With `chain-binding`, participating HTTP filters can bind a named or
   inline `outbound_chain` per instance. CloudEvents delivery supports the
   common binding and reads streamed delivery responses to completion. Changes
