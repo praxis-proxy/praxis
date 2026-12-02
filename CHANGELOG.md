@@ -273,6 +273,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Managed WebSocket upgrades strip response hop-by-hop fields. Managed
+  applications observe peer closure, and server-initiated closure waits
+  for the peer within a bounded deadline.
+
 - Streaming callouts release their admission slot within the stream deadline
   even when returning the connection to the pool stalls after EOF.
 
