@@ -1,0 +1,28 @@
+# Policy fixture for the `security/policy-llm-rate-limit.yaml` example
+# integration test. The test rewrites the example's `config_path` to this file.
+#
+# Shape: an in-process limiter at `ratelimit.llm_input`, keyed on the model the
+# proxy parsed from the request body. It runs after `cmf.llm_input` allows, so
+# only admitted requests spend the counter. There is no authentication and no
+# authorization rule: a policy whose only inference hook is `ratelimit.llm_input`
+# must still take the inference path.
+
+engine_settings:
+  dispatch: policy
+
+plugins:
+  - name: per-model
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    config:
+      namespace: llm-model
+      bindings:
+        model: llm.model.id
+      limits:
+        - max: 2
+          seconds: 60
+          variables: [model]
+
+routes:
+  - llm: "*"
+    rate_limits: [per-model]

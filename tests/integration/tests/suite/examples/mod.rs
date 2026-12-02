@@ -120,6 +120,8 @@ mod policy_llm;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_input;
 #[cfg(feature = "policy-builtins")]
+mod policy_llm_rate_limit;
+#[cfg(feature = "policy-builtins")]
 mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
 mod policy_query_credential;

@@ -1,0 +1,46 @@
+# Policy inference rate limiting
+#
+# Rate limits inference requests per model at the `ratelimit.llm_input` stage
+# with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador`,
+# experimental). The counter runs after `cmf.llm_input` allows the request, so
+# a denied request is never counted, and it is keyed on the model the proxy
+# parsed from the request body. A denial is HTTP 429 with `Retry-After` and
+# never reaches the backend.
+#
+# The policy document at /etc/praxis/llm-rate-limit-policy.yaml must be
+# provisioned before startup; see
+# tests/integration/fixtures/llm-rate-limit-policy.yaml for a reference.
+#
+# Usage:
+#   cargo xtask echo --address 127.0.0.1:3000
+#   cargo run -p praxis-proxy -- -c examples/configs/security/policy-llm-rate-limit.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      # `config_path` points at the policy document, which declares the
+      # `llm:` route and the limiter plugin bound to `ratelimit.llm_input`.
+      # Counters live in each limiter instance: they are per replica and reset
+      # when the configuration reloads.
+      - filter: policy
+        config_path: /etc/praxis/llm-rate-limit-policy.yaml
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends
