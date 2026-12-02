@@ -1,0 +1,10 @@
+case	section	reason
+leaf/key-usage-absent	X509-SVID 4.3	a leaf sets the key usage extension; go-spiffe does not check it when verifying a peer
+leaf/key-usage-non-critical	X509-SVID 4.3	the key usage extension is critical; go-spiffe does not check the critical bit
+leaf/key-usage-no-digital-signature	X509-SVID 4.3	a leaf sets digitalSignature; go-spiffe does not check it when verifying a peer
+leaf/eku-server-auth-only	X509-SVID 4.4	when present, serverAuth and clientAuth are both set; go-spiffe verifies with any extended key usage
+leaf/eku-client-auth-only	X509-SVID 4.4	when present, serverAuth and clientAuth are both set; go-spiffe verifies with any extended key usage
+leaf/path-root	X509-SVID 5.2	a validator ensures a non-root path; go-spiffe Verify does not
+leaf/id-scheme-uppercase	SPIFFE-ID 2	Praxis accepts only the canonical form; Go lowercases the scheme while parsing the URI
+leaf/trust-domain-length-256	SPIFFE-ID 2.3	Praxis currently limits a trust domain to 255 bytes, following RFC 3986 guidance for DNS names; a trust domain need not be a DNS name, and go-spiffe sets no length limit
+chain/name-constraint-uri-permitted-match	X509-SVID 4.2	rustls-webpki rejects any chain with a URI name constraint; Go supports them

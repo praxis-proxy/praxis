@@ -2127,7 +2127,7 @@ impl PausedSseBackend {
         let worker_stop = Arc::clone(&stop);
         let worker = std::thread::spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((stream, _)) => serve_paused_sse(stream, &first_tx, &release_rx),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));

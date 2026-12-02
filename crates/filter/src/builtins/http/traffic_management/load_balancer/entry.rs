@@ -152,6 +152,17 @@ impl ClusterEntry {
         self.strategy.release(addr);
     }
 
+    /// In-flight picks of `addr` a `least_connections` strategy counts;
+    /// zero for other strategies. Test observability.
+    #[cfg(all(test, feature = "chain-binding"))]
+    pub(crate) fn least_connections_load(&self, addr: &str) -> usize {
+        if let crate::load_balancing::strategy::Strategy::LeastConnections(lc) = self.strategy.inner() {
+            lc.load_for(addr)
+        } else {
+            0
+        }
+    }
+
     /// The cluster's shared active-request counter and retry budget.
     #[cfg(feature = "chain-binding")]
     pub(crate) fn retry_state(&self) -> &Arc<ClusterRetryState> {

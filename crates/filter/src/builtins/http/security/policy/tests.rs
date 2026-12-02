@@ -1515,13 +1515,13 @@ async fn assert_pre_read_admission(config_path: &str, method: Method) {
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_read_authenticates_before_identity_only_body_consumer() {
     let (_dir, path) = write_single_plugin_config();
-    assert_pre_read_admission(&path, Method::POST).await;
+    Box::pin(assert_pre_read_admission(&path, Method::POST)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_read_authorizes_before_pure_l7_body_consumer() {
     let (_dir, path) = write_l7_global_config();
-    assert_pre_read_admission(&path, Method::GET).await;
+    Box::pin(assert_pre_read_admission(&path, Method::GET)).await;
 }
 
 /// Each policy instance owns its early gate result. The observer between two

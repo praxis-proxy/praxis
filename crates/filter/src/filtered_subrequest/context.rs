@@ -113,6 +113,9 @@ pub(super) struct ScopedSubrequestContext<'a> {
     /// The guarded context. Private, and never moved out of, so the [`Drop`]
     /// impl below stays legal; reached through [`Deref`](std::ops::Deref).
     ctx: HttpFilterContext<'a>,
+    /// Caller invocation to restore when the projected extensions leave this context.
+    #[cfg(feature = "chain-binding")]
+    pub(super) parent_scope: crate::extensions::OutboundScope,
     /// Completion is armed only for callouts whose chains contain observers.
     completion: Option<(&'a FilterPipeline, CalloutCompletion)>,
 }
@@ -136,7 +139,12 @@ impl<'a> ScopedSubrequestContext<'a> {
     /// drop without standing up a whole sub-request.
     #[cfg(test)]
     pub(super) fn for_test(ctx: HttpFilterContext<'a>) -> Self {
-        Self { ctx, completion: None }
+        Self {
+            ctx,
+            completion: None,
+            #[cfg(feature = "chain-binding")]
+            parent_scope: crate::extensions::OutboundScope::default(),
+        }
     }
 
     /// Isolate completion response conditions from the caller's pipeline.
@@ -262,5 +270,10 @@ pub(super) fn build_sub_filter_context<'a>(
         time_source: runtime.time_source,
         upstream: None,
     };
-    ScopedSubrequestContext { ctx, completion: None }
+    ScopedSubrequestContext {
+        ctx,
+        completion: None,
+        #[cfg(feature = "chain-binding")]
+        parent_scope: crate::extensions::OutboundScope::default(),
+    }
 }

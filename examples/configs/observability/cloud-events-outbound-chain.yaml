@@ -1,0 +1,52 @@
+# CloudEvents Outbound Chain
+#
+# Attaches a named outbound chain to one CloudEvents filter instance so its
+# delivery requests carry a header configured independently of ingress traffic.
+#
+# ⚠️  EXPERIMENTAL: Build with --features cloud-events-filter,chain-binding.
+#
+# Usage:
+#   cargo run -p praxis-proxy --features cloud-events-filter,chain-binding -- -c examples/configs/observability/cloud-events-outbound-chain.yaml
+#   Start an HTTP event receiver on 127.0.0.1:3001.
+#   curl http://localhost:8080/
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: cloud_events
+        on: request_complete
+        destination: http://127.0.0.1:3001/events
+        source: urn:praxis:gateway
+        type: gateway.request.completed
+        outbound_chain: event-delivery
+      - filter: cloud_events
+        on: request_complete
+        destination: http://127.0.0.1:3001/events
+        source: urn:praxis:gateway
+        type: gateway.request.completed.direct
+      - filter: static_response
+        status: 200
+        body: ok
+
+  - name: event-delivery
+    filters:
+      - filter: headers
+        request_set:
+          - name: X-Delivery-Source
+            value: praxis
+      - filter: cloud_events
+        on: request_complete
+        destination: http://127.0.0.1:3001/delivery-complete
+        source: urn:praxis:gateway
+        type: gateway.delivery.completed
+        data:
+          status: { value: response.status, type: integer, required: true }
+
+insecure_options:
+  allow_private_endpoints: true # the event receiver is local in this example

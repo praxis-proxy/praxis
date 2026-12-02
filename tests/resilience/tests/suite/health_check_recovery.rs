@@ -139,7 +139,7 @@ impl StoppableBackend {
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             while running_clone.load(Ordering::Relaxed) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut stream, _)) => {
                         let body = body.clone();
                         std::thread::spawn(move || {

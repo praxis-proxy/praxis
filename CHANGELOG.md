@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- With `chain-binding`, participating HTTP filters can bind a named or
+  inline `outbound_chain` per instance. CloudEvents delivery supports the
+  common binding and reads streamed delivery responses to completion. Changes
+  to policy files referenced by an outbound chain at startup trigger reloads.
+
 - Filters in outbound HTTP chains can observe request completion. The hook
   runs once per callout, including when the caller drops a streaming response.
 
@@ -84,6 +89,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   honours the cluster's `retry_policy`, and reports each attempt to passive
   health. `credential_injection` now applies inside such callouts' outbound
   chains.
+- Pin a cluster-staged callout to one endpoint behind the experimental
+  `chain-binding` feature (#1645). `StagedCluster::with_endpoint` dials the
+  named endpoint instead of the cluster's strategy, even when unhealthy, and
+  retries on it; the callout fails when the endpoint left the cluster.
+  `DialedEndpoint` reports which endpoint a callout dialed.
 
 - Policy request metadata now carries the exported root HTTP request span's
   trace ID when the `otel` feature is compiled in and an exporter is
@@ -424,6 +434,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- With the `spiffe` feature, a certificate is rejected when its subject
+  alternative name holds a name the parser cannot read, such as a URI that is
+  not UTF-8. Such a name went uncounted, so a certificate with a valid SPIFFE
+  URI and a second, unreadable URI passed the one-URI rule of the X509-SVID
+  standard.
+- With the `spiffe` feature, an intermediate whose `keyUsage` is present
+  without `keyCertSign` no longer issues peer certificates on a
+  `require_named` listener or a pinned upstream. rustls-webpki ignores
+  `keyUsage` when it validates a path.
 - Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
 - Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
 - Count pending TCP TLS handshakes against global and listener-group connection

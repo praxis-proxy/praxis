@@ -120,6 +120,8 @@ mod stdout_sink;
 mod stream_buffer_adapter;
 mod stream_buffer_disconnect;
 mod streaming_terminal_response;
+#[cfg(feature = "spiffe")]
+mod svid_differential;
 mod tcp_access_log;
 mod tcp_active_connections;
 mod tcp_byte_counters;

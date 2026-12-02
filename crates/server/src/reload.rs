@@ -1021,6 +1021,52 @@ filter_chains:
         assert_eq!(old_pipeline.buffer_cap(), old_config.body_limits.max_buffer_bytes.get());
     }
 
+    #[cfg(all(feature = "chain-binding", feature = "cloud-events-filter"))]
+    #[test]
+    fn invalid_outbound_chain_reload_preserves_live_pipeline() {
+        let (live, old_config, registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
+        let old_pipeline = live.get("web").unwrap().load_full();
+        let new_config = Config::from_yaml(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: cloud_events
+        on: request_complete
+        destination: https://example.test/events
+        source: urn:praxis:gateway
+        type: gateway.request.completed
+        outbound_chain: missing
+      - filter: static_response
+        status: 204
+"#,
+        )
+        .unwrap();
+        let error = reload_pipelines(
+            &new_config,
+            &old_config,
+            &registry,
+            &live,
+            &meta,
+            &cluster_meta,
+            &shutdown,
+            None,
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_slow_start_registry(),
+            &empty_subrequest_client(),
+            None,
+            &PipelineComposition::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown chain 'missing'"), "{error}");
+        assert!(Arc::ptr_eq(&live.get("web").unwrap().load_full(), &old_pipeline));
+    }
+
     #[test]
     fn valid_reload_swaps_pipeline() {
         let (live, old_config, registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
@@ -2467,7 +2513,7 @@ insecure_options:
         let mut adapter = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
         let mut ctx = adapter.build_filter_context(pipeline, &request, None);
         assert!(matches!(
-            pipeline.execute_http_request(&mut ctx).await.unwrap(),
+            Box::pin(pipeline.execute_http_request(&mut ctx)).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ));
         let pinned = ctx.extensions.get::<ObservedStickyBinding>().unwrap().0.clone();
@@ -2477,7 +2523,7 @@ insecure_options:
             ctx.extensions
                 .insert(praxis_filter::UpstreamForwardedEndpoint(endpoint));
             assert!(matches!(
-                pipeline.execute_http_response(&mut ctx).await.unwrap(),
+                Box::pin(pipeline.execute_http_response(&mut ctx)).await.unwrap(),
                 praxis_filter::FilterAction::Continue
             ));
         }

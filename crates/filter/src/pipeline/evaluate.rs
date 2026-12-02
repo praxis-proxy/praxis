@@ -213,9 +213,9 @@ async fn execute_branch_filters(
         if track_started && http_filter.observes_request_completion() {
             super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
         }
-        ctx.current_filter_id = Some(pf.filter_id);
-        let result = run_branch_request_hook(http_filter.as_ref(), ctx).await;
-        ctx.current_filter_id = None;
+        let mut invocation = pf.enter(ctx);
+        let result = run_branch_request_hook(http_filter.as_ref(), &mut invocation).await;
+        drop(invocation);
         let stop = branch_request_outcome(result, http_filter.name(), pf.failure_mode)?;
         record_executed_branch_filter(&mut ctx.executed_branch_filters, pf.filter_id);
         if let Some(action) = stop {
@@ -898,6 +898,8 @@ mod tests {
         let outer_filter = PipelineFilter {
             filter_id: 100,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![inner_branch],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1028,6 +1030,8 @@ mod tests {
         let branch_pf = PipelineFilter {
             filter_id: branch_pf_id,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1064,6 +1068,8 @@ mod tests {
         let branch_pf = PipelineFilter {
             filter_id: branch_id,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1184,6 +1190,8 @@ mod tests {
         let outer_filter = PipelineFilter {
             filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![inner_branch],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1416,6 +1424,8 @@ mod tests {
         PipelineFilter {
             filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1430,6 +1440,8 @@ mod tests {
         PipelineFilter {
             filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions,
             failure_mode: FailureMode::default(),
@@ -1444,6 +1456,8 @@ mod tests {
         PipelineFilter {
             filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1458,6 +1472,8 @@ mod tests {
         PipelineFilter {
             filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1472,6 +1488,8 @@ mod tests {
         PipelineFilter {
             filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode,
@@ -1486,6 +1504,8 @@ mod tests {
         PipelineFilter {
             filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1535,6 +1555,8 @@ mod tests {
         let streaming_pf = PipelineFilter {
             filter_id: 99,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),

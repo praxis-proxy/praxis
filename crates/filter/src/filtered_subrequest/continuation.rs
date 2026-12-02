@@ -96,6 +96,9 @@ pub(crate) struct FilteredSubrequestContinuation {
     pub(super) step_deadline: std::time::Instant,
     /// Verified downstream mTLS identity.
     pub(super) peer_identity: Option<Arc<praxis_tls::TlsPeerIdentity>>,
+    /// Child depth while response-body and completion hooks run.
+    #[cfg(feature = "chain-binding")]
+    pub(super) outbound_depth: u8,
     /// Passive observation pending upstream EOF or stream failure.
     #[cfg(feature = "chain-binding")]
     pub(super) stream_health: Option<super::attempt::PassiveObservation>,
@@ -123,6 +126,8 @@ impl FilteredSubrequestContinuation {
             pipeline,
             request_snapshot,
             response_snapshot,
+            #[cfg(feature = "chain-binding")]
+            outbound_depth: ctx.extensions.outbound.depth,
             extensions: std::mem::take(&mut ctx.extensions),
             filter_state: std::mem::take(&mut ctx.filter_state),
             filter_results: std::mem::take(&mut ctx.filter_results),
@@ -225,7 +230,13 @@ impl FilteredSubrequestContinuation {
             upstream: completion.and_then(|snapshot| snapshot.upstream.clone()),
         };
 
+        #[cfg(feature = "chain-binding")]
+        let caller_scope = ctx.extensions.outbound.enter(self.outbound_depth);
         let result = run(&self.pipeline, &mut ctx, &self.response_snapshot);
+        #[cfg(feature = "chain-binding")]
+        {
+            ctx.extensions.outbound = caller_scope;
+        }
         self.body_done_indices = ctx.body_done_indices;
         self.executed_branch_filters = ctx.executed_branch_filters;
         self.executed_filter_indices = ctx.executed_filter_indices;

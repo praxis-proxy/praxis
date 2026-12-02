@@ -83,7 +83,12 @@ pub(crate) enum ResponseOrigin {
 
 /// Transport failure classification used to synthesize a gateway response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TransportFailure {
+#[cfg_attr(
+    not(feature = "chain-binding"),
+    expect(unreachable_pub, reason = "the chain-binding API exposes this classification")
+)]
+#[non_exhaustive]
+pub enum TransportFailure {
     /// Admission control timed out before dispatch.
     AdmissionTimeout,
     /// The circuit breaker was open.
@@ -416,18 +421,102 @@ impl StagedUpstreamFallback {
 /// Staging a `StagedCluster` together with a [`StagedUpstream`] or
 /// [`StagedUpstreamFallback`] fails the callout.
 ///
+/// [`with_endpoint`](Self::with_endpoint) pins the callout to one endpoint
+/// of the cluster, for state that lives only on the endpoint that created it
+/// (for example a backend session). Stage a [`DialedEndpoint`] to learn which
+/// endpoint a callout reached.
+///
 /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
 /// [`HttpFilterContext::cluster`]: crate::HttpFilterContext
 /// [`HttpFilterContext::upstream`]: crate::HttpFilterContext
 #[cfg(feature = "chain-binding")]
 #[derive(Clone, Debug)]
-pub struct StagedCluster(pub(crate) crate::ClusterRef);
+pub struct StagedCluster {
+    /// The staged cluster.
+    pub(crate) cluster: crate::ClusterRef,
+
+    /// The endpoint the callout is pinned to, if any.
+    pub(crate) endpoint: Option<Arc<str>>,
+}
 
 #[cfg(feature = "chain-binding")]
 impl StagedCluster {
     /// Stage `cluster` as the callout's destination.
     #[must_use]
     pub fn new(cluster: &crate::ClusterRef) -> Self {
-        Self(cluster.clone())
+        Self {
+            cluster: cluster.clone(),
+            endpoint: None,
+        }
+    }
+
+    /// Pin the callout to `endpoint`, an address from the cluster's
+    /// `endpoints` (as [`DialedEndpoint::get`] reports it).
+    ///
+    /// The executor dials `endpoint` instead of picking with the cluster's
+    /// `load_balancer_strategy`, even when health marks it down, and retries
+    /// under the cluster's `retry_policy` redial it instead of selecting
+    /// another endpoint. The callout fails when `endpoint` is not one of the
+    /// cluster's endpoints, for example after a config reload removed it.
+    /// `max_connections` admission, passive health, and the cluster's TLS,
+    /// authority, and connection options still apply. Like a
+    /// `load_balancer` session-affinity pin, the pick is not counted by
+    /// strategies that track in-flight load.
+    #[must_use]
+    pub fn with_endpoint(mut self, endpoint: impl Into<Arc<str>>) -> Self {
+        self.endpoint = Some(endpoint.into());
+        self
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Dialed Endpoint
+// -----------------------------------------------------------------------------
+
+/// Reports which endpoint a callout dialed.
+///
+/// Stage a clone in the callout's extensions and keep the original; after
+/// the executor returns, [`get`](Self::get) holds the endpoint address the
+/// last transport attempt dialed, whether or not its connection succeeded,
+/// or `None` when no attempt got as far as dialing (for example a refused
+/// private address or a failed lookup). The executor clears it when the
+/// callout starts, so a handle reused by a later callout never reports an
+/// earlier one. Concurrent callouts need a handle each:
+///
+/// ```ignore
+/// let dialed = DialedEndpoint::default();
+/// extensions.insert(StagedCluster::new(&cluster));
+/// extensions.insert(dialed.clone());
+/// executor.run(&outbound, &request, extensions, deadline).await?;
+/// let endpoint = dialed.get(); // Option<Arc<str>>
+/// ```
+///
+/// For a [`StagedCluster`] callout the address is the cluster endpoint as
+/// configured, ready for [`StagedCluster::with_endpoint`]. For other
+/// callouts it is the address of the selected upstream; with a
+/// [`StagedUpstreamFallback`] set, it is the fallback address the attempt
+/// dialed last, the one that took the connection when any did. The executor
+/// takes it out of the extensions before the outbound chain runs, so chain
+/// filters cannot read or replace it.
+#[cfg(feature = "chain-binding")]
+#[derive(Clone, Debug, Default)]
+pub struct DialedEndpoint(Arc<parking_lot::Mutex<Option<Arc<str>>>>);
+
+#[cfg(feature = "chain-binding")]
+impl DialedEndpoint {
+    /// Forget any endpoint an earlier callout recorded.
+    pub(crate) fn clear(&self) {
+        *self.0.lock() = None;
+    }
+
+    /// The endpoint the last attempt dialed, if any.
+    #[must_use]
+    pub fn get(&self) -> Option<Arc<str>> {
+        self.0.lock().clone()
+    }
+
+    /// Record `endpoint` as dialed.
+    pub(crate) fn set(&self, endpoint: Arc<str>) {
+        *self.0.lock() = Some(endpoint);
     }
 }
