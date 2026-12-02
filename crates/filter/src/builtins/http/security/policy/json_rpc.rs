@@ -59,6 +59,10 @@ impl ParsedEnvelope {
     }
 
     /// Identify a JSON-RPC error without treating arbitrary objects as errors.
+    ///
+    /// A response carries exactly one of `result` or `error`, so an envelope
+    /// that also has a `result` is not an error: treating it as one would let
+    /// that result skip inspection.
     pub(super) fn is_json_rpc_error(&self) -> bool {
         let Some(object) = self.0.as_object() else {
             return false;
@@ -67,6 +71,7 @@ impl ParsedEnvelope {
         let id = object
             .get("id")
             .is_some_and(|id| id.is_null() || id.is_string() || id.is_number());
+        let no_result = !object.contains_key("result");
         let error = object.get("error").and_then(serde_json::Value::as_object);
         let code = error
             .and_then(|error| error.get("code"))
@@ -74,7 +79,7 @@ impl ParsedEnvelope {
         let message = error
             .and_then(|error| error.get("message"))
             .is_some_and(serde_json::Value::is_string);
-        version && id && code.is_some_and(|code| code.is_i64() || code.is_u64()) && message
+        version && id && no_result && code.is_some_and(|code| code.is_i64() || code.is_u64()) && message
     }
 
     /// Consume the envelope, yielding the parsed DOM for rewriting.
@@ -328,13 +333,21 @@ pub(super) fn build_response_content_for_method(
 /// Every entry gets a part, a `blob`-only entry included (with no `content`),
 /// so part `i` always corresponds to entry `i` on write-back.
 ///
-/// Known gap: PPE projects only the first `Resource` part of a message, so
-/// entries after the first are not inspected until PPE issue 76 projects every
+/// Limitation: PPE projects only the first `Resource` part of a message, so
+/// entries after the first would reach the client uninspected. A response with
+/// more than one entry is therefore uninspectable: this returns no parts and
+/// the caller fails it closed. This lifts once PPE issue 76 projects every
 /// part. No text is joined across entries.
+///
+/// An entry that is not [inspectable](is_inspectable_resource_entry) also
+/// returns no parts, so a malformed entry cannot pass through uninspected.
 fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlation_id: &str) -> Vec<ContentPart> {
     let Some(entries) = result.get("contents").and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
+    if entries.len() > 1 || !entries.iter().all(is_inspectable_resource_entry) {
+        return Vec::new();
+    }
     // A valid read with no entries still yields a part, carrying no content,
     // so it is not mistaken for an uninspectable response and failed closed.
     if entries.is_empty() {
@@ -362,19 +375,46 @@ fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlat
         .collect()
 }
 
+/// Whether a `resources/read` entry has a shape policy can inspect: an object
+/// with a string `uri`, exactly one of a string `text` or `blob`, and a string
+/// `mimeType` when present. Any other entry would reach the client without its
+/// text being inspected, so the response is failed closed instead.
+fn is_inspectable_resource_entry(entry: &serde_json::Value) -> bool {
+    let Some(object) = entry.as_object() else {
+        return false;
+    };
+    let one_body = match (object.get("text"), object.get("blob")) {
+        (Some(body), None) | (None, Some(body)) => body.is_string(),
+        (Some(_), Some(_)) | (None, None) => false,
+    };
+    let uri = object.get("uri").is_some_and(serde_json::Value::is_string);
+    let mime_type = object.get("mimeType").is_none_or(serde_json::Value::is_string);
+    uri && one_body && mime_type
+}
+
 /// `prompts/get` response → one `ContentPart::PromptResult`.
 ///
 /// `content` is the first message's text, which is what PPE inspects today.
-/// `messages` carries every message, in order, for PPE issue 76, which
-/// projects them. No text is joined across messages.
+/// No text is joined across messages.
 ///
-/// Known gap: until issue 76, messages after the first are not inspected.
+/// Limitation: PPE inspects only the first message, so messages after the
+/// first would reach the client uninspected. A response with more than one
+/// message is therefore uninspectable: this returns no parts and the caller
+/// fails it closed. This lifts once PPE issue 76 projects every message.
+///
+/// A message that is not [inspectable](is_inspectable_prompt_message), or a
+/// non-string `description`, also returns no parts, so a malformed or
+/// non-text message cannot pass through uninspected.
 fn build_prompt_result(result: &serde_json::Value, entity_name: &str, correlation_id: &str) -> Vec<ContentPart> {
     // A valid prompt with no messages still yields a part (no `content`), so
     // it is not mistaken for an uninspectable response and failed closed.
     let Some(messages) = result.get("messages").and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
+    let description = result.get("description").is_none_or(serde_json::Value::is_string);
+    if messages.len() > 1 || !description || !messages.iter().all(is_inspectable_prompt_message) {
+        return Vec::new();
+    }
 
     vec![ContentPart::PromptResult {
         content: PromptResult {
@@ -387,6 +427,18 @@ fn build_prompt_result(result: &serde_json::Value, entity_name: &str, correlatio
             error_message: None,
         },
     }]
+}
+
+/// Whether a `prompts/get` message has a shape policy can inspect: an object
+/// with role `user` or `assistant` and one `text` content block with a string
+/// `text`. Other blocks (image, audio, embedded resource, a list of blocks)
+/// are not inspected yet, so a message carrying one fails the response closed.
+fn is_inspectable_prompt_message(message: &serde_json::Value) -> bool {
+    let role = matches!(string_field(message, "role"), Some("user" | "assistant"));
+    let text = message.get("content").is_some_and(|content| {
+        string_field(content, "type") == Some("text") && string_field(content, "text").is_some()
+    });
+    message.is_object() && role && text
 }
 
 /// A JSON object's string field, if present.
@@ -407,16 +459,14 @@ fn prompt_message(message: &serde_json::Value) -> Message {
     Message::with_content(role, content)
 }
 
-/// The text of an MCP prompt message: its `content` block when that is a
-/// text block, or the first text block when `content` is an array.
+/// The text of an MCP prompt message's `content` block, when that block is
+/// `text`. MCP gives a message exactly one block; anything else is rejected
+/// before this runs (see [`is_inspectable_prompt_message`]).
 fn message_text(message: &serde_json::Value) -> Option<&str> {
-    let content = message.get("content")?;
-    let is_text = |block: &&serde_json::Value| string_field(block, "type") == Some("text");
-    let block = match content.as_array() {
-        Some(blocks) => blocks.iter().find(is_text)?,
-        None => Some(content).filter(is_text)?,
-    };
-    string_field(block, "text")
+    message
+        .get("content")
+        .filter(|content| string_field(content, "type") == Some("text"))
+        .and_then(|content| string_field(content, "text"))
 }
 
 // -----------------------------------------------------------------------------
@@ -485,15 +535,26 @@ fn rewrite_tool_result(result_obj: &mut serde_json::Map<String, serde_json::Valu
 /// Part `i` is written into `result.contents[i]` (see
 /// [`build_resource_result`]), so the response keeps its entries and their
 /// order. Only `text` and `mimeType` change; `uri` and `blob` stay as sent.
+///
+/// A plugin may drop, add or reorder parts. Pairing by position is safe only
+/// when there is one vetted part per entry, each carrying its entry's URI, so
+/// anything else returns `None` and the caller denies the response.
 fn rewrite_resource_result(
     result_obj: &mut serde_json::Map<String, serde_json::Value>,
     message: &Message,
 ) -> Option<()> {
-    let resources = message.content.iter().filter_map(|part| match part {
-        ContentPart::Resource { content } => Some(content),
-        _ => None,
-    });
+    let resources: Vec<&Resource> = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Resource { content } => Some(content),
+            _ => None,
+        })
+        .collect();
     let entries = result_obj.get_mut("contents")?.as_array_mut()?;
+    if resources.len() != entries.len() {
+        return None;
+    }
     for (entry, resource) in entries.iter_mut().zip(resources) {
         // Non-object entries (e.g. null) carry no text to leak and produced
         // an empty Resource part, so skipping them is safe.  Aborting via `?`
@@ -501,9 +562,15 @@ fn rewrite_resource_result(
         let Some(entry) = entry.as_object_mut() else {
             continue;
         };
-        if let Some(mime_type) = &resource.mime_type {
-            entry.insert("mimeType".to_owned(), mime_type.clone().into());
+        let uri = entry.get("uri").and_then(serde_json::Value::as_str);
+        if uri.is_some_and(|uri| uri != resource.uri) {
+            return None;
         }
+        // Policy removing the MIME type removes the field, never keeps the original.
+        match &resource.mime_type {
+            Some(mime_type) => entry.insert("mimeType".to_owned(), mime_type.clone().into()),
+            None => entry.remove("mimeType"),
+        };
         // Policy removing the text sends empty text, never the original.
         if resource.content.is_some() || entry.contains_key("text") {
             let text = resource.content.clone().unwrap_or_default();
@@ -515,11 +582,17 @@ fn rewrite_resource_result(
 
 /// Rewrite a `prompts/get` result from the vetted `PromptResult`.
 ///
-/// The response keeps its messages, roles and order. The first message's text
-/// comes from `PromptResult.content`, which is what policy inspects today;
-/// later messages' text comes from `PromptResult.messages` (see
-/// [`build_prompt_result`]). Removed text is sent as empty text, never the
+/// The response keeps its message and role. The message's text comes from
+/// `PromptResult.content`, the copy policy inspects and the PPE host guide
+/// makes authoritative. Removed text is sent as empty text, never the
 /// original. `result.description` follows the vetted value.
+///
+/// The text also sits in `PromptResult.messages[0]`, which PPE never edits.
+/// A host plugin that changed that copy to something other than `content`
+/// made an edit that cannot be honoured, so this returns `None` and the
+/// caller denies the response. A prompt with more than one message is
+/// rejected before policy runs (see [`build_prompt_result`]), and is refused
+/// here too rather than sending later messages unvetted.
 fn rewrite_prompt_result(result_obj: &mut serde_json::Map<String, serde_json::Value>, message: &Message) -> Option<()> {
     let prompt = message.content.iter().find_map(|part| match part {
         ContentPart::PromptResult { content } => Some(content),
@@ -527,14 +600,16 @@ fn rewrite_prompt_result(result_obj: &mut serde_json::Map<String, serde_json::Va
     })?;
 
     let messages = result_obj.get_mut("messages")?.as_array_mut()?;
-    for (index, original) in messages.iter_mut().enumerate() {
-        let vetted = match index {
-            0 => Some(prompt.content.as_deref().unwrap_or_default()),
-            _ => Some(prompt.messages.get(index).and_then(first_text_part).unwrap_or_default()),
-        };
-        if let Some(text) = vetted {
-            set_message_text(original, text);
+    if messages.len() > 1 {
+        return None;
+    }
+    if let Some(first) = messages.first_mut() {
+        let content = prompt.content.as_deref().unwrap_or_default();
+        let nested = prompt.messages.first().and_then(first_text_part).unwrap_or_default();
+        if nested != message_text(first).unwrap_or_default() && nested != content {
+            return None;
         }
+        set_message_text(first, content);
     }
     match &prompt.description {
         Some(description) => result_obj.insert("description".to_owned(), description.clone().into()),
@@ -551,17 +626,12 @@ fn first_text_part(message: &Message) -> Option<&str> {
     })
 }
 
-/// Set the text of an MCP prompt message: the text block [`message_text`]
+/// Set the text of an MCP prompt message: the `text` block [`message_text`]
 /// reads. A message with no text block is left unchanged.
 fn set_message_text(message: &mut serde_json::Value, text: &str) {
-    let Some(content) = message.get_mut("content") else {
-        return;
-    };
-    let is_text = |block: &&mut serde_json::Value| string_field(block, "type") == Some("text");
-    let block = match content.as_array_mut() {
-        Some(blocks) => blocks.iter_mut().find(is_text),
-        None => Some(content).filter(is_text),
-    };
+    let block = message
+        .get_mut("content")
+        .filter(|content| string_field(content, "type") == Some("text"));
     if let Some(serde_json::Value::Object(block)) = block {
         block.insert("text".to_owned(), text.to_owned().into());
     }

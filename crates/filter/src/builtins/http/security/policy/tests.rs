@@ -3061,6 +3061,23 @@ fn json_rpc_id_value_preserves_json_type() {
 }
 
 #[test]
+fn json_rpc_error_requires_result_to_be_absent() {
+    use super::json_rpc::ParsedEnvelope;
+    let error = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"oops"}}"#);
+    let both = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"secret":"SSN 123-45-6789"},"error":{"code":-32000,"message":"oops"}}"#,
+    );
+    assert!(
+        ParsedEnvelope::parse(&error).is_json_rpc_error(),
+        "an error-only envelope is an error"
+    );
+    assert!(
+        !ParsedEnvelope::parse(&both).is_json_rpc_error(),
+        "an envelope with both result and error is not an error, so its result is not exempt from inspection",
+    );
+}
+
+#[test]
 fn build_content_for_method_tools_call() {
     use ppe::praxis_policy_core::cmf::ContentPart;
 
@@ -3296,30 +3313,39 @@ fn resource_parts(parts: &[ppe::praxis_policy_core::cmf::ContentPart]) -> Vec<&p
 }
 
 #[test]
-fn build_resource_result_makes_one_part_per_entry_without_joining() {
+fn build_resource_result_rejects_more_than_one_entry() {
     use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
 
     let body = bytes::Bytes::from_static(
         br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[
-             {"uri":"hr://a","mimeType":"application/json","text":"SSN 123-45-6789"},
-             {"uri":"hr://b","mimeType":"image/png","blob":"QUJD"}]}}"#,
+             {"uri":"hr://a","mimeType":"application/json","text":"hello"},
+             {"uri":"hr://b","mimeType":"application/json","text":"SSN 123-45-6789"}]}}"#,
     );
     let parts = build_response_content_for_method("resources/read", "hr://a", "corr-1", &ParsedEnvelope::parse(&body));
+    assert!(
+        parts.is_empty(),
+        "PPE inspects only the first entry, so a multi-entry read yields no parts and fails closed; got {parts:?}"
+    );
+}
+
+#[test]
+fn build_resource_result_keeps_a_single_blob_entry_as_one_part() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[
+             {"uri":"hr://b","mimeType":"image/png","blob":"QUJD"}]}}"#,
+    );
+    let parts = build_response_content_for_method("resources/read", "hr://b", "corr-1", &ParsedEnvelope::parse(&body));
     let resources = resource_parts(&parts);
     assert_eq!(
         resources.len(),
-        2,
-        "one part per entry, blob entries included; got {parts:?}"
+        1,
+        "a blob-only entry still yields a part; got {parts:?}"
     );
-    assert_eq!(resources[0].uri, "hr://a");
-    assert_eq!(resources[0].mime_type.as_deref(), Some("application/json"));
-    assert_eq!(
-        resources[0].content.as_deref(),
-        Some("SSN 123-45-6789"),
-        "entry text is not joined with other entries"
-    );
-    assert_eq!(resources[1].uri, "hr://b");
-    assert_eq!(resources[1].content, None, "a blob entry carries no text");
+    assert_eq!(resources[0].uri, "hr://b");
+    assert_eq!(resources[0].mime_type.as_deref(), Some("image/png"));
+    assert_eq!(resources[0].content, None, "a blob entry carries no text");
 }
 
 #[test]
@@ -3340,42 +3366,133 @@ fn build_resource_result_keeps_an_empty_read_inspectable() {
     );
 }
 
-/// `prompts/get` result with a text message and a mixed image/text message.
-const PROMPT_RESULT_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"description":"a report","messages":[
-     {"role":"user","content":{"type":"text","text":"first SSN 123-45-6789"}},
-     {"role":"assistant","content":[{"type":"image","data":"QUJD","mimeType":"image/png"},
-                                    {"type":"text","text":"second"}]}]}}"#;
-
 #[test]
-fn build_prompt_result_reads_the_first_message_and_carries_every_message() {
+fn build_prompt_result_reads_a_single_message() {
     use ppe::praxis_policy_core::cmf::{ContentPart, Role};
 
     use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
 
-    let body = bytes::Bytes::from_static(PROMPT_RESULT_BODY);
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"description":"a report","messages":[
+             {"role":"user","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#,
+    );
     let parts = build_response_content_for_method("prompts/get", "summarize", "corr-1", &ParsedEnvelope::parse(&body));
     let [ContentPart::PromptResult { content: prompt }] = parts.as_slice() else {
         panic!("expected one PromptResult; got {parts:?}");
     };
     assert_eq!(prompt.prompt_name, "summarize");
     assert_eq!(prompt.description.as_deref(), Some("a report"));
-    assert_eq!(
-        prompt.content.as_deref(),
-        Some("first SSN 123-45-6789"),
-        "`content` is the first message's text only, never joined"
-    );
-    assert_eq!(
-        prompt.messages.len(),
-        2,
-        "every message is carried for per-message projection"
-    );
+    assert_eq!(prompt.content.as_deref(), Some("SSN 123-45-6789"));
+    assert_eq!(prompt.messages.len(), 1);
     assert_eq!(prompt.messages[0].role, Role::User);
-    assert_eq!(prompt.messages[1].role, Role::Assistant);
-    assert!(
-        matches!(prompt.messages[1].content.as_slice(), [ContentPart::Text { text }] if text == "second"),
-        "an array `content` contributes its first text block; got {:?}",
-        prompt.messages[1].content,
+}
+
+#[test]
+fn build_prompt_result_rejects_more_than_one_message() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"messages":[
+             {"role":"user","content":{"type":"text","text":"hello"}},
+             {"role":"assistant","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#,
     );
+    let parts = build_response_content_for_method("prompts/get", "summarize", "corr-1", &ParsedEnvelope::parse(&body));
+    assert!(
+        parts.is_empty(),
+        "PPE inspects only the first message, so a multi-message prompt yields no parts and fails closed; got {parts:?}"
+    );
+}
+
+/// `resources/read` `contents` arrays whose only entry is not inspectable.
+const MALFORMED_RESOURCE_CONTENTS: [(&str, &str); 8] = [
+    ("a bare string", r#"["SSN 123-45-6789"]"#),
+    ("null", "[null]"),
+    ("a missing uri", r#"[{"text":"SSN 123-45-6789"}]"#),
+    ("a non-string uri", r#"[{"uri":7,"text":"SSN 123-45-6789"}]"#),
+    ("neither text nor blob", r#"[{"uri":"hr://a"}]"#),
+    (
+        "both text and blob",
+        r#"[{"uri":"hr://a","text":"SSN 123-45-6789","blob":"QUJD"}]"#,
+    ),
+    (
+        "a non-string text",
+        r#"[{"uri":"hr://a","text":{"ssn":"123-45-6789"}}]"#,
+    ),
+    (
+        "a non-string mimeType",
+        r#"[{"uri":"hr://a","mimeType":1,"text":"hello"}]"#,
+    ),
+];
+
+#[test]
+fn build_resource_result_rejects_malformed_entries() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    for (case, contents) in MALFORMED_RESOURCE_CONTENTS {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"contents":{contents}}}}}"#);
+        let envelope = ParsedEnvelope::parse(&bytes::Bytes::from(body));
+        let parts = build_response_content_for_method("resources/read", "hr://a", "corr-1", &envelope);
+        assert!(
+            parts.is_empty(),
+            "an entry with {case} must yield no parts and fail closed; got {parts:?}"
+        );
+    }
+}
+
+/// `prompts/get` results whose only message (or description) is not inspectable.
+const MALFORMED_PROMPT_RESULTS: [(&str, &str); 10] = [
+    ("a bare string message", r#"{"messages":["SSN 123-45-6789"]}"#),
+    (
+        "an unknown role",
+        r#"{"messages":[{"role":"system","content":{"type":"text","text":"SSN 123-45-6789"}}]}"#,
+    ),
+    (
+        "a missing role",
+        r#"{"messages":[{"content":{"type":"text","text":"SSN 123-45-6789"}}]}"#,
+    ),
+    (
+        "string content",
+        r#"{"messages":[{"role":"user","content":"SSN 123-45-6789"}]}"#,
+    ),
+    (
+        "a list of blocks",
+        r#"{"messages":[{"role":"user","content":[{"type":"text","text":"SSN 123-45-6789"}]}]}"#,
+    ),
+    (
+        "an image block",
+        r#"{"messages":[{"role":"user","content":{"type":"image","data":"QUJD","mimeType":"image/png"}}]}"#,
+    ),
+    (
+        "an audio block",
+        r#"{"messages":[{"role":"user","content":{"type":"audio","data":"QUJD","mimeType":"audio/wav"}}]}"#,
+    ),
+    (
+        "an embedded resource",
+        r#"{"messages":[{"role":"user","content":{"type":"resource","resource":{"uri":"hr://a","text":"SSN 123-45-6789"}}}]}"#,
+    ),
+    (
+        "a non-string text",
+        r#"{"messages":[{"role":"user","content":{"type":"text","text":{"ssn":"123-45-6789"}}}]}"#,
+    ),
+    (
+        "a non-string description",
+        r#"{"description":{"ssn":"123-45-6789"},"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]}"#,
+    ),
+];
+
+#[test]
+fn build_prompt_result_rejects_malformed_or_non_text_messages() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    for (case, result) in MALFORMED_PROMPT_RESULTS {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+        let envelope = ParsedEnvelope::parse(&bytes::Bytes::from(body));
+        let parts = build_response_content_for_method("prompts/get", "summarize", "corr-1", &envelope);
+        assert!(
+            parts.is_empty(),
+            "a prompt with {case} must yield no parts and fail closed; got {parts:?}"
+        );
+    }
 }
 
 /// `resources/read` result with a text entry, a blob entry, and an entry policy empties.
@@ -3394,6 +3511,40 @@ fn resource_part(uri: &str, content: Option<&str>) -> ppe::praxis_policy_core::c
             content: content.map(str::to_owned),
             ..Resource::default()
         },
+    }
+}
+
+#[test]
+fn reserialize_resource_follows_the_vetted_mime_type() {
+    use ppe::praxis_policy_core::cmf::{ContentPart, Message, Resource, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"hr://a","mimeType":"text/plain","text":"hello"}]}}"#,
+    );
+    for (case, vetted, expected) in [
+        ("an omitted MIME type", None, None),
+        ("a changed MIME type", Some("text/markdown"), Some("text/markdown")),
+    ] {
+        let part = ContentPart::Resource {
+            content: Resource {
+                uri: "hr://a".to_owned(),
+                mime_type: vetted.map(str::to_owned),
+                content: Some("hello".to_owned()),
+                ..Resource::default()
+            },
+        };
+        let message = Message::with_content(Role::Assistant, vec![part]);
+        let out = reserialize_json_rpc_response_body(parse_dom(&body), "resources/read", &message).expect("Some");
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+        assert_eq!(
+            parsed["result"]["contents"][0]
+                .get("mimeType")
+                .and_then(serde_json::Value::as_str),
+            expected,
+            "{case} must be sent as policy left it; got {parsed}",
+        );
     }
 }
 
@@ -3455,10 +3606,43 @@ fn reserialize_resource_skips_malformed_entry_without_discarding_rewrites() {
     );
 }
 
-/// `prompts/get` result with two text messages, the first carrying an SSN.
+#[test]
+fn reserialize_resource_refuses_parts_that_do_not_map_to_entries() {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"hr://a","text":"SSN 123-45-6789"}]}}"#,
+    );
+    for (case, parts) in [
+        ("a removed part", vec![]),
+        (
+            "an added part",
+            vec![
+                resource_part("hr://a", Some("[REDACTED]")),
+                resource_part("hr://b", Some("extra")),
+            ],
+        ),
+        (
+            "a part with another URI",
+            vec![resource_part("hr://b", Some("[REDACTED]"))],
+        ),
+    ] {
+        let message = Message::with_content(Role::Assistant, parts);
+        assert!(
+            reserialize_json_rpc_response_body(parse_dom(&body), "resources/read", &message).is_none(),
+            "{case} must not be paired with an entry by position",
+        );
+    }
+}
+
+/// `prompts/get` result with one text message carrying an SSN.
 const PROMPT_REWRITE_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"description":"old","messages":[
-     {"role":"user","content":{"type":"text","text":"first SSN 123-45-6789"}},
-     {"role":"assistant","content":{"type":"text","text":"second"}}]}}"#;
+     {"role":"user","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#;
+
+/// The original text of the message in [`PROMPT_REWRITE_BODY`].
+const PROMPT_ORIGINAL_TEXT: &str = "SSN 123-45-6789";
 
 /// A successful `summarize` prompt result part with the given vetted fields.
 fn prompt_result_part(
@@ -3481,73 +3665,78 @@ fn prompt_result_part(
     }
 }
 
-#[test]
-fn reserialize_prompt_writes_each_message_back_keeping_roles() {
+/// Write back a vetted `content` and `messages[0]` text over [`PROMPT_REWRITE_BODY`].
+fn rewrite_prompt(content: &str, nested: &str) -> Option<bytes::Bytes> {
     use ppe::praxis_policy_core::cmf::{Message, Role};
 
     use super::json_rpc::reserialize_json_rpc_response_body;
 
     let original = bytes::Bytes::from_static(PROMPT_REWRITE_BODY);
-    let message = Message::with_content(
-        Role::Assistant,
-        vec![prompt_result_part(
-            "new",
-            vec![
-                Message::text(Role::User, "ignored: message one comes from `content`"),
-                Message::text(Role::Assistant, "second, vetted"),
-            ],
-            "[REDACTED]",
-        )],
-    );
-    let out = reserialize_json_rpc_response_body(parse_dom(&original), "prompts/get", &message).expect("Some");
-    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
-    let messages = parsed["result"]["messages"].as_array().expect("messages array");
-    assert_eq!(messages.len(), 2, "the response keeps its messages; got {messages:?}");
-    assert_eq!(messages[0]["role"], "user");
-    assert_eq!(
-        messages[0]["content"]["text"], "[REDACTED]",
-        "message one comes from `content`"
-    );
-    assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[1]["content"]["text"], "second, vetted");
-    assert_eq!(parsed["result"]["description"], "new");
-    assert!(!String::from_utf8_lossy(&out).contains("123-45-6789"));
+    let part = prompt_result_part("new", vec![Message::text(Role::User, nested)], content);
+    let message = Message::with_content(Role::Assistant, vec![part]);
+    reserialize_json_rpc_response_body(parse_dom(&original), "prompts/get", &message)
 }
 
-/// A later message whose vetted text is gone is sent empty, never with the
-/// original text policy removed.
 #[test]
-fn reserialize_prompt_empties_a_later_message_with_no_vetted_text() {
+fn reserialize_prompt_writes_the_authoritative_content_keeping_the_role() {
+    for (case, content, nested) in [
+        ("only `content` changed", "[REDACTED]", PROMPT_ORIGINAL_TEXT),
+        ("both copies changed the same way", "[REDACTED]", "[REDACTED]"),
+    ] {
+        let out = rewrite_prompt(content, nested).unwrap_or_else(|| panic!("{case}: the edit must be written back"));
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+        let messages = parsed["result"]["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 1, "{case}: the response keeps its message");
+        assert_eq!(messages[0]["role"], "user", "{case}: the role is kept");
+        assert_eq!(
+            messages[0]["content"]["text"], "[REDACTED]",
+            "{case}: the text comes from `content`"
+        );
+        assert_eq!(parsed["result"]["description"], "new", "{case}");
+        assert!(
+            !String::from_utf8_lossy(&out).contains("123-45-6789"),
+            "{case}: the SSN must not reach the client"
+        );
+    }
+}
+
+#[test]
+fn reserialize_prompt_keeps_an_unedited_message() {
+    let out = rewrite_prompt(PROMPT_ORIGINAL_TEXT, PROMPT_ORIGINAL_TEXT).expect("an unedited prompt is written back");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    assert_eq!(parsed["result"]["messages"][0]["content"]["text"], PROMPT_ORIGINAL_TEXT);
+}
+
+#[test]
+fn reserialize_prompt_refuses_a_conflicting_messages_edit() {
+    for (case, content, nested) in [
+        ("only `messages[0]` changed", PROMPT_ORIGINAL_TEXT, "[REDACTED]"),
+        ("the two copies changed differently", "[REDACTED]", "[MASKED]"),
+    ] {
+        assert!(
+            rewrite_prompt(content, nested).is_none(),
+            "{case}: an edit to `messages[0]` that conflicts with `content` must be refused so the response is denied",
+        );
+    }
+}
+
+#[test]
+fn reserialize_prompt_refuses_more_than_one_message() {
     use ppe::praxis_policy_core::cmf::{Message, Role};
 
     use super::json_rpc::reserialize_json_rpc_response_body;
 
-    const BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"messages":[
-         {"role":"user","content":{"type":"text","text":"first"}},
-         {"role":"assistant","content":{"type":"text","text":"second SSN 123-45-6789"}}]}}"#;
-
-    // Case 1: the vetted list is shorter than the response.
-    // Case 2: the vetted message exists but has no Text part.
-    let shorter = vec![Message::text(Role::User, "ignored")];
-    let no_text = vec![
-        Message::text(Role::User, "ignored"),
-        Message::with_content(Role::Assistant, vec![]),
-    ];
-
-    for (case, vetted) in [("shorter list", shorter), ("no text part", no_text)] {
-        let original = bytes::Bytes::from_static(BODY);
-        let message = Message::with_content(Role::Assistant, vec![prompt_result_part("new", vetted, "first")]);
-        let out = reserialize_json_rpc_response_body(parse_dom(&original), "prompts/get", &message).expect("Some");
-        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
-        assert_eq!(
-            parsed["result"]["messages"][1]["content"]["text"], "",
-            "{case}: a later message with no vetted text is sent empty"
-        );
-        assert!(
-            !String::from_utf8_lossy(&out).contains("123-45-6789"),
-            "{case}: the removed SSN must not reach the client"
-        );
-    }
+    let original = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"messages":[
+             {"role":"user","content":{"type":"text","text":"first"}},
+             {"role":"assistant","content":{"type":"text","text":"second SSN 123-45-6789"}}]}}"#,
+    );
+    let part = prompt_result_part("new", vec![Message::text(Role::User, "first")], "first");
+    let message = Message::with_content(Role::Assistant, vec![part]);
+    assert!(
+        reserialize_json_rpc_response_body(parse_dom(&original), "prompts/get", &message).is_none(),
+        "later messages are never vetted, so a multi-message prompt must not be written back",
+    );
 }
 
 /// Routes that redact PII from a `summarize` prompt result and a CSV resource.
@@ -4290,6 +4479,48 @@ impl PluginFactory for InferencePayloadMutatorFactory {
         Ok(PluginInstance {
             plugin,
             handlers: vec![("cmf.llm_input", Arc::clone(&adapter)), ("cmf.llm_output", adapter)],
+        })
+    }
+}
+
+/// Host plugin that accepts a mutation dropping every content part, as a
+/// plugin removing a resource or a prompt result would.
+struct ContentDropper {
+    cfg: PluginConfig,
+}
+
+impl Plugin for ContentDropper {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CmfHook> for ContentDropper {
+    async fn handle(
+        &self,
+        payload: &MessagePayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let mut updated = payload.clone();
+        updated.message.content.clear();
+        PluginResult::modify_payload(updated)
+    }
+}
+
+/// Factory serving [`ContentDropper`] on the prompt and resource post hooks.
+struct ContentDropperFactory;
+
+impl PluginFactory for ContentDropperFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(ContentDropper { cfg: config.clone() });
+        let adapter: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![
+                ("cmf.prompt_post_invoke", Arc::clone(&adapter)),
+                ("cmf.resource_post_fetch", adapter),
+            ],
         })
     }
 }
@@ -8828,6 +9059,10 @@ struct EntityCase {
     request: &'static [u8],
     /// The violation the route's post-phase deny emits.
     violation: &'static str,
+    /// A response whose secret sits only in its second entry or message.
+    two_entries: &'static str,
+    /// A response whose only entry or message is not in an inspectable shape.
+    malformed_entry: &'static str,
 }
 
 /// The post-only prompt and resource routes the fail-closed tests run against.
@@ -8839,6 +9074,8 @@ const ENTITY_CASES: [EntityCase; 2] = [
         name: "summarize",
         request: PROMPT_REQUEST,
         violation: "prompt_withheld",
+        two_entries: r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":{"type":"text","text":"hello"}},{"role":"user","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#,
+        malformed_entry: r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":"SSN 123-45-6789"}]}}"#,
     },
     EntityCase {
         entity: "resource",
@@ -8847,25 +9084,47 @@ const ENTITY_CASES: [EntityCase; 2] = [
         name: "file:///data.csv",
         request: RESOURCE_REQUEST,
         violation: "resource_withheld",
+        two_entries: r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","text":"hello"},{"uri":"file:///data.csv","text":"SSN 123-45-6789"}]}}"#,
+        malformed_entry: r#"{"jsonrpc":"2.0","id":1,"result":{"contents":["SSN 123-45-6789"]}}"#,
     },
 ];
 
+/// Responses for `case` that cannot be inspected, each with the error it must raise.
+fn uninspectable_shapes(case: &EntityCase) -> [(&'static str, &'static str, &'static str); 5] {
+    let malformed = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"text":"SSN 123-45-6789"#;
+    [
+        (
+            "malformed JSON",
+            malformed,
+            "malformed JSON-RPC response cannot be inspected",
+        ),
+        (
+            "a tool-shaped result",
+            ROOMY_MCP_RESPONSE,
+            "response has no inspectable result",
+        ),
+        (
+            "a secret only in its second entry",
+            case.two_entries,
+            "response has no inspectable result",
+        ),
+        (
+            "a malformed entry",
+            case.malformed_entry,
+            "response has no inspectable result",
+        ),
+        (
+            "a result alongside a valid error",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"secret":"SSN 123-45-6789"},"error":{"code":-32000,"message":"oops"}}"#,
+            "response has no inspectable result",
+        ),
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn uninspectable_prompt_and_resource_responses_fail_closed() {
-    let malformed = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"text":"SSN 123-45-6789"#;
     for case in ENTITY_CASES {
-        for (shape, response, expected) in [
-            (
-                "malformed JSON",
-                malformed,
-                "malformed JSON-RPC response cannot be inspected",
-            ),
-            (
-                "a tool-shaped result",
-                ROOMY_MCP_RESPONSE,
-                "response has no inspectable result",
-            ),
-        ] {
+        for (shape, response, expected) in uninspectable_shapes(&case) {
             let (_dir, path) = (case.config)();
             let error = post_only_exchange(path, case.method, case.name, case.request, response)
                 .await
@@ -8876,6 +9135,51 @@ async fn uninspectable_prompt_and_resource_responses_fail_closed() {
                 case.entity,
             );
         }
+    }
+}
+
+/// Write a `route` whose post hook runs [`ContentDropper`].
+fn write_content_dropper_config(route: &str) -> (TempDir, String) {
+    register_policy_plugin_factory("test/content-dropper", Arc::new(|| Box::new(ContentDropperFactory)));
+    let (dir, path) = write_entity_config_with_routes(&format!(
+        "routes:\n  - {route}\n    authorization:\n      post_invocation:\n        - \"run(content-dropper)\"\n"
+    ));
+    let original = std::fs::read_to_string(&path).expect("read entity policy");
+    let declaration = "  - name: content-dropper\n    kind: test/content-dropper\n    hooks:\n      - cmf.prompt_post_invoke\n      - cmf.resource_post_fetch\n    mode: sequential\n    on_error: fail\n";
+    std::fs::write(&path, original.replace("global:\n", &format!("{declaration}global:\n")))
+        .expect("write content dropper policy");
+    (dir, path)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_prompt_or_resource_result_is_denied_not_sent_as_original() {
+    for (route, method, name, request, response) in [
+        (
+            "prompt: summarize",
+            "prompts/get",
+            "summarize",
+            PROMPT_REQUEST,
+            ROOMY_PROMPT_RESPONSE,
+        ),
+        (
+            r#"resource: "file:///data.csv""#,
+            "resources/read",
+            "file:///data.csv",
+            RESOURCE_REQUEST,
+            ROOMY_RESOURCE_RESPONSE,
+        ),
+    ] {
+        let (_dir, path) = write_content_dropper_config(route);
+        let served = post_only_round_trip(path, method, name, request, response).await;
+        let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
+        assert_eq!(
+            parsed["error"]["data"]["violation"], "gateway.response_rewrite_unmappable",
+            "a {method} result the plugin removed must be denied, not sent as the original; got {served:?}",
+        );
+        assert!(
+            parsed.get("result").is_none(),
+            "the deny envelope must not retain the upstream result",
+        );
     }
 }
 

@@ -363,10 +363,35 @@ pub(super) enum ResponseCustomState {
 /// inspection. The pipeline's `failure_mode` controls that error; valid
 /// JSON-RPC error responses continue unchanged.
 ///
-/// `result.<field>` projection is supported only for `tool:` routes;
-/// prompt and resource results are not projected into field pipelines.
-/// A `result:` field pipeline on either entity, including an inherited one,
-/// is rejected at load so its controls cannot be silently skipped.
+/// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
+/// On a `resource:` route, `result.content` (the entry's `text`) and
+/// `result.mime_type` (`mimeType`) can be changed or removed; `uri` and `blob`
+/// are never changed. On a `prompt:` route, `result.content` is the first
+/// message's text, and `result.description` is the prompt description; roles
+/// and message order are kept. Removed text is sent as empty text, never as
+/// the original. For host plugins on a `prompt:` route,
+/// `PromptResult.content` is the authoritative text of the first message; an
+/// edit to `messages[0]` that conflicts with it rejects the response.
+///
+/// A `resources/read` response with more than one `contents` entry, or a
+/// `prompts/get` response with more than one message, cannot be fully
+/// inspected today because PPE reads only the first one. Such a response
+/// produces a filter error that `failure_mode` controls: `closed` (the
+/// default) fails the response, so the client receives an error instead of
+/// its body; `open` passes the body through unfiltered. This limit lifts once
+/// PPE inspects every entry.
+///
+/// The filter also rejects a response whose entries are not in a shape it can
+/// inspect, following the MCP schema. Each `contents` entry of a
+/// `resources/read` response must be an object with a string `uri`, exactly
+/// one of a string `text` or `blob`, and, if present, a string `mimeType`.
+/// Each `prompts/get` message must be an object with role `user` or
+/// `assistant` and a single `text` content block; a non-string `description`
+/// is also rejected. Prompt messages with `image`, `audio`, `resource_link`, or
+/// embedded `resource` content are rejected for now because their content is
+/// not inspected. Like the limit above, such a response produces a filter error
+/// that `failure_mode` controls: `closed` fails it, `open` passes it through
+/// unfiltered.
 ///
 /// Policies with MCP entity routes cannot declare `authorization:` on an
 /// `http:` route. Use `global` for shared authorization; route-scoped
@@ -3375,7 +3400,7 @@ impl HttpFilter for PolicyFilter {
         {
             // Capture the id before the rewrite consumes the parsed DOM
             // (handing the DOM over avoids a second O(body) parse); only
-            // the overflow arm below still needs it.
+            // the overflow and unmappable arms below still need it.
             let request_id = parsed.id_value();
             if let Some(new_bytes) = reserialize_json_rpc_response_body(parsed.into_value(), &method, &updated.message)
             {
@@ -3412,6 +3437,27 @@ impl HttpFilter for PolicyFilter {
                     "rewriting downstream response body from mutated MessagePayload",
                 );
                 *body = Some(final_bytes);
+            } else {
+                // Policy changed the payload, but the change cannot be
+                // written back (a part was removed, added or no longer maps
+                // to its entry). Sending the original body would undo the
+                // policy's decision, so fail closed with a deny envelope.
+                tracing::warn!(
+                    target: "policy.filter",
+                    method = %method,
+                    "vetted response cannot be written back; failing closed with deny envelope",
+                );
+                let violation = PluginViolation::new(
+                    "gateway.response_rewrite_unmappable",
+                    "the vetted response could not be written back",
+                );
+                let envelope = json_rpc_error_envelope_bytes(Some(&violation), &request_id);
+                *body = Some(fit_to_original_length(
+                    envelope,
+                    body_bytes.len(),
+                    method.as_str(),
+                    "response rewrite unmappable",
+                ));
             }
         }
         Ok(FilterAction::Continue)
