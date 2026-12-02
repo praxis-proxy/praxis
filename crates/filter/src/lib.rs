@@ -71,6 +71,8 @@ pub(crate) mod load_balancing;
 pub mod managed_websocket;
 mod metadata;
 mod metrics;
+#[cfg(feature = "chain-binding")]
+mod outbound_http;
 pub(crate) mod path_match;
 mod pipeline;
 mod registration;
@@ -358,3 +360,8 @@ pub(crate) mod test_utils {
         install_metrics_recorder().render()
     }
 }
+
+#[cfg(feature = "chain-binding")]
+pub use filtered_subrequest::TransportFailure as CalloutTransportFailure;
+#[cfg(feature = "chain-binding")]
+pub use outbound_http::{OutboundHttpClient, OutboundHttpOutcome, OutboundHttpRequirements};

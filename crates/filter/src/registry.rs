@@ -456,6 +456,14 @@ impl FilterRegistry {
         registration.factory.create(config, self)
     }
 
+    /// Whether a registered factory owns its outbound chain binding.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn owns_outbound_binding(&self, name: &str) -> bool {
+        self.filters
+            .get(name)
+            .is_some_and(|registration| matches!(registration.factory, RegisteredFilterFactory::ChainBinding(_)))
+    }
+
     /// Instantiates a filter, supplying a [`ChainBindingContext`] so
     /// chain-binding filters can bind their outbound chains.
     ///

@@ -687,9 +687,9 @@ impl FilterPipeline {
             if !eligible {
                 continue;
             }
-            let previous_filter_id = ctx.current_filter_id.replace(entry.filter_id);
-            let claimed = entry.filter.emit_deferred_record(ctx, status);
-            ctx.current_filter_id = previous_filter_id;
+            let invocation = entry.enter(ctx);
+            let claimed = entry.filter.emit_deferred_record(&invocation, status);
+            drop(invocation);
             return claimed;
         }
         false
@@ -908,6 +908,10 @@ impl FilterPipeline {
         for_each_pipeline_filter(&self.filters, &mut |pf| {
             if let AnyFilter::Http(f) = &pf.filter {
                 files.extend(f.referenced_files());
+                #[cfg(feature = "chain-binding")]
+                if let Some(binding) = &pf.outbound_http {
+                    files.extend(binding.pipeline.referenced_files());
+                }
             }
         });
         files
@@ -943,10 +947,34 @@ impl FilterPipeline {
     /// [`InsecureOptions`]: praxis_core::config::InsecureOptions
     pub fn apply_insecure_options(&self, options: &InsecureOptions) {
         for_each_pipeline_filter(&self.filters, &mut |pf| {
+            #[cfg(feature = "chain-binding")]
+            if let Some(binding) = &pf.outbound_http {
+                binding.pipeline.apply_insecure_options(options);
+            }
             if let AnyFilter::Http(f) = &pf.filter {
                 f.apply_insecure_options(options);
             }
         });
+    }
+
+    /// Check the bound chain against its caller's static transport contract.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn validate_outbound_http(
+        &self,
+        requirements: crate::OutboundHttpRequirements,
+    ) -> Result<(), FilterError> {
+        if requirements.requires_streaming
+            && matches!(
+                self.body_capabilities().response_body_mode,
+                BodyMode::StreamBuffer { .. }
+            )
+        {
+            return Err("outbound_chain requires response buffering but its caller requires streaming".into());
+        }
+        if !requirements.caller_stages_destination && !outbound_can_answer_or_select(&self.filters) {
+            return Err("outbound_chain must select a destination or answer locally".into());
+        }
+        Ok(())
     }
 
     /// Apply a mutation to every pipeline directly embedded by a filter,
@@ -1058,9 +1086,9 @@ fn finish_access_logs(entries: &[PipelineFilter], ctx: &mut crate::HttpFilterCon
         if let AnyFilter::Http(filter) = &entry.filter
             && filter.name() == "access_log"
         {
-            let previous = ctx.current_filter_id.replace(entry.filter_id);
-            filter.finish_bodyless_access_record(ctx, status);
-            ctx.current_filter_id = previous;
+            let mut invocation = entry.enter(ctx);
+            filter.finish_bodyless_access_record(&mut invocation, status);
+            drop(invocation);
         }
     }
 }
@@ -1110,10 +1138,10 @@ fn emit_completion_entry(entry: &PipelineFilter, ctx: &mut crate::HttpFilterCont
             return;
         }
     }
-    let previous_filter_id = ctx.current_filter_id.replace(entry.filter_id);
+    let mut invocation = entry.enter(ctx);
     let _activity = crate::metrics::FilterActivity::new(entry.filter.name());
-    entry.filter.on_request_complete(ctx, status);
-    ctx.current_filter_id = previous_filter_id;
+    entry.filter.on_request_complete(&mut invocation, status);
+    drop(invocation);
 }
 
 /// Collect every filter's cluster application-metadata declarations,
@@ -1146,6 +1174,20 @@ fn apply_filter_buffer_cap(filters: &mut [PipelineFilter], cap: usize) {
     }
 }
 
+/// Determine whether any reachable entry may select an endpoint or answer.
+#[cfg(feature = "chain-binding")]
+fn outbound_can_answer_or_select(filters: &[PipelineFilter]) -> bool {
+    filters.iter().any(|filter| {
+        filter.filter.selects_upstream_endpoint()
+            || filter::ANSWERING_FILTERS.contains(&filter.filter.name())
+            || matches!(&filter.filter, AnyFilter::Http(http) if http.answers_outbound_requests())
+            || filter
+                .branches
+                .iter()
+                .any(|branch| outbound_can_answer_or_select(&branch.filters))
+    })
+}
+
 /// Invoke each filter's [`visit_nested_pipelines`], descending recursively into
 /// branch sub-chains so pipelines embedded by branch-contained filters (for
 /// example an outbound chain bound by a callout placed inside a branch) receive
@@ -1154,6 +1196,14 @@ fn apply_filter_buffer_cap(filters: &mut [PipelineFilter], cap: usize) {
 /// [`visit_nested_pipelines`]: crate::HttpFilter::visit_nested_pipelines
 fn visit_branch_nested_pipelines(filters: &mut [PipelineFilter], visitor: &mut dyn FnMut(&mut FilterPipeline)) {
     for pf in filters {
+        #[cfg(feature = "chain-binding")]
+        if let Some(pipeline) = pf
+            .outbound_http
+            .as_mut()
+            .and_then(|binding| Arc::get_mut(&mut binding.pipeline))
+        {
+            visitor(pipeline);
+        }
         if let AnyFilter::Http(filter) = &mut pf.filter {
             filter.visit_nested_pipelines(visitor);
         }

@@ -34,6 +34,8 @@ impl crate::HttpFilter for CalloutCompletionObserver {
         assert_eq!(ctx.remove_filter_state::<()>(), Some(()));
         assert!(ctx.response_header.is_none());
         if ctx.request.headers.contains_key("x-check-completion-extension") {
+            #[cfg(feature = "chain-binding")]
+            assert_eq!(ctx.extensions.outbound.depth, 1, "completion runs at child depth");
             assert_eq!(
                 ctx.extensions.remove::<CalloutParentMarker>(),
                 Some(CalloutParentMarker("shared"))
@@ -352,6 +354,10 @@ async fn cancelling_a_callout_preserves_listener_response_conditions_after_swap(
     ));
     ctx.response_header = None;
     ctx.extensions.insert(CalloutParentMarker("shared"));
+    #[cfg(feature = "chain-binding")]
+    {
+        ctx.extensions.outbound.depth = 3;
+    }
 
     let (addr, backend) = spawn_raw_backend("HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\nok").await;
     let mut entries: Vec<crate::FilterEntry> =
@@ -379,6 +385,11 @@ async fn cancelling_a_callout_preserves_listener_response_conditions_after_swap(
         panic!("the chain selected streaming mode");
     };
     body.swap_extensions(&mut ctx.extensions);
+    #[cfg(feature = "chain-binding")]
+    assert_eq!(
+        ctx.extensions.outbound.depth, 3,
+        "the listener retains its depth during the loan"
+    );
     body.cancel_with_extensions(&mut ctx.extensions).await;
     drop(body);
     assert!(ctx.extensions.get::<CalloutParentMarker>().is_none());
@@ -2259,6 +2270,8 @@ fn into_parent_extensions_restores_parent_upstream_scope() {
         response_body_bytes: 0,
         response_body_mode: crate::body::BodyMode::Stream,
         completed: false,
+        #[cfg(feature = "chain-binding")]
+        outbound_depth: 0,
         completion: None,
         client_addr: None,
         downstream_tls: false,
@@ -2320,6 +2333,8 @@ fn into_completion_restores_parent_upstream_scope() {
         response_body_bytes: 0,
         response_body_mode: crate::body::BodyMode::Stream,
         completed: true,
+        #[cfg(feature = "chain-binding")]
+        outbound_depth: 0,
         completion: None,
         client_addr: None,
         downstream_tls: false,
@@ -2433,6 +2448,10 @@ async fn execute_restores_the_parent_binding_after_a_child_rebinds() {
             frozen_parent_extensions(),
         );
         input.inherits_binding = inherits_binding;
+        #[cfg(feature = "chain-binding")]
+        {
+            input.extensions.outbound.depth = 3;
+        }
 
         let extensions = match executor.execute(input).await {
             Ok(opened) => opened.continuation.into_completion().extensions,
@@ -2440,6 +2459,8 @@ async fn execute_restores_the_parent_binding_after_a_child_rebinds() {
         };
         backend.abort();
 
+        #[cfg(feature = "chain-binding")]
+        assert_eq!(extensions.outbound.depth, 3, "success and error restore caller depth");
         let expected_seen = inherits_binding.then(|| "parent".to_owned());
         assert_eq!(
             *seen.lock().unwrap(),
@@ -3378,6 +3399,83 @@ pub(super) fn callout_registry() -> crate::FilterRegistry {
         )
         .unwrap();
     registry
+}
+
+/// One streaming-capable binding serves both caller-selected shapes and reports overflow.
+#[cfg(feature = "chain-binding")]
+#[tokio::test]
+async fn common_client_preserves_per_call_mode_and_overflow() {
+    use std::time::{Duration, Instant};
+
+    use crate::{CalloutOutcome, CalloutResponse, SubRequestResponseMode};
+
+    let (address, server) =
+        spawn_raw_backend("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    let registry = crate::FilterRegistry::with_builtins();
+    let pipeline = build_branching_pipeline(&registry, "- filter: request_id");
+    let parent = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&parent);
+    let transport = praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(1, None));
+    ctx.current_filter_id = Some(0);
+    ctx.subrequest_client = Some(&transport);
+    ctx.extensions.outbound.binding = Some(crate::outbound_http::BoundOutboundHttp {
+        pipeline: std::sync::Arc::new(pipeline),
+        requirements: crate::OutboundHttpRequirements {
+            caller_stages_destination: true,
+            requires_streaming: true,
+        },
+    });
+    let client = ctx.outbound_http().unwrap();
+    for (mode, limit) in [
+        (SubRequestResponseMode::Buffered, 1),
+        (SubRequestResponseMode::Buffered, 2),
+        (SubRequestResponseMode::Streaming, 2),
+    ] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let target = praxis_core::connectivity::prepare_url_target(&format!("http://{address}/"), deadline, |_| Ok(()))
+            .await
+            .unwrap();
+        let request = crate::SubRequest {
+            method: http::Method::GET,
+            uri: http::Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            body: bytes::Bytes::new(),
+        };
+        let result = Box::pin(client.send_prepared(
+            target,
+            request,
+            crate::RequestExtensions::default(),
+            Some(mode),
+            limit,
+            deadline,
+        ))
+        .await
+        .unwrap();
+        match result.outcome {
+            CalloutOutcome::ResponseTooLarge {
+                limit: actual_limit, ..
+            } => assert_eq!((limit, actual_limit), (1, 1)),
+            CalloutOutcome::Response(CalloutResponse::Buffered(response)) => {
+                assert_eq!(
+                    (mode, limit, response.status),
+                    (SubRequestResponseMode::Buffered, 2, 502)
+                );
+                assert!(result.transport_failure.is_none());
+            },
+            CalloutOutcome::Response(CalloutResponse::Streaming { response, mut body }) => {
+                assert_eq!(
+                    (mode, limit, response.status),
+                    (SubRequestResponseMode::Streaming, 2, 502)
+                );
+                let mut observed = Vec::new();
+                while let Some(chunk) = body.next_chunk().await.unwrap() {
+                    observed.extend_from_slice(&chunk);
+                }
+                assert_eq!(observed, b"ok");
+            },
+        }
+    }
+    server.abort();
 }
 
 // Spawn a raw TCP backend that replies with a fixed response for each accept.

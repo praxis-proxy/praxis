@@ -83,7 +83,12 @@ pub(crate) enum ResponseOrigin {
 
 /// Transport failure classification used to synthesize a gateway response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TransportFailure {
+#[cfg_attr(
+    not(feature = "chain-binding"),
+    expect(unreachable_pub, reason = "the chain-binding API exposes this classification")
+)]
+#[non_exhaustive]
+pub enum TransportFailure {
     /// Admission control timed out before dispatch.
     AdmissionTimeout,
     /// The circuit breaker was open.
