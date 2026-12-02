@@ -880,7 +880,7 @@ mod payload_retry {
         let worker_stop = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             while !worker_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((stream, _)) => {
                         accepted_tx.send(()).unwrap();
                         receive_attempt(stream, status, &sender);

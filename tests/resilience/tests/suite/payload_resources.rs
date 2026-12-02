@@ -391,7 +391,7 @@ pub(super) fn sink(expected: Vec<u8>, count: usize) -> Sink {
     let worker = thread::spawn(move || {
         let mut handlers = Vec::new();
         while !flag.load(Ordering::Relaxed) && handlers.len() < count {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => {
                     let mut active_sockets = sockets.lock().unwrap();
                     if flag.load(Ordering::Relaxed) {
@@ -1783,7 +1783,7 @@ fn metadata_peer() -> MetadataPeer {
     let (tx, requests) = mpsc::channel();
     let worker = thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => {
                     let mut guard = socket.lock().unwrap();
                     if flag.load(Ordering::Relaxed) {
