@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- With `chain-binding`, participating HTTP filters can bind a named or
+  inline `outbound_chain` per instance. CloudEvents delivery supports the
+  common binding and reads streamed delivery responses to completion. Changes
+  to policy files referenced by an outbound chain at startup trigger reloads.
+
 - Filters in outbound HTTP chains can observe request completion. The hook
   runs once per callout, including when the caller drops a streaming response.
 
@@ -84,6 +89,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   honours the cluster's `retry_policy`, and reports each attempt to passive
   health. `credential_injection` now applies inside such callouts' outbound
   chains.
+- Pin a cluster-staged callout to one endpoint behind the experimental
+  `chain-binding` feature (#1645). `StagedCluster::with_endpoint` dials the
+  named endpoint instead of the cluster's strategy, even when unhealthy, and
+  retries on it; the callout fails when the endpoint left the cluster.
+  `DialedEndpoint` reports which endpoint a callout dialed.
 
 - Policy request metadata now carries the exported root HTTP request span's
   trace ID when the `otel` feature is compiled in and an exporter is

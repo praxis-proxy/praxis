@@ -11,6 +11,8 @@ Requires Cargo feature: `cloud-events-filter`.
 
 Experimental: requires the off-by-default `cloud-events-filter` feature. Review its best-effort delivery limitations before using it in production.
 
+With `chain-binding`, set the common `outbound_chain` field on a publisher instance to filter its delivery requests. The configured `destination` remains pinned.
+
 ## Configuration
 
 | Field | Type | Required | Description |

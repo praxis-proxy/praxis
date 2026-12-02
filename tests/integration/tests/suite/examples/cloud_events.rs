@@ -23,6 +23,69 @@ use praxis_test_utils::{
 // Tests
 // -----------------------------------------------------------------------------
 
+#[cfg(feature = "chain-binding")]
+#[test]
+fn cloud_events_outbound_chain_example() {
+    let (receiver, delivered) = praxis_test_utils::start_recording_backend(|_| {
+        // The recorder closes each connection after one request.
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    });
+    let config = super::load_example_config(
+        "observability/cloud-events-outbound-chain.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", receiver.port())]),
+    );
+    let proxy = start_full_proxy(&config);
+    let (status, body) = praxis_test_utils::http_get(proxy.addr(), "/", None);
+    assert_eq!((status, body.as_str()), (200, "ok"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let deliveries = loop {
+        let records = delivered.lock().unwrap();
+        if records.len() >= 3 {
+            break records.clone();
+        }
+        drop(records);
+        assert!(
+            Instant::now() < deadline,
+            "both publishers and the outbound completion observer must publish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(deliveries.len(), 3, "each invocation publishes one event");
+    let mut types = Vec::new();
+    for delivery in deliveries {
+        let event: serde_json::Value = serde_json::from_slice(&delivery.body).unwrap();
+        let bound = event["type"] == "gateway.request.completed";
+        if event["type"] == "gateway.delivery.completed" {
+            assert_eq!(
+                event["data"]["status"], 204,
+                "completion sees the receiver's final status"
+            );
+            assert!(delivery.request_line.starts_with("POST /delivery-complete "));
+        }
+        types.push(event["type"].as_str().unwrap().to_owned());
+        assert_eq!(
+            delivery
+                .headers
+                .iter()
+                .filter(|(name, value)| name.eq_ignore_ascii_case("x-delivery-source") && value == "praxis")
+                .count(),
+            usize::from(bound),
+            "only the bound instance sends the outbound header",
+        );
+    }
+    types.sort_unstable();
+    assert_eq!(
+        types,
+        [
+            "gateway.delivery.completed",
+            "gateway.request.completed",
+            "gateway.request.completed.direct"
+        ],
+        "only the configured delivery runs the outbound completion observer",
+    );
+}
+
 #[test]
 fn cloud_events_example_publishes_after_response_completion() {
     let (receiver, receiver_port) = praxis_test_utils::bind_unique_port();

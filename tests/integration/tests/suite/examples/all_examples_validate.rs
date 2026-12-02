@@ -504,6 +504,13 @@ fn write_example_with_client_cert(path: &std::path::Path, yaml: &str, cert_path:
 /// Match environment exceptions only at the stage that can produce them.
 fn skip_reason(example: &std::path::Path, failure: &ResolveFailure) -> Option<&'static str> {
     match failure {
+        ResolveFailure::Pipeline(error, _)
+            if !cfg!(feature = "chain-binding")
+                && example.to_str() == Some("observability/cloud-events-outbound-chain.yaml")
+                && error.ends_with("uses outbound_chain, which requires chain-binding") =>
+        {
+            Some("disabled chain-binding feature")
+        },
         ResolveFailure::Pipeline(error, config) => environmental(error, external_files(example), config),
         ResolveFailure::Config(error) => (!cfg!(feature = "upstream-binding")
             && matches!(

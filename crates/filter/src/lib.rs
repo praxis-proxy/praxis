@@ -71,6 +71,8 @@ pub(crate) mod load_balancing;
 pub mod managed_websocket;
 mod metadata;
 mod metrics;
+#[cfg(feature = "chain-binding")]
+mod outbound_http;
 pub(crate) mod path_match;
 mod pipeline;
 mod registration;
@@ -190,12 +192,12 @@ pub use factory::{
     tcp_builtin,
 };
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
-#[cfg(feature = "chain-binding")]
-pub use filtered_subrequest::StagedCluster;
 pub use filtered_subrequest::{
     CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedUpstream,
     StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
 };
+#[cfg(feature = "chain-binding")]
+pub use filtered_subrequest::{DialedEndpoint, StagedCluster};
 pub use grpc_response::GrpcErrorMapping;
 pub use load_balancing::slow_start::{SlowStartGeneration, SlowStartRegistry};
 pub use metadata::{FilterMetadata, MetadataLimit, MetadataRejected};
@@ -358,3 +360,8 @@ pub(crate) mod test_utils {
         install_metrics_recorder().render()
     }
 }
+
+#[cfg(feature = "chain-binding")]
+pub use filtered_subrequest::TransportFailure as CalloutTransportFailure;
+#[cfg(feature = "chain-binding")]
+pub use outbound_http::{OutboundHttpClient, OutboundHttpOutcome, OutboundHttpRequirements};

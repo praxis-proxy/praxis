@@ -585,6 +585,40 @@ What the executor does with a staged cluster:
   nothing for the stream idle timeout. A stream that ends on the caller's own
   step deadline is not counted.
 
+To keep state that lives on one endpoint (a backend session, say), pin later
+callouts to the endpoint an earlier one dialed. Stage a `DialedEndpoint` to
+learn it; the executor sets it to the endpoint the last attempt dialed,
+whether or not that connection succeeded, and leaves it `None` when no
+attempt dialed:
+
+```rust,ignore
+let dialed = DialedEndpoint::default();
+extensions.insert(StagedCluster::new(&cluster));
+extensions.insert(dialed.clone());
+executor.run(&outbound, &request, extensions, deadline).await?;
+let endpoint = dialed.get(); // Option<Arc<str>>, as listed in `endpoints`
+
+// Later calls:
+if let Some(endpoint) = endpoint {
+    extensions.insert(StagedCluster::new(&cluster).with_endpoint(endpoint));
+}
+```
+
+A pinned callout differs from the rules above in four ways:
+
+- The executor dials the pinned endpoint instead of picking with the
+  strategy, even when health marks it down.
+- The callout fails without dialing when the endpoint is not one of the
+  cluster's endpoints, for example after a reload removed it.
+- Retries under `retry_policy` redial the pinned endpoint.
+- Like a `load_balancer` session-affinity pin, it doesn't count toward the
+  in-flight load that strategies such as `least_connections` and `p2c` track.
+
+Admission, passive health, credentials, and the cluster's TLS, authority, and
+connection options apply as for any staged callout. The executor removes
+`DialedEndpoint` from the extensions before the outbound chain runs, so chain
+filters cannot read or replace it.
+
 Limitations: callout retries and passive-health transitions are logged but do
 not update `praxis_upstream_retries_total` or the health-transition metrics,
 which the main proxy path records. A `ClusterRef` keeps its own balancer

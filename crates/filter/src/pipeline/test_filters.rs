@@ -176,6 +176,8 @@ fn capability_filter(filter: CapabilityFilter) -> PipelineFilter {
     PipelineFilter {
         filter_id: 0,
         is_security: false,
+        #[cfg(feature = "chain-binding")]
+        outbound_http: None,
         branches: vec![],
         conditions: vec![],
         failure_mode: FailureMode::default(),
@@ -289,6 +291,8 @@ pub(in crate::pipeline) fn streaming_capable_filter() -> PipelineFilter {
     PipelineFilter {
         filter_id: 0,
         is_security: false,
+        #[cfg(feature = "chain-binding")]
+        outbound_http: None,
         branches: vec![],
         conditions: vec![],
         failure_mode: FailureMode::default(),

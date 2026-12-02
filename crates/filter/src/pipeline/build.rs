@@ -49,6 +49,9 @@ impl FilterPipeline {
     ///
     /// Returns [`FilterError`] if any filter fails to instantiate.
     pub fn build(entries: &mut [FilterEntry], registry: &FilterRegistry) -> Result<Self, FilterError> {
+        if entries.iter().any(|entry| entry.config.get("outbound_chain").is_some()) {
+            return Self::build_with_chains(entries, registry, &HashMap::new(), &InsecureOptions::default(), &[]);
+        }
         let mut filters = Vec::with_capacity(entries.len());
         for (filter_id, entry) in entries.iter_mut().enumerate() {
             let filter = registry.create(&entry.filter_type, &entry.config)?;

@@ -222,7 +222,9 @@ experimental build in production. Details beyond the table:
   secret into an outbound sub-request only when the resolved destination
   matches the authority the credential was issued for, and the
   `ChainBindingContext::cluster` / `StagedCluster` pair, which sends a
-  callout to a named top-level cluster. No in-tree consumer yet.
+  callout to a named top-level cluster (optionally pinned to one of its
+  endpoints, with `DialedEndpoint` reporting the endpoint dialed). No in-tree
+  consumer yet.
 - **`spiffe`**: includes the `require_named` listener client-cert mode.
   `peer_identity_trust` works with any mTLS client certificate, not only
   SPIFFE, so a non-SPIFFE mTLS deployment still needs `spiffe` to use it.
