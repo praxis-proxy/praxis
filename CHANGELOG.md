@@ -511,8 +511,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `HTTP_PROXY` clients send for `http://` URLs) run the same pipeline and
   pass the same destination rules, with private and reserved
   destinations, literal or resolved, refused unless
-  `insecure_options.allow_private_upstreams` is set or the destination
-  rules list that address and port. The filters see such a request with
+  `insecure_options.allow_private_upstreams` is set or the target is an IP
+  literal the destination rules list on that port; a name that resolves to
+  a listed address is still refused. The filters see such a request with
   the canonical `Host` its target names, whatever `Host`
   the client sent or omitted (RFC 9112 Section 3.2.2), and an origin
   receives that `Host`: an HTTP/1.0 request without `Host` still meets a
