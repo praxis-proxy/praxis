@@ -109,11 +109,11 @@ use praxis_core::{
 use tracing::{Instrument as _, warn};
 
 #[cfg(feature = "chain-binding")]
-pub use self::types::{DialedEndpoint, StagedCluster};
-#[cfg(feature = "chain-binding")]
 pub use self::types::TransportFailure;
 #[cfg(not(feature = "chain-binding"))]
 pub(crate) use self::types::TransportFailure;
+#[cfg(feature = "chain-binding")]
+pub use self::types::{DialedEndpoint, StagedCluster};
 use self::{
     attempt::AttemptResult,
     context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
@@ -1296,10 +1296,6 @@ impl FilteredSubrequestExecutor {
                 let peers_timed_out = built.is_none();
                 let peers = built.unwrap_or_default();
                 filter_ctx.upstream_reached = true;
-                #[cfg(feature = "chain-binding")]
-                if let Some(dialed) = dialed.as_ref().filter(|_| peers.iter().any(|(_, peer)| peer.is_ok())) {
-                    dialed.set(Arc::clone(&upstream.address));
-                }
                 let mut sub_headers = header_base.clone();
                 apply_request_header_mutations(&mut sub_headers, &filter_ctx);
                 // Mirror the normal proxy path (`apply_authority_override`): a
@@ -1383,6 +1379,10 @@ impl FilteredSubrequestExecutor {
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
                         }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
+                        }
                         response = match peer {
                             Ok(peer) => {
                                 request_client
@@ -1418,6 +1418,10 @@ impl FilteredSubrequestExecutor {
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
+                        }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
                         }
                         let outcome = match peer {
                             Ok(peer) => {

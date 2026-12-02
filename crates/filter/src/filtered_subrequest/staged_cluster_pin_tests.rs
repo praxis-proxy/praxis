@@ -379,6 +379,39 @@ async fn dialed_endpoint_reports_a_retry_to_another_endpoint() {
 }
 
 #[tokio::test]
+async fn dialed_endpoint_reports_the_fallback_that_took_the_connection() {
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+    let (live, backend) = spawn_raw_backend(OK).await;
+    let pipeline = pipeline("[]", &callout_registry(), &[]);
+    let dialed = DialedEndpoint::default();
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(endpoint(dead)),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    }));
+    extensions.insert(super::StagedUpstreamFallback(vec![dead, live]));
+    extensions.insert(dialed.clone());
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), extensions)
+        .await
+        .unwrap();
+    backend.abort();
+
+    assert_eq!(
+        response.status, 200,
+        "the refused primary falls back to the live address"
+    );
+    assert_eq!(
+        dialed.get().as_deref(),
+        Some(endpoint(live).as_str()),
+        "the report names the fallback address that took the connection, not the primary"
+    );
+}
+
+#[tokio::test]
 async fn reused_dialed_endpoint_is_cleared_by_a_callout_that_never_dials() {
     let (addr, backend) = spawn_raw_backend(OK).await;
     let declared = cluster(&[addr], "");

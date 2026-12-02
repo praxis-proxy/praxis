@@ -480,7 +480,8 @@ impl StagedCluster {
 /// last transport attempt dialed, whether or not its connection succeeded,
 /// or `None` when no attempt got as far as dialing (for example a refused
 /// private address or a failed lookup). The executor clears it when the
-/// callout starts, so a reused handle never reports an earlier callout:
+/// callout starts, so a handle reused by a later callout never reports an
+/// earlier one. Concurrent callouts need a handle each:
 ///
 /// ```ignore
 /// let dialed = DialedEndpoint::default();
@@ -493,10 +494,10 @@ impl StagedCluster {
 /// For a [`StagedCluster`] callout the address is the cluster endpoint as
 /// configured, ready for [`StagedCluster::with_endpoint`]. For other
 /// callouts it is the address of the selected upstream; with a
-/// [`StagedUpstreamFallback`] set, that is the primary address even when a
-/// fallback address took the connection. The
-/// executor takes it out of the extensions before the outbound chain runs,
-/// so chain filters cannot read or replace it.
+/// [`StagedUpstreamFallback`] set, it is the fallback address the attempt
+/// dialed last, the one that took the connection when any did. The executor
+/// takes it out of the extensions before the outbound chain runs, so chain
+/// filters cannot read or replace it.
 #[cfg(feature = "chain-binding")]
 #[derive(Clone, Debug, Default)]
 pub struct DialedEndpoint(Arc<parking_lot::Mutex<Option<Arc<str>>>>);

@@ -599,7 +599,9 @@ executor.run(&outbound, &request, extensions, deadline).await?;
 let endpoint = dialed.get(); // Option<Arc<str>>, as listed in `endpoints`
 
 // Later calls:
-extensions.insert(StagedCluster::new(&cluster).with_endpoint(endpoint));
+if let Some(endpoint) = endpoint {
+    extensions.insert(StagedCluster::new(&cluster).with_endpoint(endpoint));
+}
 ```
 
 A pinned callout differs from the rules above in four ways:
