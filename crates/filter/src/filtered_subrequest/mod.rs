@@ -63,6 +63,20 @@ mod staged_cluster;
     clippy::large_stack_frames,
     reason = "tests"
 )]
+mod staged_cluster_pin_tests;
+#[cfg(test)]
+#[cfg(feature = "chain-binding")]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::large_futures,
+    clippy::large_stack_frames,
+    reason = "tests"
+)]
 mod staged_cluster_tests;
 mod streaming;
 #[cfg(test)]
@@ -95,11 +109,11 @@ use praxis_core::{
 use tracing::{Instrument as _, warn};
 
 #[cfg(feature = "chain-binding")]
-pub use self::types::StagedCluster;
-#[cfg(feature = "chain-binding")]
 pub use self::types::TransportFailure;
 #[cfg(not(feature = "chain-binding"))]
 pub(crate) use self::types::TransportFailure;
+#[cfg(feature = "chain-binding")]
+pub use self::types::{DialedEndpoint, StagedCluster};
 use self::{
     attempt::AttemptResult,
     context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
@@ -887,6 +901,12 @@ impl FilteredSubrequestExecutor {
             mut extensions,
             inherits_binding,
         } = input;
+        // Clear a caller-staged report first, so no early return below leaves a
+        // reused handle naming an earlier callout's endpoint.
+        #[cfg(feature = "chain-binding")]
+        if let Some(dialed) = extensions.get::<DialedEndpoint>() {
+            dialed.clear();
+        }
         // Every error below is handed back through `into_parts`, which restores
         // one parent checkpoint, so enter the scope before the first of them.
         enter_nested_upstream_scope(&mut extensions, inherits_binding);
@@ -989,6 +1009,10 @@ impl FilteredSubrequestExecutor {
             .remove::<StagedUpstreamFallback>()
             .map(|fallback| fallback.0)
             .unwrap_or_default();
+        // A caller-staged report of the dialed endpoint, taken out before the
+        // request phase so chain filters can neither read nor replace it.
+        #[cfg(feature = "chain-binding")]
+        let dialed = filter_ctx.extensions.remove::<DialedEndpoint>();
         // A callout may instead stage a named cluster. Its endpoint is selected
         // here, before the request phase, and pinned exactly like a staged
         // upstream; the cluster name is pinned with it so `ctx.cluster`
@@ -1355,6 +1379,10 @@ impl FilteredSubrequestExecutor {
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
                         }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
+                        }
                         response = match peer {
                             Ok(peer) => {
                                 request_client
@@ -1390,6 +1418,10 @@ impl FilteredSubrequestExecutor {
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
+                        }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
                         }
                         let outcome = match peer {
                             Ok(peer) => {

@@ -29,7 +29,7 @@ use crate::{
 pub(super) const HEALTH_CHECKED: &str = "health_check:\n  type: tcp\n  interval_ms: 60000\n";
 
 /// Plain `200 ok` response.
-const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+pub(super) const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
 /// A cluster named `weather-mcp` over `endpoints`, with extra YAML appended.
 pub(super) fn cluster(endpoints: &[SocketAddr], extra: &str) -> Cluster {
@@ -85,7 +85,7 @@ pub(super) async fn run_buffered(
 }
 
 /// What a recorder saw: `(phase, ctx.cluster, ctx.upstream address)`.
-type Seen = Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
 
 /// Records `ctx.cluster` and `ctx.upstream` in the request and response phases.
 struct RecorderFilter {
@@ -185,7 +185,7 @@ impl HttpFilter for RejectFilter {
 }
 
 /// The callout registry plus the recorder, retarget, and reject filters.
-fn registry(seen: &Seen, redirect_to: SocketAddr) -> FilterRegistry {
+pub(super) fn registry(seen: &Seen, redirect_to: SocketAddr) -> FilterRegistry {
     let mut registry = callout_registry();
     let sink = Arc::clone(seen);
     registry
@@ -249,7 +249,7 @@ async fn spawn_silent_backend() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 /// A raw backend that counts the connections it answers.
-async fn spawn_counting_backend(
+pub(super) async fn spawn_counting_backend(
     response: &'static str,
 ) -> (
     SocketAddr,
@@ -277,7 +277,7 @@ async fn spawn_counting_backend(
 }
 
 /// Number of connections a counting backend answered.
-fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
+pub(super) fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
     counter.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -690,7 +690,7 @@ async fn staged_cluster_sheds_a_callout_at_max_connections() {
 // -----------------------------------------------------------------------------
 
 /// `503` with an empty body.
-const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+pub(super) const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
 
 /// An address nothing listens on, refused immediately.
 async fn closed_addr() -> SocketAddr {
@@ -699,7 +699,7 @@ async fn closed_addr() -> SocketAddr {
 }
 
 /// Retry policy YAML retrying `conditions`, with optional extra lines.
-fn retry_policy(conditions: &str, extra: &str) -> String {
+pub(super) fn retry_policy(conditions: &str, extra: &str) -> String {
     format!("retry_policy:\n  max_retries: 2\n  retriable_conditions: [{conditions}]\n{extra}")
 }
 
