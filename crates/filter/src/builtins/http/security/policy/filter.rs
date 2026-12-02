@@ -30,7 +30,7 @@ use ppe::praxis_policy_core::{
     hooks::{Extensions, HookTypeDef},
     http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
     identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
-    ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
+    ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
     secrets::backends::EnvSecretProviderFactory,
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
@@ -261,20 +261,29 @@ pub(super) enum ResponseCustomState {
 /// address. RFC 7239 `Forwarded` is not supported. Only
 /// policy input changes: `ip_acl` and `forwarded_headers` still see the peer.
 ///
-/// A policy with `rate_limits:` runs `ratelimit.pre_identity` once per
-/// request before the first identity resolution, on the HTTP coordinates
-/// (`http`, `*`) and the request as first received, and
-/// `ratelimit.post_identity` once after the last, on the final route and the
-/// resolved identity, before authorization and forwarding. Two `policy`
-/// filters in one chain each run both stages. A denial ends the request with
-/// its declared status (429, 400, 401 or 503), fixed text per code, and only
-/// the `limit`, `remaining`, `retry_after_seconds` and `window_seconds`
-/// details; a positive `retry_after_seconds` sets `Retry-After`. The
-/// plugin's reason is never sent. On a classified JSON-RPC call the body is a
-/// JSON-RPC error carrying the request `id`, under the same status. Counters
-/// belong to each limiter instance: they are not shared between replicas and
-/// reset when the configuration reloads. Each IPv6 /64 is one address key,
-/// so pair a per-address limit with a coarser one.
+/// A limiter declared at `ratelimit.pre_identity` runs once per request
+/// before the first identity resolution, on the HTTP coordinates (`http`,
+/// `*`) and the request as first received; one declared at
+/// `ratelimit.post_identity` runs once after the last, on the final route
+/// and the resolved identity, before authorization and forwarding. A
+/// rate-limit plugin declares exactly one stage, and two `policy` filters in
+/// one chain each run every stage their limiters declare. A denial ends the
+/// request with its declared status (429, 400, 401 or 503), fixed text per
+/// code, and only the `limit`, `remaining`, `retry_after_seconds` and
+/// `window_seconds` details; a positive `retry_after_seconds` sets
+/// `Retry-After`. The plugin's reason is never sent. On a classified
+/// JSON-RPC call the body is a JSON-RPC error carrying the request `id`,
+/// under the same status. Counters belong to each limiter instance: they are
+/// not shared between replicas and reset when the configuration reloads.
+/// Each IPv6 /64 is one address key, so pair a per-address limit with a
+/// coarser one.
+///
+/// `ratelimit.llm_input` runs once per inference request, after
+/// `cmf.llm_input` allows it and before the upstream call, on the same LLM
+/// extensions, so a request the content policy denies is never counted. It
+/// does not run for requests that never reach `cmf.llm_input`, such as an
+/// unmatched model or a classified JSON-RPC call. Its denials use the same
+/// surface as the other stages.
 ///
 /// Policy can read a credential from a query parameter
 /// (`credential: { kind: query_param, name: ... }`, with the `read_query`
@@ -451,6 +460,8 @@ pub struct PolicyFilter {
     limit_pre: bool,
     /// Whether a limiter runs at `ratelimit.post_identity`.
     limit_post: bool,
+    /// Whether a limiter runs at `ratelimit.llm_input`.
+    limit_llm_input: bool,
     /// Request-head admission mode.
     head: HeadAdmission,
     /// Whether identity resolution requires the matched route.
@@ -631,7 +642,6 @@ impl PolicyFilter {
         let mut secret_providers = ppe::SecretProviderRegistry::new();
         secret_providers.register(Box::new(EnvSecretProviderFactory));
 
-
         // Host-supplied factories, for `kind:` values the engine does not
         // bundle. After the builtins on purpose: the factory registry is
         // last-writer-wins, so a host registering a bundled `kind` replaces it,
@@ -708,8 +718,10 @@ impl PolicyFilter {
         let mcp_post = mcp_post_tool || mcp_post_prompt_resource;
         let mcp_routes = mcp_pre || mcp_post;
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
+        let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
+        // A limiter-only policy must still take the inference path or it never runs.
         // A post-only route still needs request state for response dispatch.
-        let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT) || llm_post;
+        let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT) || llm_post || limit_llm_input;
         let entity_routes = mcp_routes || llm_routes;
 
         let policy_config = parsed.map_err(|e: Box<PluginError>| -> FilterError {
@@ -798,6 +810,7 @@ impl PolicyFilter {
             llm_post,
             limit_pre,
             limit_post,
+            limit_llm_input,
             head,
             route_judges_identity: blocker.is_some(),
             http_request_policy,
@@ -942,10 +955,10 @@ impl PolicyFilter {
         (self.http_request_policy, self.entity_routes)
     }
 
-    /// Return `(limit_pre, limit_post)` for tests.
+    /// Return `(limit_pre, limit_post, limit_llm_input)` for tests.
     #[cfg(all(test, feature = "policy-builtins"))]
-    pub(super) fn limit_stages(&self) -> (bool, bool) {
-        (self.limit_pre, self.limit_post)
+    pub(super) fn limit_stages(&self) -> (bool, bool, bool) {
+        (self.limit_pre, self.limit_post, self.limit_llm_input)
     }
 
     /// Return `(llm_routes, llm_post)` for tests.
@@ -1322,6 +1335,32 @@ impl PolicyFilter {
             return Ok(None);
         }
         tracing::debug!(target: "policy.filter", "rate limit deny (post-identity)");
+        Ok(Some(LimitDenied(result.violation)))
+    }
+
+    /// Run `ratelimit.llm_input` once per LLM request, after `cmf.llm_input`
+    /// returns allow and before the upstream call, on the full LLM extensions.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an earlier dispatch lost the context table.
+    async fn llm_input_limit(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        payload: MessagePayload,
+        extensions: &Extensions,
+    ) -> Result<Option<LimitDenied>, FilterError> {
+        if state(ctx).is_some_and(|s| s.limits.llm_input) {
+            return Ok(None);
+        }
+        state_mut(ctx).limits.llm_input = true;
+        let result = self
+            .invoke::<CmfHook>(ctx, HOOK_RATELIMIT_LLM_INPUT, payload, extensions.clone())
+            .await?;
+        if result.continue_processing {
+            return Ok(None);
+        }
+        tracing::debug!(target: "policy.filter", "rate limit deny (llm-input)");
         Ok(Some(LimitDenied(result.violation)))
     }
 
@@ -1817,11 +1856,19 @@ impl PolicyFilter {
         Self::store_identity(ctx, identity);
         state_mut(ctx).inference_model = Some(model.clone());
 
+        // Moved into CmfHook below; keep them only when a limiter will reuse them.
+        let llm_input = self.limit_llm_input.then(|| (payload.clone(), extensions.clone()));
         let cmf_result = self.invoke::<CmfHook>(ctx, hook_name, payload, extensions).await?;
 
         if !cmf_result.continue_processing {
             tracing::debug!(target: "policy.filter", model = %model, "inference deny");
             return Ok(FilterAction::Reject(llm_deny_rejection(cmf_result.violation.as_ref())));
+        }
+
+        if let Some((payload, extensions)) = llm_input
+            && let Some(denied) = self.llm_input_limit(ctx, payload, &extensions).await?
+        {
+            return Ok(FilterAction::Reject(denied.http()));
         }
 
         let attached = match attach_delegated_tokens(ctx, cmf_result.modified_extensions.as_ref()) {
