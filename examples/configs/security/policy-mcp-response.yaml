@@ -1,0 +1,58 @@
+# MCP Resource and Prompt Response Inspection
+#
+# Inspects `resources/read` and `prompts/get` responses with `resource:` and
+# `prompt:` policy routes, so `result.*` rules can redact or deny resource and
+# prompt text before it reaches the client.
+#
+# `body_access: read_write` lets the filter write the vetted text back into the
+# JSON-RPC response.
+#
+# The policy filter consumes `mcp.method` / `mcp.name` metadata from an
+# upstream protocol classifier filter (available in the `praxis-ai` package),
+# which MUST be ordered before it in the chain.
+#
+# A response the filter cannot fully inspect fails under the filter's
+# `failure_mode`: more than one resource entry or prompt message (PPE inspects
+# only the first today), a malformed entry, or a prompt message whose content
+# is not a single text block. `closed` (the default) fails the response, so
+# the client receives an error instead of its body; `open` passes it through
+# unfiltered.
+#
+# Point `config_path` at an operator-supplied policy. The integration fixture
+# at `tests/integration/fixtures/mcp-response-policy.yaml` provides a local
+# example that redacts PII in resource and prompt text.
+#
+# Usage:
+#   cargo run -p praxis-proxy -- -c examples/configs/security/policy-mcp-response.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      # A protocol classifier filter (from praxis-ai) must precede `policy` in
+      # the chain to stash mcp.method / mcp.name in filter_metadata.
+
+      - filter: policy
+        config_path: /etc/praxis/mcp-response-policy.yaml
+        # Required for response rules: without it they are skipped with a
+        # warning, and redactions cannot be written back.
+        body_access: read_write
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends
