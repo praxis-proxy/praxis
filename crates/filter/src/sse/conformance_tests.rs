@@ -334,6 +334,7 @@ fn decode_whole(name: &str, input: &[u8]) -> (Vec<SseRecord>, Option<SseRecord>)
     assert_eq!(batch.error, None, "{name}: unexpected decode error");
     let tail = decoder.finish();
     assert_eq!(tail.error, None, "{name}: unexpected finish error");
+    assert!(tail.records.is_empty(), "{name}: finish dispatched a completed record");
     (batch.records, tail.trailing)
 }
 
@@ -355,6 +356,10 @@ fn decode_split(name: &str, input: &[u8], first: usize, second: usize) -> (Vec<S
     }
     let tail = decoder.finish();
     assert_eq!(tail.error, None, "{name}: unexpected finish error");
+    assert!(
+        tail.records.is_empty(),
+        "{name}: finish dispatched a completed record at split ({first},{second})"
+    );
     (records, tail.trailing)
 }
 
@@ -371,6 +376,11 @@ fn assert_framing(case: &Case) {
     assert_eq!(batch.records, expected, "{}: completed records differ", case.name);
     let tail = decoder.finish();
     assert_eq!(tail.error, None, "{}: unexpected finish error", case.name);
+    assert!(
+        tail.records.is_empty(),
+        "{}: finish dispatched a completed record",
+        case.name
+    );
     let expected_trailing = case
         .trailing
         .as_ref()
