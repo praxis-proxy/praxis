@@ -8380,8 +8380,12 @@ fn a_post_only_resource_route_is_an_entity_route() {
 #[test]
 fn prompt_and_resource_result_rules_fail_filter_construction() {
     for entity in ["prompt", "resource"] {
+        // `content` is a real, writable field on both envelopes, so the PPE
+        // envelope checks accept the route and the failure must come from the
+        // praxis-level unsupported-projection check (an unknown field such as
+        // `ssn` would be rejected by PPE first, with a different message).
         let (_dir, path) = write_entity_config_with_routes(&format!(
-            "routes:\n  - {entity}: example\n    result:\n      ssn: \"str | mask(2)\"\n"
+            "routes:\n  - {entity}: example\n    result:\n      content: \"str | mask(2)\"\n"
         ));
         for access in ["read_only", "read_write"] {
             let config = serde_yaml::from_str(&format!("config_path: {path}\nbody_access: {access}\n"))
