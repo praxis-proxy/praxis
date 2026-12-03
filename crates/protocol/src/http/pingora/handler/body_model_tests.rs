@@ -280,7 +280,7 @@ async fn generated_pre_read_actions_match_separate_byte_model() -> Result<(), Fi
         let pipeline = case.pipeline(&observed);
         let mut ctx = PingoraRequestCtx::default();
         let snapshot = request();
-        let mut pass = PreReadPass::new(&pipeline).unwrap();
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode).unwrap();
         let mut model = Model::default();
         let cancel = seed.is_multiple_of(7);
         let callbacks = case.chunks.len() + usize::from(!cancel);
