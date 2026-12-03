@@ -329,6 +329,10 @@ impl IrrStreamingSession {
         clippy::significant_drop_tightening,
         reason = "consuming the body also consumes its continuation"
     )]
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "finishing a step moves its streaming body and continuation by value"
+    )]
     fn finish_current(&mut self) -> Result<(), FilterError> {
         let current = self
             .current
