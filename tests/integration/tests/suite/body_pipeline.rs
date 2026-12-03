@@ -3,6 +3,8 @@
 
 //! Integration tests for multi-filter body pipelines exercising Stream, Buffer, and StreamBuffer modes.
 
+mod participation;
+
 use std::{
     io::{BufReader, Write as _},
     sync::mpsc::{self, Receiver, Sender},

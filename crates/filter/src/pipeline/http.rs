@@ -660,6 +660,18 @@ impl FilterPipeline {
         }
     }
 
+    /// Whether an actual request-phase participant can adapt a selected body.
+    pub(crate) fn selected_body_writer_for(&self, ctx: &HttpFilterContext<'_>) -> bool {
+        let tracked = request_phase_tracked(ctx, self.filters.len());
+        self.selected_upstream_request_body_filter_indices.iter().any(|&index| {
+            self.filters.get(index).is_some_and(|pf| {
+                !skipped_in_request_phase(ctx, tracked, index)
+                    && crate::condition::may_execute_before_body(&pf.conditions, ctx.request)
+                    && matches!(&pf.filter, AnyFilter::Http(filter) if filter.selected_upstream_request_body_access().is_writable())
+            })
+        })
+    }
+
     /// Run all selected-upstream request body filters in pipeline order.
     ///
     /// Runs after the request phase has selected an upstream cluster, over
@@ -698,7 +710,9 @@ impl FilterPipeline {
             let Some(pf) = self.filters.get(idx) else {
                 continue;
             };
-            if skipped_in_request_phase(ctx, request_phase_tracked, idx) {
+            if skipped_in_request_phase(ctx, request_phase_tracked, idx)
+                || !crate::condition::may_execute_before_body(&pf.conditions, ctx.request)
+            {
                 trace!(
                     filter = pf.filter.name(),
                     "skipped selected-upstream request body (not executed in request phase)"
@@ -754,10 +768,11 @@ impl FilterPipeline {
         if self.bound_upstream_request_body_filter_indices.is_empty() {
             return Ok(FilterAction::Continue);
         }
+        let limit = self.request_body_limit(self.request_body_mode_for(ctx.request));
         let (action, rewrote) = self.execute_http_bound_upstream_request_body(ctx).await?;
         if rewrote && matches!(action, FilterAction::Continue) {
             let rewritten = ctx.buffered_request_body.clone().unwrap_or_default();
-            if rewritten.len() > self.selected_upstream_request_body_limit() {
+            if rewritten.len() > limit {
                 return Ok(FilterAction::Reject(Rejection::status(413)));
             }
             ctx.extensions.insert(BoundRequestBodyRewrite(rewritten));

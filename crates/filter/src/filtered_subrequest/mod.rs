@@ -1079,14 +1079,14 @@ impl FilteredSubrequestExecutor {
             tokio::time::timeout_at(step_deadline.into(), async {
             let mut request_body = Some(current_request.body.clone());
             if body_exceeds_limit(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 request_body.as_ref().map_or(0, Bytes::len),
             ) {
                 return Ok(RawResponse::Rejected(Rejection::status(413)));
             }
 
             let pre_read_body = matches!(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 crate::BodyMode::StreamBuffer { .. }
             );
 
@@ -1162,7 +1162,7 @@ impl FilteredSubrequestExecutor {
             // canonical iteration input (D5). The transport reframes from the
             // adapted bytes, so no explicit Content-Length stamping is needed.
             // Gated on participation and a selected upstream.
-            if pipeline.body_capabilities().needs_selected_upstream_request_body
+            if matches!(filter_ctx.request_body_mode, crate::BodyMode::StreamBuffer { .. })
                 && filter_ctx.upstream.is_some()
             {
                 let action = pipeline
@@ -1171,12 +1171,10 @@ impl FilteredSubrequestExecutor {
                 if let FilterAction::Reject(rejection) = action {
                     return Ok(RawResponse::Rejected(rejection));
                 }
-                // A 413 is only meaningful when a writer may have grown the body;
-                // check against the same listener-clamped limit as every path.
-                if pipeline.body_capabilities().any_selected_upstream_request_body_writer
-                    && request_body.as_ref().map_or(0, Bytes::len)
-                        > pipeline.selected_upstream_request_body_limit()
-                {
+                let writer_ran = pipeline.selected_body_writer_for(&filter_ctx);
+                if writer_ran && request_body.as_ref().is_some_and(|body| {
+                    body.len() > pipeline.request_body_limit(pipeline.request_body_mode_for(filter_ctx.request))
+                }) {
                     return Ok(RawResponse::Rejected(Rejection::status(413)));
                 }
                 // Enforce the retained-state ceiling before dialing, like every
@@ -1190,7 +1188,7 @@ impl FilteredSubrequestExecutor {
                 }
                 #[cfg(feature = "chain-binding")]
                 {
-                    body_bound = pipeline.body_capabilities().any_selected_upstream_request_body_writer;
+                    body_bound = writer_ran;
                 }
                 // Re-pin the staged upstream once more. This phase received a
                 // mutable `ctx` and may have rewritten `ctx.upstream` after the

@@ -6,6 +6,39 @@ context access, and short-circuit behavior. For a first filter, follow the
 filter crate. The [filter system documentation](../filters/README.md) is the
 API reference.
 
+## Request-specific body processing
+
+Use existing filter conditions to limit full-body inspection to an endpoint:
+
+```yaml
+- filter: my_inspector
+  conditions:
+    - when:
+        methods: [POST]
+        path: /inspect
+```
+
+Before reading a request body, Core excludes request-body requirements proven
+inactive by the original method/path. The normal condition dispatcher also
+skips their hooks when another filter requires buffering. A matching `unless`
+excludes a filter only when its whole predicate is decidable at this point.
+Header, gRPC, and upstream predicates remain conservative because early
+method/path evaluation cannot settle them. The same target exclusion covers
+pre-read, bound-upstream, and selected-upstream body participants. Other
+applicable filters and configured transfer/buffer limits still apply.
+
+Custom protocol adapters must call
+`pipeline.request_body_mode_for(&request)` before reading a request body.
+`pipeline.body_capabilities().request_body_mode` remains the conservative
+static inventory: existing adapters still compile and retain legacy buffering
+and buffer limits until migrated. Response capabilities still use the inventory.
+
+Matching full-JSON inspections still wait for end-of-stream. A prefix can
+contain a useful field while later bytes contain malformed JSON or duplicate
+members. This API does not introduce early forwarding: the current pre-read
+pass records `Release` but continues reading to end-of-stream. An early-release
+implementation must preserve other readers, writers, limits, and retry replay.
+
 ## Auto-Discovery (Recommended)
 
 An external filter crate registers itself at build time. Praxis needs a
