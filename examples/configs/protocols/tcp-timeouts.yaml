@@ -10,8 +10,11 @@
 # `tcp_max_duration_secs` caps the total session
 # duration in seconds.
 #
-# All are optional. When unset, the built-in session
-# and idle defaults apply.
+# All are optional. Without `tcp_idle_timeout_ms`, the
+# built-in five-minute session default applies. A shorter
+# idle window keeps that default; a window of five
+# minutes or longer suppresses it unless
+# `tcp_session_timeout_ms` is set explicitly.
 #
 #   Client -> TCP -> Praxis :5432 -> TCP -> PostgreSQL :15432
 #

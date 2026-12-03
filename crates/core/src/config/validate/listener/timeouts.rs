@@ -18,9 +18,6 @@ use crate::{
 /// Default TCP session timeout in milliseconds (5 minutes).
 const DEFAULT_TCP_SESSION_TIMEOUT_MS: u64 = 300_000;
 
-/// Default TCP idle timeout in milliseconds (1 hour).
-const DEFAULT_TCP_IDLE_TIMEOUT_MS: u64 = 3_600_000;
-
 /// Maximum allowed TCP max duration in seconds (24 hours).
 const MAX_TCP_DURATION_SECS: u64 = 86_400;
 
@@ -28,26 +25,22 @@ const MAX_TCP_DURATION_SECS: u64 = 86_400;
 // Timeout Defaults
 // -----------------------------------------------------------------------------
 
-/// Apply default TCP timeouts when not explicitly configured.
+/// Apply the default TCP session timeout when neither timeout overrides it.
 ///
-/// An explicit idle timeout suppresses the session-timeout default so the
-/// idle timer can govern a session that stays active past five minutes. A
-/// listener that sets neither keeps the historical five-minute session
-/// deadline.
+/// Idle detection is opt-in. An idle window shorter than the historical
+/// five-minute session default keeps that default: the idle timer fires first
+/// for an idle session, and active sessions still end at five minutes. An idle
+/// window of five minutes or longer suppresses the default, so the idle timer
+/// can govern a session that stays active that long. Setting
+/// `tcp_session_timeout_ms` explicitly always wins.
 pub(super) fn apply_tcp_defaults(listener: &mut Listener) {
     if listener.protocol != ProtocolKind::Tcp {
         return;
     }
-    let idle_configured = listener.tcp_idle_timeout_ms.is_some();
-    if listener.tcp_idle_timeout_ms.is_none() {
-        debug!(
-            listener = %listener.name,
-            default_ms = DEFAULT_TCP_IDLE_TIMEOUT_MS,
-            "applying default TCP idle timeout"
-        );
-        listener.tcp_idle_timeout_ms = Some(DEFAULT_TCP_IDLE_TIMEOUT_MS);
-    }
-    if listener.tcp_session_timeout_ms.is_none() && !idle_configured {
+    let keeps_session_default = listener
+        .tcp_idle_timeout_ms
+        .is_none_or(|idle_ms| idle_ms < DEFAULT_TCP_SESSION_TIMEOUT_MS);
+    if listener.tcp_session_timeout_ms.is_none() && keeps_session_default {
         debug!(
             listener = %listener.name,
             default_ms = DEFAULT_TCP_SESSION_TIMEOUT_MS,
@@ -264,7 +257,7 @@ filter_chains:
     }
 
     #[test]
-    fn tcp_listener_gets_default_timeouts() {
+    fn tcp_listener_gets_default_session_timeout() {
         let yaml = r#"
 listeners:
   - name: db
@@ -279,9 +272,8 @@ listeners:
             "TCP listener should get the historical 5-minute session deadline"
         );
         assert_eq!(
-            config.listeners[0].tcp_idle_timeout_ms,
-            Some(3_600_000),
-            "TCP listener should get a 1-hour idle timeout"
+            config.listeners[0].tcp_idle_timeout_ms, None,
+            "the idle timeout is opt-in, so no default is applied"
         );
     }
 
@@ -304,6 +296,29 @@ listeners:
         assert_eq!(
             config.listeners[0].tcp_session_timeout_ms, None,
             "setting an idle timeout must not silently impose the 5-minute session deadline"
+        );
+    }
+
+    #[test]
+    fn short_idle_timeout_keeps_session_default() {
+        let yaml = r#"
+listeners:
+  - name: db
+    address: "0.0.0.0:5432"
+    protocol: tcp
+    upstream: "10.0.0.1:5432"
+    tcp_idle_timeout_ms: 240000
+"#;
+        let config = Config::from_yaml(yaml).unwrap();
+        assert_eq!(
+            config.listeners[0].tcp_idle_timeout_ms,
+            Some(240_000),
+            "a short idle timeout is preserved"
+        );
+        assert_eq!(
+            config.listeners[0].tcp_session_timeout_ms,
+            Some(300_000),
+            "an idle timeout below five minutes keeps the session cap for extra protection"
         );
     }
 
@@ -353,9 +368,8 @@ listeners:
             "explicit session timeout should be preserved"
         );
         assert_eq!(
-            config.listeners[0].tcp_idle_timeout_ms,
-            Some(3_600_000),
-            "the idle timeout default still applies"
+            config.listeners[0].tcp_idle_timeout_ms, None,
+            "the idle timeout stays opt-in when only the session timeout is set"
         );
     }
 

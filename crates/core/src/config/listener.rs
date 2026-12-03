@@ -210,10 +210,11 @@ pub struct Listener {
     ///
     /// When no bytes move in either direction for this duration, the
     /// session closes gracefully. Only applies to `protocol: tcp`
-    /// listeners; rejected on HTTP listeners. Defaults to 3,600,000 ms
-    /// (1 hour). The hard `tcp_session_timeout_ms` and
-    /// `tcp_max_duration_secs` limits still apply; the earliest deadline
-    /// wins.
+    /// listeners; rejected on HTTP listeners. Off unless set. An idle
+    /// window shorter than the five-minute session default keeps that
+    /// default; a window of five minutes or longer suppresses it. The hard
+    /// `tcp_session_timeout_ms` and `tcp_max_duration_secs` limits still
+    /// apply when set, and the earliest deadline wins.
     #[serde(default)]
     pub tcp_idle_timeout_ms: Option<u64>,
 

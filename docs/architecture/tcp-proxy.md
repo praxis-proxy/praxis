@@ -96,14 +96,17 @@ Static-upstream mode skips the peek and the `ClientHello` flows through
 | ------- | ----- | ------ |
 | SNI peek | 5 seconds, fixed | The `ClientHello` read, filter-routed mode only. On expiry the connection closes without running filters. It stops a slow-drip client from holding a connection and semaphore permit. |
 | Session (`tcp_session_timeout_ms`) | per listener | The `copy_bidirectional` phase. Active connections end at the deadline even with data in flight. |
-| Idle (`tcp_idle_timeout_ms`) | per listener, default 1 hour | The `copy_bidirectional` phase. Any byte read or written in either direction resets the clock. On expiry both write halves shut down with FIN rather than RST. |
+| Idle (`tcp_idle_timeout_ms`) | per listener, opt-in | The `copy_bidirectional` phase. Any byte read or written in either direction resets the clock. On expiry both write halves shut down with FIN rather than RST. The FIN handshake is bounded so a peer that stopped reading cannot hold the connection permit. |
 | Max duration (`tcp_max_duration_secs`) | per listener | Everything from admission: shared setup, forwarding, and Hyper's TLS handshake. |
 | Upstream connect | 10 seconds, fixed | DNS resolution and TCP connect, wrapped in `tokio::time::timeout`. |
 
 The session and idle timers start when forwarding starts. The earliest
-deadline wins. Setting `tcp_idle_timeout_ms` explicitly suppresses the
-five-minute session-timeout default, so an idle-only policy does not also
-get a hard five-minute cap.
+deadline wins. Idle detection is off unless `tcp_idle_timeout_ms` is set.
+An idle window shorter than the five-minute session default keeps that
+default, so active sessions still end at five minutes. A window of five
+minutes or longer suppresses it, so the idle timer can govern a session that
+stays active that long; set `tcp_session_timeout_ms` explicitly to keep a
+hard deadline alongside it.
 
 Pingora's pre-TLS callback starts the max-duration budget before its
 handshake, but Pingora fixes that handshake's own timeout at 60 seconds. A

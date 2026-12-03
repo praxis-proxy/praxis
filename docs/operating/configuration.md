@@ -251,12 +251,14 @@ TCP listeners set `protocol: tcp` and exactly one of `upstream` (a static
 address) or `cluster` (load-balanced). Filter chains are optional.
 
 - `tcp_idle_timeout_ms` closes a session after no bytes move in either
-  direction for that duration. The default is 3,600,000 ms (1 hour). Setting
-  it explicitly prevents the session-timeout default below from being applied,
-  so the idle timer can govern a session that stays active past five minutes.
+  direction for that duration. It is off unless set. An idle window shorter
+  than the five-minute session default keeps that default as extra
+  protection; a window of five minutes or longer suppresses it so the idle
+  timer can govern a session that stays active that long. Set
+  `tcp_session_timeout_ms` explicitly to keep a hard deadline as well.
 - `tcp_session_timeout_ms` is a hard deadline after which active connections
   are terminated, regardless of activity. It defaults to 300,000 ms (5
-  minutes) unless `tcp_idle_timeout_ms` is set.
+  minutes) when `tcp_idle_timeout_ms` is unset or shorter than five minutes.
 - `tcp_max_duration_secs` caps the total session duration, regardless of
   activity.
 
