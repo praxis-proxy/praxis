@@ -315,17 +315,26 @@ pub struct HttpFilterContext<'a> {
     /// The port tells apart connections from the same IP, such as every
     /// client of a loopback listener. IPv4-mapped IPv6 addresses are
     /// normalized to IPv4, as in [`client_addr`], whose IP this matches.
-    /// `None` on a Unix-socket listener.
+    /// `None` on a Unix-socket listener, and in a sub-request whose
+    /// [`SubrequestRuntime`] was built with [`new`] rather than
+    /// [`from_context`].
     ///
     /// [`client_addr`]: Self::client_addr
+    /// [`SubrequestRuntime`]: crate::SubrequestRuntime
+    /// [`new`]: crate::SubrequestRuntime::new
+    /// [`from_context`]: crate::SubrequestRuntime::from_context
     pub client_socket_addr: Option<SocketAddr>,
 
     /// Local address and port the downstream connection arrived on.
     ///
     /// With [`client_socket_addr`], this is the connection's 4-tuple. A
-    /// listener bound to a wildcard such as `0.0.0.0` reports the IP the
-    /// client dialed. IPv4-mapped IPv6 addresses are normalized to IPv4.
-    /// `None` on a Unix-socket listener.
+    /// listener bound to a wildcard such as `0.0.0.0` reports the specific
+    /// local IP that accepted the connection. That address is after any
+    /// destination NAT: behind a Docker port mapping or a Kubernetes Service
+    /// it is the container or pod address, not the one the client dialed.
+    /// IPv4-mapped IPv6 addresses are normalized to IPv4. `None` on a
+    /// Unix-socket listener, and in the sub-requests
+    /// [`client_socket_addr`] describes.
     ///
     /// [`client_socket_addr`]: Self::client_socket_addr
     pub local_socket_addr: Option<SocketAddr>,

@@ -1415,6 +1415,37 @@ fn response_continuation_retains_branch_execution_across_callbacks() {
 }
 
 #[test]
+fn response_continuation_carries_the_connection_addresses() {
+    use std::{sync::Arc, time::Instant};
+
+    let client: std::net::SocketAddr = "192.0.2.7:50123".parse().unwrap();
+    let local: std::net::SocketAddr = "198.51.100.1:8080".parse().unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    context.client_addr = Some(client.ip());
+    context.client_socket_addr = Some(client);
+    context.local_socket_addr = Some(local);
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        Arc::clone(&pipeline),
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::OK,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    continuation.with_response_context(|_, context, _| {
+        assert_eq!(context.client_addr, Some(client.ip()), "the client IP is carried");
+        assert_eq!(context.client_socket_addr, Some(client), "the client port is carried");
+        assert_eq!(context.local_socket_addr, Some(local), "the local address is carried");
+    });
+}
+
+#[test]
 fn runtime_from_context_carries_the_connection_addresses() {
     let request = crate::test_utils::make_request(http::Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&request);
