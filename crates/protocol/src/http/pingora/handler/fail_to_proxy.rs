@@ -4,8 +4,6 @@
 //! Structured error responses for fatal proxy errors.
 
 #[cfg(feature = "pingora")]
-use bytes::Bytes;
-#[cfg(feature = "pingora")]
 use http::HeaderValue;
 #[cfg(feature = "pingora")]
 use pingora_core::ErrorType;
@@ -306,31 +304,13 @@ async fn write_error_response(
         return done(err.status);
     };
 
-    let is_head = session.req_header().method == http::Method::HEAD;
-    send_error_response(session, header, body, is_head).await;
+    crate::http::pingora::convert::send_error_response(session, header, body).await;
     done(err.status)
 }
 
 // -----------------------------------------------------------------------------
 // Response Writing (continued)
 // -----------------------------------------------------------------------------
-
-/// Write the error response directly to the downstream session.
-///
-/// The raw downstream writer intentionally bypasses response modules. Synthetic
-/// proxy errors must not be transformed by filters such as compression after
-/// their content length and provider envelope have been finalized.
-#[cfg(feature = "pingora")]
-async fn send_error_response(session: &mut Session, header: pingora_http::ResponseHeader, body: Bytes, is_head: bool) {
-    let response_body = if is_head { Bytes::new() } else { body };
-    if let Err(e) = session
-        .as_downstream_mut()
-        .write_error_response(header, response_body)
-        .await
-    {
-        debug!(error = %e, "failed to write error response");
-    }
-}
 
 /// Build a response header with content-type and content-length.
 #[cfg(feature = "pingora")]

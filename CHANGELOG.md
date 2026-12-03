@@ -126,7 +126,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   rejection, and the default body is the RFC 9457 Problem Details document
   (`application/problem+json`) instead of the previous
   `{"error":"request body too large"}` JSON. Clients that parse the old
-  envelope must read `detail` instead of `error`.
+  envelope must read `detail` instead of `error`. Plain HTTP body-limit
+  responses bypass proxy compression and include `Cache-Control: no-transform`.
 
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a

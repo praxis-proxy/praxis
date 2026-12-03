@@ -64,6 +64,10 @@ pub(in crate::http) fn body_limit_rejection(
     // headers would have to drop or replace obs-text values.
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::CONTENT_TYPE, content_type);
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-transform"),
+    );
     let mut rejection = Rejection::status(413).with_body(body);
     rejection.header_map = Some(Box::new(headers));
     rejection
