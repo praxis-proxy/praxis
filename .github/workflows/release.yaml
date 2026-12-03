@@ -431,8 +431,9 @@ jobs:
           discovery_deadline=$(( $(date +%s) + 5 * 60 ))
           while :; do
             pending=""
+            # PR runs can report the head SHA while testing a merge commit.
             if runs=$(gh api "repos/$REPO/actions/workflows/fips.yaml/runs?head_sha=$sha&per_page=100" \
-              --jq '.workflow_runs[] | "\(.id) \(.status)"'); then
+              --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.id) \(.status)"'); then
               while read -r id status; do
                 [ -n "$id" ] || continue
                 job=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
