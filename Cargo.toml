@@ -65,9 +65,11 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "http-proto", "reqwest-client", "tls-provider-agnostic", "tls-roots", "trace"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 # Temporary fork: https://github.com/praxis-proxy/pingora
-pingora-core = { version = "0.11.4", package = "quixotic-plecostomus-core", features = ["rustls", "connection_filter"] }
-pingora-http = { version = "0.11.4", package = "quixotic-plecostomus-http" }
-pingora-proxy = { version = "0.11.4", package = "quixotic-plecostomus-proxy", features = ["rustls"] }
+# Upload-writer hooks are not in published 0.11.4. Keep all three packages on
+# one revision; replace this temporary pin after publication (issue #1598).
+pingora-core = { git = "https://github.com/rkaplan-hub/pingora.git", rev = "5c933247cda0223f3adf2b875a7aa6016794baa4", version = "0.11.4", package = "quixotic-plecostomus-core", features = ["rustls", "connection_filter"] }
+pingora-http = { git = "https://github.com/rkaplan-hub/pingora.git", rev = "5c933247cda0223f3adf2b875a7aa6016794baa4", version = "0.11.4", package = "quixotic-plecostomus-http" }
+pingora-proxy = { git = "https://github.com/rkaplan-hub/pingora.git", rev = "5c933247cda0223f3adf2b875a7aa6016794baa4", version = "0.11.4", package = "quixotic-plecostomus-proxy", features = ["rustls"] }
 percent-encoding = "2.3.2"
 rand = "0.10.4"
 plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "line_series"] }
