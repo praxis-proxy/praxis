@@ -69,6 +69,13 @@ pub(crate) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// hold a connection (and semaphore permit) indefinitely.
 const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Grace period for the FIN handshake after an idle or session timeout.
+///
+/// A peer that stopped reading can leave `shutdown` blocked on a full
+/// socket buffer, which would hold the connection permit. The buffered
+/// data is best-effort by this point, so give up after a short wait.
+const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Claims held from TCP admission until upstream and downstream close.
 pub(super) struct TcpAdmission {
     /// Descriptor forecast claim, settled on upstream connection.
@@ -1044,9 +1051,17 @@ async fn wait_for_idle(idle: &IdleTracker, timeout: Option<Duration>) {
 }
 
 /// Shut down a stream's write half, logging rather than failing the close path.
+///
+/// Bounded by [`SHUTDOWN_GRACE_TIMEOUT`] so a peer that stopped reading cannot
+/// block the flush and hold the connection permit.
 async fn shutdown_quietly<S: AsyncWrite + Unpin>(stream: &mut S, upstream_addr: &str) {
-    if let Err(e) = stream.shutdown().await {
-        debug!(upstream = %upstream_addr, error = %e, "could not shut down TCP stream");
+    match tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, stream.shutdown()).await {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => debug!(upstream = %upstream_addr, error = %e, "could not shut down TCP stream"),
+        Err(_) => {
+            let timeout_ms = u64::try_from(SHUTDOWN_GRACE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            debug!(upstream = %upstream_addr, timeout_ms, "TCP stream shutdown timed out");
+        },
     }
 }
 
@@ -1515,14 +1530,26 @@ mod tests {
         let idle = IdleTracker::new();
         let wait = wait_for_idle(&idle, Some(Duration::from_secs(10)));
         tokio::pin!(wait);
+
+        // Poll once so the waiter arms its sleep for the first window.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut wait).await.is_err(),
+            "the idle future must stay pending before the window elapses"
+        );
+
         tokio::time::advance(Duration::from_secs(9)).await;
         idle.touch();
-        tokio::time::advance(Duration::from_secs(9)).await;
+
+        // Let the armed sleep expire, then poll again. The waiter must
+        // recheck the clock after waking instead of firing on the stale
+        // deadline.
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(1), &mut wait).await.is_err(),
             "activity before the deadline must extend it"
         );
-        tokio::time::advance(Duration::from_secs(1)).await;
+
+        tokio::time::advance(Duration::from_secs(9)).await;
         tokio::time::timeout(Duration::from_secs(1), wait)
             .await
             .expect("the extended idle window should eventually elapse");
@@ -1551,6 +1578,39 @@ mod tests {
             0,
             "shutdown must send EOF to the peer"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_quietly_gives_up_on_a_stalled_peer() {
+        struct StalledShutdown;
+
+        impl AsyncWrite for StalledShutdown {
+            fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let mut stream = StalledShutdown;
+        let shutdown = shutdown_quietly(&mut stream, "10.0.0.1:5432");
+        tokio::pin!(shutdown);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut shutdown)
+                .await
+                .is_err(),
+            "a stalled shutdown must not complete before the grace period"
+        );
+        tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT).await;
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .expect("the shutdown must give up after the grace period");
     }
 
     #[tokio::test(start_paused = true)]
