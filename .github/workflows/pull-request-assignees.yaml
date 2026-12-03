@@ -22,7 +22,7 @@ permissions: {}
 
 jobs:
   assignees:
-    uses: praxis-proxy/conventions/.github/workflows/pr-assignees.yaml@5925567b3cd1c3f97ac6c5f8862db988e6321b55 # unreleased, after v0.3.0
+    uses: praxis-proxy/conventions/.github/workflows/pr-assignees.yaml@d663aed511df545b9775ae371b1f49523db60ba6 # conventions PR #67
     with:
       maintainer-teams: core-maintainers
       reviewer-teams: core-reviewers
