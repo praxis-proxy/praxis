@@ -324,9 +324,11 @@ The fields filters most often read or write:
   IP from the TCP connection, `downstream_tls` says whether the client
   connection uses TLS, and `health_registry` holds endpoint health state.
 - `client_socket_addr` and `local_socket_addr` are the connection's client
-  and local addresses with their ports. The client port tells apart
-  connections from one IP, such as every client of a loopback listener.
-  Both are `None` on a Unix-socket listener.
+  and local addresses with their ports; together they are the connection's
+  4-tuple. The client port alone tells apart connections from one IP to the
+  same local address, such as every client of a loopback listener. Both are
+  `None` on a Unix-socket listener and in a sub-request built with
+  `SubrequestRuntime::new` instead of `SubrequestRuntime::from_context`.
 - `ctx.cluster` and `ctx.upstream` select the upstream cluster and a specific
   endpoint. Earlier filters may already have set them.
 - `ctx.rewritten_path` rewrites the upstream request path, and the router

@@ -308,17 +308,21 @@ pub struct HttpFilterContext<'a> {
     pub branch_iterations: HashMap<Arc<str>, u32>,
 
     /// Downstream client IP address (from the TCP connection).
+    ///
+    /// IPv4-mapped IPv6 addresses such as `::ffff:192.0.2.7` are normalized
+    /// to IPv4, so compare against the IPv4 form.
     pub client_addr: Option<IpAddr>,
 
     /// Downstream client address and port (from the TCP connection).
     ///
-    /// The port tells apart connections from the same IP, such as every
-    /// client of a loopback listener. IPv4-mapped IPv6 addresses are
-    /// normalized to IPv4, as in [`client_addr`], whose IP this matches.
-    /// `None` on a Unix-socket listener, and in a sub-request whose
-    /// [`SubrequestRuntime`] was built with [`new`] rather than
-    /// [`from_context`].
+    /// With [`local_socket_addr`], this is the connection's 4-tuple. The port
+    /// alone tells apart connections from one IP to the same local address,
+    /// such as every client of a loopback listener. Its IP matches
+    /// [`client_addr`], normalized the same way. `None` on a Unix-socket
+    /// listener, and in a sub-request whose [`SubrequestRuntime`] was built
+    /// with [`new`] rather than [`from_context`].
     ///
+    /// [`local_socket_addr`]: Self::local_socket_addr
     /// [`client_addr`]: Self::client_addr
     /// [`SubrequestRuntime`]: crate::SubrequestRuntime
     /// [`new`]: crate::SubrequestRuntime::new
