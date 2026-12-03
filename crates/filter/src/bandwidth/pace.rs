@@ -1106,7 +1106,7 @@ mod tests {
         let schedule = Schedule::new(100, 0);
         let mut plan = PaceReservation::planned(vec![schedule.prepare(100)]);
         let pending = tokio::time::timeout(Duration::from_millis(1), plan.acquire_prefix(100, None)).await;
-        assert!(pending.is_err());
+        pending.expect_err("admission must still be waiting when the timeout cancels it");
         assert_eq!(
             plan.remaining(),
             100,
