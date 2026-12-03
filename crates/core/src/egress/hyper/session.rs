@@ -6,7 +6,10 @@
 use std::{
     fmt, mem,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -24,7 +27,7 @@ use tokio_rustls::rustls::ProtocolVersion;
 use tracing::debug;
 
 use super::{
-    body::{BodyFrame, BodySender, RequestBody},
+    body::{BodyFrame, BodySender, RequestBody, WriteTicket},
     connection::{Connection, Exchange, Protocol, ResponseFuture},
     describe,
     pool::PoolKey,
@@ -140,6 +143,18 @@ pub struct HyperSession {
     /// How far the request got.
     outbound: Outbound,
 
+    /// Accepted payload from completed controlled prefixes.
+    body_sent: u64,
+
+    /// Caller-owned evidence published only when the staged request dispatches.
+    dispatch_observer: Option<Arc<AtomicBool>>,
+
+    /// Declared payload length, when HTTP/1 completes without polling another frame.
+    expected_body: Option<u64>,
+
+    /// Current controlled prefix, including progress visible during cancellation.
+    pending_body: Option<Arc<WriteTicket>>,
+
     /// Per-read limit, until the caller takes over pacing.
     read_timeout: Option<Duration>,
 
@@ -154,6 +169,11 @@ pub struct HyperSession {
 }
 
 impl HyperSession {
+    /// Sample this controller when the final exchange ends and starts idle retention.
+    pub fn set_idle_overload(&mut self, signal: Arc<crate::overload::Signal>) {
+        self.exchange.set_idle_overload(signal);
+    }
+
     /// Start an exchange on `connection` for `peer`, to return to `key`.
     pub(super) fn new(connection: Connection, key: PoolKey, peer: &PeerSpec) -> Self {
         let exchange = connection.begin_exchange(peer.connection.idle_timeout);
@@ -165,6 +185,10 @@ impl HyperSession {
             interim: None,
             key,
             outbound: Outbound::Unsent,
+            body_sent: 0,
+            dispatch_observer: None,
+            expected_body: None,
+            pending_body: None,
             read_timeout: peer.connection.read_timeout,
             sni: Arc::clone(&peer.sni),
             trailers: None,
@@ -176,6 +200,7 @@ impl HyperSession {
     /// stream and on HTTP/1 leaves the connection to hyper to close unless
     /// the exchange had finished.
     fn abandon(&mut self) {
+        self.cancel_pending_request_body();
         self.outbound = Outbound::Done;
         self.inbound = Inbound::Closed;
         self.interim = None;
@@ -268,6 +293,9 @@ impl HyperSession {
             self.interim = Some(watch_interim(&mut request));
         }
         self.inbound = Inbound::Awaiting(self.connection.send(request));
+        if let Some(observer) = self.dispatch_observer.take() {
+            observer.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -288,11 +316,15 @@ impl HyperSession {
         Ok(())
     }
 
-    /// Record `err` as the end of the exchange and return it as an error.
+    /// Record `err` as the end of the exchange and return it as an error,
+    /// keeping the HTTP/2 reason of a stream or connection error.
     fn fail(&mut self, err: &hyper::Error) -> EgressError {
         let message = describe(err);
         self.inbound = Inbound::Failed(message.clone());
-        EgressError::Io(message)
+        let first: &(dyn std::error::Error + 'static) = err;
+        let h2_error = std::iter::successors(Some(first), |cause| cause.source())
+            .find_map(|cause| cause.downcast_ref::<h2::Error>());
+        crate::egress::exchange_error(h2_error, message)
     }
 
     /// Finish with the session and hand back its connection when it can
@@ -405,6 +437,7 @@ impl HyperSession {
     /// Feed `frame` to the streamed request body.
     async fn push(&mut self, frame: BodyFrame) -> Result<(), EgressError> {
         let ends = frame.ends_body();
+        let bytes = frame.queued_bytes();
         let sender = match &self.outbound {
             Outbound::Streaming(sender) => sender,
             Outbound::Unsent => return Err(no_request_head()),
@@ -420,6 +453,7 @@ impl HyperSession {
                     EgressError::Io("the upstream connection stopped taking the request body".to_owned())
                 })?;
         }
+        self.body_sent = self.body_sent.saturating_add(bytes);
         if ends {
             self.outbound = Outbound::Done;
         }
@@ -478,6 +512,10 @@ impl HyperSession {
 }
 
 impl Session for HyperSession {
+    fn track_request_dispatch(&mut self, dispatched: Arc<AtomicBool>) {
+        self.dispatch_observer = Some(dispatched);
+    }
+
     fn reused(&self) -> bool {
         self.exchange.reused()
     }
@@ -489,6 +527,11 @@ impl Session for HyperSession {
             ));
         }
 
+        self.expected_body = head
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok());
         let request = self.build_request(head)?;
         within(self.write_timeout, Phase::Write, self.connection.ready())
             .await?
@@ -500,7 +543,10 @@ impl Session for HyperSession {
     async fn send_request_body(&mut self, chunk: Bytes, end_of_stream: bool) -> Result<(), EgressError> {
         if matches!(self.outbound, Outbound::Head(_)) {
             if end_of_stream {
-                return self.dispatch(RequestBody::full(chunk));
+                let bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                self.dispatch(RequestBody::full(chunk))?;
+                self.body_sent = self.body_sent.saturating_add(bytes);
+                return Ok(());
             }
             self.dispatch_streaming()?;
         }
@@ -513,7 +559,49 @@ impl Session for HyperSession {
         self.push(frame).await
     }
 
+    async fn send_request_body_controlled(&mut self, chunk: Bytes, end_of_stream: bool) -> Result<(), EgressError> {
+        if matches!(self.outbound, Outbound::Head(_)) {
+            self.dispatch_streaming()?;
+        }
+        let (frame, ticket, accepted) = BodyFrame::controlled(chunk, end_of_stream);
+        self.pending_body = Some(ticket);
+        let result = async {
+            self.push(frame).await?;
+            within(self.write_timeout, Phase::Write, accepted)
+                .await?
+                .map_err(|_closed| EgressError::Io("upstream did not accept the controlled body prefix".into()))
+        }
+        .await;
+        if let Some(completed) = self.pending_body.take() {
+            if result.is_err() {
+                completed.cancel();
+            }
+            self.body_sent = self.body_sent.saturating_add(completed.accepted_bytes());
+        }
+        result
+    }
+
+    fn cancel_pending_request_body(&mut self) {
+        if let Some(ticket) = &self.pending_body {
+            ticket.cancel();
+        }
+    }
+
+    fn request_body_bytes_sent(&self) -> Option<u64> {
+        Some(
+            self.body_sent
+                .saturating_add(self.pending_body.as_ref().map_or(0, |ticket| ticket.accepted_bytes())),
+        )
+    }
+
     async fn finish_request(&mut self) -> Result<(), EgressError> {
+        if self.connection.protocol() == Protocol::Http1
+            && matches!(self.outbound, Outbound::Streaming(_))
+            && self.expected_body == Some(self.body_sent)
+        {
+            self.outbound = Outbound::Done;
+            return Ok(());
+        }
         match self.outbound {
             Outbound::Head(_) => self.dispatch(RequestBody::empty()),
             Outbound::Streaming(_) => self.push(BodyFrame::Last(Bytes::new())).await,
@@ -527,6 +615,22 @@ impl Session for HyperSession {
             self.dispatch_streaming()?;
         }
         within(self.read_timeout, Phase::Read, self.next_head()).await?
+    }
+
+    async fn try_read_final_response_head(&mut self) -> bool {
+        let Inbound::Awaiting(pending) = &mut self.inbound else {
+            return false;
+        };
+        let available = std::future::poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx))).await;
+        let Poll::Ready(Ok(response)) = available else {
+            return false;
+        };
+        // The response future yields only a final head. Queued informational
+        // heads must not obscure an already completed rejection on this path.
+        self.interim = None;
+        self.accept_final(response);
+        self.outbound = Outbound::Done;
+        true
     }
 
     fn response_head(&self) -> Result<ResponseHead<'_>, EgressError> {
@@ -915,6 +1019,23 @@ mod tests {
             204,
             "the final head follows the buffered interim heads"
         );
+    }
+
+    #[tokio::test]
+    async fn http2_resets_keep_their_retry_class() {
+        for (reason, refused) in [(h2::Reason::INTERNAL_ERROR, false), (h2::Reason::REFUSED_STREAM, true)] {
+            let peer = resetting_http2_upstream(reason).await;
+            let mut session = open(&peer).await;
+            send_get(&mut session).await;
+
+            let error = session.read_response_head().await.unwrap_err();
+
+            if refused {
+                assert!(matches!(error, EgressError::Refused(_)), "{reason:?}: {error}");
+            } else {
+                assert!(matches!(error, EgressError::Aborted(_)), "{reason:?}: {error}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1585,6 +1706,22 @@ mod tests {
             method: Method::GET,
             target: target.to_owned(),
         }
+    }
+
+    /// A prior-knowledge HTTP/2 upstream that resets every stream with
+    /// `reason` before answering it.
+    async fn resetting_http2_upstream(reason: h2::Reason) -> PeerSpec {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = PeerSpec::new(listener.local_addr().unwrap(), false, "api.test");
+        Arc::make_mut(&mut peer.connection).http_version = UpstreamHttpVersion::H2;
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                respond.send_reset(reason);
+            }
+        });
+        peer
     }
 
     /// A prior-knowledge HTTP/2 upstream, presenting `sni` as its server

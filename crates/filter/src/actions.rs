@@ -38,6 +38,15 @@ pub trait StreamingResponseBody: Send + 'static {
     /// This operation must be idempotent.
     async fn cancel(&mut self);
 
+    /// Cancel after the protocol owner has recovered the shared extensions.
+    ///
+    /// A source that needs those extensions for its terminal hooks can borrow
+    /// them for cancellation and return them before the listener completes.
+    #[doc(hidden)]
+    async fn cancel_with_extensions(&mut self, _extensions: &mut RequestExtensions) {
+        self.cancel().await;
+    }
+
     /// Exchange request extensions with the protocol lifecycle owner.
     ///
     /// Most streaming bodies do not own filter extensions and use this

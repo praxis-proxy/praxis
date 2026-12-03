@@ -11,11 +11,13 @@ Requires Cargo feature: `cloud-events-filter`.
 
 Experimental: requires the off-by-default `cloud-events-filter` feature. Review its best-effort delivery limitations before using it in production.
 
+With `chain-binding`, set the common `outbound_chain` field on a publisher instance to filter its delivery requests. The configured `destination` remains pinned.
+
 ## Configuration
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
-| `on` | `request` \| `response_headers` \| `response_complete` \| `request_complete` | yes | Choose `response_complete` for a final bodyless response or response-body end-of-stream, and `request_complete` for terminal success, aborts, or early failures. `request_complete` is supported only in listener pipelines. Response conditions use the final response at this filter's position; if unavailable, header-dependent conditions skip publication and status-only conditions require a known written status. For `request_complete`, `response.status` is unavailable when no status was written; a required mapping then suppresses the event. |
+| `on` | `request` \| `response_headers` \| `response_complete` \| `request_complete` | yes | Choose `response_complete` for a final bodyless response or response-body end-of-stream, and `request_complete` for terminal success, aborts, or early failures. `request_complete` is supported in listener pipelines and outbound callouts. Iterative router steps do not support it. Response conditions use the final response at this filter's position; if unavailable, header-dependent conditions skip publication and status-only conditions require a known written status. For `request_complete`, `response.status` is unavailable when no status was written; a required mapping then suppresses the event. |
 | `destination` | string | yes | HTTP endpoint receiving the structured `CloudEvent`. |
 | `authorization` | CloudEventsAuthorizationConfig | no | Optional environment-backed bearer authorization for the receiver. |
 | `authorization.env_var` | string | yes | Environment variable containing the bearer token. |

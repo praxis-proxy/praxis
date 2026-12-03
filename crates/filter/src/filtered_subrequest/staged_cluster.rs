@@ -21,26 +21,36 @@ pub(super) struct PinnedCluster {
 
 /// Drain a staged cluster, select its endpoint, and seed `ctx` with it.
 ///
-/// Returns the selected upstream to pin alongside the cluster. Fails closed
-/// when a [`StagedUpstream`](super::StagedUpstream) was staged as well
+/// Returns the selected upstream to pin alongside the cluster: the endpoint
+/// the caller pinned with [`StagedCluster::with_endpoint`], else the one the
+/// cluster's strategy picks. Fails closed when a
+/// [`StagedUpstream`](super::StagedUpstream) was staged as well
 /// (`conflicting`).
 ///
 /// # Errors
 ///
 /// Returns [`FilterError`] on a conflicting staged destination, when the
-/// cluster is at its `max_connections`, or when it has no endpoint to offer.
+/// cluster is at its `max_connections`, when it has no endpoint to offer, or
+/// when the pinned endpoint is not one of its endpoints.
 pub(super) fn stage_cluster(
     ctx: &mut HttpFilterContext<'_>,
     conflicting: bool,
 ) -> Result<Option<(Upstream, PinnedCluster)>, FilterError> {
-    let Some(StagedCluster(cluster)) = ctx.extensions.remove::<StagedCluster>() else {
+    let Some(StagedCluster { cluster, endpoint }) = ctx.extensions.remove::<StagedCluster>() else {
         return Ok(None);
     };
     if conflicting {
         return Err("filtered_subrequest: both StagedCluster and StagedUpstream were staged".into());
     }
+    let pin = endpoint
+        .as_deref()
+        .map(|address| cluster.endpoint(address))
+        .transpose()?;
     let admission = cluster.admit()?;
-    let (upstream, lease) = cluster.select(ctx, &[], &admission)?;
+    let (upstream, lease) = match pin {
+        Some(address) => cluster.select_endpoint(ctx, address, &admission),
+        None => cluster.select(ctx, &[], &admission)?,
+    };
     ctx.upstream = Some(upstream.clone());
     let pinned = PinnedCluster { cluster, lease };
     repin_cluster(ctx, Some(&pinned));
@@ -95,7 +105,7 @@ pub(super) fn repin_cluster(ctx: &mut HttpFilterContext<'_>, pinned: Option<&Pin
     let Some(pinned) = pinned else {
         return;
     };
+    ctx.selected_endpoint_index = Some(pinned.lease.index);
     ctx.cluster = Some(std::sync::Arc::clone(pinned.cluster.name_arc()));
-    let (protocol, provider) = pinned.cluster.entry().application();
-    ctx.publish_selected_application(protocol, provider);
+    pinned.cluster.entry().publish_application(ctx);
 }

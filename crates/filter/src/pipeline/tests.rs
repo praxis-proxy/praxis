@@ -3,6 +3,8 @@
 
 //! Tests for pipeline construction, body capabilities, execution, and ordering warnings.
 
+mod activity_metrics;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -6684,6 +6686,37 @@ async fn identity_none_after_request_rejection() {
     );
 }
 
+/// A filter whose request hook never completes.
+struct PendingFilter;
+
+#[async_trait]
+impl HttpFilter for PendingFilter {
+    fn name(&self) -> &'static str {
+        "pending"
+    }
+
+    async fn on_request(&self, _ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn identity_restored_when_request_hook_is_cancelled() {
+    let pipeline = make_pipeline(vec![Box::new(PendingFilter)]);
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(10),
+        pipeline.execute_http_request(&mut ctx),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the hook should still be pending");
+    assert!(
+        ctx.current_filter_id.is_none(),
+        "identity should be restored when the hook future is dropped"
+    );
+}
+
 #[tokio::test]
 async fn identity_none_after_request_error_closed() {
     let pipeline = make_pipeline(vec![Box::new(AllPhaseErrorFilter)]);
@@ -7314,7 +7347,10 @@ mod filter_duration_metrics_tests {
 
         let metrics = crate::test_utils::render_metrics();
         assert!(
-            !metrics.contains("filter=\"disabled_only\""),
+            !metrics
+                .lines()
+                .any(|line| line.starts_with("praxis_filter_duration_seconds")
+                    && line.contains("filter=\"disabled_only\"")),
             "disabled filter metrics should not record this filter: {metrics}"
         );
     }
@@ -9310,7 +9346,7 @@ fn conditions_match_selected_honors_published_selection() {
     let pipeline = access_log_scoped_to_provider("vllm");
     let req = crate::test_utils::make_request(Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.publish_selected_application(None, Some(Arc::from("vllm")));
+    ctx.publish_selected_application(None, Some(Arc::from("vllm")), None);
     assert!(
         pipeline.filter_request_conditions_match("access_log", &ctx),
         "a selected_upstream-scoped filter must match when the published selection (as the fallback path restores it) satisfies its predicate"
@@ -9333,7 +9369,7 @@ fn conditions_match_selected_rejects_mismatched_selection() {
     let pipeline = access_log_scoped_to_provider("vllm");
     let req = crate::test_utils::make_request(Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.publish_selected_application(None, Some(Arc::from("openai")));
+    ctx.publish_selected_application(None, Some(Arc::from("openai")), None);
     assert!(
         !pipeline.filter_request_conditions_match("access_log", &ctx),
         "a mismatched published provider must not match, so the fallback record is withheld"

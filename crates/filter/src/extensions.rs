@@ -26,6 +26,7 @@ use std::{
 
 #[cfg(feature = "bound-upstream-request-body")]
 use bytes::Bytes;
+use praxis_core::config::InputModality;
 
 /// The client-facing headers of a streaming terminal response were written.
 ///
@@ -162,14 +163,14 @@ impl AuthenticatedIdentity {
 // SelectedClusterApplication
 // -----------------------------------------------------------------------------
 
-/// Opaque application metadata of the cluster the load balancer selected
+/// Application metadata of the cluster selected
 /// for this exchange.
 ///
 /// Published once by the trusted built-in load balancer after a successful
 /// upstream selection and read-only thereafter, so request, response,
 /// response-body, and logging filters all observe the same values for the
 /// life of the exchange. Absent when no cluster was selected or the
-/// selected cluster tagged neither field.
+/// selected cluster declares no application metadata.
 ///
 /// The identifiers are opaque to Praxis core: consuming filters interpret
 /// them; Praxis defines no enum of known protocols or providers. The type
@@ -177,9 +178,9 @@ impl AuthenticatedIdentity {
 /// balancer constructs it (via
 /// [`HttpFilterContext::publish_selected_application`]), and external
 /// filters read it through
-/// [`HttpFilterContext::selected_application_protocol`] and
-/// [`HttpFilterContext::selected_application_provider`] rather than naming
-/// the type. The identifiers come straight from the resolved cluster entry.
+/// [`HttpFilterContext::selected_application_protocol`],
+/// [`HttpFilterContext::selected_application_provider`], and
+/// [`crate::HttpFilterContext::selected_input_modality_declared`].
 ///
 /// [`HttpFilterContext::publish_selected_application`]: crate::HttpFilterContext::publish_selected_application
 /// [`HttpFilterContext::selected_application_protocol`]: crate::HttpFilterContext::selected_application_protocol
@@ -190,14 +191,29 @@ pub(crate) struct SelectedClusterApplication {
     protocol: Option<Arc<str>>,
     /// Opaque application provider of the selected cluster, if tagged.
     provider: Option<Arc<str>>,
+    /// Input modalities declared for the selected cluster.
+    input_modalities: Option<Arc<BTreeSet<InputModality>>>,
 }
 
 impl SelectedClusterApplication {
-    /// Build selected-application metadata from a resolved cluster's
-    /// identifiers, or `None` when the cluster tagged neither field, so the
-    /// extension is inserted only when there is something to read.
-    pub(crate) fn new(protocol: Option<Arc<str>>, provider: Option<Arc<str>>) -> Option<Self> {
-        (protocol.is_some() || provider.is_some()).then_some(Self { protocol, provider })
+    /// Build selected-application metadata, if the cluster declared any.
+    pub(crate) fn new(
+        protocol: Option<Arc<str>>,
+        provider: Option<Arc<str>>,
+        input_modalities: Option<Arc<BTreeSet<InputModality>>>,
+    ) -> Option<Self> {
+        (protocol.is_some() || provider.is_some() || input_modalities.is_some()).then_some(Self {
+            protocol,
+            provider,
+            input_modalities,
+        })
+    }
+
+    /// Whether the selected cluster explicitly declares this input modality.
+    pub(crate) fn declares(&self, modality: InputModality) -> bool {
+        self.input_modalities
+            .as_ref()
+            .is_some_and(|modalities| modalities.contains(&modality))
     }
 
     /// Opaque application protocol of the selected cluster, if tagged.
@@ -321,7 +337,31 @@ impl BoundUpstream {
 ///
 /// [`TypeId`]: std::any::TypeId
 #[derive(Default)]
-pub struct RequestExtensions(HashMap<std::any::TypeId, Box<dyn Any + Send + Sync>>);
+pub struct RequestExtensions {
+    /// Filter-projected values shared across phases.
+    values: HashMap<std::any::TypeId, Box<dyn Any + Send + Sync>>,
+    /// Framework-owned invocation state, kept separate from the filter type map.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) outbound: OutboundScope,
+}
+
+/// Scope visible only while a filter is executing.
+#[cfg(feature = "chain-binding")]
+#[derive(Default)]
+pub(crate) struct OutboundScope {
+    /// Outbound chain bound to the current filter instance.
+    pub(crate) binding: Option<crate::outbound_http::BoundOutboundHttp>,
+    /// Callout nesting depth of the current exchange.
+    pub(crate) depth: u8,
+}
+
+#[cfg(feature = "chain-binding")]
+impl OutboundScope {
+    /// Install the child depth and suspend the caller's active binding.
+    pub(crate) fn enter(&mut self, depth: u8) -> Self {
+        std::mem::replace(self, Self { binding: None, depth })
+    }
+}
 
 impl RequestExtensions {
     /// Create an empty extension container.
@@ -331,19 +371,19 @@ impl RequestExtensions {
 
     /// Insert a typed value, replacing any previous value of the same type.
     pub fn insert<T: Send + Sync + 'static>(&mut self, val: T) {
-        self.0.insert(std::any::TypeId::of::<T>(), Box::new(val));
+        self.values.insert(std::any::TypeId::of::<T>(), Box::new(val));
     }
 
     /// Get a shared reference to a stored value by type.
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.0
+        self.values
             .get(&std::any::TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast_ref())
     }
 
     /// Get an exclusive reference to a stored value by type.
     pub fn get_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
-        self.0
+        self.values
             .get_mut(&std::any::TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast_mut())
     }
@@ -357,7 +397,7 @@ impl RequestExtensions {
     /// the correct type.
     pub fn get_or_insert_with<T: Send + Sync + 'static>(&mut self, f: impl FnOnce() -> T) -> &mut T {
         #[expect(clippy::expect_used, reason = "downcast cannot fail after typed insert")]
-        self.0
+        self.values
             .entry(std::any::TypeId::of::<T>())
             .or_insert_with(|| Box::new(f()))
             .downcast_mut()
@@ -366,7 +406,7 @@ impl RequestExtensions {
 
     /// Remove a stored value by type, returning it if present.
     pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<T> {
-        self.0
+        self.values
             .remove(&std::any::TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast().ok())
             .map(|boxed| *boxed)
@@ -431,14 +471,14 @@ mod tests {
     #[test]
     fn selected_cluster_application_absent_when_both_fields_absent() {
         assert!(
-            SelectedClusterApplication::new(None, None).is_none(),
+            SelectedClusterApplication::new(None, None, None).is_none(),
             "an untagged cluster must not produce a metadata value"
         );
     }
 
     #[test]
     fn selected_cluster_application_present_with_protocol_only() {
-        let app = SelectedClusterApplication::new(Some(Arc::from("openai_chat_completions")), None)
+        let app = SelectedClusterApplication::new(Some(Arc::from("openai_chat_completions")), None, None)
             .expect("a protocol-only cluster should produce a value");
         assert_eq!(
             app.protocol(),
@@ -450,7 +490,7 @@ mod tests {
 
     #[test]
     fn selected_cluster_application_present_with_provider_only() {
-        let app = SelectedClusterApplication::new(None, Some(Arc::from("vllm")))
+        let app = SelectedClusterApplication::new(None, Some(Arc::from("vllm")), None)
             .expect("a provider-only cluster should produce a value");
         assert!(app.protocol().is_none(), "an absent protocol should read back as None");
         assert_eq!(app.provider(), Some("vllm"), "provider should read back");
@@ -458,7 +498,7 @@ mod tests {
 
     #[test]
     fn selected_cluster_application_exposes_both_fields() {
-        let app = SelectedClusterApplication::new(Some(Arc::from("openai_responses")), Some(Arc::from("openai")))
+        let app = SelectedClusterApplication::new(Some(Arc::from("openai_responses")), Some(Arc::from("openai")), None)
             .expect("a fully tagged cluster should produce a value");
         assert_eq!(app.protocol(), Some("openai_responses"), "protocol should read back");
         assert_eq!(app.provider(), Some("openai"), "provider should read back");

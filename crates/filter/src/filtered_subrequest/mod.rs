@@ -11,6 +11,10 @@
 //! either buffered or streaming mode, and captures a
 //! [`FilteredSubrequestContinuation`] the caller drives to completion.
 //!
+//! With the `bandwidth` feature, `bandwidth_limit` only reserves bytes and this
+//! executor waits for those reservations before it sends a request body or
+//! releases response bytes. A reservation it does not release is refunded.
+//!
 //! The executor owns three transient extension mechanisms end-to-end
 //! ([`RetainedFilterResults`], [`PendingStreamChunks`], and
 //! [`StreamTermination`]) and recognizes three framework-defined caller-staged
@@ -20,7 +24,8 @@
 //! which it drains to seed the sub-request's upstream before the request phase so
 //! a callout can dial a known destination without an upstream-selecting filter;
 //! and, with the `chain-binding` feature, `StagedCluster`, which names a
-//! top-level cluster whose endpoint the executor selects and pins.
+//! top-level cluster whose endpoint the executor selects, pins, retries under
+//! the cluster's retry policy, and reports to passive health.
 //! It also scopes the parent's upstream state: on entry it clears the
 //! exchange-local upstream selection and, with the `upstream-binding` feature,
 //! sets the parent's logical binding aside (an IRR step keeps seeing it, a
@@ -37,11 +42,28 @@
 //! particular caller's state layout while still enforcing a ceiling at every
 //! phase boundary.
 
+mod attempt;
 mod context;
 mod continuation;
+#[cfg(feature = "bandwidth")]
+mod pace;
 mod sanitize;
 #[cfg(feature = "chain-binding")]
 mod staged_cluster;
+#[cfg(test)]
+#[cfg(feature = "chain-binding")]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::large_futures,
+    clippy::large_stack_frames,
+    reason = "tests"
+)]
+mod staged_cluster_pin_tests;
 #[cfg(test)]
 #[cfg(feature = "chain-binding")]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -87,32 +109,39 @@ use praxis_core::{
 use tracing::{Instrument as _, warn};
 
 #[cfg(feature = "chain-binding")]
-pub use self::types::StagedCluster;
+pub use self::types::TransportFailure;
+#[cfg(not(feature = "chain-binding"))]
+pub(crate) use self::types::TransportFailure;
+#[cfg(feature = "chain-binding")]
+pub use self::types::{DialedEndpoint, StagedCluster};
 use self::{
-    context::{SubrequestRuntimeResources, build_sub_filter_context},
+    attempt::AttemptResult,
+    context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
     sanitize::{
         apply_request_header_mutations, body_exceeds_limit, ensure_destination_host, fold_pending_into,
         response_body_overflow_limit, sanitize_subrequest_headers, sanitize_subresponse_headers, set_authority_host,
         streaming_transport_limit, strip_reserved_headers, subrequest_uri, subresponse_from_rejection,
     },
-    transport::{build_peer, classify_transport_failure, stream_termination_cause},
+    transport::{build_peers, classify_transport_failure, stream_termination_cause},
 };
 pub(crate) use self::{
     continuation::FilteredSubrequestContinuation,
     streaming::{CalloutStreamingBody, FilteredStreamingBody},
     types::{
         FilteredSubrequestError, FilteredSubrequestInput, OpenedResponse, OpenedSubrequest, RawResponse,
-        ResponseOrigin, ResponseTooLargeInfo, SubrequestOutcome, TransportFailure,
+        ResponseOrigin, ResponseTooLargeInfo, SubrequestOutcome,
     },
 };
 #[cfg(feature = "iterative-request-router")]
-pub(crate) use self::{continuation::SubrequestCompletion, sanitize::normalize_response_status};
+pub(crate) use self::{
+    continuation::SubrequestCompletion, sanitize::normalize_response_status, streaming::CompletionOutput,
+};
 pub use self::{
     streaming::{CalloutResponseTooLarge, StreamBodySuppressed},
     types::{CalloutOutcome, CalloutResponse, StagedUpstream, StagedUpstreamFallback, SubrequestRuntime},
 };
 #[cfg(feature = "chain-binding")]
-use crate::credentials::{PendingCredentials, ResolvedDestination};
+use crate::credentials::{InjectedSet, PendingCredentials, ResolvedDestination};
 #[cfg(feature = "bound-upstream-request-body")]
 use crate::extensions::BoundRequestBodyRewrite;
 #[cfg(feature = "upstream-binding")]
@@ -121,6 +150,7 @@ use crate::{
     FilterAction, FilterError, FilterPipeline, StreamTermination, StreamTerminationCause, SubRequest,
     SubRequestResponseMode, SubResponse,
     actions::Rejection,
+    cancel_bandwidth,
     context::PendingStreamChunks,
     extensions::{RequestExtensions, SelectedClusterApplication},
     results::RetainedFilterResults,
@@ -239,9 +269,16 @@ pub(crate) const STREAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// A filter can retain the shared signal while its async response hook is
 /// cancelled. A local timeout leaves it neutral; transport entry is a failure
-/// until the transport supplies an actual response outcome.
+/// until the transport supplies an actual response outcome. Waiting for
+/// upload bandwidth is local policy, not transport, so an attempt that ends
+/// there stays neutral.
 #[derive(Clone)]
-pub(crate) struct NestedTransportOutcome(Arc<AtomicU8>);
+pub(crate) struct NestedTransportOutcome {
+    /// Neutral, started, succeeded, or failed.
+    state: Arc<AtomicU8>,
+    /// False while the attempt waits for upload admission.
+    in_transport: Arc<AtomicBool>,
+}
 
 /// Test-only suspension after transport classification but before peer setup.
 #[cfg(test)]
@@ -259,6 +296,8 @@ struct ParentTransportOutcomes(Vec<(Option<NestedTransportOutcome>, Option<crate
 
 /// Keep child cancellation from changing its parent's circuit outcome.
 fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
+    #[cfg(feature = "bandwidth")]
+    crate::BandwidthLimitFilter::enter_body_scope(extensions);
     let parent = extensions.remove::<NestedTransportOutcome>();
     let mut stack = extensions.remove::<ParentTransportOutcomes>().unwrap_or_default();
     let forwarded = extensions.remove::<crate::UpstreamForwardedEndpoint>();
@@ -268,6 +307,8 @@ fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
 
 /// Restore the signal owned by the containing sub-request.
 fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
+    #[cfg(feature = "bandwidth")]
+    crate::BandwidthLimitFilter::leave_body_scope(extensions);
     extensions.remove::<NestedTransportOutcome>();
     extensions.remove::<crate::UpstreamForwardedEndpoint>();
     let Some(mut stack) = extensions.remove::<ParentTransportOutcomes>() else {
@@ -288,29 +329,39 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
 
 impl NestedTransportOutcome {
     /// Make a neutral signal for the next nested exchange.
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(0)))
+    ///
+    /// `in_transport` is the executor's flag that upload admission clears
+    /// while it waits for bandwidth.
+    pub(crate) fn new(in_transport: &Arc<AtomicBool>) -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(0)),
+            in_transport: Arc::clone(in_transport),
+        }
     }
 
     /// Start an unresolved transport attempt.
     pub(crate) fn start(&self) {
-        self.0.store(1, Ordering::Release);
+        self.state.store(1, Ordering::Release);
     }
 
     /// Record the transport's response classification before async hooks run.
     pub(crate) fn response(&self, status: u16) {
-        self.0
+        self.state
             .store(u8::from(status >= 500).saturating_add(2), Ordering::Release);
     }
 
     /// Whether cancellation should count as an upstream failure.
     pub(crate) fn failed(&self) -> bool {
-        matches!(self.0.load(Ordering::Acquire), 1 | 3)
+        match self.state.load(Ordering::Acquire) {
+            1 => self.in_transport.load(Ordering::Acquire),
+            3 => true,
+            _ => false,
+        }
     }
 
     /// Whether a successful upstream response was observed before cancellation.
     pub(crate) fn succeeded(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 2
+        self.state.load(Ordering::Acquire) == 2
     }
 }
 
@@ -348,10 +399,18 @@ impl FilteredSubrequestError {
     /// Only the executor-owned mechanisms are stripped; caller-injected
     /// extension types remain for the caller to remove before returning them
     /// to the parent request context.
-    fn capture(error: FilterError, ctx: &mut crate::HttpFilterContext<'_>) -> Self {
+    fn capture(error: FilterError, ctx: &mut ScopedSubrequestContext<'_>) -> Self {
+        ctx.finish_without_response();
+        #[cfg(feature = "chain-binding")]
+        {
+            ctx.extensions.outbound = std::mem::take(&mut ctx.parent_scope);
+        }
         ctx.extensions.remove::<PendingStreamChunks>();
         ctx.extensions.remove::<RetainedFilterResults>();
         ctx.extensions.remove::<StreamTermination>();
+        // A failed step did not release its body. Dropping the grants here
+        // returns the unsent bytes to the shared schedule immediately.
+        cancel_bandwidth(&mut ctx.extensions);
         Self::new(error, std::mem::take(&mut ctx.extensions))
     }
 
@@ -536,8 +595,9 @@ impl FilteredSubrequestExecutor {
     /// the transition-time headers and a pull-based body that keeps applying the
     /// chain's response-body filters as chunks flow; otherwise the fully
     /// filtered response is returned as [`CalloutResponse::Buffered`].
-    /// A pipeline declaring terminal request-completion observers is rejected:
-    /// a subrequest has no listener completion callback for that hook.
+    /// Completion observers run once when the callout ends, including when a
+    /// streaming body is dropped. They receive the status returned to the
+    /// caller, or zero if no HTTP response was returned.
     ///
     /// # Errors
     ///
@@ -648,6 +708,10 @@ impl FilteredSubrequestExecutor {
     /// A genuine upstream `502` is delivered as
     /// [`CalloutOutcome::Response`] — overflow is never inferred from status.
     ///
+    /// A classified overflow returns no HTTP response, so its completion
+    /// status is zero. A stream that overflows after opening retains the
+    /// status returned with its headers.
+    ///
     /// # Errors
     ///
     /// Returns [`FilterError`] under the same conditions as [`run`](Self::run),
@@ -736,28 +800,52 @@ impl FilteredSubrequestExecutor {
         deadline: Instant,
     ) -> Result<CalloutOutcome, FilterError> {
         let input = FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
-        match self.execute(input).await {
+        self.classify_callout(self.execute(input).await)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Keep the transport future off the calling filter's async frame.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn execute_boxed<'call>(
+        &'call self,
+        input: FilteredSubrequestInput<'call>,
+    ) -> impl Future<Output = Result<OpenedSubrequest, FilteredSubrequestError>> + 'call {
+        Box::pin(self.execute(input))
+    }
+
+    /// Retain the transport cause alongside the response seen by the caller.
+    pub(crate) fn classify_callout(
+        &self,
+        opened: Result<OpenedSubrequest, FilteredSubrequestError>,
+    ) -> Result<(CalloutOutcome, Option<TransportFailure>), FilterError> {
+        match opened {
             Ok(opened) => {
                 // A transport-level overflow rides in the completed outcome's
                 // transport classification; surface it as the typed outcome
                 // rather than the synthesized gateway response `run` returns.
-                if let OpenedResponse::Complete(outcome) = &opened.kind
-                    && let Some(TransportFailure::ResponseTooLarge { actual, limit }) = outcome.transport_error
-                {
-                    return Ok(CalloutOutcome::ResponseTooLarge {
-                        actual: Some(actual),
-                        limit,
-                    });
+                let (OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. }) = &opened.kind;
+                let failure = outcome.transport_error;
+                if let Some(TransportFailure::ResponseTooLarge { actual, limit }) = failure {
+                    return Ok((
+                        CalloutOutcome::ResponseTooLarge {
+                            actual: Some(actual),
+                            limit,
+                        },
+                        failure,
+                    ));
                 }
-                Ok(CalloutOutcome::Response(self.callout_response_from(opened)))
+                Ok((CalloutOutcome::Response(self.callout_response_from(opened)), failure))
             },
             // An executor-side body-limit breach carries the typed detail on the
             // error; every other error stays a plain `FilterError`.
             Err(error) => match error.too_large() {
-                Some(info) => Ok(CalloutOutcome::ResponseTooLarge {
-                    actual: info.actual,
-                    limit: info.limit,
-                }),
+                Some(info) => Ok((
+                    CalloutOutcome::ResponseTooLarge {
+                        actual: info.actual,
+                        limit: info.limit,
+                    },
+                    None,
+                )),
                 None => Err(error.into_parts().0),
             },
         }
@@ -766,7 +854,14 @@ impl FilteredSubrequestExecutor {
     /// Map an opened sub-request onto the buffered/streaming callout response,
     /// shared by [`run`](Self::run) and [`run_classified`](Self::run_classified).
     fn callout_response_from(&self, opened: OpenedSubrequest) -> CalloutResponse {
-        let OpenedSubrequest { continuation, kind } = opened;
+        let OpenedSubrequest { mut continuation, kind } = opened;
+        if let Some(completion) = continuation.completion.as_mut() {
+            completion.status = match &kind {
+                OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. } => {
+                    outcome.response.status
+                },
+            };
+        }
         match kind {
             OpenedResponse::Complete(outcome) => CalloutResponse::Buffered(outcome.response),
             OpenedResponse::Streaming { body, outcome } => CalloutResponse::Streaming {
@@ -806,12 +901,18 @@ impl FilteredSubrequestExecutor {
             mut extensions,
             inherits_binding,
         } = input;
+        // Clear a caller-staged report first, so no early return below leaves a
+        // reused handle naming an earlier callout's endpoint.
+        #[cfg(feature = "chain-binding")]
+        if let Some(dialed) = extensions.get::<DialedEndpoint>() {
+            dialed.clear();
+        }
         // Every error below is handed back through `into_parts`, which restores
         // one parent checkpoint, so enter the scope before the first of them.
         enter_nested_upstream_scope(&mut extensions, inherits_binding);
-        if pipeline.has_request_completion_observer() {
+        if inherits_binding && pipeline.has_request_completion_observer() {
             return Err(FilteredSubrequestError::new(
-                "filtered_subrequest: request-completion observers require a listener request"
+                "filtered_subrequest: request-completion observers are unsupported in iterative steps"
                     .to_owned()
                     .into(),
                 extensions,
@@ -854,8 +955,28 @@ impl FilteredSubrequestExecutor {
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
+        #[cfg(feature = "chain-binding")]
+        let response_mode = filter_ctx
+            .extensions
+            .remove::<crate::outbound_http::CalloutMode>()
+            .map(|mode| mode.0);
+        #[cfg(feature = "chain-binding")]
+        if let Some(mode) = response_mode {
+            filter_ctx.subrequest_response_mode = mode;
+        }
+        #[cfg(feature = "chain-binding")]
+        {
+            let child_depth = if inherits_binding {
+                filter_ctx.extensions.outbound.depth
+            } else {
+                self.depth.saturating_add(1)
+            };
+            filter_ctx.parent_scope = filter_ctx.extensions.outbound.enter(child_depth);
+        }
+        filter_ctx.arm_completion(pipeline);
         filter_ctx.extensions.insert(RetainedFilterResults::default());
-        let transport_outcome = NestedTransportOutcome::new();
+        let in_transport = Arc::new(AtomicBool::new(false));
+        let transport_outcome = NestedTransportOutcome::new(&in_transport);
         filter_ctx.extensions.insert(transport_outcome.clone());
         filter_ctx.enable_stream_chunk_emission(self.max_state_bytes);
         // A callout may stage a pre-resolved upstream (for example a URL prepared
@@ -888,13 +1009,17 @@ impl FilteredSubrequestExecutor {
             .remove::<StagedUpstreamFallback>()
             .map(|fallback| fallback.0)
             .unwrap_or_default();
+        // A caller-staged report of the dialed endpoint, taken out before the
+        // request phase so chain filters can neither read nor replace it.
+        #[cfg(feature = "chain-binding")]
+        let dialed = filter_ctx.extensions.remove::<DialedEndpoint>();
         // A callout may instead stage a named cluster. Its endpoint is selected
         // here, before the request phase, and pinned exactly like a staged
         // upstream; the cluster name is pinned with it so `ctx.cluster`
         // consumers (credential injection, observability) see the staged
         // cluster and cannot be pointed at another.
         #[cfg(feature = "chain-binding")]
-        let pinned_cluster = {
+        let mut pinned_cluster = {
             let conflicting = pinned_upstream.is_some() || !fallback_addresses.is_empty();
             match staged_cluster::stage_cluster(&mut filter_ctx, conflicting) {
                 Ok(Some((upstream, pinned))) => {
@@ -906,18 +1031,33 @@ impl FilteredSubrequestExecutor {
             }
         };
 
+        // A staged cluster's `request_timeout_ms` bounds the whole callout,
+        // every attempt and backoff included.
+        #[cfg(feature = "chain-binding")]
+        let remaining = pinned_cluster
+            .as_ref()
+            .and_then(|pinned| pinned.cluster.entry().retry_policy().request_timeout_ms)
+            .map_or(remaining, |timeout_ms| remaining.min(Duration::from_millis(timeout_ms)));
         let step_budget = remaining.min(self.step_timeout);
         let step_started = Instant::now();
-        let step_deadline = step_started.checked_add(step_budget).unwrap_or(deadline);
-        let in_transport = Arc::new(AtomicBool::new(false));
+        let step_deadline = step_started.checked_add(step_budget).unwrap_or(deadline).min(deadline);
         let in_transport_inner = Arc::clone(&in_transport);
         let transport_outcome_inner = transport_outcome.clone();
         let mut forwarding: Option<(Arc<str>, RequestProgress)> = None;
+        // Whether a dialed attempt has not been reported to passive health yet.
+        #[cfg(feature = "chain-binding")]
+        let mut outstanding = false;
+        #[cfg(feature = "chain-binding")]
+        let mut stream_health = None;
+        // Whether a selected-upstream body writer adapted the body for the
+        // first endpoint, which then binds every retry to that endpoint.
+        #[cfg(feature = "chain-binding")]
+        let mut body_bound = false;
 
         let step_span = tracing::info_span!("filtered_subrequest", step = label, iteration = iteration);
 
         let timed: Result<Result<RawResponse, FilterError>, tokio::time::error::Elapsed> =
-            tokio::time::timeout(step_budget, async {
+            tokio::time::timeout_at(step_deadline.into(), async {
             let mut request_body = Some(current_request.body.clone());
             if body_exceeds_limit(
                 pipeline.body_capabilities().request_body_mode,
@@ -1029,6 +1169,10 @@ impl FilteredSubrequestExecutor {
                 if self.accounting.exceeds_limit(&filter_ctx.extensions) {
                     return Ok(RawResponse::Rejected(Rejection::status(413)));
                 }
+                #[cfg(feature = "chain-binding")]
+                {
+                    body_bound = pipeline.body_capabilities().any_selected_upstream_request_body_writer;
+                }
                 // Re-pin the staged upstream once more. This phase received a
                 // mutable `ctx` and may have rewritten `ctx.upstream` after the
                 // pre-phase re-pin, so reassert the prepared destination before the
@@ -1045,27 +1189,60 @@ impl FilteredSubrequestExecutor {
                 staged_cluster::repin_cluster(&mut filter_ctx, pinned_cluster.as_ref());
             }
 
-            let upstream = filter_ctx.upstream.as_ref().ok_or_else(|| -> FilterError {
-                format!("filtered_subrequest: step '{label}' did not resolve an upstream").into()
-            })?;
-            let destination_authority = Arc::clone(&upstream.address);
-            // The credential-matching key and upstream Host are the *logical*
-            // authority the operator configured for this upstream (`authority`
-            // override), not the transport endpoint bytes travel to. Derived
-            // from trusted config, never the client-influenced Host header.
-            let authority_override: Option<Arc<str>> = upstream
-                .authority
-                .as_ref()
-                .and_then(|value| value.to_str().ok())
-                .map(Arc::from);
-            // Cloned out with the two above so the borrow of `filter_ctx` ends
-            // before the credential phase below needs it mutably.
-            let upstream_base_path: Option<Arc<str>> = upstream.base_path.clone();
-            // Fall back to the transport only when no override is set.
+            // Staged secrets are matched afresh on every attempt, so a retry to
+            // another endpoint can never carry a credential issued elsewhere.
             #[cfg(feature = "chain-binding")]
-            let logical_authority: Arc<str> = authority_override
-                .clone()
-                .unwrap_or_else(|| Arc::clone(&destination_authority));
+            let pending_credentials = filter_ctx.extensions.remove::<PendingCredentials>();
+            #[cfg(feature = "chain-binding")]
+            let mut first_injected: Option<InjectedSet> = None;
+            #[cfg(feature = "chain-binding")]
+            let mut retries: u32 = 0;
+            #[cfg(feature = "chain-binding")]
+            let mut attempted: Vec<Arc<str>> = Vec::new();
+            let request_body = request_body.unwrap_or_default();
+            let header_base = std::mem::take(&mut sub_headers);
+            let mut framework_headers = FrameworkHeaders::new();
+            framework_headers.set_depth(self.depth.saturating_add(1));
+            filter_ctx.apply_trace_propagation(&mut framework_headers);
+            #[cfg(feature = "chain-binding")]
+            if let Some(mode) = response_mode {
+                filter_ctx.subrequest_response_mode = mode;
+            }
+            let streaming = filter_ctx.subrequest_response_mode == SubRequestResponseMode::Streaming;
+            if streaming
+                && matches!(
+                    pipeline.body_capabilities().response_body_mode,
+                    crate::BodyMode::StreamBuffer { .. }
+                )
+            {
+                return Err(format!(
+                    "filtered_subrequest: step '{label}' selected streaming despite a StreamBuffer response mode"
+                )
+                .into());
+            }
+            let limits = StreamLimits {
+                idle_timeout: STREAMING_IDLE_TIMEOUT,
+                // FilteredStreamingBody enforces the original absolute step
+                // deadline so header time cannot be granted twice.
+                max_stream_duration: None,
+                max_total_bytes: streaming_transport_limit(pipeline.body_capabilities().response_body_mode),
+            };
+            // A staged cluster's `per_try_timeout_ms` caps each attempt within
+            // the step deadline; an expired attempt is not retried.
+            #[cfg(feature = "chain-binding")]
+            let per_try_cap = pinned_cluster
+                .as_ref()
+                .and_then(|pinned| pinned.cluster.entry().retry_policy().per_try_timeout_ms)
+                .map_or(Duration::MAX, Duration::from_millis);
+            #[cfg(not(feature = "chain-binding"))]
+            let per_try_cap = Duration::MAX;
+            // Keep the original preparation time across DNS and connection setup.
+            #[cfg(feature = "bandwidth")]
+            let upload = pace::Upload::from_extensions(&mut filter_ctx.extensions, step_deadline, &in_transport_inner);
+            #[cfg(feature = "bandwidth")]
+            let request_client = upload.as_ref().map_or_else(|| self.client.clone(), |upload| upload.client(&self.client));
+            #[cfg(not(feature = "bandwidth"))]
+            let request_client = &self.client;
             in_transport_inner.store(true, Ordering::Release);
             transport_outcome_inner.start();
             #[cfg(test)]
@@ -1073,119 +1250,128 @@ impl FilteredSubrequestExecutor {
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
-            // Build one transport peer per validated address so a connection
-            // refusal can fall back to the next. With no staged fallback set (or
-            // a single address) this is exactly the prior single-peer dial: the
-            // seeded upstream address — a pinned literal on the staged path, or a
-            // cluster-resolved hostname on the non-staged path — resolved once.
-            // Each fallback peer reuses the seeded upstream's authority, TLS, and
-            // connection options; only the transport socket address varies.
-            let peers = if fallback_addresses.len() > 1 {
-                let mut built = Vec::with_capacity(fallback_addresses.len());
-                for address in &fallback_addresses {
-                    let mut per_address = upstream.clone();
-                    per_address.address = Arc::from(address.to_string().as_str());
-                    let peer = build_peer(&per_address, pipeline.allow_private_upstreams()).await;
-                    built.push((Arc::clone(&per_address.address), peer));
+            // One iteration per transport attempt. Only a callout staged at a
+            // cluster makes more than one: its retry policy may send the request
+            // again, to another endpoint under a configured policy. Request
+            // filters ran once above; response filters run once, below, on the
+            // final attempt.
+            #[cfg_attr(
+                not(feature = "chain-binding"),
+                expect(clippy::never_loop, reason = "only cluster-staged callouts retry")
+            )]
+            let attempt_result = loop {
+                forwarding = None;
+                let upstream = filter_ctx.upstream.clone().ok_or_else(|| -> FilterError {
+                    format!("filtered_subrequest: step '{label}' did not resolve an upstream").into()
+                })?;
+                let destination_authority = Arc::clone(&upstream.address);
+                // The credential-matching key and upstream Host are the *logical*
+                // authority the operator configured for this upstream (`authority`
+                // override), not the transport endpoint bytes travel to. Derived
+                // from trusted config, never the client-influenced Host header.
+                let authority_override: Option<Arc<str>> = upstream
+                    .authority
+                    .as_ref()
+                    .and_then(|value| value.to_str().ok())
+                    .map(Arc::from);
+                // Fall back to the transport only when no override is set.
+                #[cfg(feature = "chain-binding")]
+                let logical_authority: Arc<str> = authority_override
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&destination_authority));
+                // The attempt's clock starts before peer construction, which may
+                // resolve a hostname: `per_try_timeout_ms` bounds the whole
+                // attempt, within the step deadline.
+                let attempt_deadline = Instant::now()
+                    .checked_add(per_try_cap)
+                    .map_or(step_deadline, |cap| cap.min(step_deadline));
+                // Build one transport peer per validated address so a connection
+                // refusal can fall back to the next. With no staged fallback set (or
+                // a single address) this is exactly the prior single-peer dial: the
+                // seeded upstream address — a pinned literal on the staged path, or a
+                // cluster-resolved hostname on the non-staged path — resolved once.
+                // A construction still pending at the attempt deadline dials nothing
+                // and ends the attempt as a timeout.
+                let built = build_peers(&upstream, &fallback_addresses, pipeline.allow_private_upstreams(), attempt_deadline).await;
+                let peers_timed_out = built.is_none();
+                let peers = built.unwrap_or_default();
+                filter_ctx.upstream_reached = true;
+                let mut sub_headers = header_base.clone();
+                apply_request_header_mutations(&mut sub_headers, &filter_ctx);
+                // Mirror the normal proxy path (`apply_authority_override`): a
+                // configured authority override becomes the upstream Host,
+                // replacing any prior step's or caller's Host. Without an override,
+                // default the Host to the transport endpoint only when absent.
+                match authority_override.as_deref() {
+                    Some(authority) => set_authority_host(&mut sub_headers, authority)?,
+                    None => ensure_destination_host(&mut sub_headers, &destination_authority)?,
                 }
-                built
-            } else {
-                vec![(Arc::clone(&upstream.address), build_peer(upstream, pipeline.allow_private_upstreams()).await)]
-            };
-            filter_ctx.upstream_reached = true;
-            apply_request_header_mutations(&mut sub_headers, &filter_ctx);
-            // Mirror the normal proxy path (`apply_authority_override`): a
-            // configured authority override becomes the upstream Host,
-            // replacing any prior step's or caller's Host. Without an override,
-            // default the Host to the transport endpoint only when absent.
-            match authority_override.as_deref() {
-                Some(authority) => set_authority_host(&mut sub_headers, authority)?,
-                None => ensure_destination_host(&mut sub_headers, &destination_authority)?,
-            }
-            sanitize_subrequest_headers(&mut sub_headers);
-            // Destination-bound credential injection: only now that the upstream
-            // authority is resolved do we materialize staged secrets, and only
-            // into a request bound for the authority each credential was issued
-            // for. Injecting after sanitization keeps the credential header from
-            // being stripped as hop-by-hop/framing.
-            #[cfg(feature = "chain-binding")]
-            if let Some(pending) = filter_ctx.extensions.remove::<PendingCredentials>() {
-                let destination = ResolvedDestination {
-                    authority: &logical_authority,
-                    transport: &destination_authority,
-                };
-                let injected = pending.inject_authorized(&destination, &mut sub_headers);
-                if injected > 0 {
-                    // A credential was authorized against `logical_authority`, so
-                    // the upstream must see exactly that authority as its Host. Pin
-                    // it here — replacing any step- or caller-set Host the
-                    // no-override path preserved — so a secret can never be
-                    // delivered under a divergent Host to a shared-vhost endpoint.
-                    // (With an override the Host already equals `logical_authority`;
-                    // this keeps that true.) A staged credential that matched
-                    // nothing injects no secret, so it must not retarget the Host —
-                    // doing so would silently change virtual-host routing.
-                    set_authority_host(&mut sub_headers, &logical_authority)?;
-                    tracing::debug!(
-                        authority = %logical_authority,
-                        transport = %destination_authority,
-                        injected,
-                        "materialized destination-bound credentials"
-                    );
-                }
-            }
-            let request = SubRequest {
-                method: current_request.method.clone(),
-                uri: subrequest_uri(
-                    filter_ctx.rewritten_path.as_ref(),
-                    &current_request.uri,
-                    upstream_base_path.as_deref(),
-                )?,
-                headers: sub_headers,
-                body: request_body.unwrap_or_default(),
-            };
-            let mut framework_headers = FrameworkHeaders::new();
-            framework_headers.set_depth(self.depth.saturating_add(1));
-            filter_ctx.apply_trace_propagation(&mut framework_headers);
-            let transport_budget = step_budget
-                .checked_sub(step_started.elapsed())
-                .unwrap_or(Duration::ZERO);
-            if transport_budget.is_zero() {
-                return Ok(RawResponse::Rejected(Rejection::status(504)));
-            }
-
-            match filter_ctx.subrequest_response_mode {
-                SubRequestResponseMode::Streaming => {
-                    if matches!(
-                        pipeline.body_capabilities().response_body_mode,
-                        crate::BodyMode::StreamBuffer { .. }
-                    ) {
-                        return Err(format!(
-                            "filtered_subrequest: step '{label}' selected streaming despite a StreamBuffer response mode"
-                        )
-                        .into());
-                    }
-                    let limits = StreamLimits {
-                        idle_timeout: STREAMING_IDLE_TIMEOUT,
-                        // FilteredStreamingBody enforces the original absolute step
-                        // deadline so header time cannot be granted twice.
-                        max_stream_duration: None,
-                        max_total_bytes: streaming_transport_limit(
-                            pipeline.body_capabilities().response_body_mode,
-                        ),
+                sanitize_subrequest_headers(&mut sub_headers);
+                // Destination-bound credential injection: only now that the upstream
+                // authority is resolved do we materialize staged secrets, and only
+                // into a request bound for the authority each credential was issued
+                // for. Injecting after sanitization keeps the credential header from
+                // being stripped as hop-by-hop/framing.
+                #[cfg(feature = "chain-binding")]
+                if let Some(pending) = pending_credentials.as_ref() {
+                    let destination = ResolvedDestination {
+                        authority: &logical_authority,
+                        transport: &destination_authority,
                     };
-                    let mut response =
-                        Err(SubRequestError::Connect("filtered_subrequest: no addresses to dial".to_owned()));
+                    let injected = pending.inject_matching(&destination, &mut sub_headers);
+                    if injected.len() > 0 {
+                        // A credential was authorized against `logical_authority`, so
+                        // the upstream must see exactly that authority as its Host. Pin
+                        // it here — replacing any step- or caller-set Host the
+                        // no-override path preserved — so a secret can never be
+                        // delivered under a divergent Host to a shared-vhost endpoint.
+                        // (With an override the Host already equals `logical_authority`;
+                        // this keeps that true.) A staged credential that matched
+                        // nothing injects no secret, so it must not retarget the Host —
+                        // doing so would silently change virtual-host routing.
+                        set_authority_host(&mut sub_headers, &logical_authority)?;
+                        tracing::debug!(
+                            authority = %logical_authority,
+                            transport = %destination_authority,
+                            injected = injected.len(),
+                            "materialized destination-bound credentials"
+                        );
+                    }
+                    if first_injected.is_none() {
+                        first_injected = Some(injected);
+                    }
+                }
+                let request = SubRequest {
+                    method: current_request.method.clone(),
+                    uri: subrequest_uri(
+                        filter_ctx.rewritten_path.as_ref(),
+                        &current_request.uri,
+                        upstream.base_path.as_deref(),
+                    )?,
+                    headers: sub_headers,
+                    body: request_body.clone(),
+                };
+                #[cfg(feature = "chain-binding")]
+                {
+                    outstanding = true;
+                }
+                let result = if streaming {
+                    let mut response = if peers_timed_out {
+                        Err(SubRequestError::DeadlineExceeded)
+                    } else {
+                        Err(SubRequestError::Connect("filtered_subrequest: no addresses to dial".to_owned()))
+                    };
                     for (address, peer) in &peers {
                         // Recompute the remaining budget before every fallback
                         // attempt so a slow-but-not-refused earlier address cannot
                         // hand each later attempt the full step budget again; the
                         // absolute step deadline bounds all attempts together (the
                         // outer `tokio::time::timeout` is the hard backstop).
-                        let attempt_budget = step_deadline
+                        let attempt_budget = attempt_deadline
                             .checked_duration_since(Instant::now())
                             .unwrap_or(Duration::ZERO);
                         if attempt_budget.is_zero() {
+                            response = Err(SubRequestError::DeadlineExceeded);
                             break;
                         }
                         let progress = RequestProgress::default();
@@ -1193,11 +1379,16 @@ impl FilteredSubrequestExecutor {
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
                         }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
+                        }
                         response = match peer {
-                            Ok(peer) => self
-                                .client
-                                .send_streaming_with_progress(peer, &request, attempt_budget, limits.clone(), Some(&framework_headers), Some(&progress))
-                                .await,
+                            Ok(peer) => {
+                                request_client
+                                    .send_streaming_with_progress(peer, &request, attempt_budget, limits.clone(), Some(&framework_headers), Some(&progress))
+                                    .await
+                            },
                             Err(error) => Err(SubRequestError::Connect(error.to_string())),
                         };
                         // Advance to the next validated address only on a
@@ -1208,9 +1399,154 @@ impl FilteredSubrequestExecutor {
                         }
                         break;
                     }
-                    in_transport_inner.store(false, Ordering::Release);
-                    transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
-                    match response {
+                    AttemptResult::Streaming(Box::new(response))
+                } else {
+                    let mut attempt = None;
+                    for (address, peer) in &peers {
+                        // Recompute the remaining budget before every fallback
+                        // attempt (see the streaming arm). If the step deadline is
+                        // already reached, stop dialing and fall through to the
+                        // `attempt.unwrap_or_else(...)` synthesized failure below.
+                        let attempt_budget = attempt_deadline
+                            .checked_duration_since(Instant::now())
+                            .unwrap_or(Duration::ZERO);
+                        if attempt_budget.is_zero() {
+                            attempt = None;
+                            break;
+                        }
+                        let progress = RequestProgress::default();
+                        forwarding = Some((Arc::clone(address), progress.clone()));
+                        if let Some(selected) = filter_ctx.upstream.as_mut() {
+                            selected.address = Arc::clone(address);
+                        }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
+                        }
+                        let outcome = match peer {
+                            Ok(peer) => {
+                                match request_client
+                                    .execute_with_progress(peer, &request, self.max_response_bytes.min(pipeline.response_buffer_limit()), attempt_budget, Some(&framework_headers), &progress)
+                                    .await
+                                {
+                                    Ok(response) => (response, ResponseOrigin::Upstream, None),
+                                    Err(error) => {
+                                        let (status, kind) = classify_transport_failure(&error);
+                                        warn!(step = label, %error, status, "filtered sub-request buffered transport failure");
+                                        let response =
+                                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
+                                        if matches!(error, SubRequestError::Connect(_)) {
+                                            // Connection refused/unreachable: remember
+                                            // it and try the next validated address.
+                                            attempt = Some((response, ResponseOrigin::Transport, Some(kind)));
+                                            continue;
+                                        }
+                                        (response, ResponseOrigin::Transport, Some(kind))
+                                    },
+                                }
+                            },
+                            Err(error) => {
+                                warn!(step = label, %error, status = 502_u16, "filtered sub-request buffered transport failure");
+                                // Peer construction failed (resolution, SSRF, or
+                                // no TLS name): remember it and try the next
+                                // validated address.
+                                attempt = Some((
+                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() },
+                                    ResponseOrigin::Transport,
+                                    Some(TransportFailure::Connect),
+                                ));
+                                continue;
+                            },
+                        };
+                        attempt = Some(outcome);
+                        break;
+                    }
+                    AttemptResult::Buffered(Box::new(attempt.unwrap_or_else(|| {
+                        let (status, kind) = if peers_timed_out || Instant::now() >= attempt_deadline {
+                            (504, TransportFailure::DeadlineExceeded)
+                        } else {
+                            (502, TransportFailure::Connect)
+                        };
+                        (
+                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() },
+                            ResponseOrigin::Transport,
+                            Some(kind),
+                        )
+                    })))
+                };
+                #[cfg(feature = "bandwidth")]
+                if upload.as_ref().and_then(|upload| upload.take_error()).is_some() {
+                    return Ok(RawResponse::Rejected(Rejection::status(504)));
+                }
+                // A cluster-staged callout reports every attempt to passive
+                // health, then retries under the cluster's policy when it allows.
+                #[cfg(feature = "chain-binding")]
+                if let Some(pinned) = pinned_cluster.as_mut() {
+                    outstanding = false;
+                    let progress = forwarding.as_ref().map(|(_, progress)| progress);
+                    let contacted = progress.is_some_and(RequestProgress::dial_started);
+                    let exchange = progress.and_then(RequestProgress::exchange_failure);
+                    let facts = attempt::facts(&result, contacted, exchange);
+                    if matches!(&result, AttemptResult::Streaming(_)) && facts.contacted && !facts.failure {
+                        stream_health = attempt::PassiveObservation::new(&filter_ctx, &pinned.cluster);
+                    } else {
+                        attempt::record_passive(&filter_ctx, &pinned.cluster, &facts);
+                    }
+                    let retry_context = attempt::RetryContext {
+                        method: &current_request.method,
+                        body_len: request_body.len().max(current_request.body.len()),
+                        started: step_started,
+                        deadline: step_deadline,
+                    };
+                    if let Some(backoff) = attempt::decide(&pinned.cluster, &facts, retries, &retry_context) {
+                        if !attempted.contains(&upstream.address) {
+                            attempted.push(Arc::clone(&upstream.address));
+                        }
+                        let credentials = pending_credentials.as_ref().zip(first_injected.as_ref());
+                        let target = attempt::RetryTarget {
+                            attempted: &attempted,
+                            current: &upstream,
+                            credentials,
+                            body_bound,
+                        };
+                        if let Some((next, reservation)) = attempt::next_endpoint(&mut filter_ctx, pinned, &target) {
+                            // The retried attempt's response arrived, so settle its
+                            // deferred observation now; it must never follow the
+                            // next attempt's stream.
+                            if let Some(observation) = stream_health.take() {
+                                observation.finish(false);
+                            }
+                            result.discard().await;
+                            #[cfg(feature = "bandwidth")]
+                            if let Some(upload) = upload.as_ref() {
+                                upload.prepare_retry();
+                            }
+                            retries = retries.saturating_add(1);
+                            tracing::debug!(
+                                step = label,
+                                cluster = %pinned.cluster.name(),
+                                retries,
+                                ?backoff,
+                                upstream_address = %next.address,
+                                "retrying cluster-staged callout"
+                            );
+                            if !backoff.is_zero() {
+                                tokio::time::sleep(backoff).await;
+                            }
+                            reservation.commit();
+                            filter_ctx.upstream = Some(next);
+                            continue;
+                        }
+                    }
+                }
+                break result;
+            };
+            in_transport_inner.store(false, Ordering::Release);
+            transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
+
+            match attempt_result {
+                AttemptResult::Streaming(response) => {
+                    match *response {
                         Ok(response) => {
                             let status = response.status;
                             transport_outcome_inner.response(status);
@@ -1281,70 +1617,8 @@ impl FilteredSubrequestExecutor {
                         },
                     }
                 },
-                SubRequestResponseMode::Buffered => {
-                    let mut attempt = None;
-                    for (address, peer) in &peers {
-                        // Recompute the remaining budget before every fallback
-                        // attempt (see the streaming arm). If the step deadline is
-                        // already reached, stop dialing and fall through to the
-                        // `attempt.unwrap_or_else(...)` synthesized failure below.
-                        let attempt_budget = step_deadline
-                            .checked_duration_since(Instant::now())
-                            .unwrap_or(Duration::ZERO);
-                        if attempt_budget.is_zero() {
-                            break;
-                        }
-                        let progress = RequestProgress::default();
-                        forwarding = Some((Arc::clone(address), progress.clone()));
-                        if let Some(selected) = filter_ctx.upstream.as_mut() {
-                            selected.address = Arc::clone(address);
-                        }
-                        let outcome = match peer {
-                            Ok(peer) => match self
-                                .client
-                                .execute_with_progress(peer, &request, self.max_response_bytes.min(pipeline.response_buffer_limit()), attempt_budget, Some(&framework_headers), &progress)
-                                .await
-                            {
-                                Ok(response) => (response, ResponseOrigin::Upstream, None),
-                                Err(error) => {
-                                    let (status, kind) = classify_transport_failure(&error);
-                                    warn!(step = label, %error, status, "filtered sub-request buffered transport failure");
-                                    let response =
-                                        SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
-                                    if matches!(error, SubRequestError::Connect(_)) {
-                                        // Connection refused/unreachable: remember
-                                        // it and try the next validated address.
-                                        attempt = Some((response, ResponseOrigin::Transport, Some(kind)));
-                                        continue;
-                                    }
-                                    (response, ResponseOrigin::Transport, Some(kind))
-                                },
-                            },
-                            Err(error) => {
-                                warn!(step = label, %error, status = 502_u16, "filtered sub-request buffered transport failure");
-                                // Peer construction failed (resolution, SSRF, or
-                                // no TLS name): remember it and try the next
-                                // validated address.
-                                attempt = Some((
-                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() },
-                                    ResponseOrigin::Transport,
-                                    Some(TransportFailure::Connect),
-                                ));
-                                continue;
-                            },
-                        };
-                        attempt = Some(outcome);
-                        break;
-                    }
-                    let (mut response, origin, transport_error) = attempt.unwrap_or_else(|| {
-                        (
-                            SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() },
-                            ResponseOrigin::Transport,
-                            Some(TransportFailure::Connect),
-                        )
-                    });
-                    in_transport_inner.store(false, Ordering::Release);
-                    transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
+                AttemptResult::Buffered(attempt) => {
+                    let (mut response, origin, transport_error) = *attempt;
                     transport_outcome_inner.response(response.status);
                     sanitize_subresponse_headers(&mut response.headers);
                     response_header.status = http::StatusCode::from_u16(response.status)
@@ -1388,6 +1662,8 @@ impl FilteredSubrequestExecutor {
                             message: "filtered_subrequest: transformed step response exceeds configured body limit",
                         });
                     }
+                    #[cfg(feature = "bandwidth")]
+                    pace::pace_download(&mut filter_ctx.extensions, step_deadline).await?;
                     response.body = body.unwrap_or_default();
                     if let Some(metadata) = filter_ctx.response_header.as_deref() {
                         response.status = metadata.status.as_u16();
@@ -1403,6 +1679,18 @@ impl FilteredSubrequestExecutor {
 
         transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
         let outer_deadline = timed.is_err();
+        // The deadline cancelled an attempt before it was reported: count it
+        // against its endpoint, once. Cancellation during DNS, admission or a
+        // backoff leaves nothing outstanding.
+        #[cfg(feature = "chain-binding")]
+        if outer_deadline
+            && outstanding
+            && in_transport.load(Ordering::Acquire)
+            && forwarding.as_ref().is_some_and(|(_, progress)| progress.dial_started())
+            && let Some(pinned) = pinned_cluster.as_ref()
+        {
+            attempt::record_passive(&filter_ctx, &pinned.cluster, &attempt::AttemptFacts::cancelled());
+        }
         let mut raw = match timed {
             Ok(Ok(raw)) => raw,
             Ok(Err(error)) => return Err(FilteredSubrequestError::capture(error, &mut filter_ctx)),
@@ -1485,9 +1773,13 @@ impl FilteredSubrequestExecutor {
                 });
                 return Err(error);
             }
+            #[cfg(feature = "bandwidth")]
+            pace::pace_download(&mut filter_ctx.extensions, step_deadline)
+                .await
+                .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
             outcome.response.body = completion_body.unwrap_or_default();
         }
-        if outer_deadline {
+        if outer_deadline && !pipeline.has_request_completion_observer() {
             // The async response-header phase has no remaining budget. Body
             // completion has already run where applicable; dropping the
             // remaining per-filter state settles cancellation guards before
@@ -1518,6 +1810,17 @@ impl FilteredSubrequestExecutor {
                         actual: Some(response.body.len()),
                         limit,
                     }));
+                }
+                #[cfg(feature = "bandwidth")]
+                {
+                    cancel_bandwidth(&mut filter_ctx.extensions);
+                    crate::reserve_generated_download(
+                        &mut filter_ctx.extensions,
+                        u64::try_from(response.body.len()).unwrap_or(u64::MAX),
+                    );
+                    pace::pace_download(&mut filter_ctx.extensions, step_deadline)
+                        .await
+                        .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
                 }
                 let snapshot = crate::Response {
                     status: http::StatusCode::from_u16(response.status).unwrap_or(http::StatusCode::BAD_GATEWAY),
@@ -1558,10 +1861,11 @@ impl FilteredSubrequestExecutor {
             uri: filter_ctx.request.uri.clone(),
             headers: filter_ctx.request.headers.clone(),
         };
-        #[cfg_attr(
-            not(feature = "chain-binding"),
-            expect(unused_mut, reason = "only a staged cluster attaches a lease")
-        )]
+        // Commit already removed reservations whose bytes were released.
+        // Anything still stored was not sent; return it to the schedule
+        // before the continuation keeps the extensions alive.
+        cancel_bandwidth(&mut filter_ctx.extensions);
+        let completion = filter_ctx.take_completion();
         let mut continuation = FilteredSubrequestContinuation::capture(
             Arc::clone(pipeline),
             request_snapshot,
@@ -1570,10 +1874,16 @@ impl FilteredSubrequestExecutor {
             completed,
             step_deadline,
         );
+        continuation.completion = completion;
         #[cfg(feature = "chain-binding")]
         {
+            continuation.extensions.outbound = std::mem::take(&mut filter_ctx.parent_scope);
+            continuation.stream_health = stream_health;
             continuation.lease = pinned_cluster.map(|pinned| pinned.lease);
         }
         Ok(OpenedSubrequest { continuation, kind })
     }
 }
+
+#[cfg(all(test, feature = "bandwidth", feature = "iterative-request-router"))]
+pub(crate) use streaming::tests::paced_output as paced_test_output;

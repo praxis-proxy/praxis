@@ -46,6 +46,9 @@ struct ClusterRefInner {
     /// Interned cluster name, used as `ctx.cluster` and the health key.
     name: Arc<str>,
 
+    /// The cluster's endpoint addresses, as configured, for pinned callouts.
+    endpoints: Box<[Arc<str>]>,
+
     /// Resolved cluster state, built by the load balancer's own constructor.
     entry: ClusterEntry,
 
@@ -65,6 +68,11 @@ impl ClusterRef {
         Ok(Self {
             inner: Arc::new(ClusterRefInner {
                 name: Arc::clone(&cluster.name),
+                endpoints: cluster
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| Arc::from(endpoint.address()))
+                    .collect(),
                 entry: build_cluster_entry(cluster)?,
                 #[cfg(feature = "slow-start")]
                 ramp: crate::load_balancing::slow_start::binding_for_cluster(cluster),
@@ -115,7 +123,7 @@ impl ClusterRef {
     ///
     /// Reads the cluster's health from `ctx.health_registry`, applies panic
     /// mode and slow start, and picks with the cluster's strategy, skipping
-    /// `exclude`d addresses. Records `ctx.selected_endpoint_index`. The
+    /// `exclude`d addresses. The lease records the endpoint index. The
     /// returned lease releases the endpoint's in-flight count when dropped and
     /// keeps `admission` alive until then.
     ///
@@ -124,7 +132,7 @@ impl ClusterRef {
     /// Returns [`FilterError`] when the cluster has no endpoint to offer.
     pub(crate) fn select(
         &self,
-        ctx: &mut HttpFilterContext<'_>,
+        ctx: &HttpFilterContext<'_>,
         exclude: &[Arc<str>],
         admission: &Arc<AdmissionLease>,
     ) -> Result<(Upstream, ClusterLease), FilterError> {
@@ -132,16 +140,73 @@ impl ClusterRef {
         let health = ctx.health_registry.and_then(|registry| registry.get(self.name()));
         let weights = self.slow_start_weights(health);
         let address = entry.pick(ctx, health, weights.as_ref(), exclude)?;
-        ctx.selected_endpoint_index = health
+        Ok(self.lease(ctx, health, address, admission))
+    }
+
+    /// The configured endpoint address equal to `endpoint`.
+    ///
+    /// Checked before admission, so a stale pin fails as a caller error and
+    /// never as a `max_connections` shed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] when `endpoint` is not one of the cluster's
+    /// endpoints, for example after a config reload removed it.
+    pub(crate) fn endpoint(&self, endpoint: &str) -> Result<Arc<str>, FilterError> {
+        self.inner
+            .endpoints
+            .iter()
+            .find(|candidate| candidate.as_ref() == endpoint)
+            .map(Arc::clone)
+            .ok_or_else(|| -> FilterError {
+                format!(
+                    "filtered_subrequest: endpoint '{endpoint}' is not in cluster '{}'",
+                    self.name()
+                )
+                .into()
+            })
+    }
+
+    /// Select `address`, a configured endpoint from [`Self::endpoint`], for a
+    /// callout admitted under `admission`, bypassing the cluster's strategy.
+    ///
+    /// The endpoint is used whatever its health: health decides where new
+    /// state lands, not where existing state lives. Like a `load_balancer`
+    /// pin from session affinity, the pick takes no strategy in-flight count,
+    /// so load-tracking strategies do not see it. Admission still applies.
+    pub(crate) fn select_endpoint(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        address: Arc<str>,
+        admission: &Arc<AdmissionLease>,
+    ) -> (Upstream, ClusterLease) {
+        let health = ctx.health_registry.and_then(|registry| registry.get(self.name()));
+        let (upstream, mut lease) = self.lease(ctx, health, address, admission);
+        lease.pinned = true;
+        (upstream, lease)
+    }
+
+    /// Build the upstream for `address` and the lease that holds it, as a
+    /// strategy pick; [`Self::select_endpoint`] marks its lease pinned.
+    fn lease(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        health: Option<&praxis_core::health::ClusterHealthState>,
+        address: Arc<str>,
+        admission: &Arc<AdmissionLease>,
+    ) -> (Upstream, ClusterLease) {
+        let index = health
             .and_then(|state| state.endpoint_index(&address))
-            .or(Some(usize::MAX));
-        let upstream = entry.build_upstream(Arc::clone(&address), ctx);
+            .unwrap_or(usize::MAX);
+        let upstream = self.entry().build_upstream(Arc::clone(&address), ctx);
         let lease = ClusterLease {
             cluster: self.clone(),
             address,
-            _admission: Arc::clone(admission),
+            index,
+            admission: Arc::clone(admission),
+            pinned: false,
         };
-        Ok((upstream, lease))
+        (upstream, lease)
     }
 
     /// Ramp snapshot for this pick, when the cluster configures slow start.
@@ -215,13 +280,35 @@ pub(crate) struct ClusterLease {
     /// Selected endpoint address.
     address: Arc<str>,
 
-    /// The callout's `max_connections` slot, held until the lease drops.
-    _admission: Arc<AdmissionLease>,
+    /// Index in the health registry, or `usize::MAX` for an untracked address.
+    pub(crate) index: usize,
+
+    /// The callout's `max_connections` slot.
+    admission: Arc<AdmissionLease>,
+
+    /// Whether the caller pinned this endpoint. A pinned pick bypasses the
+    /// strategy, so it has no in-flight count to release, and retries keep it.
+    pinned: bool,
+}
+
+impl ClusterLease {
+    /// The callout's admission slot, for selecting a retry endpoint under it.
+    pub(crate) fn admission(&self) -> &Arc<AdmissionLease> {
+        &self.admission
+    }
+
+    /// Whether the caller pinned this endpoint with
+    /// [`StagedCluster::with_endpoint`](crate::StagedCluster::with_endpoint).
+    pub(crate) const fn is_pinned(&self) -> bool {
+        self.pinned
+    }
 }
 
 impl Drop for ClusterLease {
     fn drop(&mut self) {
-        self.cluster.entry().release(&self.address);
+        if !self.pinned {
+            self.cluster.entry().release(&self.address);
+        }
     }
 }
 

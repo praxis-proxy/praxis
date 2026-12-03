@@ -280,9 +280,31 @@ fn build_filters(
     let mut filters = Vec::with_capacity(entries.len());
     let mut branch_configs: BranchConfigs = Vec::with_capacity(entries.len());
     for entry in entries.iter_mut() {
-        let filter = binding_ctx
-            .registry()
-            .create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?;
+        let registry = binding_ctx.registry();
+        let common = entry.config.get("outbound_chain");
+        #[cfg(feature = "chain-binding")]
+        let common = common.filter(|_| !registry.owns_outbound_binding(&entry.filter_type));
+        #[cfg(feature = "chain-binding")]
+        let (filter, outbound_http) = if let Some(outbound) = common {
+            let (filter, binding) = binding_ctx.build_outbound_http(&entry.filter_type, &entry.config, outbound)?;
+            (filter, Some(binding))
+        } else {
+            (
+                registry.create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?,
+                None,
+            )
+        };
+        #[cfg(not(feature = "chain-binding"))]
+        let filter = {
+            if common.is_some() {
+                return Err(format!(
+                    "filter '{}' uses outbound_chain, which requires chain-binding",
+                    entry.filter_type
+                )
+                .into());
+            }
+            registry.create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?
+        };
         super::build::reject_tcp_unsupported_fields(&filter, entry)?;
         let has_conditions = !entry.conditions.is_empty() || !entry.response_conditions.is_empty();
         debug!(
@@ -310,6 +332,10 @@ fn build_filters(
             mem::take(&mut entry.conditions),
             mem::take(&mut entry.response_conditions),
         );
+        #[cfg(feature = "chain-binding")]
+        {
+            pf.outbound_http = outbound_http;
+        }
         pf.failure_mode = entry.failure_mode;
         pf.is_security = binding_ctx.registry().is_security_filter(&entry.filter_type);
         pf.name = entry.name.as_ref().map(|n| Arc::from(n.as_str()));

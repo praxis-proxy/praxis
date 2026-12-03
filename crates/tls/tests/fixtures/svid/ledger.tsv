@@ -1,0 +1,63 @@
+section	item	keyword	statement	cases	note
+X509-SVID 2	a	MUST	An X.509 SVID contains exactly one URI SAN.	leaf/conforming leaf/san-uri-absent leaf/san-spiffe-id-as-dns	
+X509-SVID 2	b	MUST	A validator rejects an SVID with more than one URI SAN.	leaf/san-uri-two-spiffe leaf/san-uri-duplicate leaf/san-uri-spiffe-and-https leaf/san-uri-second-not-utf8	
+X509-SVID 2	c	MAY	An SVID may carry any number of other SAN types.	leaf/san-extra-dns	
+X509-SVID 3.1	a	MUST	A leaf SPIFFE ID has a non-root path component.	leaf/path-root leaf/path-multi-segment	
+X509-SVID 3.1	b	MUST	The URI SAN is critical when the subject is omitted.	leaf/subject-empty-san-critical leaf/subject-empty-san-non-critical	issuance rule; the non-critical row records what the validator does
+X509-SVID 3.2	a	SHOULD	A signing certificate is itself an SVID.	chain/issuer-not-an-svid	issuance rule; the row records what the verifiers do
+X509-SVID 3.2	b	MUST NOT	The SPIFFE ID of a signing certificate has no path component.	chain/issuer-id-with-path	issuance rule; the row records what the verifiers do
+X509-SVID 3.2	c	SHOULD	The SPIFFE ID of a signing certificate is in the trust domain of the leaves it issues.	chain/issuer-foreign-trust-domain	issuance rule; the row records what the verifiers do
+X509-SVID 3.2	d	MAY	A signing certificate may issue further signing certificates.	chain/via-two-intermediates	
+X509-SVID 3.2	e	MUST NOT	A signing certificate is not used for authentication.	chain/root-as-leaf	
+X509-SVID 4.1	a	MAY	A signing certificate may set pathLenConstraint.	chain/issuer-path-length-zero chain/issuer-path-length-exceeded	
+X509-SVID 4.1	b	MUST	A signing certificate sets cA true.	chain/issuer-not-ca	
+X509-SVID 4.1	c	MUST	A leaf sets cA false.	leaf/basic-constraints-absent leaf/basic-constraints-ca-true	the absent row records what the validator does
+X509-SVID 4.2	a	MUST	SPIFFE IDs below a name constraint lie within it.	chain/name-constraint-uri-permitted-mismatch chain/name-constraint-uri-excluded-match	the verifiers reject every chain with a URI name constraint
+X509-SVID 4.2	b	MAY	A signing certificate may apply URI name constraints.	chain/name-constraint-uri-permitted-match	the verifiers reject every chain with a URI name constraint
+X509-SVID 4.3	a	MUST	Every SVID sets the key usage extension.	leaf/key-usage-absent chain/issuer-key-usage-absent	the issuer row records what the verifiers do
+X509-SVID 4.3	b	MUST	The key usage extension is critical.	leaf/key-usage-non-critical chain/issuer-key-usage-non-critical	the issuer row records what the verifiers do
+X509-SVID 4.3	c	MUST	A signing certificate sets keyCertSign.	chain/issuer-no-key-cert-sign	
+X509-SVID 4.3	d	MAY	A signing certificate may set cRLSign.	chain/issuer-key-cert-sign-only	
+X509-SVID 4.3	e	MUST	A leaf sets digitalSignature.	leaf/key-usage-no-digital-signature	
+X509-SVID 4.3	f	MAY	A leaf may set keyEncipherment and keyAgreement.	leaf/key-usage-key-encipherment leaf/key-usage-key-agreement	
+X509-SVID 4.3	g	MUST NOT	A leaf sets neither keyCertSign nor cRLSign.	leaf/key-usage-key-cert-sign leaf/key-usage-crl-sign	
+X509-SVID 4.4	a	SHOULD	A leaf includes the extended key usage extension.	leaf/eku-absent	
+X509-SVID 4.4	b	MAY	The extended key usage extension may be critical.	leaf/eku-critical	
+X509-SVID 4.4	c	MUST	When included, serverAuth and clientAuth are both set.	leaf/eku-server-auth-only leaf/eku-client-auth-only leaf/eku-with-code-signing	
+X509-SVID 4.4	d	MAY	A signing certificate may include an extended key usage extension.	chain/issuer-with-eku	
+X509-SVID 5.1	a	MUST	Trust validation follows RFC 5280 path validation.	chain/direct chain/via-intermediate chain/intermediate-not-presented chain/untrusted-root chain/leaf-expired chain/leaf-not-yet-valid chain/leaf-signature-corrupt chain/intermediate-expired	sampled; RFC 5280 section 6 is not covered statement by statement
+X509-SVID 5.2	a	MUST	The validator ensures cA is false and that keyCertSign and cRLSign are not set.	leaf/basic-constraints-ca-true leaf/basic-constraints-malformed-critical leaf/basic-constraints-malformed-non-critical leaf/key-usage-key-cert-sign leaf/key-usage-crl-sign	
+X509-SVID 5.2	b	MUST	The validator ensures the scheme is spiffe.	leaf/id-scheme-https	
+X509-SVID 5.2	c	MUST	The validator ensures a non-root path component.	leaf/path-root	
+X509-SVID 5.2	d	MUST	An SVID with more than one URI SAN is rejected.	leaf/san-uri-two-spiffe	
+X509-SVID 6.1	a	MUST	The use parameter of each JWK entry is x509-svid.		out of scope: the proxy reads PEM CA bundles, not JWK sets
+X509-SVID 6.1	b	MUST NOT	The kid parameter of each JWK entry is not set.		out of scope: the proxy reads PEM CA bundles, not JWK sets
+X509-SVID 6.1	c	MUST	Each entry carries x5c with the base64 DER CA certificate.		out of scope: the proxy reads PEM CA bundles, not JWK sets
+X509-SVID 6.1	d	MUST	The x5c value holds exactly one CA certificate.		out of scope: the proxy reads PEM CA bundles, not JWK sets
+X509-SVID 6.1	e	SHOULD	The CA certificate is self-signed.		out of scope: the proxy reads PEM CA bundles, not JWK sets
+X509-SVID 6.2	a	MUST	An entry with no x5c value is ignored.		out of scope: the proxy reads PEM CA bundles, not JWK sets
+X509-SVID 6.2	b	MUST	All x5c values but the first are ignored.		out of scope: the proxy reads PEM CA bundles, not JWK sets
+RFC 5280 4.2	a	MUST	A certificate with an unrecognized critical extension is rejected.	leaf/extension-unknown-critical leaf/extension-unknown-non-critical chain/intermediate-unknown-critical-extension	reached through X509-SVID 5.1
+SPIFFE-ID 2	a	MUST	The scheme is spiffe.	leaf/id-scheme-https leaf/id-scheme-uppercase	
+SPIFFE-ID 2	b	MUST	The trust domain name is not empty.	leaf/trust-domain-empty	
+SPIFFE-ID 2	c	MUST NOT	A SPIFFE ID has no query or fragment component.	leaf/id-query leaf/id-fragment	
+SPIFFE-ID 2.1	a	MUST NOT	The host part is not empty.	leaf/trust-domain-empty	
+SPIFFE-ID 2.1	b	MUST	The userinfo and port parts are empty.	leaf/trust-domain-port leaf/trust-domain-userinfo	
+SPIFFE-ID 2.1	c	MUST	The host part is lowercase.	leaf/trust-domain-uppercase	
+SPIFFE-ID 2.1	d	MUST	The host part holds only letters, numbers, dots, dashes, and underscores.	leaf/trust-domain-underscore leaf/trust-domain-ipv6	
+SPIFFE-ID 2.1	e	MUST NOT	The host part holds no percent-encoded characters.	leaf/trust-domain-percent-encoded	
+SPIFFE-ID 2.1	f	MUST NOT	A trust domain name that is an IP address is not processed differently.	leaf/trust-domain-ipv4	
+SPIFFE-ID 2.2	a	MUST NOT	The path holds no percent-encoded characters.	leaf/path-percent-encoded	
+SPIFFE-ID 2.2	b	MUST NOT	The path holds no empty segment and no relative path modifier.	leaf/path-empty-segment leaf/path-dot-segment leaf/path-dot-dot-segment	
+SPIFFE-ID 2.2	c	MUST NOT	The path has no trailing slash.	leaf/path-trailing-slash	
+SPIFFE-ID 2.2	d	MUST	A path segment holds only letters, numbers, dots, dashes, and underscores.	leaf/path-invalid-character leaf/path-mixed-case	
+SPIFFE-ID 2.2	e	MAY	A path may be hierarchical.	leaf/path-multi-segment	
+SPIFFE-ID 2.3	a	MUST	An implementation supports SPIFFE IDs up to 2048 bytes.	leaf/id-length-2048 leaf/trust-domain-length-255 leaf/trust-domain-length-256	the trust domain rows record the current Praxis limit of 255 bytes, which follows RFC 3986 guidance for DNS names; a trust domain need not be a DNS name, so the 256-byte case stays open
+SPIFFE-ID 2.3	b	SHOULD NOT	An implementation does not generate SPIFFE IDs over 2048 bytes.	leaf/id-length-2049	issuance rule; the row records what the validator does
+SPIFFE-ID 3.1	a	MUST	Each trust domain has a signing authority that carries its own SVID.		out of scope: a property of the deployment, not a validator decision
+SPIFFE-ID 3.1	b	SHOULD	The SPIFFE ID of the signing authority is in its trust domain.	chain/issuer-foreign-trust-domain	issuance rule; the row records what the verifiers do
+SPIFFE-ID 3.1	c	SHOULD NOT	The SPIFFE ID of the signing authority has no path component.	chain/issuer-id-with-path	issuance rule; the row records what the verifiers do
+SPIFFE-ID 3.2	a	MUST	The SPIFFE ID and the public key are in the signed part of the payload.	chain/leaf-signature-corrupt	the URI SAN and the key lie in the signed tbsCertificate
+SPIFFE-ID 3.2	b	MAY	An SVID specification may allow more information in an SVID.		out of scope: a permission for other specifications
+SPIFFE-ID 3.3	a	MUST	A valid SVID uses a document type with a specification.		out of scope: X.509-SVID is the only type the TLS path reads
+Trust Domain and Bundle 3	a	NOTE	The keys in a bundle are authoritative for the trust domain the bundle represents.	chain/leaf-foreign-trust-domain	not a keyword statement; the row records that one bundle serves every trust domain

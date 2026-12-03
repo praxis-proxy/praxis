@@ -459,6 +459,37 @@ impl<'a> ChainBindingContext<'a> {
         Ok(pipeline)
     }
 
+    /// Instantiate an HTTP filter while reserving Core's common outbound key.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn build_outbound_http(
+        &self,
+        name: &str,
+        config: &serde_yaml::Value,
+        outbound: &serde_yaml::Value,
+    ) -> Result<(crate::AnyFilter, crate::outbound_http::BoundOutboundHttp), FilterError> {
+        let mut config = config.clone();
+        if let Some(mapping) = config.as_mapping_mut() {
+            mapping.remove("outbound_chain");
+        }
+        let filter = self.registry.create_with_binding(name, &config, self)?;
+        let requirements = match &filter {
+            crate::AnyFilter::Http(http) => http.outbound_http_requirements(),
+            crate::AnyFilter::Tcp(_) => None,
+        }
+        .ok_or_else(|| -> FilterError { format!("filter '{name}' does not support outbound_chain").into() })?;
+        let reference = serde_yaml::from_value(outbound.clone())
+            .map_err(|error| -> FilterError { format!("filter '{name}' outbound_chain: {error}").into() })?;
+        let pipeline = self.bind_chain(&reference)?;
+        pipeline.validate_outbound_http(requirements)?;
+        Ok((
+            filter,
+            crate::outbound_http::BoundOutboundHttp {
+                pipeline: Arc::new(pipeline),
+                requirements,
+            },
+        ))
+    }
+
     /// Apply the config-level gates a bound chain's entries would otherwise
     /// bypass by never appearing in `Config::filter_chains`.
     ///
@@ -590,13 +621,6 @@ impl<'a> ChainBindingContext<'a> {
         entries: &[FilterEntry],
         chain_label: &str,
     ) -> Result<(), FilterError> {
-        if pipeline.has_request_completion_observer() {
-            return Err(format!(
-                "outbound chain '{chain_label}' contains a request-completion observer; \
-                 terminal completion runs only for listener requests"
-            )
-            .into());
-        }
         let errors = pipeline.ordering_errors(
             entries,
             self.insecure.allow_open_security_filters,
@@ -1529,7 +1553,7 @@ mod tests {
 
     #[cfg(feature = "cloud-events-filter")]
     #[test]
-    fn outbound_chain_with_request_completion_observer_rejected() {
+    fn outbound_chain_with_request_completion_observer_is_accepted() {
         let mut registry = FilterRegistry::with_builtins();
         register_outbound_callout(&mut registry);
         let mut top = entries(
@@ -1546,13 +1570,8 @@ mod tests {
 ",
         );
         let chains = HashMap::new();
-        let err = FilterPipeline::build_with_chains(&mut top, &registry, &chains, &InsecureOptions::default(), &[])
-            .err()
-            .expect("completion observer in an outbound chain must be rejected");
-        assert!(
-            err.to_string().contains("request-completion observer"),
-            "unexpected error: {err}"
-        );
+        FilterPipeline::build_with_chains(&mut top, &registry, &chains, &InsecureOptions::default(), &[])
+            .expect("an outbound chain can contain completion observers");
     }
 
     #[cfg(feature = "cloud-events-filter")]

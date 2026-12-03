@@ -18,6 +18,7 @@ harness = false
 
 [features]
 default = ["policy-builtins"]
+managed-websocket = []
 # The `policy` filter and the Policy engine, with no builtin plugin and no
 # crypto backend. Every build that names it must also select exactly one
 # backend (`policy-crypto-default` or `policy-crypto-fips`); PPE refuses to
@@ -71,6 +72,9 @@ otel = [
 cloud-events-filter = [
     "dep:url",
 ]
+# Library support for the off-by-default `bandwidth_limit` filter.
+# Listener adapters opt in separately; the server integration is in part 2.
+bandwidth = []
 
 # Logical upstream binding: the router publishes the matched cluster as a
 # request-wide binding that `bound_upstream` conditions and

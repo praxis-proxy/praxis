@@ -112,9 +112,9 @@ fn shed_responses_carry_retry_after_and_close() {
 )]
 fn disabling_shedding_lets_requests_fail_at_the_limit() {
     let _serial = crate::serial();
-    let backend = start_slow_backend("slow", Duration::from_millis(500));
+    let backend = start_slow_backend("slow", Duration::ZERO);
     let (port, metrics) = (free_port(), free_port());
-    let _proxy = PraxisProcess::spawn(
+    let proxy = PraxisProcess::spawn(
         &http_config(
             port,
             metrics,
@@ -125,7 +125,28 @@ fn disabling_shedding_lets_requests_fail_at_the_limit() {
         &addr(port),
     );
 
-    let report = collect_responses(open_requests(&addr(port), "/", 150));
+    assert_eq!(
+        proxy.open_file_limits().0,
+        256,
+        "the child must enforce the requested limit"
+    );
+    let mut request = TcpStream::connect(addr(port)).expect("connect request before filling the table");
+    request.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Keep the table full until this already-accepted request tries to open an
+    // upstream socket. A fixed backend delay cannot guarantee concurrent load.
+    let held: Vec<_> = (0..256)
+        .map(|_| TcpStream::connect(addr(port)).expect("connect idle client"))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while proxy.open_fds() < 256 {
+        assert!(Instant::now() < deadline, "the child must reach its descriptor limit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    request
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let report = collect_responses(vec![request]);
+    drop(held);
 
     assert_eq!(
         report.count(503),
@@ -134,8 +155,9 @@ fn disabling_shedding_lets_requests_fail_at_the_limit() {
     );
     assert!(
         report.count(502) + report.failures.len() > 0,
-        "without shedding, 150 in-flight requests must run out of descriptors: {report:?}"
+        "without shedding, a request at the descriptor limit must fail: {report:?}"
     );
+    assert_eq!(wait_for_status(&addr(port), 200, Duration::from_secs(5)), 200);
     assert_eq!(
         overload_rejects(metrics),
         0,

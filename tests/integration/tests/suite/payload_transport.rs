@@ -1793,7 +1793,7 @@ fn tls_backend_receipt(
     use std::io::Read as _;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let socket = loop {
-        match listener.accept() {
+        match praxis_test_utils::accept_blocking(listener) {
             Ok((socket, _)) => break socket,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
