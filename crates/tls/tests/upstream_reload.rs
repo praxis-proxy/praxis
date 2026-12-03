@@ -20,12 +20,76 @@
 )]
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, Once},
     time::{Duration, Instant},
 };
 
 use praxis_tls::{CachedClusterTls, ClusterTls};
 use rcgen::{CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use tracing::{
+    Event, Metadata,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+};
+
+/// Warnings the reload watcher has logged, one rendered line per event.
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Installs [`WarningCapture`] once for the whole test binary.
+static CAPTURE: Once = Once::new();
+
+/// Subscriber that records every warning, so a test can wait for the watcher
+/// to log that it attempted and rejected a reload.
+struct WarningCapture;
+
+/// Renders an event's fields into one line.
+struct LineVisitor(String);
+
+impl Visit for LineVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0 = format!("{}{}={value:?} ", self.0, field.name());
+    }
+}
+
+impl tracing::Subscriber for WarningCapture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = LineVisitor(String::new());
+        event.record(&mut line);
+        WARNINGS.lock().expect("warnings lock").push(line.0);
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+/// Wait until the watcher logs a warning containing both `dir` and `needle`.
+///
+/// Panics on timeout: a rotation the watcher never attempted proves nothing
+/// about how it treats a broken one.
+fn wait_for_rejected_reload(dir: &std::path::Path, needle: &str) {
+    let dir = dir.to_string_lossy().into_owned();
+    let seen = wait_for(Duration::from_secs(12), || {
+        WARNINGS
+            .lock()
+            .expect("warnings lock")
+            .iter()
+            .any(|line| line.contains(&dir) && line.contains(needle))
+    });
+    assert!(seen, "the watcher must attempt and reject the broken reload ({needle})");
+}
 
 /// One client leaf and key that can be written to the watched cert files.
 struct Leaf {
@@ -51,6 +115,9 @@ impl Fixture {
     /// Generate the trust material and write the first identity.
     fn new() -> Self {
         praxis_tls::provider::install();
+        CAPTURE.call_once(|| {
+            tracing::subscriber::set_global_default(WarningCapture).expect("install warning capture");
+        });
         let dir = tempfile::tempdir().expect("temp dir");
 
         let ca_key = KeyPair::generate().expect("CA key");
@@ -199,13 +266,14 @@ fn a_partially_broken_rotation_publishes_neither_material() {
     let before_ca = cached.ca().expect("initial CA bundle");
 
     // Rotate the identity to valid material while breaking the CA file: a
-    // half-readable rotation must publish nothing at all.
+    // half-readable rotation must publish nothing at all. Break the CA first
+    // so no reload can ever see the new identity beside a valid CA.
     let ca_path = fixture.dir.path().join("ca.pem");
     let valid_ca = std::fs::read(&ca_path).expect("read valid CA");
-    fixture.rotate();
     std::fs::write(&ca_path, "not a CA").expect("write broken CA");
+    fixture.rotate();
 
-    std::thread::sleep(Duration::from_millis(1500));
+    wait_for_rejected_reload(fixture.dir.path(), "upstream CA bundle reload failed");
     assert!(
         Arc::ptr_eq(
             &before_cert,
@@ -239,7 +307,7 @@ fn a_broken_rotation_keeps_the_previous_material() {
     let cert_path = fixture.dir.path().join("tls.crt");
     std::fs::write(&cert_path, "not a certificate").expect("write broken cert");
 
-    std::thread::sleep(Duration::from_millis(1500));
+    wait_for_rejected_reload(fixture.dir.path(), "upstream client certificate reload failed");
     let after = cached.client_cert().expect("identity after broken rotation");
     assert!(
         Arc::ptr_eq(&before, &after),
