@@ -861,12 +861,15 @@ where
         .then(admin::install_prometheus_admin_recorder);
 
     if let Some(metrics_addr) = &config.admin.metrics_address {
-        admin::add_health_endpoint_with_pipelines(
+        let lifecycle = runtime.lifecycle();
+        admin::add_health_endpoint_with_pipelines_and_policy(
             &mut runtime,
             metrics_addr,
             Some(Arc::clone(&health_registry)),
             config.admin.verbose,
             Some((Arc::clone(&pipelines), Arc::clone(&listener_meta))),
+            config.admin.readiness,
+            Some(lifecycle),
         );
     }
 
