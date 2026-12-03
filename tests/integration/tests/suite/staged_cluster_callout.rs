@@ -79,12 +79,7 @@ impl ClusterCalloutFilter {
     )]
     async fn call(&self, ctx: &HttpFilterContext<'_>) -> Result<CalloutResponse, FilterError> {
         let client = ctx.subrequest_client.ok_or("no sub-request client")?.clone();
-        let downstream = SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        );
+        let downstream = SubrequestRuntime::from_context(ctx);
         let executor = FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1 << 20, Duration::from_secs(5));
         let mut extensions = RequestExtensions::default();
         let dialed = self.stage(&mut extensions);

@@ -87,12 +87,7 @@ impl OutboundHttpClient {
             binding: ctx.extensions.outbound.binding.clone()?,
             client: ctx.subrequest_client()?.clone(),
             depth: ctx.extensions.outbound.depth,
-            runtime: SubrequestRuntime::new(
-                ctx.client_addr,
-                ctx.downstream_tls,
-                ctx.peer_identity.clone(),
-                ctx.request_start,
-            ),
+            runtime: SubrequestRuntime::from_context(ctx),
         })
     }
 

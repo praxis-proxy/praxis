@@ -88,6 +88,10 @@ pub(crate) struct FilteredSubrequestContinuation {
     pub(super) completion: Option<CalloutCompletion>,
     /// Original downstream client address for body filter context.
     pub(super) client_addr: Option<std::net::IpAddr>,
+    /// Original downstream client address and port.
+    pub(super) client_socket_addr: Option<std::net::SocketAddr>,
+    /// Local address and port the original downstream connection arrived on.
+    pub(super) local_socket_addr: Option<std::net::SocketAddr>,
     /// Whether the original downstream connection uses TLS.
     pub(super) downstream_tls: bool,
     /// Start time of the containing client request.
@@ -141,6 +145,8 @@ impl FilteredSubrequestContinuation {
             completed,
             completion: None,
             client_addr: ctx.client_addr,
+            client_socket_addr: ctx.client_socket_addr,
+            local_socket_addr: ctx.local_socket_addr,
             downstream_tls: ctx.downstream_tls,
             request_start: ctx.request_start,
             step_deadline,
@@ -179,6 +185,8 @@ impl FilteredSubrequestContinuation {
             body_done_indices: std::mem::take(&mut self.body_done_indices),
             branch_iterations: HashMap::new(),
             client_addr: self.client_addr,
+            client_socket_addr: self.client_socket_addr,
+            local_socket_addr: self.local_socket_addr,
             cluster: completion.and_then(|snapshot| snapshot.cluster.clone()),
             current_filter_id: None,
             downstream_tls: self.downstream_tls,

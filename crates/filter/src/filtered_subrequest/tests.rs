@@ -1378,6 +1378,8 @@ fn response_continuation_retains_branch_execution_across_callbacks() {
         &request,
         super::context::SubrequestRuntimeResources {
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             downstream_tls: false,
             health_registry: pipeline.health_registry(),
             id_generator: pipeline.id_generator(),
@@ -1413,6 +1415,61 @@ fn response_continuation_retains_branch_execution_across_callbacks() {
 }
 
 #[test]
+fn response_continuation_carries_the_connection_addresses() {
+    use std::{sync::Arc, time::Instant};
+
+    let client: std::net::SocketAddr = "192.0.2.7:50123".parse().unwrap();
+    let local: std::net::SocketAddr = "198.51.100.1:8080".parse().unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    context.client_addr = Some(client.ip());
+    context.client_socket_addr = Some(client);
+    context.local_socket_addr = Some(local);
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        Arc::clone(&pipeline),
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::OK,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    continuation.with_response_context(|_, context, _| {
+        assert_eq!(context.client_addr, Some(client.ip()), "the client IP is carried");
+        assert_eq!(context.client_socket_addr, Some(client), "the client port is carried");
+        assert_eq!(context.local_socket_addr, Some(local), "the local address is carried");
+    });
+}
+
+#[test]
+fn runtime_from_context_carries_the_connection_addresses() {
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.client_addr = Some("192.0.2.7".parse().unwrap());
+    ctx.client_socket_addr = Some("192.0.2.7:50123".parse().unwrap());
+    ctx.local_socket_addr = Some("127.0.0.1:8080".parse().unwrap());
+    ctx.downstream_tls = true;
+
+    let runtime = crate::SubrequestRuntime::from_context(&ctx);
+
+    assert_eq!(runtime.client_addr, ctx.client_addr, "the client IP is carried");
+    assert_eq!(
+        runtime.client_socket_addr, ctx.client_socket_addr,
+        "the client port is carried"
+    );
+    assert_eq!(
+        runtime.local_socket_addr, ctx.local_socket_addr,
+        "the local address is carried"
+    );
+    assert!(runtime.downstream_tls, "the transport is carried");
+    assert_eq!(runtime.request_start, ctx.request_start, "the request clock is carried");
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "resource identity assertions are intentionally explicit"
@@ -1443,6 +1500,8 @@ fn sub_filter_context_inherits_parent_runtime_resources() {
         &request,
         super::context::SubrequestRuntimeResources {
             client_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            client_socket_addr: Some("127.0.0.1:50123".parse().unwrap()),
+            local_socket_addr: Some("127.0.0.1:8080".parse().unwrap()),
             downstream_tls: true,
             health_registry: Some(&health_registry),
             id_generator: &id_generator,
@@ -1462,6 +1521,16 @@ fn sub_filter_context_inherits_parent_runtime_resources() {
     assert_eq!(
         ctx.client_addr,
         Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    );
+    assert_eq!(
+        ctx.client_socket_addr,
+        Some("127.0.0.1:50123".parse().unwrap()),
+        "the client port is inherited"
+    );
+    assert_eq!(
+        ctx.local_socket_addr,
+        Some("127.0.0.1:8080".parse().unwrap()),
+        "the local address is inherited"
     );
     assert!(ctx.downstream_tls);
     assert_eq!(ctx.time_source.now(), Duration::from_secs(123));
@@ -2274,6 +2343,8 @@ fn into_parent_extensions_restores_parent_upstream_scope() {
         outbound_depth: 0,
         completion: None,
         client_addr: None,
+        client_socket_addr: None,
+        local_socket_addr: None,
         downstream_tls: false,
         request_start: std::time::Instant::now(),
         step_deadline: std::time::Instant::now(),
@@ -2337,6 +2408,8 @@ fn into_completion_restores_parent_upstream_scope() {
         outbound_depth: 0,
         completion: None,
         client_addr: None,
+        client_socket_addr: None,
+        local_socket_addr: None,
         downstream_tls: false,
         request_start: std::time::Instant::now(),
         step_deadline: std::time::Instant::now(),

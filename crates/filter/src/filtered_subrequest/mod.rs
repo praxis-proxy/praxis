@@ -648,6 +648,7 @@ impl FilteredSubrequestExecutor {
     ///     // and the downstream attributes it reads off its `HttpFilterContext`.
     ///     praxis_tls::provider::install(); // required before any connector is built
     ///     let client = SubRequestClient::new(SubRequestConnector::new(1, None));
+    ///     // A filter passes its context: `SubrequestRuntime::from_context(ctx)`.
     ///     let downstream = SubrequestRuntime::new(None, false, None, Instant::now());
     ///     let executor = FilteredSubrequestExecutor::for_callout(
     ///         client,
@@ -947,6 +948,8 @@ impl FilteredSubrequestExecutor {
         };
         let resources = SubrequestRuntimeResources {
             client_addr: self.downstream.client_addr,
+            client_socket_addr: self.downstream.client_socket_addr,
+            local_socket_addr: self.downstream.local_socket_addr,
             downstream_tls: self.downstream.downstream_tls,
             health_registry: pipeline.health_registry(),
             id_generator: pipeline.id_generator(),
