@@ -232,16 +232,19 @@ prefers IPv4. A literal `SocketAddr` skips DNS. Hostname resolution runs on
 
 **Address fallback**: the first dial of an upstream builds the request's dial
 plan (`ctx.dial_plan`) from its checked addresses in dial order: the first
-IPv4 address, then the families alternating. When a TCP connect fails
-(refused, no route, connect timeout), `fail_to_connect` dials the next
-address before the retry policy decides, for up to four addresses and within
-the attempt's connect budget: `total_connection_timeout_ms`, else
-`connection_timeout_ms` or 10 s, whichever is longer. Each fallback dial's
-timeouts are capped at what is left, so a stalled address never extends the
-budget. A fallback is not a retry: it counts no retry, spends no retry budget,
-waits no backoff, keeps the endpoint, and is allowed for any method, because
-nothing reached the upstream. TLS handshake failures do not fall back. A
-retry the policy allows starts again at the first address. A forward-proxy
+IPv4 address, then the families alternating, at most four. When a TCP connect
+fails (refused, no route, connect timeout), `fail_to_connect` dials the next
+address before the retry policy decides, within the attempt's connect budget:
+`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s, whichever
+is longer, scaled down under overload like the timeouts it comes from. Every
+dial's TCP connect and total connection timeouts are capped at what is left of
+the budget, the first dial's included, so a stalled address never extends it.
+A fallback is not a retry: it counts no retry, spends no retry budget, waits no
+backoff, keeps the endpoint, and is allowed for any method, because nothing
+reached the upstream. TLS handshake failures do not fall back, and neither
+does a total connection timeout: Pingora reports it as `ConnectTimedout`
+without a cause, and it may have expired during the TLS handshake. A retry the
+policy allows starts again at the first address. A forward-proxy
 destination gets its plan from the addresses checked when it was selected.
 Pingora's proxy loop (`ServerConf::max_retries`) is sized for every dial the
 policy allows: 16 attempts of four addresses.

@@ -1018,7 +1018,7 @@ async fn checked_dial_addresses(
         );
         return None;
     }
-    Some(order_candidates(&addrs)).filter(|ordered| !ordered.is_empty())
+    Some(order_candidates(&addrs, |_| true)).filter(|ordered| !ordered.is_empty())
 }
 
 /// Connection limits for a client-chosen destination.

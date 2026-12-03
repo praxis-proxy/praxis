@@ -19,6 +19,7 @@ use pingora_core::upstreams::peer::{HttpPeer, HttpUpstreamRequestPolicy};
 use praxis_core::connectivity::Upstream;
 #[cfg(feature = "pingora")]
 use praxis_core::connectivity::{
+    ConnectionOptions,
     dial::{Dial, DialPlan},
     peer::{self as peer_utils, AddressResolutionError},
 };
@@ -122,22 +123,16 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     let mut target = prepare_attempt(ctx)
         .await
         .map_err(|message| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, message))?;
-    // Overload scaling shortens the attempt's budget as well as each dial's
-    // timeouts, so fallback dials share the scaled budget.
+    // Scale the derived budget, so its 10 s default shrinks under pressure too.
     let mut connection = Arc::clone(&target.upstream.connection);
+    let mut budget = connection.connect_budget();
     if let Some(signal) = &signal {
         crate::overload::scale_connection(&mut connection, signal);
+        budget = signal.scale_timeout(budget);
     }
-    let dial = resolve_upstream(&mut target, connection.connect_budget()).await?;
-    if signal.is_none() && dial.remaining.is_none() {
-        return peer_at(target.upstream, dial.address);
-    }
-    if let Some(remaining) = dial.remaining {
-        Arc::make_mut(&mut connection).limit_connect_to(remaining);
-    }
-    let mut upstream = target.upstream.clone();
-    upstream.connection = connection;
-    peer_at(&upstream, dial.address)
+    let dial = resolve_upstream(&mut target, budget).await?;
+    Arc::make_mut(&mut connection).limit_connect_to(dial.remaining);
+    peer_at(target.upstream, &connection, dial.address)
 }
 
 /// What one upstream attempt dials.
@@ -345,7 +340,8 @@ fn apply_per_try_timeout(ctx: &PingoraRequestCtx, upstream: &mut Upstream) {
     opts.write_timeout = Some(timeout);
 }
 
-/// Build an [`HttpPeer`] dialing `addr` with the upstream's TLS/SNI config.
+/// Build an [`HttpPeer`] dialing `addr` with the upstream's TLS/SNI config
+/// and the connection `options` of this dial.
 ///
 /// TLS certificates are already pre-parsed in the [`CachedClusterTls`]
 /// attached to the upstream, so this performs no filesystem I/O.
@@ -358,7 +354,7 @@ fn apply_per_try_timeout(ctx: &PingoraRequestCtx, upstream: &mut Upstream) {
 /// [`HttpPeer`]: pingora_core::upstreams::peer::HttpPeer
 /// [`CachedClusterTls`]: praxis_tls::CachedClusterTls
 #[cfg(feature = "pingora")]
-fn peer_at(upstream: &Upstream, addr: SocketAddr) -> pingora_core::Result<Box<HttpPeer>> {
+fn peer_at(upstream: &Upstream, options: &ConnectionOptions, addr: SocketAddr) -> pingora_core::Result<Box<HttpPeer>> {
     let tls_enabled = upstream.tls.is_some();
     let sni = upstream
         .tls
@@ -377,7 +373,7 @@ fn peer_at(upstream: &Upstream, addr: SocketAddr) -> pingora_core::Result<Box<Ht
     // Connection-token stripping (which protects `forwarded`, `x-forwarded-*`,
     // `host`, ...) as the sole authority, as it was before the 0.9.0 bump.
     peer.options.http_upstream_request_policy = HttpUpstreamRequestPolicy::preserve();
-    peer_utils::apply_connection_options(&mut peer, &upstream.connection);
+    peer_utils::apply_connection_options(&mut peer, options);
 
     if let Some(tls) = &upstream.tls {
         peer_utils::apply_cached_tls(&mut peer, tls, &upstream.address)
@@ -446,7 +442,6 @@ fn resolution_error(error: &AddressResolutionError) -> Box<pingora_core::Error> 
     reason = "tests"
 )]
 mod tests {
-    use praxis_core::connectivity::ConnectionOptions;
     use praxis_tls::{CachedClusterTls, ClusterTls};
 
     use super::*;
@@ -820,7 +815,11 @@ mod tests {
         assert_eq!(
             first.options.total_connection_timeout,
             Some(std::time::Duration::from_secs(5)),
-            "the first dial keeps the upstream's own timeouts"
+            "the first dial gets the whole budget, the configured total"
+        );
+        assert_eq!(
+            first.options.connection_timeout,
+            Some(std::time::Duration::from_secs(1))
         );
 
         assert!(
@@ -919,6 +918,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upstream_without_connect_timeouts_dials_within_the_default_budget() {
+        let mut ctx = ctx_dialing(
+            "default.fallback.test:80",
+            &["10.0.0.14", "10.0.0.15"],
+            ConnectionOptions::default(),
+        );
+
+        let first = execute(&mut ctx).await.unwrap();
+        let budget = ConnectionOptions::default().connect_budget();
+        assert_eq!(
+            first.options.connection_timeout,
+            Some(budget),
+            "the first TCP connect no longer waits for the operating system"
+        );
+        assert_eq!(
+            first.options.total_connection_timeout,
+            Some(budget),
+            "the TCP and TLS handshakes share the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn overload_scales_the_default_budget() {
+        let mut ctx = ctx_dialing(
+            "overload-default.fallback.test:80",
+            &["10.0.0.16", "10.0.0.17"],
+            ConnectionOptions {
+                connection_timeout: Some(std::time::Duration::from_secs(3)),
+                ..ConnectionOptions::default()
+            },
+        );
+        let signal = Arc::new(praxis_core::overload::Signal::default());
+        signal.update(praxis_core::overload::EngagedActions::default(), 1.0);
+        let scaled = signal.scale_timeout(ConnectionOptions::default().connect_budget());
+        ctx.overload = Some(signal);
+
+        let first = execute(&mut ctx).await.unwrap();
+        assert!(scaled < std::time::Duration::from_secs(10), "{scaled:?}");
+        assert_eq!(
+            first.options.total_connection_timeout,
+            Some(scaled),
+            "the 10 s default budget shrinks under pressure as the configured timeouts do"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(super::super::retry_util::fall_back_to_next_address(&mut ctx));
+        let second = execute(&mut ctx).await.unwrap();
+        assert!(
+            second
+                .options
+                .total_connection_timeout
+                .is_some_and(|total| total < scaled),
+            "the fallback gets what is left of the scaled default: {:?}",
+            second.options.total_connection_timeout
+        );
+    }
+
+    #[tokio::test]
     async fn a_policy_retry_starts_again_at_the_first_address() {
         let mut ctx = ctx_dialing(
             "retry.fallback.test:80",
@@ -940,8 +996,9 @@ mod tests {
             "the retry policy's next attempt starts over"
         );
         assert_eq!(
-            retry.options.total_connection_timeout, None,
-            "with the upstream's own timeouts"
+            retry.options.total_connection_timeout,
+            Some(ConnectionOptions::default().connect_budget()),
+            "with a fresh budget"
         );
     }
 
@@ -1333,7 +1390,11 @@ clusters:
     /// Resolve `upstream` to its first checked address and build its peer,
     /// as an attempt's first dial does.
     async fn build_peer(upstream: &Upstream, allow_private: bool) -> pingora_core::Result<Box<HttpPeer>> {
-        peer_at(upstream, resolve_first(upstream, allow_private).await?)
+        peer_at(
+            upstream,
+            &upstream.connection,
+            resolve_first(upstream, allow_private).await?,
+        )
     }
 
     /// Create a test upstream with the given address (no TLS).

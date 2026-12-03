@@ -141,6 +141,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
+  TLS handshake) is bounded by the connect budget:
+  `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer, scaled down under overload. Before, an upstream with
+  neither timeout set waited for the operating system's TCP connect timeout
+  (often over a minute), and one with only `connection_timeout_ms` set had
+  no limit on the TLS handshake. The hyper backend already applied this
+  budget. (#1599)
+
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
   dimension, so the new off-by-default `status_code` would have needed a
@@ -285,8 +294,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   fallback is not a retry: it works with `max_retries: 0`, takes no retry
   budget, and is allowed for non-idempotent methods, since nothing reached
   the upstream. A fallback never dials an answer the private-address check
-  would refuse. TLS handshake failures do not fall back. Host and SNI are
-  unchanged. Not yet on the hyper backend. (#1599)
+  would refuse. A TLS handshake that fails or stalls does not fall back. Host
+  and SNI are unchanged. Not yet on the hyper backend. (#1599)
 
 - Streaming callouts release their admission slot within the stream deadline
   even when returning the connection to the pool stalls after EOF.

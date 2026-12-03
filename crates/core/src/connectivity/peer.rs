@@ -843,7 +843,7 @@ pub async fn resolve_upstream_checked(
     .await
 }
 
-/// Every address an upstream may be dialed at, in dial order
+/// The addresses an upstream may be dialed at, in dial order
 /// ([`order_candidates`]).
 ///
 /// The first is the address [`resolve_upstream_checked`] returns, refused the
@@ -863,14 +863,14 @@ pub async fn resolve_upstream_candidates(
         return Ok(vec![literal]);
     }
     let trusted = &upstream.connection.trusted_private_endpoints;
-    let mut ordered = super::dial::order_candidates(&resolve_addresses(address).await?).into_iter();
+    let ordered = super::dial::order_candidates(&resolve_addresses(address).await?, |candidate| {
+        may_dial(address, &candidate.ip(), allow_private, trusted)
+    });
     let first = ordered
-        .next()
+        .first()
         .ok_or_else(|| AddressResolutionError::Empty(address.to_owned()))?;
     check_answer(address, first.ip(), allow_private, trusted)?;
-    Ok(std::iter::once(first)
-        .chain(ordered.filter(|candidate| may_dial(address, &candidate.ip(), allow_private, trusted)))
-        .collect())
+    Ok(ordered)
 }
 
 /// Resolve `address`, refusing a private answer unless allowed or trusted.

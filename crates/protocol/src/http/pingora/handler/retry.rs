@@ -57,14 +57,18 @@ pub(super) fn classify_error(e: &pingora_core::Error) -> RetryOutcome {
 /// peer refused, had no route, did not answer within the connect timeout,
 /// or the TCP connect failed otherwise. Another address of the same name may
 /// still answer.
+///
+/// Pingora gives a TCP connect timeout its timer or socket error as the
+/// cause. Its total connection timeout, which also runs through the TLS
+/// handshake, has no cause, so a stalled handshake is not a dial failure.
 #[cfg(feature = "pingora")]
 #[must_use]
 pub(super) fn is_dial_failure(e: &pingora_core::Error) -> bool {
     use pingora_core::ErrorType;
     matches!(
         e.etype(),
-        ErrorType::ConnectRefused | ErrorType::ConnectNoRoute | ErrorType::ConnectTimedout | ErrorType::ConnectError
-    )
+        ErrorType::ConnectRefused | ErrorType::ConnectNoRoute | ErrorType::ConnectError
+    ) || (e.etype() == &ErrorType::ConnectTimedout && e.cause.is_some())
 }
 
 /// Classify an `H2Error` by the underlying [`h2::Error`].
@@ -151,6 +155,8 @@ pub(super) fn should_retry(
     clippy::expect_used,
     clippy::field_reassign_with_default,
     clippy::significant_drop_tightening,
+    clippy::panic,
+    clippy::print_stderr,
     reason = "tests"
 )]
 mod tests {
@@ -169,14 +175,20 @@ mod tests {
     fn only_tcp_connect_failures_fall_back() {
         use pingora_core::{Error, ErrorType};
 
+        let socket_error = || std::io::Error::from(std::io::ErrorKind::TimedOut);
         for etype in [
             ErrorType::ConnectRefused,
             ErrorType::ConnectNoRoute,
             ErrorType::ConnectTimedout,
             ErrorType::ConnectError,
         ] {
-            assert!(is_dial_failure(&Error::new(etype.clone())), "{etype:?}");
+            let failed = Error::because(etype.clone(), "connecting", socket_error());
+            assert!(is_dial_failure(&failed), "{etype:?}");
         }
+        assert!(
+            !is_dial_failure(&Error::explain(ErrorType::ConnectTimedout, "total-connection timeout")),
+            "a timeout without a cause is the total connection timeout, which may have stalled in TLS"
+        );
         for etype in [
             ErrorType::TLSHandshakeFailure,
             ErrorType::TLSHandshakeTimedout,
@@ -185,9 +197,78 @@ mod tests {
             ErrorType::HTTPStatus(503),
         ] {
             assert!(
-                !is_dial_failure(&Error::new(etype.clone())),
+                !is_dial_failure(&Error::because(etype.clone(), "after connect", socket_error())),
                 "{etype:?} happened after the TCP connect"
             );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "pingora")]
+    async fn a_stalled_tls_handshake_does_not_fall_back() {
+        // The kernel completes the TCP handshake into the backlog; nothing
+        // ever answers the ClientHello.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer =
+            pingora_core::upstreams::peer::HttpPeer::new(listener.local_addr().unwrap(), true, "stall.test".to_owned());
+        peer.options.connection_timeout = Some(Duration::from_secs(5));
+        peer.options.total_connection_timeout = Some(Duration::from_millis(100));
+
+        let error = Box::pin(dial_with_pingora(&peer)).await;
+        assert_eq!(error.etype(), &pingora_core::ErrorType::ConnectTimedout, "{error}");
+        assert!(
+            !is_dial_failure(&error),
+            "a stalled TLS handshake is not a dial failure: {error}"
+        );
+        drop(listener);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "pingora")]
+    async fn a_refused_tcp_connect_falls_back() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let peer = pingora_core::upstreams::peer::HttpPeer::new(closed, false, String::new());
+
+        let error = Box::pin(dial_with_pingora(&peer)).await;
+        assert_eq!(error.etype(), &pingora_core::ErrorType::ConnectRefused, "{error}");
+        assert!(is_dial_failure(&error), "{error}");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "pingora")]
+    async fn a_tcp_connect_timeout_falls_back() {
+        // TEST-NET-1 (RFC 5737) is never routed: the SYN is dropped, or the
+        // host answers that there is no route.
+        let mut peer = pingora_core::upstreams::peer::HttpPeer::new("192.0.2.1:80", false, String::new());
+        peer.options.connection_timeout = Some(Duration::from_millis(100));
+        peer.options.total_connection_timeout = Some(Duration::from_secs(5));
+
+        let error = Box::pin(dial_with_pingora(&peer)).await;
+        if !matches!(
+            error.etype(),
+            pingora_core::ErrorType::ConnectTimedout | pingora_core::ErrorType::ConnectNoRoute
+        ) {
+            eprintln!("skipping: dialing TEST-NET-1 failed with {error} in this environment");
+            return;
+        }
+        assert!(
+            is_dial_failure(&error),
+            "a TCP connect timeout is a dial failure: {error}"
+        );
+    }
+
+    /// Dial `peer` with Pingora's own connector, returning the error it fails
+    /// with.
+    #[cfg(feature = "pingora")]
+    async fn dial_with_pingora(peer: &pingora_core::upstreams::peer::HttpPeer) -> Box<pingora_core::Error> {
+        praxis_tls::provider::install();
+        let connector = pingora_core::connectors::TransportConnector::new(None);
+        match Box::pin(connector.new_stream(peer)).await {
+            Ok(_) => panic!("dialing {peer} should fail"),
+            Err(error) => error,
         }
     }
 
