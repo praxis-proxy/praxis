@@ -5,6 +5,10 @@
 
 Logs TCP connection events.
 
+## Configuration Notes
+
+Both records include `fallback_from`: the routed cluster when `tcp_load_balancer` failed the connection over to its `fallback_cluster`, `-` otherwise. The accepted record sees it only when this filter runs after the load balancer, as with `upstream`.
+
 ## Example
 
 ```yaml

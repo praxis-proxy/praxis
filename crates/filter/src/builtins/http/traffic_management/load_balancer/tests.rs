@@ -763,6 +763,320 @@ async fn on_request_errors_when_cluster_has_no_endpoints() {
 }
 
 // -----------------------------------------------------------------------------
+// Health-based failover tests
+// -----------------------------------------------------------------------------
+
+mod failover_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::test_utils::{cluster_with_fallback, metric_value, multi_health_registry};
+
+    #[tokio::test]
+    async fn all_unhealthy_primary_fails_over_to_healthy_fallback() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        let registry = multi_health_registry(&[
+            ("primary", &["127.0.0.1:8080"], &[0]),
+            ("backup", &["127.0.0.1:9090"], &[]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+
+        let action = lb.on_request(&mut ctx).await.unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+
+        assert_eq!(
+            ctx.cluster.as_deref(),
+            Some("backup"),
+            "ctx.cluster should be the effective (fallback) cluster"
+        );
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), Some("primary"));
+        let upstream = ctx.upstream.expect("upstream should be set from the fallback cluster");
+        assert_eq!(&*upstream.address, "127.0.0.1:9090");
+        assert_eq!(
+            ctx.selected_endpoint_index,
+            Some(0),
+            "selected_endpoint_index should resolve against the fallback cluster's own endpoints"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthy_primary_stays_routed() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        // Primary has at least one healthy endpoint, so no failover occurs.
+        let registry = multi_health_registry(&[("primary", &["127.0.0.1:8080"], &[])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(ctx.cluster.as_deref(), Some("primary"));
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), None);
+        let upstream = ctx.upstream.expect("upstream should be set");
+        assert_eq!(&*upstream.address, "127.0.0.1:8080");
+    }
+
+    #[tokio::test]
+    async fn all_down_fallback_serves_in_panic_mode() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("panic-a", &["127.0.0.1:8080"], "panic-b"),
+            test_cluster("panic-b", &["127.0.0.1:8081", "127.0.0.1:8082"]),
+        ]);
+        // Both clusters are fully unhealthy, so the fallback is still selected
+        // and panic mode picks among its endpoints.
+        let registry = multi_health_registry(&[
+            ("panic-a", &["127.0.0.1:8080"], &[0]),
+            ("panic-b", &["127.0.0.1:8081", "127.0.0.1:8082"], &[0, 1]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("panic-a"));
+        ctx.health_registry = Some(&registry);
+
+        crate::test_utils::install_metrics_recorder();
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            ctx.cluster.as_deref(),
+            Some("panic-b"),
+            "panic mode selects from the fallback cluster, not the original primary"
+        );
+        assert!(ctx.upstream.is_some(), "panic mode should still select an upstream");
+        assert_eq!(
+            metric_value(r#"praxis_lb_panic_mode_total{cluster="panic-b"}"#).as_deref(),
+            Some("1"),
+            "panic-mode attribution should name the effective cluster"
+        );
+        assert_eq!(
+            metric_value(r#"praxis_lb_panic_mode_total{cluster="panic-a"}"#),
+            None,
+            "the routed cluster is not attributed with panic mode"
+        );
+        assert_eq!(
+            metric_value(r#"praxis_lb_fallback_total{cluster="panic-a",fallback="panic-b"}"#).as_deref(),
+            Some("1"),
+            "the failover into the panicking fallback is still counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_fallback_cluster_configured_behaves_like_before() {
+        let lb = LoadBalancerFilter::new(&[test_cluster("solo", &["127.0.0.1:8080"])]);
+        let registry = multi_health_registry(&[("solo", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("solo"));
+        ctx.health_registry = Some(&registry);
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(ctx.cluster.as_deref(), Some("solo"));
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), None);
+    }
+
+    #[tokio::test]
+    async fn explicit_upstream_selection_is_not_substituted_when_its_cluster_is_all_down() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("explicit_primary", &["127.0.0.1:8080"], "explicit_backup"),
+            test_cluster("explicit_backup", &["127.0.0.1:9090"]),
+        ]);
+        let registry = multi_health_registry(&[("explicit_primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("explicit_primary"));
+        ctx.health_registry = Some(&registry);
+        // An explicit endpoint_selector already set ctx.upstream before this
+        // filter runs.
+        ctx.upstream = Some(praxis_core::connectivity::Upstream {
+            address: Arc::from("127.0.0.1:8080"),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+            tls: None,
+        });
+
+        crate::test_utils::install_metrics_recorder();
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            &*ctx.upstream.expect("preset upstream should be preserved").address,
+            "127.0.0.1:8080",
+            "an explicit upstream selection must not be substituted by the fallback"
+        );
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), None);
+        assert_eq!(
+            metric_value(r#"praxis_lb_fallback_total{cluster="explicit_primary",fallback="explicit_backup"}"#),
+            None,
+            "no fallback metric should be emitted for an explicit upstream selection"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_state_and_release_follow_the_fallback_cluster() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            cluster_with_strategy(
+                "backup",
+                &["127.0.0.1:9090"],
+                LoadBalancerStrategy::Simple(SimpleStrategy::LeastConnections),
+            ),
+        ]);
+        let registry = multi_health_registry(&[("primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+        let (primary, backup) = (&lb.clusters["primary"], &lb.clusters["backup"]);
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            least_connections_load(&lb, "backup", "127.0.0.1:9090"),
+            Some(1),
+            "the fallback endpoint is counted in flight"
+        );
+        assert!(
+            ctx.cluster_admission
+                .as_ref()
+                .is_some_and(|lease| std::ptr::eq(lease.state(), backup.retry_state.as_ref())),
+            "the retry budget is tracked against the fallback cluster"
+        );
+        assert!(
+            ctx.retry_policy.as_ref().is_some_and(
+                |policy| Arc::ptr_eq(policy, &backup.retry_policy) && !Arc::ptr_eq(policy, &primary.retry_policy)
+            ),
+            "the fallback cluster's retry policy applies"
+        );
+        assert_eq!(backup.retry_state.active_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            primary.retry_state.active_requests.load(Ordering::Relaxed),
+            0,
+            "the unhealthy routed cluster carries no in-flight request"
+        );
+
+        drop(lb.on_response(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            least_connections_load(&lb, "backup", "127.0.0.1:9090"),
+            Some(0),
+            "on_response releases the endpoint on the fallback cluster"
+        );
+        assert_eq!(
+            backup.retry_state.active_requests.load(Ordering::Relaxed),
+            0,
+            "on_response leaves the fallback cluster's retry state"
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_drops_an_endpoint_pinned_against_the_routed_cluster() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        // The fallback has no health entry, so a kept pin would be honored
+        // verbatim and send the request back to the down primary endpoint.
+        let registry = multi_health_registry(&[("primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+        ctx.pinned_endpoint_address = Some(Arc::from("127.0.0.1:8080"));
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            &*ctx.upstream.as_ref().expect("an upstream is selected").address,
+            "127.0.0.1:9090",
+            "the endpoint comes from the fallback cluster, not the stale pin"
+        );
+        assert!(ctx.pinned_endpoint_address.is_none(), "the stale pin is consumed");
+    }
+
+    #[test]
+    fn fallback_clusters_lists_declared_targets() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+
+        assert_eq!(lb.fallback_clusters(), vec!["backup".to_owned()]);
+    }
+
+    #[cfg(feature = "upstream-binding")]
+    #[tokio::test]
+    async fn bound_upstream_failover_keeps_the_frozen_binding_and_is_not_rerun() {
+        crate::test_utils::install_metrics_recorder();
+        let lb = LoadBalancerFilter::try_new_with_source(
+            &[
+                cluster_with_fallback("bound-primary", &["127.0.0.1:8080"], "bound-backup"),
+                test_cluster("bound-backup", &["127.0.0.1:9090"]),
+            ],
+            super::super::ClusterSource::BoundUpstream,
+        )
+        .expect("a valid bound-source load balancer builds");
+        let registry = multi_health_registry(&[("bound-primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.publish_bound_upstream(Arc::from("bound-primary"), None, None)
+            .expect("publish before freeze succeeds");
+        ctx.health_registry = Some(&registry);
+        let failovers = r#"praxis_lb_fallback_total{cluster="bound-primary",fallback="bound-backup"}"#;
+
+        drop(
+            lb.on_request(&mut ctx)
+                .await
+                .expect("bound failover selects an endpoint"),
+        );
+
+        assert_eq!(
+            ctx.bound_cluster(),
+            Some("bound-primary"),
+            "the frozen logical binding keeps the routed cluster"
+        );
+        assert_eq!(
+            ctx.cluster.as_deref(),
+            Some("bound-backup"),
+            "selection, logs, and release key off the effective cluster"
+        );
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), Some("bound-primary"));
+        assert_eq!(
+            metric_value(failovers).as_deref(),
+            Some("1"),
+            "the failover is counted once"
+        );
+
+        drop(
+            lb.on_request(&mut ctx)
+                .await
+                .expect("re-running after selection is a no-op, not a bound-cluster conflict"),
+        );
+
+        assert_eq!(
+            &*ctx.upstream.as_ref().expect("the upstream is kept").address,
+            "127.0.0.1:9090"
+        );
+        assert_eq!(ctx.cluster.as_deref(), Some("bound-backup"));
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), Some("bound-primary"));
+        assert_eq!(
+            metric_value(failovers).as_deref(),
+            Some("1"),
+            "the failover is not counted twice"
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Selected Cluster Application Tests
 // -----------------------------------------------------------------------------
 

@@ -276,15 +276,6 @@ impl PingoraTcpProxy {
         )
     }
 
-    /// Cluster label for upstream connect metrics.
-    fn metrics_cluster_label(&self) -> ::metrics::SharedString {
-        self.cluster
-            .as_ref()
-            .map_or_else(crate::http::pingora::metrics::cluster_none, |c| {
-                ::metrics::SharedString::from(Arc::clone(c))
-            })
-    }
-
     /// Record a connection stopped during setup by its absolute duration.
     fn record_early_duration(&self, local_addr: &str, connect_time: Instant, reason: &'static str) {
         super::metrics::record_tcp_connection_duration(
@@ -444,6 +435,7 @@ impl PingoraTcpProxy {
                 upstream_addr: self.upstream_addr.as_deref().map(Cow::Borrowed),
                 lb_selection: None,
                 cluster: self.cluster.clone(),
+                fallback_from: None,
                 health_registry: health_registry.as_ref(),
                 kv_stores: pipeline.kv_stores(),
                 connect_time,
@@ -469,7 +461,14 @@ impl PingoraTcpProxy {
             Span::current().record("upstream.address", upstream_addr.as_str());
 
             let upstream_connect_start = Instant::now();
-            let cluster_label = self.metrics_cluster_label();
+            // Connect filters may have failed over, so attribute the connect
+            // metrics to the cluster actually serving the connection.
+            let cluster_label = ctx
+                .cluster
+                .as_ref()
+                .map_or_else(crate::http::pingora::metrics::cluster_none, |c| {
+                    ::metrics::SharedString::from(Arc::clone(c))
+                });
             let connect_result = before_deadline(
                 max_deadline,
                 connect_upstream(
@@ -1434,6 +1433,7 @@ mod tests {
             upstream_addr: None,
             lb_selection: None,
             cluster: Some(Arc::from(cluster)),
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),
@@ -1492,6 +1492,106 @@ mod tests {
             disconnects.load(Ordering::SeqCst),
             1,
             "custom disconnect hook still runs"
+        );
+    }
+
+    /// What each disconnect hook saw: the effective cluster.
+    type DisconnectLog = Arc<Mutex<Vec<Option<String>>>>;
+
+    /// Records the cluster each disconnect hook sees: `tcp_load_balancer`
+    /// releases its in-flight counter on exactly that cluster.
+    struct DisconnectRecorder(DisconnectLog);
+
+    #[async_trait]
+    impl praxis_filter::TcpFilter for DisconnectRecorder {
+        fn name(&self) -> &'static str {
+            "test_disconnect_recorder"
+        }
+
+        async fn on_disconnect(&self, ctx: &mut TcpFilterContext<'_>) -> Result<(), praxis_filter::FilterError> {
+            let cluster = ctx.cluster.as_deref().map(str::to_owned);
+            self.0.lock().unwrap().push(cluster);
+            Ok(())
+        }
+    }
+
+    /// A proxy for listener cluster `primary`, whose only endpoint is down,
+    /// so `tcp_load_balancer` fails over to `backup`. A
+    /// [`DisconnectRecorder`] runs after the load balancer.
+    fn failover_proxy(seen: &DisconnectLog) -> PingoraTcpProxy {
+        let mut entries: Vec<praxis_core::config::FilterEntry> = serde_yaml::from_str(
+            r#"
+- filter: tcp_load_balancer
+  clusters:
+    - name: primary
+      endpoints: ["10.0.0.1:5432"]
+      fallback_cluster: backup
+    - name: backup
+      endpoints: ["10.0.0.2:5432"]
+- filter: test_disconnect_recorder
+"#,
+        )
+        .unwrap();
+        let seen = Arc::clone(seen);
+        let mut registry = praxis_filter::FilterRegistry::with_builtins();
+        registry
+            .register(
+                "test_disconnect_recorder",
+                praxis_filter::FilterFactory::Tcp(Arc::new(move |_config| {
+                    Ok(Box::new(DisconnectRecorder(Arc::clone(&seen))))
+                })),
+            )
+            .unwrap();
+        let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+        let primary = praxis_core::health::ClusterHealthEntry::new(
+            vec![praxis_core::health::EndpointHealth::new()],
+            vec![Arc::from("10.0.0.1:5432")],
+            None,
+            None,
+        );
+        primary.endpoints()[0].mark_unhealthy();
+        pipeline.set_health_registry(Arc::new(HashMap::from([(Arc::from("primary"), Arc::new(primary))])));
+        PingoraTcpProxy::new(
+            None,
+            Some(Arc::from("primary")),
+            Arc::new(ArcSwap::from_pointee(pipeline)),
+            None,
+            None,
+            None,
+            false,
+            HashMap::new(),
+            ::metrics::SharedString::from("tcp"),
+        )
+    }
+
+    #[test]
+    fn connect_failure_runs_disconnect_hooks_on_the_fallback_cluster() {
+        let seen = Arc::default();
+        let proxy = Arc::new(failover_proxy(&seen));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (accepted, _peer) = listener.accept().await.unwrap();
+            // Not a TLS ClientHello, so the SNI peek ends after one read.
+            tokio::io::AsyncWriteExt::write_all(&mut client, b"plain text, not TLS\n")
+                .await
+                .unwrap();
+            let session: Stream = Box::new(pingora_core::protocols::l4::stream::Stream::from(accepted));
+            let (_shutdown_tx, shutdown) = watch::channel(false);
+            // Private upstreams are not allowed, so connecting to the
+            // fallback endpoint fails and takes the connect-failure exit.
+            assert!(proxy.process_new(session, &shutdown).await.is_none());
+        });
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Some("backup".to_owned())],
+            "the disconnect hooks that release the endpoint must see the fallback cluster"
         );
     }
 

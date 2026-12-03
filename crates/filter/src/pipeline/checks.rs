@@ -394,8 +394,10 @@ pub(super) fn check_misaligned_clusters(filters: &[PipelineFilter], errors: &mut
     check_branch_cluster_demands(filters, &top_lb, any_lb, errors);
 
     // The unused-cluster warning stays whole-pipeline: a cluster selected
-    // only inside a branch still counts as used.
+    // only inside a branch still counts as used, as does a `fallback_cluster`
+    // target, which failover reaches from its primary.
     let selected_clusters = super::clusters::extract_selected_clusters(filters);
+    let selected_clusters = &selected_clusters | &super::clusters::extract_fallback_clusters(filters);
     let lb_clusters = super::clusters::extract_lb_clusters(filters);
     for cluster in &lb_clusters {
         if !selected_clusters.contains(cluster.as_str()) {

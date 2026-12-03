@@ -708,6 +708,7 @@ mod tests {
             upstream_addr: None,
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: std::time::Instant::now(),
