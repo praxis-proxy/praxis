@@ -21,7 +21,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@8ba98632ca71176aa3e92b2017af2bcf5548d9d1 # v0.6.0
+    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@d663aed511df545b9775ae371b1f49523db60ba6 # conventions PR #67
     with:
       max-additions: 500
       conventions-doc: docs/developing/conventions.md
