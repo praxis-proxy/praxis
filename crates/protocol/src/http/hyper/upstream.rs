@@ -9,7 +9,7 @@
 //! `error_while_proxy` hooks: the retry policy for connect and exchange
 //! failures, and no retry once the replay copy of the body is truncated.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use http::{Response, Version};
 use praxis_core::{
@@ -48,10 +48,6 @@ use crate::http::pingora::{
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
-
-/// Connection setup budget when a cluster sets no connect timeout, the same
-/// default the TCP proxy uses.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10); // 10 s
 
 /// Most attempts one request makes, as Pingora's default `max_retries`
 /// bounds its retry loop; the retry policy usually stops well before.
@@ -167,7 +163,7 @@ async fn connect(
     upload: &Upload,
     peer: &PeerSpec,
 ) -> Result<HyperSession, Outcome> {
-    match Box::pin(listener.connector.connect(peer, connect_budget(&peer.connection))).await {
+    match Box::pin(listener.connector.connect(peer, peer.connection.connect_budget())).await {
         Ok(mut session) => {
             if listener.overload.is_enabled() {
                 session.set_idle_overload(Arc::clone(&listener.overload));
@@ -298,21 +294,11 @@ pub(super) fn record_attempt_failure(failure: &Failure, ctx: &mut PingoraRequest
     close_attempt(ctx);
 }
 
-/// The connection setup budget: the cluster's total connection timeout,
-/// else its TCP connect timeout or the default, whichever is longer.
-fn connect_budget(options: &ConnectionOptions) -> Duration {
-    options.total_connection_timeout.unwrap_or_else(|| {
-        options
-            .connection_timeout
-            .map_or(DEFAULT_CONNECT_TIMEOUT, |connect| connect.max(DEFAULT_CONNECT_TIMEOUT))
-    })
-}
-
 /// Materialize Hyper's effective budget before scaling, including its default.
 fn apply_overload_connection(options: &mut Arc<ConnectionOptions>, signal: &praxis_core::overload::Signal) {
     let idle_baseline = options.idle_timeout;
     if signal.is_enabled() {
-        let budget = connect_budget(options);
+        let budget = options.connect_budget();
         Arc::make_mut(options).total_connection_timeout = Some(budget);
     }
     crate::overload::scale_connection(options, signal);
@@ -337,6 +323,8 @@ fn apply_overload_connection(options: &mut Arc<ConnectionOptions>, signal: &prax
 )]
 mod tests {
 
+    use std::time::Duration;
+
     use http::StatusCode;
     use praxis_core::{
         config::{RetriableCondition, RetryPolicy},
@@ -359,35 +347,6 @@ mod tests {
     };
 
     #[test]
-    fn connect_budget_prefers_the_total_timeout() {
-        let options = ConnectionOptions {
-            connection_timeout: Some(Duration::from_secs(1)),
-            total_connection_timeout: Some(Duration::from_secs(3)),
-            ..ConnectionOptions::default()
-        };
-
-        assert_eq!(connect_budget(&options), Duration::from_secs(3), "the total bound wins");
-    }
-
-    #[test]
-    fn connect_budget_defaults_to_ten_seconds() {
-        assert_eq!(
-            connect_budget(&ConnectionOptions::default()),
-            DEFAULT_CONNECT_TIMEOUT,
-            "no timeout configured means the default"
-        );
-        let slow = ConnectionOptions {
-            connection_timeout: Some(Duration::from_secs(30)),
-            ..ConnectionOptions::default()
-        };
-        assert_eq!(
-            connect_budget(&slow),
-            Duration::from_secs(30),
-            "a longer TCP connect timeout stretches the budget"
-        );
-    }
-
-    #[test]
     fn overload_scales_the_effective_default_connect_budget() {
         let signal = praxis_core::overload::Signal::default();
         let mut options = Arc::new(ConnectionOptions::default());
@@ -397,7 +356,7 @@ mod tests {
             signal.update(praxis_core::overload::EngagedActions::default(), pressure);
             let mut options = Arc::new(ConnectionOptions::default());
             apply_overload_connection(&mut options, &signal);
-            assert_eq!(connect_budget(&options), Duration::from_millis(millis));
+            assert_eq!(options.connect_budget(), Duration::from_millis(millis));
             assert!(options.read_timeout.is_none());
             assert!(options.write_timeout.is_none());
         }
@@ -414,7 +373,7 @@ mod tests {
                 ..Default::default()
             });
             apply_overload_connection(&mut options, &signal);
-            assert_eq!(connect_budget(&options), Duration::from_millis(millis));
+            assert_eq!(options.connect_budget(), Duration::from_millis(millis));
         }
     }
 

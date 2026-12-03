@@ -59,6 +59,12 @@ protocol_parsing::request_target_exceeding_parser_limit_rejected
 # Hedged requests: the hyper data path does not race hedges.
 examples::hedged_requests::hedged_request_returns_the_faster_endpoint
 
+# Address fallback: the hyper data path dials only an endpoint name's first
+# address.
+address_fallback::a_refused_ipv4_address_falls_back_to_ipv6_within_the_attempt
+address_fallback::every_request_falls_back_past_the_refusing_address
+address_fallback::a_non_idempotent_request_falls_back
+
 # Interim 1xx responses: hyper's server cannot relay a 103 to the client.
 response_attempt_client_spans_record_final_status_and_actual_close
 

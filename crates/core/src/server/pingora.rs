@@ -588,6 +588,9 @@ fn build_server_conf(shutdown_timeout_secs: u64, threads: usize, runtime: &Runti
     let mut conf = ServerConf {
         grace_period_seconds: Some(grace),
         graceful_shutdown_timeout_seconds: Some(drain),
+        // Every dial is one turn of Pingora's proxy loop, so the loop is
+        // sized for the address fallbacks within each allowed attempt.
+        max_retries: usize::try_from(crate::connectivity::dial::MAX_UPSTREAM_ATTEMPTS).unwrap_or(usize::MAX),
         threads,
         work_stealing: runtime.work_stealing,
         ..ServerConf::default()

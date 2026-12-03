@@ -23,6 +23,39 @@ pub(super) fn legacy_default_policy() -> Arc<RetryPolicy> {
     Arc::clone(&LEGACY_DEFAULT)
 }
 
+/// Move a failed TCP connect on to the upstream's next checked address,
+/// within the attempt's connect budget.
+///
+/// Not a retry: no retry count, budget token, backoff, or reselection, and
+/// allowed for any method, since nothing reached the upstream. `false` when
+/// no address or budget is left, or a streamed writer's output could not be
+/// replayed. The caller checks that the body's replay copy is intact.
+#[cfg(feature = "pingora")]
+pub(super) fn fall_back_to_next_address(ctx: &mut PingoraRequestCtx) -> bool {
+    if retry::streaming_writer_cannot_replay(ctx) {
+        return false;
+    }
+    let Some(plan) = ctx.dial_plan.as_mut() else {
+        return false;
+    };
+    let failed = plan.current();
+    if !plan.fall_back(std::time::Instant::now()) {
+        return false;
+    }
+    debug!(
+        upstream = %plan.endpoint(),
+        failed = %failed,
+        next = %plan.current(),
+        "upstream address did not connect; dialing the next address"
+    );
+    let cluster = ctx.metrics_cluster_shared.clone().unwrap_or_else(metrics::cluster_none);
+    if let Some(start) = ctx.upstream_connect_start.take() {
+        metrics::record_upstream_connect_duration(cluster.clone(), start.elapsed().as_secs_f64());
+    }
+    metrics::record_upstream_connect_failure(cluster);
+    true
+}
+
 /// Handle upstream connect failures with the policy-aware retry engine.
 ///
 /// Retries are skipped when the effective forwarded body size exceeds
