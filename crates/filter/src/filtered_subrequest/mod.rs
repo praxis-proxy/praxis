@@ -17,12 +17,14 @@
 //!
 //! The executor owns three transient extension mechanisms end-to-end
 //! ([`RetainedFilterResults`], [`PendingStreamChunks`], and
-//! [`StreamTermination`]) and recognizes three framework-defined caller-staged
+//! [`StreamTermination`]) and recognizes four framework-defined caller-staged
 //! channels: [`PendingCredentials`], which it drains to materialize each
 //! authority-bound secret only after resolving the destination (see
 //! [`DeferredCredential`](crate::DeferredCredential)); [`StagedUpstream`],
 //! which it drains to seed the sub-request's upstream before the request phase so
 //! a callout can dial a known destination without an upstream-selecting filter;
+//! [`StagedResponseMode`], which selects buffered or streaming delivery without
+//! a mode-selecting filter;
 //! and, with the `chain-binding` feature, `StagedCluster`, which names a
 //! top-level cluster whose endpoint the executor selects, pins, retries under
 //! the cluster's retry policy, and reports to passive health.
@@ -138,7 +140,9 @@ pub(crate) use self::{
 };
 pub use self::{
     streaming::{CalloutResponseTooLarge, StreamBodySuppressed},
-    types::{CalloutOutcome, CalloutResponse, StagedUpstream, StagedUpstreamFallback, SubrequestRuntime},
+    types::{
+        CalloutOutcome, CalloutResponse, StagedResponseMode, StagedUpstream, StagedUpstreamFallback, SubrequestRuntime,
+    },
 };
 #[cfg(feature = "chain-binding")]
 use crate::credentials::{InjectedSet, PendingCredentials, ResolvedDestination};
@@ -955,12 +959,10 @@ impl FilteredSubrequestExecutor {
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
-        #[cfg(feature = "chain-binding")]
-        let response_mode = filter_ctx
-            .extensions
-            .remove::<crate::outbound_http::CalloutMode>()
-            .map(|mode| mode.0);
-        #[cfg(feature = "chain-binding")]
+        // A caller-staged response mode is taken out before the request phase so
+        // chain filters cannot read it, and reapplied before dispatch so they
+        // cannot override it.
+        let response_mode = filter_ctx.extensions.remove::<StagedResponseMode>().map(|mode| mode.0);
         if let Some(mode) = response_mode {
             filter_ctx.subrequest_response_mode = mode;
         }
@@ -1204,7 +1206,6 @@ impl FilteredSubrequestExecutor {
             let mut framework_headers = FrameworkHeaders::new();
             framework_headers.set_depth(self.depth.saturating_add(1));
             filter_ctx.apply_trace_propagation(&mut framework_headers);
-            #[cfg(feature = "chain-binding")]
             if let Some(mode) = response_mode {
                 filter_ctx.subrequest_response_mode = mode;
             }

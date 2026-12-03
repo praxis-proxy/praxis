@@ -9,7 +9,7 @@ use praxis_core::{connectivity::PreparedTarget, subrequest::SubRequestClient};
 
 use crate::{
     CalloutOutcome, FilterError, FilterPipeline, FilteredSubrequestExecutor, HttpFilterContext, RequestExtensions,
-    StagedUpstream, StagedUpstreamFallback, SubRequest, SubrequestRuntime,
+    StagedResponseMode, StagedUpstream, StagedUpstreamFallback, SubRequest, SubrequestRuntime,
 };
 
 /// Transport requirements declared by a filter that adopts Core binding.
@@ -41,7 +41,7 @@ impl OutboundHttpRequirements {
             return Err("outbound HTTP caller must declare streaming support".into());
         }
         if let Some(selected) = mode.or_else(|| self.requires_streaming.then_some(Streaming)) {
-            extensions.insert(CalloutMode(selected));
+            extensions.insert(StagedResponseMode(selected));
         }
         Ok(())
     }
@@ -67,9 +67,6 @@ pub struct OutboundHttpClient {
     /// Nesting depth of the originating exchange.
     depth: u8,
 }
-
-/// Call-scoped transport mode consumed by the executor before filter hooks.
-pub(crate) struct CalloutMode(pub(crate) crate::SubRequestResponseMode);
 
 /// A classified callout result and the transport failure behind any synthetic response.
 pub struct OutboundHttpOutcome {
