@@ -19,7 +19,10 @@ use praxis_core::{
 };
 
 use super::continuation::FilteredSubrequestContinuation;
-use crate::{FilterError, FilterPipeline, SubRequest, SubResponse, actions::Rejection, extensions::RequestExtensions};
+use crate::{
+    FilterError, FilterPipeline, SubRequest, SubRequestResponseMode, SubResponse, actions::Rejection,
+    extensions::RequestExtensions,
+};
 
 // -----------------------------------------------------------------------------
 // Downstream Runtime
@@ -302,6 +305,31 @@ pub enum CalloutOutcome {
         limit: usize,
     },
 }
+
+// -----------------------------------------------------------------------------
+// Staged Response Mode
+// -----------------------------------------------------------------------------
+
+/// Response delivery a caller stages for one callout.
+///
+/// Insert it in the request extensions passed to
+/// [`run`](super::FilteredSubrequestExecutor::run) to choose buffered or
+/// streaming delivery without a chain filter selecting it. Chain filters see
+/// the staged mode through
+/// [`subrequest_response_mode`](crate::HttpFilterContext::subrequest_response_mode),
+/// and the executor applies it again before dispatch, so they cannot change
+/// it. Staging [`SubRequestResponseMode::Streaming`] on a chain that buffers
+/// response bodies ([`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer))
+/// fails the callout before any chain filter runs.
+///
+/// ```
+/// use praxis_filter::{RequestExtensions, StagedResponseMode, SubRequestResponseMode};
+///
+/// let mut extensions = RequestExtensions::default();
+/// extensions.insert(StagedResponseMode(SubRequestResponseMode::Streaming));
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedResponseMode(pub SubRequestResponseMode);
 
 // -----------------------------------------------------------------------------
 // Staged Upstream

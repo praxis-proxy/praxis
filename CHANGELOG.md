@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `StagedResponseMode` lets a `FilteredSubrequestExecutor` caller choose
+  buffered or streaming delivery for one callout without a mode-selecting chain
+  filter (#1731). Chain filters cannot override it, and staging streaming on a
+  chain that buffers response bodies fails the callout.
 - With `chain-binding`, participating HTTP filters can bind a named or
   inline `outbound_chain` per instance. CloudEvents delivery supports the
   common binding and reads streamed delivery responses to completion. Changes
