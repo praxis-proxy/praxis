@@ -959,9 +959,8 @@ impl FilteredSubrequestExecutor {
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
-        // A caller-staged response mode is taken out before the request phase so
-        // chain filters cannot read it, and reapplied before dispatch so they
-        // cannot override it.
+        // A caller-staged response mode seeds the mode chain filters see, and is
+        // reapplied before dispatch so they cannot change it.
         let response_mode = filter_ctx.extensions.remove::<StagedResponseMode>().map(|mode| mode.0);
         if let Some(mode) = response_mode {
             filter_ctx.subrequest_response_mode = mode;
@@ -1015,6 +1014,21 @@ impl FilteredSubrequestExecutor {
         // request phase so chain filters can neither read nor replace it.
         #[cfg(feature = "chain-binding")]
         let dialed = filter_ctx.extensions.remove::<DialedEndpoint>();
+        // Streaming a chain that buffers response bodies cannot succeed, so a
+        // staged streaming mode fails before cluster admission and before any
+        // chain filter runs.
+        if response_mode == Some(SubRequestResponseMode::Streaming)
+            && matches!(
+                pipeline.body_capabilities().response_body_mode,
+                crate::BodyMode::StreamBuffer { .. }
+            )
+        {
+            return Err(FilteredSubrequestError::capture(
+                format!("filtered_subrequest: step '{label}' staged streaming despite a StreamBuffer response mode")
+                    .into(),
+                &mut filter_ctx,
+            ));
+        }
         // A callout may instead stage a named cluster. Its endpoint is selected
         // here, before the request phase, and pinned exactly like a staged
         // upstream; the cluster name is pinned with it so `ctx.cluster`

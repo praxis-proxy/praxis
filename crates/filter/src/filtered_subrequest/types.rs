@@ -314,12 +314,13 @@ pub enum CalloutOutcome {
 ///
 /// Insert it in the request extensions passed to
 /// [`run`](super::FilteredSubrequestExecutor::run) to choose buffered or
-/// streaming delivery without a chain filter selecting it. The executor takes
-/// it out before the outbound chain runs and applies it again before dispatch,
-/// so chain filters can neither read nor override it. Staging
-/// [`SubRequestResponseMode::Streaming`] on a chain that buffers response
-/// bodies ([`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer)) fails the
-/// callout.
+/// streaming delivery without a chain filter selecting it. Chain filters see
+/// the staged mode through
+/// [`subrequest_response_mode`](crate::HttpFilterContext::subrequest_response_mode),
+/// and the executor applies it again before dispatch, so they cannot change
+/// it. Staging [`SubRequestResponseMode::Streaming`] on a chain that buffers
+/// response bodies ([`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer))
+/// fails the callout before any chain filter runs.
 ///
 /// ```
 /// use praxis_filter::{RequestExtensions, StagedResponseMode, SubRequestResponseMode};

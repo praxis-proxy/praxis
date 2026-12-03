@@ -3303,8 +3303,8 @@ async fn staged_streaming_mode_fails_on_a_buffering_chain() {
     .expect("streaming on a chain that buffers responses must fail the callout");
 
     assert!(
-        error.contains("StreamBuffer"),
-        "the error must name the buffering conflict: {error}"
+        error.contains("staged streaming despite a StreamBuffer"),
+        "the callout must fail before the request phase, naming the buffering conflict: {error}"
     );
     backend.abort();
 }
