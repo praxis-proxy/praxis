@@ -38,6 +38,8 @@ pub(crate) fn make_ctx(req: &Request) -> HttpFilterContext<'_> {
         body_done_indices: Vec::new(),
         branch_iterations: std::collections::HashMap::new(),
         client_addr: None,
+        client_socket_addr: None,
+        local_socket_addr: None,
         cluster: None,
         current_filter_id: None,
         downstream_tls: false,

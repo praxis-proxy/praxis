@@ -11,8 +11,6 @@ use std::sync::Arc;
 
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
-#[cfg(feature = "pingora")]
-use praxis_core::connectivity::normalize_mapped_ipv4;
 use praxis_filter::FilterPipeline;
 
 #[cfg(feature = "pingora")]
@@ -32,12 +30,18 @@ pub(in crate::http) fn snapshot_for_early_exit(session: &mut Session, ctx: &mut 
         ctx.request_snapshot = Some(request_header_from_session(session));
     }
     if ctx.client_addr.is_none() {
-        ctx.client_addr = session
-            .client_addr()
-            .and_then(|a| a.as_inet())
-            .map(std::net::SocketAddr::ip)
-            .map(normalize_mapped_ipv4);
+        record_session_addrs(session, ctx);
     }
+}
+
+/// Record the session's client and local socket addresses; a Unix-socket
+/// listener has neither.
+#[cfg(feature = "pingora")]
+pub(in crate::http) fn record_session_addrs(session: &Session, ctx: &mut PingoraRequestCtx) {
+    ctx.record_downstream_addrs(
+        session.client_addr().and_then(|addr| addr.as_inet()).copied(),
+        session.server_addr().and_then(|addr| addr.as_inet()).copied(),
+    );
 }
 
 /// Collapse the route label to a configured path template when one matches.

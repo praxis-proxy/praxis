@@ -947,6 +947,8 @@ impl FilteredSubrequestExecutor {
         };
         let resources = SubrequestRuntimeResources {
             client_addr: self.downstream.client_addr,
+            client_socket_addr: self.downstream.client_socket_addr,
+            local_socket_addr: self.downstream.local_socket_addr,
             downstream_tls: self.downstream.downstream_tls,
             health_registry: pipeline.health_registry(),
             id_generator: pipeline.id_generator(),

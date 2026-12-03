@@ -7,7 +7,7 @@ use std::{
     any::Any,
     borrow::Cow,
     collections::{BTreeSet, HashMap, VecDeque},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -309,6 +309,26 @@ pub struct HttpFilterContext<'a> {
 
     /// Downstream client IP address (from the TCP connection).
     pub client_addr: Option<IpAddr>,
+
+    /// Downstream client address and port (from the TCP connection).
+    ///
+    /// The port tells apart connections from the same IP, such as every
+    /// client of a loopback listener. IPv4-mapped IPv6 addresses are
+    /// normalized to IPv4, as in [`client_addr`], whose IP this matches.
+    /// `None` on a Unix-socket listener.
+    ///
+    /// [`client_addr`]: Self::client_addr
+    pub client_socket_addr: Option<SocketAddr>,
+
+    /// Local address and port the downstream connection arrived on.
+    ///
+    /// With [`client_socket_addr`], this is the connection's 4-tuple. A
+    /// listener bound to a wildcard such as `0.0.0.0` reports the IP the
+    /// client dialed. IPv4-mapped IPv6 addresses are normalized to IPv4.
+    /// `None` on a Unix-socket listener.
+    ///
+    /// [`client_socket_addr`]: Self::client_socket_addr
+    pub local_socket_addr: Option<SocketAddr>,
 
     /// The cluster name selected by the router filter.
     pub cluster: Option<Arc<str>>,
@@ -2168,7 +2188,7 @@ mod tests {
         server.await.unwrap()
     }
 
-    async fn start_header_capture_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+    async fn start_header_capture_server() -> (SocketAddr, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { read_observed_request(listener).await });
