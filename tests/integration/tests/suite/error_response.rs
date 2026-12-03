@@ -3,15 +3,16 @@
 
 //! Tests for structured error responses on upstream failures.
 
+use bytes::Bytes;
 use http::HeaderValue;
 use praxis_core::config::Config;
 use praxis_filter::{
-    ErrorResponseContext, ErrorResponseFormatter, ErrorResponseFormatterHandle, FilterAction, FilterError,
-    FormattedErrorResponse, HttpFilter, HttpFilterContext,
+    BodyAccess, BodyRequirement, ErrorResponseContext, ErrorResponseFormatter, ErrorResponseFormatterHandle,
+    FilterAction, FilterError, FormattedErrorResponse, HttpFilter, HttpFilterContext,
 };
 use praxis_test_utils::{
     custom_filter_yaml, free_port, http_get, http_send, parse_body, parse_header, parse_status, registry_with,
-    simple_proxy_yaml, start_proxy, start_proxy_with_registry,
+    simple_proxy_yaml, start_backend_with_shutdown, start_proxy, start_proxy_with_registry,
 };
 
 // -----------------------------------------------------------------------------
@@ -172,6 +173,99 @@ fn external_filter_controls_error_response_envelope() {
 }
 
 #[test]
+fn external_filter_controls_body_limit_rejection_envelope() {
+    let backend = start_backend_with_shutdown("ok");
+    let proxy_port = free_port();
+    let yaml = format!(
+        "body_limits:\n  max_request_bytes: 1024\n{}",
+        custom_filter_yaml(proxy_port, backend.port(), "test_error_formatter")
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    let registry = registry_with("test_error_formatter", || Box::new(InstallErrorFormatterFilter));
+    let proxy = start_proxy_with_registry(&config, &registry);
+
+    assert_custom_body_limit_response(&http_send(proxy.addr(), &oversized_chunked_upload()));
+}
+
+#[test]
+fn head_formatter_shapes_declared_length_and_pre_read_rejections() {
+    assert_early_body_limit_responses(
+        "test_head_error_formatter",
+        || Box::new(InstallHeadErrorFormatter),
+        assert_custom_body_limit_response,
+    );
+}
+
+#[test]
+fn on_request_formatter_is_unavailable_for_declared_length_and_pre_read_rejections() {
+    assert_early_body_limit_responses(
+        "test_error_formatter",
+        || Box::new(InstallErrorFormatterFilter),
+        assert_default_body_limit_response,
+    );
+}
+
+/// Exercise declared-length admission and pre-read overflow on the same pipeline.
+fn assert_early_body_limit_responses(
+    filter_name: &str,
+    factory: fn() -> Box<dyn HttpFilter>,
+    assert_response: fn(&str),
+) {
+    let backend = start_backend_with_shutdown("ok");
+    let proxy_port = free_port();
+    let yaml = custom_filter_yaml(proxy_port, backend.port(), filter_name).replacen(
+        "      - filter: router",
+        r"      - filter: json_body_field
+        field: model
+        header: X-Model
+        max_body_bytes: 1024
+      - filter: router",
+        1,
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    let registry = registry_with(filter_name, factory);
+    let proxy = start_proxy_with_registry(&config, &registry);
+
+    assert_response(&http_send(proxy.addr(), OVERSIZED_DECLARED_UPLOAD));
+    assert_response(&http_send(proxy.addr(), &oversized_chunked_upload()));
+}
+
+#[test]
+fn body_formatter_shapes_rejection_after_an_accepted_chunk() {
+    let backend = start_backend_with_shutdown("ok");
+    let proxy_port = free_port();
+    let yaml = format!(
+        "body_limits:\n  max_request_bytes: 1024\n{}",
+        custom_filter_yaml(proxy_port, backend.port(), "test_body_error_formatter")
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    let registry = registry_with("test_body_error_formatter", || Box::new(InstallBodyErrorFormatter));
+    let proxy = start_proxy_with_registry(&config, &registry);
+
+    assert_default_body_limit_response(&http_send(proxy.addr(), OVERSIZED_DECLARED_UPLOAD));
+    assert_default_body_limit_response(&http_send(proxy.addr(), &oversized_chunked_upload()));
+    let body = "a".repeat(1024);
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nx\r\n400\r\n{body}\r\n0\r\n\r\n"
+    );
+    assert_custom_body_limit_response(&http_send(proxy.addr(), &request));
+}
+
+#[test]
+fn body_limit_rejection_defaults_to_problem_details() {
+    let backend = start_backend_with_shutdown("ok");
+    let proxy_port = free_port();
+    let yaml = format!(
+        "body_limits:\n  max_request_bytes: 1024\n{}",
+        simple_proxy_yaml(proxy_port, backend.port())
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    let proxy = start_proxy(&config);
+
+    assert_default_body_limit_response(&http_send(proxy.addr(), &oversized_chunked_upload()));
+}
+
+#[test]
 fn error_response_bypasses_compression_module() {
     let dead_port = free_port();
     let proxy_port = free_port();
@@ -228,6 +322,51 @@ insecure_options:
 // Test Utilities
 // -----------------------------------------------------------------------------
 
+/// Declares an oversized body without sending it.
+const OVERSIZED_DECLARED_UPLOAD: &str =
+    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
+
+/// Check the default Problem Details response for a body-limit rejection.
+fn assert_default_body_limit_response(raw: &str) {
+    assert_eq!(parse_status(raw), 413, "{raw}");
+    assert_eq!(
+        parse_header(raw, "content-type").as_deref(),
+        Some("application/problem+json"),
+        "the default body-limit rejection must use the Problem Details media type"
+    );
+    let body: serde_json::Value = serde_json::from_str(&parse_body(raw)).unwrap();
+    assert_eq!(body["status"], 413, "the problem status must match the HTTP status");
+    assert_eq!(
+        body["detail"], "Request body too large",
+        "the problem detail must explain why the request was rejected"
+    );
+}
+
+/// Check that the installed formatter supplied the body-limit response.
+fn assert_custom_body_limit_response(raw: &str) {
+    assert_eq!(parse_status(raw), 413, "{raw}");
+    assert_eq!(
+        parse_header(raw, "content-type").as_deref(),
+        Some("application/vnd.praxis.test+json"),
+        "the body-limit rejection must use the installed formatter's media type"
+    );
+    assert_eq!(
+        parse_body(raw),
+        r#"{"error":{"code":"request_body_too_large","status":413}}"#,
+        "the installed formatter must include the body-limit error code and status"
+    );
+}
+
+/// A chunked upload larger than the 1024-byte ceiling the body-limit tests
+/// configure, so the streaming size check rejects it mid-body.
+fn oversized_chunked_upload() -> String {
+    let body = "a".repeat(4096);
+    format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    )
+}
+
 /// Filter that installs a test-owned error response formatter.
 struct InstallErrorFormatterFilter;
 
@@ -240,6 +379,61 @@ impl HttpFilter for InstallErrorFormatterFilter {
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         ctx.extensions
             .insert(ErrorResponseFormatterHandle::new(TestErrorFormatter));
+        Ok(FilterAction::Continue)
+    }
+}
+
+/// Installs the test formatter before the proxy reads the request body.
+struct InstallHeadErrorFormatter;
+
+#[async_trait::async_trait]
+impl HttpFilter for InstallHeadErrorFormatter {
+    fn name(&self) -> &'static str {
+        "test_head_error_formatter"
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    async fn on_request_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        ctx.extensions
+            .insert(ErrorResponseFormatterHandle::new(TestErrorFormatter));
+        Ok(FilterAction::Continue)
+    }
+
+    fn runs_request_head(&self) -> bool {
+        true
+    }
+}
+
+/// Installs the test formatter when the body hook sees an accepted chunk.
+struct InstallBodyErrorFormatter;
+
+#[async_trait::async_trait]
+impl HttpFilter for InstallBodyErrorFormatter {
+    fn name(&self) -> &'static str {
+        "test_body_error_formatter"
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn request_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadOnly(BodyRequirement::Optional)
+    }
+
+    async fn on_request_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        if body.as_ref().is_some_and(|chunk| chunk.starts_with(b"x")) {
+            ctx.extensions
+                .insert(ErrorResponseFormatterHandle::new(TestErrorFormatter));
+        }
         Ok(FilterAction::Continue)
     }
 }

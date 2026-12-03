@@ -256,6 +256,7 @@ async fn reject_oversized(session: &mut Session, ctx: &mut PingoraRequestCtx, li
         limit,
         u64::try_from(attempted).unwrap_or(u64::MAX),
         BodyLimitPhase::Hedge,
+        &ctx.extensions,
     );
     super::super::super::convert::send_rejection_for(session, rejection, ctx).await;
     true

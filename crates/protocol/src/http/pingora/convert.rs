@@ -186,6 +186,17 @@ pub(crate) async fn send_rejection(session: &mut Session, rejection: Rejection) 
     if let Some(body) = &rejection.body {
         let _insert = header.insert_header("content-length", body.len().to_string());
     }
+    // The raw error writer closes the connection. Keep reusable responses on
+    // the normal path, but preserve finalized, non-reusable error envelopes.
+    if !rejection.preserve_keepalive
+        && header
+            .headers
+            .get(http::header::CACHE_CONTROL)
+            .is_some_and(|value| value == "no-transform")
+        && let Some(body) = rejection.body
+    {
+        return send_error_response(session, header, body).await;
+    }
     if let Err(e) = session.write_response_header(Box::new(header), !has_body).await {
         debug!(error = %e, "failed to write rejection response header");
         return;
@@ -195,6 +206,28 @@ pub(crate) async fn send_rejection(session: &mut Session, rejection: Rejection) 
         && let Err(e) = session.write_response_body(Some(body), true).await
     {
         debug!(error = %e, "failed to write rejection response body");
+    }
+}
+
+/// Write the error response directly to the downstream session.
+///
+/// The raw downstream writer intentionally bypasses response modules. Synthetic
+/// proxy errors must not be transformed by filters such as compression after
+/// their content length and provider envelope have been finalized.
+#[cfg(feature = "pingora")]
+pub(super) async fn send_error_response(
+    session: &mut Session,
+    header: pingora_http::ResponseHeader,
+    body: bytes::Bytes,
+) {
+    let response_body = if session.req_header().method == http::Method::HEAD {
+        bytes::Bytes::new()
+    } else {
+        body
+    };
+    // Keep Pingora's write future out of the calling request filters' stack frames.
+    if let Err(e) = Box::pin(session.as_downstream_mut().write_error_response(header, response_body)).await {
+        debug!(error = %e, "failed to write error response");
     }
 }
 
@@ -316,6 +349,47 @@ mod tests {
                 if method == "HEAD" { "" } else { "too big" },
                 "only HEAD must suppress rejection payload bytes"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn body_limit_rejection_bypasses_compression() {
+        use pingora_core::modules::http::{HttpModules, compression::ResponseCompressionBuilder};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use crate::http::body_limit::{BodyLimitPhase, body_limit_rejection};
+
+        let mut modules = HttpModules::new();
+        modules.add_module(ResponseCompressionBuilder::enable(6));
+        for method in ["GET", "HEAD"] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let request = format!("{method} / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut session = Session::new_h1_with_modules(Box::new(server), &modules);
+            assert!(session.read_request().await.unwrap(), "the request must parse");
+            let mut request_header = session.req_header().clone();
+            session
+                .downstream_modules_ctx
+                .request_header_filter(&mut request_header)
+                .await
+                .unwrap();
+
+            let extensions = praxis_filter::RequestExtensions::new();
+            let rejection = body_limit_rejection(10, 11, BodyLimitPhase::DeclaredLength, &extensions);
+            let expected = rejection.body.clone().unwrap();
+            send_rejection(&mut session, rejection).await;
+            drop(session);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.starts_with("http/1.1 413"));
+            assert!(headers.contains("\r\ncache-control: no-transform"));
+            assert!(headers.contains("\r\ncontent-type: application/problem+json"));
+            assert!(headers.contains(&format!("\r\ncontent-length: {}", expected.len())));
+            assert!(!headers.contains("\r\ncontent-encoding:"));
+            assert_eq!(body.as_bytes(), if method == "HEAD" { b"" } else { expected.as_ref() });
         }
     }
 

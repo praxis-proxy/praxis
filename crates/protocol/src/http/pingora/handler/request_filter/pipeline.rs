@@ -485,6 +485,7 @@ pub(in crate::http) async fn run_pipeline(
                                 limit,
                                 u64::try_from(adapted_len).unwrap_or(u64::MAX),
                                 BodyLimitPhase::SelectedUpstream,
+                                &ctx.extensions,
                             )));
                         } else {
                             adapted_body = Some(AdaptedRequestBody(working_body));

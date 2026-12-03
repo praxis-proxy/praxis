@@ -3,7 +3,9 @@
 
 //! Shared request-body limit diagnostics and declared-length admission.
 
-use praxis_filter::{BodyMode, FilterPipeline, Rejection};
+use praxis_filter::{BodyMode, ErrorResponseFormatterHandle, FilterPipeline, FormattedErrorResponse, Rejection};
+
+use crate::http::proxy_error::{ProxyError, format_error_response};
 
 /// The stage that refused a request body.
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +31,15 @@ pub(in crate::http) enum BodyLimitPhase {
 ///
 /// `attempted` is the rejected size, including the overflowing chunk. For
 /// declared-length admission it is the advertised size; no body was read.
-pub(in crate::http) fn body_limit_rejection(limit: usize, attempted: u64, phase: BodyLimitPhase) -> Rejection {
+/// An [`ErrorResponseFormatterHandle`] in `extensions` shapes the denial;
+/// without one the rejection carries the default RFC 9457 Problem Details
+/// body.
+pub(in crate::http) fn body_limit_rejection(
+    limit: usize,
+    attempted: u64,
+    phase: BodyLimitPhase,
+    extensions: &praxis_filter::RequestExtensions,
+) -> Rejection {
     let bytes_seen = if matches!(phase, BodyLimitPhase::DeclaredLength) {
         0
     } else {
@@ -43,9 +53,24 @@ pub(in crate::http) fn body_limit_rejection(limit: usize, attempted: u64, phase:
         ?phase,
         "request body exceeds configured limit"
     );
-    Rejection::status(413)
-        .with_header("content-type", "application/json")
-        .with_body(r#"{"error":"request body too large"}"#)
+    let err = ProxyError {
+        code: "request_body_too_large",
+        message: "Request body too large",
+        status: 413,
+    };
+    let FormattedErrorResponse { body, content_type } =
+        format_error_response(&err, extensions.get::<ErrorResponseFormatterHandle>());
+    // `header_map` keeps the formatter's value byte for byte; the String
+    // headers would have to drop or replace obs-text values.
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::CONTENT_TYPE, content_type);
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-transform"),
+    );
+    let mut rejection = Rejection::status(413).with_body(body);
+    rejection.header_map = Some(Box::new(headers));
+    rejection
 }
 
 /// Reject a validated declared length that exceeds the effective input limit.
@@ -53,10 +78,12 @@ pub(in crate::http) fn body_limit_rejection(limit: usize, attempted: u64, phase:
 /// Chunked requests are checked as they arrive. An unbounded streaming
 /// pipeline has no declared-length admission ceiling.
 /// Backends validate that duplicate lengths agree, so the first
-/// comma-separated value is the effective length.
+/// comma-separated value is the effective length. An
+/// [`ErrorResponseFormatterHandle`] in `extensions` shapes the rejection.
 pub(in crate::http) fn declared_body_rejection(
     headers: &http::HeaderMap,
     pipeline: &FilterPipeline,
+    extensions: &praxis_filter::RequestExtensions,
 ) -> Option<Rejection> {
     if headers.contains_key(http::header::TRANSFER_ENCODING) {
         return None;
@@ -72,7 +99,7 @@ pub(in crate::http) fn declared_body_rejection(
         .parse::<u64>()
         .ok()?;
     (length > u64::try_from(limit).unwrap_or(u64::MAX))
-        .then(|| body_limit_rejection(limit, length, BodyLimitPhase::DeclaredLength))
+        .then(|| body_limit_rejection(limit, length, BodyLimitPhase::DeclaredLength, extensions))
 }
 
 /// Resolve the baseline input limit without imposing buffering on streams.
@@ -111,7 +138,8 @@ mod tests {
             ] {
                 headers.insert(http::header::CONTENT_LENGTH, value.parse()?);
                 assert_eq!(
-                    declared_body_rejection(&headers, &pipeline).map(|rejection| rejection.status),
+                    declared_body_rejection(&headers, &pipeline, &praxis_filter::RequestExtensions::new())
+                        .map(|rejection| rejection.status),
                     (size > 10).then_some(413),
                     "only lengths above the limit must be rejected: {value:?}"
                 );
@@ -128,12 +156,13 @@ mod tests {
             let pipeline = buffered_pipeline(buffer, listener)?;
             headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("11"));
             assert_eq!(
-                declared_body_rejection(&headers, &pipeline).map(|rejection| rejection.status),
+                declared_body_rejection(&headers, &pipeline, &praxis_filter::RequestExtensions::new())
+                    .map(|rejection| rejection.status),
                 Some(413)
             );
 
             headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("10"));
-            assert!(declared_body_rejection(&headers, &pipeline).is_none());
+            assert!(declared_body_rejection(&headers, &pipeline, &praxis_filter::RequestExtensions::new()).is_none());
         }
         Ok(())
     }
@@ -143,33 +172,107 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("11"));
-        assert!(declared_body_rejection(&headers, &pipeline(None)?).is_none());
+        assert!(
+            declared_body_rejection(&headers, &pipeline(None)?, &praxis_filter::RequestExtensions::new()).is_none()
+        );
 
         headers.insert(
             http::header::TRANSFER_ENCODING,
             http::HeaderValue::from_static("chunked"),
         );
-        assert!(declared_body_rejection(&headers, &pipeline(Some(10))?).is_none());
+        assert!(
+            declared_body_rejection(&headers, &pipeline(Some(10))?, &praxis_filter::RequestExtensions::new()).is_none()
+        );
         Ok(())
     }
 
     #[test]
-    fn shared_body_limit_rejections_have_a_json_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global);
+    fn shared_body_limit_rejections_have_a_problem_details_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &praxis_filter::RequestExtensions::new());
         let body = rejection.body.as_deref().ok_or("expected a rejection body")?;
         let json: serde_json::Value = serde_json::from_slice(body)?;
 
         assert_eq!(rejection.status, 413);
+        assert_eq!(json.get("status").and_then(serde_json::Value::as_u64), Some(413));
         assert_eq!(
-            json.get("error").and_then(serde_json::Value::as_str),
-            Some("request body too large")
+            json.get("detail").and_then(serde_json::Value::as_str),
+            Some("Request body too large")
+        );
+        assert_eq!(
+            content_type(&rejection),
+            Some(&http::HeaderValue::from_static("application/problem+json"))
         );
         Ok(())
+    }
+
+    #[test]
+    fn body_limit_rejection_uses_the_installed_formatter() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut extensions = praxis_filter::RequestExtensions::new();
+        extensions.insert(ErrorResponseFormatterHandle::new(TagFormatter));
+        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &extensions);
+
+        assert_eq!(rejection.status, 413);
+        let body = rejection.body.as_deref().ok_or("expected a formatted rejection body")?;
+        assert_eq!(body, b"tag:request_body_too_large");
+        assert_eq!(
+            content_type(&rejection),
+            Some(&http::HeaderValue::from_static("application/vnd.praxis.test+json"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn body_limit_rejection_keeps_an_obs_text_content_type() {
+        let mut extensions = praxis_filter::RequestExtensions::new();
+        extensions.insert(ErrorResponseFormatterHandle::new(ObsTextFormatter));
+        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &extensions);
+
+        assert_eq!(
+            content_type(&rejection).map(http::HeaderValue::as_bytes),
+            Some(OBS_TEXT_CONTENT_TYPE),
+            "a non-ASCII formatter content type must reach the client unchanged, never as problem+json"
+        );
     }
 
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// A content type that is a valid header value but not visible ASCII.
+    const OBS_TEXT_CONTENT_TYPE: &[u8] = b"application/vnd.caf\xe9+json";
+
+    /// The rejection's `content-type`, from the byte-preserving headers.
+    fn content_type(rejection: &Rejection) -> Option<&http::HeaderValue> {
+        rejection
+            .header_map
+            .as_deref()
+            .and_then(|headers| headers.get(http::header::CONTENT_TYPE))
+    }
+
+    /// A formatter whose content type contains obs-text.
+    struct ObsTextFormatter;
+
+    impl praxis_filter::ErrorResponseFormatter for ObsTextFormatter {
+        fn format(&self, context: &praxis_filter::ErrorResponseContext<'_>) -> FormattedErrorResponse {
+            let content_type = http::HeaderValue::from_bytes(OBS_TEXT_CONTENT_TYPE)
+                .unwrap_or_else(|_| http::HeaderValue::from_static("invalid"));
+            FormattedErrorResponse::new(format!("obs:{}", context.code), content_type)
+        }
+    }
+
+    /// A formatter that echoes the error code, for asserting the installed
+    /// formatter shapes body-limit rejections.
+    struct TagFormatter;
+
+    impl praxis_filter::ErrorResponseFormatter for TagFormatter {
+        fn format(&self, context: &praxis_filter::ErrorResponseContext<'_>) -> FormattedErrorResponse {
+            FormattedErrorResponse::new(
+                format!("tag:{}", context.code),
+                http::HeaderValue::from_static("application/vnd.praxis.test+json"),
+            )
+        }
+    }
 
     /// Build an inspection pipeline with independent buffer and listener limits.
     fn buffered_pipeline(buffer: usize, listener: usize) -> Result<FilterPipeline, praxis_filter::FilterError> {

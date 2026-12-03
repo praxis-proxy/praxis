@@ -150,6 +150,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking:** Body-limit `413` rejections now use shared error formatting,
+  which uses a custom formatter if a filter has already installed one. Oversized
+  `Content-Length` and `StreamBuffer` pre-read overflow are checked before
+  `on_request`. Install the formatter in `on_request_head` if the filter can
+  choose it from configuration or the request head. If the choice needs body
+  data, an early rejection can arrive before the formatter is installed.
+  Without a custom formatter, the response uses RFC 9457 Problem Details
+  (`application/problem+json`) instead of the previous
+  `{"error":"request body too large"}` JSON. Clients that parse the old
+  envelope must read `detail` instead of `error`. Plain HTTP body-limit
+  responses bypass proxy compression and include `Cache-Control: no-transform`.
+
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
   dimension, so the new off-by-default `status_code` would have needed a

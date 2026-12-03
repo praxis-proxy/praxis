@@ -48,7 +48,7 @@ fn oversized_expect_continue_is_rejected_before_upload_and_logged() {
             "an oversized declared body must not be invited: {length:?}"
         );
         assert!(
-            parse_body(&response).contains("request body too large"),
+            parse_body(&response).contains("Request body too large"),
             "the response must explain the rejection: {length:?}"
         );
     }
@@ -376,7 +376,7 @@ async fn assert_h2_streaming_rejection(late_response: bool) {
         .unwrap();
     assert_eq!(parse_status(&response), 413, "the local rejection must win: {response}");
     assert!(
-        parse_body(&response).contains("request body too large"),
+        parse_body(&response).contains("Request body too large"),
         "the local rejection body must be preserved: {response}"
     );
     assert_eq!(
@@ -444,8 +444,8 @@ fn tls_chunked_upload_receives_complete_413_after_write_side_shutdown() {
     );
     let body: serde_json::Value = serde_json::from_str(&parse_body(&response)).unwrap();
     assert_eq!(
-        body["error"], "request body too large",
-        "TLS clients must receive the complete JSON body"
+        body["detail"], "Request body too large",
+        "TLS clients must receive the complete problem-details body"
     );
 }
 

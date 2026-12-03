@@ -22,14 +22,17 @@ use praxis_filter::{
 use tracing::{debug, error, warn};
 
 use super::{body::ProxyBody, failure::Failure, service::Flight};
-use crate::http::pingora::{
-    context::PingoraRequestCtx,
-    convert::grpc_error_message,
-    handler::{
-        fail_to_proxy::{ProxyError as ClassifiedError, format_error_response, rejection_message},
-        hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
-        request_filter::terminal_responses::{prepare_terminal_response, run_parent_terminal_body_filters},
+use crate::http::{
+    pingora::{
+        context::PingoraRequestCtx,
+        convert::grpc_error_message,
+        handler::{
+            fail_to_proxy::rejection_message,
+            hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
+            request_filter::terminal_responses::{prepare_terminal_response, run_parent_terminal_body_filters},
+        },
     },
+    proxy_error::{ProxyError as ClassifiedError, format_error_response},
 };
 
 // -----------------------------------------------------------------------------

@@ -129,7 +129,9 @@ modes are the byte ceiling for body buffering (see
 After opted-in request-head filters run, a validated Content-Length above the
 effective input ceiling is rejected before any body data is read. The
 pre-read, streaming, selected-upstream, and hedge paths share the same
-structured warning and JSON 413 construction for body-size failures.
+structured warning and 413 construction for body-size failures: the shared
+error-response formatting path, which defaults to the RFC 9457 Problem
+Details document.
 
 A streaming body rejection is carried in the request context across
 Pingora's error boundary, and `fail_to_proxy` writes the response after
