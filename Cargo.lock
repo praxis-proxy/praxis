@@ -3615,6 +3615,7 @@ dependencies = [
  "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
+ "notify",
  "openssl",
  "opentelemetry",
  "opentelemetry_sdk",
