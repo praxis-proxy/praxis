@@ -333,7 +333,7 @@ fn accept_gated(
 ) -> Option<TcpStream> {
     let deadline = Instant::now() + WAIT;
     while !stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
-        match listener.accept() {
+        match praxis_test_utils::accept_blocking(listener) {
             Ok((stream, _)) => return Some(stream),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if let Some((notify, count)) = stage.take() {

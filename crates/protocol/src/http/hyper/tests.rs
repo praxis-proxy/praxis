@@ -57,6 +57,11 @@ async fn get_round_trips_over_http11() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "needs Linux bind semantics: a second SO_REUSEADDR bind of an address bound but not yet listening succeeds \
+              there, so the runtime's listen() can be made to fail; macOS and the BSDs refuse that bind instead"
+)]
 fn listener_startup_failure_stops_the_runtime() {
     let yaml = routed_yaml("127.0.0.1:1".parse().unwrap(), "");
     let mut config = Config::from_yaml(&yaml).unwrap();

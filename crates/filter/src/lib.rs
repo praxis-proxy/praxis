@@ -193,8 +193,8 @@ pub use factory::{
 };
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
 pub use filtered_subrequest::{
-    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedUpstream,
-    StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedResponseMode,
+    StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
 };
 #[cfg(feature = "chain-binding")]
 pub use filtered_subrequest::{DialedEndpoint, StagedCluster};
@@ -268,6 +268,8 @@ pub(crate) mod test_utils {
             branch_iterations: std::collections::HashMap::new(),
             grpc_completion: None,
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,

@@ -17,7 +17,9 @@ mod upstream;
 pub use classification::{IpClassification, classify_ip};
 pub(crate) use classification::{classify_without_nat64, is_nat64};
 pub use connection_options::ConnectionOptions;
-pub use network::{CidrRange, is_private_ip, is_private_upstream_ip, normalize_mapped_ipv4};
+pub use network::{
+    CidrRange, is_private_ip, is_private_upstream_ip, normalize_mapped_ipv4, normalize_mapped_socket_addr,
+};
 pub(crate) use target::URL_TARGET_MARKER;
 pub use target::{
     InvalidTarget, PreparedSubrequest, PreparedTarget, UrlResolutionPolicy, UrlTargetError, prepare_url_target,

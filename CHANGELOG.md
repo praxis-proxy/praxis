@@ -19,6 +19,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- HTTP filters can read the downstream connection's client port and local
+  address from `HttpFilterContext::client_socket_addr` and
+  `local_socket_addr`, including in outbound chains and on `CONNECT`.
+  `SubrequestRuntime::from_context` carries them into a filtered
+  sub-request.
+
+- `StagedResponseMode` lets a `FilteredSubrequestExecutor` caller choose
+  buffered or streaming delivery for one callout without a mode-selecting chain
+  filter (#1731). Chain filters cannot override it, and staging streaming on a
+  chain that buffers response bodies fails the callout.
+
 - With `chain-binding`, participating HTTP filters can bind a named or
   inline `outbound_chain` per instance. CloudEvents delivery supports the
   common binding and reads streamed delivery responses to completion. Changes
@@ -145,6 +156,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Both metrics are independent of overload protection.
 
 ### Changed
+
+- **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
+  `local_socket_addr`; custom constructors must initialize them, to `None`
+  when the connection's addresses are unknown.
 
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
@@ -434,6 +449,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- With the `spiffe` feature, a certificate is rejected when its subject
+  alternative name holds a name the parser cannot read, such as a URI that is
+  not UTF-8. Such a name went uncounted, so a certificate with a valid SPIFFE
+  URI and a second, unreadable URI passed the one-URI rule of the X509-SVID
+  standard.
+- With the `spiffe` feature, an intermediate whose `keyUsage` is present
+  without `keyCertSign` no longer issues peer certificates on a
+  `require_named` listener or a pinned upstream. rustls-webpki ignores
+  `keyUsage` when it validates a path.
 - Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
 - Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
 - Count pending TCP TLS handshakes against global and listener-group connection

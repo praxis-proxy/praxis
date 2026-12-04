@@ -1378,6 +1378,8 @@ fn response_continuation_retains_branch_execution_across_callbacks() {
         &request,
         super::context::SubrequestRuntimeResources {
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             downstream_tls: false,
             health_registry: pipeline.health_registry(),
             id_generator: pipeline.id_generator(),
@@ -1413,6 +1415,61 @@ fn response_continuation_retains_branch_execution_across_callbacks() {
 }
 
 #[test]
+fn response_continuation_carries_the_connection_addresses() {
+    use std::{sync::Arc, time::Instant};
+
+    let client: std::net::SocketAddr = "192.0.2.7:50123".parse().unwrap();
+    let local: std::net::SocketAddr = "198.51.100.1:8080".parse().unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    context.client_addr = Some(client.ip());
+    context.client_socket_addr = Some(client);
+    context.local_socket_addr = Some(local);
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        Arc::clone(&pipeline),
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::OK,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    continuation.with_response_context(|_, context, _| {
+        assert_eq!(context.client_addr, Some(client.ip()), "the client IP is carried");
+        assert_eq!(context.client_socket_addr, Some(client), "the client port is carried");
+        assert_eq!(context.local_socket_addr, Some(local), "the local address is carried");
+    });
+}
+
+#[test]
+fn runtime_from_context_carries_the_connection_addresses() {
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.client_addr = Some("192.0.2.7".parse().unwrap());
+    ctx.client_socket_addr = Some("192.0.2.7:50123".parse().unwrap());
+    ctx.local_socket_addr = Some("127.0.0.1:8080".parse().unwrap());
+    ctx.downstream_tls = true;
+
+    let runtime = crate::SubrequestRuntime::from_context(&ctx);
+
+    assert_eq!(runtime.client_addr, ctx.client_addr, "the client IP is carried");
+    assert_eq!(
+        runtime.client_socket_addr, ctx.client_socket_addr,
+        "the client port is carried"
+    );
+    assert_eq!(
+        runtime.local_socket_addr, ctx.local_socket_addr,
+        "the local address is carried"
+    );
+    assert!(runtime.downstream_tls, "the transport is carried");
+    assert_eq!(runtime.request_start, ctx.request_start, "the request clock is carried");
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "resource identity assertions are intentionally explicit"
@@ -1443,6 +1500,8 @@ fn sub_filter_context_inherits_parent_runtime_resources() {
         &request,
         super::context::SubrequestRuntimeResources {
             client_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            client_socket_addr: Some("127.0.0.1:50123".parse().unwrap()),
+            local_socket_addr: Some("127.0.0.1:8080".parse().unwrap()),
             downstream_tls: true,
             health_registry: Some(&health_registry),
             id_generator: &id_generator,
@@ -1462,6 +1521,16 @@ fn sub_filter_context_inherits_parent_runtime_resources() {
     assert_eq!(
         ctx.client_addr,
         Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    );
+    assert_eq!(
+        ctx.client_socket_addr,
+        Some("127.0.0.1:50123".parse().unwrap()),
+        "the client port is inherited"
+    );
+    assert_eq!(
+        ctx.local_socket_addr,
+        Some("127.0.0.1:8080".parse().unwrap()),
+        "the local address is inherited"
     );
     assert!(ctx.downstream_tls);
     assert_eq!(ctx.time_source.now(), Duration::from_secs(123));
@@ -2274,6 +2343,8 @@ fn into_parent_extensions_restores_parent_upstream_scope() {
         outbound_depth: 0,
         completion: None,
         client_addr: None,
+        client_socket_addr: None,
+        local_socket_addr: None,
         downstream_tls: false,
         request_start: std::time::Instant::now(),
         step_deadline: std::time::Instant::now(),
@@ -2337,6 +2408,8 @@ fn into_completion_restores_parent_upstream_scope() {
         outbound_depth: 0,
         completion: None,
         client_addr: None,
+        client_socket_addr: None,
+        local_socket_addr: None,
         downstream_tls: false,
         request_start: std::time::Instant::now(),
         step_deadline: std::time::Instant::now(),
@@ -3197,8 +3270,155 @@ async fn subrequest_unmatched_staged_credential_preserves_custom_host() {
 }
 
 // -----------------------------------------------------------------------------
+// Staged Response Mode
+// -----------------------------------------------------------------------------
+
+/// Run one GET callout through `chain`, staging `mode` when given.
+async fn run_with_staged_mode(
+    chain: &str,
+    mode: Option<crate::SubRequestResponseMode>,
+) -> Result<crate::CalloutResponse, String> {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let registry = callout_registry();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(chain).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let mut extensions = crate::RequestExtensions::default();
+    if let Some(mode) = mode {
+        extensions.insert(crate::StagedResponseMode(mode));
+    }
+    let executor = streaming_executor(1024);
+    Box::pin(executor.run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5)))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `chain` routed to `addr` without the streaming selector filter.
+fn unselected_chain_yaml(addr: std::net::SocketAddr, extra: &str) -> String {
+    routed_chain_yaml(addr, extra).replacen("- filter: test_streaming_selector\n", "", 1)
+}
+
+#[tokio::test]
+async fn staged_streaming_mode_streams_without_a_selector() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+
+    let result = run_with_staged_mode(
+        &unselected_chain_yaml(addr, ""),
+        Some(crate::SubRequestResponseMode::Streaming),
+    )
+    .await
+    .unwrap();
+
+    let crate::CalloutResponse::Streaming { response, mut body } = result else {
+        panic!("a staged streaming mode must stream with no selecting filter");
+    };
+    assert_eq!(response.status, 200, "the backend status must reach the caller");
+    let mut received = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.unwrap() {
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, b"hello", "the streamed body must be delivered whole");
+    backend.abort();
+}
+
+#[tokio::test]
+async fn unstaged_callout_without_a_selector_is_buffered() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+
+    let result = run_with_staged_mode(&unselected_chain_yaml(addr, ""), None)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(result, crate::CalloutResponse::Buffered(_)),
+        "without a staged mode or a selecting filter the callout must buffer"
+    );
+    backend.abort();
+}
+
+#[tokio::test]
+async fn staged_buffered_mode_overrides_a_selecting_filter() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+
+    let result = run_with_staged_mode(
+        &routed_chain_yaml(addr, ""),
+        Some(crate::SubRequestResponseMode::Buffered),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(result, crate::CalloutResponse::Buffered(_)),
+        "a chain filter must not override the caller's staged mode"
+    );
+    backend.abort();
+}
+
+#[tokio::test]
+async fn staged_streaming_mode_fails_on_a_buffering_chain() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+
+    let error = run_with_staged_mode(
+        &unselected_chain_yaml(addr, "- filter: test_response_buffer"),
+        Some(crate::SubRequestResponseMode::Streaming),
+    )
+    .await
+    .err()
+    .expect("streaming on a chain that buffers responses must fail the callout");
+
+    assert!(
+        error.contains("staged streaming despite a StreamBuffer"),
+        "the callout must fail before the request phase, naming the buffering conflict: {error}"
+    );
+    backend.abort();
+}
+
+// -----------------------------------------------------------------------------
 // Test Utilities: streaming callout harness
 // -----------------------------------------------------------------------------
+
+// Buffers whole response bodies (`StreamBuffer`), as a body-rewriting filter does.
+struct ResponseBufferFilter;
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for ResponseBufferFilter {
+    fn name(&self) -> &'static str {
+        "test_response_buffer"
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
+    }
+
+    fn response_body_mode(&self) -> crate::BodyMode {
+        crate::BodyMode::StreamBuffer { max_bytes: Some(1024) }
+    }
+
+    fn on_response_body(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        _end_of_stream: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+}
 
 // A filter that selects a streaming sub-request response, so the executor
 // dispatches the outbound chain in streaming mode.
@@ -3378,6 +3598,12 @@ pub(super) fn callout_registry() -> crate::FilterRegistry {
         .register(
             "test_streaming_selector",
             crate::FilterFactory::Http(std::sync::Arc::new(|_| Ok(Box::new(StreamingSelectorFilter)))),
+        )
+        .unwrap();
+    registry
+        .register(
+            "test_response_buffer",
+            crate::FilterFactory::Http(std::sync::Arc::new(|_| Ok(Box::new(ResponseBufferFilter)))),
         )
         .unwrap();
     registry

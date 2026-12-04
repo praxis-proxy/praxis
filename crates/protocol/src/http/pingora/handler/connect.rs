@@ -45,7 +45,7 @@ use super::{
         header_mutations::apply_pre_read_mutations_to_request,
         pipeline::{PipelineResult, run_pipeline},
         request_head,
-        request_utils::{create_request_span, snapshot_for_early_exit},
+        request_utils::{create_request_span, record_session_addrs, snapshot_for_early_exit},
         stream_buffer::{PreReadPass, PreReadStop},
         terminal_responses::{run_streaming_terminal_response, run_terminal_response},
     },
@@ -386,11 +386,7 @@ fn prepare_context(pipeline: &FilterPipeline, session: &Session, ctx: &mut Pingo
     // selects for the CONNECT; a catch-all route matches it too.
     ctx.extensions.insert(praxis_filter::ClusterNotContacted);
     ctx.client_http_version = Some(session.req_header().version);
-    ctx.client_addr = session
-        .client_addr()
-        .and_then(|addr| addr.as_inet())
-        .map(std::net::SocketAddr::ip)
-        .map(praxis_core::connectivity::normalize_mapped_ipv4);
+    record_session_addrs(session, ctx);
     let ssl_digest = session.digest().and_then(|digest| digest.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
     ctx.peer_identity = ssl_digest

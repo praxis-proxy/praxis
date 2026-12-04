@@ -14,8 +14,6 @@ use bytes::Bytes;
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
 #[cfg(feature = "pingora")]
-use praxis_core::connectivity::normalize_mapped_ipv4;
-#[cfg(feature = "pingora")]
 use praxis_filter::{BodyMode, Rejection};
 use praxis_filter::{FilterAction, FilterError, FilterPipeline, Request, TrustedHeaderMutation};
 #[cfg(feature = "pingora")]
@@ -26,7 +24,7 @@ use super::{
     super::super::convert::{request_header_from_session, send_rejection_for},
     error_handling::handle_pre_read_io_error,
     header_mutations::{apply_pre_read_mutations, apply_request_mutations_to_session},
-    request_utils::{create_request_span, record_exported_trace_id, snapshot_for_early_exit},
+    request_utils::{create_request_span, record_exported_trace_id, record_session_addrs, snapshot_for_early_exit},
     stream_buffer::PreReadError,
     terminal_responses::{run_streaming_terminal_response, run_terminal_response},
 };
@@ -129,11 +127,7 @@ pub(in crate::http) async fn execute(
     #[cfg(feature = "managed-websocket")]
     let managed_offer = (ctx.admitted_websocket.is_some() && pipeline.managed_websocket_claimants().next().is_some())
         .then(|| crate::http::pingora::local_upgrade::PreparedLocalWebSocket::prepare(session));
-    ctx.client_addr = session
-        .client_addr()
-        .and_then(|a| a.as_inet())
-        .map(std::net::SocketAddr::ip)
-        .map(normalize_mapped_ipv4);
+    record_session_addrs(session, ctx);
     let ssl_digest = session.digest().and_then(|d| d.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
     ctx.peer_identity = ssl_digest
@@ -641,9 +635,7 @@ mod tests {
     use std::{collections::VecDeque, net::IpAddr, sync::atomic::Ordering as AtomicOrdering, time::Duration};
 
     use http::{HeaderMap, Method, Uri};
-    use praxis_core::config::FailureMode;
-    #[cfg(not(feature = "pingora"))]
-    use praxis_core::connectivity::normalize_mapped_ipv4;
+    use praxis_core::{config::FailureMode, connectivity::normalize_mapped_ipv4};
     use praxis_filter::FilterRegistry;
     #[cfg(not(feature = "pingora"))]
     use praxis_filter::{BodyMode, Rejection};
