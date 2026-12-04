@@ -26,8 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - The `policy` filter registers Policy's `file` secret provider (#1409). With
   `base_dir` set, a reference is opened beneath that directory in one step,
-  so a symlink leaving it is refused even when swapped in mid-read. Praxis
-  pins `praxis-policy` to a git revision for this until 0.8.0 is published.
+  so a symlink leaving it is refused even when swapped in mid-read. This
+  needs `praxis-policy` 0.8.0, which Praxis now uses.
 
 - Embedders can add `secrets:` provider kinds to the `policy` filter with
   `register_secret_provider_factory` (#1409). A host kind replaces a bundled

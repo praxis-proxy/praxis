@@ -67,12 +67,7 @@ skip-tree = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = [
-    # Temporary upload-writer pin; Pingora PR #11 is closed, not approved.
-    # Removal/release blocker: https://github.com/praxis-proxy/praxis/issues/1598
-    # Remove once the fork publishes the API and Cargo.toml returns to registry versions.
-    "https://github.com/rkaplan-hub/pingora.git",
-    # Temporary praxis-policy pin for the `file` secret provider containment fix.
-    # Remove once praxis-policy 0.8.0 is published and Cargo.toml returns to the registry version.
-    "https://github.com/praxis-proxy/policy",
-]
+# Temporary upload-writer pin; Pingora PR #11 is closed, not approved.
+# Removal/release blocker: https://github.com/praxis-proxy/praxis/issues/1598
+# Remove once the fork publishes the API and Cargo.toml returns to registry versions.
+allow-git = ["https://github.com/rkaplan-hub/pingora.git"]
