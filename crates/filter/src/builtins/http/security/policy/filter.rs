@@ -51,6 +51,7 @@ use super::{
         VIOLATION_HEADER, auth_rejection, deny_with_body, json_rpc_error_envelope_bytes, json_rpc_error_rejection,
         llm_deny_rejection, llm_error_envelope_bytes_within, rate_limit_json_rpc_rejection, rate_limit_rejection,
     },
+    host_plugins::PolicyPluginFactoryFn,
     json_rpc::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
         reserialize_json_rpc_response_body,
@@ -289,10 +290,12 @@ pub(super) enum ResponseCustomState {
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
 ///
 /// Vault delegation is separate from the policy's `secrets:` registry.
-/// The filter registers only the `env` secret provider. A `secrets:` block
-/// naming any other provider kind, including `file`, fails to load. Secret
-/// values are read when the filter is built, so a changed value takes effect
-/// on the next restart.
+/// The filter registers the `env` secret provider and every kind the
+/// embedding host adds with `register_secret_provider_factory`; a host kind
+/// replaces a bundled one of the same name. A `secrets:` block naming any
+/// other provider kind, including `file`, fails to load. Secret values are
+/// read when the filter is built, so a changed value takes effect on the next
+/// restart.
 ///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
@@ -568,7 +571,10 @@ impl PolicyFilter {
         {
             return Err("policy: environment must contain a non-whitespace character".into());
         }
-        refuse_fips_blockers(praxis_tls::provider::required())?;
+        // One copy of the host registrations serves the FIPS check and every
+        // engine below, so a registration made mid-build reaches neither.
+        let host = super::HostRegistrations::snapshot();
+        refuse_fips_blockers(praxis_tls::provider::required(), &host)?;
 
         // Validate addressable, nonzero limits. The pipeline additionally clamps
         // accumulation to body_limits.max_buffer_bytes before invoking this filter.
@@ -623,7 +629,7 @@ impl PolicyFilter {
             );
         }
 
-        let secret_providers = secret_provider_registry();
+        let secret_providers = secret_provider_registry(&host.secret_providers)?;
 
         // Host-supplied factories, for `kind:` values the engine does not
         // bundle. After the builtins on purpose: the factory registry is
@@ -634,18 +640,8 @@ impl PolicyFilter {
         // again on each hot reload, and a registry emptied by the first read
         // would fail the reload with "no factory registered" for a config that
         // had been serving traffic.
-        let host_factories = super::host_plugins::host_plugin_factories();
-        let builtin_jwt = !host_factories.iter().any(|(kind, _)| kind == "identity/jwt");
-        if !host_factories.is_empty() {
-            tracing::info!(
-                count = super::host_plugins::host_plugin_count(),
-                "policy: registering host-supplied plugin factories"
-            );
-        }
-        for (kind, factory) in host_factories {
-            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
-            mgr.register_factory(kind, factory);
-        }
+        let builtin_jwt = !host.plugins.iter().any(|(kind, _)| kind == "identity/jwt");
+        Self::register_host_plugins(&mgr, &host.plugins);
 
         // Parsed separately because the engine does not retain the document.
         // The DPoP check runs before the engine builds any plugin, since the
@@ -724,6 +720,7 @@ impl PolicyFilter {
                         Arc::clone(&transport),
                         (!validation_only).then_some(cfg.init_timeout_secs),
                         Arc::clone(&session_store),
+                        &host,
                     )
                 })
                 .transpose()?
@@ -858,10 +855,11 @@ impl PolicyFilter {
         init
     }
 
-    /// Load and initialize one PPE view of the policy document.
+    /// Load and initialize one PPE view of the policy document, with the host
+    /// factories in `host`.
     #[expect(
-        clippy::too_many_lines,
-        reason = "linear engine registration, load, and bounded initialization"
+        clippy::too_many_arguments,
+        reason = "the engine inputs one filter build shares across its engines"
     )]
     fn load_policy_engine(
         yaml: &str,
@@ -869,10 +867,11 @@ impl PolicyFilter {
         transport: Arc<PolicyHttpTransport>,
         init_timeout_secs: Option<u64>,
         session_store: Arc<dyn ppe::SessionStore>,
+        host: &super::HostRegistrations,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
-        if !manager.set_secret_providers(secret_provider_registry()) {
+        if !manager.set_secret_providers(secret_provider_registry(&host.secret_providers)?) {
             tracing::warn!(
                 target: "policy.filter",
                 "policy: secret providers were already registered on a fresh engine"
@@ -884,18 +883,7 @@ impl PolicyFilter {
                 "policy: an HTTP transport was already installed on a fresh engine"
             );
         }
-
-        let host_factories = super::host_plugins::host_plugin_factories();
-        if !host_factories.is_empty() {
-            tracing::info!(
-                count = super::host_plugins::host_plugin_count(),
-                "policy: registering host-supplied plugin factories"
-            );
-        }
-        for (kind, factory) in host_factories {
-            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
-            manager.register_factory(kind, factory);
-        }
+        Self::register_host_plugins(&manager, &host.plugins);
         manager
             .load_config_yaml(yaml)
             .map_err(|error: Box<PluginError>| -> FilterError {
@@ -906,6 +894,20 @@ impl PolicyFilter {
             Self::initialize_policy(&manager, source, timeout_secs)?;
         }
         Ok(manager)
+    }
+
+    /// Register a fresh factory from each host plugin registration in `makers`.
+    fn register_host_plugins(manager: &PolicyEngine, makers: &[(String, PolicyPluginFactoryFn)]) {
+        if !makers.is_empty() {
+            tracing::info!(
+                count = makers.len(),
+                "policy: registering host-supplied plugin factories"
+            );
+        }
+        for (kind, factory) in super::host_plugins::host_plugin_factories(makers) {
+            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
+            manager.register_factory(kind, factory);
+        }
     }
 
     /// Test whether the validation filter initialized runtime resources.
