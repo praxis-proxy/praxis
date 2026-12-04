@@ -21,7 +21,7 @@
 //! `insecure_options.allow_private_endpoints`.
 
 use crate::{
-    config::{Config, ForwardProxyConfig, Listener, is_ssrf_sensitive},
+    config::{Config, Listener},
     errors::ProxyError,
 };
 
@@ -53,9 +53,9 @@ pub(in crate::config::validate) fn validate_forward_proxy_listeners(config: &Con
         let Some(forward_proxy) = &listener.forward_proxy else {
             continue;
         };
-        if !config.insecure_options.allow_private_endpoints {
-            reject_sensitive_destinations(&listener.name, forward_proxy)?;
-        }
+        forward_proxy
+            .validate_listed_addresses(config.insecure_options.allow_private_endpoints)
+            .map_err(|err| ProxyError::Config(format!("listener '{}': {err}", listener.name)))?;
         if forward_proxy.enabled && !egress_controlled(config, listener) {
             return Err(ProxyError::Config(format!(
                 "listener '{}': forward_proxy requires 'allow_destinations' or an ip_acl/policy \
@@ -65,25 +65,6 @@ pub(in crate::config::validate) fn validate_forward_proxy_listeners(config: &Con
         }
     }
     Ok(())
-}
-
-/// Reject a listed address in an SSRF-sensitive range (loopback,
-/// link-local, cloud metadata, unspecified).
-///
-/// A listed address skips the runtime private-address guard: the operator
-/// chose it, as with a cluster endpoint, so it meets the gate a cluster
-/// endpoint does. RFC 1918 addresses pass, as they do for endpoints.
-fn reject_sensitive_destinations(listener: &str, forward_proxy: &ForwardProxyConfig) -> Result<(), ProxyError> {
-    forward_proxy
-        .destination_addresses()
-        .into_iter()
-        .find(|address| is_ssrf_sensitive(&address.ip()))
-        .map_or(Ok(()), |address| {
-            Err(ProxyError::Config(format!(
-                "listener '{listener}': forward_proxy destination '{address}' is a sensitive \
-                 address; set insecure_options.allow_private_endpoints: true to allow"
-            )))
-        })
 }
 
 /// Whether the listener has at least one egress control configured.

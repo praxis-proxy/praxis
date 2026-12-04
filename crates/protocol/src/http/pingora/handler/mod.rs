@@ -146,10 +146,7 @@ pub use with_body::PingoraHttpHandler;
 ///
 /// Uses the default [`HttpHandlerOptions`]; see
 /// [`load_http_handler_with_options`] for the settings that come from the
-/// rest of the configuration, and for why `listener` must come from a
-/// validated [`Config`].
-///
-/// [`Config`]: praxis_core::config::Config
+/// rest of the configuration.
 ///
 /// # Errors
 ///
@@ -204,10 +201,9 @@ pub fn load_http_handler_with_lifecycle(
 /// Settings for [`load_http_handler_with_options`] that come from the
 /// configuration outside the listener.
 ///
-/// The defaults are the safe ones, for a listener from a validated config
-/// (see [`load_http_handler_with_options`]). New settings are added as
-/// fields with a default, so build the options from
-/// [`HttpHandlerOptions::default`] and its `with_*` methods.
+/// The defaults are the safe ones. New settings are added as fields with a
+/// default, so build the options from [`HttpHandlerOptions::default`] and
+/// its `with_*` methods.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct HttpHandlerOptions {
@@ -215,6 +211,12 @@ pub struct HttpHandlerOptions {
     /// addresses (`insecure_options.allow_private_upstreams`). Off by
     /// default; unused without the `forward-proxy` feature.
     pub allow_private_upstreams: bool,
+
+    /// Whether a forward-proxy destination rule may list a loopback,
+    /// link-local, or cloud-metadata address
+    /// (`insecure_options.allow_private_endpoints`). Off by default, so such
+    /// a rule fails the listener; unused without the `forward-proxy` feature.
+    pub allow_private_endpoints: bool,
 }
 
 impl HttpHandlerOptions {
@@ -222,6 +224,13 @@ impl HttpHandlerOptions {
     #[must_use]
     pub fn with_allow_private_upstreams(mut self, allow: bool) -> Self {
         self.allow_private_upstreams = allow;
+        self
+    }
+
+    /// Set [`allow_private_endpoints`](Self::allow_private_endpoints).
+    #[must_use]
+    pub fn with_allow_private_endpoints(mut self, allow: bool) -> Self {
+        self.allow_private_endpoints = allow;
         self
     }
 }
@@ -232,25 +241,16 @@ impl HttpHandlerOptions {
 /// Behaves as [`load_http_handler`], which calls this with the default
 /// [`HttpHandlerOptions`].
 ///
-/// `listener` must come from a [`Config`] that passed [`Config::validate`],
-/// as [`Config::from_file`] and [`Config::from_yaml`] do. Some checks need
-/// the whole config and run only there. A forward-proxy destination rule
-/// that lists a loopback, link-local, or cloud-metadata address is one: it
-/// loads only with `insecure_options.allow_private_endpoints`, and the
-/// handler dials a listed address without its private-address guard, so a
-/// listener that skipped validation can reach such an address with no
-/// opt-in.
-///
 /// # Errors
 ///
-/// Returns [`ProxyError`] if the listener fails to bind, or if its
-/// `forward_proxy` block fails [`ForwardProxyConfig::validate`].
+/// Returns [`ProxyError`] if the listener fails to bind, or if its enabled
+/// `forward_proxy` block fails [`ForwardProxyConfig::validate`] or lists a
+/// sensitive address without
+/// [`allow_private_endpoints`](HttpHandlerOptions::allow_private_endpoints)
+/// (see [`ForwardProxyConfig::validate_listed_addresses`]).
 ///
-/// [`Config`]: praxis_core::config::Config
-/// [`Config::validate`]: praxis_core::config::Config::validate
-/// [`Config::from_file`]: praxis_core::config::Config::from_file
-/// [`Config::from_yaml`]: praxis_core::config::Config::from_yaml
 /// [`ForwardProxyConfig::validate`]: praxis_core::config::ForwardProxyConfig::validate
+/// [`ForwardProxyConfig::validate_listed_addresses`]: praxis_core::config::ForwardProxyConfig::validate_listed_addresses
 /// [`ProxyError`]: praxis_core::ProxyError
 #[cfg(feature = "pingora")]
 #[expect(
@@ -299,7 +299,7 @@ pub(super) fn load_http_handler_with_overload(
         .forward_proxy
         .as_ref()
         .filter(|config| config.enabled)
-        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options.allow_private_upstreams))
+        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options))
         .transpose()?;
     // Without the feature `listener.forward_proxy` is always `None` (the key
     // does not parse), so CONNECT stays gated off and the options go unused.

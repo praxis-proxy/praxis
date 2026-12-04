@@ -53,6 +53,7 @@ use praxis_tls::{SniMatcher, WildcardMatch};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::{
+    config::is_ssrf_sensitive,
     connectivity::{is_nat64, normalize_mapped_ipv4},
     errors::ProxyError,
 };
@@ -296,6 +297,39 @@ impl ForwardProxyConfig {
                 ))
             })
             .collect()
+    }
+
+    /// Reject a listed address in an SSRF-sensitive range (loopback,
+    /// link-local, cloud metadata, unspecified) unless
+    /// `allow_private_endpoints` is set.
+    ///
+    /// A listed address skips the runtime private-address guard: the
+    /// operator chose it, as with a cluster endpoint, so it meets the gate a
+    /// cluster endpoint does. RFC 1918 addresses pass, as they do for
+    /// endpoints. [`Config::validate`] runs this check with
+    /// `insecure_options.allow_private_endpoints`, and so does the HTTP
+    /// handler that loads the listener, so a listener built in code meets it
+    /// too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError::Config`] naming a sensitive listed address when
+    /// `allow_private_endpoints` is `false`.
+    ///
+    /// [`Config::validate`]: crate::config::Config::validate
+    pub fn validate_listed_addresses(&self, allow_private_endpoints: bool) -> Result<(), ProxyError> {
+        if allow_private_endpoints {
+            return Ok(());
+        }
+        self.destination_addresses()
+            .into_iter()
+            .find(|address| is_ssrf_sensitive(&address.ip()))
+            .map_or(Ok(()), |address| {
+                Err(ProxyError::Config(format!(
+                    "forward_proxy: destination '{address}' is a sensitive address; \
+                     set insecure_options.allow_private_endpoints: true to allow"
+                )))
+            })
     }
 }
 
@@ -590,6 +624,29 @@ allow_destinations:
             vec!["127.0.0.1:11434".parse::<SocketAddr>().unwrap()],
             "destinations are matched in canonical form, so the rule is too"
         );
+    }
+
+    #[test]
+    fn sensitive_listed_addresses_need_the_opt_in() {
+        for host in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "169.254.169.254", "0.0.0.0"] {
+            let config: ForwardProxyConfig =
+                serde_yaml::from_str(&format!("allow_destinations:\n  - host: \"{host}\"\n    port: 80\n")).unwrap();
+            let err = config.validate_listed_addresses(false).unwrap_err().to_string();
+            assert!(err.contains("allow_private_endpoints"), "{host}: {err}");
+            config
+                .validate_listed_addresses(true)
+                .expect("the opt-in admits a sensitive listed address");
+        }
+    }
+
+    #[test]
+    fn private_network_and_named_destinations_need_no_opt_in() {
+        let config: ForwardProxyConfig =
+            serde_yaml::from_str("allow_destinations:\n  - host: 10.0.0.5\n    port: 8080\n  - host: localhost\n")
+                .unwrap();
+        config
+            .validate_listed_addresses(false)
+            .expect("RFC 1918 passes, and names are checked when they resolve");
     }
 
     #[test]
