@@ -2323,21 +2323,6 @@ dependencies = [
 
 [[package]]
 name = "jsonwebtoken"
-version = "11.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
-dependencies = [
- "base64 0.22.1",
- "getrandom 0.2.17",
- "js-sys",
- "serde",
- "serde_json",
- "signature 2.2.0",
- "zeroize",
-]
-
-[[package]]
-name = "jsonwebtoken"
 version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
@@ -2349,7 +2334,7 @@ dependencies = [
  "pem",
  "serde",
  "serde_json",
- "signature 3.0.0",
+ "signature",
  "simple_asn1",
  "zeroize",
 ]
@@ -3382,8 +3367,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy"
-version = "0.7.0"
-source = "git+https://github.com/praxis-proxy/policy?rev=9008937e1c076dd5217c0059d6ec42cc71fe619f#9008937e1c076dd5217c0059d6ec42cc71fe619f"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c68de5cfa60abd27eec8db9ff244ec61ea9d904e3890c13cc8a41c04023bc27"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -3395,8 +3381,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-cmf"
-version = "0.7.0"
-source = "git+https://github.com/praxis-proxy/policy?rev=9008937e1c076dd5217c0059d6ec42cc71fe619f#9008937e1c076dd5217c0059d6ec42cc71fe619f"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d3ed1dd3302ce0f1b980366285bf8e3ddb2b030300bfc56f46cab12c662397a"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
@@ -3406,8 +3393,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-core"
-version = "0.7.0"
-source = "git+https://github.com/praxis-proxy/policy?rev=9008937e1c076dd5217c0059d6ec42cc71fe619f#9008937e1c076dd5217c0059d6ec42cc71fe619f"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "857cd7d9659b84afbce6c33f18f586da75046f543a187b1f884c0efef7dc5b66"
 dependencies = [
  "async-trait",
  "futures",
@@ -3422,8 +3410,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-runtime"
-version = "0.7.0"
-source = "git+https://github.com/praxis-proxy/policy?rev=9008937e1c076dd5217c0059d6ec42cc71fe619f#9008937e1c076dd5217c0059d6ec42cc71fe619f"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1668814762e36c0bd038d3d6d3886b260e4cbaa353b01453457bdc1c2092031f"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3439,8 +3428,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-builtins"
-version = "0.7.0"
-source = "git+https://github.com/praxis-proxy/policy?rev=9008937e1c076dd5217c0059d6ec42cc71fe619f#9008937e1c076dd5217c0059d6ec42cc71fe619f"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c0f7736a1a325f55785e6d253901f316478cc2e5e777ba05541f2426201f4cc"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -3456,7 +3446,7 @@ dependencies = [
  "futures",
  "hmac",
  "http",
- "jsonwebtoken 12.0.0",
+ "jsonwebtoken",
  "limitador",
  "mcf",
  "moka",
@@ -3485,8 +3475,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-core"
-version = "0.7.0"
-source = "git+https://github.com/praxis-proxy/policy?rev=9008937e1c076dd5217c0059d6ec42cc71fe619f#9008937e1c076dd5217c0059d6ec42cc71fe619f"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d3943c991d601f62285047b2794878a22e64387301f8a1ce3d8afd21727ced2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3515,8 +3506,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-orchestration"
-version = "0.7.0"
-source = "git+https://github.com/praxis-proxy/policy?rev=9008937e1c076dd5217c0059d6ec42cc71fe619f#9008937e1c076dd5217c0059d6ec42cc71fe619f"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf11b676381aea2141c4dc0884deff5e7d6b906062cca671d8f36525baae42fc"
 dependencies = [
  "futures",
  "tokio",
@@ -3620,7 +3612,7 @@ dependencies = [
  "dashmap",
  "dhat",
  "http",
- "jsonwebtoken 11.1.0",
+ "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
  "openssl",
@@ -3969,7 +3961,7 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools 0.14.0",
  "log",
  "multimap",
@@ -4191,7 +4183,7 @@ dependencies = [
  "arrayvec 0.7.8",
  "async-channel",
  "flurry",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
  "log",
  "parking_lot",
  "rand 0.10.4",
@@ -4344,15 +4336,6 @@ checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
-dependencies = [
- "getrandom 0.2.17",
 ]
 
 [[package]]
@@ -5051,15 +5034,6 @@ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
  "errno",
  "libc",
-]
-
-[[package]]
-name = "signature"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
-dependencies = [
- "rand_core 0.6.4",
 ]
 
 [[package]]

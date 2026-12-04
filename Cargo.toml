@@ -71,9 +71,7 @@ pingora-proxy = { version = "0.11.4", package = "quixotic-plecostomus-proxy", fe
 percent-encoding = "2.3.2"
 rand = "0.10.4"
 plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "line_series"] }
-# Temporary pin: the `file` secret provider opens files beneath `base_dir` in one step.
-# Remove once praxis-policy 0.8.0 is published and this returns to the registry version.
-ppe = { version = "0.7.0", git = "https://github.com/praxis-proxy/policy", rev = "9008937e1c076dd5217c0059d6ec42cc71fe619f", package = "praxis-policy", default-features = false }
+ppe = { version = "0.8.0", package = "praxis-policy", default-features = false }
 parking_lot = "0.12.5"
 portable-atomic = "1.15.0"
 proptest = "1.12.0"
@@ -110,7 +108,7 @@ praxis-proxy-benchmarks = "0.2.2"
 # Backend-neutral: no member may select a jsonwebtoken crypto backend, which
 # would unify into Policy's copy and pull aws-lc-rs or RustCrypto into a FIPS
 # graph. Policy selects the backend; tests only install a rival provider.
-jsonwebtoken = { version = "11.1.0", default-features = false }
+jsonwebtoken = { version = "12.0.0", default-features = false }
 # System OpenSSL bindings, the same crate the rustls provider below uses; never
 # with the `vendored` feature, the platform library is the validated module.
 openssl = "0.10.82"
