@@ -24,6 +24,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
   and its private-address rules.
 
+- The `policy` filter re-reads the secret values its policy declares in the
+  background, so requests after a successful refresh use a rotated credential
+  without a restart (#1597). `secrets.refresh_interval_secs` sets the period (60 by
+  default, `0` turns it off) and `secrets.watch_files` also refreshes soon
+  after a `file` provider's directory changes. A failed read, including a
+  deleted secret, keeps the last good value, so revoke a credential by
+  replacing it. Failures show in `praxis_policy_secrets_healthy`,
+  `praxis_policy_secrets_refresh_failures_total` and
+  `praxis_policy_secrets_last_success_timestamp_seconds`, labeled by provider
+  and `config_path`.
+
 - The `policy` filter registers Policy's `file` secret provider (#1409). With
   `base_dir` set, a reference is opened beneath that directory in one step,
   so a symlink leaving it is refused even when swapped in mid-read. This

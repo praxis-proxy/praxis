@@ -370,6 +370,42 @@ entry in the process. `shadow="false"` counts requests rejected with `429`.
 `shadow="true"` counts requests a `shadow: true` limit would have rejected
 but let through, the number to watch when tuning a limit before enforcing it.
 
+### Policy Secret Metrics
+
+The `policy` filter publishes these after each background refresh of the
+secret values its policy declares, one series per provider that backs a
+declared value, labeled by that `provider` name and by the filter's
+`config_path`. Each refresh sets both gauges, and the failure counter appears
+with the first failed refresh. A filter whose policy declares no secret values,
+or that has neither a timer nor a watched file, publishes nothing. Since a
+series lasts until restart, removing a filter sets its gauges to `0`, so a
+filter removed before its first refresh leaves both gauges at `0`; a rebuild
+does the same for each provider it no longer uses. See the
+[`policy` filter](../filters/http/security/policy.md) for the refresh settings.
+
+- `praxis_policy_secrets_healthy` (gauge): `1` when the provider's last
+  refresh read every value, `0` when one failed or was not read in time, and
+  its last good value is still in use.
+- `praxis_policy_secrets_refresh_failures_total` (counter): refreshes in which
+  the provider failed.
+- `praxis_policy_secrets_last_success_timestamp_seconds` (gauge): Unix time
+  of the provider's oldest confirmation across the filter's policy engines,
+  each of which keeps its own last success. Alarm on its age, and use
+  `praxis_policy_secrets_healthy` to tell whether the latest refresh read
+  every value on every engine.
+
+A removed or unreadable secret keeps its last good value until the filter is
+rebuilt or the proxy restarts, so revoke a credential by replacing its value,
+which later requests use once a refresh reads it. How soon depends on the
+refresh interval, how long refreshes take, the roughly 5 second delay for a
+watched `file` value, and any kubelet propagation delay. Alarm on
+`praxis_policy_secrets_healthy` and on the age of the last success.
+
+Each engine re-reads one provider at a time, so a provider that hangs, such as
+an unreachable Vault, holds back the providers after it until the refresh
+times out at twice the policy's `plugin_timeout` (at least 1 second). A
+provider that refresh did not read reports `0`.
+
 ### Upstream Metrics
 
 #### `praxis_upstream_requests_total` (counter)
