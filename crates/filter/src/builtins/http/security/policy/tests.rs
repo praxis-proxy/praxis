@@ -8585,7 +8585,7 @@ fn a_post_only_resource_route_is_an_entity_route() {
 fn prompt_and_resource_result_rules_fail_filter_construction() {
     for entity in ["prompt", "resource"] {
         let (_dir, path) = write_entity_config_with_routes(&format!(
-            "routes:\n  - {entity}: example\n    result:\n      ssn: \"str | mask(2)\"\n"
+            "routes:\n  - {entity}: example\n    result:\n      description: \"str | mask(2)\"\n"
         ));
         for access in ["read_only", "read_write"] {
             let config = serde_yaml::from_str(&format!("config_path: {path}\nbody_access: {access}\n"))
