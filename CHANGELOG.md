@@ -161,6 +161,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `local_socket_addr`; custom constructors must initialize them, to `None`
   when the connection's addresses are unknown.
 
+- Existing configurations with method/path conditions on request-body filters
+  now stream nonmatching requests when no other filter requires buffering.
+  Matching requests keep complete-body inspection. Custom adapters must use
+  `FilterPipeline::request_body_mode_for`; static capabilities retain legacy
+  behavior. Configured body limits and deferred conditions remain authoritative.
+
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
   dimension, so the new off-by-default `status_code` would have needed a

@@ -199,7 +199,6 @@ fn record_streaming_writer(pipeline: &FilterPipeline, body: Option<&Bytes>, end:
         && ctx.retained_adapted_request_body.is_none()
         && !matches!(ctx.request_body_mode, BodyMode::SizeLimit { .. })
         && (body.is_some() || end)
-        && pipeline.body_capabilities().any_request_body_writer
         && pipeline.has_eligible_request_body_writer(&ctx.cached_executed_filter_indices, &ctx.cached_body_done_indices)
     {
         ctx.streaming_request_writer_ran = true;

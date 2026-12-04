@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 use praxis_core::config::MAX_RETRY_BODY_LIMIT_BYTES;
-use praxis_filter::FilterPipeline;
+use praxis_filter::{BodyMode, FilterPipeline};
 
 use super::super::super::context::PingoraRequestCtx;
 
@@ -22,10 +22,26 @@ use super::super::super::context::PingoraRequestCtx;
 
 /// Resolve the effective request-body limit for the selected-upstream phase.
 ///
-/// Delegates to [`FilterPipeline::selected_upstream_request_body_limit`] so the
-/// Pingora and filtered-subrequest paths share one definition of the limit.
-pub(super) fn selected_upstream_body_limit(pipeline: &FilterPipeline) -> usize {
-    pipeline.selected_upstream_request_body_limit()
+/// Uses the request's effective mode, retaining transfer and allocation ceilings.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "BodyMode is non-exhaustive outside the filter crate"
+)]
+pub(super) fn selected_upstream_body_limit(pipeline: &FilterPipeline, mode: BodyMode) -> usize {
+    let mode_limit = match mode {
+        BodyMode::StreamBuffer { max_bytes } => max_bytes.unwrap_or_else(|| pipeline.buffer_cap()),
+        BodyMode::SizeLimit { max_bytes } => max_bytes,
+        _ => pipeline.buffer_cap(),
+    };
+    pipeline
+        .request_body_ceiling()
+        .map_or(mode_limit, |ceiling| mode_limit.min(ceiling))
+        .min(pipeline.buffer_cap())
+}
+
+/// Compare immutable storage identity without scanning or copying payload bytes.
+pub(super) fn body_storage_changed(before: Option<&Bytes>, after: Option<&Bytes>) -> bool {
+    before.map(|body| (body.as_ptr(), body.len())) != after.map(|body| (body.as_ptr(), body.len()))
 }
 
 /// A copy of a rewritten body for retry replay, or `None` when no retry can
@@ -89,7 +105,7 @@ pub(super) fn store_canonical_request_body(ctx: &mut PingoraRequestCtx, body: By
 )]
 mod tests {
     use praxis_core::config::{DEFAULT_MAX_BUFFER_BYTES, FailureMode};
-    use praxis_filter::{BodyMode, FilterRegistry};
+    use praxis_filter::FilterRegistry;
 
     use super::*;
 
@@ -157,13 +173,16 @@ mod tests {
     #[test]
     fn selected_upstream_body_limit_uses_stream_buffer_max() {
         let pipeline = stream_buffer_pipeline(4096);
-        assert_eq!(selected_upstream_body_limit(&pipeline), 4096);
+        assert_eq!(
+            selected_upstream_body_limit(&pipeline, pipeline.body_capabilities().request_body_mode),
+            4096
+        );
     }
 
     #[test]
     fn selected_upstream_body_limit_falls_back_to_absolute_max() {
         assert_eq!(
-            selected_upstream_body_limit(&empty_pipeline()),
+            selected_upstream_body_limit(&empty_pipeline(), BodyMode::Stream),
             DEFAULT_MAX_BUFFER_BYTES
         );
     }
@@ -175,22 +194,21 @@ mod tests {
             .apply_body_limits(Some(1024), None, false)
             .expect("applying a tighter request-body ceiling should succeed");
         assert_eq!(
-            selected_upstream_body_limit(&pipeline),
+            selected_upstream_body_limit(&pipeline, pipeline.body_capabilities().request_body_mode),
             1024,
             "the listener ceiling (1024) must override the filter's StreamBuffer max (4096)"
         );
     }
 
     #[test]
-    fn selected_upstream_body_limit_delegates_to_pipeline_method() {
-        let pipeline = empty_pipeline();
+    fn selected_upstream_body_limit_uses_the_request_mode_instead_of_static_inventory() {
+        let pipeline = stream_buffer_pipeline(128);
         assert_eq!(
-            selected_upstream_body_limit(&pipeline),
-            pipeline.selected_upstream_request_body_limit(),
-            "the Pingora free fn must delegate to the shared FilterPipeline method"
+            selected_upstream_body_limit(&pipeline, BodyMode::SizeLimit { max_bytes: 512 }),
+            512
         );
+        assert_eq!(pipeline.selected_upstream_request_body_limit(), 128);
     }
-
     #[test]
     fn store_adapted_request_body_stores_frozen_chunk_and_retained_copy() {
         let mut ctx = make_ctx();
@@ -395,9 +413,9 @@ mod tests {
         let pipeline = empty_pipeline();
 
         assert_eq!(
-            selected_upstream_body_limit(&pipeline),
+            selected_upstream_body_limit(&pipeline, pipeline.body_capabilities().request_body_mode),
             pipeline.selected_upstream_request_body_limit(),
-            "wrapper must delegate to pipeline method"
+            "static inventory callers retain the same limit"
         );
     }
 

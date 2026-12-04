@@ -71,7 +71,9 @@ pub struct BodyCapabilities {
     /// Whether any filter rewrites upstream response trailers.
     pub needs_response_trailers: bool,
 
-    /// Resolved request body mode (`StreamBuffer` if any filter requires it).
+    /// Conservative build-time request mode, including conditionally inactive filters.
+    /// HTTP adapters must call [`crate::FilterPipeline::request_body_mode_for`]
+    /// before reading a particular request body.
     pub request_body_mode: BodyMode,
 
     /// Resolved response body mode (`StreamBuffer` if any filter requires it).

@@ -1958,6 +1958,7 @@ pub(crate) mod tests {
         let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
         let continuation = super::super::continuation::FilteredSubrequestContinuation {
             pipeline,
+            request_body_mode: crate::BodyMode::Stream,
             request_snapshot: crate::Request {
                 headers: HeaderMap::new(),
                 method: http::Method::GET,
@@ -2047,6 +2048,7 @@ pub(crate) mod tests {
         let step_deadline = Instant::now() + Duration::from_millis(150);
         let continuation = super::super::continuation::FilteredSubrequestContinuation {
             pipeline,
+            request_body_mode: crate::BodyMode::Stream,
             request_snapshot: crate::Request {
                 headers: HeaderMap::new(),
                 method: http::Method::GET,
