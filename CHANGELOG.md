@@ -176,6 +176,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `local_socket_addr`; custom constructors must initialize them, to `None`
   when the connection's addresses are unknown.
 
+- **Breaking:** with PPE 0.8.0, a `policy` filter config fails to load
+  when an assertion targets `Authorization`, `Proxy-Authorization`, `Cookie`
+  or `Set-Cookie` without `allow_credential_target: true` on that assertion,
+  or when a JWT issuer has an empty HMAC secret (#1409). Add the field to
+  assertions that set credentials on purpose, and give each HMAC issuer a
+  non-empty secret.
+
 - Existing configurations with method/path conditions on request-body filters
   now stream nonmatching requests when no other filter requires buffering.
   Matching requests keep complete-body inspection. Custom adapters must use
@@ -200,6 +207,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Update the policy engine from PPE 0.6.0 to 0.7.0, including Limitador
   0.14.1. This removes `heapless` and its nine temporary RustSec advisory
   exceptions from the audit and deny configurations.
+
+- Update the policy engine from PPE 0.7.0 to 0.8.0 (#1409). With
+  `policy-builtins`, a policy can authenticate opaque tokens through OAuth
+  introspection or a Kubernetes TokenReview, discover JWT keys through OIDC
+  Discovery, check token revocation under `revocation:`, authorize through a
+  Kubernetes SubjectAccessReview, and fetch facts with `metadata/http`.
+  The filter does not support `identity/basic` or `ratelimit.llm_input`; see
+  `docs/filters/http/security/policy.md`.
 
 - The `policy` filter admits at the request head: it runs
   `ratelimit.pre_identity` and the baseline identity check before any filter

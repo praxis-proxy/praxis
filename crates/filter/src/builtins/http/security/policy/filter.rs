@@ -300,8 +300,9 @@ pub(super) enum ResponseCustomState {
 ///
 /// It provides:
 ///
-/// - **Identity and authorization:** independently validated user, agent and workload identities through JWTs or API
-///   keys; attribute-based rules and embedded Cedar, CEL and OPA/Rego decisions.
+/// - **Identity and authorization:** independently validated user, agent and workload identities through JWTs, API
+///   keys, OAuth token introspection or Kubernetes `TokenReview`, with optional revocation checks; attribute-based
+///   rules, embedded Cedar, CEL and OPA/Rego decisions, and Kubernetes `SubjectAccessReview`.
 ///
 /// - **Identity delegation:** act on behalf of a user or as an application or workload, select the delegation subject
 ///   and actor, and obtain upstream credentials scoped to the target audience and permissions through OAuth token
@@ -332,14 +333,39 @@ pub(super) enum ResponseCustomState {
 /// selects `policy-builtins`, which registers every Policy builtin plugin
 /// kind, including `ratelimit/limitador`. A narrower build names `policy-engine` or individual `policy-*` builtins plus
 /// one crypto backend; a policy naming a plugin kind the build did not compile in
-/// fails to load. `--no-default-features` leaves the filter out.
+/// fails to load. `identity/basic`, `identity/kubernetes-token-review`,
+/// `oauth/introspection`, `metadata/http` and the `kubernetes-sar` PDP have no
+/// `policy-*` feature of their own and come only with `policy-builtins`.
+/// `--no-default-features` leaves the filter out.
 ///
 /// Authentication uses `identity/jwt` for verified JWTs, including OIDC tokens
 /// and SPIFFE JWT-SVIDs, or `identity/api-key` for opaque keys resolved through
 /// a file or HTTP directory. JWT credentials can come from headers, cookies
 /// or query parameters; header credentials can require `DPoP` proofs. Multiple
 /// resolvers independently populate user, client and workload identity slots.
-/// See [Identity configuration].
+/// `identity/jwt` can discover its JWKS and algorithms from the issuer with
+/// `decoding_key: { kind: oidc_discovery }`. `oauth/introspection` authenticates
+/// opaque bearer tokens through RFC 7662 introspection, and
+/// `identity/kubernetes-token-review` through a Kubernetes `TokenReview`. See
+/// [Identity configuration].
+///
+/// `revocation:` lists `revocation.check` plugins, such as
+/// `oauth/introspection`, that confirm each resolved identity's token is
+/// still active. The engine runs them while evaluating the route, and a
+/// checker that cannot answer denies the request.
+/// `engine_settings.require_revocation: true` fails the load when a route
+/// that authenticates callers has no checker.
+///
+/// The Kubernetes `TokenReview` resolver and the `kubernetes-sar` PDP
+/// (`pdp(kubernetes-sar)` steps) call the API server through the policy
+/// engine's HTTP client. List its host, such as `kubernetes.default.svc`, in
+/// `trusted_private_endpoints`. The platform trust store must include the
+/// cluster CA, for example through `SSL_CERT_FILE`.
+///
+/// `identity/basic` is compiled in but does not fit this filter: the filter
+/// sets no client host, so the plugin's failure limit is per user and anyone
+/// who knows a user ID can lock that user out, and a denial carries
+/// `WWW-Authenticate: Bearer` rather than a Basic challenge.
 ///
 /// The JWT plugin maps verified OIDC claims into identity attributes through
 /// `claim_mapper` presets (`standard`, `keycloak`, `auth0`, `cognito`,
@@ -350,8 +376,10 @@ pub(super) enum ResponseCustomState {
 /// Header assertions project verified identity and mapped claims onto the wire.
 /// `assertions.request` sets upstream headers; `assertions.response` controls
 /// headers sent to the client. Incoming values for asserted names are removed
-/// before injection, even when the source is absent. `strip:` removes additional header names or
-/// prefix patterns. Response contracts must be declared at `global`,
+/// before injection, even when the source is absent. An entry targeting
+/// `Authorization`, `Proxy-Authorization`, `Cookie` or `Set-Cookie` needs
+/// `allow_credential_target: true`, or the policy fails to load. `strip:`
+/// removes additional header names or prefix patterns. Response contracts must be declared at `global`,
 /// `global.defaults.http` or an `http:` route; other placements fail to load.
 /// See [Header assertions].
 ///
@@ -467,7 +495,13 @@ pub(super) enum ResponseCustomState {
 /// JSON-RPC error carrying the request `id`, under the same status. Counters
 /// belong to each limiter instance: they are not shared between replicas and
 /// reset when the configuration reloads. Each IPv6 /64 is one address key,
-/// so pair a per-address limit with a coarser one.
+/// so pair a per-address limit with a coarser one. The filter does not
+/// dispatch `ratelimit.llm_input`, so a limiter on that hook never counts.
+///
+/// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
+/// endpoint whose scheme, host and port are fixed at load, through the policy
+/// engine's HTTP client. Rules and assertions read the response as
+/// `metadata.<name>`. See [Fetched metadata].
 ///
 /// Policy can read a credential from a query parameter
 /// (`credential: { kind: query_param, name: ... }`, with the `read_query`
@@ -488,9 +522,11 @@ pub(super) enum ResponseCustomState {
 /// a host kind replaces a bundled one of the same name. A `secrets:` block
 /// naming any other provider kind fails to load. A `file` provider with
 /// `base_dir` opens each reference beneath that directory and refuses a
-/// symlink that leaves it; relative links inside it, as in a Kubernetes
-/// secret volume, are followed. Without `base_dir`, a reference is any path
-/// the proxy can read, so always set `base_dir`. Vault calls go through the
+/// symlink that leaves it, and any absolute symlink; relative links inside
+/// it, as in a Kubernetes secret volume, are followed. Without `base_dir`, a reference is any path
+/// the proxy can read, so always set `base_dir`. These guarantees belong to
+/// the bundled `file` provider: a host factory registered as `file` replaces
+/// it and decides for itself what `base_dir` means. Vault calls go through the
 /// policy engine's HTTP client, so a Vault at a private address needs
 /// `trusted_private_endpoints`. Secret values are read when the filter
 /// is built, so a changed value takes effect on the next restart. A policy
@@ -628,6 +664,7 @@ pub(super) enum ResponseCustomState {
 /// [Identity configuration]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/identity.md
 /// [OIDC claim mapping]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#reading-claims-the-way-your-idp-writes-them
 /// [Header assertions]: https://github.com/praxis-proxy/policy/blob/main/docs/content/reference/assertions.md
+/// [Fetched metadata]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/metadata.md
 /// [Vault delegation recipes]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential
 /// [Structured request input]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/pdp.md#structured-request-input
 /// [normalized LLM input example]: https://github.com/praxis-proxy/praxis/blob/main/examples/configs/security/policy-llm-input.yaml
