@@ -35,7 +35,9 @@ pub(in crate::http) fn execute(
     let produced = pipeline.execute_http_response_trailers(&mut filter_ctx, trailers);
 
     // Write back the durable channels, as every other phase does, so a
-    // filter's metadata survives into the logging phase.
+    // filter's metadata and the routed cluster survive into the logging
+    // phase, where a complete gRPC call's deferred access record is built.
+    let cluster = filter_ctx.cluster.take();
     let extensions = std::mem::take(&mut filter_ctx.extensions);
     let metadata = std::mem::take(&mut filter_ctx.filter_metadata);
     let structured = std::mem::take(&mut filter_ctx.structured_metadata);
@@ -44,6 +46,7 @@ pub(in crate::http) fn execute(
     let executed = std::mem::take(&mut filter_ctx.executed_filter_indices);
     let body_done = std::mem::take(&mut filter_ctx.body_done_indices);
     drop(filter_ctx);
+    ctx.cluster = cluster;
     ctx.extensions = extensions;
     ctx.filter_metadata = metadata;
     ctx.structured_metadata = structured;
@@ -383,6 +386,28 @@ mod tests {
         assert!(
             ctx.structured_metadata.contains_key("namespace"),
             "structured_metadata should survive writeback"
+        );
+    }
+
+    #[test]
+    fn execute_writes_back_cluster() {
+        let pipeline = make_test_pipeline();
+        let mut ctx = make_test_context();
+        ctx.request_snapshot = Some(make_request_snapshot());
+        ctx.cluster = Some(Arc::from("backend"));
+
+        let mut trailers = http::HeaderMap::new();
+        let result = execute(&pipeline, &mut trailers, &mut ctx);
+
+        assert!(matches!(
+            result.expect("cluster writeback should not fail"),
+            TrailerOutcome::Forward(None)
+        ));
+        let logged = ctx.filter_context_for(&pipeline, None).expect("snapshot is present");
+        assert_eq!(
+            logged.cluster_name(),
+            Some("backend"),
+            "the logging phase must still see the routed cluster after the trailer hook"
         );
     }
 
