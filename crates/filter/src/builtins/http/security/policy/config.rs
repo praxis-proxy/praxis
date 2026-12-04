@@ -59,7 +59,8 @@ pub(crate) struct PolicyFilterConfig {
     /// during init; a reachable-but-unresponsive identity provider
     /// would otherwise hang startup or hot-reload indefinitely. On
     /// expiry, filter construction returns an error and the server
-    /// fails fast.
+    /// fails fast. Declared `secrets:` are read during init too, so an
+    /// unreachable Vault also fails construction.
     ///
     /// 30s is generous for legitimate cold-cache JWKS fetches over the
     /// public internet, while short enough that misbehavior is noticed

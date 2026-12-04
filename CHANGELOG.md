@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- The `policy` filter registers Policy's Vault secret provider, so a
+  `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
+  `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
+  and its private-address rules.
+
 - Embedders can add `secrets:` provider kinds to the `policy` filter with
   `register_secret_provider_factory` (#1409). A host kind replaces a bundled
   one of the same name, and registrations persist across config reloads.
