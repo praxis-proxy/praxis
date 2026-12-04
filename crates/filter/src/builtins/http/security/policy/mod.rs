@@ -305,6 +305,7 @@ mod request_facts;
 mod request_headers;
 mod request_state;
 mod response_rules;
+mod secret_providers;
 mod transport;
 
 pub use context::{PolicyResponseContext, PolicyResponseOutput};

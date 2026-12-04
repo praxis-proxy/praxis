@@ -31,7 +31,6 @@ use ppe::praxis_policy_core::{
     http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
     identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
     ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
-    secrets::backends::EnvSecretProviderFactory,
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 
@@ -61,6 +60,7 @@ use super::{
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
     response_rules::{ensure_supported_entity_results, metadata_only_policy},
+    secret_providers::secret_provider_registry,
     transport::PolicyHttpTransport,
 };
 use crate::{
@@ -623,14 +623,7 @@ impl PolicyFilter {
             );
         }
 
-        // `env` only. PPE's `file` provider confirms `base_dir` containment by
-        // resolving the path again after opening it, so a writer inside
-        // `base_dir` who swaps a symlink between the two can have a file
-        // outside it accepted. A document whose `secrets:` block names any
-        // other provider kind fails at `initialize()`, naming `env`.
-        let mut secret_providers = ppe::SecretProviderRegistry::new();
-        secret_providers.register(Box::new(EnvSecretProviderFactory));
-
+        let secret_providers = secret_provider_registry();
 
         // Host-supplied factories, for `kind:` values the engine does not
         // bundle. After the builtins on purpose: the factory registry is
@@ -879,9 +872,7 @@ impl PolicyFilter {
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
-        let mut secret_providers = ppe::SecretProviderRegistry::new();
-        secret_providers.register(Box::new(EnvSecretProviderFactory));
-        if !manager.set_secret_providers(secret_providers) {
+        if !manager.set_secret_providers(secret_provider_registry()) {
             tracing::warn!(
                 target: "policy.filter",
                 "policy: secret providers were already registered on a fresh engine"
