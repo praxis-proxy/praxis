@@ -131,6 +131,8 @@ mod policy_query_credential;
 mod policy_rate_limit;
 #[cfg(feature = "policy-builtins")]
 mod policy_request_context;
+#[cfg(feature = "policy-builtins")]
+mod policy_secret_refresh;
 mod priority_lb;
 mod process_logging;
 mod protocol_examples;
