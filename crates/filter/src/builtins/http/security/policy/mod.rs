@@ -177,8 +177,8 @@
 //! See [Vault delegation recipes].
 //!
 //! Vault delegation is separate from the `secrets:` registry, for which
-//! the filter registers the `env` provider, `vault` when Policy's Vault
-//! backend is compiled in, and the kinds a host adds with
+//! the filter registers the `env` and `file` providers, `vault` when Policy's
+//! Vault backend is compiled in, and the kinds a host adds with
 //! [`register_secret_provider_factory`].
 //!
 //! # Header assertions

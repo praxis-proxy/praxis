@@ -9,8 +9,6 @@
 
 use std::sync::Arc;
 
-use ppe::praxis_policy_core::secrets::backends::EnvSecretProviderFactory;
-
 use super::{
     host_secret_providers::{PolicySecretProviderFactoryFn, host_secret_provider_factories},
     transport::PolicyHttpTransport,
@@ -19,14 +17,14 @@ use crate::FilterError;
 
 /// The secret provider registry installed on every engine the filter builds.
 ///
-/// Holds `env`, `vault` when Policy's Vault backend is compiled in, then every
-/// host registration in `host`, so a host kind replaces a bundled one. `vault`
+/// Holds `env` and `file`, `vault` when Policy's Vault backend is compiled in,
+/// then every host registration in `host`, so a host kind replaces a bundled
+/// one.
+/// `file` opens a reference beneath its `base_dir` in one step, so a symlink
+/// leaving `base_dir` is refused even if it is swapped in mid-read. `vault`
 /// calls go through `transport`, the engine's own, so they follow the filter's
-/// destination policy. PPE's `file` provider stays unregistered: it confirms
-/// `base_dir` containment by resolving the path again after opening it, so a
-/// writer inside `base_dir` who swaps a symlink between the two can have a
-/// file outside it accepted. A `secrets:` block naming an unregistered kind
-/// fails to load, naming the registered kinds.
+/// destination policy. A `secrets:` block naming an unregistered kind fails
+/// to load, naming the registered kinds.
 ///
 /// # Errors
 ///
@@ -39,8 +37,7 @@ pub(super) fn secret_provider_registry(
     transport: &Arc<PolicyHttpTransport>,
     host: &[(String, PolicySecretProviderFactoryFn)],
 ) -> Result<ppe::SecretProviderRegistry, FilterError> {
-    let mut registry = ppe::SecretProviderRegistry::new();
-    registry.register(Box::new(EnvSecretProviderFactory));
+    let mut registry = ppe::SecretProviderRegistry::with_builtin_backends();
     #[cfg(any(feature = "policy-builtins", feature = "policy-secrets-vault"))]
     ppe::register_vault_secret_provider(&mut registry, Arc::<PolicyHttpTransport>::clone(transport));
     for factory in host_secret_provider_factories(host)? {

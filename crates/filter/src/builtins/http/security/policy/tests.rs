@@ -4811,29 +4811,46 @@ async fn an_asserted_secret_stays_redacted_on_the_response_half() {
     );
 }
 
-/// PPE's `file` provider checks `base_dir` containment by re-resolving the
-/// path after opening it, which a symlink swap can defeat, so it stays
-/// unregistered.
+/// A `kind: file` provider body confined to `base_dir`, for
+/// [`write_secret_assertion_config`].
+fn file_provider(base_dir: &std::path::Path) -> String {
+    format!("file, base_dir: {:?}", base_dir.to_str().expect("utf8 path"))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_backed_secret_is_refused_at_load() {
-    let (_dir, path) = write_secret_assertion_config("file", "upstream.key");
-    let registry = FilterRegistry::with_builtins().with_validation_only(true);
-    let offline = registry
-        .build_policy(&policy_filter_config(&path))
-        .err()
-        .expect("validation must reject file providers");
-    let err = PolicyFilter::new(filter_config(path), None)
-        .err()
-        .expect("a `file` provider must not load");
-    assert!(
-        offline.to_string().contains("not registered"),
-        "expected the 'not registered' diagnostic"
+async fn a_file_backed_secret_loads_and_resolves() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    std::fs::write(secrets.path().join("upstream.key"), "file-secret\n").expect("write secret");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(secrets.path()), "upstream.key");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("file-secret"),
+        "the file's bytes, less the trailing newline, are asserted"
     );
-    let msg = err.to_string();
-    assert!(
-        msg.contains("`file`") && msg.contains("not registered"),
-        "the error must name the unregistered kind"
-    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_secret_symlinked_outside_base_dir_is_refused() {
+    let root = TempDir::new().expect("create tempdir");
+    let base = root.path().join("secrets");
+    std::fs::create_dir(&base).expect("create base_dir");
+    std::fs::write(root.path().join("outside.key"), "outside").expect("write outside file");
+    std::os::unix::fs::symlink("../outside.key", base.join("upstream.key")).expect("symlink");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(&base), "upstream.key");
+
+    let message = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a secret leaving `base_dir` must not load")
+        .to_string();
+    assert!(message.contains("base_dir"), "the error names the containment");
+    assert!(!message.contains("outside"), "the error must not echo the file");
 }
 
 /// A `kind: vault` provider body for [`write_secret_assertion_config`], which
@@ -4876,7 +4893,8 @@ fn a_vault_secret_provider_without_auth_is_refused_by_the_vault_backend() {
 use std::sync::atomic::AtomicBool;
 
 use ppe::praxis_policy_core::secrets::{
-    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, backends::EnvSecretProviderFactory,
+    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, SecretsHealth,
+    backends::EnvSecretProviderFactory,
 };
 
 use super::register_secret_provider_factory;
@@ -5002,6 +5020,87 @@ impl SecretProvider for MarkerEnvProvider {
     }
 }
 
+/// Reads served by [`CountingSecretProvider`].
+static RESPONSE_ENGINE_SECRET_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// A secret provider that counts its reads and returns the reference.
+struct CountingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for CountingSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        RESPONSE_ENGINE_SECRET_READS.fetch_add(1, Ordering::SeqCst);
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`CountingSecretProvider`] for the response-engine test kind.
+struct CountingSecretProviderFactory;
+
+impl SecretProviderFactory for CountingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-response-engine-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(CountingSecretProvider))
+    }
+}
+
+/// Prepend a `secrets:` block to the policy at `path`.
+fn declare_secrets(path: &str, block: &str) {
+    let yaml = std::fs::read_to_string(path).expect("read policy");
+    std::fs::write(path, format!("{block}{yaml}")).expect("write policy");
+}
+
+/// Write an inference policy with a response-context engine and secrets
+/// from a counting host provider and a `file` provider under `base_dir`.
+fn write_response_context_secrets_config(base_dir: &std::path::Path) -> (TempDir, String) {
+    register_secret_provider_factory(
+        "test-host-response-engine-secrets",
+        Arc::new(|| Box::new(CountingSecretProviderFactory)),
+    );
+    std::fs::write(base_dir.join("upstream.key"), "file-secret").expect("write secret");
+    let (dir, path) = write_llm_response_context_config(false);
+    let file = file_provider(base_dir);
+    declare_secrets(
+        &path,
+        &format!(
+            "secrets:
+  providers:
+    host: {{ kind: test-host-response-engine-secrets }}
+    local: {{ kind: {file} }}
+  values:
+    host_key: {{ provider: host, ref: host-value }}
+    file_key: {{ provider: local, ref: upstream.key }}
+"
+        ),
+    );
+    (dir, path)
+}
+
+#[test]
+fn declared_secrets_resolve_on_the_response_context_engine() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let (_dir, path) = write_response_context_secrets_config(secrets.path());
+    let filter = build_read_write_filter(path);
+
+    let engine = filter
+        .response_context_engine()
+        .expect("an inference post hook builds a response-context engine");
+    for provider in ["host", "local"] {
+        assert!(
+            matches!(engine.secrets_health(provider), SecretsHealth::Resolved(_)),
+            "the response-context engine resolves `{provider}`"
+        );
+    }
+    assert_eq!(
+        RESPONSE_ENGINE_SECRET_READS.load(Ordering::SeqCst),
+        2,
+        "each engine reads the host secret itself"
+    );
+}
+
 #[test]
 fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
     let owner = std::thread::current().id();
@@ -5023,11 +5122,37 @@ fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
         }),
     );
     let (_dir, path) = write_llm_response_context_config(false);
-    let _filter = build_read_write_filter(path);
+    let filter = build_read_write_filter(path);
 
+    assert!(
+        filter.response_context_engine().is_some(),
+        "an inference post hook builds a second engine"
+    );
     assert!(
         !MID_BUILD_KIND_BUILT.load(Ordering::SeqCst),
         "every engine installs the registrations the FIPS check counted, not later ones"
+    );
+}
+
+#[test]
+fn a_vault_secret_loads_with_a_response_context_engine_in_validation() {
+    let (_dir, path) = write_llm_response_context_config(false);
+    declare_secrets(
+        &path,
+        &format!(
+            r#"secrets:
+  providers:
+    vault: {{ kind: {VAULT_PROVIDER} }}
+  values:
+    vault_key: {{ provider: vault, ref: "secret/app#api_key" }}
+"#
+        ),
+    );
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    assert!(
+        registry.build_policy(&policy_filter_config(&path)).is_ok(),
+        "a `vault` provider must load beside a response-context engine"
     );
 }
 

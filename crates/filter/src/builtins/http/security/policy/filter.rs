@@ -290,14 +290,22 @@ pub(super) enum ResponseCustomState {
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
 ///
 /// Vault delegation is separate from the policy's `secrets:` registry.
-/// The filter registers the `env` secret provider, `vault` (Vault KV v2) in
-/// builds with `policy-builtins` or `policy-secrets-vault`, and every kind
-/// the embedding host adds with `register_secret_provider_factory`; a host
-/// kind replaces a bundled one of the same name. A `secrets:` block naming
-/// any other provider kind, including `file`, fails to load. Vault calls go
-/// through the policy engine's HTTP client, so a Vault at a private address
-/// needs `trusted_private_endpoints`. Secret values are read when the filter
-/// is built, so a changed value takes effect on the next restart.
+/// The filter registers the `env` and `file` secret providers, `vault` (Vault
+/// KV v2) in builds with `policy-builtins` or `policy-secrets-vault`, and
+/// every kind the embedding host adds with `register_secret_provider_factory`;
+/// a host kind replaces a bundled one of the same name. A `secrets:` block
+/// naming any other provider kind fails to load. A `file` provider with
+/// `base_dir` opens each reference beneath that directory and refuses a
+/// symlink that leaves it; relative links inside it, as in a Kubernetes
+/// secret volume, are followed. Without `base_dir`, a reference is any path
+/// the proxy can read, so always set `base_dir`. Vault calls go through the
+/// policy engine's HTTP client, so a Vault at a private address needs
+/// `trusted_private_endpoints`. Secret values are read when the filter
+/// is built, so a changed value takes effect on the next restart. A policy
+/// with an inference post hook builds a second engine for the response,
+/// which reads every declared secret again under its own `init_timeout_secs`:
+/// each build or reload logs in to Vault twice, and either read failing
+/// fails construction.
 ///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
@@ -917,6 +925,12 @@ impl PolicyFilter {
     #[cfg(all(test, feature = "policy-builtins"))]
     pub(super) fn engine_is_initialized(&self) -> bool {
         self.mgr.is_initialized()
+    }
+
+    /// Test accessor for the engine the response half dispatches to, if any.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn response_context_engine(&self) -> Option<&PolicyEngine> {
+        self.response_context_mgr.as_deref()
     }
 
     /// Test accessor for the transport installed on the engine.
