@@ -4836,6 +4836,39 @@ async fn a_file_backed_secret_is_refused_at_load() {
     );
 }
 
+/// A `kind: vault` provider body for [`write_secret_assertion_config`], which
+/// splices it after `kind:` in a flow mapping.
+const VAULT_PROVIDER: &str =
+    r#"vault, address: "https://vault.example.test:8200", auth: { method: kubernetes, role: praxis }"#;
+
+#[test]
+fn a_vault_secret_provider_loads_in_validation() {
+    let (_dir, path) = write_secret_assertion_config(VAULT_PROVIDER, r#""secret/app#api_key""#);
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    assert!(
+        registry.build_policy(&policy_filter_config(&path)).is_ok(),
+        "a `vault` provider must load without contacting Vault"
+    );
+}
+
+#[test]
+fn a_vault_secret_provider_without_auth_is_refused_by_the_vault_backend() {
+    let provider = r#"vault, address: "https://vault.example.test:8200""#;
+    let (_dir, path) = write_secret_assertion_config(provider, r#""secret/app#api_key""#);
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    let message = registry
+        .build_policy(&policy_filter_config(&path))
+        .err()
+        .expect("a `vault` provider without `auth` must not load")
+        .to_string();
+    assert!(
+        message.contains("auth") && !message.contains("not registered"),
+        "the Vault backend, not a missing registration, rejects it"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Host-supplied secret providers
 // -----------------------------------------------------------------------------

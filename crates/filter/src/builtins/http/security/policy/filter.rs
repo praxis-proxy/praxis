@@ -290,12 +290,14 @@ pub(super) enum ResponseCustomState {
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
 ///
 /// Vault delegation is separate from the policy's `secrets:` registry.
-/// The filter registers the `env` secret provider and every kind the
-/// embedding host adds with `register_secret_provider_factory`; a host kind
-/// replaces a bundled one of the same name. A `secrets:` block naming any
-/// other provider kind, including `file`, fails to load. Secret values are
-/// read when the filter is built, so a changed value takes effect on the next
-/// restart.
+/// The filter registers the `env` secret provider, `vault` (Vault KV v2) in
+/// builds with `policy-builtins` or `policy-secrets-vault`, and every kind
+/// the embedding host adds with `register_secret_provider_factory`; a host
+/// kind replaces a bundled one of the same name. A `secrets:` block naming
+/// any other provider kind, including `file`, fails to load. Vault calls go
+/// through the policy engine's HTTP client, so a Vault at a private address
+/// needs `trusted_private_endpoints`. Secret values are read when the filter
+/// is built, so a changed value takes effect on the next restart.
 ///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
@@ -544,8 +546,8 @@ impl PolicyFilter {
     /// # Errors
     ///
     /// Returns [`FilterError`] if the referenced YAML cannot be read,
-    /// the policy document fails to parse, or plugin initialization
-    /// fails (e.g., a JWKS endpoint is unreachable).
+    /// the policy document fails to parse, or initialization fails (e.g., a
+    /// JWKS endpoint or a Vault holding declared secrets is unreachable).
     ///
     /// [`FilterError`]: FilterError
     pub(crate) fn new(
@@ -629,7 +631,7 @@ impl PolicyFilter {
             );
         }
 
-        let secret_providers = secret_provider_registry(&host.secret_providers)?;
+        let secret_providers = secret_provider_registry(&transport, &host.secret_providers)?;
 
         // Host-supplied factories, for `kind:` values the engine does not
         // bundle. After the builtins on purpose: the factory registry is
@@ -836,7 +838,8 @@ impl PolicyFilter {
                     Ok(Err(e)) => Err(engine_error("PolicyEngine::initialize", &config_path, &e)),
                     Err(_) => Err(format!(
                         "policy: PolicyEngine::initialize timed out after {}s \
-                         (init_timeout_secs); likely a JWKS / OAuth endpoint is unreachable",
+                         (init_timeout_secs); an identity, secret or other init endpoint is likely \
+                         unreachable",
                         init_timeout.as_secs(),
                     )
                     .into()),
@@ -871,7 +874,7 @@ impl PolicyFilter {
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
-        if !manager.set_secret_providers(secret_provider_registry(&host.secret_providers)?) {
+        if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
             tracing::warn!(
                 target: "policy.filter",
                 "policy: secret providers were already registered on a fresh engine"
