@@ -195,6 +195,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   0.14.1. This removes `heapless` and its nine temporary RustSec advisory
   exceptions from the audit and deny configurations.
 
+- Update the policy engine from PPE 0.7.0 to 0.8.0 (#1409). With
+  `policy-builtins`, a policy can authenticate opaque tokens through OAuth
+  introspection or a Kubernetes TokenReview, discover JWT keys through OIDC
+  Discovery, check token revocation under `revocation:`, authorize through a
+  Kubernetes SubjectAccessReview, and fetch facts with `metadata/http`. A
+  policy now fails to load when an assertion targets `Authorization`,
+  `Proxy-Authorization`, `Cookie` or `Set-Cookie` without
+  `allow_credential_target: true`, or a JWT issuer has an empty HMAC secret.
+  The filter does not support `identity/basic` or `ratelimit.llm_input`; see
+  `docs/filters/http/security/policy.md`.
+
 - The `policy` filter admits at the request head: it runs
   `ratelimit.pre_identity` and the baseline identity check before any filter
   reads the body, even one listed before it, so over-limit and
