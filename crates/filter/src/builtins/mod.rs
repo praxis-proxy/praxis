@@ -29,7 +29,7 @@ pub use http::{
 pub use http::{BandwidthLimitFilter, BandwidthMode};
 #[cfg(feature = "policy-engine")]
 pub use http::{
-    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, fips_crypto_blocker,
-    register_policy_plugin_factory,
+    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, PolicySecretProviderFactoryFn,
+    fips_crypto_blocker, register_policy_plugin_factory, register_secret_provider_factory,
 };
 pub use tcp::{SniRouterFilter, TcpAccessLogFilter, TcpLoadBalancerFilter};

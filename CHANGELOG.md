@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Embedders can add `secrets:` provider kinds to the `policy` filter with
+  `register_secret_provider_factory` (#1409). A host kind replaces a bundled
+  one of the same name, and registrations persist across config reloads.
+  A registered host kind blocks FIPS mode, as host plugin factories do.
+
 - HTTP filters can read the downstream connection's client port and local
   address from `HttpFilterContext::client_socket_addr` and
   `local_socket_addr`, including in outbound chains and on `CONNECT`.

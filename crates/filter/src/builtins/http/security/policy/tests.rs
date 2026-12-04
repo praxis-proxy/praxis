@@ -4188,7 +4188,7 @@ fn a_factory_may_register_another_kind_while_factories_are_built() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let kinds: Vec<String> = super::host_plugins::host_plugin_factories()
+        let kinds: Vec<String> = super::host_plugins::host_plugin_factories(&super::host_plugins::host_plugin_makers())
             .into_iter()
             .map(|(kind, _)| kind)
             .collect();
@@ -4834,6 +4834,177 @@ async fn a_file_backed_secret_is_refused_at_load() {
         msg.contains("`file`") && msg.contains("not registered"),
         "the error must name the unregistered kind"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Host-supplied secret providers
+// -----------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+
+use ppe::praxis_policy_core::secrets::{
+    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, backends::EnvSecretProviderFactory,
+};
+
+use super::register_secret_provider_factory;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_registered_secret_provider_kind_resolves_secrets() {
+    let kind = "test-host-echo-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "echoed-value");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("echoed-value"),
+        "the host provider resolves the asserted secret"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_registered_secret_provider_replaces_env() {
+    register_secret_provider_factory("env", Arc::new(|| Box::new(MarkerEnvFactory)));
+    let (_dir, path) = write_secret_assertion_config("env", ENV_REPLACEMENT_MARKER_REF);
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert!(
+        asserted_api_key(&ctx).as_deref() == Some(ENV_REPLACEMENT_MARKER_VALUE),
+        "only the host `env` provider resolves this test's marker reference"
+    );
+}
+
+#[test]
+fn host_secret_providers_survive_a_rebuild() {
+    let kind = "test-host-reload-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "stable");
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    for build in ["startup", "reload"] {
+        assert!(
+            registry.build_policy(&policy_filter_config(&path)).is_ok(),
+            "the {build} validation must accept the host kind"
+        );
+        assert!(
+            PolicyFilter::new(filter_config(path.clone()), None).is_ok(),
+            "the {build} build must accept the host kind"
+        );
+    }
+}
+
+/// Set once the build thread of the mid-build registration test has built
+/// the kind it registered after its snapshot.
+static MID_BUILD_KIND_BUILT: AtomicBool = AtomicBool::new(false);
+
+/// A reference only [`MarkerEnvFactory`] resolves. The bundled `env`
+/// provider fails on it, since no such variable is set, so a resolved value
+/// shows the replacement built this test's provider, whatever other tests do.
+const ENV_REPLACEMENT_MARKER_REF: &str = "PRAXIS_TEST_ENV_REPLACEMENT_MARKER_UNSET";
+
+/// The value [`MarkerEnvFactory`] returns for [`ENV_REPLACEMENT_MARKER_REF`].
+const ENV_REPLACEMENT_MARKER_VALUE: &str = "env-replacement-marker";
+
+/// A secret provider that returns the reference as the value.
+struct EchoSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for EchoSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`EchoSecretProvider`] under the kind it holds.
+struct EchoSecretProviderFactory(&'static str);
+
+impl SecretProviderFactory for EchoSecretProviderFactory {
+    fn kind(&self) -> &str {
+        self.0
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(EchoSecretProvider))
+    }
+}
+
+/// An `env` factory whose provider answers [`ENV_REPLACEMENT_MARKER_REF`]
+/// and otherwise behaves like the bundled one, so tests sharing the process
+/// still read real variables.
+struct MarkerEnvFactory;
+
+impl SecretProviderFactory for MarkerEnvFactory {
+    fn kind(&self) -> &'static str {
+        "env"
+    }
+
+    fn build(&self, config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(MarkerEnvProvider(EnvSecretProviderFactory.build(config)?)))
+    }
+}
+
+/// Built by [`MarkerEnvFactory`]: the marker, or a read through the bundled
+/// `env` provider.
+struct MarkerEnvProvider(Arc<dyn SecretProvider>);
+
+#[async_trait::async_trait]
+impl SecretProvider for MarkerEnvProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        if reference == ENV_REPLACEMENT_MARKER_REF {
+            return Ok(zeroize::Zeroizing::new(ENV_REPLACEMENT_MARKER_VALUE.to_owned()));
+        }
+        self.0.get_secret(reference).await
+    }
+
+    fn tracks_rotation(&self) -> bool {
+        self.0.tracks_rotation()
+    }
+}
+
+#[test]
+fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
+    let owner = std::thread::current().id();
+    register_secret_provider_factory(
+        "test-host-registers-mid-build",
+        Arc::new(move || {
+            if std::thread::current().id() == owner {
+                register_secret_provider_factory(
+                    "test-host-registered-mid-build",
+                    Arc::new(move || {
+                        if std::thread::current().id() == owner {
+                            MID_BUILD_KIND_BUILT.store(true, Ordering::SeqCst);
+                        }
+                        Box::new(EchoSecretProviderFactory("test-host-registered-mid-build"))
+                    }),
+                );
+            }
+            Box::new(EchoSecretProviderFactory("test-host-registers-mid-build"))
+        }),
+    );
+    let (_dir, path) = write_llm_response_context_config(false);
+    let _filter = build_read_write_filter(path);
+
+    assert!(
+        !MID_BUILD_KIND_BUILT.load(Ordering::SeqCst),
+        "every engine installs the registrations the FIPS check counted, not later ones"
+    );
+}
+
+/// The `x-api-key` value the request phase asserted, if any.
+fn asserted_api_key(ctx: &crate::HttpFilterContext<'_>) -> Option<String> {
+    ctx.request_headers_to_set
+        .iter()
+        .find(|(name, _)| name.as_str() == "x-api-key")
+        .and_then(|(_, value)| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 #[tokio::test(flavor = "multi_thread")]
