@@ -8,6 +8,17 @@ use std::collections::HashMap;
 use serde::Deserialize;
 
 // -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Shortest secret refresh period, and shortest gap between refreshes from any
+/// trigger, so a refresh cannot hammer a backend.
+pub(super) const MIN_REFRESH_SECS: u64 = 5; // 5 s
+
+/// Longest secret refresh period, in seconds.
+const MAX_REFRESH_SECS: u64 = 86_400; // 1 day
+
+// -----------------------------------------------------------------------------
 // PolicyFilterConfig
 // -----------------------------------------------------------------------------
 
@@ -152,6 +163,11 @@ pub(crate) struct PolicyFilterConfig {
     /// Inference authorization options.
     #[serde(default)]
     pub llm: LlmOptions,
+
+    /// How often values the policy document declares under `secrets:` are
+    /// re-read. Ignored when the document declares no secret values.
+    #[serde(default)]
+    pub secrets: SecretRefreshConfig,
 
     /// Maps extension field names to HTTP header names for populating
     /// host-supplied `agent.*` and `framework.*` context slots. The accepted
@@ -428,4 +444,195 @@ pub(crate) enum BodyAccessMode {
     /// the downstream client see them. Costs one JSON parse +
     /// serialize per mutated request or response.
     ReadWrite,
+}
+
+// -----------------------------------------------------------------------------
+// SecretRefreshConfig
+// -----------------------------------------------------------------------------
+
+/// When the filter re-reads the policy document's declared secret values.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SecretRefreshConfig {
+    /// Seconds between refreshes, 60 by default, 5 to 86400. `0` turns
+    /// refresh off and needs `watch_files: false`.
+    #[serde(default)]
+    pub refresh_interval_secs: RefreshInterval,
+
+    /// Also refresh soon after a change in a `file` provider's `base_dir` or
+    /// in one of its secrets' directories, which includes a Kubernetes secret
+    /// volume update. Other layouts, such as a symlink elsewhere in the path
+    /// changing, are picked up by the timer. On by default.
+    #[serde(default = "default_true")]
+    pub watch_files: bool,
+}
+
+impl SecretRefreshConfig {
+    /// Refuse watching without the timer, since a missed event would leave
+    /// a value stale until the next reload.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.watch_files && self.refresh_interval_secs.period().is_none() {
+            return Err(
+                "secrets.watch_files: true needs secrets.refresh_interval_secs above 0: watching \
+                        is a best-effort fast path and the timer is its backstop; set an interval, or \
+                        watch_files: false to turn refresh off"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for SecretRefreshConfig {
+    fn default() -> Self {
+        Self {
+            refresh_interval_secs: RefreshInterval::default(),
+            watch_files: true,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// RefreshInterval
+// -----------------------------------------------------------------------------
+
+/// A refresh period in seconds: `0` (off) or 5 to 86400.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "u64")]
+pub(crate) struct RefreshInterval(u64);
+
+impl RefreshInterval {
+    /// The timer period, or `None` when the timer is off.
+    pub(crate) fn period(self) -> Option<std::time::Duration> {
+        (self.0 > 0).then(|| std::time::Duration::from_secs(self.0))
+    }
+}
+
+impl Default for RefreshInterval {
+    fn default() -> Self {
+        Self(60) // 1 min
+    }
+}
+
+impl TryFrom<u64> for RefreshInterval {
+    type Error = String;
+
+    fn try_from(secs: u64) -> Result<Self, Self::Error> {
+        if secs == 0 || (MIN_REFRESH_SECS..=MAX_REFRESH_SECS).contains(&secs) {
+            return Ok(Self(secs));
+        }
+        Err(format!(
+            "secrets.refresh_interval_secs must be 0 (off) or between {MIN_REFRESH_SECS} and \
+             {MAX_REFRESH_SECS}, got {secs}"
+        ))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{PolicyFilterConfig, RefreshInterval, SecretRefreshConfig};
+
+    #[test]
+    fn an_absent_secrets_block_refreshes_every_minute_and_watches_files() -> Result<(), serde_yaml::Error> {
+        let cfg: PolicyFilterConfig = serde_yaml::from_str("config_path: /etc/praxis/policy.yaml")?;
+
+        assert_eq!(
+            cfg.secrets.refresh_interval_secs.period(),
+            Some(Duration::from_secs(60)),
+            "the timer defaults to 60 seconds"
+        );
+        assert!(cfg.secrets.watch_files, "file watching defaults on");
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_secrets_block_takes_the_defaults() -> Result<(), serde_yaml::Error> {
+        let cfg: SecretRefreshConfig = serde_yaml::from_str("{}")?;
+
+        assert_eq!(cfg, SecretRefreshConfig::default(), "omitted keys take their defaults");
+        Ok(())
+    }
+
+    #[test]
+    fn a_zero_interval_turns_the_timer_off() -> Result<(), serde_yaml::Error> {
+        let cfg: SecretRefreshConfig = serde_yaml::from_str("refresh_interval_secs: 0\nwatch_files: false")?;
+
+        assert_eq!(cfg.refresh_interval_secs.period(), None, "0 turns refresh off");
+        assert!(!cfg.watch_files, "watching can be turned off");
+        Ok(())
+    }
+
+    #[test]
+    fn watching_with_the_timer_off_is_refused() -> Result<(), serde_yaml::Error> {
+        let cfg: SecretRefreshConfig = serde_yaml::from_str("refresh_interval_secs: 0")?;
+        let refused = cfg.validate().err().unwrap_or_default();
+
+        assert!(
+            refused.contains("secrets.watch_files") && refused.contains("secrets.refresh_interval_secs"),
+            "the refusal names both settings"
+        );
+        assert!(
+            refused.contains("best-effort") && refused.contains("backstop"),
+            "the refusal says why the timer is needed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_off_and_watching_with_a_timer_are_accepted() -> Result<(), serde_yaml::Error> {
+        for yaml in [
+            "refresh_interval_secs: 0\nwatch_files: false",
+            "{}",
+            "refresh_interval_secs: 3600",
+        ] {
+            let cfg: SecretRefreshConfig = serde_yaml::from_str(yaml)?;
+            assert_eq!(cfg.validate(), Ok(()), "a valid refresh setting is accepted");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_interval_bounds_are_accepted() {
+        for secs in [5, 86_400] {
+            assert_eq!(
+                RefreshInterval::try_from(secs).map(RefreshInterval::period),
+                Ok(Some(Duration::from_secs(secs))),
+                "{secs} is inside the accepted range"
+            );
+        }
+    }
+
+    #[test]
+    fn intervals_outside_the_range_are_refused() {
+        for secs in [1, 4, 86_401, u64::MAX] {
+            let refused = serde_yaml::from_str::<SecretRefreshConfig>(&format!("refresh_interval_secs: {secs}"))
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+
+            assert!(
+                refused.contains("must be 0 (off) or between 5 and 86400"),
+                "{secs} must be refused with the accepted range, got: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_secrets_keys_are_refused() {
+        let refused = serde_yaml::from_str::<SecretRefreshConfig>("refresh_every: 30")
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+
+        assert!(
+            refused.contains("unknown field `refresh_every`"),
+            "a typo must fail at parse time, got: {refused}"
+        );
+    }
 }

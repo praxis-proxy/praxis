@@ -63,6 +63,7 @@ use super::{
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
     response_rules::{ensure_supported_entity_results, metadata_only_policy},
     secret_providers::secret_provider_registry,
+    secret_refresh::SecretRefresher,
     transport::PolicyHttpTransport,
 };
 use crate::{
@@ -527,12 +528,88 @@ pub(super) enum ResponseCustomState {
 /// the bundled `file` provider: a host factory registered as `file` replaces
 /// it and decides for itself what `base_dir` means. Vault calls go through the
 /// policy engine's HTTP client, so a Vault at a private address needs
-/// `trusted_private_endpoints`. Secret values are read when the filter
-/// is built, so a changed value takes effect on the next restart. A policy
-/// with an inference post hook builds a second engine for the response,
-/// which reads every declared secret again under its own `init_timeout_secs`:
-/// each build or reload logs in to Vault twice, and either read failing
-/// fails construction.
+/// `trusted_private_endpoints`. A policy with an inference post hook builds a
+/// second engine for the response, which reads every declared secret again
+/// under its own `init_timeout_secs`: each build or reload logs in to Vault
+/// twice, and either read failing fails construction.
+///
+/// Declared secret values are re-read off the request path every
+/// `secrets.refresh_interval_secs` (60 by default, 5 to 86400). `0` turns
+/// refresh off and needs `secrets.watch_files: false`: watching without the
+/// timer fails to load. With `secrets.watch_files`, the refresher watches
+/// each `file` provider's `base_dir` and each value's directory, and a change
+/// there triggers an early refresh about 500 ms later. That includes a
+/// Kubernetes secret volume update, which swaps a `..data` symlink in
+/// `base_dir`. Other layouts, such as a symlink elsewhere in the path
+/// changing, are picked up by the timer, which bounds how stale a value can
+/// get. Refreshes are at least 5 s apart whatever triggers them, so a change
+/// within 5 s of the end of the previous refresh waits for that minimum gap.
+/// Requests that start after a refresh that reads a rotated value use it on
+/// each engine whose refresh read it. An engine whose refresh fails keeps its last good
+/// value, so a later request can use the new value in one engine and the old
+/// value in another. A request is not pinned to one set of values: each assertion reads the current value,
+/// so a refresh landing between two assertions of one request can give it the
+/// old value in one and the new value in another. Rendering a request from one
+/// snapshot is tracked upstream in Praxis Policy.
+/// `env` values change only on restart. A configuration reload rebuilds the
+/// filter and reads every value again, the only way to force a refresh. A
+/// policy declaring no secret values starts no refresh.
+///
+/// A replaced credential stays in use until a refresh reads its replacement.
+/// How soon that happens depends on the refresh interval, counted from the
+/// end of the last refresh, on how long refreshes take, on the wait after a
+/// watched `file` change, about 500 ms unless the previous refresh finished
+/// less than 5 s ago, in which case it waits for that minimum gap, and, for a
+/// Kubernetes mount, on the kubelet's propagation delay. A failed read, such
+/// as of a removed or unreadable value, keeps the last good value until a
+/// later read succeeds or the filter is rebuilt. Replacing a value changes
+/// what Praxis sends once a refresh reads it, but does not revoke the old
+/// credential. Before revoking it at its issuer or upstream, confirm the
+/// replacement is in use with something that identifies it, such as the
+/// credential identifier the upstream reports or a controlled request. The
+/// metrics below confirm a successful reread, not which value was read: a
+/// Kubernetes update may not have reached the mount yet. They also cover
+/// only filters that refresh: a listener using the same policy with refresh
+/// turned off keeps the old value until it is rebuilt.
+///
+/// Each engine re-reads its values one provider at a time, so a provider that
+/// hangs, such as an unreachable Vault, holds back the providers after it until
+/// the engine's refresh times out at twice the policy's `plugin_timeout` (at
+/// least 1 s). A provider the refresh did not read in time counts as failed.
+/// The timeout bounds only a read that yields: a `file` read blocked in the
+/// operating system, as on a stalled mount, cannot be interrupted, so that
+/// refresh never publishes and the providers after it do not report `0`. The
+/// metrics then stop changing, and the ageing last success below may be the
+/// only signal, so alarm on its age. This includes a first refresh, which
+/// holds the last success at the time the filter was built. A filter whose
+/// refresh thread fails to start builds without background refresh, logs an
+/// error, and reports `praxis_policy_secrets_healthy` as `0` with its last
+/// success held at the positive time it was built, so only the age alarm
+/// fires.
+///
+/// A refresh never waits for a `subrequest_max_connections` slot. With every
+/// slot busy, a Vault read fails at once, counts as a failed read, keeps its
+/// last good value, and is retried on the next refresh. A refresh holds a slot
+/// while its read runs, so a request-time policy call can wait for a slot, up
+/// to its deadline, while every slot is busy.
+///
+/// After each refresh, for each provider backing a declared value and labeled
+/// with the filter's `config_path`, `praxis_policy_secrets_healthy` is `1` when
+/// the refresh read every value, else `0`, and a refresh still running leaves
+/// it unchanged;
+/// `praxis_policy_secrets_refresh_failures_total` counts refreshes that did
+/// not; and the age of `praxis_policy_secrets_last_success_timestamp_seconds`
+/// is the staleness to alarm on. The last success appears when the filter is
+/// built, the healthy gauge with its first finished refresh, and the counter
+/// with the first failed refresh. Filters built from the same policy
+/// file, such as one chain on two listeners, publish one series: healthy only
+/// when each of them that has finished a refresh last read every value, with
+/// the oldest last success of all of them, counting a filter yet to finish its
+/// first refresh from when it was built.
+/// Since a series lasts until restart, removing the last such filter, even
+/// before its first refresh, sets its gauges to `0`, as does a rebuild for
+/// each provider it no longer uses. A failed read logs the secret, provider
+/// and error class, never the value or a backend's error text.
 ///
 /// Host factories, the providers and plugins they build, and anything they
 /// capture must not block when dropped; register them at startup or between
@@ -630,7 +707,9 @@ pub(super) enum ResponseCustomState {
 /// Outbound policy calls share the proxy's sub-request limits and circuit
 /// breaker, use HTTP/1.1, and keep a separate 1 MiB response ceiling. Calls
 /// made by response-body hooks use their own pool on the dispatch runtime,
-/// with the same connection limit but no circuit breaker. TLS
+/// under the same connection limit and circuit breaker. Secret refresh calls
+/// use a pool of their own under the same connection limit and circuit
+/// breaker, and never wait for a free slot. TLS
 /// uses the platform trust store; cluster private CAs and client
 /// certificates do not apply. A private destination requires
 /// `trusted_private_endpoints` for a specific host, or `allow_private_idp`
@@ -657,6 +736,9 @@ pub(super) enum ResponseCustomState {
 ///   require_model: true
 ///   require_route: true
 ///   provider: openai
+/// secrets:
+///   refresh_interval_secs: 60   # optional; 0 turns refresh off, with watch_files: false
+///   watch_files: true           # optional
 /// ```
 ///
 /// [PPE documentation]: https://github.com/praxis-proxy/policy/blob/main/docs/content/index.md
@@ -684,6 +766,9 @@ pub struct PolicyFilter {
     mgr: Arc<PolicyEngine>,
     /// Policy engine view containing only post rules that can run without a response body.
     response_context_mgr: Option<Arc<PolicyEngine>>,
+    /// Re-reads declared secret values in the background; dropping the
+    /// filter stops it.
+    _secret_refresher: Option<Box<SecretRefresher>>,
     /// Derived from the loaded policy: it declares per-entity routes
     /// (tool/prompt/resource/llm). When true, authorization runs at the
     /// body phase, once the request is attributed to an entity.
@@ -809,6 +894,9 @@ impl PolicyFilter {
         validation_only: bool,
     ) -> Result<Self, FilterError> {
         cfg.validate_context_headers()
+            .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
+        cfg.secrets
+            .validate()
             .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
         if cfg
             .environment
@@ -951,14 +1039,16 @@ impl PolicyFilter {
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT) || llm_post;
         let entity_routes = mcp_routes || llm_routes;
 
-        let policy_config = parsed.map_err(|e: Box<PluginError>| -> FilterError {
+        // Shared once here so moving it into the route table does not copy
+        // the whole config through this frame.
+        let policy_config = Arc::new(parsed.map_err(|e: Box<PluginError>| -> FilterError {
             format!(
                 "policy: the engine accepted {} but praxis could not re-read it for the \
                      assertions contract: {e}",
                 cfg.config_path
             )
             .into()
-        })?;
+        })?);
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         ensure_supported_entity_results(&yaml, &policy_config)?;
         let response_context_mgr = if llm_post {
@@ -1025,13 +1115,29 @@ impl PolicyFilter {
         if let Some(blocker) = blocker.as_deref() {
             HeadAdmission::warn_on_defer(&cfg, blocker, llm_routes);
         }
-        let llm_route_table = llm_routes.then(|| Arc::new(policy_config));
+        let secret_refresher = (!validation_only)
+            .then(|| {
+                let engines = std::iter::once(&mgr)
+                    .chain(response_context_mgr.as_ref())
+                    .map(Arc::downgrade);
+                SecretRefresher::start(
+                    &cfg.secrets,
+                    &policy_config.secrets,
+                    &cfg.config_path,
+                    engines.collect(),
+                    dispatch_timeout,
+                )
+            })
+            .flatten()
+            .map(Box::new);
+        let llm_route_table = llm_routes.then_some(policy_config);
         let limit_post = mgr.has_hooks_for(HOOK_RATELIMIT_POST_IDENTITY);
 
         Ok(Self {
             cfg,
             mgr,
             response_context_mgr,
+            _secret_refresher: secret_refresher,
             entity_routes,
             mcp_routes,
             mcp_post_tool,
@@ -1179,6 +1285,37 @@ impl PolicyFilter {
     #[cfg(all(test, feature = "policy-builtins"))]
     pub(super) fn response_context_engine(&self) -> Option<&PolicyEngine> {
         self.response_context_mgr.as_deref()
+    }
+
+    /// Test accessor: whether a refresh thread runs for this filter.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the field is otherwise held only for its Drop"
+    )]
+    pub(super) fn refreshes_secrets(&self) -> bool {
+        self._secret_refresher
+            .as_ref()
+            .is_some_and(|refresher| refresher.is_running())
+    }
+
+    /// Test accessor: reports when this filter's refresh thread exits.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the field is otherwise held only for its Drop"
+    )]
+    pub(super) fn secret_refresh_exited(&self) -> Option<super::secret_refresh::Exited> {
+        self._secret_refresher.as_ref()?.exited()
+    }
+
+    /// Test accessor for every engine the filter owns.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn engines(&self) -> Vec<Arc<PolicyEngine>> {
+        std::iter::once(&self.mgr)
+            .chain(self.response_context_mgr.as_ref())
+            .cloned()
+            .collect()
     }
 
     /// Test accessor for the transport installed on the engine.

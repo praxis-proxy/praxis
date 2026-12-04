@@ -71,6 +71,25 @@ async fn validation_connector_refuses_egress() {
     assert_eq!(connector.configured_max_connections(), Some(2));
 }
 
+/// A pool derived from an offline connector stays offline.
+#[tokio::test]
+async fn a_separate_pool_of_a_validation_connector_refuses_egress() {
+    use crate::egress::{Connector as _, EgressError};
+    let validation = SubRequestConnector::for_validation(SubRequestConnectorOptions {
+        keepalive_pool_size: 8,
+        max_connections: Some(2),
+        circuit_breaker: None,
+    });
+    let separate = validation.with_separate_pool(4).without_admission_wait();
+    let peer = PeerSpec::plain("127.0.0.1:1".parse().unwrap());
+    let result = Box::pin(separate.connector().connect(&peer, Duration::from_secs(1))).await;
+    assert!(
+        matches!(result, Err(EgressError::Unavailable)),
+        "the derived connector must refuse egress too"
+    );
+    assert_eq!(separate.configured_max_connections(), Some(2));
+}
+
 /// A body already in its terminal state, on the build's connector.
 fn done_body() -> SubResponseBody {
     SubResponseBody::new_done()
@@ -159,6 +178,63 @@ async fn dropping_permit_restores_capacity() {
         connector.admission.as_ref().unwrap().available_permits(),
         1,
         "dropping permit should restore capacity"
+    );
+}
+
+#[test]
+fn a_separate_pool_shares_the_admission_semaphore() {
+    let shared = test_connector(4, Some(1));
+    let separate = shared.with_separate_pool(4);
+    assert!(
+        Arc::ptr_eq(shared.admission.as_ref().unwrap(), separate.admission.as_ref().unwrap()),
+        "both connectors draw from one admission budget"
+    );
+    assert!(
+        !Arc::ptr_eq(&shared.inner, &separate.inner),
+        "the separate connector dials through a pool of its own"
+    );
+    assert_eq!(separate.configured_max_connections(), Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_non_waiting_connector_fails_at_once_when_admission_is_full() {
+    let waiting = test_connector(4, Some(1));
+    let background = waiting.with_separate_pool(4).without_admission_wait();
+    let held = waiting.acquire_permit().await.expect("a limit is configured");
+
+    let started = tokio::time::Instant::now();
+    let refused = background.try_acquire_permit(Duration::from_secs(60)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(SubRequestError::AdmissionUnavailable { max_connections: 1 })
+        ),
+        "a non-waiting connector refuses a busy slot"
+    );
+    assert_eq!(started.elapsed(), Duration::ZERO, "the refusal does not wait");
+
+    drop(held);
+    let taken = background
+        .try_acquire_permit(Duration::ZERO)
+        .await
+        .expect("a slot is free")
+        .expect("a limit is configured");
+    assert!(
+        matches!(
+            waiting.try_acquire_permit(Duration::ZERO).await,
+            Err(SubRequestError::AdmissionTimeout { .. })
+        ),
+        "the slot it holds counts against the shared limit"
+    );
+    drop(taken);
+}
+
+#[tokio::test]
+async fn a_non_waiting_connector_without_a_limit_is_not_limited() {
+    let background = test_connector(4, None).without_admission_wait();
+    assert!(
+        background.try_acquire_permit(Duration::ZERO).await.unwrap().is_none(),
+        "no limit, no permit to take"
     );
 }
 
