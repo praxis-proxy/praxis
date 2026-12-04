@@ -149,14 +149,22 @@ async fn drive(
     let (inbound, incoming) = mpsc::channel(1);
     let (outgoing, mut outbound) = mpsc::channel(1);
     let mut io = ApplicationIo { incoming, outgoing };
+    let mut application = application.run(context, &mut io);
     let result = tokio::select! {
-        () = shutdown(lifecycle) => CloseCode::Away,
-        () = tokio::time::sleep(SESSION_LIMIT) => CloseCode::Away,
-        result = application.run(context, &mut io) => {
-            if result.is_ok() { CloseCode::Normal } else { CloseCode::Error }
+        () = shutdown(lifecycle) => Some(CloseCode::Away),
+        () = tokio::time::sleep(SESSION_LIMIT) => Some(CloseCode::Away),
+        result = &mut application => {
+            Some(if result.is_ok() { CloseCode::Normal } else { CloseCode::Error })
         },
         result = relay(&mut wire, &inbound, &mut outbound) => result,
     };
+    drop(inbound);
+    drop(outbound);
+    let Some(result) = result else {
+        wire.shutdown().await;
+        return matches!(tokio::time::timeout(WRITE_LIMIT, application).await, Ok(Err(error)) if !error.is::<SessionClosed>());
+    };
+    drop(application);
     let _close = tokio::time::timeout(WRITE_LIMIT, wire.close(result)).await;
     result == CloseCode::Error
 }
@@ -166,29 +174,45 @@ async fn relay(
     wire: &mut WebSocketSession<'_>,
     inbound: &mpsc::Sender<Message>,
     outbound: &mut mpsc::Receiver<WriteRequest>,
-) -> CloseCode {
+) -> Option<CloseCode> {
     loop {
         let Ok(event) = tokio::time::timeout(IDLE_LIMIT, wire.receive_or(outbound.recv())).await else {
-            return CloseCode::Away;
+            return Some(CloseCode::Away);
         };
         match event {
             Ok(ReadEvent::Outbound(Some((message, receipt)))) => {
                 let Ok(result) = tokio::time::timeout(WRITE_LIMIT, wire.send(message)).await else {
-                    return CloseCode::Error;
+                    return Some(CloseCode::Error);
                 };
                 let _sent = receipt.send(result);
+                if wire.is_terminal() {
+                    return Some(CloseCode::Error);
+                }
             },
             Ok(ReadEvent::Receive(Some(message))) => {
                 if inbound.try_send(message).is_err() {
-                    return CloseCode::Policy;
+                    return Some(CloseCode::Policy);
                 }
                 tokio::task::yield_now().await;
             },
-            Ok(ReadEvent::Receive(None) | ReadEvent::Outbound(None)) => return CloseCode::Normal,
-            Err(_) => return CloseCode::Error,
+            Ok(ReadEvent::Receive(None)) => return None,
+            Ok(ReadEvent::Outbound(None)) => return Some(CloseCode::Normal),
+            Err(_) => return Some(CloseCode::Error),
         }
     }
 }
+
+/// A send raced with orderly session teardown.
+#[derive(Debug)]
+struct SessionClosed;
+
+impl std::fmt::Display for SessionClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebSocket session ended")
+    }
+}
+
+impl std::error::Error for SessionClosed {}
 
 /// Application write and its completion receipt.
 type WriteRequest = (Message, oneshot::Sender<tungstenite::Result<()>>);
@@ -223,7 +247,32 @@ impl ManagedWebSocketIo for ApplicationIo {
         self.outgoing
             .send((message, receipt))
             .await
-            .map_err(|_closed| "WebSocket session ended")?;
-        Ok(written.await??)
+            .map_err(|_closed| SessionClosed)?;
+        Ok(written.await.map_err(|_closed| SessionClosed)??)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+    use crate::http::pingora::local_upgrade::LocalWebSocket;
+
+    #[tokio::test]
+    async fn failed_wire_write_ends_relay_with_error() -> Result<(), FilterError> {
+        let (mut client, server) = tokio::io::duplex(2048);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let mut wire = WebSocketSession::new(LocalWebSocket::commit(&mut session).await?);
+        drop(client);
+        let (inbound, _incoming) = mpsc::channel(1);
+        let (outgoing, mut outbound) = mpsc::channel(1);
+        let (receipt, written) = oneshot::channel();
+        outgoing.send((Message::text("reply"), receipt)).await?;
+        assert_eq!(relay(&mut wire, &inbound, &mut outbound).await, Some(CloseCode::Error));
+        assert!(written.await?.is_err());
+        Ok(())
     }
 }

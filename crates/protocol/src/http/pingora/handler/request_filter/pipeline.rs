@@ -1313,6 +1313,9 @@ mod tests {
 
         use super::*;
 
+        /// Peer-close fixture releases application cleanup only after observing transport EOF.
+        static CLIENT_SAW_EOF: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
         /// A filter which claims an upgrade after the HTTP request phase.
         struct Claim;
 
@@ -1342,6 +1345,15 @@ mod tests {
                 if ctx.request.uri.path() == "/response-reject" {
                     return Ok(FilterAction::Reject(Rejection::status(403)));
                 }
+                if let Some(response) = ctx.response_header.as_mut() {
+                    response.headers.insert(
+                        http::header::CONNECTION,
+                        http::HeaderValue::from_static("Upgrade, X-Hop"),
+                    );
+                    response
+                        .headers
+                        .insert("x-hop", http::HeaderValue::from_static("remove-me"));
+                }
                 Ok(FilterAction::Continue)
             }
         }
@@ -1355,6 +1367,11 @@ mod tests {
             ) -> Result<(), FilterError> {
                 if context.target().path() == "/pending" {
                     return std::future::pending().await;
+                }
+                if context.target().path() == "/peer-close" {
+                    assert!(io.receive().await?.is_none());
+                    CLIENT_SAW_EOF.notified().await;
+                    return io.send(ManagedWebSocketMessage::Text("late reply".into())).await;
                 }
                 assert_eq!(context.target().path(), "/ws");
                 assert!(matches!(io.receive().await?, Some(ManagedWebSocketMessage::Text(text)) if text.is_empty()));
@@ -1433,20 +1450,51 @@ mod tests {
             let mut session = Session::new_h1(Box::new(server));
             assert!(session.read_request().await.unwrap());
             let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
-            assert!(
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
-                )
+            let mut context = make_ctx();
+            let mut server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let peer = async {
+                    let mut wire = Vec::new();
+                    while !wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8") {
+                        wire.push(client.read_u8().await.unwrap());
+                    }
+                    assert!(wire.starts_with(b"HTTP/1.1 101 "));
+                    let head = String::from_utf8_lossy(&wire).to_ascii_lowercase();
+                    assert!(head.lines().any(|line| line == "connection: upgrade"));
+                    assert!(!head.contains("x-hop"));
+                };
+                tokio::select! {
+                    biased;
+                    result = &mut server => panic!("server finished before the peer replied: {result:?}"),
+                    () = peer => {},
+                }
+                client.write_all(b"\x88\x80abcd").await.unwrap();
+                assert!(server.await.unwrap());
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn peer_close_notifies_managed_application() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /peer-close HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x88\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let mut context = make_ctx();
+            let peer = async {
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).await.unwrap();
+                assert!(wire.ends_with(b"\x88\x00"));
+                CLIENT_SAW_EOF.notify_one();
+            };
+            let server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let (handled, ()) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, peer) })
                 .await
-                .unwrap()
-                .unwrap()
-            );
-            drop(session);
-            let mut wire = Vec::new();
-            client.read_to_end(&mut wire).await.unwrap();
-            assert!(wire.starts_with(b"HTTP/1.1 101 "));
-            assert!(wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8"));
+                .unwrap();
+            assert!(handled.unwrap());
+            assert!(context.error_type.is_none());
         }
     }
 
