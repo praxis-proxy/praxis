@@ -4811,28 +4811,182 @@ async fn an_asserted_secret_stays_redacted_on_the_response_half() {
     );
 }
 
-/// PPE's `file` provider checks `base_dir` containment by re-resolving the
-/// path after opening it, which a symlink swap can defeat, so it stays
-/// unregistered.
+/// A `kind: file` provider body confined to `base_dir`, for
+/// [`write_secret_assertion_config`].
+fn file_provider(base_dir: &std::path::Path) -> String {
+    format!("file, base_dir: {:?}", base_dir.to_str().expect("utf8 path"))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_backed_secret_is_refused_at_load() {
-    let (_dir, path) = write_secret_assertion_config("file", "upstream.key");
-    let registry = FilterRegistry::with_builtins().with_validation_only(true);
-    let offline = registry
-        .build_policy(&policy_filter_config(&path))
-        .err()
-        .expect("validation must reject file providers");
-    let err = PolicyFilter::new(filter_config(path), None)
-        .err()
-        .expect("a `file` provider must not load");
-    assert!(
-        offline.to_string().contains("not registered"),
-        "expected the 'not registered' diagnostic"
+async fn a_file_backed_secret_loads_and_resolves() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    std::fs::write(secrets.path().join("upstream.key"), "file-secret\n").expect("write secret");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(secrets.path()), "upstream.key");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("file-secret"),
+        "the file's bytes, less the trailing newline, are asserted"
     );
-    let msg = err.to_string();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_secret_symlinked_outside_base_dir_is_refused() {
+    let root = TempDir::new().expect("create tempdir");
+    let base = root.path().join("secrets");
+    std::fs::create_dir(&base).expect("create base_dir");
+    std::fs::write(root.path().join("outside.key"), "outside").expect("write outside file");
+    std::os::unix::fs::symlink("../outside.key", base.join("upstream.key")).expect("symlink");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(&base), "upstream.key");
+
+    let message = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a secret leaving `base_dir` must not load")
+        .to_string();
+    assert!(message.contains("base_dir"), "the error names the containment");
+    assert!(!message.contains("outside"), "the error must not echo the file");
+}
+
+/// A CMF handler that is also an audit sink, so the engine records a digest.
+struct ProvenanceProbe {
+    cfg: PluginConfig,
+}
+
+impl Plugin for ProvenanceProbe {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+
+    fn as_audit_handler(self: Arc<Self>) -> Option<Arc<dyn ppe::praxis_policy_core::audit::AuditHandler>> {
+        Some(self)
+    }
+}
+
+impl HookHandler<CmfHook> for ProvenanceProbe {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        _ext: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        PluginResult::allow()
+    }
+}
+
+#[async_trait::async_trait]
+impl ppe::praxis_policy_core::audit::AuditHandler for ProvenanceProbe {
+    async fn handle(
+        &self,
+        _payload: &dyn ppe::prelude::PluginPayload,
+        _extensions: &Extensions,
+        _decisions: &ppe::praxis_policy_core::decision::DecisionLog,
+    ) {
+    }
+}
+
+/// Write a policy that keys content provenance with a `file` secret under
+/// `base_dir`.
+fn write_provenance_policy(base_dir: &std::path::Path) -> (TempDir, String) {
+    let dir = TempDir::new().expect("create tempdir");
+    let path = dir.path().join("cpex.yaml");
+    let file = file_provider(base_dir);
+    std::fs::write(
+        &path,
+        format!(
+            "engine_settings:
+  capture_content_provenance: true
+  content_provenance_key: provenance_key
+secrets:
+  providers:
+    local: {{ kind: {file} }}
+  values:
+    provenance_key: {{ provider: local, ref: provenance.key }}
+"
+        ),
+    )
+    .expect("write policy");
+    (dir, path.to_str().expect("utf8 path").to_owned())
+}
+
+/// Invoke `cmf.tool_pre_invoke` with an audit probe attached and return the
+/// recorded input digest.
+async fn audited_input_hash(filter: &PolicyFilter, payload: MessagePayload) -> Option<String> {
+    let cfg = PluginConfig {
+        name: "provenance_probe".to_owned(),
+        kind: "test".to_owned(),
+        hooks: vec!["cmf.tool_pre_invoke".to_owned()],
+        ..PluginConfig::default()
+    };
+    filter
+        .engine()
+        .register_handler_for_names::<CmfHook, _>(
+            Arc::new(ProvenanceProbe { cfg: cfg.clone() }),
+            cfg,
+            &["cmf", "cmf.tool_pre_invoke"],
+        )
+        .expect("probe registers");
+    let (result, _) = Box::pin(filter.engine().invoke_by_name(
+        "cmf.tool_pre_invoke",
+        Box::new(payload),
+        Extensions::default(),
+        None,
+    ))
+    .await;
+    result.decision_log.input_hash().map(str::to_owned)
+}
+
+/// Hex HMAC-SHA256 of `bytes` under `key`.
+fn hmac_sha256_hex(key: &[u8], bytes: &[u8]) -> String {
+    let pkey = PKey::hmac(key).expect("hmac key");
+    let mut signer = Signer::new(MessageDigest::sha256(), &pkey).expect("hmac signer");
+    signer.update(bytes).expect("hmac update");
+    signer
+        .sign_to_vec()
+        .expect("hmac sign")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_backed_content_provenance_key_keys_the_digest() {
+    use ppe::{
+        praxis_policy_core::{
+            cmf::{Message, Role},
+            hooks::payload::ContentKey,
+        },
+        prelude::PluginPayload as _,
+    };
+
+    const KEY: &str = "file-backed-content-provenance-key-0123456789";
+    let secrets = TempDir::new().expect("create secrets dir");
+    std::fs::write(secrets.path().join("provenance.key"), KEY).expect("write key");
+    let (_dir, path) = write_provenance_policy(secrets.path());
+    let filter = build_filter(path);
+
+    let payload = MessagePayload {
+        message: Message::text(Role::User, "unchanged content"),
+    };
+    let bytes = payload.audit_bytes().expect("CMF audit bytes");
+    let digest = audited_input_hash(&filter, payload)
+        .await
+        .expect("an audited invocation records a digest");
+
+    assert!(digest.starts_with("hmac-sha256:"), "the digest is keyed");
     assert!(
-        msg.contains("`file`") && msg.contains("not registered"),
-        "the error must name the unregistered kind"
+        digest.ends_with(&format!(":{}", hmac_sha256_hex(KEY.as_bytes(), &bytes))),
+        "the digest is an HMAC under the file's bytes"
+    );
+    assert_ne!(
+        Some(digest),
+        ContentKey::Unkeyed.digest(&bytes),
+        "a keyed digest differs from plain SHA-256"
     );
 }
 
@@ -4876,7 +5030,8 @@ fn a_vault_secret_provider_without_auth_is_refused_by_the_vault_backend() {
 use std::sync::atomic::AtomicBool;
 
 use ppe::praxis_policy_core::secrets::{
-    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, backends::EnvSecretProviderFactory,
+    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, SecretsHealth,
+    backends::EnvSecretProviderFactory,
 };
 
 use super::register_secret_provider_factory;
@@ -4932,6 +5087,155 @@ fn host_secret_providers_survive_a_rebuild() {
             "the {build} build must accept the host kind"
         );
     }
+}
+
+#[test]
+fn a_provider_blocked_in_synchronous_io_fails_construction_at_the_deadline() {
+    let kind = "test-host-blocking-secrets";
+    register_secret_provider_factory(kind, Arc::new(|| Box::new(BlockingSecretProviderFactory)));
+    let (_dir, path) = write_secret_assertion_config(kind, "never-read");
+    let mut config = filter_config(path);
+    config.init_timeout_secs = 1;
+
+    // Build on another thread so a constructor that ignores its deadline
+    // fails this test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let builder = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let outcome = PolicyFilter::new(config, None).map(drop).map_err(|e| e.to_string());
+        drop(sender.send((outcome, started.elapsed())));
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    release_blocked_secret_reads();
+    builder.join().expect("the construction thread does not panic");
+
+    let Ok((outcome, elapsed)) = result else {
+        panic!("construction must return near the deadline, not when the read ends");
+    };
+    let Err(error) = outcome else {
+        panic!("a blocked secret read must fail construction");
+    };
+    assert!(
+        error.contains("did not return within 1s"),
+        "the error names the init deadline"
+    );
+    // The deadline, its join grace, and room for a loaded scheduler.
+    assert!(
+        elapsed <= std::time::Duration::from_millis(1_000 + 500 + 3_000),
+        "construction fails at the deadline, not long after it"
+    );
+}
+
+/// Released by [`release_blocked_secret_reads`]; [`BlockingSecretProvider`]
+/// blocks its thread until then.
+static BLOCKED_SECRET_READS: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Let every read blocked in [`BlockingSecretProvider`] return.
+fn release_blocked_secret_reads() {
+    let (released, wake) = &BLOCKED_SECRET_READS;
+    *released.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    wake.notify_all();
+}
+
+/// A provider that blocks its thread without yielding, like a synchronous
+/// read on a stalled mount.
+struct BlockingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for BlockingSecretProvider {
+    async fn get_secret(&self, _reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        let (released, wake) = &BLOCKED_SECRET_READS;
+        let guard = released.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            wake.wait_while(guard, |released| !*released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        Err(SecretError::Backend {
+            reason: "released after the test".to_owned(),
+        })
+    }
+}
+
+/// Builds [`BlockingSecretProvider`].
+struct BlockingSecretProviderFactory;
+
+impl SecretProviderFactory for BlockingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-blocking-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(BlockingSecretProvider))
+    }
+}
+
+#[test]
+fn a_policy_at_its_blocked_init_cap_is_refused() {
+    let kind = "test-host-capped-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "capped");
+    let (_other_dir, other) = write_secret_assertion_config(kind, "capped");
+    let yaml = std::fs::read_to_string(&path).expect("read the policy");
+    let stalled = PolicyFilter::stall_inits(&path, &yaml);
+
+    let refused = PolicyFilter::new(filter_config(path), None).map(drop);
+    let other = PolicyFilter::new(filter_config(other), None).map(drop);
+    drop(stalled);
+
+    let Err(error) = refused else {
+        panic!("a policy at its cap must be refused");
+    };
+    assert!(
+        error.to_string().contains("still blocked"),
+        "the refusal names the blocked initializations"
+    );
+    assert!(other.is_ok(), "a different policy still loads");
+}
+
+/// An isolated host registry, so no build elsewhere holds its makers.
+type TestRegistry = std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn Fn() + Send + Sync>>>;
+
+/// The registry [`replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock`] owns.
+static REPLACED_MAKERS: TestRegistry = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Registers another kind in [`REPLACED_MAKERS`] when dropped, as a host
+/// maker's capture might.
+struct RegistersOnDrop;
+
+impl Drop for RegistersOnDrop {
+    fn drop(&mut self) {
+        super::replace_maker(&REPLACED_MAKERS, "registered-on-drop".to_owned(), Arc::new(|| {}));
+    }
+}
+
+#[test]
+fn replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // Registered on another thread, so a deadlock fails this test instead of
+    // hanging it.
+    std::thread::spawn(move || {
+        let capture = RegistersOnDrop;
+        super::replace_maker(
+            &REPLACED_MAKERS,
+            "replaced".to_owned(),
+            Arc::new(move || {
+                let _held = &capture;
+            }),
+        );
+        // The registry holds the only reference, so this drops the capture.
+        super::replace_maker(&REPLACED_MAKERS, "replaced".to_owned(), Arc::new(|| {}));
+        let registered = REPLACED_MAKERS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key("registered-on-drop");
+        let _unused = sender.send(registered);
+    });
+
+    assert_eq!(
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).ok(),
+        Some(true),
+        "the replaced maker is dropped after the lock is released, and its registration completes"
+    );
 }
 
 /// Set once the build thread of the mid-build registration test has built
@@ -5006,6 +5310,87 @@ impl SecretProvider for MarkerEnvProvider {
     }
 }
 
+/// Reads served by [`CountingSecretProvider`].
+static RESPONSE_ENGINE_SECRET_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// A secret provider that counts its reads and returns the reference.
+struct CountingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for CountingSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        RESPONSE_ENGINE_SECRET_READS.fetch_add(1, Ordering::SeqCst);
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`CountingSecretProvider`] for the response-engine test kind.
+struct CountingSecretProviderFactory;
+
+impl SecretProviderFactory for CountingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-response-engine-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(CountingSecretProvider))
+    }
+}
+
+/// Prepend a `secrets:` block to the policy at `path`.
+fn declare_secrets(path: &str, block: &str) {
+    let yaml = std::fs::read_to_string(path).expect("read policy");
+    std::fs::write(path, format!("{block}{yaml}")).expect("write policy");
+}
+
+/// Write an inference policy with a response-context engine and secrets
+/// from a counting host provider and a `file` provider under `base_dir`.
+fn write_response_context_secrets_config(base_dir: &std::path::Path) -> (TempDir, String) {
+    register_secret_provider_factory(
+        "test-host-response-engine-secrets",
+        Arc::new(|| Box::new(CountingSecretProviderFactory)),
+    );
+    std::fs::write(base_dir.join("upstream.key"), "file-secret").expect("write secret");
+    let (dir, path) = write_llm_response_context_config(false);
+    let file = file_provider(base_dir);
+    declare_secrets(
+        &path,
+        &format!(
+            "secrets:
+  providers:
+    host: {{ kind: test-host-response-engine-secrets }}
+    local: {{ kind: {file} }}
+  values:
+    host_key: {{ provider: host, ref: host-value }}
+    file_key: {{ provider: local, ref: upstream.key }}
+"
+        ),
+    );
+    (dir, path)
+}
+
+#[test]
+fn declared_secrets_resolve_on_the_response_context_engine() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let (_dir, path) = write_response_context_secrets_config(secrets.path());
+    let filter = build_read_write_filter(path);
+
+    let engine = filter
+        .response_context_engine()
+        .expect("an inference post hook builds a response-context engine");
+    for provider in ["host", "local"] {
+        assert!(
+            matches!(engine.secrets_health(provider), SecretsHealth::Resolved(_)),
+            "the response-context engine resolves `{provider}`"
+        );
+    }
+    assert_eq!(
+        RESPONSE_ENGINE_SECRET_READS.load(Ordering::SeqCst),
+        2,
+        "each engine reads the host secret itself"
+    );
+}
+
 /// Register a kind from inside a build on `owner`'s thread, after the build
 /// took its snapshot, and record that the registration happened.
 fn register_after_snapshot(owner: std::thread::ThreadId) {
@@ -5034,8 +5419,12 @@ fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
         }),
     );
     let (_dir, path) = write_llm_response_context_config(false);
-    let _filter = build_read_write_filter(path);
+    let filter = build_read_write_filter(path);
 
+    assert!(
+        filter.response_context_engine().is_some(),
+        "an inference post hook builds a second engine"
+    );
     assert!(
         MID_BUILD_REGISTERED.load(Ordering::SeqCst),
         "the build must run the registering factory"
@@ -5044,6 +5433,33 @@ fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
         !MID_BUILD_KIND_BUILT.load(Ordering::SeqCst),
         "every engine installs the registrations the FIPS check counted, not later ones"
     );
+}
+
+#[test]
+fn a_vault_secret_loads_with_a_response_context_engine_in_validation() -> Result<(), crate::FilterError> {
+    let (_dir, path) = write_llm_response_context_config(false);
+    declare_secrets(
+        &path,
+        &format!(
+            r#"secrets:
+  providers:
+    vault: {{ kind: {VAULT_PROVIDER} }}
+  values:
+    vault_key: {{ provider: vault, ref: "secret/app#api_key" }}
+"#
+        ),
+    );
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    let filter = registry.build_policy(&policy_filter_config(&path))?;
+    let engine = filter
+        .response_context_engine()
+        .expect("validation builds the response-context engine");
+    assert!(
+        !engine.is_initialized(),
+        "validation builds the response-context engine without initializing it"
+    );
+    Ok(())
 }
 
 /// The `x-api-key` value the request phase asserted, if any.

@@ -58,11 +58,15 @@ static HOST_FACTORIES: LazyLock<RwLock<BTreeMap<String, PolicyPluginFactoryFn>>>
 ///
 /// The factory is built fresh for each `PolicyFilter`, so it need not be `Clone`
 /// and may capture host state in the closure.
+///
+/// The factory, the plugins it builds, and anything they capture must not
+/// block when dropped. Register at startup or between reloads, not while
+/// filters are being built. While four initializations of one policy are
+/// stuck, for example on a stalled mount, new attempts for that policy are
+/// refused; they resume once those threads exit, or right away for changed
+/// contents.
 pub fn register_policy_plugin_factory(kind: impl Into<String>, make: PolicyPluginFactoryFn) {
-    HOST_FACTORIES
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(kind.into(), make);
+    super::replace_maker(&HOST_FACTORIES, kind.into(), make);
 }
 
 /// A copy of the host registrations, taken once per filter build.

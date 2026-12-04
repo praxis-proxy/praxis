@@ -177,8 +177,8 @@
 //! See [Vault delegation recipes].
 //!
 //! Vault delegation is separate from the `secrets:` registry, for which
-//! the filter registers the `env` provider, `vault` when Policy's Vault
-//! backend is compiled in, and the kinds a host adds with
+//! the filter registers the `env` and `file` providers, `vault` when Policy's
+//! Vault backend is compiled in, and the kinds a host adds with
 //! [`register_secret_provider_factory`].
 //!
 //! # Header assertions
@@ -366,6 +366,17 @@ impl HostRegistrations {
             &ppe::crypto_capability_report(),
         )
     }
+}
+
+/// Insert `make` under `kind` in a host registry.
+///
+/// The replaced maker is dropped after the lock is released: it can run host
+/// code that registers again, which would wait on this lock forever.
+fn replace_maker<F>(registry: &std::sync::RwLock<std::collections::BTreeMap<String, F>>, kind: String, make: F) {
+    let mut makers = registry.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let replaced = makers.insert(kind, make);
+    drop(makers);
+    drop(replaced);
 }
 
 /// [`fips_crypto_blocker`] for given host registration counts and capability
