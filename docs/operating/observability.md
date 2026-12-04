@@ -370,6 +370,117 @@ entry in the process. `shadow="false"` counts requests rejected with `429`.
 `shadow="true"` counts requests a `shadow: true` limit would have rejected
 but let through, the number to watch when tuning a limit before enforcing it.
 
+### Policy Secret Metrics
+
+The `policy` filter publishes these after each background refresh of the
+secret values its policy declares, one series per provider that backs a
+declared value, labeled by that `provider` name and by the filter's
+`config_path`. The last-success gauge appears when the filter is built, the
+healthy gauge with its first finished refresh, and the failure counter with the
+first failed refresh. A filter whose policy declares no secret values, or
+that turns refresh off (`refresh_interval_secs: 0` with `watch_files: false`),
+publishes nothing. Several
+filters built from the same policy file, such as one chain on two listeners,
+publish one series: healthy only when each of them that has finished a
+refresh last read every value, with the oldest last success across all of
+them, where a filter yet to finish its first refresh counts from when it was
+built. Since a series lasts until
+restart, removing the last such filter sets its gauges to `0`, even before
+its first refresh; a rebuild does the same for each provider it no longer
+uses. See the
+[`policy` filter](../filters/http/security/policy.md) for the refresh settings.
+
+- `praxis_policy_secrets_healthy` (gauge): `1` when the provider's last
+  finished refresh read every value, `0` when one failed or was not read in
+  time, and its last good value is still in use. A refresh still running does
+  not change it.
+- `praxis_policy_secrets_refresh_failures_total` (counter): refreshes in which
+  the provider failed.
+- `praxis_policy_secrets_last_success_timestamp_seconds` (gauge): Unix time
+  of the provider's oldest confirmation across the filter's policy engines,
+  each of which keeps its own last success. Alarm on its age, and use
+  `praxis_policy_secrets_healthy` to tell whether the latest refresh read
+  every value on every engine.
+
+A failed read, such as of a removed or unreadable secret, keeps the last good
+value until a later read succeeds or the filter is rebuilt. Replacing the
+local secret changes what Praxis sends once a refresh reads the replacement,
+but it does not revoke the old credential: the upstream accepts it until it is
+revoked. These metrics confirm a successful reread, not which value was read:
+a Kubernetes Secret update that has not reached the mount yet still reads the
+old value successfully. They also describe only the filters that refresh: a
+listener using the same policy with refresh turned off contributes nothing and
+keeps the old value until it is rebuilt. To retire a credential, replace its
+value, rebuild any listener with refresh turned off, check
+`praxis_policy_secrets_healthy` at `1` and a last success later than the
+replacement, then confirm the replacement is in use with something that
+identifies it, such as the credential identifier the upstream reports or a
+controlled request. Only then revoke the old credential at its issuer or
+upstream.
+
+How soon a replacement is read depends on the refresh interval, how long
+refreshes take, any kubelet propagation delay and, with `watch_files`, on
+whether the watcher sees the change. The refresher watches each `file`
+provider's `base_dir` and each value's directory, which covers a Kubernetes
+secret volume update (the kubelet's `..data` swap). A change there triggers
+an early refresh after about 500 ms, unless the previous refresh finished
+less than 5 seconds ago, in which case it waits for that minimum gap. Other
+layouts, such as a symlink elsewhere in the path changing, are picked up by
+the timer. The timer is the guarantee, so watching without it fails to load,
+and the interval bounds how stale a value can get. Alarm on
+`praxis_policy_secrets_healthy` and on the age of the last success.
+
+Each engine re-reads one provider at a time, so a provider that hangs, such as
+an unreachable Vault, holds back the providers after it until the refresh
+times out at twice the policy's `plugin_timeout` (at least 1 second). A
+provider that refresh did not read reports `0`. The timeout bounds only a
+read that yields: a `file` read blocked in the operating system, as on a
+stalled mount, cannot be interrupted, so that refresh never publishes and the
+providers after it do not report `0`. The series then stop changing, and an
+ageing `praxis_policy_secrets_last_success_timestamp_seconds` may be the only
+signal, so alert on its age rather than on `praxis_policy_secrets_healthy`
+alone. The same holds for a first refresh that stalls: the timestamp stays at
+the time the filter was built. The series is missing only when no filter
+refreshes that provider for that `config_path`, as when its policy failed to
+load, so also alert on a missing series for each policy expected to refresh.
+A filter rebuilt without refresh can leave `0` behind for the same policy and
+provider, which the age rule skips. `absent()` is empty once any sample
+matches its selector, so filter that selector by `> 0` to count a `0` as
+missing, and name each expected policy's `config_path`, and its scrape target,
+such as `instance`, when one rule covers several proxies.
+
+Every policy that refreshes has a timer, so even an idle one with no file
+changes confirms its values once per interval. Set each age threshold above
+that policy's `refresh_interval_secs`, plus how long a refresh can take (up to
+twice `plugin_timeout` for each engine) and a scrape margin. The timestamp
+starts when the filter is built, so a long interval, such as 3600 seconds,
+needs a threshold above it to pass its first tick. For a policy on the default
+60-second interval:
+
+```promql
+time() - (praxis_policy_secrets_last_success_timestamp_seconds{config_path="/etc/praxis/policy.yaml"} > 0) > 600
+absent(praxis_policy_secrets_last_success_timestamp_seconds{config_path="/etc/praxis/policy.yaml",provider="vault",instance="proxy-1:9090"} > 0)
+```
+
+A filter whose refresh thread fails to start logs an error and reports
+`praxis_policy_secrets_healthy` as `0`, with its last success held at the
+positive time it was built, so the age alert fires; the missing-series rule
+does not, since it covers only an absent or zero timestamp.
+
+A refresh never waits for a `subrequest_max_connections` slot. With every
+slot busy, a Vault read fails at once, reports as a failed refresh, keeps its
+last good value, and is retried on the next refresh. A refresh holds a slot
+while its read runs, so a request-time policy call can wait for a slot, up to
+its deadline, while every slot is busy.
+
+Requests that start after a refresh reads a rotated value use it on each
+engine whose refresh read that value. An engine whose refresh fails keeps its
+last good value, so a later request can use the new value in one engine and
+the old value in another. A request is not pinned to one set of values: each
+assertion reads the current value, so a refresh landing between two assertions of one request can give it
+the old value in one and the new value in another. Rendering a request from
+one snapshot is tracked upstream in Praxis Policy.
+
 ### Upstream Metrics
 
 #### `praxis_upstream_requests_total` (counter)
