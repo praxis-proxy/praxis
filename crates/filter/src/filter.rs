@@ -72,6 +72,7 @@ pub trait HttpFilter: Send + Sync {
         None
     }
 
+
     /// Unique name identifying this filter type (e.g. `"router"`, `"rate_limit"`).
     fn name(&self) -> &'static str;
 

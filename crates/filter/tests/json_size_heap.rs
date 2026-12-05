@@ -3,6 +3,7 @@
 
 //! Isolated allocation regression test for public JSON utilities.
 
+
 use praxis_filter::json_size::{JsonSizeError, serialized_len, serialized_len_capped, to_vec_capped};
 
 /// Tracks only allocations made while the profiler is active.
