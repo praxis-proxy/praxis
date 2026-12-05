@@ -1091,8 +1091,12 @@ where
     U: AsyncRead + AsyncWrite + Unpin,
 {
     tokio::join!(
-        close_quietly(client, upstream_addr, deadline),
-        close_quietly(upstream, upstream_addr, deadline)
+        shutdown_quietly(client, upstream_addr, deadline),
+        shutdown_quietly(upstream, upstream_addr, deadline)
+    );
+    tokio::join!(
+        drain_quietly(client, upstream_addr, deadline),
+        drain_quietly(upstream, upstream_addr, deadline)
     );
 }
 
@@ -1480,6 +1484,32 @@ mod tests {
     /// A stream whose write half never finishes shutting down.
     struct StalledShutdown;
 
+    /// A stream with an immediate shutdown and a drain that records when it starts.
+    struct RecordingDrainStream {
+        drained: Rc<Cell<bool>>,
+    }
+
+    impl AsyncRead for RecordingDrainStream {
+        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            self.drained.set(true);
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for RecordingDrainStream {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     /// A stalled shutdown that records whether its write half was attempted.
     struct RecordingStalledShutdown(Rc<Cell<bool>>);
 
@@ -1748,6 +1778,39 @@ mod tests {
         assert!(
             upstream_attempted.get(),
             "the upstream shutdown must start even when the client stalls"
+        );
+
+        tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT).await;
+        tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("both attempts must finish at the shared deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_both_starts_upstream_shutdown_before_draining() {
+        let client_drained = Rc::new(Cell::new(false));
+        let upstream_shutdown = Rc::new(Cell::new(false));
+        let mut client = RecordingDrainStream {
+            drained: Rc::clone(&client_drained),
+        };
+        let mut upstream = RecordingStalledShutdown(Rc::clone(&upstream_shutdown));
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+
+        let close = close_both_quietly(&mut client, &mut upstream, "10.0.0.1:5432", deadline);
+        tokio::pin!(close);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut close)
+                .await
+                .is_err()
+        );
+
+        assert!(
+            upstream_shutdown.get(),
+            "the upstream FIN must start with the client shutdown"
+        );
+        assert!(
+            !client_drained.get(),
+            "the client must not drain before both shutdowns are initiated"
         );
 
         tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT).await;
