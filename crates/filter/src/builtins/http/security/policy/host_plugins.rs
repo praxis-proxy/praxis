@@ -65,26 +65,24 @@ pub fn register_policy_plugin_factory(kind: impl Into<String>, make: PolicyPlugi
         .insert(kind.into(), make);
 }
 
-/// Every host registration, as `(kind, fresh factory)` pairs.
+/// A copy of the host registrations, taken once per filter build.
 ///
-/// Called by `PolicyFilter::new`. Factories are constructed here rather than
-/// handed out as closures so the lock is released before any of them runs.
-pub(super) fn host_plugin_factories() -> Vec<(String, Box<dyn ppe::PluginFactory>)> {
-    // Snapshot the closures first: a `make` that registers another kind
-    // takes the write lock, which would deadlock under a live read guard.
-    let makers: Vec<(String, PolicyPluginFactoryFn)> = HOST_FACTORIES
+/// The build checks FIPS against this copy and installs factories from it, so
+/// a registration made mid-build reaches neither. Copying releases the lock
+/// before any factory runs: a `make` that registers another kind takes the
+/// write lock, which would deadlock under a live read guard.
+pub(super) fn host_plugin_makers() -> Vec<(String, PolicyPluginFactoryFn)> {
+    HOST_FACTORIES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|(kind, make)| (kind.clone(), Arc::clone(make)))
-        .collect();
-    makers.into_iter().map(|(kind, make)| (kind, make())).collect()
+        .collect()
 }
 
-/// How many kinds a host has registered. For diagnostics at startup.
-pub(super) fn host_plugin_count() -> usize {
-    HOST_FACTORIES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
+/// A fresh factory for every snapshotted registration, as `(kind, factory)`.
+pub(super) fn host_plugin_factories(
+    makers: &[(String, PolicyPluginFactoryFn)],
+) -> Vec<(String, Box<dyn ppe::PluginFactory>)> {
+    makers.iter().map(|(kind, make)| (kind.clone(), make())).collect()
 }

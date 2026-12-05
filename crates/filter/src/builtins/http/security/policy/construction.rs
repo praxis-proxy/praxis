@@ -46,13 +46,12 @@ pub(super) fn parse_trusted_proxies(entries: &[String]) -> Result<Vec<CidrRange>
 // FIPS
 // -----------------------------------------------------------------------------
 
-/// Refuse construction when FIPS is `required` and [`super::fips_crypto_blocker`]
-/// names a blocker.
-///
-/// [`super::fips_crypto_blocker`]: super::fips_crypto_blocker
-pub(super) fn refuse_fips_blockers(required: bool) -> Result<(), FilterError> {
-    // Startup cannot cover host plugin factories registered before a later reload.
-    let Some(reason) = required.then(super::fips_crypto_blocker).flatten() else {
+/// Refuse construction when FIPS is `required` and `host`, the registrations
+/// this build installs, or the compiled crypto name a blocker.
+pub(super) fn refuse_fips_blockers(required: bool, host: &super::HostRegistrations) -> Result<(), FilterError> {
+    // Startup cannot cover host plugin or secret provider factories registered
+    // before a later reload.
+    let Some(reason) = required.then(|| host.fips_blocker()).flatten() else {
         return Ok(());
     };
     Err(format!(
@@ -370,6 +369,7 @@ mod tests {
 
     use super::{
         super::{
+            HostRegistrations,
             feature_tests::{filter_config, write_policy},
             filter::PolicyFilter,
             register_policy_plugin_factory,
@@ -475,7 +475,7 @@ mod tests {
             "test/fips-unreviewed",
             Arc::new(|| -> Box<dyn ppe::PluginFactory> { Box::new(CryptoFailingFactory) }),
         );
-        let error = refuse_fips_blockers(true)
+        let error = refuse_fips_blockers(true, &HostRegistrations::snapshot())
             .expect_err("a host factory carries no FIPS evidence")
             .to_string();
         assert!(
@@ -483,7 +483,7 @@ mod tests {
             "the refusal must name the requirement and the blocker: {error}"
         );
         assert!(
-            refuse_fips_blockers(false).is_ok(),
+            refuse_fips_blockers(false, &HostRegistrations::snapshot()).is_ok(),
             "without the requirement nothing is refused"
         );
     }
