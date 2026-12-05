@@ -359,15 +359,20 @@ impl PingoraTcpProxy {
         };
 
         if matches!(reason, TcpCloseReason::IdleTimeout | TcpCloseReason::SessionTimeout) {
-            // Bound the whole close by one grace period and the absolute
-            // session deadline, whichever is sooner.
+            // Bound the whole close by one grace period and the max-duration
+            // deadline, whichever is sooner.
             let now = tokio::time::Instant::now();
             let close_deadline = now + SHUTDOWN_GRACE_TIMEOUT;
             let close_deadline = state
                 .deadline
                 .map_or(close_deadline, |deadline| deadline.min(close_deadline));
-            close_quietly(&mut *counted.inner, state.upstream_addr, close_deadline).await;
-            close_quietly(&mut *tracked_upstream.inner, state.upstream_addr, close_deadline).await;
+            close_both_quietly(
+                &mut *counted.inner,
+                &mut *tracked_upstream.inner,
+                state.upstream_addr,
+                close_deadline,
+            )
+            .await;
         }
         reason
     }
@@ -1076,6 +1081,21 @@ async fn close_quietly<S: AsyncRead + AsyncWrite + Unpin>(
     drain_quietly(stream, upstream_addr, deadline).await;
 }
 
+/// Close both directions concurrently under the same deadline.
+///
+/// Starting the attempts together keeps one stalled half from consuming the
+/// budget before the other half has sent its FIN.
+async fn close_both_quietly<C, U>(client: &mut C, upstream: &mut U, upstream_addr: &str, deadline: tokio::time::Instant)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::join!(
+        close_quietly(client, upstream_addr, deadline),
+        close_quietly(upstream, upstream_addr, deadline)
+    );
+}
+
 /// Shut down a stream's write half, logging rather than failing the close path.
 ///
 /// Bounded by `deadline` so a peer that stopped reading cannot block the flush
@@ -1449,6 +1469,8 @@ fn ports_by_listener(names: &HashMap<String, ::metrics::SharedString>) -> HashMa
     reason = "tests"
 )]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::{Mutex, atomic::AtomicUsize};
 
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -1457,6 +1479,30 @@ mod tests {
 
     /// A stream whose write half never finishes shutting down.
     struct StalledShutdown;
+
+    /// A stalled shutdown that records whether its write half was attempted.
+    struct RecordingStalledShutdown(Rc<Cell<bool>>);
+
+    impl AsyncRead for RecordingStalledShutdown {
+        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for RecordingStalledShutdown {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0.set(true);
+            Poll::Pending
+        }
+    }
 
     impl AsyncWrite for StalledShutdown {
         fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
@@ -1680,6 +1726,34 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(1), shutdown)
             .await
             .expect("an elapsed close deadline must not wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_both_starts_both_attempts_before_the_deadline() {
+        let client_attempted = Rc::new(Cell::new(false));
+        let upstream_attempted = Rc::new(Cell::new(false));
+        let mut client = RecordingStalledShutdown(Rc::clone(&client_attempted));
+        let mut upstream = RecordingStalledShutdown(Rc::clone(&upstream_attempted));
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+
+        let close = close_both_quietly(&mut client, &mut upstream, "10.0.0.1:5432", deadline);
+        tokio::pin!(close);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut close)
+                .await
+                .is_err()
+        );
+
+        assert!(client_attempted.get(), "the client shutdown must start");
+        assert!(
+            upstream_attempted.get(),
+            "the upstream shutdown must start even when the client stalls"
+        );
+
+        tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT).await;
+        tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("both attempts must finish at the shared deadline");
     }
 
     #[tokio::test]

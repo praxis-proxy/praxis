@@ -841,7 +841,6 @@ mod tests {
         );
     }
 
-
     #[test]
     #[expect(
         clippy::too_many_lines,

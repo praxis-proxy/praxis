@@ -1067,7 +1067,6 @@ pub(crate) mod tests {
         drop(completion);
     }
 
-
     #[cfg(feature = "bandwidth")]
     pub(crate) fn paced_output(
         rate: u64,

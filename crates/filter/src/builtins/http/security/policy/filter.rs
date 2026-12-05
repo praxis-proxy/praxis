@@ -631,7 +631,6 @@ impl PolicyFilter {
         let mut secret_providers = ppe::SecretProviderRegistry::new();
         secret_providers.register(Box::new(EnvSecretProviderFactory));
 
-
         // Host-supplied factories, for `kind:` values the engine does not
         // bundle. After the builtins on purpose: the factory registry is
         // last-writer-wins, so a host registering a bundled `kind` replaces it,

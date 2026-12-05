@@ -6903,7 +6903,6 @@ async fn high_rate_zero_burst_callout_meets_its_deadline() {
     assert_eq!(response.body.as_ref(), download.as_slice());
 }
 
-
 // -----------------------------------------------------------------------------
 // Cluster Admission Slot Release
 // -----------------------------------------------------------------------------

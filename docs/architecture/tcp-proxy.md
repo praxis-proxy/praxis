@@ -96,7 +96,7 @@ Static-upstream mode skips the peek and the `ClientHello` flows through
 | ------- | ----- | ------ |
 | SNI peek | 5 seconds, fixed | The `ClientHello` read, filter-routed mode only. On expiry the connection closes without running filters. It stops a slow-drip client from holding a connection and semaphore permit. |
 | Session (`tcp_session_timeout_ms`) | per listener | The `copy_bidirectional` phase. Active connections end at the deadline even with data in flight. |
-| Idle (`tcp_idle_timeout_ms`) | per listener, opt-in | The `copy_bidirectional` phase. Any byte read or written in either direction resets the clock. On expiry the proxy attempts to shut down both write halves with FIN rather than RST. The attempt is bounded by a close grace period and the absolute session deadline, so a peer that stopped reading cannot hold the connection permit; a failed or timed-out attempt can leave the peer without FIN. |
+| Idle (`tcp_idle_timeout_ms`) | per listener, opt-in | The `copy_bidirectional` phase. Any byte read or written in either direction resets the clock. On expiry the proxy attempts to shut down both write halves with FIN rather than RST. The attempt is bounded by a close grace period and the max-duration deadline (`tcp_max_duration_secs`), so a peer that stopped reading cannot hold the connection permit; a failed or timed-out attempt can leave the peer without FIN. |
 | Max duration (`tcp_max_duration_secs`) | per listener | Everything from admission: shared setup, forwarding, and Hyper's TLS handshake. |
 | Upstream connect | 10 seconds, fixed | DNS resolution and TCP connect, wrapped in `tokio::time::timeout`. |
 
