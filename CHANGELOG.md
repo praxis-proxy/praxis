@@ -19,6 +19,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- TCP listeners accept `tcp_idle_timeout_ms`, which closes a session after
+  no bytes move in either direction for the configured duration. The timeout
+  is off unless set; when set, the close attempts to shut down both write
+  halves with FIN rather than RST, though a failed or timed-out attempt can
+  leave the peer without FIN. An idle window shorter than the five-minute
+  `tcp_session_timeout_ms` default keeps that cap as extra protection; a
+  window of five minutes or longer suppresses it so the idle timer can
+  govern the session. An explicit session timeout always applies, and the
+  earliest deadline wins.
+
 - HTTP filters can read the downstream connection's client port and local
   address from `HttpFilterContext::client_socket_addr` and
   `local_socket_addr`, including in outbound chains and on `CONNECT`.

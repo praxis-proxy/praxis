@@ -101,9 +101,10 @@ watch exists) is applied on the watcher's first pass.
 - Grouped TCP listeners (same upstream, cluster and timeouts) whose
   `filter_chains` or `max_connections` disagree.
 - A change to a bound TCP listener's `upstream`, `cluster`,
-  `tcp_session_timeout_ms` or `tcp_max_duration_secs`, removal of a bound TCP
-  listener, or a change to `insecure_options.allow_private_upstreams` while
-  TCP listeners exist. The TCP service captures these at startup.
+  `tcp_session_timeout_ms`, `tcp_idle_timeout_ms` or
+  `tcp_max_duration_secs`, removal of a bound TCP listener, or a change to
+  `insecure_options.allow_private_upstreams` while TCP listeners exist. The
+  TCP service captures these at startup.
 - A change to a bound HTTP listener's `forward_proxy` block (`forward-proxy`
   builds; including adding or removing the block), removal of a bound
   listener that has one, or a change to
@@ -249,10 +250,19 @@ rules in production. The default configuration binds to `127.0.0.1:8080`.
 TCP listeners set `protocol: tcp` and exactly one of `upstream` (a static
 address) or `cluster` (load-balanced). Filter chains are optional.
 
+- `tcp_idle_timeout_ms` closes a session after no bytes move in either
+  direction for that duration. It is off unless set. An idle window shorter
+  than the five-minute session default keeps that default as extra
+  protection; a window of five minutes or longer suppresses it so the idle
+  timer can govern a session that stays active that long. Set
+  `tcp_session_timeout_ms` explicitly to keep a hard deadline as well.
 - `tcp_session_timeout_ms` is a hard deadline after which active connections
-  are terminated, regardless of activity.
+  are terminated, regardless of activity. It defaults to 300,000 ms (5
+  minutes) when `tcp_idle_timeout_ms` is unset or shorter than five minutes.
 - `tcp_max_duration_secs` caps the total session duration, regardless of
   activity.
+
+All three clocks are independent; the earliest deadline wins.
 
 [TCP Proxy](../architecture/tcp-proxy.md) explains when each clock starts.
 
@@ -262,8 +272,9 @@ listeners:
     address: "0.0.0.0:5432"
     protocol: tcp
     upstream: "10.0.0.1:5432"
-    tcp_session_timeout_ms: 300000   # 5 minutes
-    tcp_max_duration_secs: 3600      # 1 hour
+    tcp_idle_timeout_ms: 300000      # 5 minutes idle
+    tcp_session_timeout_ms: 3600000  # 1 hour hard deadline
+    tcp_max_duration_secs: 86400     # 24 hours
 ```
 
 ### Downstream Read Timeout

@@ -417,14 +417,15 @@ The `reason` label says why it closed:
 | `completed` | Normal forwarding finished (both directions saw EOF) |
 | `error` | Forwarding stopped on an I/O error |
 | `shutdown` | The server shut down while forwarding |
-| `session_timeout` | The idle `session_timeout` elapsed |
+| `session_timeout` | The hard `session_timeout` deadline elapsed |
+| `idle_timeout` | No bytes moved in either direction for the `idle_timeout` |
 | `max_duration` | The overall `max_duration` elapsed and the session was force-closed |
 | `sni_timeout` | SNI peek timed out before routing |
 | `filter_rejection` | Connect filters rejected the connection |
 | `connect_failure` | Upstream connection failed |
 | `peeked_write_error` | Writing peeked bytes to upstream failed |
 
-The first five are reported after forwarding; the last four are early closes
+The first six are reported after forwarding; the last four are early closes
 that never reached it.
 
 #### `praxis_tcp_connections_total` (counter)
@@ -437,9 +438,9 @@ rates and concurrency.
 
 Bytes forwarded, from the proxy's side: `received` is client to upstream,
 `sent` is upstream to client. Recorded once per connection after forwarding
-ends. A session closed by idle timeout, shutdown, or the `max_duration`
-force-close still reports what it forwarded. Peeked TLS `ClientHello` bytes
-count in `received`.
+ends. A session closed by the idle or session timeout, shutdown, or the
+`max_duration` force-close still reports what it forwarded. Peeked TLS
+`ClientHello` bytes count in `received`.
 
 #### `praxis_tcp_active_connections` (gauge)
 

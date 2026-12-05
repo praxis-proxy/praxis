@@ -202,9 +202,22 @@ pub struct Listener {
     /// connections are terminated after this duration regardless of
     /// whether data is in flight. Only applies to `protocol: tcp`
     /// listeners; rejected on HTTP listeners. Defaults to 300,000 ms
-    /// (5 minutes) for TCP listeners when not set.
+    /// (5 minutes) when `tcp_idle_timeout_ms` is unset or shorter than five
+    /// minutes.
     #[serde(default)]
     pub tcp_session_timeout_ms: Option<u64>,
+
+    /// Idle timeout in milliseconds for TCP forwarding sessions.
+    ///
+    /// When no bytes move in either direction for this duration, the
+    /// session closes gracefully. Only applies to `protocol: tcp`
+    /// listeners; rejected on HTTP listeners. Off unless set. An idle
+    /// window shorter than the five-minute session default keeps that
+    /// default; a window of five minutes or longer suppresses it. The hard
+    /// `tcp_session_timeout_ms` and `tcp_max_duration_secs` limits still
+    /// apply when set, and the earliest deadline wins.
+    #[serde(default)]
+    pub tcp_idle_timeout_ms: Option<u64>,
 
     /// Maximum total session duration in seconds for TCP listeners.
     ///
