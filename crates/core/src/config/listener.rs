@@ -202,7 +202,8 @@ pub struct Listener {
     /// connections are terminated after this duration regardless of
     /// whether data is in flight. Only applies to `protocol: tcp`
     /// listeners; rejected on HTTP listeners. Defaults to 300,000 ms
-    /// (5 minutes) for TCP listeners unless `tcp_idle_timeout_ms` is set.
+    /// (5 minutes) when `tcp_idle_timeout_ms` is unset or shorter than five
+    /// minutes.
     #[serde(default)]
     pub tcp_session_timeout_ms: Option<u64>,
 

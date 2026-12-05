@@ -359,8 +359,15 @@ impl PingoraTcpProxy {
         };
 
         if matches!(reason, TcpCloseReason::IdleTimeout | TcpCloseReason::SessionTimeout) {
-            shutdown_quietly(&mut counted, state.upstream_addr).await;
-            shutdown_quietly(&mut tracked_upstream, state.upstream_addr).await;
+            // Bound the whole close by one grace period and the absolute
+            // session deadline, whichever is sooner.
+            let now = tokio::time::Instant::now();
+            let close_deadline = now + SHUTDOWN_GRACE_TIMEOUT;
+            let close_deadline = state
+                .deadline
+                .map_or(close_deadline, |deadline| deadline.min(close_deadline));
+            close_quietly(&mut *counted.inner, state.upstream_addr, close_deadline).await;
+            close_quietly(&mut *tracked_upstream.inner, state.upstream_addr, close_deadline).await;
         }
         reason
     }
@@ -1050,18 +1057,67 @@ async fn wait_for_idle(idle: &IdleTracker, timeout: Option<Duration>) {
     }
 }
 
+/// Remaining time in a close attempt, or zero once the deadline passed.
+fn close_budget(deadline: tokio::time::Instant) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now())
+}
+
+/// Shut down and drain one stream, best effort, within `deadline`.
+///
+/// Shutting down the write half sends FIN. Draining the read half afterwards
+/// discards buffered input so dropping a socket with unread data does not turn
+/// the close into a reset. Both steps are bounded by `deadline`.
+async fn close_quietly<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    upstream_addr: &str,
+    deadline: tokio::time::Instant,
+) {
+    shutdown_quietly(stream, upstream_addr, deadline).await;
+    drain_quietly(stream, upstream_addr, deadline).await;
+}
+
 /// Shut down a stream's write half, logging rather than failing the close path.
 ///
-/// Bounded by [`SHUTDOWN_GRACE_TIMEOUT`] so a peer that stopped reading cannot
-/// block the flush and hold the connection permit.
-async fn shutdown_quietly<S: AsyncWrite + Unpin>(stream: &mut S, upstream_addr: &str) {
-    match tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, stream.shutdown()).await {
+/// Bounded by `deadline` so a peer that stopped reading cannot block the flush
+/// and hold the connection permit.
+async fn shutdown_quietly<S: AsyncWrite + Unpin>(stream: &mut S, upstream_addr: &str, deadline: tokio::time::Instant) {
+    let budget = close_budget(deadline);
+    if budget.is_zero() {
+        debug!(upstream = %upstream_addr, "skipping TCP stream shutdown after the deadline");
+        return;
+    }
+    match tokio::time::timeout(budget, stream.shutdown()).await {
         Ok(Ok(())) => {},
         Ok(Err(e)) => debug!(upstream = %upstream_addr, error = %e, "could not shut down TCP stream"),
         Err(_) => {
-            let timeout_ms = u64::try_from(SHUTDOWN_GRACE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            let timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
             debug!(upstream = %upstream_addr, timeout_ms, "TCP stream shutdown timed out");
         },
+    }
+}
+
+/// Read and discard buffered input until EOF or the close deadline.
+async fn drain_quietly<S: AsyncRead + Unpin>(stream: &mut S, upstream_addr: &str, deadline: tokio::time::Instant) {
+    let budget = close_budget(deadline);
+    if budget.is_zero() {
+        return;
+    }
+    let mut buf = [0_u8; 4_096];
+    let result = tokio::time::timeout(budget, async {
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return,
+                Ok(_) => {},
+                Err(e) => {
+                    debug!(upstream = %upstream_addr, error = %e, "TCP stream drain ended");
+                    return;
+                },
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        debug!(upstream = %upstream_addr, "TCP stream drain timed out");
     }
 }
 
@@ -1399,6 +1455,23 @@ mod tests {
 
     use super::*;
 
+    /// A stream whose write half never finishes shutting down.
+    struct StalledShutdown;
+
+    impl AsyncWrite for StalledShutdown {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
     #[tokio::test]
     async fn forward_completed_returns_completed_reason() {
         let (_tx, mut rx) = watch::channel(false);
@@ -1571,7 +1644,8 @@ mod tests {
         use tokio::io::AsyncReadExt as _;
 
         let (mut stream, mut peer) = tokio::io::duplex(8);
-        shutdown_quietly(&mut stream, "10.0.0.1:5432").await;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+        shutdown_quietly(&mut stream, "10.0.0.1:5432", deadline).await;
         let mut byte = [0_u8; 1];
         assert_eq!(
             peer.read(&mut byte).await.expect("peer read"),
@@ -1582,24 +1656,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_quietly_gives_up_on_a_stalled_peer() {
-        struct StalledShutdown;
-
-        impl AsyncWrite for StalledShutdown {
-            fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-                Poll::Ready(Ok(buf.len()))
-            }
-
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Pending
-            }
-        }
-
         let mut stream = StalledShutdown;
-        let shutdown = shutdown_quietly(&mut stream, "10.0.0.1:5432");
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+        let shutdown = shutdown_quietly(&mut stream, "10.0.0.1:5432", deadline);
         tokio::pin!(shutdown);
         assert!(
             tokio::time::timeout(Duration::from_millis(1), &mut shutdown)
@@ -1611,6 +1670,33 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), shutdown)
             .await
             .expect("the shutdown must give up after the grace period");
+    }
+
+    #[tokio::test]
+    async fn shutdown_quietly_skips_after_the_deadline() {
+        let mut stream = StalledShutdown;
+        let deadline = tokio::time::Instant::now();
+        let shutdown = shutdown_quietly(&mut stream, "10.0.0.1:5432", deadline);
+        tokio::time::timeout(Duration::from_millis(1), shutdown)
+            .await
+            .expect("an elapsed close deadline must not wait");
+    }
+
+    #[tokio::test]
+    async fn close_quietly_drains_buffered_input() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut stream, mut peer) = tokio::io::duplex(64);
+        peer.write_all(b"pending").await.expect("peer write");
+        peer.shutdown().await.expect("peer shutdown");
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+        close_quietly(&mut stream, "10.0.0.1:5432", deadline).await;
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            stream.read(&mut byte).await.expect("stream read"),
+            0,
+            "buffered input is drained before the stream is dropped"
+        );
     }
 
     #[tokio::test(start_paused = true)]
