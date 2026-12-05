@@ -31,10 +31,11 @@ Praxis fails closed on ambiguous configuration:
   record that rebinds after startup cannot steer traffic to loopback,
   RFC 1918, or `169.254.169.254`. See
   [Private upstream endpoints](#private-upstream-endpoints) for the opt-in.
-- Policy engine outbound calls (JWKS, token exchange, CIBA backchannel) share
-  the proxy's sub-request connector. Private DNS answers (loopback,
-  RFC 1918, link-local, cloud metadata, and CGNAT) are skipped, and a call
-  with no public answer is refused. Each name resolves once, to prevent
+- Policy engine outbound calls (JWKS, token exchange, introspection,
+  Kubernetes API, fetched metadata, CIBA backchannel) share the proxy's
+  sub-request connector. Private DNS answers (loopback, RFC 1918,
+  link-local, cloud metadata, and CGNAT) are skipped, and a call with no
+  public answer is refused. Each name resolves once, to prevent
   rebinding. Use `allow_private_idp` for an in-cluster provider.
 - Policy engine TLS always verifies certificates and hostnames against the
   platform trust store, including `SSL_CERT_FILE` and `SSL_CERT_DIR`. Cluster
@@ -137,9 +138,10 @@ claim mapping.
 
 When a policy injects identity into upstream headers (`assertions.request`),
 restrict backend access to trusted proxy paths so callers cannot bypass the
-assertions ([header assertions][policy-headers]). Basic auth identities are
-being added to PPE; check the PPE version in your Core build. The
-[basic_auth filter][basic-auth] is deprecated, stores credentials in
+assertions ([header assertions][policy-headers]). PPE's `identity/basic`
+is compiled in, but the `policy` filter does not give it the client host or
+Basic challenge it needs; see the [policy filter reference][policy-filter].
+The [basic_auth filter][basic-auth] is deprecated, stores credentials in
 plaintext, and is for development and testing only.
 
 ### Network controls
@@ -217,6 +219,7 @@ Use these only in development:
 - **An empty IP ACL allowlist** permits all traffic.
 
 [policy-guide]: ../security/policy-enforcement.md
+[policy-filter]: ../filters/http/security/policy.md
 [policy-identity]:
   https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/identity.md
 [basic-auth]: ../filters/http/security/basic_auth.md

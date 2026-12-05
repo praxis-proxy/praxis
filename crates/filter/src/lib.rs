@@ -152,8 +152,8 @@ pub use builtins::{
 };
 #[cfg(feature = "policy-engine")]
 pub use builtins::{
-    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, fips_crypto_blocker,
-    register_policy_plugin_factory,
+    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, PolicySecretProviderFactoryFn,
+    fips_crypto_blocker, register_policy_plugin_factory, register_secret_provider_factory,
 };
 /// Why a `policy` filter registered by another factory cannot run under
 /// `PRAXIS_REQUIRE_FIPS`: this build has no Policy capability evidence for it.

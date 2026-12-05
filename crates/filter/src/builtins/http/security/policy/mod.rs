@@ -177,7 +177,9 @@
 //! See [Vault delegation recipes].
 //!
 //! Vault delegation is separate from the `secrets:` registry, for which
-//! the filter registers only the `env` provider.
+//! the filter registers the `env` and `file` providers, `vault` when Policy's
+//! Vault backend is compiled in, and the kinds a host adds with
+//! [`register_secret_provider_factory`].
 //!
 //! # Header assertions
 //!
@@ -298,6 +300,7 @@ mod error;
 mod feature_tests;
 mod filter;
 mod host_plugins;
+mod host_secret_providers;
 mod json_rpc;
 mod llm;
 mod request_context;
@@ -305,17 +308,20 @@ mod request_facts;
 mod request_headers;
 mod request_state;
 mod response_rules;
+mod secret_providers;
+mod secret_refresh;
 mod transport;
 
 pub use context::{PolicyResponseContext, PolicyResponseOutput};
 pub use filter::PolicyFilter;
 pub use host_plugins::{PolicyPluginFactoryFn, register_policy_plugin_factory};
+pub use host_secret_providers::{PolicySecretProviderFactoryFn, register_secret_provider_factory};
 
 /// Why this build's `policy` filter cannot run under `PRAXIS_REQUIRE_FIPS`,
 /// if it cannot.
 ///
-/// Checks what is compiled in, not runtime readiness: host plugin factories
-/// carry no FIPS evidence, Policy's crypto capability report must be the
+/// Checks what is compiled in, not runtime readiness: host plugin and secret
+/// provider factories carry no FIPS evidence, Policy's crypto capability report must be the
 /// FIPS profile, and the request limiter has not been validated with
 /// the FIPS backend. A missing provider or non-FIPS OpenSSL defaults fail
 /// filter construction instead, when the engine initializes or JWT config
@@ -328,16 +334,58 @@ pub use host_plugins::{PolicyPluginFactoryFn, register_policy_plugin_factory};
 /// }
 /// ```
 pub fn fips_crypto_blocker() -> Option<String> {
-    assess_fips(host_plugins::host_plugin_count(), &ppe::crypto_capability_report())
+    HostRegistrations::snapshot().fips_blocker()
 }
 
-/// [`fips_crypto_blocker`] for a given host plugin count and capability report.
+/// One filter build's copy of the host registrations.
+///
+/// The FIPS decision and every engine the build installs read this one copy,
+/// so the factories checked are the factories installed.
+struct HostRegistrations {
+    /// Host plugin factories, by kind.
+    plugins: Vec<(String, PolicyPluginFactoryFn)>,
+    /// Host secret provider factories, by kind.
+    secret_providers: Vec<(String, PolicySecretProviderFactoryFn)>,
+}
+
+impl HostRegistrations {
+    /// Copy the current registrations.
+    fn snapshot() -> Self {
+        Self {
+            plugins: host_plugins::host_plugin_makers(),
+            secret_providers: host_secret_providers::host_secret_provider_makers(),
+        }
+    }
+
+    /// [`fips_crypto_blocker`] for these registrations.
+    ///
+    /// [`fips_crypto_blocker`]: fips_crypto_blocker
+    fn fips_blocker(&self) -> Option<String> {
+        assess_fips(
+            self.plugins.len(),
+            self.secret_providers.len(),
+            &ppe::crypto_capability_report(),
+        )
+    }
+}
+
+/// [`fips_crypto_blocker`] for given host registration counts and capability
+/// report.
 ///
 /// [`fips_crypto_blocker`]: fips_crypto_blocker
-fn assess_fips(host_plugins: usize, report: &ppe::CryptoCapabilityReport) -> Option<String> {
+fn assess_fips(
+    host_plugins: usize,
+    host_secret_providers: usize,
+    report: &ppe::CryptoCapabilityReport,
+) -> Option<String> {
     if host_plugins > 0 {
         return Some(format!(
             "{host_plugins} host policy plugin factories are registered, with no FIPS capability evidence"
+        ));
+    }
+    if host_secret_providers > 0 {
+        return Some(format!(
+            "{host_secret_providers} host secret provider factories are registered, with no FIPS capability evidence"
         ));
     }
     if !report.fips_profile_is_safe() {
@@ -405,6 +453,11 @@ mod bodyless_tests;
 #[cfg(feature = "policy-builtins")]
 #[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod head_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::expect_used, reason = "tests")]
+mod secret_refresh_tests;
 
 #[cfg(all(test, feature = "policy-crypto-fips"))]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]

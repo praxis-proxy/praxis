@@ -18,7 +18,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig},
+    config::{BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
     context::{PolicyResponseContext, PolicyResponseOutput},
     filter::{PolicyFilter, ResponseCustomState},
 };
@@ -940,6 +940,7 @@ fn build_filter_with_meta(config_path: String, context_meta: ContextMetaConfig) 
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             context_meta,
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -1063,6 +1064,7 @@ fn build_filter_with_context(
             llm: super::config::LlmOptions::default(),
             context_headers,
             context_meta,
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -1386,6 +1388,7 @@ fn filter_config(config_path: String) -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     }
 }
 
@@ -1623,6 +1626,7 @@ fn rejects_zero_max_buffer_bytes() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("zero max_buffer_bytes must be rejected"),
@@ -1646,6 +1650,7 @@ fn rejects_oversized_max_buffer_bytes() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("oversized max_buffer_bytes must be rejected"),
@@ -2748,6 +2753,7 @@ async fn missing_protocol_metadata_passes_when_not_required() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let filter = PolicyFilter::new(cfg, None).expect("filter should construct");
 
@@ -3595,6 +3601,7 @@ async fn response_phase_without_request_identity_fails_closed() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let filter = PolicyFilter::new(cfg, None).expect("filter should construct");
 
@@ -4125,6 +4132,7 @@ fn try_build_filter_allowing_private(
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         Some(connector),
     )
@@ -4188,7 +4196,7 @@ fn a_factory_may_register_another_kind_while_factories_are_built() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let kinds: Vec<String> = super::host_plugins::host_plugin_factories()
+        let kinds: Vec<String> = super::host_plugins::host_plugin_factories(&super::host_plugins::host_plugin_makers())
             .into_iter()
             .map(|(kind, _)| kind)
             .collect();
@@ -4811,29 +4819,358 @@ async fn an_asserted_secret_stays_redacted_on_the_response_half() {
     );
 }
 
-/// PPE's `file` provider checks `base_dir` containment by re-resolving the
-/// path after opening it, which a symlink swap can defeat, so it stays
-/// unregistered.
+/// A `kind: file` provider body confined to `base_dir`, for
+/// [`write_secret_assertion_config`].
+fn file_provider(base_dir: &std::path::Path) -> String {
+    format!("file, base_dir: {:?}", base_dir.to_str().expect("utf8 path"))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_backed_secret_is_refused_at_load() {
-    let (_dir, path) = write_secret_assertion_config("file", "upstream.key");
+async fn a_file_backed_secret_loads_and_resolves() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    std::fs::write(secrets.path().join("upstream.key"), "file-secret\n").expect("write secret");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(secrets.path()), "upstream.key");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("file-secret"),
+        "the file's bytes, less the trailing newline, are asserted"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_secret_symlinked_outside_base_dir_is_refused() {
+    let root = TempDir::new().expect("create tempdir");
+    let base = root.path().join("secrets");
+    std::fs::create_dir(&base).expect("create base_dir");
+    std::fs::write(root.path().join("outside.key"), "outside").expect("write outside file");
+    std::os::unix::fs::symlink("../outside.key", base.join("upstream.key")).expect("symlink");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(&base), "upstream.key");
+
+    let message = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a secret leaving `base_dir` must not load")
+        .to_string();
+    assert!(message.contains("base_dir"), "the error names the containment");
+    assert!(!message.contains("outside"), "the error must not echo the file");
+}
+
+/// A `kind: vault` provider body for [`write_secret_assertion_config`], which
+/// splices it after `kind:` in a flow mapping.
+const VAULT_PROVIDER: &str =
+    r#"vault, address: "https://vault.example.test:8200", auth: { method: kubernetes, role: praxis }"#;
+
+#[test]
+fn a_vault_secret_provider_loads_in_validation() {
+    let (_dir, path) = write_secret_assertion_config(VAULT_PROVIDER, r#""secret/app#api_key""#);
     let registry = FilterRegistry::with_builtins().with_validation_only(true);
-    let offline = registry
+
+    assert!(
+        registry.build_policy(&policy_filter_config(&path)).is_ok(),
+        "a `vault` provider must load without contacting Vault"
+    );
+}
+
+#[test]
+fn a_vault_secret_provider_without_auth_is_refused_by_the_vault_backend() {
+    let provider = r#"vault, address: "https://vault.example.test:8200""#;
+    let (_dir, path) = write_secret_assertion_config(provider, r#""secret/app#api_key""#);
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    let message = registry
         .build_policy(&policy_filter_config(&path))
         .err()
-        .expect("validation must reject file providers");
-    let err = PolicyFilter::new(filter_config(path), None)
-        .err()
-        .expect("a `file` provider must not load");
+        .expect("a `vault` provider without `auth` must not load")
+        .to_string();
     assert!(
-        offline.to_string().contains("not registered"),
-        "expected the 'not registered' diagnostic"
+        message.contains("auth") && !message.contains("not registered"),
+        "the Vault backend, not a missing registration, rejects it"
     );
-    let msg = err.to_string();
+}
+
+// -----------------------------------------------------------------------------
+// Host-supplied secret providers
+// -----------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+
+use ppe::praxis_policy_core::secrets::{
+    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, SecretsHealth,
+    backends::EnvSecretProviderFactory,
+};
+
+use super::register_secret_provider_factory;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_registered_secret_provider_kind_resolves_secrets() {
+    let kind = "test-host-echo-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "echoed-value");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("echoed-value"),
+        "the host provider resolves the asserted secret"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_registered_secret_provider_replaces_env() {
+    register_secret_provider_factory("env", Arc::new(|| Box::new(MarkerEnvFactory)));
+    let (_dir, path) = write_secret_assertion_config("env", ENV_REPLACEMENT_MARKER_REF);
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
     assert!(
-        msg.contains("`file`") && msg.contains("not registered"),
-        "the error must name the unregistered kind"
+        asserted_api_key(&ctx).as_deref() == Some(ENV_REPLACEMENT_MARKER_VALUE),
+        "only the host `env` provider resolves this test's marker reference"
     );
+}
+
+#[test]
+fn host_secret_providers_survive_a_rebuild() {
+    let kind = "test-host-reload-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "stable");
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    for build in ["startup", "reload"] {
+        assert!(
+            registry.build_policy(&policy_filter_config(&path)).is_ok(),
+            "the {build} validation must accept the host kind"
+        );
+        assert!(
+            PolicyFilter::new(filter_config(path.clone()), None).is_ok(),
+            "the {build} build must accept the host kind"
+        );
+    }
+}
+
+/// Set once the build thread of the mid-build registration test has built
+/// the kind it registered after its snapshot.
+static MID_BUILD_KIND_BUILT: AtomicBool = AtomicBool::new(false);
+
+/// A reference only [`MarkerEnvFactory`] resolves. The bundled `env`
+/// provider fails on it, since no such variable is set, so a resolved value
+/// shows the replacement built this test's provider, whatever other tests do.
+const ENV_REPLACEMENT_MARKER_REF: &str = "PRAXIS_TEST_ENV_REPLACEMENT_MARKER_UNSET";
+
+/// The value [`MarkerEnvFactory`] returns for [`ENV_REPLACEMENT_MARKER_REF`].
+const ENV_REPLACEMENT_MARKER_VALUE: &str = "env-replacement-marker";
+
+/// A secret provider that returns the reference as the value.
+struct EchoSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for EchoSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`EchoSecretProvider`] under the kind it holds.
+struct EchoSecretProviderFactory(&'static str);
+
+impl SecretProviderFactory for EchoSecretProviderFactory {
+    fn kind(&self) -> &str {
+        self.0
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(EchoSecretProvider))
+    }
+}
+
+/// An `env` factory whose provider answers [`ENV_REPLACEMENT_MARKER_REF`]
+/// and otherwise behaves like the bundled one, so tests sharing the process
+/// still read real variables.
+struct MarkerEnvFactory;
+
+impl SecretProviderFactory for MarkerEnvFactory {
+    fn kind(&self) -> &'static str {
+        "env"
+    }
+
+    fn build(&self, config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(MarkerEnvProvider(EnvSecretProviderFactory.build(config)?)))
+    }
+}
+
+/// Built by [`MarkerEnvFactory`]: the marker, or a read through the bundled
+/// `env` provider.
+struct MarkerEnvProvider(Arc<dyn SecretProvider>);
+
+#[async_trait::async_trait]
+impl SecretProvider for MarkerEnvProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        if reference == ENV_REPLACEMENT_MARKER_REF {
+            return Ok(zeroize::Zeroizing::new(ENV_REPLACEMENT_MARKER_VALUE.to_owned()));
+        }
+        self.0.get_secret(reference).await
+    }
+
+    fn tracks_rotation(&self) -> bool {
+        self.0.tracks_rotation()
+    }
+}
+
+/// Reads served by [`CountingSecretProvider`].
+static RESPONSE_ENGINE_SECRET_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// A secret provider that counts its reads and returns the reference.
+struct CountingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for CountingSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        RESPONSE_ENGINE_SECRET_READS.fetch_add(1, Ordering::SeqCst);
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`CountingSecretProvider`] for the response-engine test kind.
+struct CountingSecretProviderFactory;
+
+impl SecretProviderFactory for CountingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-response-engine-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(CountingSecretProvider))
+    }
+}
+
+/// Prepend a `secrets:` block to the policy at `path`.
+fn declare_secrets(path: &str, block: &str) {
+    let yaml = std::fs::read_to_string(path).expect("read policy");
+    std::fs::write(path, format!("{block}{yaml}")).expect("write policy");
+}
+
+/// Write an inference policy with a response-context engine and secrets
+/// from a counting host provider and a `file` provider under `base_dir`.
+fn write_response_context_secrets_config(base_dir: &std::path::Path) -> (TempDir, String) {
+    register_secret_provider_factory(
+        "test-host-response-engine-secrets",
+        Arc::new(|| Box::new(CountingSecretProviderFactory)),
+    );
+    std::fs::write(base_dir.join("upstream.key"), "file-secret").expect("write secret");
+    let (dir, path) = write_llm_response_context_config(false);
+    let file = file_provider(base_dir);
+    declare_secrets(
+        &path,
+        &format!(
+            "secrets:
+  providers:
+    host: {{ kind: test-host-response-engine-secrets }}
+    local: {{ kind: {file} }}
+  values:
+    host_key: {{ provider: host, ref: host-value }}
+    file_key: {{ provider: local, ref: upstream.key }}
+"
+        ),
+    );
+    (dir, path)
+}
+
+#[test]
+fn declared_secrets_resolve_on_the_response_context_engine() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let (_dir, path) = write_response_context_secrets_config(secrets.path());
+    let filter = build_read_write_filter(path);
+
+    let engine = filter
+        .response_context_engine()
+        .expect("an inference post hook builds a response-context engine");
+    for provider in ["host", "local"] {
+        assert!(
+            matches!(engine.secrets_health(provider), SecretsHealth::Resolved(_)),
+            "the response-context engine resolves `{provider}`"
+        );
+    }
+    assert_eq!(
+        RESPONSE_ENGINE_SECRET_READS.load(Ordering::SeqCst),
+        2,
+        "each engine reads the host secret itself"
+    );
+}
+
+#[test]
+fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
+    let owner = std::thread::current().id();
+    register_secret_provider_factory(
+        "test-host-registers-mid-build",
+        Arc::new(move || {
+            if std::thread::current().id() == owner {
+                register_secret_provider_factory(
+                    "test-host-registered-mid-build",
+                    Arc::new(move || {
+                        if std::thread::current().id() == owner {
+                            MID_BUILD_KIND_BUILT.store(true, Ordering::SeqCst);
+                        }
+                        Box::new(EchoSecretProviderFactory("test-host-registered-mid-build"))
+                    }),
+                );
+            }
+            Box::new(EchoSecretProviderFactory("test-host-registers-mid-build"))
+        }),
+    );
+    let (_dir, path) = write_llm_response_context_config(false);
+    let filter = build_read_write_filter(path);
+
+    assert!(
+        filter.response_context_engine().is_some(),
+        "an inference post hook builds a second engine"
+    );
+    assert!(
+        !MID_BUILD_KIND_BUILT.load(Ordering::SeqCst),
+        "every engine installs the registrations the FIPS check counted, not later ones"
+    );
+}
+
+#[test]
+fn a_vault_secret_loads_with_a_response_context_engine_in_validation() {
+    let (_dir, path) = write_llm_response_context_config(false);
+    declare_secrets(
+        &path,
+        &format!(
+            r#"secrets:
+  providers:
+    vault: {{ kind: {VAULT_PROVIDER} }}
+  values:
+    vault_key: {{ provider: vault, ref: "secret/app#api_key" }}
+"#
+        ),
+    );
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    assert!(
+        registry.build_policy(&policy_filter_config(&path)).is_ok(),
+        "a `vault` provider must load beside a response-context engine"
+    );
+}
+
+/// The `x-api-key` value the request phase asserted, if any.
+fn asserted_api_key(ctx: &crate::HttpFilterContext<'_>) -> Option<String> {
+    ctx.request_headers_to_set
+        .iter()
+        .find(|(name, _)| name.as_str() == "x-api-key")
+        .and_then(|(_, value)| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4887,6 +5224,7 @@ routes:
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = PolicyFilter::new(cfg, None)
         .err()
@@ -5462,6 +5800,7 @@ fn build_filter_with_llm(config_path: String, llm: super::config::LlmOptions) ->
             llm,
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -5852,6 +6191,7 @@ fn the_lower_ceiling_binds_when_both_apply() {
             },
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -5920,21 +6260,11 @@ fn rejects_an_out_of_range_inference_ceiling() {
         let (_dir, path) = write_llm_route_config();
         let err = PolicyFilter::new(
             PolicyFilterConfig {
-                environment: None,
-                config_path: path,
-                allow_private_idp: false,
-                trusted_private_endpoints: vec![],
-                trusted_proxies: vec![],
-                body_access: BodyAccessMode::ReadOnly,
-                require_protocol_metadata: true,
-                init_timeout_secs: 30,
-                max_buffer_bytes: 10_485_760,
                 llm: super::config::LlmOptions {
                     max_request_bytes,
                     ..Default::default()
                 },
-                context_headers: HashMap::default(),
-                context_meta: ContextMetaConfig::default(),
+                ..filter_config(path)
             },
             None,
         )
@@ -6009,6 +6339,7 @@ fn build_read_write_filter(config_path: String) -> PolicyFilter {
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -6035,6 +6366,7 @@ fn build_hook_read_write_filter(config_path: String) -> PolicyFilter {
             llm,
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -8381,7 +8713,7 @@ fn a_post_only_resource_route_is_an_entity_route() {
 fn prompt_and_resource_result_rules_fail_filter_construction() {
     for entity in ["prompt", "resource"] {
         let (_dir, path) = write_entity_config_with_routes(&format!(
-            "routes:\n  - {entity}: example\n    result:\n      ssn: \"str | mask(2)\"\n"
+            "routes:\n  - {entity}: example\n    result:\n      description: \"str | mask(2)\"\n"
         ));
         for access in ["read_only", "read_write"] {
             let config = serde_yaml::from_str(&format!("config_path: {path}\nbody_access: {access}\n"))
@@ -9439,6 +9771,7 @@ fn an_http_route_beside_entity_routes_fails_filter_construction() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = PolicyFilter::new(cfg, None).err().expect("construction must fail");
     assert!(
@@ -9646,6 +9979,7 @@ fn minimal_cfg() -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     }
 }
 
@@ -9694,6 +10028,7 @@ fn policy_filter_new_rejects_non_reserved_context_header() {
         llm: super::config::LlmOptions::default(),
         context_headers,
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("a non-reserved context_header must be rejected at construction"),

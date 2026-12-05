@@ -31,7 +31,6 @@ use ppe::praxis_policy_core::{
     http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
     identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
     ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
-    secrets::backends::EnvSecretProviderFactory,
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 
@@ -52,6 +51,7 @@ use super::{
         VIOLATION_HEADER, auth_rejection, deny_with_body, json_rpc_error_envelope_bytes, json_rpc_error_rejection,
         llm_deny_rejection, llm_error_envelope_bytes_within, rate_limit_json_rpc_rejection, rate_limit_rejection,
     },
+    host_plugins::PolicyPluginFactoryFn,
     json_rpc::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
         reserialize_json_rpc_response_body,
@@ -61,6 +61,8 @@ use super::{
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
     response_rules::{ensure_supported_entity_results, metadata_only_policy},
+    secret_providers::secret_provider_registry,
+    secret_refresh::SecretRefresher,
     transport::PolicyHttpTransport,
 };
 use crate::{
@@ -107,8 +109,9 @@ pub(super) enum ResponseCustomState {
 ///
 /// It provides:
 ///
-/// - **Identity and authorization:** independently validated user, agent and workload identities through JWTs or API
-///   keys; attribute-based rules and embedded Cedar, CEL and OPA/Rego decisions.
+/// - **Identity and authorization:** independently validated user, agent and workload identities through JWTs, API
+///   keys, OAuth token introspection or Kubernetes `TokenReview`, with optional revocation checks; attribute-based
+///   rules, embedded Cedar, CEL and OPA/Rego decisions, and Kubernetes `SubjectAccessReview`.
 ///
 /// - **Identity delegation:** act on behalf of a user or as an application or workload, select the delegation subject
 ///   and actor, and obtain upstream credentials scoped to the target audience and permissions through OAuth token
@@ -139,14 +142,39 @@ pub(super) enum ResponseCustomState {
 /// selects `policy-builtins`, which registers every Policy builtin plugin
 /// kind, including `ratelimit/limitador`. A narrower build names `policy-engine` or individual `policy-*` builtins plus
 /// one crypto backend; a policy naming a plugin kind the build did not compile in
-/// fails to load. `--no-default-features` leaves the filter out.
+/// fails to load. `identity/basic`, `identity/kubernetes-token-review`,
+/// `oauth/introspection`, `metadata/http` and the `kubernetes-sar` PDP have no
+/// `policy-*` feature of their own and come only with `policy-builtins`.
+/// `--no-default-features` leaves the filter out.
 ///
 /// Authentication uses `identity/jwt` for verified JWTs, including OIDC tokens
 /// and SPIFFE JWT-SVIDs, or `identity/api-key` for opaque keys resolved through
 /// a file or HTTP directory. JWT credentials can come from headers, cookies
 /// or query parameters; header credentials can require `DPoP` proofs. Multiple
 /// resolvers independently populate user, client and workload identity slots.
-/// See [Identity configuration].
+/// `identity/jwt` can discover its JWKS and algorithms from the issuer with
+/// `decoding_key: { kind: oidc_discovery }`. `oauth/introspection` authenticates
+/// opaque bearer tokens through RFC 7662 introspection, and
+/// `identity/kubernetes-token-review` through a Kubernetes `TokenReview`. See
+/// [Identity configuration].
+///
+/// `revocation:` lists `revocation.check` plugins, such as
+/// `oauth/introspection`, that confirm each resolved identity's token is
+/// still active. The engine runs them while evaluating the route, and a
+/// checker that cannot answer denies the request.
+/// `engine_settings.require_revocation: true` fails the load when a route
+/// that authenticates callers has no checker.
+///
+/// The Kubernetes `TokenReview` resolver and the `kubernetes-sar` PDP
+/// (`pdp(kubernetes-sar)` steps) call the API server through the policy
+/// engine's HTTP client. List its host, such as `kubernetes.default.svc`, in
+/// `trusted_private_endpoints`. The platform trust store must include the
+/// cluster CA, for example through `SSL_CERT_FILE`.
+///
+/// `identity/basic` is compiled in but does not fit this filter: the filter
+/// sets no client host, so the plugin's failure limit is per user and anyone
+/// who knows a user ID can lock that user out, and a denial carries
+/// `WWW-Authenticate: Bearer` rather than a Basic challenge.
 ///
 /// The JWT plugin maps verified OIDC claims into identity attributes through
 /// `claim_mapper` presets (`standard`, `keycloak`, `auth0`, `cognito`,
@@ -157,8 +185,10 @@ pub(super) enum ResponseCustomState {
 /// Header assertions project verified identity and mapped claims onto the wire.
 /// `assertions.request` sets upstream headers; `assertions.response` controls
 /// headers sent to the client. Incoming values for asserted names are removed
-/// before injection, even when the source is absent. `strip:` removes additional header names or
-/// prefix patterns. Response contracts must be declared at `global`,
+/// before injection, even when the source is absent. An entry targeting
+/// `Authorization`, `Proxy-Authorization`, `Cookie` or `Set-Cookie` needs
+/// `allow_credential_target: true`, or the policy fails to load. `strip:`
+/// removes additional header names or prefix patterns. Response contracts must be declared at `global`,
 /// `global.defaults.http` or an `http:` route; other placements fail to load.
 /// See [Header assertions].
 ///
@@ -274,7 +304,13 @@ pub(super) enum ResponseCustomState {
 /// JSON-RPC error carrying the request `id`, under the same status. Counters
 /// belong to each limiter instance: they are not shared between replicas and
 /// reset when the configuration reloads. Each IPv6 /64 is one address key,
-/// so pair a per-address limit with a coarser one.
+/// so pair a per-address limit with a coarser one. The filter does not
+/// dispatch `ratelimit.llm_input`, so a limiter on that hook never counts.
+///
+/// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
+/// endpoint whose scheme, host and port are fixed at load, through the policy
+/// engine's HTTP client. Rules and assertions read the response as
+/// `metadata.<name>`. See [Fetched metadata].
 ///
 /// Policy can read a credential from a query parameter
 /// (`credential: { kind: query_param, name: ... }`, with the `read_query`
@@ -289,10 +325,59 @@ pub(super) enum ResponseCustomState {
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
 ///
 /// Vault delegation is separate from the policy's `secrets:` registry.
-/// The filter registers only the `env` secret provider. A `secrets:` block
-/// naming any other provider kind, including `file`, fails to load. Secret
-/// values are read when the filter is built, so a changed value takes effect
-/// on the next restart.
+/// The filter registers the `env` and `file` secret providers, `vault` (Vault
+/// KV v2) in builds with `policy-builtins` or `policy-secrets-vault`, and
+/// every kind the embedding host adds with `register_secret_provider_factory`;
+/// a host kind replaces a bundled one of the same name. A `secrets:` block
+/// naming any other provider kind fails to load. A `file` provider with
+/// `base_dir` opens each reference beneath that directory and refuses a
+/// symlink that leaves it, and any absolute symlink; relative links inside
+/// it, as in a Kubernetes secret volume, are followed. Without `base_dir`, a reference is any path
+/// the proxy can read, so always set `base_dir`. These guarantees belong to
+/// the bundled `file` provider: a host factory registered as `file` replaces
+/// it and decides for itself what `base_dir` means. Vault calls go through the
+/// policy engine's HTTP client, so a Vault at a private address needs
+/// `trusted_private_endpoints`. A policy with an inference post hook builds a
+/// second engine for the response, which reads every declared secret again
+/// under its own `init_timeout_secs`: each build or reload logs in to Vault
+/// twice, and either read failing fails construction.
+///
+/// Declared secret values are re-read off the request path every
+/// `secrets.refresh_interval_secs` (60 by default, 5 to 86400, `0` turns the
+/// timer off) and, with `secrets.watch_files`, 500 ms after the first change
+/// in a directory holding a `file` provider's value or in that provider's
+/// `base_dir`, where Kubernetes rotates a mounted secret by swapping a `..data`
+/// symlink. Refreshes are at least 5 s apart whatever triggers them. Requests
+/// after a refresh that reads a rotated value use it; requests in flight are
+/// unaffected.
+/// `env` values change only on restart. A configuration reload rebuilds the
+/// filter and reads every value again, the only way to force a refresh. A
+/// policy declaring no secret values starts no refresh.
+///
+/// A replaced credential stays in use until a refresh reads its replacement.
+/// How soon that happens depends on the refresh interval, counted from the
+/// end of the last refresh, on how long refreshes take, on the 5 s or so a
+/// watched `file` change waits once any running refresh ends, and, for a
+/// Kubernetes mount, on the kubelet's propagation delay. A removed or
+/// unreadable value keeps its last good value until the filter is rebuilt or
+/// the proxy restarts, so revoke a credential by replacing its value, and
+/// alarm on the metrics below.
+///
+/// Each engine re-reads its values one provider at a time, so a provider that
+/// hangs, such as an unreachable Vault, holds back the providers after it until
+/// the engine's refresh times out at twice the policy's `plugin_timeout` (at
+/// least 1 s). A provider the refresh did not read in time counts as failed.
+///
+/// After each refresh, for each provider backing a declared value and labeled
+/// with the filter's `config_path`, `praxis_policy_secrets_healthy` is `1` when
+/// the refresh read every value, else `0`;
+/// `praxis_policy_secrets_refresh_failures_total` counts refreshes that did
+/// not; and the age of `praxis_policy_secrets_last_success_timestamp_seconds`
+/// is the staleness to alarm on. Each refresh sets both gauges; the counter
+/// appears with the first failed refresh. Since a series lasts until restart,
+/// a removed filter, even one removed before its first refresh, sets its
+/// gauges to `0`, as does a rebuild for each provider it no longer uses. A
+/// failed read logs the secret, provider and reference, never the value.
 ///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
@@ -409,6 +494,9 @@ pub(super) enum ResponseCustomState {
 ///   require_model: true
 ///   require_route: true
 ///   provider: openai
+/// secrets:
+///   refresh_interval_secs: 60   # optional; 0 disables the timer
+///   watch_files: true           # optional
 /// ```
 ///
 /// [PPE documentation]: https://github.com/praxis-proxy/policy/blob/main/docs/content/index.md
@@ -416,6 +504,7 @@ pub(super) enum ResponseCustomState {
 /// [Identity configuration]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/identity.md
 /// [OIDC claim mapping]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#reading-claims-the-way-your-idp-writes-them
 /// [Header assertions]: https://github.com/praxis-proxy/policy/blob/main/docs/content/reference/assertions.md
+/// [Fetched metadata]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/metadata.md
 /// [Vault delegation recipes]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential
 /// [Structured request input]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/pdp.md#structured-request-input
 /// [normalized LLM input example]: https://github.com/praxis-proxy/praxis/blob/main/examples/configs/security/policy-llm-input.yaml
@@ -435,6 +524,9 @@ pub struct PolicyFilter {
     mgr: Arc<PolicyEngine>,
     /// Policy engine view containing only post rules that can run without a response body.
     response_context_mgr: Option<Arc<PolicyEngine>>,
+    /// Re-reads declared secret values in the background; dropping the
+    /// filter stops it.
+    _secret_refresher: Option<Box<SecretRefresher>>,
     /// Derived from the loaded policy: it declares per-entity routes
     /// (tool/prompt/resource/llm). When true, authorization runs at the
     /// body phase, once the request is attributed to an entity.
@@ -541,8 +633,8 @@ impl PolicyFilter {
     /// # Errors
     ///
     /// Returns [`FilterError`] if the referenced YAML cannot be read,
-    /// the policy document fails to parse, or plugin initialization
-    /// fails (e.g., a JWKS endpoint is unreachable).
+    /// the policy document fails to parse, or initialization fails (e.g., a
+    /// JWKS endpoint or a Vault holding declared secrets is unreachable).
     ///
     /// [`FilterError`]: FilterError
     pub(crate) fn new(
@@ -568,7 +660,10 @@ impl PolicyFilter {
         {
             return Err("policy: environment must contain a non-whitespace character".into());
         }
-        refuse_fips_blockers(praxis_tls::provider::required())?;
+        // One copy of the host registrations serves the FIPS check and every
+        // engine below, so a registration made mid-build reaches neither.
+        let host = super::HostRegistrations::snapshot();
+        refuse_fips_blockers(praxis_tls::provider::required(), &host)?;
 
         // Validate addressable, nonzero limits. The pipeline additionally clamps
         // accumulation to body_limits.max_buffer_bytes before invoking this filter.
@@ -623,14 +718,7 @@ impl PolicyFilter {
             );
         }
 
-        // `env` only. PPE's `file` provider confirms `base_dir` containment by
-        // resolving the path again after opening it, so a writer inside
-        // `base_dir` who swaps a symlink between the two can have a file
-        // outside it accepted. A document whose `secrets:` block names any
-        // other provider kind fails at `initialize()`, naming `env`.
-        let mut secret_providers = ppe::SecretProviderRegistry::new();
-        secret_providers.register(Box::new(EnvSecretProviderFactory));
-
+        let secret_providers = secret_provider_registry(&transport, &host.secret_providers)?;
 
         // Host-supplied factories, for `kind:` values the engine does not
         // bundle. After the builtins on purpose: the factory registry is
@@ -641,18 +729,8 @@ impl PolicyFilter {
         // again on each hot reload, and a registry emptied by the first read
         // would fail the reload with "no factory registered" for a config that
         // had been serving traffic.
-        let host_factories = super::host_plugins::host_plugin_factories();
-        let builtin_jwt = !host_factories.iter().any(|(kind, _)| kind == "identity/jwt");
-        if !host_factories.is_empty() {
-            tracing::info!(
-                count = super::host_plugins::host_plugin_count(),
-                "policy: registering host-supplied plugin factories"
-            );
-        }
-        for (kind, factory) in host_factories {
-            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
-            mgr.register_factory(kind, factory);
-        }
+        let builtin_jwt = !host.plugins.iter().any(|(kind, _)| kind == "identity/jwt");
+        Self::register_host_plugins(&mgr, &host.plugins);
 
         // Parsed separately because the engine does not retain the document.
         // The DPoP check runs before the engine builds any plugin, since the
@@ -712,14 +790,16 @@ impl PolicyFilter {
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT) || llm_post;
         let entity_routes = mcp_routes || llm_routes;
 
-        let policy_config = parsed.map_err(|e: Box<PluginError>| -> FilterError {
+        // Shared once here so moving it into the route table does not copy
+        // the whole config through this frame.
+        let policy_config = Arc::new(parsed.map_err(|e: Box<PluginError>| -> FilterError {
             format!(
                 "policy: the engine accepted {} but praxis could not re-read it for the \
                      assertions contract: {e}",
                 cfg.config_path
             )
             .into()
-        })?;
+        })?);
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         ensure_supported_entity_results(&yaml, &policy_config)?;
         let response_context_mgr = if llm_post {
@@ -731,6 +811,7 @@ impl PolicyFilter {
                         Arc::clone(&transport),
                         (!validation_only).then_some(cfg.init_timeout_secs),
                         Arc::clone(&session_store),
+                        &host,
                     )
                 })
                 .transpose()?
@@ -784,13 +865,29 @@ impl PolicyFilter {
         if let Some(blocker) = blocker.as_deref() {
             HeadAdmission::warn_on_defer(&cfg, blocker, llm_routes);
         }
-        let llm_route_table = llm_routes.then(|| Arc::new(policy_config));
+        let secret_refresher = (!validation_only)
+            .then(|| {
+                let engines = std::iter::once(&mgr)
+                    .chain(response_context_mgr.as_ref())
+                    .map(Arc::downgrade);
+                SecretRefresher::start(
+                    &cfg.secrets,
+                    &policy_config.secrets,
+                    &cfg.config_path,
+                    engines.collect(),
+                    dispatch_timeout,
+                )
+            })
+            .flatten()
+            .map(Box::new);
+        let llm_route_table = llm_routes.then_some(policy_config);
         let limit_post = mgr.has_hooks_for(HOOK_RATELIMIT_POST_IDENTITY);
 
         Ok(Self {
             cfg,
             mgr,
             response_context_mgr,
+            _secret_refresher: secret_refresher,
             entity_routes,
             mcp_routes,
             mcp_post_tool,
@@ -846,7 +943,8 @@ impl PolicyFilter {
                     Ok(Err(e)) => Err(engine_error("PolicyEngine::initialize", &config_path, &e)),
                     Err(_) => Err(format!(
                         "policy: PolicyEngine::initialize timed out after {}s \
-                         (init_timeout_secs); likely a JWKS / OAuth endpoint is unreachable",
+                         (init_timeout_secs); an identity, secret or other init endpoint is likely \
+                         unreachable",
                         init_timeout.as_secs(),
                     )
                     .into()),
@@ -865,10 +963,11 @@ impl PolicyFilter {
         init
     }
 
-    /// Load and initialize one PPE view of the policy document.
+    /// Load and initialize one PPE view of the policy document, with the host
+    /// factories in `host`.
     #[expect(
-        clippy::too_many_lines,
-        reason = "linear engine registration, load, and bounded initialization"
+        clippy::too_many_arguments,
+        reason = "the engine inputs one filter build shares across its engines"
     )]
     fn load_policy_engine(
         yaml: &str,
@@ -876,12 +975,11 @@ impl PolicyFilter {
         transport: Arc<PolicyHttpTransport>,
         init_timeout_secs: Option<u64>,
         session_store: Arc<dyn ppe::SessionStore>,
+        host: &super::HostRegistrations,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
-        let mut secret_providers = ppe::SecretProviderRegistry::new();
-        secret_providers.register(Box::new(EnvSecretProviderFactory));
-        if !manager.set_secret_providers(secret_providers) {
+        if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
             tracing::warn!(
                 target: "policy.filter",
                 "policy: secret providers were already registered on a fresh engine"
@@ -893,18 +991,7 @@ impl PolicyFilter {
                 "policy: an HTTP transport was already installed on a fresh engine"
             );
         }
-
-        let host_factories = super::host_plugins::host_plugin_factories();
-        if !host_factories.is_empty() {
-            tracing::info!(
-                count = super::host_plugins::host_plugin_count(),
-                "policy: registering host-supplied plugin factories"
-            );
-        }
-        for (kind, factory) in host_factories {
-            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
-            manager.register_factory(kind, factory);
-        }
+        Self::register_host_plugins(&manager, &host.plugins);
         manager
             .load_config_yaml(yaml)
             .map_err(|error: Box<PluginError>| -> FilterError {
@@ -917,10 +1004,49 @@ impl PolicyFilter {
         Ok(manager)
     }
 
+    /// Register a fresh factory from each host plugin registration in `makers`.
+    fn register_host_plugins(manager: &PolicyEngine, makers: &[(String, PolicyPluginFactoryFn)]) {
+        if !makers.is_empty() {
+            tracing::info!(
+                count = makers.len(),
+                "policy: registering host-supplied plugin factories"
+            );
+        }
+        for (kind, factory) in super::host_plugins::host_plugin_factories(makers) {
+            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
+            manager.register_factory(kind, factory);
+        }
+    }
+
     /// Test whether the validation filter initialized runtime resources.
     #[cfg(all(test, feature = "policy-builtins"))]
     pub(super) fn engine_is_initialized(&self) -> bool {
         self.mgr.is_initialized()
+    }
+
+    /// Test accessor for the engine the response half dispatches to, if any.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn response_context_engine(&self) -> Option<&PolicyEngine> {
+        self.response_context_mgr.as_deref()
+    }
+
+    /// Test accessor: whether a refresh thread runs for this filter.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the field is otherwise held only for its Drop"
+    )]
+    pub(super) fn refreshes_secrets(&self) -> bool {
+        self._secret_refresher.is_some()
+    }
+
+    /// Test accessor for every engine the filter owns.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn engines(&self) -> Vec<Arc<PolicyEngine>> {
+        std::iter::once(&self.mgr)
+            .chain(self.response_context_mgr.as_ref())
+            .cloned()
+            .collect()
     }
 
     /// Test accessor for the transport installed on the engine.
