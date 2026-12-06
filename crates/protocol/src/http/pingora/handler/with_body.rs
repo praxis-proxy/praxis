@@ -629,6 +629,24 @@ impl ProxyHttp for PingoraHttpHandler {
         Ok(())
     }
 
+    async fn adjust_upstream_modules(
+        &self,
+        _session: &mut Session,
+        upstream_response: &pingora_http::ResponseHeader,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        // Pingora reports the end of stream only here; `response_filter` gets
+        // the head alone. Record it before the response filters run.
+        if end_of_stream && !upstream_response.status.is_informational() {
+            ctx.extensions.insert(praxis_filter::UpstreamResponseEndedAtHead);
+        }
+        Ok(())
+    }
+
     async fn response_filter(
         &self,
         session: &mut Session,

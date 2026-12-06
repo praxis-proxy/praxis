@@ -185,7 +185,7 @@ pub use error_response::{
 };
 pub use extensions::{
     AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId, RequestExtensions,
-    ResponseTrailersPending, UpstreamForwardedEndpoint,
+    ResponseTrailersPending, UpstreamForwardedEndpoint, UpstreamResponseEndedAtHead,
 };
 pub use factory::{
     EmptyFilterConfig, FilterFactory, HttpFilterFactory, TcpFilterFactory, http_builtin, parse_filter_config,

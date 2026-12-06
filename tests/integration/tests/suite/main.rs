@@ -135,6 +135,7 @@ mod tls_handshake_logging;
 mod trace_context_propagation;
 mod upstream_http2;
 mod upstream_requests_total;
+mod upstream_response_end_at_head;
 mod url_rewrite;
 mod url_target_tls;
 mod via;
