@@ -154,7 +154,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and links from onboarding, architecture, and security documentation.
 - Experimental `bandwidth` support paces HTTP downloads on Pingora and Hyper,
   HTTP uploads on Hyper, and both TCP payload directions. It also covers
-  local responses and the prefix inspected for SNI routing. Pingora rejects
+  local responses and the prefix inspected for SNI routing. Proxied downloads
+  spend allowance only when the response matches the filter. Requests answered
+  locally preserve the upload burst for the next upstream request. Pingora rejects
   HTTP upload limits at configuration time pending maintained writer hooks (#1598).
 
 - Experimental `bandwidth` filter-library support for independent upload

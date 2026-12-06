@@ -172,20 +172,6 @@ pub(in crate::http) async fn write_download(
 #[cfg(all(feature = "pingora", feature = "bandwidth"))]
 struct PacedResponseHead(pingora_http::ResponseHeader);
 
-/// Keep the filtered response head until the body hook can flush it.
-///
-/// Pingora writes a queued head only after every body filter in that batch
-/// returns. The body hook reads this copy when it has to send the head itself.
-#[cfg(feature = "pingora")]
-pub(in crate::http) fn remember_response_head(ctx: &mut PingoraRequestCtx, header: &pingora_http::ResponseHeader) {
-    #[cfg(feature = "bandwidth")]
-    if !header.status.is_informational() {
-        ctx.extensions.insert(PacedResponseHead(header.clone()));
-    }
-    #[cfg(not(feature = "bandwidth"))]
-    let _ = (ctx, header);
-}
-
 /// Downstream version that decides how a paced head is framed.
 #[cfg(feature = "pingora")]
 pub(in crate::http) fn downstream_version(session: &Session) -> http::Version {
@@ -196,23 +182,22 @@ pub(in crate::http) fn downstream_version(session: &Session) -> http::Version {
     }
 }
 
-/// Frame a download-limited head so Pingora flushes it when the head is written.
+/// Finalize downstream framing before saving the head for the first body callback.
 ///
-/// The body size is not known yet, so this runs for every limited download.
-/// A content-length head stays buffered until the body finishes, which would
-/// hide the status line for the whole wait.
-#[cfg(feature = "pingora")]
-pub(in crate::http) fn flush_limited_head(
+/// Pingora can queue the head and DATA in one batch. Both copies need the same
+/// framing so the buffered HTTP/1 writer flushes even a burst with no delay.
+#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+pub(super) fn prepare_response_head(
     session: &Session,
     header: &mut pingora_http::ResponseHeader,
-    extensions: &RequestExtensions,
+    ctx: &mut PingoraRequestCtx,
 ) {
-    #[cfg(feature = "bandwidth")]
-    if paced_download_has_body(session, header, extensions) {
+    if paced_download_has_body(session, header, &ctx.extensions) {
         frame_flushed_head(header, downstream_version(session));
     }
-    #[cfg(not(feature = "bandwidth"))]
-    let _ = (session, header, extensions);
+    if !header.status.is_informational() {
+        ctx.extensions.insert(PacedResponseHead(header.clone()));
+    }
 }
 
 /// Whether this head can carry a paced body.

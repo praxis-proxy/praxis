@@ -681,8 +681,8 @@ impl ProxyHttp for PingoraHttpHandler {
             // the header.
             via::append_response_via(upstream_response, upstream_ver);
             adjust_compression(session, upstream_response, pipeline.compression_config());
-            bandwidth::remember_response_head(ctx, upstream_response);
-            bandwidth::flush_limited_head(session, upstream_response, &ctx.extensions);
+            #[cfg(feature = "bandwidth")]
+            bandwidth::prepare_response_head(session, upstream_response, ctx);
             if ctx.connection_upgraded {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
             }
@@ -1169,7 +1169,7 @@ mod tests {
             .await
             .unwrap();
         ctx.extensions.insert(praxis_filter::DownloadLimited);
-        bandwidth::remember_response_head(&mut ctx, &head);
+        bandwidth::prepare_response_head(&session, &mut head, &mut ctx);
         let mut body = Some(Bytes::from_static(b"ok"));
         assert!(
             super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, true)
@@ -1180,7 +1180,7 @@ mod tests {
         let wire = finish_response(session, client).await;
         assert!(wire.starts_with(b"HTTP/1.1 103"));
         assert!(wire.windows(b"HTTP/1.1 200".len()).any(|part| part == b"HTTP/1.1 200"));
-        assert!(wire.ends_with(b"\r\n\r\nok"));
+        assert!(wire.ends_with(b"\r\n\r\n2\r\nok\r\n0\r\n\r\n"));
     }
 
     #[cfg(feature = "bandwidth")]

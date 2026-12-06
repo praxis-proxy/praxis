@@ -29,7 +29,7 @@ use super::{
     body::{ProxyBody, Relay},
     downstream::DownstreamBody,
     listener::{ConnectionFacts, ListenerShared},
-    reply::LocalReply,
+    reply::{LocalReply, ReplyBody},
     request::{self, RequestPhase},
     terminal, upstream,
 };
@@ -223,7 +223,7 @@ impl Flight {
     /// A pending download wait does not hold this return. The head goes
     /// back immediately and the body is written after that wait.
     pub(super) async fn reply(mut self, reply: LocalReply) -> Response<ProxyBody> {
-        if !self.is_head() && !reply.body_suppressed {
+        if !self.is_head() && reply.delivery == ReplyBody::Generated {
             let bytes = u64::try_from(reply.body.as_ref().map_or(0, Bytes::len)).unwrap_or(u64::MAX);
             praxis_filter::reserve_generated_download(&mut self.ctx.extensions, bytes);
         }
@@ -237,7 +237,7 @@ impl Flight {
 
     /// Return the head now. The bandwidth wait and the body write follow.
     fn reply_after_head(mut self, mut reply: LocalReply) -> Response<ProxyBody> {
-        let chunk = if self.is_head() || reply.body_suppressed {
+        let chunk = if self.is_head() || reply.delivery == ReplyBody::Suppressed {
             None
         } else {
             reply.body.take().filter(|bytes| !bytes.is_empty())
@@ -396,6 +396,38 @@ mod tests {
 
     use super::*;
     use crate::http::hyper::test_utils::{client_request, empty_pipeline, listener_shared};
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn unmatched_terminal_body_does_not_acquire_a_generated_download_grant() {
+        use futures::FutureExt as _;
+        use http_body_util::BodyExt as _;
+
+        let mut entries: Vec<praxis_core::config::FilterEntry> = serde_yaml::from_str(
+            "- filter: bandwidth_limit\n  mode: per_ip\n  download_bytes_per_sec: 1\n  response_conditions: [{when: {status: [200]}}]",
+        )
+        .unwrap();
+        let pipeline = FilterPipeline::build(&mut entries, &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+        let mut flight = Flight::for_tests(pipeline);
+        let (request, _client) = client_request(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
+        let (parts, incoming) = request.into_parts();
+        let mut body = DownstreamBody::new(incoming, None);
+        let phase = request::run(&mut flight, &facts(), parts, &mut body).await;
+        assert!(matches!(phase, RequestPhase::Proxy));
+        assert!(praxis_filter::limits_download(&flight.ctx.extensions));
+
+        let terminal = praxis_filter::TerminalResponse::new(404).with_body("missing");
+        let reply = super::super::reply::terminal(&mut flight, terminal).await;
+        let response = flight.reply(reply).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let received = response
+            .into_body()
+            .collect()
+            .now_or_never()
+            .expect("body should be immediately available")
+            .unwrap();
+        assert_eq!(received.to_bytes(), Bytes::from_static(b"missing"));
+    }
 
     #[test]
     fn reply_without_keepalive_closes_an_http1_connection() {

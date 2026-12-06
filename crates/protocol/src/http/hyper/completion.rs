@@ -52,7 +52,9 @@ async fn finish(flight: &mut Flight) {
     release_retry_state(ctx);
     ctx.ended_by_client = ended_by_client_origin(flight.error, ctx.upstream_response_status);
     logging_cleanup(pipeline, ctx).await;
-    praxis_filter::settle_bandwidth(&mut ctx.extensions, flight.error.is_none());
+    // Hyper's body writers take ownership of grants for forwarded bytes.
+    // Grants still on the request, e.g. a locally answered pre-read, never reached a writer.
+    praxis_filter::cancel_bandwidth(&mut ctx.extensions);
     emit_completion_observers(pipeline, flight.written_status, ctx);
 }
 

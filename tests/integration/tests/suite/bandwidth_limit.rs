@@ -59,6 +59,29 @@ fn download_burst_covers_a_small_body() {
 }
 
 #[test]
+fn unmatched_proxied_response_preserves_the_per_ip_download_burst() {
+    let payload = "0123456789abcdef";
+    let backend = praxis_test_utils::start_stateful_backend(vec![(404, payload.to_owned()), (200, payload.to_owned())]);
+    let yaml = bandwidth_yaml(free_port(), backend.port(), 16, true)
+        .replace("per_connection", "per_ip")
+        .replace(
+            "download_bytes_per_sec: 8000",
+            "download_bytes_per_sec: 1\n        response_conditions:\n          - when: {status: [200]}",
+        );
+    let proxy = praxis_test_utils::start_full_proxy(&Config::from_yaml(&yaml).unwrap());
+    // An HTTP readiness probe would consume the origin's first response.
+    praxis_test_utils::wait_for_tcp(proxy.addr());
+
+    assert_eq!(http_get(proxy.addr(), "/", None), (404, payload.to_owned()));
+    let started = Instant::now();
+    assert_eq!(http_get(proxy.addr(), "/", None), (200, payload.to_owned()));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the matching response should still have its full 16-byte burst"
+    );
+}
+
+#[test]
 fn headers_arrive_before_the_paced_body() {
     let body = "x".repeat(16_000);
     let backend = start_backend_with_shutdown(&body);
@@ -86,6 +109,42 @@ fn headers_arrive_before_the_paced_body() {
         "x".repeat(16_000),
         "the paced body should still arrive in full"
     );
+}
+
+#[cfg(feature = "pingora")]
+#[test]
+fn first_http1_burst_reaches_client_before_upstream_releases_tail() {
+    use praxis_test_utils::{H1Completion, read_h1_response, read_http_request, spawn_raw_http_backend};
+
+    let (release, wait) = std::sync::mpsc::channel();
+    let (port, backend) = spawn_raw_http_backend(move |mut stream| {
+        read_http_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\nabcdefghijklmnop")
+            .unwrap();
+        if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
+            stream.write_all(b"qrstuvwxyz012345").unwrap();
+        }
+    });
+    let config = Config::from_yaml(&bandwidth_yaml(free_port(), port, 16, true)).unwrap();
+    let proxy = praxis_test_utils::start_full_proxy(&config);
+    praxis_test_utils::wait_for_tcp(proxy.addr());
+    let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut body = Vec::new();
+    let response = read_h1_response(&mut std::io::BufReader::new(stream), false, 32, |chunk| {
+        body.extend_from_slice(chunk);
+        if body.len() == 16 {
+            release.send(()).unwrap();
+        }
+        Ok(())
+    });
+    drop(release);
+    backend.join().unwrap();
+    assert_eq!(response.status, Some(200));
+    assert_eq!(response.completion, Some(H1Completion::Chunked), "{response:?}");
+    assert_eq!(body, b"abcdefghijklmnopqrstuvwxyz012345");
 }
 
 #[cfg(feature = "pingora")]

@@ -143,7 +143,7 @@ async fn bodyless(
     flight.ctx.extensions.insert(ClientResponseHeadersCommitted);
     let reply = LocalReply {
         body: None,
-        body_suppressed: true,
+        delivery: reply::ReplyBody::Suppressed,
         headers: response.headers,
         keepalive: true,
         status: response.status,

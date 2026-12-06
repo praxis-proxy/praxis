@@ -65,7 +65,7 @@ pub(super) async fn write_response_prefixes(
     Ok(true)
 }
 
-/// Write a callback or local body through the same bounded payload boundary.
+/// Consume the grants prepared by body filters or by the generated-response path.
 pub(super) async fn write_chunk(
     session: &mut Session,
     extensions: &mut RequestExtensions,
@@ -73,7 +73,6 @@ pub(super) async fn write_chunk(
     end: bool,
 ) -> pingora_core::Result<()> {
     if let Some(mut chunk) = body.filter(|body| !body.is_empty()) {
-        praxis_filter::reserve_generated_download(extensions, u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if let Some(mut plan) = praxis_filter::take_download_pace(extensions) {
             while !chunk.is_empty() {
                 let (bytes, permit) = acquire_prefix(session, &mut plan, chunk.len()).await?;

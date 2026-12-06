@@ -36,15 +36,25 @@ use crate::http::pingora::{
 // LocalReply
 // -----------------------------------------------------------------------------
 
+/// How the body of a local reply reached the writer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReplyBody {
+    /// The reply bypassed response-body filters and needs its own bandwidth reservation.
+    Generated,
+    /// Response-body filters have already decided which grants apply.
+    Filtered,
+    /// Preserve the framing headers but omit the body.
+    Suppressed,
+}
+
 /// A response the proxy writes without an upstream.
 #[derive(Debug)]
 pub(super) struct LocalReply {
     /// The body, if any.
     pub(super) body: Option<Bytes>,
 
-    /// Whether `body` must be dropped while keeping its framing headers
-    /// (a `HEAD` request or a body-prohibited status).
-    pub(super) body_suppressed: bool,
+    /// Body delivery and bandwidth reservation policy.
+    pub(super) delivery: ReplyBody,
 
     /// The response headers.
     pub(super) headers: HeaderMap,
@@ -60,7 +70,7 @@ impl LocalReply {
     /// The hyper response; a `HEAD` request gets the headers alone.
     pub(super) fn into_response(self, is_head: bool) -> Response<ProxyBody> {
         let body = match self.body {
-            Some(body) if !is_head && !self.body_suppressed => ProxyBody::full(body),
+            Some(body) if !is_head && self.delivery != ReplyBody::Suppressed => ProxyBody::full(body),
             Some(_) | None => ProxyBody::empty(),
         };
         let mut response = Response::new(body);
@@ -73,7 +83,7 @@ impl LocalReply {
     pub(super) fn status(status: u16) -> Self {
         Self {
             body: None,
-            body_suppressed: false,
+            delivery: ReplyBody::Generated,
             headers: HeaderMap::new(),
             keepalive: false,
             status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -350,7 +360,11 @@ fn terminal_reply(response: praxis_filter::Response, body: Option<Bytes>, is_hea
     }
     LocalReply {
         body,
-        body_suppressed: body_prohibited,
+        delivery: if body_prohibited {
+            ReplyBody::Suppressed
+        } else {
+            ReplyBody::Filtered
+        },
         headers,
         keepalive: true,
         status: response.status,
