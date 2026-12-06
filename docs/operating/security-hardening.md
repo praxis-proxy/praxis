@@ -139,8 +139,9 @@ claim mapping.
 When a policy injects identity into upstream headers (`assertions.request`),
 restrict backend access to trusted proxy paths so callers cannot bypass the
 assertions ([header assertions][policy-headers]). PPE's `identity/basic`
-is compiled in, but the `policy` filter does not give it the client host or
-Basic challenge it needs; see the [policy filter reference][policy-filter].
+counts failures per user and client address, so set `trusted_proxies` behind
+a load balancer, and accept it only over TLS; see the
+[policy filter reference][policy-filter].
 The [basic_auth filter][basic-auth] is deprecated, stores credentials in
 plaintext, and is for development and testing only.
 

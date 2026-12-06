@@ -631,3 +631,109 @@ insecure_options:
 "#
     )
 }
+
+// -----------------------------------------------------------------------------
+// HTTP Authentication
+// -----------------------------------------------------------------------------
+
+/// Realm of the `identity/basic` resolver behind [`start_basic_auth_proxy`].
+#[cfg(feature = "policy-builtins")]
+pub(super) const BASIC_REALM: &str = "conformance";
+
+/// A proxy whose `policy` filter requires `identity/basic` credentials.
+#[cfg(feature = "policy-builtins")]
+pub(super) struct BasicAuthProxy {
+    /// The running proxy.
+    pub(super) proxy: praxis_test_utils::ProxyGuard,
+
+    /// Holds the policy document and `.htpasswd` file the proxy reads.
+    _files: tempfile::TempDir,
+}
+
+/// Start a proxy whose `policy` filter admits only `alice:example-password`,
+/// verified by `identity/basic` against a bcrypt `.htpasswd` file.
+#[cfg(feature = "policy-builtins")]
+pub(super) fn start_basic_auth_proxy() -> BasicAuthProxy {
+    let files = tempfile::TempDir::new().expect("create tempdir");
+    // bcrypt at the lowest cost keeps the test fast.
+    let htpasswd = files.path().join("users.htpasswd");
+    std::fs::write(
+        &htpasswd,
+        "alice:$2y$04$x3XkX9IHqYQQNPnZn5NLyeR34yRVPTdto2X7HHds2c/rrS.3.WTtS\n",
+    )
+    .expect("write htpasswd");
+    let policy = files.path().join("policy.yaml");
+    std::fs::write(&policy, basic_policy_yaml(htpasswd.to_str().expect("utf8 path"))).expect("write policy");
+
+    let backend_port = praxis_test_utils::start_backend("ok");
+    let yaml = basic_auth_proxy_yaml(
+        praxis_test_utils::free_port(),
+        backend_port,
+        policy.to_str().expect("utf8 path"),
+    );
+    let config = praxis_core::config::Config::from_yaml(&yaml).expect("parse proxy config");
+    BasicAuthProxy {
+        proxy: praxis_test_utils::start_proxy(&config),
+        _files: files,
+    }
+}
+
+/// A policy document with one `identity/basic` resolver reading `htpasswd`
+/// and a `global` policy that requires an authenticated caller.
+#[cfg(feature = "policy-builtins")]
+fn basic_policy_yaml(htpasswd: &str) -> String {
+    format!(
+        r#"
+plugins:
+  - name: basic-users
+    kind: identity/basic
+    hooks: [identity.resolve]
+    on_error: fail
+    config:
+      realm: "{BASIC_REALM}"
+      credential:
+        kind: header
+        name: Authorization
+      provider:
+        kind: htpasswd
+        path: {htpasswd}
+        refresh_secs: 30
+        max_staleness_secs: 300
+global:
+  authentication:
+    - basic-users
+  authorization:
+    pre_invocation:
+      - "require(authenticated)"
+"#
+    )
+}
+
+/// Build a YAML config whose chain runs the `policy` filter at `policy_path`.
+#[cfg(feature = "policy-builtins")]
+fn basic_auth_proxy_yaml(proxy_port: u16, backend_port: u16, policy_path: &str) -> String {
+    format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: policy
+        config_path: {policy_path}
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:{backend_port}"
+insecure_options:
+  allow_private_endpoints: true
+"#
+    )
+}

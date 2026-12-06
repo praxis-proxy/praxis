@@ -255,7 +255,7 @@
 //!
 //! | Outcome | Wire shape |
 //! |---|---|
-//! | Identity / transport failure | HTTP 401, `WWW-Authenticate: Bearer`, `X-Policy-Violation: <code>`. |
+//! | Identity / transport failure | HTTP 401, `X-Policy-Violation: <code>`, and `WWW-Authenticate`: the identity plugin's own challenge when it supplies a safe one (`identity/basic` sends `Basic realm="..."`), otherwise `Bearer`. |
 //! | Policy deny (PDP, predicate, PII, taint, delegation) | HTTP 200 with a JSON-RPC error envelope (`code -32001`) and `X-Policy-Violation: <code>` — per the JSON-RPC spec, gateway denials are JSON-RPC errors, not HTTP 4xx. |
 //! | Policy suspend (human-in-the-loop approval pending) | HTTP 200 with a JSON-RPC error envelope carrying the violation's `proto_error_code` (`-32120`) instead of the generic deny code, plus the elicitation bundle (`elicitation_id` / `approver` / `expires_at` / `channel`) in `error.data` — a distinct code so the client can retry rather than treat it as a flat deny. |
 //! | Generic-HTTP (L7) policy deny | Plain HTTP response (default 403) with status / body / headers from the policy's `denyWith`, plus `X-Policy-Violation: <code>` — a non-MCP client gets a real HTTP status, not a JSON-RPC envelope. |
@@ -428,6 +428,10 @@ mod crypto_capabilities;
 ))]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
 mod api_key_tests;
+
+#[cfg(all(test, feature = "policy-builtins"))]
+#[expect(clippy::expect_used, clippy::panic, reason = "tests")]
+mod basic_tests;
 
 #[cfg(all(test, feature = "policy-builtins"))]
 #[expect(clippy::expect_used, clippy::panic, clippy::indexing_slicing, reason = "tests")]

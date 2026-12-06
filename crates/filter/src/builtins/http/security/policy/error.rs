@@ -63,6 +63,10 @@ const FALLBACK_LLM_DENY_ENVELOPE: &[u8] =
 /// [`VIOLATION_HEADER`] response header so middleware (audit, logging,
 /// downstream proxies) can classify denials without parsing the body.
 ///
+/// The challenge is the violation's own `WWW-Authenticate` under
+/// `http.headers` when it is safe (`identity/basic` sends `Basic realm=...`),
+/// else `Bearer`.
+///
 /// TODO: once the gateway exposes its own `OAuth` Protected Resource
 /// Metadata document, the `WWW-Authenticate` header should point at
 /// it per RFC 9728 (`Bearer resource_metadata="..."`). Today we send
@@ -73,10 +77,27 @@ pub(super) fn auth_rejection(violation: Option<&PluginViolation>) -> Rejection {
         None => ("auth.unknown".to_owned(), "authentication required".to_owned()),
     };
     let body = format!("{code}: {reason}");
+    let challenge = violation.and_then(auth_challenge).unwrap_or("Bearer").to_owned();
     Rejection::status(401)
-        .with_header("WWW-Authenticate", "Bearer")
+        .with_header("WWW-Authenticate", challenge)
         .with_header(VIOLATION_HEADER, code)
         .with_body(Bytes::from(body.into_bytes()))
+}
+
+/// The plugin's `WWW-Authenticate` challenge from `http.headers`, if safe.
+///
+/// Only the challenge is taken: these headers come from an identity plugin,
+/// not from a policy author's `denyWith`, so the rest are not trusted.
+fn auth_challenge(violation: &PluginViolation) -> Option<&str> {
+    violation
+        .details
+        .get("http.headers")?
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("WWW-Authenticate"))?
+        .1
+        .as_str()
+        .filter(|value| !value.trim().is_empty() && header_is_safe(value))
 }
 
 // -----------------------------------------------------------------------------

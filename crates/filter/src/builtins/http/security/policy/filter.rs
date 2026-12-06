@@ -42,7 +42,7 @@ use super::{
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post},
     config::{BodyAccessMode, PolicyFilterConfig},
     construction::{
-        engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
+        engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers, refuse_llm_input_limiters,
         refuse_query_credentials_with_delegation, require_dpop_external_base_url,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
@@ -362,10 +362,14 @@ pub(super) enum ResponseCustomState {
 /// `trusted_private_endpoints`. The platform trust store must include the
 /// cluster CA, for example through `SSL_CERT_FILE`.
 ///
-/// `identity/basic` is compiled in but does not fit this filter: the filter
-/// sets no client host, so the plugin's failure limit is per user and anyone
-/// who knows a user ID can lock that user out, and a denial carries
-/// `WWW-Authenticate: Bearer` rather than a Basic challenge.
+/// `identity/basic` verifies a username and password against a directory.
+/// Its failure limit counts per user and client address, the same address as
+/// `http.client_address`, so set `trusted_proxies` behind a load balancer or
+/// every caller shares the balancer's budget. A denial carries the plugin's
+/// `Basic realm=...` challenge. Basic sends the password in the clear on
+/// every request, so accept it only over TLS, and list `authorization` under
+/// `assertions.request.strip` so the upstream never receives it. On an MCP
+/// route the denial is the same HTTP 401, not a JSON-RPC error.
 ///
 /// The JWT plugin maps verified OIDC claims into identity attributes through
 /// `claim_mapper` presets (`standard`, `keycloak`, `auth0`, `cognito`,
@@ -496,7 +500,9 @@ pub(super) enum ResponseCustomState {
 /// belong to each limiter instance: they are not shared between replicas and
 /// reset when the configuration reloads. Each IPv6 /64 is one address key,
 /// so pair a per-address limit with a coarser one. The filter does not
-/// dispatch `ratelimit.llm_input`, so a limiter on that hook never counts.
+/// dispatch `ratelimit.llm_input`, so a plugin declaring that hook is refused
+/// at load; limit inference with `ratelimit.post_identity` on the `llm:`
+/// route, binding `llm.model_id`.
 ///
 /// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
 /// endpoint whose scheme, host and port are fixed at load, through the policy
@@ -895,13 +901,14 @@ impl PolicyFilter {
         // error is reported after the engine's own, more specific one.
         let parsed = ppe::praxis_policy_core::config::parse_config(&yaml);
         if let Ok(document) = &parsed {
+            require_dpop_external_base_url(document)?;
+            refuse_query_credentials_with_delegation(document)?;
+            refuse_llm_input_limiters(document)?;
             if validation_only {
                 for (name, provider) in &document.secrets.providers {
                     secret_providers.build(name, provider)?;
                 }
             }
-            require_dpop_external_base_url(document)?;
-            refuse_query_credentials_with_delegation(document)?;
         }
         if !mgr.set_secret_providers(secret_providers) {
             tracing::warn!(
@@ -1494,11 +1501,17 @@ impl PolicyFilter {
         }
     }
 
-    /// Build a fresh `IdentityPayload` from pre-snapshotted headers.
-    /// `raw_token` is left empty: each registered identity plugin
-    /// reads its own configured header from `headers` instead.
-    fn identity_payload(headers: std::collections::HashMap<String, String>) -> IdentityPayload {
-        IdentityPayload::new(String::new(), TokenSource::Bearer).with_headers(headers)
+    /// Build a fresh `IdentityPayload` from the view's headers and client
+    /// address. `raw_token` is left empty: each registered identity plugin
+    /// reads its own configured header from `headers` instead. The client
+    /// host is the `http.client_address` value, so a plugin's per-client
+    /// state (the `identity/basic` failure limit) keys on the same address.
+    fn identity_payload(view: &RequestView) -> IdentityPayload {
+        let payload = IdentityPayload::new(String::new(), TokenSource::Bearer).with_headers(view.headers().clone());
+        match view.client_address() {
+            Some(address) => payload.with_client_host(address),
+            None => payload,
+        }
     }
 
     /// Build identity extensions with route coordinates and request attributes.
@@ -1618,7 +1631,7 @@ impl PolicyFilter {
             return Ok(Err(rejection));
         }
         let route_ext = Self::identity_extensions(view, entity_type, entity_name, &self.cfg);
-        let payload = Self::identity_payload(view.headers().clone());
+        let payload = Self::identity_payload(view);
         let id_result = self
             .invoke::<IdentityHook>(ctx, HOOK_IDENTITY_RESOLVE, payload, route_ext)
             .await?;
@@ -1922,7 +1935,7 @@ impl PolicyFilter {
             return Ok(Err(rejection));
         }
         let gate_ext = Self::identity_extensions(view, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
-        let payload = Self::identity_payload(view.headers().clone());
+        let payload = Self::identity_payload(view);
         let result = self
             .invoke::<IdentityHook>(ctx, HOOK_IDENTITY_RESOLVE, payload, gate_ext)
             .await?;

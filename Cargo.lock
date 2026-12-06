@@ -3763,6 +3763,7 @@ dependencies = [
  "praxis-proxy-core",
  "praxis-test-utils",
  "rustls",
+ "tempfile",
  "tokio",
  "tokio-rustls",
 ]

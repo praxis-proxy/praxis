@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! Construction-time refusals for the `policy` filter: `DPoP` issuers without
-//! a fixed external URL, query credentials beside delegation, crypto backend
-//! failures, and a build that cannot honor a FIPS requirement.
+//! a fixed external URL, query credentials beside delegation, limiters on a
+//! hook the filter never dispatches, crypto backend failures, and a build that
+//! cannot honor a FIPS requirement.
 
 use ppe::praxis_policy_core::{
     CRYPTO_FAILED_CODE,
@@ -11,6 +12,7 @@ use ppe::praxis_policy_core::{
     delegation::HOOK_TOKEN_DELEGATE,
     error::PluginError,
     identity::RouteIdentityConfig,
+    ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT,
 };
 use praxis_core::connectivity::CidrRange;
 
@@ -349,6 +351,33 @@ pub(super) fn refuse_query_credentials_with_delegation(policy: &PolicyConfig) ->
     }
 }
 
+/// Refuse a plugin declaring `ratelimit.llm_input`.
+///
+/// The filter never dispatches that hook, so such a limiter would never count
+/// and the policy would fail open on it.
+///
+/// # Errors
+///
+/// Returns a [`FilterError`] naming the plugin and the hook.
+///
+/// [`FilterError`]: FilterError
+pub(super) fn refuse_llm_input_limiters(policy: &PolicyConfig) -> Result<(), FilterError> {
+    let Some(plugin) = policy
+        .plugins
+        .iter()
+        .find(|plugin| plugin.hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_INPUT))
+    else {
+        return Ok(());
+    };
+    Err(format!(
+        "policy: plugin '{}' declares `{HOOK_RATELIMIT_LLM_INPUT}`, which this filter does not \
+         dispatch, so the limiter would never count; use `ratelimit.post_identity` on the `llm:` \
+         route instead (its bindings can read `llm.model_id`)",
+        plugin.name
+    )
+    .into())
+}
+
 /// Whether a plugin config names a `query_param` credential.
 fn reads_query_credential(config: Option<&serde_json::Value>) -> bool {
     config
@@ -441,6 +470,38 @@ mod tests {
         assert!(
             error.contains("'jwt-user'") && error.contains("dpop.external_base_url"),
             "construction must refuse before any plugin is built and name the plugin: {error}"
+        );
+    }
+
+    #[test]
+    fn construction_refuses_an_llm_input_limiter_by_hook() {
+        let yaml = "plugins:
+  - name: per-model
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    config:
+      namespace: per-model
+      bindings:
+        model: llm.model_id
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [model]
+routes:
+  - llm: \"*\"
+    rate_limits: [per-model]
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+        let (_dir, path) = write_policy(yaml);
+        let Err(error) = PolicyFilter::new(filter_config(path), None) else {
+            panic!("an llm_input limiter must fail construction");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("'per-model'") && error.contains("ratelimit.llm_input"),
+            "the refusal must name the plugin and the hook"
         );
     }
 

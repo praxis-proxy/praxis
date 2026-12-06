@@ -2853,6 +2853,40 @@ fn auth_rejection_shape_when_violation_present() {
 }
 
 #[test]
+fn auth_rejection_uses_a_safe_plugin_challenge_else_bearer() {
+    use ppe::praxis_policy_core::error::PluginViolation;
+
+    use super::error::auth_rejection;
+
+    let challenge = |value: &str| {
+        let violation = PluginViolation::new("auth.invalid_credentials", "denied").with_details(HashMap::from([(
+            "http.headers".to_owned(),
+            serde_json::json!({ "WWW-Authenticate": value, "X-Other": "dropped" }),
+        )]));
+        let rej = auth_rejection(Some(&violation));
+        assert!(
+            !rej.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("X-Other")),
+            "only the challenge is taken from an identity violation"
+        );
+        rej.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("WWW-Authenticate"))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        challenge(r#"Basic realm="ops""#).as_deref(),
+        Some(r#"Basic realm="ops""#)
+    );
+    for unusable in ["Basic realm=\"ops\"\r\nSet-Cookie: x=1", "  "] {
+        assert_eq!(
+            challenge(unusable).as_deref(),
+            Some("Bearer"),
+            "a challenge with control characters or only whitespace falls back to Bearer"
+        );
+    }
+}
+
+#[test]
 fn auth_rejection_falls_back_to_sentinel_when_no_violation() {
     use super::error::auth_rejection;
     let rej = auth_rejection(None);

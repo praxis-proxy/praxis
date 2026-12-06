@@ -212,8 +212,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `policy-builtins`, a policy can authenticate opaque tokens through OAuth
   introspection or a Kubernetes TokenReview, discover JWT keys through OIDC
   Discovery, check token revocation under `revocation:`, authorize through a
-  Kubernetes SubjectAccessReview, and fetch facts with `metadata/http`.
-  The filter does not support `identity/basic` or `ratelimit.llm_input`; see
+  Kubernetes SubjectAccessReview, fetch facts with `metadata/http`, and
+  verify usernames and passwords with `identity/basic`. Its failure limit
+  counts per user and `http.client_address`, and its denial carries a Basic
+  challenge. A plugin declaring `ratelimit.llm_input`, which the filter does
+  not dispatch, is refused at load; see
   `docs/filters/http/security/policy.md`.
 
 - The `policy` filter admits at the request head: it runs
