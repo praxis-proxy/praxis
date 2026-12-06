@@ -112,6 +112,8 @@ mod policy_context;
 #[cfg(feature = "policy-builtins")]
 mod policy_dpop;
 #[cfg(feature = "policy-builtins")]
+mod policy_file_secret;
+#[cfg(feature = "policy-builtins")]
 mod policy_http;
 #[cfg(feature = "policy-builtins")]
 mod policy_jwks;
