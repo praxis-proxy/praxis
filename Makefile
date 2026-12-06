@@ -872,6 +872,8 @@ test-hyper: ## unit tests resolved as the hyper build
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-proxy -p praxis-proxy-protocol -p praxis-proxy-core \
 		--features $(HYPER_FEATURES_QUALIFIED) $(_NOCAPTURE)
+	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
+		-p praxis-proxy-protocol --features hyper,bandwidth --lib $(_NOCAPTURE)
 
 # The suites on hyper. The proxy each suite starts in process is the hyper
 # build, and the tests that spawn the binary get the hyper binary through

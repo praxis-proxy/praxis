@@ -497,6 +497,9 @@ fn resolve_listener_pipeline(config: &Config, listener: &Listener, registry: &Fi
         .for_listener(listener)
         .unwrap_or_else(|err| panic!("{err}"));
 
+    #[cfg(feature = "pingora")]
+    let registry = registry.for_pingora_protocol(listener.protocol);
+    #[cfg(not(feature = "pingora"))]
     let registry = registry.for_protocol(listener.protocol);
     let mut pipeline = FilterPipeline::build_with_chains(
         &mut entries,

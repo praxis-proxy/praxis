@@ -203,12 +203,26 @@ impl FilterRegistry {
     /// Select dual built-ins for a listener, preserving custom registrations.
     #[must_use]
     pub fn for_protocol(&self, protocol: praxis_core::config::ProtocolKind) -> Self {
+        self.for_transport(protocol, false)
+    }
+
+    /// Select constructors compatible with the published Pingora HTTP and TCP writers.
+    #[must_use]
+    pub fn for_pingora_protocol(&self, protocol: praxis_core::config::ProtocolKind) -> Self {
+        self.for_transport(protocol, true)
+    }
+
+    /// Bind built-in factories at configuration time, including those used in branch chains.
+    fn for_transport(&self, protocol: praxis_core::config::ProtocolKind, pingora: bool) -> Self {
         #[cfg(feature = "bandwidth")]
         {
             let mut registry = self.clone();
-            for entry in registry.filters.values_mut() {
+            for (name, entry) in &mut registry.filters {
                 if let RegisteredFilterFactory::Dual { http, tcp } = &entry.factory {
                     let factory = match protocol {
+                        praxis_core::config::ProtocolKind::Http if pingora && name == "bandwidth_limit" => {
+                            http_builtin(crate::BandwidthLimitFilter::from_pingora_config)
+                        },
                         praxis_core::config::ProtocolKind::Http => http_builtin(*http),
                         praxis_core::config::ProtocolKind::Tcp => tcp_builtin(*tcp),
                     };
@@ -219,7 +233,7 @@ impl FilterRegistry {
         }
         #[cfg(not(feature = "bandwidth"))]
         {
-            let _ = protocol;
+            let _ = (protocol, pingora);
             self.clone()
         }
     }

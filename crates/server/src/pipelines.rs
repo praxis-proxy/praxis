@@ -272,7 +272,9 @@ pub(crate) fn resolve_pipelines_with_composition(
         // the full configuration or conditional filters and branch chains would
         // appear absent.
         let entry_snapshot = entries.clone();
-        #[cfg(feature = "bandwidth")]
+        #[cfg(all(feature = "bandwidth", feature = "pingora"))]
+        let registry = registry.for_pingora_protocol(listener.protocol);
+        #[cfg(all(feature = "bandwidth", not(feature = "pingora")))]
         let registry = registry.for_protocol(listener.protocol);
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,

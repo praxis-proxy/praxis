@@ -128,11 +128,14 @@ impl Relaying {
     /// body complete. The check below runs EOF only when that path did not,
     /// so final bytes are neither discarded nor produced twice.
     async fn deliver_end(&mut self) -> Ended {
-        let (produced, trailers) = match self.take_trailers() {
+        let FinalFrames {
+            mut body,
+            replacement,
+            trailers,
+        } = match self.take_trailers() {
             Ok(value) => value,
             Err(reason) => return Ended::Filter(reason),
         };
-        let mut body = None;
         if !self.flight.ctx.response_delivery_complete
             && let Err(reason) = run_response_body(&self.flight.pipeline, &mut body, true, &mut self.flight.ctx)
         {
@@ -143,7 +146,7 @@ impl Relaying {
         {
             return Ended::ClientGone;
         }
-        end_with(&self.relay, produced, trailers).await
+        end_with(&self.relay, replacement, trailers).await
     }
 
     /// The upstream body ended with `last`: run the end-of-stream body
@@ -183,7 +186,7 @@ impl Relaying {
     /// `due` is when the awaited upstream chunk is overdue. It is kept
     /// across upload progress and retries. Only an upstream body event
     /// starts a new read budget.
-    async fn next_step(&mut self, due: &mut Option<Due>) -> Step {
+    async fn next_step(&mut self, due: &mut Option<Due>, upload_progress: bool) -> Step {
         let release_at = upload_release_at(&self.flight.ctx.extensions);
         let held = release_at.is_some_and(|at| at > Instant::now());
         let queued = self.upload.has_outgoing();
@@ -197,7 +200,8 @@ impl Relaying {
             limit = overdue(*due) => Step::Upstream(Err(Failure::read_timeout(limit))),
             () = sleep_until_release(release_at), if held => Step::Release,
             frame = self.upload.next_live(), if self.upload.is_live() && !queued && !held => Step::Client(frame),
-            () = tokio::time::sleep(UPLOAD_RETRY), if queued && !held => Step::Retry,
+            () = std::future::ready(()), if queued && !held && upload_progress => Step::Retry,
+            () = tokio::time::sleep(UPLOAD_RETRY), if queued && !held && !upload_progress => Step::Retry,
         };
         if matches!(step, Step::Upstream(_)) {
             *due = None;
@@ -213,10 +217,8 @@ impl Relaying {
         let mut due = self.read_timeout.and_then(Due::within);
         loop {
             self.release_elapsed_upload();
-            if self.may_push_upload() {
-                self.push_upload().await;
-            }
-            let step = Box::pin(self.next_step(&mut due)).await;
+            let progressed = self.may_push_upload() && self.push_upload().await;
+            let step = Box::pin(self.next_step(&mut due, progressed)).await;
             if let Some(ended) = Box::pin(self.take_step(step)).await {
                 return ended;
             }
@@ -238,11 +240,12 @@ impl Relaying {
 
     /// Hand what is queued of the client's body to the upstream, for as long
     /// as it keeps taking it; the response is relayed in between.
-    async fn push_upload(&mut self) {
+    async fn push_upload(&mut self) -> bool {
         match self.upload.flush(&mut self.session, UPLOAD_SLICE).await {
-            Ok(Flush::Done | Flush::Taken | Flush::Blocked) => {},
+            Ok(flush) => flush == Flush::Taken,
             Err(end) => {
                 self.stop_upload(end);
+                false
             },
         }
     }
@@ -329,22 +332,38 @@ impl Relaying {
 
     /// Retain final body bytes alongside forwarded trailers, or replace the
     /// trailers when a filter deliberately converts them into body bytes.
-    fn take_trailers(&mut self) -> Result<(Option<Bytes>, Option<http::HeaderMap>), String> {
+    fn take_trailers(&mut self) -> Result<FinalFrames, String> {
         let Some(mut trailers) = self.session.take_trailers() else {
-            return Ok((None, None));
+            return Ok(FinalFrames::default());
         };
         strip_reserved_internal_header_map(&mut trailers);
         response_trailers::capture(&trailers, &mut self.flight.ctx);
         if !self.flight.pipeline.needs_response_trailers() {
-            return Ok((None, Some(trailers)));
+            return Ok(FinalFrames {
+                trailers: Some(trailers),
+                ..FinalFrames::default()
+            });
         }
-        let produced = response_trailer_filter::execute(&self.flight.pipeline, &mut trailers, &mut self.flight.ctx)?;
+        let (body, replacement) =
+            response_trailer_filter::filter_trailers(&self.flight.pipeline, &mut trailers, &mut self.flight.ctx)?;
         strip_reserved_internal_header_map(&mut trailers);
-        match produced {
-            response_trailer_filter::TrailerOutcome::Forward(body) => Ok((body, Some(trailers))),
-            response_trailer_filter::TrailerOutcome::Convert(body) => Ok((Some(body), None)),
-        }
+        Ok(FinalFrames {
+            body,
+            trailers: replacement.is_none().then_some(trailers),
+            replacement,
+        })
     }
+}
+
+/// Outputs at EOF in delivery order: a paced body, then converted or forwarded trailers.
+#[derive(Default)]
+struct FinalFrames {
+    /// Bytes emitted by the final response-body callback.
+    body: Option<Bytes>,
+    /// Bytes emitted in place of trailers.
+    replacement: Option<Bytes>,
+    /// The trailer fields when no filter converted them.
+    trailers: Option<http::HeaderMap>,
 }
 
 /// What one turn of the relay produced.
@@ -822,9 +841,7 @@ mod tests {
         reason = "the regression test asserts body, trailers, and callback ordering"
     )]
     async fn synthetic_eof_runs_before_response_trailers() {
-        let (_upstream, connector, session) =
-            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n")
-                .await;
+        let (_upstream, connector, session) = answered_with_trailers().await;
         let events = Arc::new(Mutex::new(Vec::new()));
         let body_events = Arc::clone(&events);
         let trailer_events = Arc::clone(&events);
@@ -871,9 +888,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_trailer_error_preserves_client_trailers() {
-        let (_upstream, connector, session) =
-            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n")
-                .await;
+        let (_upstream, connector, session) = answered_with_trailers().await;
         let pipeline = scripted_pipeline(Script {
             response_trailers: Some(Arc::new(|_trailers| Err("trailer filter failed".into()))),
             ..Script::default()
@@ -1091,6 +1106,28 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn queued_upload_retry_waits_only_after_a_blocked_write() {
+        let mut fixture = progress_fixture().await;
+        let relay = &mut fixture.relaying;
+        let queued = relay
+            .upload
+            .accept(
+                &mut relay.flight,
+                Ok(DownstreamFrame::Data(Bytes::from_static(b"body"))),
+                false,
+            )
+            .await;
+        assert!(queued.is_ok(), "the upload must be queued");
+        tokio::time::pause();
+        let before = Instant::now();
+        let mut due = None;
+        assert!(matches!(relay.next_step(&mut due, true).await, Step::Retry));
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert!(matches!(relay.next_step(&mut due, false).await, Step::Retry));
+        assert!(before.elapsed() >= UPLOAD_RETRY);
+    }
+
     /// Repeated upload progress must not renew a stalled response-read deadline.
     async fn assert_stalled_upload_times_out() {
         let ProgressFixture {
@@ -1252,11 +1289,48 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn trailers_release_buffered_body_through_download_admission() {
+        let (_upstream, connector, session) = answered_with_trailers().await;
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(16) };
+        let pipeline = crate::http::hyper::test_utils::build_scripted(
+            Script {
+                response_body: Some((mode, Arc::new(|_, _| Ok(FilterAction::Continue)))),
+                response_trailers: Some(Arc::new(|_| Ok(None))),
+                ..Script::default()
+            },
+            "\n- filter: bandwidth_limit\n  mode: per_ip\n  download_bytes_per_sec: 2\n  burst_bytes: 0",
+        );
+        let (mut relaying, body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
+        relaying.flight.ctx.client_addr = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        relaying.flight.ctx.response_body_mode = mode;
+        relaying.flight.ctx.cached_executed_filter_indices = vec![true; 2];
+        let driver = tokio::spawn(relaying.run());
+        let mut collected = Box::pin(body.collect());
+        tokio::time::timeout(Duration::from_millis(100), &mut collected)
+            .await
+            .expect_err("the buffered body must wait for allowance before trailers");
+        let received = tokio::time::timeout(Duration::from_secs(4), collected)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            received.trailers().and_then(|map| map.get("x-checksum")),
+            Some(&HeaderValue::from_static("9"))
+        );
+        assert_eq!(received.to_bytes(), Bytes::from_static(b"ok"));
+        driver.await.unwrap();
+    }
+
+    /// Serve a chunked HTTP/1 body followed by a checksum trailer.
+    async fn answered_with_trailers() -> (Upstream, HyperConnector, HyperSession) {
+        answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n").await
+    }
+
     /// Drive a real chunked upstream through the relay and retain body and trailer outcomes.
     async fn collect_trailer_response(script: Script) -> Result<http_body_util::Collected<Bytes>, BodyAborted> {
-        let (_upstream, connector, session) =
-            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n")
-                .await;
+        let (_upstream, connector, session) = answered_with_trailers().await;
         let (relaying, body) = relaying(connector, scripted_pipeline(script), session, Start::Fresh, true).await;
         let relayed = tokio::spawn(relaying.run());
         let collected = tokio::time::timeout(Duration::from_secs(5), body.collect())

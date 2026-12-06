@@ -558,20 +558,9 @@ impl PingoraTcpProxy {
                         phase = "peeked_write",
                         "connection_error"
                     );
-                    drop(upstream);
-                    drop(session);
-                    let (received, sent) = counters.totals();
-                    self.run_disconnect_filters(&pipeline, &mut ctx, received, sent).await;
-                    super::metrics::record_tcp_bytes(self.listener_label_for(local_addr), received, sent);
-                    super::metrics::record_tcp_connection_duration(
-                        self.listener_label_for(local_addr),
-                        "peeked_write_error",
-                        connect_time.elapsed().as_secs_f64(),
-                    );
-                    log_early_close(connect_time, "peeked_write_error");
-                    return;
+                    "peeked_write_error"
                 },
-                SessionEnd::Closed(reason) => reason,
+                SessionEnd::Closed(reason) => reason.as_str(),
             };
             let (bytes_in, bytes_out) = counters.totals();
 
@@ -587,14 +576,14 @@ impl PingoraTcpProxy {
                 bytes_in,
                 bytes_out,
                 duration_ms,
-                reason = close_reason.as_str(),
+                reason = close_reason,
                 "connection_close"
             );
             let listener_label = self.listener_label_for(local_addr);
             super::metrics::record_tcp_bytes(listener_label.clone(), bytes_in, bytes_out);
             super::metrics::record_tcp_connection_duration(
                 listener_label,
-                close_reason.as_str(),
+                close_reason,
                 connect_time.elapsed().as_secs_f64(),
             );
         })

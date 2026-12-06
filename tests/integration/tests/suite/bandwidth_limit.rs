@@ -10,10 +10,9 @@ use std::{
 };
 
 use praxis_core::config::Config;
-use praxis_test_utils::{
-    free_port, http_get, http_post, http_send, parse_status, start_backend_with_shutdown, start_echo_backend,
-    start_proxy,
-};
+use praxis_test_utils::{free_port, http_get, http_send, parse_status, start_backend_with_shutdown, start_proxy};
+#[cfg(feature = "hyper")]
+use praxis_test_utils::{http_post, start_echo_backend};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -89,6 +88,20 @@ fn headers_arrive_before_the_paced_body() {
     );
 }
 
+#[cfg(feature = "pingora")]
+#[test]
+fn pingora_rejects_http_upload_limits_during_validation() {
+    let config = Config::from_yaml(&bandwidth_yaml(free_port(), free_port(), 0, false)).unwrap();
+    let error = praxis::validate_parsed_config_pipelines(&config, praxis::ServerComposition::standard()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("HTTP upload_bytes_per_sec requires the Hyper backend"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "hyper")]
 #[test]
 fn upload_is_paced_when_there_is_no_burst() {
     let backend = start_echo_backend();
@@ -110,6 +123,7 @@ fn upload_is_paced_when_there_is_no_burst() {
 }
 
 /// Observe upstream ingress while a single large live upload is still in flight.
+#[cfg(feature = "hyper")]
 #[test]
 fn oversized_upload_reaches_the_upstream_in_paced_prefixes() {
     use std::sync::{
@@ -170,6 +184,7 @@ fn oversized_upload_reaches_the_upstream_in_paced_prefixes() {
 }
 
 /// The HTTP/2 upstream writer must apply the same owned upload admission.
+#[cfg(feature = "hyper")]
 #[test]
 fn upload_to_http2_upstream_is_paced() {
     let backend = praxis_test_utils::start_grpc_backend(
@@ -386,6 +401,7 @@ fn assert_shared_http2_burst(generated: bool) {
     });
 }
 
+#[cfg(feature = "hyper")]
 #[test]
 fn http2_uploads_share_the_connection_rate() {
     let expected = vec![b'u'; 8_000];

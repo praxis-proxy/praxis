@@ -50,10 +50,14 @@ pub(super) async fn write_response_prefixes(
     if !praxis_filter::limits_download(&ctx.extensions) {
         return Ok(false);
     }
-    if session.response_written().is_none() && !super::bandwidth::send_flushed_head(session, ctx).await? {
+    if !super::bandwidth::final_head_written(session) && !super::bandwidth::send_flushed_head(session, ctx).await? {
         return Ok(false);
     }
-    write_chunk(session, &mut ctx.extensions, body.take(), false).await?;
+    // StreamBuffer will emit these bytes at release or EOF. Its earlier grants
+    // must still be present when the accumulated body reaches the writer.
+    if end || ctx.response_body_buffer.is_none() || body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+        write_chunk(session, &mut ctx.extensions, body.take(), false).await?;
+    }
     if end {
         flush_encoder(session).await?;
     }

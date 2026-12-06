@@ -379,16 +379,6 @@ impl ProxyHttp for PingoraHttpHandler {
         Ok(false)
     }
 
-    #[cfg(feature = "bandwidth")]
-    fn request_body_pacer(
-        &self,
-        _session: &mut Session,
-        bytes: usize,
-        ctx: &mut Self::CTX,
-    ) -> Option<Box<dyn pingora_proxy::RequestBodyPacer>> {
-        super::upload_prefix::take(&mut ctx.extensions, bytes, ctx.retained_adapted_request_body.is_some())
-    }
-
     async fn request_body_filter(
         &self,
         _session: &mut Session,
@@ -1121,9 +1111,8 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "bandwidth")]
-    #[tokio::test]
-    async fn saved_h2_head_and_body_write_an_http1_response() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    async fn http1_session() -> (Session, tokio::io::DuplexStream) {
+        use tokio::io::AsyncWriteExt as _;
 
         let (mut client, server) = tokio::io::duplex(1024);
         client
@@ -1132,21 +1121,96 @@ mod tests {
             .unwrap();
         let mut session = Session::new_h1(Box::new(server));
         assert!(session.read_request().await.unwrap());
+        (session, client)
+    }
+
+    #[cfg(feature = "bandwidth")]
+    async fn finish_response(mut session: Session, mut client: tokio::io::DuplexStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+
+        session.write_response_body(None, true).await.unwrap();
+        drop(session);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        wire
+    }
+
+    #[cfg(feature = "bandwidth")]
+    fn buffered_download() -> (FilterPipeline, PingoraRequestCtx) {
+        let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
+            "- filter: bandwidth_limit\n  mode: per_ip\n  download_bytes_per_sec: 1\n  burst_bytes: 16",
+        )
+        .unwrap();
+        let pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).unwrap();
+        let ctx = PingoraRequestCtx {
+            request_snapshot: Some(praxis_filter::Request {
+                method: http::Method::GET,
+                uri: http::Uri::from_static("/"),
+                headers: http::HeaderMap::new(),
+            }),
+            client_addr: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            cached_executed_filter_indices: vec![true],
+            response_body_mode: BodyMode::StreamBuffer { max_bytes: Some(16) },
+            ..PingoraRequestCtx::default()
+        };
+        (pipeline, ctx)
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn early_hints_then_saved_h2_head_deliver_the_full_http1_body() {
+        let (mut session, client) = http1_session().await;
         let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
         head.set_version(http::Version::HTTP_2);
         head.insert_header("content-length", "2").unwrap();
         let mut ctx = PingoraRequestCtx::default();
-        bandwidth::remember_response_head(&mut ctx, &head);
-        assert!(bandwidth::send_flushed_head(&mut session, &mut ctx).await.unwrap());
         session
-            .write_response_body(Some(Bytes::from_static(b"ok")), true)
+            .write_response_header(Box::new(pingora_http::ResponseHeader::build(103, None).unwrap()), false)
             .await
             .unwrap();
-        drop(session);
-        let mut wire = Vec::new();
-        client.read_to_end(&mut wire).await.unwrap();
-        assert!(wire.starts_with(b"HTTP/1.1 200"));
+        ctx.extensions.insert(praxis_filter::DownloadLimited);
+        bandwidth::remember_response_head(&mut ctx, &head);
+        let mut body = Some(Bytes::from_static(b"ok"));
+        assert!(
+            super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, true)
+                .await
+                .unwrap()
+        );
+        drop(ctx);
+        let wire = finish_response(session, client).await;
+        assert!(wire.starts_with(b"HTTP/1.1 103"));
+        assert!(wire.windows(b"HTTP/1.1 200".len()).any(|part| part == b"HTTP/1.1 200"));
         assert!(wire.ends_with(b"\r\n\r\nok"));
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn buffered_download_spends_the_full_burst_on_the_delivered_body() {
+        let (pipeline, mut ctx) = buffered_download();
+        let (mut session, client) = http1_session().await;
+        let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
+        head.insert_header("content-length", "16").unwrap();
+        session.write_response_header(Box::new(head), false).await.unwrap();
+        for (data, end) in [("abcdefghijkl", false), ("mnop", true)] {
+            let mut body = Some(Bytes::from_static(data.as_bytes()));
+            filter_response_chunk(&session, &pipeline, &mut body, end, &mut ctx).unwrap();
+            assert_eq!(body.is_some(), end);
+            assert!(
+                super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, end)
+                    .await
+                    .unwrap()
+            );
+        }
+        let wire = finish_response(session, client).await;
+        assert!(wire.ends_with(b"\r\n\r\nabcdefghijklmnop"));
+        praxis_filter::reserve_generated_download(&mut ctx.extensions, 1);
+        let mut sibling = praxis_filter::take_download_pace(&mut ctx.extensions).unwrap();
+        drop(ctx);
+        tokio::time::timeout(Duration::from_millis(30), async {
+            let _next_byte = sibling.acquire_prefix(1, None).await.unwrap();
+        })
+        .await
+        .expect_err("all 16 bytes spent their allowance");
     }
 
     #[tokio::test]

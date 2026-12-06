@@ -1,6 +1,6 @@
 # Bandwidth Limiting
 #
-# Delays HTTP request and response bodies, and TCP payloads, to a byte rate.
+# Limits HTTP downloads and both TCP directions. HTTP uploads require the Hyper backend.
 # Omitted directions are unlimited. per_connection shares one budget across a
 # downstream connection. per_ip shares one budget across connections from the
 # same source through that filter instance. A full per-IP table closes a new
@@ -30,7 +30,6 @@ filter_chains:
     filters:
       - filter: bandwidth_limit
         mode: per_ip
-        upload_bytes_per_sec: 1000000
         download_bytes_per_sec: 1000000
         burst_bytes: 65536
 

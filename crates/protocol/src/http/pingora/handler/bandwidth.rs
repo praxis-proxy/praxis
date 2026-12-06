@@ -5,7 +5,7 @@
 //!
 //! Filters only reserve bytes. Download waits sleep here. An upload wait is
 //! a deadline: Hyper races it with the upstream response and the read
-//! timeout. Pingora takes owned prefix grants at its upstream body writer.
+//! timeout. HTTP upload limits require the Hyper backend.
 //! A cancelled wait refunds bytes that were not sent.
 
 #[cfg(feature = "pingora")]
@@ -299,7 +299,7 @@ async fn pace_after_head(
     let Some(wait) = wait else {
         return Ok(None);
     };
-    if session.response_written().is_some() || compression_rewrites_head(session) {
+    if final_head_written(session) || compression_rewrites_head(session) {
         return wait_or_defer_download(session, ctx, wait).await;
     }
     if !send_flushed_head(session, ctx).await? {
@@ -357,6 +357,14 @@ fn compression_rewrites_head(session: &Session) -> bool {
         .downstream_modules_ctx
         .get::<ResponseCompression>()
         .is_some_and(|module| module.is_enabled())
+}
+
+/// Informational heads leave the HTTP/1 body writer uninitialized until the final head.
+#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+pub(super) fn final_head_written(session: &Session) -> bool {
+    session
+        .response_written()
+        .is_some_and(|head| !head.status.is_informational() || head.status == http::StatusCode::SWITCHING_PROTOCOLS)
 }
 
 /// Write and flush the stashed head. `false` when there is nothing to send.

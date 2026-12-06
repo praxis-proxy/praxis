@@ -170,16 +170,8 @@ impl Upload {
         })?;
         match frame {
             DownstreamFrame::Data(chunk) => {
-                let mut body = Some(chunk);
-                filter(flight, &mut body, false).await?;
-                #[cfg(feature = "bandwidth")]
-                self.pace.capture(
-                    &mut flight.ctx.extensions,
-                    body.as_ref().map_or(0, Bytes::len),
-                    !self.truncated,
-                );
-                if let Some(chunk) = body.filter(|chunk| !chunk.is_empty()) {
-                    self.keep(&chunk);
+                let body = self.filter_output(flight, Some(chunk), false).await?;
+                if let Some(chunk) = body {
                     self.outgoing.push_back(Outgoing::Chunk(chunk));
                 }
                 Ok(())
@@ -198,20 +190,32 @@ impl Upload {
     async fn accept_end(&mut self, flight: &mut Flight) -> Result<(), UploadEnd> {
         self.live = None;
         self.ended = true;
-        let mut last = None;
-        filter(flight, &mut last, true).await?;
-        #[cfg(feature = "bandwidth")]
-        self.pace.capture(
-            &mut flight.ctx.extensions,
-            last.as_ref().map_or(0, Bytes::len),
-            !self.truncated,
-        );
-        let last = last.filter(|chunk| !chunk.is_empty());
-        if let Some(chunk) = &last {
-            self.keep(chunk);
-        }
+        let last = self.filter_output(flight, None, true).await?;
         self.queue_end(last);
         Ok(())
+    }
+
+    /// Filter one frame and keep its output and charge within the same retry-buffer limit.
+    async fn filter_output(
+        &mut self,
+        flight: &mut Flight,
+        mut body: Option<Bytes>,
+        end: bool,
+    ) -> Result<Option<Bytes>, UploadEnd> {
+        Box::pin(run_request_body(&flight.pipeline, &mut body, end, &mut flight.ctx))
+            .await
+            .map_err(UploadEnd::Halted)?;
+        let body = body.filter(|chunk| !chunk.is_empty());
+        if let Some(chunk) = &body {
+            self.keep(chunk);
+        }
+        #[cfg(feature = "bandwidth")]
+        self.pace.capture(
+            praxis_filter::take_upload_pace(&mut flight.ctx.extensions),
+            body.as_ref().map_or(0, Bytes::len),
+            !self.truncated,
+        );
+        Ok(body)
     }
 
     /// Queue everything known of the body for a new attempt on a session
@@ -280,12 +284,14 @@ impl Upload {
     pub(super) async fn flush(&mut self, session: &mut HyperSession, slice: Duration) -> Result<Flush, UploadEnd> {
         let mut taken = false;
         while !self.outgoing.is_empty() {
+            #[cfg(feature = "bandwidth")]
+            let paced = self.pace.enabled();
             match tokio::time::timeout(slice, self.push_next(session)).await {
                 Ok(Ok(())) => {
                     self.stalled_since = None;
                     taken = true;
                     #[cfg(feature = "bandwidth")]
-                    if self.pace.enabled() && !self.outgoing.is_empty() {
+                    if paced && !self.outgoing.is_empty() {
                         return Ok(Flush::Taken);
                     }
                 },
@@ -514,13 +520,6 @@ impl Outgoing {
 // -----------------------------------------------------------------------------
 // Utilities
 // -----------------------------------------------------------------------------
-
-/// Run one chunk, or the end of the body, through the request body filters.
-async fn filter(flight: &mut Flight, body: &mut Option<Bytes>, end_of_stream: bool) -> Result<(), UploadEnd> {
-    Box::pin(run_request_body(&flight.pipeline, body, end_of_stream, &mut flight.ctx))
-        .await
-        .map_err(UploadEnd::Halted)
-}
 
 /// Hand one item to the session. The item stays queued until this resolves,
 /// so a send cut short by the caller's slice is retried with the same bytes.

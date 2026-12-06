@@ -118,6 +118,11 @@ impl TryFrom<u8> for Ipv6PrefixLength {
 
 /// Paces request and response bodies, or TCP payload bytes.
 ///
+/// HTTP upload limits require the Hyper backend. With published Pingora 0.11.4,
+/// configuration validation rejects an HTTP filter that sets `upload_bytes_per_sec`.
+/// Pingora supports HTTP download limits and both TCP directions. The maintained
+/// writer hooks are tracked in [#1598](https://github.com/praxis-proxy/praxis/issues/1598).
+///
 /// Configure `mode: per_connection` to share budgets across requests and HTTP/2
 /// streams on one downstream connection, or `mode: per_ip` to share them across
 /// source addresses. At least one of `upload_bytes_per_sec` and
@@ -235,6 +240,15 @@ impl BandwidthLimitFilter {
     /// direction is set, or a configured rate is zero.
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         Ok(Box::new(Self::parse(config)?))
+    }
+
+    /// Build a download limiter for Pingora until its upstream writer exposes admission.
+    pub(crate) fn from_pingora_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+        let filter = Self::parse(config)?;
+        if filter.table.has_upload() {
+            return Err("bandwidth_limit: HTTP upload_bytes_per_sec requires the Hyper backend; Pingora 0.11.4 lacks upload writer hooks (Praxis #1598)".into());
+        }
+        Ok(Box::new(filter))
     }
 
     /// Build the TCP form of this filter from the same YAML.

@@ -126,7 +126,7 @@ pub(super) fn scripted_pipeline(script: Script) -> FilterPipeline {
 
 /// A pipeline of one filter that follows `script`, with `settings` added to
 /// its entry.
-fn build_scripted(script: Script, settings: &str) -> FilterPipeline {
+pub(super) fn build_scripted(script: Script, settings: &str) -> FilterPipeline {
     let mut registry = FilterRegistry::with_builtins();
     let factory = FilterFactory::Http(Arc::new(move |_config| {
         Ok(Box::new(Scripted { script: script.clone() }))
