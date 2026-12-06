@@ -4869,6 +4869,49 @@ async fn a_file_backed_secret_loads_and_resolves() {
     );
 }
 
+#[test]
+fn a_file_secret_provider_without_base_dir_fails_to_load() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let key = secrets.path().join("upstream.key");
+    std::fs::write(&key, "file-secret").expect("write secret");
+    let (_dir, path) = write_secret_assertion_config("file", &format!("{:?}", key.to_str().expect("utf8 path")));
+
+    let message = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a `file` provider without `base_dir` must not load")
+        .to_string();
+    assert!(
+        message.contains("'local'") && message.contains("base_dir: /"),
+        "the error names the provider and the explicit opt-in"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_secret_provider_rooted_at_slash_reads_any_path() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let key = secrets
+        .path()
+        .canonicalize()
+        .expect("canonical dir")
+        .join("upstream.key");
+    std::fs::write(&key, "file-secret").expect("write secret");
+    let reference = key.to_str().expect("utf8 path").trim_start_matches('/').to_owned();
+    let (_dir, path) =
+        write_secret_assertion_config(&file_provider(std::path::Path::new("/")), &format!("{reference:?}"));
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("file-secret"),
+        "`base_dir: /` reads a reference relative to the root"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_secret_symlinked_outside_base_dir_is_refused() {

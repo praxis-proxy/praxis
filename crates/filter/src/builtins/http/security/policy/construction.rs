@@ -3,8 +3,9 @@
 
 //! Construction-time refusals for the `policy` filter: `DPoP` issuers without
 //! a fixed external URL, query credentials beside delegation, limiters on a
-//! hook the filter never dispatches, crypto backend failures, and a build that
-//! cannot honor a FIPS requirement.
+//! hook the filter never dispatches, `file` secret providers without
+//! `base_dir`, crypto backend failures, and a build that cannot honor a FIPS
+//! requirement.
 
 use ppe::praxis_policy_core::{
     CRYPTO_FAILED_CODE,
@@ -30,6 +31,9 @@ const DELEGATOR_KIND_PREFIX: &str = "delegator/";
 
 /// `credential.kind` of a query-parameter credential.
 const QUERY_CREDENTIAL_KIND: &str = "query_param";
+
+/// The bundled secret provider kind that reads files.
+pub(super) const FILE_SECRET_KIND: &str = "file";
 
 // -----------------------------------------------------------------------------
 // Trusted proxies
@@ -80,8 +84,32 @@ pub(super) fn engine_error(stage: &str, config_path: &str, error: &PluginError) 
              `default_properties = fips=yes`, before praxis starts"
         )
         .into(),
+        PluginError::Config { message } if let Some(message) = withhold_secret_detail(message) => {
+            format!("policy: {stage} failed for {config_path}: {message}").into()
+        },
         other => format!("policy: {stage} failed for {config_path}: {other}").into(),
     }
+}
+
+/// A secret resolution failure with a backend's own text withheld.
+///
+/// PPE reports one as ``secret `name` via provider `provider`: reason``. A
+/// reason about the operator's reference (not addressable, not found,
+/// unusable) starts with that reference in backticks and is kept; any other
+/// reason is a backend's own text, which a backend such as Vault can use to
+/// echo a credential it was sent, so only the names are kept. `None` when
+/// nothing needs withholding.
+fn withhold_secret_detail(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("secret `")?;
+    let (secret, rest) = rest.split_once("` via provider `")?;
+    let (provider, reason) = rest.split_once("`: ")?;
+    if reason.starts_with('`') {
+        return None;
+    }
+    Some(format!(
+        "secret `{secret}` via provider `{provider}` could not be resolved; the provider's error is \
+         withheld because it can repeat a credential"
+    ))
 }
 
 // -----------------------------------------------------------------------------
@@ -378,6 +406,44 @@ pub(super) fn refuse_llm_input_limiters(policy: &PolicyConfig) -> Result<(), Fil
     .into())
 }
 
+/// Refuse a bundled `file` secret provider without `base_dir`, which would
+/// read any path; `base_dir: /` opts in to that. A host `file` factory
+/// (`host_file`) defines `base_dir` itself, so it is exempt.
+///
+/// # Errors
+///
+/// Returns a [`FilterError`] naming the provider.
+///
+/// [`FilterError`]: FilterError
+pub(super) fn require_file_secret_base_dir(policy: &PolicyConfig, host_file: bool) -> Result<(), FilterError> {
+    if host_file {
+        return Ok(());
+    }
+    let unconfined = policy
+        .secrets
+        .providers
+        .iter()
+        .filter(|(_, provider)| {
+            provider.kind == FILE_SECRET_KIND
+                && provider
+                    .settings
+                    .get("base_dir")
+                    .and_then(serde_yaml::Value::as_str)
+                    .is_none_or(str::is_empty)
+        })
+        .map(|(name, _)| name.as_str())
+        .min();
+    let Some(name) = unconfined else {
+        return Ok(());
+    };
+    Err(format!(
+        "policy: secret provider '{name}' is a `file` provider without `base_dir`; set \
+         `base_dir` to the directory its references live under, or `base_dir: /` to allow any \
+         path (references are then written relative to `/`)"
+    )
+    .into())
+}
+
 /// Whether a plugin config names a `query_param` credential.
 fn reads_query_credential(config: Option<&serde_json::Value>) -> bool {
     config
@@ -403,8 +469,44 @@ mod tests {
             filter::PolicyFilter,
             register_policy_plugin_factory,
         },
-        refuse_fips_blockers, require_dpop_external_base_url,
+        PluginError, engine_error, refuse_fips_blockers, require_dpop_external_base_url, require_file_secret_base_dir,
     };
+
+    #[test]
+    fn a_secret_failure_keeps_the_names_and_withholds_the_providers_text() {
+        let error = PluginError::Config {
+            message: "secret `upstream` via provider `vault`: Vault login failed: echoed s.hunter2".to_owned(),
+        };
+        let message = engine_error("PolicyEngine::initialize", "/etc/praxis/policy.yaml", &error).to_string();
+        assert!(
+            message.contains("secret `upstream` via provider `vault`"),
+            "the secret and provider stay named"
+        );
+        assert!(!message.contains("hunter2"), "the provider's text is withheld");
+    }
+
+    #[test]
+    fn a_reference_failure_keeps_its_reason() {
+        let error = PluginError::Config {
+            message: "secret `key` via provider `local`: `../key` is not a reference this provider can address: \
+                      it leaves base_dir"
+                .to_owned(),
+        };
+        let message = engine_error("PolicyEngine::initialize", "/etc/praxis/policy.yaml", &error).to_string();
+        assert!(
+            message.contains("leaves base_dir"),
+            "a reason about the reference is kept"
+        );
+    }
+
+    #[test]
+    fn other_config_errors_keep_their_message() {
+        let error = PluginError::Config {
+            message: "unknown plugin kind `x`".to_owned(),
+        };
+        let message = engine_error("load_config_yaml", "/etc/praxis/policy.yaml", &error).to_string();
+        assert!(message.contains("unknown plugin kind `x`"), "the message is kept");
+    }
 
     #[test]
     fn a_dpop_issuer_without_an_external_base_url_is_refused_by_name() {
@@ -506,6 +608,29 @@ routes:
     }
 
     #[test]
+    fn a_file_secret_provider_needs_base_dir_unless_a_host_replaces_it() {
+        let check = |provider: &str, host_file: bool| {
+            let yaml = format!("secrets:\n  providers:\n    local: {{ kind: file{provider} }}\n");
+            let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+            require_file_secret_base_dir(&parsed, host_file)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let refused = check("", false).expect("a bundled `file` provider without `base_dir` is refused");
+        assert!(refused.contains("'local'"), "the refusal names the provider");
+        assert!(
+            check(", base_dir: \"\"", false).is_some(),
+            "an empty `base_dir` is refused"
+        );
+        assert_eq!(
+            check(", base_dir: /", false),
+            None,
+            "`base_dir: /` is the explicit opt-in"
+        );
+        assert_eq!(check("", true), None, "a host `file` factory defines `base_dir` itself");
+    }
+
+    #[test]
     fn a_crypto_failure_while_loading_fails_construction_with_the_crypto_code() {
         if fips_required() {
             return;
@@ -591,11 +716,8 @@ routes:
     struct CryptoFailingFactory;
 
     impl ppe::PluginFactory for CryptoFailingFactory {
-        fn create(
-            &self,
-            _config: &ppe::prelude::PluginConfig,
-        ) -> Result<ppe::PluginInstance, Box<ppe::prelude::PluginError>> {
-            Err(Box::new(ppe::prelude::PluginError::Crypto {
+        fn create(&self, _config: &ppe::prelude::PluginConfig) -> Result<ppe::PluginInstance, Box<PluginError>> {
+            Err(Box::new(PluginError::Crypto {
                 source: ppe::CryptoError::DigestLength,
             }))
         }

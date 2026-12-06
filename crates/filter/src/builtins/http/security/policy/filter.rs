@@ -42,8 +42,9 @@ use super::{
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post},
     config::{BodyAccessMode, PolicyFilterConfig},
     construction::{
-        engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers, refuse_llm_input_limiters,
-        refuse_query_credentials_with_delegation, require_dpop_external_base_url,
+        FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
+        refuse_llm_input_limiters, refuse_query_credentials_with_delegation, require_dpop_external_base_url,
+        require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
     dispatch::{block_on_bounded, ensure_dispatch_runtime, response_dispatch_timeout},
@@ -529,8 +530,10 @@ pub(super) enum ResponseCustomState {
 /// naming any other provider kind fails to load. A `file` provider with
 /// `base_dir` opens each reference beneath that directory and refuses a
 /// symlink that leaves it, and any absolute symlink; relative links inside
-/// it, as in a Kubernetes secret volume, are followed. Without `base_dir`, a reference is any path
-/// the proxy can read, so always set `base_dir`. These guarantees belong to
+/// it, as in a Kubernetes secret volume, are followed. A `file` provider
+/// without `base_dir` fails to load; `base_dir: /` explicitly allows any path
+/// the proxy can read, with references written relative to `/`. These
+/// guarantees and the requirement belong to
 /// the bundled `file` provider: a host factory registered as `file` replaces
 /// it and decides for itself what `base_dir` means. Vault calls go through the
 /// policy engine's HTTP client, so a Vault at a private address needs
@@ -544,9 +547,10 @@ pub(super) enum ResponseCustomState {
 /// Host factories, the providers and plugins they build, and anything they
 /// capture must not block when dropped; register them at startup or between
 /// reloads, not while filters are being built. A read that blocks without
-/// yielding fails construction at `init_timeout_secs`, and a policy whose
-/// initializations are stuck, for example on a stalled mount, is retried only
-/// when its contents change or after a restart.
+/// yielding fails construction at `init_timeout_secs`. While four
+/// initializations of one policy are stuck, for example on a stalled mount,
+/// new attempts for that policy are refused; they resume once those threads
+/// exit, or right away for changed contents.
 ///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
@@ -904,6 +908,8 @@ impl PolicyFilter {
             require_dpop_external_base_url(document)?;
             refuse_query_credentials_with_delegation(document)?;
             refuse_llm_input_limiters(document)?;
+            let host_file = host.secret_providers.iter().any(|(kind, _)| kind == FILE_SECRET_KIND);
+            require_file_secret_base_dir(document, host_file)?;
             if validation_only {
                 for (name, provider) in &document.secrets.providers {
                     secret_providers.build(name, provider)?;
