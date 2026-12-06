@@ -175,6 +175,7 @@ Options are in
 | [policy-admission.yaml](configs/security/policy-admission.yaml) | The `policy` filter rate-limits and authenticates from the request head, before any filter reads the body, even when a body-reading filter comes first in the chain |
 | [policy-api-key.yaml](configs/security/policy-api-key.yaml) | Authenticates generic HTTP traffic with API keys using the Praxis Policy Engine |
 | [policy-assertions.yaml](configs/security/policy-assertions.yaml) | Projects policy-derived identity into request headers and removes credentials that should not reach the upstream |
+| [policy-basic.yaml](configs/security/policy-basic.yaml) | Authenticates generic HTTP traffic with usernames and passwords using the Praxis Policy Engine |
 | [policy-context.yaml](configs/security/policy-context.yaml) | Demonstrates the host-supplied context surface: `context_headers` maps reserved-prefix HTTP headers to agent / framework extension fields so APL rules can reference them; `context_meta` stamps operator-defined scope, tags, and properties onto every policy evaluation |
 | [policy-http.yaml](configs/security/policy-http.yaml) | Generic-HTTP authorization for non-MCP traffic using the Praxis Policy Engine |
 | [policy-jwt-fips.yaml](configs/security/policy-jwt-fips.yaml) | Authenticates generic HTTP traffic with asymmetric JWTs, verified through the system OpenSSL FIPS provider |
