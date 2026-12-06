@@ -325,33 +325,36 @@ impl IrrStreamingSession {
     }
 
     /// Consume the current body after clean or typed completion.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "consuming the body also consumes its continuation"
-    )]
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "finishing a step moves its streamed body and continuation by value"
-    )]
     fn finish_current(&mut self) -> Result<(), FilterError> {
-        let current = self
-            .current
-            .take()
-            .ok_or_else(|| -> FilterError { "iterative_request_router: current stream missing at EOF".into() })?;
-        let (continuation, completion_output) = current.into_finished_parts();
-        let completion = match step_completion_from(continuation) {
-            Ok(completion) => completion,
-            Err(error) => {
-                let (error, restored_extensions) = error.into_parts();
-                self.extensions = Some(restored_extensions);
-                return Err(error);
-            },
-        };
+        let (completion, completion_output) = self.take_current_completion()?;
         let outcome = self
             .current_outcome
             .take()
             .ok_or_else(|| -> FilterError { "iterative_request_router: current step outcome missing at EOF".into() })?;
         self.apply_completion(completion, &outcome, completion_output, None)
+    }
+
+    /// Move the finished body out before converting its retained continuation.
+    fn take_current_parts(
+        &mut self,
+    ) -> Result<(FilteredSubrequestContinuation, Option<CompletionOutput>), FilterError> {
+        self.current
+            .take()
+            .map(FilteredStreamingBody::into_finished_parts)
+            .ok_or_else(|| -> FilterError { "iterative_request_router: current stream missing at EOF".into() })
+    }
+
+    /// Keep owned body/continuation temporaries out of the completion dispatch frame.
+    fn take_current_completion(&mut self) -> Result<(StepCompletion, Option<CompletionOutput>), FilterError> {
+        let (continuation, completion_output) = self.take_current_parts()?;
+        match step_completion_from(continuation) {
+            Ok(completion) => Ok((completion, completion_output)),
+            Err(error) => {
+                let (error, restored_extensions) = error.into_parts();
+                self.extensions = Some(restored_extensions);
+                Err(error)
+            },
+        }
     }
 
     /// Open and classify the next selected step.

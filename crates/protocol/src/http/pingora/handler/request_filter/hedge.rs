@@ -271,7 +271,7 @@ async fn prepare_body(
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
 ) -> Result<PreparedBody> {
-    let limit = pipeline.selected_upstream_request_body_limit();
+    let limit = super::body_handling::selected_upstream_body_limit(pipeline, ctx.request_body_mode);
     if let Some(chunks) = ctx.adapted_request_body.take() {
         return Ok(concat(chunks, limit));
     }
