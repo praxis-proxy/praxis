@@ -158,7 +158,7 @@ enum Piece {
 /// whoever feeds the relay. Dropping it without [`end`] aborts the body.
 ///
 /// [`end`]: Self::end
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Relay {
     /// The channel to the body.
     frames: mpsc::Sender<Piece>,

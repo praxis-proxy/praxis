@@ -1,14 +1,13 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
 //! Owned prefix admission at Hyper's bounded request-body writer.
 
-use std::{collections::VecDeque, fmt, time::Duration};
+use std::{collections::VecDeque, fmt};
 
 use bytes::Bytes;
 use praxis_core::egress::{EgressError, hyper::HyperSession};
 use praxis_filter::{PaceReservation, RequestExtensions, take_upload_pace};
-use tokio::time::Instant;
 
 /// Filter-position charges associated with one emitted body frame (or one pre-read body).
 struct FramePlan {
@@ -53,8 +52,6 @@ pub(super) struct UploadPace {
     prefix: Option<(usize, PaceReservation)>,
     /// Distinguishes rate admission from a stalled upstream writer.
     pub(super) waiting: bool,
-    /// Preserve the upstream read bound across cancelled admission slices.
-    waiting_since: Option<Instant>,
 }
 
 impl fmt::Debug for UploadPace {
@@ -94,7 +91,6 @@ impl UploadPace {
     pub(super) fn begin(&mut self, extensions: &mut RequestExtensions, replay_bytes: usize) {
         self.prefix = None;
         self.waiting = false;
-        self.waiting_since = None;
         self.frames.clear();
         if let Some(prepared) = take_upload_pace(extensions) {
             self.replay.clear();
@@ -121,11 +117,6 @@ impl UploadPace {
         }
     }
 
-    /// Read-idle time still advances while the first prefix waits for capacity.
-    pub(super) fn admission_age(&self) -> Duration {
-        self.waiting_since.map_or(Duration::ZERO, |started| started.elapsed())
-    }
-
     /// Whether this body is shaped, even when its initial burst has no wait.
     pub(super) fn enabled(&self) -> bool {
         self.frames.front().is_some_and(|frame| frame.charge.is_some())
@@ -138,14 +129,12 @@ impl UploadPace {
         self.replay.clear();
         self.pending = None;
         self.waiting = false;
-        self.waiting_since = None;
     }
 
     /// Keep one tentative prefix on the exchange across cancelled wait slices.
     async fn admit(&mut self, available: usize) -> Result<(), EgressError> {
         if self.prefix.is_none() {
             self.waiting = true;
-            self.waiting_since.get_or_insert_with(Instant::now);
             let frame = self
                 .frames
                 .front_mut()
@@ -168,7 +157,6 @@ impl UploadPace {
         session.start_streaming_upload()?;
         self.admit(body.len()).await?;
         self.waiting = false;
-        self.waiting_since = None;
         let bytes = self.prefix.as_ref().map_or(0, |(bytes, _permit)| *bytes);
         let chunk = body
             .get(..bytes)

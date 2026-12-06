@@ -311,51 +311,85 @@ impl PingoraTcpProxy {
 
     /// Run bidirectional forwarding, returning how the session ended.
     ///
-    /// The peeked prefix is written inside the same future as the copy, so
-    /// shutdown, the session timeout, and the max duration bound its pace
-    /// wait. A failed prefix write stays separate from a later copy error.
-    async fn forward<S>(
+    /// Shutdown and maximum duration cover both prefix replay and copying.
+    async fn forward<S, U>(
         &self,
         session: &mut S,
-        upstream: &mut TcpStream,
+        upstream: &mut U,
         shutdown_rx: &mut watch::Receiver<bool>,
         state: ForwardState<'_>,
     ) -> SessionEnd
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
+        U: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let mut counted = CountingStream {
             inner: session,
             written: &state.counters.sent,
+            read: Some(&state.counters.client_read),
         };
         let mut upstream = CountingStream {
             inner: upstream,
-            written: &state.counters.received,
+            written: &state.counters.forwarded,
+            read: None,
         };
-        let work = Box::pin(paced_session(
-            &mut counted,
-            &mut upstream,
-            #[cfg(feature = "bandwidth")]
-            state.pacer,
-            state.peeked,
-        ));
-        let bound = Box::pin(self.bound_forward(work, shutdown_rx, state.upstream_addr, state.deadline)).await;
-        session_end(bound, state.upstream_addr)
+        #[cfg(feature = "bandwidth")]
+        if let Some(pacer) = state.pacer {
+            let mut state = state;
+            let prefix = std::mem::take(&mut state.peeked);
+            let work = Box::pin(paced_session(&mut counted, &mut upstream, pacer, prefix));
+            let bound = Box::pin(Self::bound_forward(work, shutdown_rx, &state, self.session_timeout)).await;
+            return session_end(bound, state.upstream_addr);
+        }
+        Box::pin(self.forward_unpaced(&mut counted, &mut upstream, shutdown_rx, state)).await
+    }
+
+    /// Replay the unpaced prefix before starting the bidirectional copy timeout.
+    async fn forward_unpaced<A, B>(
+        &self,
+        client: &mut A,
+        upstream: &mut B,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        mut state: ForwardState<'_>,
+    ) -> SessionEnd
+    where
+        A: AsyncRead + AsyncWrite + Unpin,
+        B: AsyncRead + AsyncWrite + Unpin,
+    {
+        let prefix = std::mem::take(&mut state.peeked);
+        let replay = Self::bound_forward(upstream.write_all(&prefix), shutdown_rx, &state, None).await;
+        drop(prefix);
+        match replay {
+            Drive::Ready(Ok(())) => {},
+            Drive::Ready(Err(error)) => return SessionEnd::PrefixFailed(error),
+            Drive::Shutdown => return SessionEnd::Closed(TcpCloseReason::Shutdown),
+            Drive::MaxDuration => return SessionEnd::Closed(TcpCloseReason::MaxDuration),
+            Drive::SessionTimeout => return SessionEnd::Closed(TcpCloseReason::SessionTimeout),
+        }
+        let copy = async {
+            tokio::io::copy_bidirectional(client, upstream)
+                .await
+                .map_err(CopyFault::Forward)
+        };
+        session_end(
+            Box::pin(Self::bound_forward(copy, shutdown_rx, &state, self.session_timeout)).await,
+            state.upstream_addr,
+        )
     }
 
     /// Apply the session deadline, shutdown, and max duration to `work`.
     async fn bound_forward<F, T>(
-        &self,
         work: F,
         shutdown_rx: &mut watch::Receiver<bool>,
-        upstream_addr: &str,
-        deadline: Option<tokio::time::Instant>,
+        state: &ForwardState<'_>,
+        session_timeout: Option<Duration>,
     ) -> Drive<T>
     where
         F: Future<Output = T>,
     {
-        let driven = drive_session(work, shutdown_rx, self.session_timeout, upstream_addr);
-        let Some(deadline) = deadline else {
+        let upstream_addr = state.upstream_addr;
+        let driven = drive_session(work, shutdown_rx, session_timeout, upstream_addr);
+        let Some(deadline) = state.deadline else {
             return driven.await;
         };
         match tokio::time::timeout_at(deadline, driven).await {
@@ -535,7 +569,10 @@ impl PingoraTcpProxy {
             };
 
             let mut shutdown_rx: watch::Receiver<bool> = shutdown.clone();
-            let counters = ByteCounters::default();
+            let counters = ByteCounters {
+                client_read: AtomicU64::new(u64::try_from(peeked_bytes.len()).unwrap_or(u64::MAX)),
+                ..ByteCounters::default()
+            };
             let ended = Box::pin(self.forward(
                 &mut session,
                 &mut upstream,
@@ -566,8 +603,13 @@ impl PingoraTcpProxy {
 
             drop(upstream);
             drop(session);
-            self.run_disconnect_filters(&pipeline, &mut ctx, bytes_in, bytes_out)
-                .await;
+            self.run_disconnect_filters(
+                &pipeline,
+                &mut ctx,
+                counters.client_read.load(Ordering::Relaxed),
+                bytes_out,
+            )
+            .await;
 
             let duration = connect_time.elapsed();
             #[expect(clippy::cast_possible_truncation, reason = "millis fit u64")]
@@ -955,16 +997,6 @@ async fn before_deadline<F: Future>(deadline: Option<tokio::time::Instant>, futu
     }
 }
 
-/// Replay SNI-peeked bytes within the same absolute connection budget.
-#[cfg(test)]
-async fn replay_peeked<Output: AsyncWrite + Unpin>(
-    output: &mut Output,
-    bytes: &[u8],
-    deadline: Option<tokio::time::Instant>,
-) -> Option<io::Result<()>> {
-    before_deadline(deadline, output.write_all(bytes)).await
-}
-
 /// Log a `connection_close` event for early-exit paths that fire after
 /// `connection_accepted` but before the happy-path close.
 fn log_early_close(connect_time: Instant, reason: &str) {
@@ -1004,8 +1036,10 @@ enum SessionEnd {
 }
 
 /// A copy future's own failure, distinct from a deadline or shutdown.
+#[derive(Debug)]
 enum CopyFault {
     /// The peeked prefix write failed.
+    #[cfg(feature = "bandwidth")]
     Prefix(io::Error),
 
     /// The bidirectional copy failed.
@@ -1142,6 +1176,7 @@ fn session_end(driven: Drive<Result<(u64, u64), CopyFault>>, upstream_addr: &str
         Drive::Shutdown => TcpCloseReason::Shutdown,
         Drive::SessionTimeout => TcpCloseReason::SessionTimeout,
         Drive::Ready(Ok(_counts)) => TcpCloseReason::Completed,
+        #[cfg(feature = "bandwidth")]
         Drive::Ready(Err(CopyFault::Prefix(error))) => return SessionEnd::PrefixFailed(error),
         Drive::Ready(Err(CopyFault::Forward(error))) => forward_io_error(upstream_addr, &error),
     };
@@ -1163,21 +1198,34 @@ enum CopyDirection {
     Download,
 }
 
-/// Bidirectional copy that reserves each chunk before writing it.
+/// Start both directions together. The upload sends any peeked bytes first.
 #[cfg(feature = "bandwidth")]
-async fn copy_bidirectional_paced<A, B>(
+async fn paced_session<A, B>(
     client: &mut A,
     upstream: &mut B,
     pacer: &TcpBandwidthPacer,
-) -> io::Result<(u64, u64)>
+    peeked: Vec<u8>,
+) -> Result<(u64, u64), CopyFault>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
     let (client_read, client_write) = tokio::io::split(client);
-    let (upstream_read, upstream_write) = tokio::io::split(upstream);
-    let upload = copy_paced(client_read, upstream_write, pacer, CopyDirection::Upload);
-    let download = copy_paced(upstream_read, client_write, pacer, CopyDirection::Download);
+    let (upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let upload = async move {
+        write_client_prefix(&mut upstream_write, &peeked, pacer)
+            .await
+            .map_err(CopyFault::Prefix)?;
+        drop(peeked);
+        copy_paced(client_read, upstream_write, pacer, CopyDirection::Upload)
+            .await
+            .map_err(CopyFault::Forward)
+    };
+    let download = async {
+        copy_paced(upstream_read, client_write, pacer, CopyDirection::Download)
+            .await
+            .map_err(CopyFault::Forward)
+    };
     tokio::try_join!(upload, download)
 }
 
@@ -1205,73 +1253,17 @@ where
     }
 }
 
-/// Write the peeked prefix, drop it, then copy both directions.
-///
-/// Each socket writer records progress even if the active write is cancelled.
-async fn paced_session<A, B>(
-    client: &mut A,
-    upstream: &mut B,
-    #[cfg(feature = "bandwidth")] pacer: Option<&TcpBandwidthPacer>,
-    peeked: Vec<u8>,
-) -> Result<(u64, u64), CopyFault>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    let written = write_client_prefix(
-        upstream,
-        &peeked,
-        #[cfg(feature = "bandwidth")]
-        pacer,
-    )
-    .await;
-    drop(peeked);
-    written.map_err(CopyFault::Prefix)?;
-    copy_rest(
-        client,
-        upstream,
-        #[cfg(feature = "bandwidth")]
-        pacer,
-    )
-    .await
-    .map_err(CopyFault::Forward)
-}
-
-/// Copy both directions, pacing when `pacer` is installed.
-async fn copy_rest<A, B>(
-    client: &mut A,
-    upstream: &mut B,
-    #[cfg(feature = "bandwidth")] pacer: Option<&TcpBandwidthPacer>,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    #[cfg(feature = "bandwidth")]
-    if let Some(pacer) = pacer {
-        return copy_bidirectional_paced(client, upstream, pacer).await;
-    }
-    tokio::io::copy_bidirectional(client, upstream).await
-}
-
-/// Write bytes already read from the client, pacing them when a pacer is installed.
-async fn write_client_prefix<W>(
-    upstream: &mut W,
-    peeked: &[u8],
-    #[cfg(feature = "bandwidth")] pacer: Option<&TcpBandwidthPacer>,
-) -> io::Result<()>
+/// Pace bytes already read from the client before forwarding later bytes.
+#[cfg(feature = "bandwidth")]
+async fn write_client_prefix<W>(upstream: &mut W, peeked: &[u8], pacer: &TcpBandwidthPacer) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     if peeked.is_empty() {
         return Ok(());
     }
-    #[cfg(feature = "bandwidth")]
-    if let Some(pacer) = pacer {
-        write_paced(upstream, peeked, peeked.len(), pacer, CopyDirection::Upload).await?;
-        return Ok(());
-    }
-    upstream.write_all(peeked).await
+    write_paced(upstream, peeked, peeked.len(), pacer, CopyDirection::Upload).await?;
+    Ok(())
 }
 
 /// Reserve, wait, write, flush, then commit.
@@ -1370,17 +1362,22 @@ async fn write_prefix<W: AsyncWrite + Unpin>(
 /// totals exact on every close path.
 #[derive(Debug, Default)]
 struct ByteCounters {
+    /// Bytes read from the client, including SNI inspection.
+    client_read: AtomicU64,
     /// Bytes accepted by the upstream writer, including peeked client bytes.
-    received: AtomicU64,
+    forwarded: AtomicU64,
 
     /// Bytes written to the downstream client (upstream to client).
     sent: AtomicU64,
 }
 
 impl ByteCounters {
-    /// Current `(received, sent)` totals.
+    /// Current `(forwarded, sent)` totals.
     fn totals(&self) -> (u64, u64) {
-        (self.received.load(Ordering::Relaxed), self.sent.load(Ordering::Relaxed))
+        (
+            self.forwarded.load(Ordering::Relaxed),
+            self.sent.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1390,11 +1387,21 @@ struct CountingStream<'a, S> {
     inner: &'a mut S,
     /// Total accepted by its write half.
     written: &'a AtomicU64,
+    /// Optional counter for bytes read by this stream.
+    read: Option<&'a AtomicU64>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<'_, S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(())))
+            && let Some(read) = self.read
+        {
+            let bytes = u64::try_from(buf.filled().len().saturating_sub(before)).unwrap_or(u64::MAX);
+            read.fetch_add(bytes, Ordering::Relaxed);
+        }
+        poll
     }
 }
 
@@ -1652,6 +1659,7 @@ mod tests {
         let mut counted = CountingStream {
             inner: &mut client,
             written: &counters.sent,
+            read: Some(&counters.client_read),
         };
 
         peer.write_all(b"12345").await.expect("peer write");
@@ -1665,6 +1673,7 @@ mod tests {
             (0, 3),
             "only writes to the destination count as forwarded"
         );
+        assert_eq!(counters.client_read.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -1676,6 +1685,7 @@ mod tests {
         let mut counted = CountingStream {
             inner: &mut client,
             written: &counters.sent,
+            read: Some(&counters.client_read),
         };
         tokio::select! {
             biased;
@@ -2506,7 +2516,7 @@ mod tests {
         let (mut upstream, mut upstream_peer) = tokio::io::duplex(64 * 1024);
         let pacer = TcpBandwidthPacer::new(Some(1_000_000), Some(1_000_000), 1_000_000);
         let copy = tokio::spawn(async move {
-            copy_bidirectional_paced(&mut client, &mut upstream, &pacer)
+            paced_session(&mut client, &mut upstream, &pacer, Vec::new())
                 .await
                 .unwrap()
         });
@@ -2536,7 +2546,7 @@ mod tests {
         let pacer = TcpBandwidthPacer::new(Some(4_000), None, 0);
         let started = Instant::now();
         let copy = tokio::spawn(async move {
-            copy_bidirectional_paced(&mut client, &mut upstream, &pacer)
+            paced_session(&mut client, &mut upstream, &pacer, Vec::new())
                 .await
                 .unwrap()
         });
@@ -2641,9 +2651,7 @@ mod tests {
         let pacer = TcpBandwidthPacer::new(Some(4_000), None, 0);
         let payload = vec![9_u8; 2_000];
         let started = Instant::now();
-        write_client_prefix(&mut upstream, &payload, Some(&pacer))
-            .await
-            .unwrap();
+        write_client_prefix(&mut upstream, &payload, &pacer).await.unwrap();
         assert!(
             started.elapsed() >= Duration::from_millis(300),
             "the peeked prefix is charged before it is written, elapsed {:?}",
@@ -2655,7 +2663,26 @@ mod tests {
     }
 
     #[cfg(feature = "bandwidth")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn upstream_greeting_arrives_while_the_peeked_upload_waits() {
+        let (mut client, mut client_peer) = tokio::io::duplex(64);
+        let (mut upstream, mut upstream_peer) = tokio::io::duplex(64);
+        let pacer = TcpBandwidthPacer::new(Some(1), None, 0);
+        upstream_peer.write_all(b"ready").await.unwrap();
+        let greeting = async {
+            let mut received = [0; 5];
+            client_peer.read_exact(&mut received).await.unwrap();
+            received
+        };
+        let received = tokio::select! {
+            result = paced_session(&mut client, &mut upstream, &pacer, vec![1]) => panic!("session ended: {result:?}"),
+            result = tokio::time::timeout(Duration::from_millis(500), greeting) => result.unwrap(),
+        };
+        assert_eq!(&received, b"ready");
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test(start_paused = true)]
     async fn paced_prefix_wait_ends_on_shutdown() {
         let (tx, mut shutdown) = watch::channel(false);
         let (mut upstream, _peer) = tokio::io::duplex(64);
@@ -2663,7 +2690,7 @@ mod tests {
         let payload = vec![1_u8; 4_000];
         let drive = drive_session(
             async {
-                write_client_prefix(&mut upstream, &payload, Some(&pacer))
+                write_client_prefix(&mut upstream, &payload, &pacer)
                     .await
                     .map(|()| (0_u64, 0_u64))
             },
@@ -2678,13 +2705,13 @@ mod tests {
         let (outcome, ()) = tokio::join!(drive, signal);
         assert!(matches!(outcome, Drive::Shutdown), "shutdown stops the prefix wait");
         assert!(
-            pacer.reserve_upload(1).delay() < Duration::from_secs(2),
+            pacer.reserve_upload(1).delay() < Duration::from_millis(1_500),
             "the unsent prefix reservation is refunded"
         );
     }
 
     #[cfg(feature = "bandwidth")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn paced_prefix_wait_ends_on_session_timeout() {
         let (_tx, mut shutdown) = watch::channel(false);
         let (mut upstream, _peer) = tokio::io::duplex(64);
@@ -2693,7 +2720,7 @@ mod tests {
         let started = Instant::now();
         let outcome = drive_session(
             async {
-                write_client_prefix(&mut upstream, &payload, Some(&pacer))
+                write_client_prefix(&mut upstream, &payload, &pacer)
                     .await
                     .map(|()| (0_u64, 0_u64))
             },
@@ -2711,7 +2738,7 @@ mod tests {
             "the wait did not run for the whole byte budget"
         );
         assert!(
-            pacer.reserve_upload(1).delay() < Duration::from_secs(2),
+            pacer.reserve_upload(1).delay() < Duration::from_millis(1_500),
             "the unsent prefix reservation is refunded"
         );
     }
@@ -2738,17 +2765,45 @@ mod tests {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn total_duration_bounds_stalled_peek_replay() {
-            let (mut output, _reader) = tokio::io::duplex(1);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
-            let replay = tokio::time::timeout(
-                Duration::from_millis(200),
-                replay_peeked(&mut output, &[7_u8; 1_024], Some(deadline)),
+            #[cfg(feature = "bandwidth")]
+            let pacer = TcpBandwidthPacer::new(None, None, 0);
+            assert_replay_deadline(
+                #[cfg(feature = "bandwidth")]
+                None,
             )
-            .await
-            .expect("absolute budget must interrupt a blocked replay");
-            assert!(replay.is_none(), "replay consumes the original session budget");
+            .await;
+            #[cfg(feature = "bandwidth")]
+            assert_replay_deadline(Some(&pacer)).await;
+        }
+
+        /// Exercise the production forwarding entry point with a blocked upstream.
+        async fn assert_replay_deadline(#[cfg(feature = "bandwidth")] pacer: Option<&TcpBandwidthPacer>) {
+            let proxy = test_proxy(None, None, Duration::from_millis(40));
+            let (mut client, _client_peer) = tokio::io::duplex(1);
+            let (mut upstream, mut upstream_peer) = tokio::io::duplex(1);
+            let (_shutdown, mut shutdown_rx) = watch::channel(false);
+            let counters = ByteCounters::default();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+            let result = proxy
+                .forward(
+                    &mut client,
+                    &mut upstream,
+                    &mut shutdown_rx,
+                    ForwardState {
+                        upstream_addr: "backend",
+                        deadline: Some(deadline),
+                        counters: &counters,
+                        #[cfg(feature = "bandwidth")]
+                        pacer,
+                        peeked: vec![7; 1_024],
+                    },
+                )
+                .await;
+            assert!(matches!(result, SessionEnd::Closed(TcpCloseReason::MaxDuration)));
+            assert_eq!(counters.totals(), (1, 0));
+            assert_eq!(upstream_peer.read_u8().await.unwrap(), 7);
         }
 
         #[tokio::test]

@@ -459,8 +459,8 @@ impl Upstream {
 
     /// An upstream that answers with `reply` only after it has read one
     /// byte of the request body.
-    pub(super) async fn answering_after_body(reply: &'static [u8]) -> Self {
-        Self::listen(move |stream| answer_after_body(stream, reply)).await
+    pub(super) async fn answering_after_body() -> Self {
+        Self::listen(answer_after_body).await
     }
 
     /// An upstream that reads each request head, answers with `reply`, and
@@ -574,16 +574,24 @@ async fn answer_and_close(mut stream: TcpStream, reply: &'static [u8]) {
     }
 }
 
-/// Answer `stream` with `reply` once one body byte has arrived.
-async fn answer_after_body(mut stream: TcpStream, reply: &'static [u8]) {
-    if !read_head(&mut stream).await {
-        return;
-    }
-    let mut byte = [0_u8; 1];
-    if stream.read(&mut byte).await.unwrap_or(0) == 0 {
-        return;
-    }
-    drop(stream.write_all(reply).await);
+/// Send a 200 only after Hyper decodes the first nonempty payload frame.
+async fn answer_after_body(stream: TcpStream) {
+    use http_body_util::{BodyExt as _, Empty};
+
+    let service = hyper::service::service_fn(|request: Request<Incoming>| async {
+        let mut body = request.into_body();
+        while let Some(frame) = body.frame().await.transpose()? {
+            if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                return Ok(Response::new(Empty::<Bytes>::new()));
+            }
+        }
+        std::future::pending::<Result<Response<Empty<Bytes>>, hyper::Error>>().await
+    });
+    drop(
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await,
+    );
 }
 
 /// Answer the request on `stream` with `reply` once its head arrived, then

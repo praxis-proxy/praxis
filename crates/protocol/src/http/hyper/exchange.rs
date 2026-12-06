@@ -172,7 +172,7 @@ async fn drain(
                     return Ok(true);
                 }
                 if let Some(limit) = read_timeout
-                    && upload.stalled_for() >= limit
+                    && upload.stalled_for().is_some_and(|stalled| stalled >= limit)
                 {
                     return Err(UploadEnd::Upstream(Failure::read_timeout(limit)));
                 }
@@ -684,7 +684,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_hold_keeps_the_body_until_its_deadline() {
-        let upstream = Upstream::answering_after_body(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let upstream = Upstream::answering_after_body().await;
         let (_connector, mut session) = session_to(&upstream, Method::POST).await;
         let mut flight = Flight::for_tests(empty_pipeline());
         let (mut upload, _client) = streaming_upload(&flight.ctx).await;

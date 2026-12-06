@@ -9,12 +9,13 @@
 use std::{
     collections::HashMap,
     io::{Read as _, Write as _},
-    net::TcpStream,
+    net::{Shutdown, TcpStream},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use praxis_test_utils::{
-    free_port, http_get, start_backend_with_shutdown, start_full_proxy, start_tcp_echo_backend, wait_for_tcp,
+    bind_unique_port, free_port, http_get, start_backend_with_shutdown, start_full_proxy, wait_for_tcp,
 };
 
 /// Example burst plus half a second at 1_000_000 bytes per second.
@@ -27,7 +28,7 @@ const MIN_PACE: Duration = Duration::from_millis(400);
 fn bandwidth_limiting_example_paces_http_and_tcp() {
     let body = "x".repeat(PACED_BYTES);
     let http_backend = start_backend_with_shutdown(&body);
-    let tcp_backend = start_tcp_echo_backend();
+    let (tcp_backend, origin) = tcp_origin();
     let http_port = free_port();
     let tcp_port = free_port();
     let config = super::load_example_config(
@@ -55,31 +56,55 @@ fn bandwidth_limiting_example_paces_http_and_tcp() {
          should take about half a second, elapsed {http_elapsed:?}"
     );
 
-    let payload = vec![7_u8; PACED_BYTES];
-    let started = Instant::now();
-    let echoed = exchange(tcp_port, &payload);
-    let tcp_elapsed = started.elapsed();
-    assert_eq!(echoed, payload, "the TCP payload should be echoed");
-    assert!(
-        tcp_elapsed >= MIN_PACE,
-        "TCP per_connection transfer of {PACED_BYTES} bytes at 1000000 bytes/sec with a 65536 byte burst \
-         should take about half a second, elapsed {tcp_elapsed:?}"
-    );
+    let (upload_start, download_end) = exchange(tcp_port);
+    let (upload_end, download_start) = origin.join().expect("TCP origin thread");
+    let upload = upload_end.duration_since(upload_start);
+    let download = download_end.duration_since(download_start);
+    assert!(upload >= MIN_PACE, "TCP upload must be paced: {upload:?}");
+    assert!(download >= MIN_PACE, "TCP download must be paced: {download:?}");
 }
 
-/// Write `payload` while reading the echo, so neither direction fills the socket.
-fn exchange(port: u16, payload: &[u8]) -> Vec<u8> {
+/// Receive the full upload before starting an independent download.
+fn tcp_origin() -> (u16, JoinHandle<(Instant, Instant)>) {
+    let (listener, port) = bind_unique_port();
+    let thread = std::thread::spawn(move || {
+        let mut upload = vec![0; PACED_BYTES];
+        loop {
+            let (mut stream, _) = listener.accept().expect("accept TCP client");
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            if stream.read(&mut upload[..1]).unwrap() == 0 {
+                continue; // TCP readiness probe.
+            }
+            stream.read_exact(&mut upload[1..]).unwrap();
+            let upload_end = Instant::now();
+            assert!(
+                upload.iter().all(|byte| *byte == 7),
+                "the origin receives the upload payload"
+            );
+            let download = vec![9; PACED_BYTES];
+            let download_start = Instant::now();
+            stream.write_all(&download).unwrap();
+            return (upload_end, download_start);
+        }
+    });
+    (port, thread)
+}
+
+/// Send the upload, then receive the origin's independent payload.
+fn exchange(port: u16) -> (Instant, Instant) {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).expect("TCP connect");
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut reader = stream.try_clone().expect("clone TCP stream");
-    let expected = payload.len();
-    let handle = std::thread::spawn(move || {
-        let mut got = vec![0_u8; expected];
-        reader.read_exact(&mut got).expect("TCP read");
-        got
-    });
-    stream.write_all(payload).expect("TCP write");
-    stream.shutdown(std::net::Shutdown::Write).expect("shutdown write");
-    handle.join().expect("reader thread")
+    let mut payload = vec![7; PACED_BYTES];
+    let upload_start = Instant::now();
+    stream.write_all(&payload).expect("TCP upload");
+    stream.shutdown(Shutdown::Write).expect("shutdown write");
+    stream.read_exact(&mut payload).expect("TCP download");
+    let download_end = Instant::now();
+    assert!(
+        payload.iter().all(|byte| *byte == 9),
+        "the client receives the download payload"
+    );
+    (upload_start, download_end)
 }

@@ -18,18 +18,16 @@ use super::super::context::PingoraRequestCtx;
 struct PausedCompression(Mutex<Option<ResponseCompressionCtx>>);
 
 /// Restore the encoder before the next callback processes more payload.
-pub(super) fn restore_compression(session: &mut Session, extensions: &mut RequestExtensions) -> bool {
+pub(super) fn restore_compression(session: &mut Session, extensions: &mut RequestExtensions) {
     let Some(paused) = extensions.remove::<PausedCompression>() else {
-        return false;
+        return;
     };
     let Some(saved) = paused.0.into_inner().unwrap_or_else(PoisonError::into_inner) else {
-        return false;
+        return;
     };
     if let Some(module) = session.downstream_modules_ctx.get_mut::<ResponseCompression>() {
         **module = saved;
-        return true;
     }
-    false
 }
 
 /// Prevent a queued header from running an already-started encoder a second time.
@@ -50,7 +48,7 @@ pub(super) async fn write_response_prefixes(
     if !praxis_filter::limits_download(&ctx.extensions) {
         return Ok(false);
     }
-    if !super::bandwidth::final_head_written(session) && !super::bandwidth::send_flushed_head(session, ctx).await? {
+    if !super::bandwidth::ensure_final_head(session, ctx).await? {
         return Ok(false);
     }
     // StreamBuffer will emit these bytes at release or EOF. Its earlier grants

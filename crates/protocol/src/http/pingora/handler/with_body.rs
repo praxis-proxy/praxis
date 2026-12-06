@@ -682,7 +682,9 @@ impl ProxyHttp for PingoraHttpHandler {
             via::append_response_via(upstream_response, upstream_ver);
             adjust_compression(session, upstream_response, pipeline.compression_config());
             #[cfg(feature = "bandwidth")]
-            bandwidth::prepare_response_head(session, upstream_response, ctx);
+            if !ended_at_head {
+                bandwidth::prepare_response_head(session, upstream_response, ctx);
+            }
             if ctx.connection_upgraded {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
             }
@@ -824,7 +826,8 @@ async fn complete_trailer_task(
     outcome: response_trailer_filter::TrailerOutcome,
 ) -> Result<Option<Bytes>> {
     #[cfg(feature = "bandwidth")]
-    if super::body_prefix::restore_compression(session, &mut ctx.extensions) {
+    if praxis_filter::limits_download(&ctx.extensions) && bandwidth::ensure_final_head(session, ctx).await? {
+        super::body_prefix::restore_compression(session, &mut ctx.extensions);
         let (payload, end_with_body) = match outcome {
             response_trailer_filter::TrailerOutcome::Forward(body) => (body, false),
             response_trailer_filter::TrailerOutcome::Convert(body) => (Some(body), true),
@@ -1181,6 +1184,26 @@ mod tests {
         assert!(wire.starts_with(b"HTTP/1.1 103"));
         assert!(wire.windows(b"HTTP/1.1 200".len()).any(|part| part == b"HTTP/1.1 200"));
         assert!(wire.ends_with(b"\r\n\r\n2\r\nok\r\n0\r\n\r\n"));
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn converted_trailers_write_the_paced_tail_without_compression() {
+        let (pipeline, mut ctx) = buffered_download();
+        let (mut session, client) = http1_session().await;
+        let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
+        let mut body = Some(Bytes::from_static(b"tail"));
+        filter_response_chunk(&session, &pipeline, &mut body, true, &mut ctx).unwrap();
+        bandwidth::prepare_response_head(&session, &mut head, &mut ctx);
+        let outcome = response_trailer_filter::TrailerOutcome::Convert(Bytes::from_static(b"tailconverted"));
+        let returned = complete_trailer_task(&mut session, &http::HeaderMap::new(), &mut ctx, outcome)
+            .await
+            .unwrap();
+        assert_eq!(returned, Some(Bytes::new()));
+        assert!(!praxis_filter::download_grants_pending(&ctx.extensions));
+        let wire = finish_response(session, client).await;
+        assert!(wire.starts_with(b"HTTP/1.1 200"));
+        assert!(wire.ends_with(b"tailconverted\r\n0\r\n\r\n"));
     }
 
     #[cfg(feature = "bandwidth")]

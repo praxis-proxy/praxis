@@ -189,8 +189,7 @@ fn oversized_upload_reaches_the_upstream_in_paced_prefixes() {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend_port = listener.local_addr().unwrap().port();
+    let (listener, backend_port) = praxis_test_utils::bind_unique_port();
     let received = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&received);
     let origin = std::thread::spawn(move || {

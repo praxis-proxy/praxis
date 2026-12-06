@@ -145,15 +145,23 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
     let ends = answer.session.response_done();
     let mut body = Some(chunk);
     if let Err(reason) = run_response_body(&flight.pipeline, &mut body, ends, &mut flight.ctx) {
-        error!(
-            reason = reason.as_str(),
-            "response body filter failed before the response was committed"
-        );
         release(&listener.connector, answer.session, false);
-        return Outcome::Failed(Failure::internal(reason));
+        return first_body_filter_failure(flight, reason);
     }
     answer.start = Start::Chunk { body, ends };
     Outcome::Answered(Box::new(answer))
+}
+
+/// Honor a filter's close decision before any downstream response was committed.
+fn first_body_filter_failure(flight: &Flight, reason: String) -> Outcome {
+    if reply::drops_connection(&flight.ctx) {
+        return Outcome::Close;
+    }
+    error!(
+        reason = reason.as_str(),
+        "response body filter failed before the response was committed"
+    );
+    Outcome::Failed(Failure::internal(reason))
 }
 
 /// The upstream's head on its way to the client.

@@ -113,9 +113,7 @@ impl Relaying {
         let mut body = Some(chunk);
         run_response_body(&self.flight.pipeline, &mut body, false, &mut self.flight.ctx).map_err(Ended::Filter)?;
         match body {
-            Some(chunk) => write_paced(&self.relay, &mut self.flight, chunk)
-                .await
-                .map_err(|_gone| Ended::ClientGone),
+            Some(chunk) => self.write_during_upload(chunk).await,
             None => Ok(()),
         }
     }
@@ -142,9 +140,9 @@ impl Relaying {
             return Ended::Filter(reason);
         }
         if let Some(chunk) = body
-            && write_paced(&self.relay, &mut self.flight, chunk).await.is_err()
+            && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
         {
-            return Ended::ClientGone;
+            return ended;
         }
         end_with(&self.relay, replacement, trailers).await
     }
@@ -157,9 +155,9 @@ impl Relaying {
             return Ended::Filter(reason);
         }
         if let Some(chunk) = body
-            && write_paced(&self.relay, &mut self.flight, chunk).await.is_err()
+            && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
         {
-            return Ended::ClientGone;
+            return ended;
         }
         end_with(&self.relay, None, None).await
     }
@@ -187,9 +185,6 @@ impl Relaying {
     /// across upload progress and retries. Only an upstream body event
     /// starts a new read budget.
     async fn next_step(&mut self, due: &mut Option<Due>, upload_progress: bool) -> Step {
-        let release_at = upload_release_at(&self.flight.ctx.extensions);
-        let held = release_at.is_some_and(|at| at > Instant::now());
-        let queued = self.upload.has_outgoing();
         if due.is_none() {
             *due = self.read_timeout.and_then(Due::within);
         }
@@ -198,10 +193,7 @@ impl Relaying {
             () = self.relay.closed() => Step::ClientGone,
             chunk = self.session.read_response_body() => Step::Upstream(chunk.map_err(|err| Failure::exchange(&err))),
             limit = overdue(*due) => Step::Upstream(Err(Failure::read_timeout(limit))),
-            () = sleep_until_release(release_at), if held => Step::Release,
-            frame = self.upload.next_live(), if self.upload.is_live() && !queued && !held => Step::Client(frame),
-            () = std::future::ready(()), if queued && !held && upload_progress => Step::Retry,
-            () = tokio::time::sleep(UPLOAD_RETRY), if queued && !held && !upload_progress => Step::Retry,
+            upload = next_upload(&mut self.upload, upload_release_at(&self.flight.ctx.extensions), upload_progress) => Step::Upload(upload),
         };
         if matches!(step, Step::Upstream(_)) {
             *due = None;
@@ -216,11 +208,45 @@ impl Relaying {
         }
         let mut due = self.read_timeout.and_then(Due::within);
         loop {
-            self.release_elapsed_upload();
-            let progressed = self.may_push_upload() && self.push_upload().await;
+            let progressed = self.advance_upload().await;
             let step = Box::pin(self.next_step(&mut due, progressed)).await;
             if let Some(ended) = Box::pin(self.take_step(step)).await {
                 return ended;
+            }
+        }
+    }
+
+    /// Make one bounded attempt before polling both directions again.
+    async fn advance_upload(&mut self) -> bool {
+        self.release_elapsed_upload();
+        self.may_push_upload() && self.push_upload().await
+    }
+
+    /// Keep one filtered response chunk in flight while the request can still advance.
+    /// The write future retains its prefix across upload turns and backpressure.
+    async fn write_during_upload(&mut self, chunk: Bytes) -> Result<(), Ended> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let relay = self.relay.clone();
+        #[cfg(feature = "bandwidth")]
+        let plan = praxis_filter::take_download_pace(&mut self.flight.ctx.extensions);
+        let mut write = Box::pin(write_download(
+            &relay,
+            chunk,
+            #[cfg(feature = "bandwidth")]
+            plan,
+        ));
+        loop {
+            let progress = self.advance_upload().await;
+            let release_at = upload_release_at(&self.flight.ctx.extensions);
+            let upload = tokio::select! {
+                biased;
+                result = &mut write => return result.map_err(|_gone| Ended::ClientGone),
+                upload = next_upload(&mut self.upload, release_at, progress) => upload,
+            };
+            if let Some(ended) = self.take_upload_step(upload).await {
+                return Err(ended);
             }
         }
     }
@@ -266,9 +292,9 @@ impl Relaying {
     /// Write the pre-read chunk, and end the body when that chunk finished it.
     async fn send_preread(&mut self, body: Option<Bytes>, ends: bool) -> Option<Ended> {
         if let Some(chunk) = body
-            && write_paced(&self.relay, &mut self.flight, chunk).await.is_err()
+            && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
         {
-            return Some(Ended::ClientGone);
+            return Some(ended);
         }
         if ends {
             return Some(end_with(&self.relay, None, None).await);
@@ -314,19 +340,26 @@ impl Relaying {
     /// Act on one step; `Some` once the relay is over.
     async fn take_step(&mut self, step: Step) -> Option<Ended> {
         match step {
-            Step::Retry => None,
-            Step::Release => {
-                release_upload(&mut self.flight.ctx.extensions);
-                None
-            },
             Step::ClientGone => Some(Ended::ClientGone),
             Step::Upstream(Ok(Some(chunk))) if self.session.response_done() => {
                 Some(Box::pin(self.deliver_last(chunk)).await)
             },
-            Step::Upstream(Ok(Some(chunk))) => self.deliver(chunk).await.err(),
+            Step::Upstream(Ok(Some(chunk))) => Box::pin(self.deliver(chunk)).await.err(),
             Step::Upstream(Ok(None)) => Some(Box::pin(self.deliver_end()).await),
             Step::Upstream(Err(failure)) => Some(Ended::Upstream(failure)),
-            Step::Client(frame) => self.forward(frame).await,
+            Step::Upload(step) => self.take_upload_step(step).await,
+        }
+    }
+
+    /// Apply one upload event during either an upstream read or a downstream write.
+    async fn take_upload_step(&mut self, step: UploadStep) -> Option<Ended> {
+        match step {
+            UploadStep::Retry => None,
+            UploadStep::Release => {
+                release_upload(&mut self.flight.ctx.extensions);
+                None
+            },
+            UploadStep::Client(frame) => self.forward(frame).await,
         }
     }
 
@@ -370,7 +403,14 @@ struct FinalFrames {
 enum Step {
     /// The client stopped reading.
     ClientGone,
+    /// The next upstream chunk, `None` at the end of the body.
+    Upstream(Result<Option<Bytes>, Failure>),
+    /// Work on the request body.
+    Upload(UploadStep),
+}
 
+/// Events that can advance an upload while either side of the response waits.
+enum UploadStep {
     /// Time to offer the queued request body to the upstream again.
     Retry,
 
@@ -379,9 +419,6 @@ enum Step {
 
     /// A frame of the client's body.
     Client(Result<DownstreamFrame, Failure>),
-
-    /// The next upstream chunk, `None` at the end of the body.
-    Upstream(Result<Option<Bytes>, Failure>),
 }
 
 /// How the relay ended.
@@ -400,6 +437,20 @@ enum Ended {
 
     /// Reading the upstream body failed.
     Upstream(Failure),
+}
+
+/// Wait for upload work without reading another response chunk.
+async fn next_upload(upload: &mut Upload, release_at: Option<Instant>, progress: bool) -> UploadStep {
+    let held = release_at.is_some_and(|at| at > Instant::now());
+    let queued = upload.has_outgoing();
+    tokio::select! {
+        biased;
+        () = sleep_until_release(release_at), if held => UploadStep::Release,
+        frame = upload.next_live(), if upload.is_live() && !queued && !held => UploadStep::Client(frame),
+        () = std::future::ready(()), if queued && !held && progress => UploadStep::Retry,
+        () = tokio::time::sleep(UPLOAD_RETRY), if queued && !held && !progress => UploadStep::Retry,
+        else => std::future::pending().await,
+    }
 }
 
 /// Sleep until an upload deadline. Pending when `deadline` is absent.
@@ -444,8 +495,28 @@ pub(super) async fn write_paced(
     flight: &mut Flight,
     chunk: Bytes,
 ) -> Result<(), super::body::ClientGone> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    #[cfg(not(feature = "bandwidth"))]
+    let _ = flight;
+    write_download(
+        relay,
+        chunk,
+        #[cfg(feature = "bandwidth")]
+        praxis_filter::take_download_pace(&mut flight.ctx.extensions),
+    )
+    .await
+}
+
+/// Write a nonempty chunk using the owned grant from its body filters.
+async fn write_download(
+    relay: &Relay,
+    chunk: Bytes,
+    #[cfg(feature = "bandwidth")] plan: Option<praxis_filter::PaceReservation>,
+) -> Result<(), super::body::ClientGone> {
     #[cfg(feature = "bandwidth")]
-    if let Some(mut plan) = praxis_filter::take_download_pace(&mut flight.ctx.extensions) {
+    if let Some(mut plan) = plan {
         let mut chunk = chunk;
         while !chunk.is_empty() {
             let (bytes, permit) = tokio::select! {
@@ -457,8 +528,6 @@ pub(super) async fn write_paced(
         }
         return Ok(());
     }
-    #[cfg(not(feature = "bandwidth"))]
-    let _ = flight;
     relay.data(chunk).await
 }
 
@@ -1122,9 +1191,15 @@ mod tests {
         tokio::time::pause();
         let before = Instant::now();
         let mut due = None;
-        assert!(matches!(relay.next_step(&mut due, true).await, Step::Retry));
+        assert!(matches!(
+            relay.next_step(&mut due, true).await,
+            Step::Upload(UploadStep::Retry)
+        ));
         assert_eq!(before.elapsed(), Duration::ZERO);
-        assert!(matches!(relay.next_step(&mut due, false).await, Step::Retry));
+        assert!(matches!(
+            relay.next_step(&mut due, false).await,
+            Step::Upload(UploadStep::Retry)
+        ));
         assert!(before.elapsed() >= UPLOAD_RETRY);
     }
 
@@ -1287,6 +1362,36 @@ mod tests {
             })),
             ..Script::default()
         }
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn upload_advances_while_the_preread_response_waits() {
+        let mut fixture = progress_fixture().await;
+        let relay = &mut fixture.relaying;
+        let pipeline = crate::http::hyper::test_utils::build_scripted(
+            Script::default(),
+            "\n- filter: bandwidth_limit\n  mode: per_ip\n  download_bytes_per_sec: 1\n  burst_bytes: 0",
+        );
+        relay.flight.ctx.client_addr = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        relay.flight.ctx.cached_executed_filter_indices = vec![true; 2];
+        let mut chunk = Some(Bytes::from_static(b"ok"));
+        run_response_body(&pipeline, &mut chunk, false, &mut relay.flight.ctx).unwrap();
+        assert!(praxis_filter::download_grants_pending(&relay.flight.ctx.extensions));
+        write_paced(&relay.relay, &mut relay.flight, Bytes::new())
+            .await
+            .unwrap();
+        assert!(praxis_filter::download_grants_pending(&relay.flight.ctx.extensions));
+        fixture.writer.write_all(b"1\r\nx\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_millis(150), relay.send_preread(chunk, false))
+            .await
+            .map(|_| ())
+            .expect_err("the response must still wait for bandwidth");
+        assert_eq!(*fixture.uploads.lock().unwrap(), 1);
+        assert!(
+            !relay.upload.has_outgoing(),
+            "the upload should already be handed upstream"
+        );
     }
 
     #[cfg(feature = "bandwidth")]

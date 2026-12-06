@@ -22,7 +22,7 @@ use praxis_filter::cancel_upload_pace;
 #[cfg(all(feature = "bandwidth", feature = "hyper"))]
 use praxis_filter::commit_upload_pace;
 #[cfg(feature = "pingora")]
-use praxis_filter::download_pace_delay;
+use praxis_filter::download_grants_pending;
 use praxis_filter::{ConnectionAlive, RequestExtensions};
 #[cfg(feature = "hyper")]
 use tokio::time::Instant;
@@ -128,7 +128,7 @@ pub(in crate::http) fn commit_sent_download(sent: usize, extensions: &mut Reques
 pub(in crate::http) fn note_download_grants(sent: usize, extensions: &mut RequestExtensions) {
     #[cfg(feature = "bandwidth")]
     {
-        if !praxis_filter::download_grants_pending(extensions) {
+        if !download_grants_pending(extensions) {
             extensions.remove::<DownloadWriteBaseline>();
             return;
         }
@@ -194,8 +194,6 @@ pub(super) fn prepare_response_head(
 ) {
     if paced_download_has_body(session, header, &ctx.extensions) {
         frame_flushed_head(header, downstream_version(session));
-    }
-    if !header.status.is_informational() {
         ctx.extensions.insert(PacedResponseHead(header.clone()));
     }
 }
@@ -216,14 +214,14 @@ fn paced_download_has_body(
 
 /// Drop content-length so a later body wait does not leave the head buffered.
 ///
-/// No-op until a download reservation actually asks for a wait.
+/// A pending reservation can wait even when the current burst covers it.
 #[cfg(feature = "pingora")]
 pub(in crate::http) fn frame_paced_head(
     header: &mut pingora_http::ResponseHeader,
     extensions: &RequestExtensions,
     version: http::Version,
 ) {
-    if download_pace_delay(extensions).is_some() {
+    if download_grants_pending(extensions) {
         frame_flushed_head(header, version);
     }
 }
@@ -350,6 +348,18 @@ pub(super) fn final_head_written(session: &Session) -> bool {
     session
         .response_written()
         .is_some_and(|head| !head.status.is_informational() || head.status == http::StatusCode::SWITCHING_PROTOCOLS)
+}
+
+/// Write a final head before emitting payload from a callback in the same batch.
+#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+pub(super) async fn ensure_final_head(
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+) -> pingora_core::Result<bool> {
+    if final_head_written(session) {
+        return Ok(true);
+    }
+    send_flushed_head(session, ctx).await
 }
 
 /// Write and flush the stashed head. `false` when there is nothing to send.

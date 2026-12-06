@@ -618,6 +618,25 @@ async fn static_response_is_answered_locally() {
     assert!(backend.requests().is_empty(), "nothing reaches the upstream");
 }
 
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+async fn upload_admission_does_not_consume_the_upstream_read_timeout() {
+    let backend = Backend::start(Reply::Fixed(ok("received"))).await;
+    let yaml = routed_yaml(
+        backend.addr,
+        "\n      - filter: bandwidth_limit\n        mode: per_connection\n        upload_bytes_per_sec: 1\n        burst_bytes: 0\n",
+    );
+    let proxy = Proxy::start(&with_cluster(&yaml, "            read_timeout_ms: 300\n")).await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        proxy.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"),
+    )
+    .await
+    .expect("paced request should reach the backend");
+    assert_eq!(response.body, "received");
+    assert_eq!(backend.only_request().body, "x");
+}
+
 #[tokio::test]
 async fn connect_refused_is_a_502_problem_document() {
     let proxy = Proxy::start(&routed_yaml(closed_port(), "")).await;

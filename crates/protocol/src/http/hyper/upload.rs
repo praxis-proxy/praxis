@@ -402,18 +402,9 @@ impl Upload {
         }
     }
 
-    /// How long the upstream has refused the item at the front of the queue;
-    /// zero while it is taking the body.
-    pub(super) fn stalled_for(&self) -> Duration {
-        let stalled = self.stalled_since.map_or(Duration::ZERO, |since| since.elapsed());
-        #[cfg(feature = "bandwidth")]
-        {
-            stalled.max(self.pace.admission_age())
-        }
-        #[cfg(not(feature = "bandwidth"))]
-        {
-            stalled
-        }
+    /// How long the upstream has refused the item at the front of the queue.
+    pub(super) fn stalled_for(&self) -> Option<Duration> {
+        self.stalled_since.map(|since| since.elapsed())
     }
 
     /// Advance the queue only after the upstream writer accepts this prefix.

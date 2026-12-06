@@ -71,6 +71,8 @@ enum RegisteredFilterFactory {
         http: HttpFilterFactoryFn,
         /// TCP constructor.
         tcp: TcpFilterFactoryFn,
+        /// Constructor selected for the current listener.
+        selected: Option<FilterFactory>,
     },
 
     /// A built-in HTTP factory that resolves nested filters.
@@ -119,7 +121,9 @@ impl RegisteredFilterFactory {
         match self {
             Self::Standard(factory) => factory.create(config),
             #[cfg(feature = "bandwidth")]
-            Self::Dual { http, .. } => http(config).map(AnyFilter::Http),
+            Self::Dual { http, selected, .. } => selected
+                .as_ref()
+                .map_or_else(|| http(config).map(AnyFilter::Http), |factory| factory.create(config)),
             Self::AccessLog => registry.build_access_log(config),
             // No containing build here, so there is no named-chain table, no
             // shared budgets, and no operator posture: build with a standalone
@@ -157,7 +161,7 @@ impl RegisteredFilterFactory {
         match self {
             Self::Standard(factory) => factory.create(config),
             #[cfg(feature = "bandwidth")]
-            Self::Dual { http, .. } => http(config).map(AnyFilter::Http),
+            Self::Dual { .. } => self.create(config, ctx.registry()),
             Self::AccessLog => ctx.registry().build_access_log(config),
             #[cfg(feature = "iterative-request-router")]
             Self::HttpWithRegistry(factory) => Ok(AnyFilter::Http(factory(config, ctx)?)),
@@ -218,7 +222,7 @@ impl FilterRegistry {
         {
             let mut registry = self.clone();
             for (name, entry) in &mut registry.filters {
-                if let RegisteredFilterFactory::Dual { http, tcp } = &entry.factory {
+                if let RegisteredFilterFactory::Dual { http, tcp, selected } = &mut entry.factory {
                     let factory = match protocol {
                         praxis_core::config::ProtocolKind::Http if pingora && name == "bandwidth_limit" => {
                             http_builtin(crate::BandwidthLimitFilter::from_pingora_config)
@@ -226,7 +230,7 @@ impl FilterRegistry {
                         praxis_core::config::ProtocolKind::Http => http_builtin(*http),
                         praxis_core::config::ProtocolKind::Tcp => tcp_builtin(*tcp),
                     };
-                    entry.factory = RegisteredFilterFactory::Standard(factory);
+                    *selected = Some(factory);
                 }
             }
             registry
@@ -770,7 +774,11 @@ fn register_dual_security(
     let previous = filters.insert(
         name.to_owned(),
         FilterRegistration {
-            factory: RegisteredFilterFactory::Dual { http, tcp },
+            factory: RegisteredFilterFactory::Dual {
+                http,
+                tcp,
+                selected: None,
+            },
             security_class: SecurityClass::Security,
         },
     );
@@ -841,6 +849,28 @@ mod tests {
             matches!(tcp.create("custom", &serde_yaml::Value::Null), Ok(AnyFilter::Http(_))),
             "protocol selection must preserve custom registrations"
         );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[test]
+    fn reselecting_http_applies_pingora_bandwidth_validation() {
+        use praxis_core::config::ProtocolKind;
+
+        let config = serde_yaml::from_str("mode: per_connection\nupload_bytes_per_sec: 100").unwrap();
+        let generic = FilterRegistry::with_builtins().for_protocol(ProtocolKind::Http);
+        assert!(matches!(
+            generic.create("bandwidth_limit", &config),
+            Ok(AnyFilter::Http(_))
+        ));
+        let pingora = generic.for_pingora_protocol(ProtocolKind::Http);
+        assert!(
+            matches!(pingora.create("bandwidth_limit", &config), Err(error) if error.to_string().contains("Pingora"))
+        );
+        let generic = pingora.for_protocol(ProtocolKind::Http);
+        assert!(matches!(
+            generic.create("bandwidth_limit", &config),
+            Ok(AnyFilter::Http(_))
+        ));
     }
 
     use super::*;

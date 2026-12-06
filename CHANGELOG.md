@@ -158,6 +158,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   spend allowance only when the response matches the filter. Requests answered
   locally preserve the upload burst for the next upstream request. Pingora rejects
   HTTP upload limits at configuration time pending maintained writer hooks (#1598).
+  Hyper and TCP keep the opposite direction moving during bandwidth admission.
 
 - Experimental `bandwidth` filter-library support for independent upload
   and download budgets, per downstream connection or source IP, with burst
