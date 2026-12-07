@@ -82,15 +82,7 @@ static EMPTY_BODY: Bytes = Bytes::new();
 /// Extra wait past `init_timeout_secs` before giving up on the init thread.
 const INIT_JOIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Initialization threads a timed-out caller detached that have not exited
-/// yet, per policy (its source and contents). A blocked synchronous read can
-/// keep one alive indefinitely, and failed reloads are retried, so building
-/// the same policy again is refused while this many remain rather than
-/// stranding another thread on every retry. A changed policy, such as one that
-/// drops the stalled provider, counts separately and can still load. Threads
-/// still within their deadline do not count, so overlapping healthy builds
-/// never refuse each other; builds already running when a cap is reached can
-/// still detach, so a count can exceed it by at most the builds then in flight.
+/// Detached initializations per policy and engine before new builds are refused.
 const MAX_UNFINISHED_INITS: usize = 4;
 
 /// Detached initialization threads across all policies, a ceiling on what
@@ -116,18 +108,14 @@ impl InitCounts {
     }
 }
 
-/// Detached initialization threads, counted against [`MAX_UNFINISHED_INITS`]
-/// and [`MAX_UNFINISHED_INITS_TOTAL`]. Each ticket's state changes only while
-/// this lock is held, so the counts never miss or double-count a thread that
-/// exits as its caller gives up.
+/// Detached initialization counts across policies and engines.
 static UNFINISHED_INITS: std::sync::Mutex<InitCounts> = std::sync::Mutex::new(InitCounts::new());
 
-/// The key a policy's detached initializations are counted under: its source,
-/// its contents as written, and which of the filter's engines is starting.
-/// The original contents keep a comment-only edit from leaving one engine on
-/// a stale key, since a derived engine's document is reserialized.
+/// Initialization admission key for a policy's source, original contents and engine.
 fn init_key(source: &str, yaml: &str, engine: &str) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
+    // Use the original contents for derived engines too, so a comment-only
+    // edit gives every engine a fresh admission key.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (source, yaml, engine).hash(&mut hasher);
     hasher.finish()
@@ -163,7 +151,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// One initialization thread's lifecycle, shared by the caller and the thread.
 struct InitTicket {
-    /// The thread's state, changed only under the `detached` lock.
+    /// The initialization thread's lifecycle state.
     state: Arc<std::sync::Mutex<InitState>>,
     /// Detached threads that have not exited.
     detached: &'static std::sync::Mutex<InitCounts>,
@@ -176,6 +164,8 @@ impl InitTicket {
     /// detached threads of that policy, or `total_max` in all, are still
     /// running.
     fn admit(detached: &'static std::sync::Mutex<InitCounts>, key: u64, max: usize, total_max: usize) -> Option<Self> {
+        // Count only detached threads, so overlapping healthy builds remain
+        // admissible. Builds already running can detach after the cap is reached.
         let counts = lock(detached);
         let open = counts.total < total_max && counts.per_policy.get(&key).copied().unwrap_or(0) < max;
         drop(counts);
@@ -1065,18 +1055,14 @@ impl PolicyFilter {
         })
     }
 
-    /// Run policy initialization on a bounded temporary runtime.
+    /// Initialize a policy within `timeout_secs`, subject to initialization admission.
     ///
-    /// `initialize()` is async while the filter factory is sync, so it runs on
-    /// a dedicated thread with its own current-thread runtime: `block_on` on
-    /// the caller's thread would panic under a caller runtime such as
-    /// `#[tokio::test]`. `tokio::time::timeout` bounds a future that yields.
-    /// A provider that blocks the thread in synchronous I/O, such as a `file`
-    /// read on a stalled mount, never yields, so the caller also waits on a
-    /// channel with its own deadline and detaches the thread when it passes.
-    /// At most [`MAX_UNFINISHED_INITS`] detached threads of one policy may
-    /// still be running, so retried reloads cannot strand a new blocked thread
-    /// each time.
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if initialization fails, exceeds its deadline,
+    /// or cannot start.
+    ///
+    /// [`FilterError`]: crate::FilterError
     fn initialize_policy(
         manager: &Arc<PolicyEngine>,
         source: &str,
@@ -1089,6 +1075,8 @@ impl PolicyFilter {
         let (done, outcome) = std::sync::mpsc::sync_channel(1);
         let exit = ticket.exit_guard();
         let mgr = Arc::clone(manager);
+        // A synchronous factory may run inside an async runtime, and a provider
+        // can block without yielding. Both require a separate initialization thread.
         std::thread::Builder::new()
             .name("policy-init".to_owned())
             .spawn(move || {
@@ -1103,6 +1091,7 @@ impl PolicyFilter {
                 drop(exit);
             })
             .map_err(|e| format!("policy: failed to spawn init thread: {e}"))?;
+        // The channel deadline also bounds reads that a Tokio timeout cannot interrupt.
         await_init(&outcome, &ticket, init_timeout)
     }
 

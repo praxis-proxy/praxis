@@ -31,51 +31,34 @@ use std::{
     sync::{Arc, LazyLock, RwLock},
 };
 
-/// Builds a fresh factory each time it is called.
-///
-/// A closure rather than a stored factory because
-/// `PolicyEngine::register_factory` takes its factory by value, and one
-/// registration has to serve more than one manager: `PolicyFilter::new` runs
-/// once per filter instance and again on every hot reload.
+/// Builds a fresh plugin factory each time it is called.
 pub type PolicyPluginFactoryFn = Arc<dyn Fn() -> Box<dyn ppe::PluginFactory> + Send + Sync>;
 
 /// Host registrations, keyed by the `kind:` they serve.
 ///
-/// Read on every filter construction and never emptied. Draining it would make
-/// the first `PolicyFilter` work and every later one fail, which in practice
-/// means a gateway that starts cleanly and then fails its first config reload
-/// with "no factory registered" for a config that had just been working.
+/// Registrations remain available across filter constructions and reloads.
 static HOST_FACTORIES: LazyLock<RwLock<BTreeMap<String, PolicyPluginFactoryFn>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
 /// Register a plugin factory for a policy-document `kind:`.
 ///
-/// Call before the server starts. Registrations are applied *after* the engine's
-/// bundled factories, so registering a `kind` the engine also provides replaces
-/// it — that is the useful direction, letting a deployment swap a bundled
-/// implementation for its own without forking. Registering the same `kind` twice
-/// here keeps the later call.
-///
-/// The factory is built fresh for each `PolicyFilter`, so it need not be `Clone`
-/// and may capture host state in the closure.
+/// Registering a bundled kind replaces its factory. Registering the same
+/// `kind` twice keeps the later call. Each filter construction calls `make`
+/// for a fresh factory.
 ///
 /// The factory, the plugins it builds, and anything they capture must not
 /// block when dropped. Register at startup or between reloads, not while
-/// filters are being built. While four initializations of one policy are
-/// stuck, for example on a stalled mount, new attempts for that policy are
-/// refused; they resume once those threads exit, or right away for changed
-/// contents.
+/// filters are being built. See [`PolicyFilter`] for initialization limits.
+///
+/// [`PolicyFilter`]: super::PolicyFilter
 pub fn register_policy_plugin_factory(kind: impl Into<String>, make: PolicyPluginFactoryFn) {
     super::replace_maker(&HOST_FACTORIES, kind.into(), make);
 }
 
-/// A copy of the host registrations, taken once per filter build.
-///
-/// The build checks FIPS against this copy and installs factories from it, so
-/// a registration made mid-build reaches neither. Copying releases the lock
-/// before any factory runs: a `make` that registers another kind takes the
-/// write lock, which would deadlock under a live read guard.
+/// Snapshot the host registrations for construction and FIPS validation.
 pub(super) fn host_plugin_makers() -> Vec<(String, PolicyPluginFactoryFn)> {
+    // Release the registry lock before running factories: a factory may
+    // register another kind and would otherwise deadlock on the write lock.
     HOST_FACTORIES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

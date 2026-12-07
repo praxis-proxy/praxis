@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Secret provider factories the embedding host supplies, for `secrets:`
-//! provider kinds the filter does not register itself.
+//! Host secret provider registration for [`PolicyFilter`].
 //!
-//! `PolicyFilter` builds its own [`ppe::PolicyEngine`], so a backend such as a
-//! cloud secret manager has to be registered by the process embedding the
-//! filter, before the server starts. The policy document then names that kind
-//! under `secrets.providers` like any other.
+//! Register provider kinds at startup or between reloads, then name them
+//! under `secrets.providers` in the policy document.
+//!
+//! [`PolicyFilter`]: super::PolicyFilter
 
 use std::{
     collections::BTreeMap,
@@ -17,33 +16,24 @@ use std::{
 use crate::FilterError;
 
 /// Builds a fresh secret provider factory each time it is called.
-///
-/// A closure because the registry takes its factory by value, and one
-/// registration has to serve every engine: each `PolicyFilter` builds one or
-/// two, and every hot reload builds them again.
 pub type PolicySecretProviderFactoryFn = Arc<dyn Fn() -> Box<dyn ppe::SecretProviderFactory> + Send + Sync>;
 
 /// Host registrations, keyed by the provider kind they serve.
 ///
-/// Read on every filter construction and never emptied, so a config reload
-/// sees the same kinds as startup.
+/// Registrations remain available across filter constructions and reloads.
 static HOST_FACTORIES: LazyLock<RwLock<BTreeMap<String, PolicySecretProviderFactoryFn>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
 /// Register a secret provider factory for a `secrets.providers` `kind:`.
 ///
-/// Call before the server starts. Registrations apply after the filter's own
-/// providers, so registering a bundled kind such as `env` replaces it, and
-/// Policy logs an override warning each time a filter is built. Registering
-/// the same `kind` twice keeps the later call. The factory must report `kind`
-/// from [`ppe::SecretProviderFactory::kind`], or the filter fails to build.
+/// Registering a bundled kind such as `env` replaces it and logs an override
+/// warning on each filter construction. Registering the same `kind` twice
+/// keeps the later call. The factory must report `kind` from
+/// [`SecretProviderFactory::kind`], or the filter fails to build.
 ///
 /// The factory, the providers it builds, and anything they capture must not
 /// block when dropped. Register at startup or between reloads, not while
-/// filters are being built. While four initializations of one policy are
-/// stuck, for example on a stalled mount, new attempts for that policy are
-/// refused; they resume once those threads exit, or right away for changed
-/// contents.
+/// filters are being built. See [`PolicyFilter`] for initialization limits.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -75,17 +65,17 @@ static HOST_FACTORIES: LazyLock<RwLock<BTreeMap<String, PolicySecretProviderFact
 ///     Arc::new(|| Box::new(AcmeKmsFactory)),
 /// );
 /// ```
+///
+/// [`PolicyFilter`]: super::PolicyFilter
+/// [`SecretProviderFactory::kind`]: ppe::SecretProviderFactory::kind
 pub fn register_secret_provider_factory(kind: impl Into<String>, make: PolicySecretProviderFactoryFn) {
     super::replace_maker(&HOST_FACTORIES, kind.into(), make);
 }
 
-/// A copy of the host registrations, taken once per filter build.
-///
-/// The build checks FIPS against this copy and installs factories from it, so
-/// a registration made mid-build reaches neither. Copying releases the lock
-/// before any factory runs: a `make` that registers another kind takes the
-/// write lock, which would deadlock under a live read guard.
+/// Snapshot the host registrations for construction and FIPS validation.
 pub(super) fn host_secret_provider_makers() -> Vec<(String, PolicySecretProviderFactoryFn)> {
+    // Release the registry lock before running factories: a factory may
+    // register another kind and would otherwise deadlock on the write lock.
     HOST_FACTORIES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -101,6 +91,8 @@ pub(super) fn host_secret_provider_makers() -> Vec<(String, PolicySecretProvider
 /// Returns [`FilterError`] when a factory reports a kind other than the one
 /// it was registered under, which would otherwise leave the registered kind
 /// unresolvable.
+///
+/// [`FilterError`]: FilterError
 pub(super) fn host_secret_provider_factories(
     makers: &[(String, PolicySecretProviderFactoryFn)],
 ) -> Result<Vec<Box<dyn ppe::SecretProviderFactory>>, FilterError> {

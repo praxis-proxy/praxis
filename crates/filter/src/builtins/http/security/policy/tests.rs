@@ -4847,6 +4847,8 @@ async fn an_asserted_secret_stays_redacted_on_the_response_half() {
 
 /// A `kind: file` provider body confined to `base_dir`, for
 /// [`write_secret_assertion_config`].
+///
+/// [`write_secret_assertion_config`]: write_secret_assertion_config
 fn file_provider(base_dir: &std::path::Path) -> String {
     format!("file, base_dir: {:?}", base_dir.to_str().expect("utf8 path"))
 }
@@ -5069,6 +5071,8 @@ async fn a_file_backed_content_provenance_key_keys_the_digest() {
 
 /// A `kind: vault` provider body for [`write_secret_assertion_config`], which
 /// splices it after `kind:` in a flow mapping.
+///
+/// [`write_secret_assertion_config`]: write_secret_assertion_config
 const VAULT_PROVIDER: &str =
     r#"vault, address: "https://vault.example.test:8200", auth: { method: kubernetes, role: praxis }"#;
 
@@ -5205,9 +5209,14 @@ fn a_provider_blocked_in_synchronous_io_fails_construction_at_the_deadline() {
 
 /// Released by [`release_blocked_secret_reads`]; [`BlockingSecretProvider`]
 /// blocks its thread until then.
+///
+/// [`BlockingSecretProvider`]: BlockingSecretProvider
+/// [`release_blocked_secret_reads`]: release_blocked_secret_reads
 static BLOCKED_SECRET_READS: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
 
 /// Let every read blocked in [`BlockingSecretProvider`] return.
+///
+/// [`BlockingSecretProvider`]: BlockingSecretProvider
 fn release_blocked_secret_reads() {
     let (released, wake) = &BLOCKED_SECRET_READS;
     *released.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
@@ -5234,6 +5243,8 @@ impl SecretProvider for BlockingSecretProvider {
 }
 
 /// Builds [`BlockingSecretProvider`].
+///
+/// [`BlockingSecretProvider`]: BlockingSecretProvider
 struct BlockingSecretProviderFactory;
 
 impl SecretProviderFactory for BlockingSecretProviderFactory {
@@ -5273,10 +5284,14 @@ fn a_policy_at_its_blocked_init_cap_is_refused() {
 type TestRegistry = std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn Fn() + Send + Sync>>>;
 
 /// The registry [`replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock`] owns.
+///
+/// [`replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock`]: replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock
 static REPLACED_MAKERS: TestRegistry = std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// Registers another kind in [`REPLACED_MAKERS`] when dropped, as a host
 /// maker's capture might.
+///
+/// [`REPLACED_MAKERS`]: REPLACED_MAKERS
 struct RegistersOnDrop;
 
 impl Drop for RegistersOnDrop {
@@ -5326,9 +5341,14 @@ static MID_BUILD_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// A reference only [`MarkerEnvFactory`] resolves. The bundled `env`
 /// provider fails on it, since no such variable is set, so a resolved value
 /// shows the replacement built this test's provider, whatever other tests do.
+///
+/// [`MarkerEnvFactory`]: MarkerEnvFactory
 const ENV_REPLACEMENT_MARKER_REF: &str = "PRAXIS_TEST_ENV_REPLACEMENT_MARKER_UNSET";
 
 /// The value [`MarkerEnvFactory`] returns for [`ENV_REPLACEMENT_MARKER_REF`].
+///
+/// [`ENV_REPLACEMENT_MARKER_REF`]: ENV_REPLACEMENT_MARKER_REF
+/// [`MarkerEnvFactory`]: MarkerEnvFactory
 const ENV_REPLACEMENT_MARKER_VALUE: &str = "env-replacement-marker";
 
 /// A secret provider that returns the reference as the value.
@@ -5342,6 +5362,8 @@ impl SecretProvider for EchoSecretProvider {
 }
 
 /// Builds [`EchoSecretProvider`] under the kind it holds.
+///
+/// [`EchoSecretProvider`]: EchoSecretProvider
 struct EchoSecretProviderFactory(&'static str);
 
 impl SecretProviderFactory for EchoSecretProviderFactory {
@@ -5357,6 +5379,8 @@ impl SecretProviderFactory for EchoSecretProviderFactory {
 /// An `env` factory whose provider answers [`ENV_REPLACEMENT_MARKER_REF`]
 /// and otherwise behaves like the bundled one, so tests sharing the process
 /// still read real variables.
+///
+/// [`ENV_REPLACEMENT_MARKER_REF`]: ENV_REPLACEMENT_MARKER_REF
 struct MarkerEnvFactory;
 
 impl SecretProviderFactory for MarkerEnvFactory {
@@ -5388,6 +5412,8 @@ impl SecretProvider for MarkerEnvProvider {
 }
 
 /// Reads served by [`CountingSecretProvider`].
+///
+/// [`CountingSecretProvider`]: CountingSecretProvider
 static RESPONSE_ENGINE_SECRET_READS: AtomicUsize = AtomicUsize::new(0);
 
 /// A secret provider that counts its reads and returns the reference.
@@ -5402,6 +5428,8 @@ impl SecretProvider for CountingSecretProvider {
 }
 
 /// Builds [`CountingSecretProvider`] for the response-engine test kind.
+///
+/// [`CountingSecretProvider`]: CountingSecretProvider
 struct CountingSecretProviderFactory;
 
 impl SecretProviderFactory for CountingSecretProviderFactory {

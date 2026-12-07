@@ -287,6 +287,10 @@
 //! - `examples/configs/security/policy-llm.yaml` for inference (model) authorization.
 //! - The HR demo in the praxis-demos repository for an end-to-end walkthrough (identity, Cedar and CEL PDPs,
 //!   delegation, redaction, PII scanning, session taint).
+//!
+//! [`PolicyResponseContext`]: PolicyResponseContext
+//! [`PolicyResponseOutput`]: PolicyResponseOutput
+//! [`register_secret_provider_factory`]: register_secret_provider_factory
 
 mod assertions;
 mod common_message_format;
@@ -336,10 +340,7 @@ pub fn fips_crypto_blocker() -> Option<String> {
     HostRegistrations::snapshot().fips_blocker()
 }
 
-/// One filter build's copy of the host registrations.
-///
-/// The FIPS decision and every engine the build installs read this one copy,
-/// so the factories checked are the factories installed.
+/// Host factories available to one filter construction and its FIPS check.
 struct HostRegistrations {
     /// Host plugin factories, by kind.
     plugins: Vec<(String, PolicyPluginFactoryFn)>,
@@ -368,13 +369,11 @@ impl HostRegistrations {
     }
 }
 
-/// Insert `make` under `kind` in a host registry.
-///
-/// The replaced maker is dropped after the lock is released: it can run host
-/// code that registers again, which would wait on this lock forever.
+/// Insert `make` under `kind`, replacing any previous host registration.
 fn replace_maker<F>(registry: &std::sync::RwLock<std::collections::BTreeMap<String, F>>, kind: String, make: F) {
     let mut makers = registry.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let replaced = makers.insert(kind, make);
+    // Drop host captures after releasing the lock: they may register another kind.
     drop(makers);
     drop(replaced);
 }

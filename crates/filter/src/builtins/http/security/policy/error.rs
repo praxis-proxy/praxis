@@ -71,6 +71,8 @@ const FALLBACK_LLM_DENY_ENVELOPE: &[u8] =
 /// Metadata document, the `WWW-Authenticate` header should point at
 /// it per RFC 9728 (`Bearer resource_metadata="..."`). Today we send
 /// the minimum-compliant header.
+///
+/// [`VIOLATION_HEADER`]: VIOLATION_HEADER
 pub(super) fn auth_rejection(violation: Option<&PluginViolation>) -> Rejection {
     let (code, reason) = match violation {
         Some(v) => (v.code.clone(), v.reason.clone()),

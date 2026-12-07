@@ -637,6 +637,8 @@ insecure_options:
 // -----------------------------------------------------------------------------
 
 /// Realm of the `identity/basic` resolver behind [`start_basic_auth_proxy`].
+///
+/// [`start_basic_auth_proxy`]: start_basic_auth_proxy
 #[cfg(feature = "policy-builtins")]
 pub(super) const BASIC_REALM: &str = "conformance";
 

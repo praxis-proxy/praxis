@@ -73,9 +73,8 @@ pub(super) fn refuse_fips_blockers(required: bool, host: &super::HostRegistratio
 
 /// Map an engine load or initialization error to a construction error.
 ///
-/// A crypto backend failure names the stable failure code and the remedy;
-/// [PPE](https://github.com/praxis-proxy/policy) has already raised the
-/// `policy_crypto_failure` alarm. Any other error keeps its message.
+/// Crypto failures include the failure code and remedy. Secret-resolution
+/// backend text is withheld; other errors keep their message.
 pub(super) fn engine_error(stage: &str, config_path: &str, error: &PluginError) -> FilterError {
     match error {
         PluginError::Crypto { source } => format!(
@@ -91,15 +90,12 @@ pub(super) fn engine_error(stage: &str, config_path: &str, error: &PluginError) 
     }
 }
 
-/// A secret resolution failure with a backend's own text withheld.
+/// A secret-resolution error with backend text withheld, or `None` if no redaction applies.
 ///
-/// PPE reports one as ``secret `name` via provider `provider`: reason``. A
-/// reason about the operator's reference (not addressable, not found,
-/// unusable) starts with that reference in backticks and is kept; any other
-/// reason is a backend's own text, which a backend such as Vault can use to
-/// echo a credential it was sent, so only the names are kept. `None` when
-/// nothing needs withholding.
+/// Keeps the secret and provider names and reasons about the configured reference.
 fn withhold_secret_detail(message: &str) -> Option<String> {
+    // PPE flattens SecretResolveError into this message. Reference errors start
+    // with a backtick; other reasons are backend text that may echo credentials.
     let rest = message.strip_prefix("secret `")?;
     let (secret, rest) = rest.split_once("` via provider `")?;
     let (provider, reason) = rest.split_once("`: ")?;
