@@ -73,7 +73,10 @@ impl FilterPipeline {
             pf.name = entry.name.as_ref().map(|n| Arc::from(n.as_str()));
             filters.push(pf);
         }
-        Ok(Self::from_filters(filters))
+        let pipeline = Self::from_filters(filters);
+        #[cfg(feature = "local-http")]
+        validate_local_http_build(&pipeline, entries.iter().any(|entry| entry.branch_chains.is_some()))?;
+        Ok(pipeline)
     }
 
     /// Build a pipeline with branch chain resolution.
@@ -113,6 +116,8 @@ impl FilterPipeline {
         insecure_options: &InsecureOptions,
         top_level_clusters: &[praxis_core::config::Cluster],
     ) -> Result<Self, FilterError> {
+        #[cfg(feature = "local-http")]
+        let declares_branches = entries.iter().any(|entry| entry.branch_chains.is_some());
         let stack = crate::binding::ResolutionStack::new();
         let filters = super::build_branch::resolve_chain_filters_in(
             entries,
@@ -132,6 +137,8 @@ impl FilterPipeline {
         {
             pipeline.bound_clusters = stack.into_clusters();
         }
+        #[cfg(feature = "local-http")]
+        validate_local_http_build(&pipeline, declares_branches)?;
         Ok(pipeline)
     }
 
@@ -172,6 +179,24 @@ impl FilterPipeline {
         let id_generator = Arc::new(IdGenerator::new());
         let time_source: Arc<dyn praxis_core::time::TimeSource> = Arc::new(SystemTimeSource);
         let mut pipeline = Self {
+            #[cfg(feature = "local-http")]
+            local_http_valid: false,
+            #[cfg(feature = "local-http")]
+            nested_local_routes: false,
+            #[cfg(feature = "local-http")]
+            local_routes: filters
+                .iter()
+                .enumerate()
+                .flat_map(|(index, filter)| match &filter.filter {
+                    AnyFilter::Http(http) => http
+                        .local_http_routes()
+                        .iter()
+                        .cloned()
+                        .map(move |route| (index, route))
+                        .collect(),
+                    AnyFilter::Tcp(_) => Vec::new(),
+                })
+                .collect(),
             upgrade_policy: None,
             body_capabilities,
             has_request_completion_observer,
@@ -205,6 +230,13 @@ impl FilterPipeline {
             request_body_ceiling: None,
             response_body_ceiling: None,
         };
+        #[cfg(feature = "local-http")]
+        {
+            let mut nested_local_routes = false;
+            pipeline.visit_nested_pipelines(&mut |nested| nested_local_routes |= nested.has_local_http_routes());
+            pipeline.nested_local_routes = nested_local_routes;
+            pipeline.local_http_valid = pipeline.validate_local_http().is_ok();
+        }
         pipeline.set_id_generator(id_generator);
         pipeline.set_time_source(time_source);
         pipeline
@@ -423,6 +455,16 @@ impl FilterPipeline {
 
         warnings
     }
+}
+
+/// Enforce local route constraints, including empty branch declarations.
+#[cfg(feature = "local-http")]
+fn validate_local_http_build(pipeline: &FilterPipeline, declares_branches: bool) -> Result<(), FilterError> {
+    pipeline.validate_local_http()?;
+    if declares_branches && pipeline.has_local_http_routes() {
+        return Err("local HTTP pipelines cannot contain branch chains".into());
+    }
+    Ok(())
 }
 
 /// Enable logical binding only on routers in a pipeline that actually uses it,

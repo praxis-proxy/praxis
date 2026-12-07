@@ -13,6 +13,8 @@ readme.workspace = true
 name = "praxis_protocol"
 
 [features]
+# Adapter-neutral local HTTP lifecycle; live serving is not enabled yet.
+local-http = ["praxis-filter/local-http"]
 # Shared byte-budget types used by protocol adapters. Off by default.
 bandwidth = ["praxis-filter/bandwidth"]
 # TLS and HTTPS active probes. Off by default.
@@ -138,3 +140,8 @@ rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
+
+[[example]]
+name = "local-http"
+path = "examples/local_http.rs"
+required-features = ["local-http"]

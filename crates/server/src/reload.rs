@@ -207,6 +207,14 @@ pub(crate) fn reload_pipelines(
         },
     };
 
+    // Reject unsupported candidate pipelines before publishing the reload.
+    #[cfg(feature = "local-http")]
+    for name in new_pipelines.listener_names() {
+        if let Some(slot) = new_pipelines.get(name) {
+            praxis_protocol::http::local::require_supported_adapter(&slot.load())?;
+        }
+    }
+
     // Filesystem metadata can block. Keep advisory permission checks outside
     // the publication lock and before a new logging baseline can hide warnings.
     warn_insecure_key_permissions(new_config);
@@ -717,6 +725,35 @@ fn spawn_health_worker(
     reason = "tests"
 )]
 mod tests {
+    #[cfg(feature = "local-http")]
+    #[test]
+    fn local_http_reload_rejection_preserves_live_generation_despite_overrides() {
+        let (live, old_config, mut registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
+        crate::local_http_tests::register(&mut registry);
+        let old = live.get("web").unwrap().load_full();
+        for open in [false, true] {
+            let result = reload_pipelines(
+                &crate::local_http_tests::config(open),
+                &old_config,
+                &registry,
+                &live,
+                &meta,
+                &cluster_meta,
+                &shutdown,
+                None,
+                &empty_kv_stores(),
+                &empty_session_stores(),
+                &empty_slow_start_registry(),
+                &empty_subrequest_client(),
+                None,
+                &PipelineComposition::default(),
+            );
+            assert!(result.is_err());
+            assert!(Arc::ptr_eq(&old, &live.get("web").unwrap().load_full()));
+            assert!(!shutdown.lock().unwrap().is_cancelled());
+        }
+    }
+
     use std::{
         collections::{BTreeMap, HashMap},
         sync::atomic::{AtomicUsize, Ordering},
@@ -778,7 +815,7 @@ mod tests {
             started,
             release: Mutex::new(wait),
         }));
-        live.swap("web", Arc::new(old));
+        live.swap("web", Arc::new(old)).unwrap();
         let target = Arc::new(WatcherReloadTarget::new(Arc::new(live)));
         let reload_target = Arc::clone(&target);
         let worker = std::thread::spawn(move || {
