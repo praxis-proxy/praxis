@@ -402,33 +402,13 @@ uses. See the
   `praxis_policy_secrets_healthy` to tell whether the latest refresh read
   every value on every engine.
 
-A failed read, such as of a removed or unreadable secret, keeps the last good
-value until a later read succeeds or the filter is rebuilt. Replacing the
-local secret changes what Praxis sends once a refresh reads the replacement,
-but it does not revoke the old credential: the upstream accepts it until it is
-revoked. These metrics confirm a successful reread, not which value was read:
-a Kubernetes Secret update that has not reached the mount yet still reads the
-old value successfully. They also describe only the filters that refresh: a
-listener using the same policy with refresh turned off contributes nothing and
-keeps the old value until it is rebuilt. To retire a credential, replace its
-value, rebuild any listener with refresh turned off, check
-`praxis_policy_secrets_healthy` at `1` and a last success later than the
-replacement, then confirm the replacement is in use with something that
-identifies it, such as the credential identifier the upstream reports or a
-controlled request. Only then revoke the old credential at its issuer or
-upstream.
-
-How soon a replacement is read depends on the refresh interval, how long
-refreshes take, any kubelet propagation delay and, with `watch_files`, on
-whether the watcher sees the change. The refresher watches each `file`
-provider's `base_dir` and each value's directory, which covers a Kubernetes
-secret volume update (the kubelet's `..data` swap). A change there triggers
-an early refresh after about 500 ms, unless the previous refresh finished
-less than 5 seconds ago, in which case it waits for that minimum gap. Other
-layouts, such as a symlink elsewhere in the path changing, are picked up by
-the timer. The timer is the guarantee, so watching without it fails to load,
-and the interval bounds how stale a value can get. Alarm on
-`praxis_policy_secrets_healthy` and on the age of the last success.
+These metrics confirm a successful reread, not which value was read. A
+Kubernetes update that has not reached the mount can still read the old value
+successfully. A filter with refresh off contributes nothing to these series.
+Before retiring a credential, check health is `1` and the last success is
+later than the replacement, then confirm the actual credential in use.
+For rotation timing, admission behavior and retiring an old credential, see
+the [`policy` filter](../filters/http/security/policy.md).
 
 Each engine re-reads one provider at a time, so a provider that hangs, such as
 an unreachable Vault, holds back the providers after it until the refresh
@@ -466,20 +446,6 @@ A filter whose refresh thread fails to start logs an error and reports
 `praxis_policy_secrets_healthy` as `0`, with its last success held at the
 positive time it was built, so the age alert fires; the missing-series rule
 does not, since it covers only an absent or zero timestamp.
-
-A refresh never waits for a `subrequest_max_connections` slot. With every
-slot busy, a Vault read fails at once, reports as a failed refresh, keeps its
-last good value, and is retried on the next refresh. A refresh holds a slot
-while its read runs, so a request-time policy call can wait for a slot, up to
-its deadline, while every slot is busy.
-
-Requests that start after a refresh reads a rotated value use it on each
-engine whose refresh read that value. An engine whose refresh fails keeps its
-last good value, so a later request can use the new value in one engine and
-the old value in another. A request is not pinned to one set of values: each
-assertion reads the current value, so a refresh landing between two assertions of one request can give it
-the old value in one and the new value in another. Rendering a request from
-one snapshot is tracked upstream in Praxis Policy.
 
 ### Upstream Metrics
 

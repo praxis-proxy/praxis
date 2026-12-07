@@ -88,9 +88,7 @@ pub struct SubRequestConnector<C: Connector = backend::Connector> {
     /// The configured concurrency limit, retained for error reporting.
     pub(super) configured_max_connections: Option<usize>,
 
-    /// Whether an exchange waits for a busy admission slot. A background
-    /// caller turns this off so it never queues for a slot on the request
-    /// path's behalf.
+    /// Whether exchanges wait for a busy admission slot.
     pub(super) admission_waits: bool,
 
     /// Per-peer circuit breaker registry.
@@ -136,7 +134,7 @@ impl SubRequestConnector {
     /// semaphore and circuit breakers, so exchanges through either count
     /// against one `max_connections`. For a caller whose runtime cannot drive
     /// a connection pooled by another runtime. A connector built
-    /// [`for_validation`](Self::for_validation) stays offline.
+    /// [`for_validation`] stays offline.
     ///
     /// ```
     /// use praxis_core::subrequest::SubRequestConnector;
@@ -146,6 +144,8 @@ impl SubRequestConnector {
     /// let separate = shared.with_separate_pool(16);
     /// assert_eq!(separate.configured_max_connections(), Some(8));
     /// ```
+    ///
+    /// [`for_validation`]: Self::for_validation
     #[must_use]
     pub fn with_separate_pool(&self, keepalive_pool_size: usize) -> Self {
         #[cfg(any(feature = "pingora", feature = "hyper"))]
@@ -221,6 +221,8 @@ impl<C: Connector> SubRequestConnector<C> {
     ///     .without_admission_wait();
     /// assert_eq!(background.configured_max_connections(), Some(4));
     /// ```
+    ///
+    /// [`SubRequestError::AdmissionUnavailable`]: SubRequestError::AdmissionUnavailable
     #[must_use]
     pub fn without_admission_wait(mut self) -> Self {
         self.admission_waits = false;
@@ -267,7 +269,7 @@ impl<C: Connector> SubRequestConnector<C> {
     /// Returns `Ok(Some(permit))` if acquired, `Ok(None)` if no
     /// concurrency limit is configured, or `Err` if the deadline
     /// expires before a slot opens. A connector built
-    /// [`without_admission_wait`](Self::without_admission_wait) does not
+    /// [`without_admission_wait`] does not
     /// wait at all.
     ///
     /// # Errors
@@ -276,6 +278,10 @@ impl<C: Connector> SubRequestConnector<C> {
     /// semaphore cannot be acquired within the timeout, or
     /// [`SubRequestError::AdmissionUnavailable`] when a non-waiting
     /// connector finds no free slot.
+    ///
+    /// [`without_admission_wait`]: Self::without_admission_wait
+    /// [`SubRequestError::AdmissionTimeout`]: SubRequestError::AdmissionTimeout
+    /// [`SubRequestError::AdmissionUnavailable`]: SubRequestError::AdmissionUnavailable
     pub async fn try_acquire_permit(&self, timeout: Duration) -> Result<Option<OwnedSemaphorePermit>, SubRequestError> {
         let Some(semaphore) = self.admission.as_ref() else {
             return Ok(None);

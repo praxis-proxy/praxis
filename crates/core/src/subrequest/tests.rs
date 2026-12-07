@@ -71,7 +71,6 @@ async fn validation_connector_refuses_egress() {
     assert_eq!(connector.configured_max_connections(), Some(2));
 }
 
-/// A pool derived from an offline connector stays offline.
 #[tokio::test]
 async fn a_separate_pool_of_a_validation_connector_refuses_egress() {
     use crate::egress::{Connector as _, EgressError};

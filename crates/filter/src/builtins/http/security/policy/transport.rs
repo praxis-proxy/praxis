@@ -55,9 +55,7 @@ pub(super) struct PolicyHttpTransport {
     /// can be a worker blocked waiting for the very hook making the call.
     dispatch_client: OnceLock<SubRequestClient>,
 
-    /// Built on first call made from a secret refresh thread, whose runtime
-    /// is idle between passes and so cannot drive a connection a later
-    /// request-time call would reuse.
+    /// HTTP client with a pool reserved for secret refreshes.
     refresh_client: OnceLock<SubRequestClient>,
 
     /// Whether private and loopback destinations are permitted.
@@ -98,6 +96,8 @@ impl PolicyHttpTransport {
             return self.dispatch_client.get_or_init(|| self.isolated_client(true));
         }
         if super::secret_refresh::on_refresh_thread() {
+            // Refresh runtimes are idle between passes; their pooled connections
+            // must never be reused by request-time calls.
             // Refresh never queues for an admission slot behind request-time
             // calls: with every slot busy its read fails for this pass.
             return self.refresh_client.get_or_init(|| self.isolated_client(false));
@@ -105,11 +105,8 @@ impl PolicyHttpTransport {
         self.client.get_or_init(|| build_client(self.shared.clone()))
     }
 
-    /// A client over a pool of its own that shares the runtime connector's
-    /// admission limit, so `subrequest_max_connections` still caps every
-    /// callout together, and the runtime's circuit breakers. Without `waits`,
-    /// for refresh, a call fails at once when every slot is busy. With it,
-    /// for response hooks, a call waits for a slot until its deadline.
+    /// A client with a separate pool and shared admission and circuit breakers.
+    /// Waits for busy admission slots only when `waits` is `true`.
     fn isolated_client(&self, waits: bool) -> SubRequestClient {
         let connector = self.shared.as_ref().map_or_else(
             || SubRequestConnector::new(DEFAULT_SUBREQUEST_POOL_SIZE, None),

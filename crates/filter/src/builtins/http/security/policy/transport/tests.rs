@@ -1041,9 +1041,7 @@ fn isolated_pools_share_the_runtime_admission_limit() {
     assert_eq!(backend.head_count(), 2, "the request-path and refresh calls went out");
 }
 
-/// Make `request` from a refresh thread and return its runtime with the
-/// result. The runtime outlives the call but is never polled again, as
-/// between two refresh passes.
+/// Execute a refresh request and return its result with an idle runtime.
 fn call_from_a_refresh_thread(
     transport: &Arc<PolicyHttpTransport>,
     request: HttpRequest,

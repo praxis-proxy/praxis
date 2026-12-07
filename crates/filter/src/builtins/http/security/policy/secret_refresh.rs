@@ -59,25 +59,27 @@ const LAST_SUCCESS: &str = "praxis_policy_secrets_last_success_timestamp_seconds
 /// Tracing target for refresh events.
 const TARGET: &str = "policy.filter";
 
-/// The live [`Refresh`]es behind each `config_path`'s series. Filters built
-/// from one policy file, such as one chain on two listeners or a reload
-/// candidate beside the filter it may replace, publish one aggregate series,
-/// so neither hides the other's failures nor clears the other's series.
+/// Active refresh claims aggregated by `config_path`.
 static PUBLISHERS: Mutex<Publishers> = Mutex::new(BTreeMap::new());
 
 /// Each `config_path`'s claimants, by [`Refresh`] identity.
+///
+/// [`Refresh`]: Refresh
 type Publishers = BTreeMap<String, BTreeMap<u64, Claimant>>;
 
 /// Source of [`Refresh`] identities.
+///
+/// [`Refresh`]: Refresh
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Set on a refresh thread. Its runtime is idle between passes, so a
-    /// connection pooled there would stall a later request-time call.
+    /// Whether the current thread runs secret refreshes.
     static ON_REFRESH_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One live [`Refresh`]'s share of its `config_path`'s series.
+///
+/// [`Refresh`]: Refresh
 struct Claimant {
     /// Each provider's outcome in its latest published pass.
     outcomes: BTreeMap<String, ProviderOutcome>,
@@ -182,10 +184,10 @@ impl Drop for SecretRefresher {
     }
 }
 
-/// The thread that refreshes one filter's engines. Dropping it asks the
-/// thread to stop and detaches it without waiting: the last filter reference
-/// can drop on a request worker. A stopped thread publishes nothing, and exits
-/// after the engine refresh in progress.
+/// Refreshes one filter's engines until shutdown is requested.
+///
+/// Dropping it requests shutdown without waiting. A stopped thread publishes
+/// nothing and exits after any refresh in progress.
 struct RefreshThread {
     /// Set once the thread has released everything it owns.
     #[cfg(test)]
@@ -197,10 +199,10 @@ struct RefreshThread {
 }
 
 impl RefreshThread {
-    /// Run `refresh` on its own thread whenever `interval` elapses or a directory in `dirs` changes, until
-    /// `refresh` returns `false` or the thread is dropped. `refresh` gets the stop flag to check and the thread's own
-    /// runtime, so a provider that blocks, such as a `file` read on a stalled mount, ties up this thread and not the
-    /// workers that run response hooks. `None` when the thread or its runtime did not start.
+    /// Run `refresh` on a dedicated thread after timer or directory events.
+    ///
+    /// Stops when `refresh` returns `false` or shutdown is requested. Returns
+    /// `None` if the thread or its runtime cannot start.
     fn spawn<F>(dirs: Vec<PathBuf>, interval: Option<Duration>, timing: Timing, refresh: F) -> Option<Self>
     where
         F: FnMut(&AtomicBool, &Runtime) -> bool + Send + 'static,
@@ -289,10 +291,14 @@ impl Drop for ExitGuard {
 
 /// One filter's refresh pass over the series labelled by the filter's
 /// `config_path`. It publishes only while its [`Claim`] is live.
+///
+/// [`Claim`]: Claim
 pub(super) struct Refresh {
     /// Gone once the filter is dropped.
     engines: Vec<Weak<PolicyEngine>>,
     /// Its claim's entry in [`PUBLISHERS`].
+    ///
+    /// [`PUBLISHERS`]: PUBLISHERS
     id: u64,
     /// The `config_path` label.
     label: String,
@@ -306,6 +312,8 @@ impl Refresh {
     /// Join `config_path`'s series for refreshing `engines` over the
     /// providers that back `secrets`' values. The pass publishes until the
     /// returned [`Claim`] is dropped.
+    ///
+    /// [`Claim`]: Claim
     pub(super) fn new(
         config_path: &str,
         secrets: &SecretsConfig,
@@ -421,8 +429,12 @@ impl Refresh {
 /// A [`Refresh`]'s entry among its `config_path`'s claimants. Dropping it
 /// retires the pass and zeroes the gauges of each provider no remaining
 /// claimant uses, since the exporter cannot drop a series.
+///
+/// [`Refresh`]: Refresh
 pub(super) struct Claim {
     /// Its entry in [`PUBLISHERS`].
+    ///
+    /// [`PUBLISHERS`]: PUBLISHERS
     id: u64,
     /// The `config_path` label.
     label: String,
@@ -476,13 +488,7 @@ impl Drop for Claim {
     }
 }
 
-/// Publish `provider`'s gauges under `config_path` across the claimants
-/// using it. `healthy` appears once any has finished a pass and reflects
-/// finished passes only: a claimant yet to finish one neither fails nor
-/// vouches for the series, so a reload does not flap it. The last success is
-/// published from registration on, as the oldest of all of them, a claimant
-/// with none counting from when it registered, so a stalled first refresh
-/// ages the series.
+/// Publish aggregate provider health and the oldest confirmation across active claims.
 fn publish(config_path: &str, provider: &str, claimants: &BTreeMap<u64, Claimant>) {
     let users: Vec<&Claimant> = claimants
         .values()
@@ -493,10 +499,12 @@ fn publish(config_path: &str, provider: &str, claimants: &BTreeMap<u64, Claimant
         .filter_map(|claimant| claimant.outcomes.get(provider).copied())
         .collect();
     let labels = labels(config_path, provider);
+    // Unfinished first passes do not change health, so reload candidates do not flap it.
     if !outcomes.is_empty() {
         let healthy = outcomes.iter().all(|outcome| outcome.healthy);
         metrics::gauge!(HEALTHY, labels.clone()).set(f64::from(u8::from(healthy)));
     }
+    // Registration is the age baseline until a claim completes its first refresh.
     let last_success = users
         .iter()
         .map(|claimant| {
@@ -534,10 +542,9 @@ fn clear(config_path: &str, provider: &str) {
     metrics::gauge!(LAST_SUCCESS, labels(config_path, provider)).set(0.0);
 }
 
-/// Refresh one engine on the refresh thread's `runtime`, logging names and
-/// error classes but never a value or a backend's error text. `false` when it did not finish within
-/// `limit`. The limit stops a provider that awaits; a synchronous read cannot
-/// be interrupted, so it holds only this thread until it returns.
+/// Refresh one engine, logging failures by name and safe error class.
+///
+/// Returns `false` on timeout. Synchronous reads can outlast `limit`.
 fn refresh_one(engine: &PolicyEngine, limit: Duration, runtime: &Runtime) -> bool {
     // The timer must be created inside the runtime, hence the async block.
     let Ok(report) = runtime.block_on(async { tokio::time::timeout(limit, engine.refresh_secrets()).await }) else {
@@ -559,8 +566,7 @@ fn refresh_one(engine: &PolicyEngine, limit: Duration, runtime: &Runtime) -> boo
     true
 }
 
-/// A log label for `error`. Its text is left out, since a backend such as
-/// Vault supplies it and may echo anything.
+/// A safe classification of a secret error for logging.
 const fn error_class(error: &SecretError) -> &'static str {
     match error {
         SecretError::Config { .. } => "config",
@@ -582,12 +588,10 @@ struct Outcome {
     finished: bool,
 }
 
-/// Whether a provider whose health went from `before` to `after` read every
-/// value in this pass. When the engine's refresh did not `finish`, a provider
-/// counts only if the pass recorded its outcome, which restamps its health.
-/// Wall time is not compared, so a clock step cannot pass off an older
-/// success as this pass's.
+/// Whether provider health confirms every value was read during this pass.
 fn confirmed(before: &SecretsHealth, after: &SecretsHealth, finished: bool) -> bool {
+    // An unfinished pass confirms only providers whose health was restamped.
+    // Compare health states, not wall time, so clock steps cannot reuse an old success.
     match after {
         SecretsHealth::Resolved(health) => !health.failing && (finished || before != after),
         SecretsHealth::Uninitialized | SecretsHealth::Undeclared => false,
@@ -610,11 +614,7 @@ struct Timing {
     min_gap: Duration,
 }
 
-/// The refresh thread's schedule and the directories it watches.
-///
-/// A directory that cannot be watched yet, such as a volume mounted after
-/// startup, or whose watch is lost, as when a rotation deletes the directory
-/// it resolved to, is retried with backoff while the timer keeps refreshing.
+/// Schedules timer and directory refreshes, retrying missing or lost watches.
 struct Driver {
     /// When a debounced directory change is due.
     changed_at: Option<Instant>,
@@ -643,15 +643,15 @@ struct Driver {
 }
 
 impl Driver {
-    /// A driver whose timer starts now, and the sender that wakes it. It
-    /// watches nothing yet, since a watch on a stalled mount could block:
-    /// directories attach on the refresh thread.
+    /// A refresh driver and its wake-up sender, with the timer starting now.
+    /// Watching begins when the driver runs.
     fn new(
         dirs: Vec<PathBuf>,
         interval: Option<Duration>,
         stop: Arc<AtomicBool>,
         timing: Timing,
     ) -> (Self, SyncSender<()>) {
+        // Attach watches on the refresh thread so a stalled mount cannot block construction.
         let (wake, events) = sync_channel(WAKE_QUEUE);
         let driver = Self {
             changed_at: None,
@@ -670,8 +670,8 @@ impl Driver {
         (driver, wake)
     }
 
-    /// [`Self::run`] on a runtime built on, and dropped by, the calling thread,
-    /// never inside an async context, reporting on `ready` whether it built.
+    /// Run the refresh driver with a dedicated runtime, reporting startup on `ready`.
+    /// Call outside an async context.
     fn run_on_own_runtime<F: FnMut(&AtomicBool, &Runtime) -> bool>(self, mut refresh: F, ready: &SyncSender<bool>) {
         mark_refresh_thread();
         let built = tokio::runtime::Builder::new_current_thread().enable_all().build();
@@ -685,9 +685,9 @@ impl Driver {
         }
     }
 
-    /// Refresh on each trigger until stopped or `refresh` returns `false`. A
-    /// change made before a watch attaches has no event, so attaching refreshes.
+    /// Refresh on each trigger until stopped or `refresh` returns `false`.
     fn run<F: FnMut(&AtomicBool) -> bool>(mut self, refresh: F) {
+        // Changes before a watch attaches have no event, so refresh after attaching.
         if self.attach() {
             self.changed_at = Some(Instant::now());
         }
@@ -814,8 +814,7 @@ fn watch_dir(watcher: &mut RecommendedWatcher, dir: &Path) -> bool {
 struct Signals {
     /// Every directory to watch.
     dirs: Vec<PathBuf>,
-    /// Directories whose watch was lost, to watch again. A set, so repeated
-    /// events while a read blocks cannot grow it past the watched directories.
+    /// Directories whose watches must be renewed.
     lost: Mutex<BTreeSet<PathBuf>>,
     /// Wakes the thread.
     wake: SyncSender<()>,
@@ -850,6 +849,8 @@ impl Signals {
 // -----------------------------------------------------------------------------
 
 /// Mark the calling thread as a refresh thread for [`on_refresh_thread`].
+///
+/// [`on_refresh_thread`]: on_refresh_thread
 pub(super) fn mark_refresh_thread() {
     ON_REFRESH_THREAD.set(true);
 }
@@ -859,14 +860,13 @@ pub(super) fn on_refresh_thread() -> bool {
     ON_REFRESH_THREAD.get()
 }
 
-/// The directories to watch for values bound to `file` providers, sorted and
-/// deduplicated: each provider's `base_dir` and each value's own directory.
-/// Directories are watched rather than files because Kubernetes rotates a
-/// mounted secret by swapping a `..data` symlink in the mount's root, its
-/// `base_dir`. Other layouts, such as a symlink higher in the path changing,
-/// are left to the timer. They are made absolute, since the watcher reports
-/// absolute paths and a replaced directory is recognized by comparing them.
+/// Watched directories for `file` values, sorted and deduplicated.
+///
+/// Includes each provider's `base_dir` and each value's parent directory.
+/// Uses absolute paths when the current directory is available.
 fn watch_dirs(secrets: &SecretsConfig) -> Vec<PathBuf> {
+    // Directory watches see kubelet's ..data swap. Absolute paths let
+    // replacement events match the configured directories.
     let cwd = std::env::current_dir()
         .inspect_err(|error| tracing::debug!(target: TARGET, %error, "relative secret directories stay relative"))
         .ok();
@@ -904,12 +904,10 @@ fn value_dirs(base: Option<&Path>, reference: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Wake the thread for a create, modify, remove or rename event. A watch
-/// follows the directory it resolved to, such as the old target of a
-/// Kubernetes `..data` swap, so a watched directory that is itself removed or
-/// moved is watched again by path. Every directory is watched again after a
-/// rescan or a watcher error.
+/// Queue refreshes and watch renewals for filesystem changes and errors.
 fn forward_event(event: notify::Result<notify::Event>, signals: &Signals) {
+    // Watches follow resolved directories. Deleting a Kubernetes generation
+    // requires watching its replacement again by the configured path.
     match event {
         // A rescan, such as an inotify queue overflow, means events were lost,
         // possibly the removal of a watched directory, so renew every watch.
@@ -1635,12 +1633,10 @@ mod tests {
     // Test Utilities
     // -------------------------------------------------------------------------
 
-    /// Short timings so tests run quickly.
-    /// How long a test waits for a refresh it expects. Generous because watcher
-    /// setup slows down when the whole suite runs in parallel; a refresh that
-    /// arrives returns at once, so only a failing run pays it.
+    /// Maximum wait for an expected refresh in a test.
     const SETTLE: Duration = Duration::from_secs(20);
 
+    /// Short refresh timings for tests.
     const FAST: Timing = Timing {
         debounce: Duration::from_millis(50),
         min_gap: Duration::ZERO,
@@ -1699,6 +1695,8 @@ mod tests {
     }
 
     /// `paths` as the set [`Signals::lost`] holds.
+    ///
+    /// [`Signals::lost`]: Signals::lost
     fn paths(paths: &[&str]) -> BTreeSet<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
     }

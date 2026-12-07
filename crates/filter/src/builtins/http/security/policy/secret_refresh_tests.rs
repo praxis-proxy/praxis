@@ -789,11 +789,9 @@ fn run(recorder: &PrometheusRecorder, pass: &Pass) -> String {
     rendered
 }
 
-/// Run `pass` once with `stop` as its stop flag, as the refresh thread does:
-/// on a thread of its own with its own runtime and `recorder` installed, so
-/// an async test's runtime is not entered. Returns whether the engines are
-/// alive and what `recorder` holds.
+/// Run one refresh pass with `stop`, returning engine liveness and rendered metrics.
 fn pass_once(recorder: &PrometheusRecorder, pass: &Refresh, stop: bool) -> (bool, String) {
+    // Use a separate thread so an async test's runtime is not entered recursively.
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -883,6 +881,8 @@ impl SecretProvider for ReadFile {
 }
 
 /// Builds [`ReadFile`] under a test kind.
+///
+/// [`ReadFile`]: ReadFile
 struct ReadFileFactory {
     /// Shared with each provider it builds.
     hang: Arc<AtomicBool>,
