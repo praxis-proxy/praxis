@@ -233,9 +233,31 @@ copy.
 prefers IPv4. A literal `SocketAddr` skips DNS. Hostname resolution runs on
 `spawn_blocking` so it does not block the async runtime.
 
-**Runtime SSRF check**: a hostname that resolves into a private or reserved
-range is refused with a 502 unless
-`insecure_options.allow_private_upstreams` is set. The check runs on every
+**Address fallback**: the first dial of an upstream builds the request's dial
+plan (`ctx.dial_plan`) from its checked addresses in dial order: the first
+IPv4 address, then the families alternating, at most four. When a TCP connect
+fails (refused, no route, connect timeout), `fail_to_connect` dials the next
+address before the retry policy decides, within the attempt's connect budget:
+`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s, whichever
+is longer, scaled down under overload like the timeouts it comes from. Every
+dial's TCP connect and total connection timeouts are capped at what is left of
+the budget, the first dial's included, so a stalled address never extends it.
+A fallback is not a retry: it counts no retry, spends no retry budget, waits no
+backoff, keeps the endpoint, and is allowed for any method, because nothing
+reached the upstream. Only a dial whose TCP connect did not complete falls
+back. Each dial's peer carries a tracer that Pingora calls once TCP connects,
+before any TLS handshake, and an error after that does not fall back,
+including a handshake stall that Pingora reports as `ConnectTimedout`. A retry the
+policy allows starts again at the first address. A forward-proxy
+destination gets its plan from the addresses checked when it was selected.
+Pingora's proxy loop (`ServerConf::max_retries`) is sized for every dial the
+policy allows: 16 attempts of four addresses.
+
+**Runtime SSRF check**: a hostname whose first address in dial order is in a
+private or reserved range is refused with a 502 unless
+`insecure_options.allow_private_upstreams` is set. A later answer that fails
+the same check is left out of the dial plan, so a fallback never dials it.
+The check runs on every
 request, so a cached answer is re-validated rather than trusted for the whole
 TTL, and a rebind shows up within one TTL. Literal `SocketAddr` upstreams
 skip the check because a resolver cannot substitute them; they are gated at
@@ -394,7 +416,9 @@ Source: `mod.rs` (`record_passive_health`,
 ## Retry Logic
 
 `fail_to_connect` runs when Pingora cannot establish an upstream connection.
-The resolved cluster or route retry policy decides from the outcome, attempt
+A failed TCP connect first falls back to the endpoint's next address (see
+[upstream_peer](#upstream_peer)). Otherwise the resolved cluster or route
+retry policy decides from the outcome, attempt
 count, request method, replayable body size, timeout, and retry budget
 whether another attempt is allowed. If so, Praxis calls
 `e.set_retry(true)`, and Pingora replays the request through

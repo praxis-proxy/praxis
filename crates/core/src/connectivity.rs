@@ -5,6 +5,7 @@
 
 mod classification;
 mod connection_options;
+pub mod dial;
 mod network;
 /// Address resolution, server-name derivation, and (under the `pingora`
 /// feature) the mapping of connection options and TLS material onto a

@@ -48,6 +48,8 @@
     reason = "test code"
 )]
 
+#[cfg(any(feature = "pingora", feature = "hyper"))]
+mod address_fallback;
 mod adversarial;
 mod body;
 mod body_filter_failures;

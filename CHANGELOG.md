@@ -217,6 +217,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
+  TLS handshake) is bounded by the connect budget:
+  `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer, scaled down under overload. Before, an upstream with
+  neither timeout set waited for the operating system's TCP connect timeout
+  (often over a minute), and one with only `connection_timeout_ms` set had
+  no limit on the TLS handshake. The hyper backend already applied this
+  budget. (#1599)
+
 - **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
   `local_socket_addr`; custom constructors must initialize them, to `None`
   when the connection's addresses are unknown.
@@ -376,6 +385,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   CORS/CSRF settings.
 
 ### Fixed
+
+- HTTP upstreams fall back across the addresses their name resolves to. When
+  a TCP connect is refused, has no route, or times out, the next checked
+  address is dialed within the attempt's connect budget
+  (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer), for up to four addresses, without resolving the name
+  again. Before, only the first IPv4 address was dialed, so a name whose
+  IPv4 address refused (a backend listening on `::1` only, say) failed even
+  when another address answered, and retries dialed the same address. This
+  applies to configured endpoints and to forward-proxy destinations. A
+  fallback is not a retry: it works with `max_retries: 0`, takes no retry
+  budget, and is allowed for non-idempotent methods, since nothing reached
+  the upstream. A fallback never dials an answer the private-address check
+  would refuse. A TLS handshake that fails or stalls does not fall back. Host
+  and SNI are unchanged. Not yet on the hyper backend. (#1599)
 
 - Streaming callouts release their admission slot within the stream deadline
   even when returning the connection to the pool stalls after EOF.
