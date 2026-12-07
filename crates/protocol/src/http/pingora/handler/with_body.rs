@@ -506,7 +506,11 @@ impl ProxyHttp for PingoraHttpHandler {
         }
         // A refused address is not the endpoint's verdict when its name has
         // other addresses: dial the next one before the retry policy decides.
-        if is_dial_failure(&e) && fall_back_to_next_address(ctx) {
+        let tcp_connected = ctx
+            .tcp_connect_probe
+            .as_ref()
+            .is_some_and(super::retry::TcpConnectProbe::connected);
+        if is_dial_failure(&e, tcp_connected) && fall_back_to_next_address(ctx) {
             let mut e = e;
             e.set_retry(true);
             return e;

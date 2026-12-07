@@ -132,7 +132,13 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     }
     let dial = resolve_upstream(&mut target, budget).await?;
     Arc::make_mut(&mut connection).limit_connect_to(dial.remaining);
-    peer_at(target.upstream, &connection, dial.address)
+    let mut peer = peer_at(target.upstream, &connection, dial.address)?;
+    // Mark when this dial's TCP connect completes, so a failure after it (in
+    // the TLS handshake) is not taken for a dead address.
+    let probe = super::retry::TcpConnectProbe::default();
+    peer.options.tracer = Some(probe.tracer());
+    ctx.tcp_connect_probe = Some(probe);
+    Ok(peer)
 }
 
 /// What one upstream attempt dials.
@@ -799,6 +805,38 @@ mod tests {
         execute(&mut ctx)
             .await
             .expect("allow_private_upstreams must permit a loopback resolution");
+    }
+
+    #[tokio::test]
+    async fn every_dial_tracks_its_own_tcp_connect() {
+        let mut ctx = ctx_dialing(
+            "probe.fallback.test:8080",
+            &["10.0.0.1", "10.0.0.2"],
+            ConnectionOptions::default(),
+        );
+
+        let first = execute(&mut ctx).await.unwrap();
+        first
+            .options
+            .tracer
+            .as_ref()
+            .expect("the dial carries a probe")
+            .0
+            .on_connected();
+        assert!(
+            ctx.tcp_connect_probe
+                .as_ref()
+                .is_some_and(super::super::retry::TcpConnectProbe::connected),
+            "the peer's tracer marks the request's probe"
+        );
+
+        assert!(super::super::retry_util::fall_back_to_next_address(&mut ctx));
+        let second = execute(&mut ctx).await.unwrap();
+        assert!(second.options.tracer.is_some());
+        assert!(
+            !ctx.tcp_connect_probe.as_ref().unwrap().connected(),
+            "the next dial starts unconnected"
+        );
     }
 
     #[tokio::test]

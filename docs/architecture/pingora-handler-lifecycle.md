@@ -244,9 +244,10 @@ dial's TCP connect and total connection timeouts are capped at what is left of
 the budget, the first dial's included, so a stalled address never extends it.
 A fallback is not a retry: it counts no retry, spends no retry budget, waits no
 backoff, keeps the endpoint, and is allowed for any method, because nothing
-reached the upstream. TLS handshake failures do not fall back, and neither
-does a total connection timeout: Pingora reports it as `ConnectTimedout`
-without a cause, and it may have expired during the TLS handshake. A retry the
+reached the upstream. Only a dial whose TCP connect did not complete falls
+back. Each dial's peer carries a tracer that Pingora calls once TCP connects,
+before any TLS handshake, and an error after that does not fall back,
+including a handshake stall that Pingora reports as `ConnectTimedout`. A retry the
 policy allows starts again at the first address. A forward-proxy
 destination gets its plan from the addresses checked when it was selected.
 Pingora's proxy loop (`ServerConf::max_retries`) is sized for every dial the

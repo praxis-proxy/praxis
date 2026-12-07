@@ -457,6 +457,12 @@ pub struct PingoraRequestCtx {
     /// replaced when a retry reselects another endpoint.
     pub dial_plan: Option<praxis_core::connectivity::dial::DialPlan>,
 
+    /// Whether the current dial finished its TCP connect, so a connect error
+    /// from its TLS handshake does not fall back to the next address.
+    /// Replaced on every dial.
+    #[cfg(feature = "pingora")]
+    pub(in crate::http) tcp_connect_probe: Option<crate::http::pingora::handler::retry::TcpConnectProbe>,
+
     /// Whether the upstream was contacted (a peer was resolved for at least
     /// one attempt) during this request. Unlike `upstream_for_retry`, which a
     /// retry decision clears to force reselection, this stays set once the
@@ -774,6 +780,8 @@ impl Default for PingoraRequestCtx {
             upstream: None,
             upstream_for_retry: None,
             dial_plan: None,
+            #[cfg(feature = "pingora")]
+            tcp_connect_probe: None,
             upstream_contacted: false,
             upstream_is_forward_destination: false,
             ended_by_client: false,
