@@ -24,6 +24,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
   and its private-address rules.
 
+- The `policy` filter re-reads the secret values its policy declares in the
+  background, so requests after a successful refresh use a rotated credential
+  without a restart (#1597). `secrets.refresh_interval_secs` sets the period (60 by
+  default; `0` turns refresh off and needs `secrets.watch_files: false`).
+  With `secrets.watch_files`, the refresher watches each `file` provider's
+  `base_dir` and each value's directory and refreshes soon after a change
+  there, which includes Kubernetes secret volume updates (the `..data` swap).
+  Other layouts, such as a symlink elsewhere in the path changing, are picked
+  up by the timer, so watching without it fails to load. A failed read, including a
+  deleted secret, keeps the last good value until a later read succeeds.
+  Replacing a secret changes what Praxis sends after a successful read but
+  does not revoke the old credential. The metrics confirm a successful
+  reread, not which value was read, and cover only filters that refresh: a
+  listener using the same policy with refresh turned off needs a rebuild.
+  Confirm the replacement is in use, for example with a controlled request,
+  before revoking the old credential at the issuer or upstream. A refresh
+  never waits for a `runtime.subrequest_max_connections` slot: with every
+  slot busy its read fails and is retried on the next refresh. While it runs
+  it holds a slot, so a request-time call can wait for one. Failures are
+  logged by error class, never with backend error text. Failures show in `praxis_policy_secrets_healthy`,
+  `praxis_policy_secrets_refresh_failures_total` and
+  `praxis_policy_secrets_last_success_timestamp_seconds`, labeled by provider
+  and `config_path`; alert on the age of the last success, since a `file`
+  read blocked on a stalled mount stops the series without reporting `0`,
+  and on a missing series before the first refresh finishes.
+  Each assertion reads the current value, so one request can see the old
+  value in one assertion and the new in another when a refresh lands between
+  them (praxis-proxy/policy#425).
+
 - The `policy` filter registers Policy's `file` secret provider (#1409). It
   requires `base_dir`: a reference is opened beneath that directory in one
   step, so a symlink leaving it is refused even when swapped in mid-read. A

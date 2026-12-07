@@ -1261,6 +1261,7 @@ fn redact_url_exchange_error(error: SubRequestError) -> SubRequestError {
         SubRequestError::Connect(_) => SubRequestError::Connect("upstream connection failed".to_owned()),
         SubRequestError::Io(_) => SubRequestError::Io("upstream exchange failed".to_owned()),
         other @ (SubRequestError::AdmissionTimeout { .. }
+        | SubRequestError::AdmissionUnavailable { .. }
         | SubRequestError::DeadlineExceeded
         | SubRequestError::StreamIdleTimeout { .. }
         | SubRequestError::CircuitOpen { .. }

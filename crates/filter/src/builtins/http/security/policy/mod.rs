@@ -313,6 +313,7 @@ mod request_headers;
 mod request_state;
 mod response_rules;
 mod secret_providers;
+mod secret_refresh;
 mod transport;
 
 pub use context::{PolicyResponseContext, PolicyResponseOutput};
@@ -466,6 +467,11 @@ mod bodyless_tests;
 #[cfg(feature = "policy-builtins")]
 #[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod head_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::expect_used, reason = "tests")]
+mod secret_refresh_tests;
 
 #[cfg(all(test, feature = "policy-crypto-fips"))]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
