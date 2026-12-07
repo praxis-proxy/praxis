@@ -49,6 +49,9 @@ impl FilterPipeline {
     ///
     /// Returns [`FilterError`] if any filter fails to instantiate.
     pub fn build(entries: &mut [FilterEntry], registry: &FilterRegistry) -> Result<Self, FilterError> {
+        if entries.iter().any(|entry| entry.config.get("outbound_chain").is_some()) {
+            return Self::build_with_chains(entries, registry, &HashMap::new(), &InsecureOptions::default(), &[]);
+        }
         let mut filters = Vec::with_capacity(entries.len());
         for (filter_id, entry) in entries.iter_mut().enumerate() {
             let filter = registry.create(&entry.filter_type, &entry.config)?;
@@ -161,6 +164,7 @@ impl FilterPipeline {
         let request_head_filter_indices = request_head_filter_indices(&filters);
         let shielded_admitter_indices = super::body::shielded_admitter_indices(&filters);
         let (request_body_filter_indices, response_body_filter_indices) = body_filter_indices(&filters);
+        let conditional_request_body_indices = super::body::conditional_request_body_indices(&filters);
         let selected_upstream_request_body_filter_indices = selected_upstream_request_body_indices(&filters);
         #[cfg(feature = "bound-upstream-request-body")]
         let bound_upstream_request_body_filter_indices = super::body::bound_upstream_request_body_indices(&filters);
@@ -176,6 +180,7 @@ impl FilterPipeline {
             request_head_filter_indices,
             shielded_admitter_indices,
             request_body_filter_indices,
+            conditional_request_body_indices,
             response_body_filter_indices,
             selected_upstream_request_body_filter_indices,
             #[cfg(feature = "bound-upstream-request-body")]

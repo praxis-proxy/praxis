@@ -18,11 +18,13 @@ harness = false
 
 [features]
 default = ["policy-builtins"]
+managed-websocket = []
 # The `policy` filter and the Policy engine, with no builtin plugin and no
 # crypto backend. Every build that names it must also select exactly one
 # backend (`policy-crypto-default` or `policy-crypto-fips`); PPE refuses to
 # compile otherwise.
 policy-engine = [
+    "dep:notify",
     "dep:ppe",
     "dep:unicase",
     "tokio/rt-multi-thread",
@@ -71,6 +73,9 @@ otel = [
 cloud-events-filter = [
     "dep:url",
 ]
+# Library support for the off-by-default `bandwidth_limit` filter.
+# Listener adapters opt in separately; the server integration is in part 2.
+bandwidth = []
 
 # Logical upstream binding: the router publishes the matched cluster as a
 # request-wide binding that `bound_upstream` conditions and
@@ -130,6 +135,9 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 http = { workspace = true }
 metrics = { workspace = true }
+# Watches directories holding `file` secrets so the policy filter refreshes
+# them soon after a rotation.
+notify = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 # The workspace entry carries no defaults: the filter engine dials through the

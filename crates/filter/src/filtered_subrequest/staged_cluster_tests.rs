@@ -14,7 +14,7 @@ use praxis_core::{config::Cluster, subrequest::SubRequestClient};
 
 use super::{
     StagedCluster, StagedUpstream,
-    tests::{callout_registry, drain, spawn_raw_backend},
+    tests::{callout_registry, drain, register_completion_observer, spawn_raw_backend},
 };
 use crate::{
     CalloutResponse, ClusterRef, FilterAction, FilterError, FilterFactory, FilterPipeline, FilterRegistry,
@@ -29,7 +29,7 @@ use crate::{
 pub(super) const HEALTH_CHECKED: &str = "health_check:\n  type: tcp\n  interval_ms: 60000\n";
 
 /// Plain `200 ok` response.
-const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+pub(super) const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
 /// A cluster named `weather-mcp` over `endpoints`, with extra YAML appended.
 pub(super) fn cluster(endpoints: &[SocketAddr], extra: &str) -> Cluster {
@@ -85,7 +85,7 @@ pub(super) async fn run_buffered(
 }
 
 /// What a recorder saw: `(phase, ctx.cluster, ctx.upstream address)`.
-type Seen = Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
 
 /// Records `ctx.cluster` and `ctx.upstream` in the request and response phases.
 struct RecorderFilter {
@@ -185,7 +185,7 @@ impl HttpFilter for RejectFilter {
 }
 
 /// The callout registry plus the recorder, retarget, and reject filters.
-fn registry(seen: &Seen, redirect_to: SocketAddr) -> FilterRegistry {
+pub(super) fn registry(seen: &Seen, redirect_to: SocketAddr) -> FilterRegistry {
     let mut registry = callout_registry();
     let sink = Arc::clone(seen);
     registry
@@ -249,7 +249,7 @@ async fn spawn_silent_backend() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 /// A raw backend that counts the connections it answers.
-async fn spawn_counting_backend(
+pub(super) async fn spawn_counting_backend(
     response: &'static str,
 ) -> (
     SocketAddr,
@@ -277,7 +277,7 @@ async fn spawn_counting_backend(
 }
 
 /// Number of connections a counting backend answered.
-fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
+pub(super) fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
     counter.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -520,6 +520,59 @@ async fn staged_cluster_releases_on_every_exit() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::large_futures,
+    reason = "opens a staged stream and leaves its final output pending"
+)]
+async fn staged_cluster_releases_before_completion_output_is_drained() {
+    let (addr, backend) = spawn_raw_backend(OK).await;
+    let declared = cluster(&[addr], "max_connections: 1\n");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let streaming = pipeline(
+        "- filter: test_streaming_selector\n- filter: callout_completion_observer\n- filter: test_terminal_event",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
+    let opened = executor(Duration::from_secs(5))
+        .run(
+            &streaming,
+            &get(),
+            staged(&target),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let CalloutResponse::Streaming { mut body, .. } = opened else {
+        panic!("the chain selected streaming");
+    };
+    assert_eq!(target.active_requests(), 1, "the open upstream holds admission");
+    let mut upstream = Vec::new();
+    while upstream.len() < b"ok".len() {
+        let chunk = body.next_chunk().await.unwrap().expect("upstream payload must arrive");
+        upstream.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        upstream, b"ok",
+        "the backend payload arrives before local terminal output"
+    );
+    assert_eq!(
+        body.next_chunk().await.unwrap().unwrap(),
+        bytes::Bytes::from_static(b"data: [DONE]\n\n")
+    );
+    assert_eq!(target.active_requests(), 0, "local output holds no upstream admission");
+    assert!(
+        statuses.lock().unwrap().is_empty(),
+        "the caller has not finished draining"
+    );
+    assert_eq!(body.next_chunk().await.unwrap(), None);
+    assert_eq!(*statuses.lock().unwrap(), [200]);
+    backend.abort();
+}
+
+#[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn staged_cluster_streams() {
     let (addr, backend) =
@@ -637,7 +690,7 @@ async fn staged_cluster_sheds_a_callout_at_max_connections() {
 // -----------------------------------------------------------------------------
 
 /// `503` with an empty body.
-const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+pub(super) const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
 
 /// An address nothing listens on, refused immediately.
 async fn closed_addr() -> SocketAddr {
@@ -646,7 +699,7 @@ async fn closed_addr() -> SocketAddr {
 }
 
 /// Retry policy YAML retrying `conditions`, with optional extra lines.
-fn retry_policy(conditions: &str, extra: &str) -> String {
+pub(super) fn retry_policy(conditions: &str, extra: &str) -> String {
     format!("retry_policy:\n  max_retries: 2\n  retriable_conditions: [{conditions}]\n{extra}")
 }
 
@@ -886,7 +939,14 @@ async fn cluster_callout_records_passive_health_per_attempt() {
     let health = "health_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n";
     let declared = cluster(&[failing, live], &format!("{health}{}", retry_policy("status_5xx", "")));
     let target = ClusterRef::resolve(&declared).unwrap();
-    let pipeline = pipeline("[]", &callout_registry(), std::slice::from_ref(&declared));
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = callout_registry();
+    register_completion_observer(&mut registry, &statuses);
+    let pipeline = pipeline(
+        "- filter: callout_completion_observer",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
 
     let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), staged(&target))
         .await
@@ -895,6 +955,7 @@ async fn cluster_callout_records_passive_health_per_attempt() {
     live_backend.abort();
 
     assert_eq!(response.status, 200, "the retry succeeded");
+    assert_eq!(*statuses.lock().unwrap(), [200], "attempts share one completion");
     let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
     assert!(
         !state.endpoints()[0].is_healthy(),
@@ -1529,4 +1590,176 @@ fn http2_failures_keep_their_retry_class() {
             assert!(observed.failure, "{mode}: {exchange:?} is an endpoint failure");
         }
     }
+}
+
+/// Retried uploads retain pacing and charge every copy accepted by the transport.
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+async fn cluster_retry_paces_each_buffered_and_streaming_upload() {
+    use bytes::Bytes;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use crate::bandwidth::{Schedule, push_upload};
+
+    for streaming in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let backend = tokio::spawn(async move {
+            for response in [UNAVAILABLE, OK] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let mut body = [0; 100];
+                socket.read_exact(&mut body).await.unwrap();
+                assert_eq!(body, [b'x'; 100], "each attempt received the complete body");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let declared = cluster(&[address], &retry_policy("status_5xx", ""));
+        let target = ClusterRef::resolve(&declared).unwrap();
+        let yaml = if streaming {
+            "- filter: test_streaming_selector\n"
+        } else {
+            "[]"
+        };
+        let pipeline = pipeline(yaml, &callout_registry(), &[declared]);
+        let schedule = Schedule::new(1, 200);
+        let before_transform = Schedule::new(1, 400);
+        let mut extensions = staged(&target);
+        push_upload(&mut extensions, schedule.prepare(100));
+        push_upload(&mut extensions, before_transform.prepare(200));
+        let mut request = get();
+        request.body = Bytes::from(vec![b'x'; 100]);
+        request
+            .headers
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("100"));
+        let response = executor(Duration::from_secs(5))
+            .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        match response {
+            CalloutResponse::Buffered(response) => {
+                assert_eq!(response.status, 200);
+                assert_eq!(response.body, "ok");
+            },
+            CalloutResponse::Streaming { response, mut body } => {
+                assert_eq!(response.status, 200);
+                assert_eq!(drain(&mut body).await.unwrap(), b"ok");
+            },
+        }
+        backend.await.unwrap();
+        assert!(
+            before_transform.prepare(100).delay() > Duration::from_secs(90),
+            "retries preserve the pre-transform charge"
+        );
+        assert!(
+            schedule.prepare(1).delay() > Duration::from_millis(500),
+            "both attempts spent the shared burst"
+        );
+    }
+}
+
+/// Waiting for shared upload allowance must not eject a healthy endpoint.
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+async fn cluster_upload_admission_deadline_is_not_an_endpoint_failure() {
+    use bytes::Bytes;
+
+    use crate::bandwidth::{Schedule, push_upload};
+
+    let (address, backend) = spawn_stalling_backend(OK).await;
+    let declared = cluster(&[address], EJECT_ON_FIRST_FAILURE);
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let schedule = Schedule::new(1, 100);
+    let mut held_extensions = RequestExtensions::default();
+    push_upload(&mut held_extensions, schedule.prepare(100));
+    let mut blocker = crate::bandwidth::take_upload(&mut held_extensions).unwrap();
+    let (_, held) = blocker.acquire_prefix(100, None).await.unwrap();
+    let mut extensions = staged(&target);
+    push_upload(&mut extensions, schedule.prepare(1));
+    let mut request = get();
+    request.body = Bytes::from_static(b"x");
+    request
+        .headers
+        .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("1"));
+    let response = run_buffered(&executor(Duration::from_millis(100)), &pipeline, &request, extensions)
+        .await
+        .unwrap();
+    backend.abort();
+    drop(held);
+    assert_eq!(response.status, 504, "upload admission exceeded the step deadline");
+    let state = pipeline.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(
+        state.endpoints()[0].is_healthy(),
+        "local pacing cannot eject the endpoint"
+    );
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_does_not_reject_a_larger_unrelated_callout() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/other".parse().unwrap();
+    request.body = bytes::Bytes::from(vec![b'a'; 129]);
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(
+        response.status, 200,
+        "the excluded writer's 64-byte cap must not reject the callout"
+    );
+    assert_eq!(hits(&requests), 1, "the unrelated request actually reached the backend");
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_output_still_obeys_the_matching_limit() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let mut pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    Arc::get_mut(&mut pipeline)
+        .unwrap()
+        .apply_body_limits(Some(16), None, false)
+        .unwrap();
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/inspect".parse().unwrap();
+    request.body = bytes::Bytes::from_static(b"x");
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(response.status, 413, "the adapter's expanded output exceeds 16 bytes");
+    assert_eq!(hits(&requests), 0, "oversized adapted bytes must not reach the backend");
 }

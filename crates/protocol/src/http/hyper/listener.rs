@@ -164,6 +164,9 @@ pub(super) struct ConnectionFacts {
     /// The client's address.
     pub(super) peer: SocketAddr,
 
+    /// The local address the client connected to.
+    pub(super) local: Option<SocketAddr>,
+
     /// Whether the connection is TLS.
     pub(super) tls: bool,
 
@@ -300,6 +303,7 @@ impl AcceptLoop {
                 let connection = Connection {
                     acceptor: self.acceptor.clone(),
                     builder: Arc::clone(&self.builder),
+                    local: stream.local_addr().ok(),
                     peer,
                     shared: Arc::clone(&self.shared),
                     shutdown: shutdown.clone(),
@@ -373,6 +377,9 @@ struct Connection {
 
     /// The listener's connection builder.
     builder: Arc<auto::Builder<TokioExecutor>>,
+
+    /// The local address the client connected to.
+    local: Option<SocketAddr>,
 
     /// The client's address.
     peer: SocketAddr,
@@ -461,6 +468,7 @@ impl Connection {
     {
         let service = ProxyService {
             connection: Arc::new(ConnectionFacts {
+                local: self.local,
                 peer: self.peer,
                 tls,
                 peer_identity,
@@ -1032,6 +1040,7 @@ upgrade_policy:
             let connection = Connection {
                 acceptor,
                 builder,
+                local: stream.local_addr().ok(),
                 peer,
                 shared: Arc::new(shared),
                 shutdown,

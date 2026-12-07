@@ -13,7 +13,7 @@ use std::{
 use praxis_core::config::Config;
 use praxis_test_utils::{free_port, wait_for_tcp};
 
-use crate::throughput_utils::{BenchResult, assert_performance, report_results};
+use crate::throughput_utils::{BenchResult, assert_performance, exclusive_measurement, report_results};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -74,8 +74,8 @@ fn start_tcp_proxy(proxy_port: u16, backend_port: u16) -> String {
 
 /// Start a TCP echo server on a free port.
 fn start_tcp_echo_backend() -> u16 {
-    let port = free_port();
-    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || {
@@ -122,6 +122,7 @@ fn run_tcp_benchmark(
     concurrency: usize,
     warmup: usize,
 ) -> BenchResult {
+    let _measuring = exclusive_measurement();
     for _ in 0..warmup {
         tcp_echo_roundtrip(addr, message);
     }

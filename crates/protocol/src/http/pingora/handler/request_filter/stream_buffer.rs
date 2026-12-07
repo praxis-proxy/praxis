@@ -142,7 +142,7 @@ pub(super) async fn pre_read_body(
     ctx: &mut PingoraRequestCtx,
     request: &Request,
 ) -> Result<PreReadMutations, PreReadError> {
-    let Some(mut pass) = PreReadPass::new(pipeline) else {
+    let Some(mut pass) = PreReadPass::new(pipeline, ctx.request_body_mode) else {
         return Ok(PreReadMutations { mutations: Vec::new() });
     };
 
@@ -193,13 +193,16 @@ pub(in crate::http) struct PreReadPass {
 
     /// Whether a filter released the buffer during pre-read.
     released: bool,
+
+    /// Whether the end-of-stream hook replaced the immutable body storage.
+    body_rewritten: bool,
 }
 
 impl PreReadPass {
     /// Start a pre-read when the pipeline buffers request bodies in
     /// `StreamBuffer` mode; `None` otherwise.
-    pub(in crate::http) fn new(pipeline: &FilterPipeline) -> Option<Self> {
-        let BodyMode::StreamBuffer { max_bytes } = pipeline.body_capabilities().request_body_mode else {
+    pub(in crate::http) fn new(pipeline: &FilterPipeline, mode: BodyMode) -> Option<Self> {
+        let BodyMode::StreamBuffer { max_bytes } = mode else {
             return None;
         };
         let max_bytes = max_bytes
@@ -212,6 +215,7 @@ impl PreReadPass {
             mutation_log: Vec::new(),
             original_body_bytes: 0,
             released: false,
+            body_rewritten: false,
         })
     }
 
@@ -266,6 +270,9 @@ impl PreReadPass {
             self.original_body_bytes.saturating_sub(downstream_chunk_len)
         };
 
+        // Retain immutable identity during EOS hooks; Bytes clones share storage.
+        // This distinguishes real rewrites from skipped/no-op writers without a payload scan.
+        let original = if end_of_stream { body.clone() } else { None };
         let mut filter_ctx = ctx.build_filter_context(pipeline, request, None);
         // Seed the read-only prior log so this pass's condition evaluation
         // sees headers earlier passes promoted from the body.
@@ -331,6 +338,7 @@ impl PreReadPass {
         }
 
         if end_of_stream {
+            self.body_rewritten = super::body_handling::body_storage_changed(original.as_ref(), body.as_ref());
             self.eos_body = body;
         }
         Ok(end_of_stream)
@@ -338,7 +346,7 @@ impl PreReadPass {
 
     /// Store the pre-read body on `ctx` for forwarding and retry replay,
     /// and return the trusted header mutations the passes emitted.
-    pub(in crate::http) fn finish(self, pipeline: &FilterPipeline, ctx: &mut PingoraRequestCtx) -> PreReadMutations {
+    pub(in crate::http) fn finish(self, _pipeline: &FilterPipeline, ctx: &mut PingoraRequestCtx) -> PreReadMutations {
         tracing::debug!("storing pre-read body for forwarding by request_body_filter");
         let forwarded = self.eos_body.unwrap_or_else(|| self.buffer.freeze());
 
@@ -347,7 +355,7 @@ impl PreReadPass {
         // size here ensures a large original body still prevents retries even
         // when a ReadWrite filter shrinks the forwarded payload.
         ctx.request_body_bytes = self.original_body_bytes;
-        let writer_ran = pipeline.body_capabilities().any_request_body_writer;
+        let writer_ran = self.body_rewritten;
         let forwarded_len = forwarded.len();
         if writer_ran {
             ctx.mutated_request_body_len = Some(forwarded_len);
@@ -396,6 +404,90 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn excluded_writer_does_not_retain_a_mutated_body_when_a_reader_buffers() {
+        use std::sync::Arc;
+
+        use praxis_filter::{BodyAccess, BodyRequirement, FilterFactory, FilterRegistry, HttpFilter};
+        struct Buffer(bool);
+        #[async_trait::async_trait]
+        impl HttpFilter for Buffer {
+            fn name(&self) -> &'static str {
+                "buffer_probe"
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+
+            fn request_body_access(&self) -> BodyAccess {
+                if self.0 {
+                    BodyAccess::ReadWrite(BodyRequirement::Required)
+                } else {
+                    BodyAccess::ReadOnly(BodyRequirement::Required)
+                }
+            }
+
+            fn request_body_mode(&self) -> BodyMode {
+                BodyMode::StreamBuffer { max_bytes: Some(128) }
+            }
+
+            async fn on_request_body(
+                &self,
+                _: &mut HttpFilterContext<'_>,
+                body: &mut Option<bytes::Bytes>,
+                end_of_stream: bool,
+            ) -> Result<FilterAction, FilterError> {
+                if self.0 && end_of_stream {
+                    *body = Some(bytes::Bytes::from_static(b"rewritten"));
+                }
+                Ok(FilterAction::Continue)
+            }
+        }
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register("reader", FilterFactory::Http(Arc::new(|_| Ok(Box::new(Buffer(false))))))
+            .unwrap();
+        registry
+            .register("writer", FilterFactory::Http(Arc::new(|_| Ok(Box::new(Buffer(true))))))
+            .unwrap();
+        let mut entries: Vec<praxis_filter::FilterEntry> =
+            serde_yaml::from_str("- filter: reader\n- filter: writer\n  conditions:\n    - when: {path: /inspect}")
+                .unwrap();
+        let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+        for (path, rewritten) in [("/other", false), ("/inspect", true)] {
+            let mut request = post_request();
+            request.uri = path.parse().unwrap();
+            let mut ctx = PingoraRequestCtx {
+                request_body_mode: pipeline.request_body_mode_for(&request),
+                ..PingoraRequestCtx::default()
+            };
+            let mut pass = PreReadPass::new(&pipeline, ctx.request_body_mode).unwrap();
+            assert!(matches!(
+                pass.feed(
+                    &pipeline,
+                    &mut ctx,
+                    &request,
+                    Some(bytes::Bytes::from_static(b"original"))
+                )
+                .await,
+                Ok(false)
+            ));
+            assert!(matches!(pass.feed(&pipeline, &mut ctx, &request, None).await, Ok(true)));
+            let _mutations = pass.finish(&pipeline, &mut ctx);
+            assert_eq!(ctx.retained_pre_read_body.is_some(), rewritten);
+            assert_eq!(ctx.mutated_request_body_len, rewritten.then_some(9));
+            let forwarded = ctx.pre_read_body.as_ref().unwrap().front().unwrap();
+            assert_eq!(
+                forwarded.as_ref(),
+                if rewritten {
+                    b"rewritten".as_slice()
+                } else {
+                    b"original".as_slice()
+                }
+            );
+        }
+    }
     #[test]
     fn trace_redacts_authorization_header() {
         assert!(
@@ -522,7 +614,8 @@ mod tests {
     async fn pre_read_overflow_returns_json_413_and_accounts_for_rejected_chunk()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let pipeline = limited_pipeline()?;
-        let mut pass = PreReadPass::new(&pipeline).ok_or("expected StreamBuffer pre-read")?;
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode)
+            .ok_or("expected StreamBuffer pre-read")?;
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
 
@@ -581,7 +674,7 @@ mod tests {
                     serde_yaml::from_str("- filter: release_test\n- filter: rewrite_test\n").unwrap();
                 let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
                 pipeline.apply_body_limits(Some(8), None, false).unwrap();
-                let mut pass = PreReadPass::new(&pipeline).unwrap();
+                let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode).unwrap();
                 let mut ctx = PingoraRequestCtx::default();
                 let request = post_request();
                 let bytes: Vec<_> = (0..size).map(|index| b'a' + u8::try_from(index).unwrap()).collect();
@@ -624,7 +717,7 @@ mod tests {
                 );
                 let mutations = pass.finish(&pipeline, &mut ctx);
                 assert_eq!(mutations.mutations.len(), 1);
-                assert_eq!(ctx.mutated_request_body_len, Some(size));
+                assert_eq!(ctx.mutated_request_body_len, (size != 0).then_some(size));
                 let mut forwarded = Some(bytes::Bytes::from_static(b"stale"));
                 assert!(
                     super::super::super::request_body_filter::run_request_body(
@@ -735,7 +828,7 @@ mod tests {
             .unwrap();
         let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str("- filter: pending_test").unwrap();
         let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
-        let mut pass = PreReadPass::new(&pipeline).unwrap();
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode).unwrap();
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
         let owner: Arc<[u8]> = vec![b'x'; 4].into();
@@ -824,7 +917,7 @@ mod tests {
             2,
             "test and installed filter own the backing"
         );
-        let mut pass = PreReadPass::new(&pipeline).unwrap();
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode).unwrap();
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
         assert!(matches!(
@@ -887,7 +980,8 @@ mod tests {
     async fn pre_read_overflow_logs_warning_with_limit_and_attempted_size()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let pipeline = limited_pipeline()?;
-        let mut pass = PreReadPass::new(&pipeline).ok_or("expected StreamBuffer pre-read")?;
+        let mut pass = PreReadPass::new(&pipeline, pipeline.body_capabilities().request_body_mode)
+            .ok_or("expected StreamBuffer pre-read")?;
         let mut ctx = PingoraRequestCtx::default();
         let request = post_request();
         let output = tempfile::NamedTempFile::new()?;

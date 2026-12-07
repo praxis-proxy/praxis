@@ -112,7 +112,12 @@ pub struct FilterPipeline {
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
 
-    /// Pre-computed body processing capabilities for this pipeline.
+    /// Pre-computed, conservative body capabilities for the entire pipeline.
+    ///
+    /// This inventory includes conditionally inactive filters. Protocol adapters
+    /// must use [`Self::request_body_mode_for`] before reading a request body.
+    /// Using this static request mode preserves legacy buffering and limits,
+    /// including on requests whose method/path conditions exclude body readers.
     body_capabilities: BodyCapabilities,
 
     /// Whether any top-level or branch HTTP filter requests terminal observation.
@@ -189,6 +194,9 @@ pub struct FilterPipeline {
     /// Indices into `filters` of filters declaring request-body access.
     request_body_filter_indices: Vec<usize>,
 
+    /// Conditional request-body participants in every lifecycle phase.
+    conditional_request_body_indices: Vec<usize>,
+
     /// Indices into `filters` of filters declaring response-body access.
     response_body_filter_indices: Vec<usize>,
 
@@ -215,22 +223,56 @@ pub struct FilterPipeline {
 
 /// Final response-hook decisions for request-completion observers.
 #[derive(Default)]
-struct CompletionResponseHooks(Vec<Option<bool>>);
+pub(crate) struct CompletionResponseHooks {
+    /// Final response eligibility by invocation ID.
+    decisions: Vec<Option<bool>>,
+    /// Invocation IDs whose request hook started in an outbound callout.
+    started: Vec<bool>,
+    /// A callout can end while its request hook is still in flight.
+    track_started: bool,
+}
 
 impl CompletionResponseHooks {
+    /// Begin isolated tracking for a callout that has completion observers.
+    pub(crate) fn callout() -> Self {
+        Self {
+            track_started: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the request phase should record an observer before awaiting it.
+    fn tracks_started(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions.get::<Self>().is_some_and(|hooks| hooks.track_started)
+    }
+
+    /// Record entry independently of response hook eligibility.
+    fn record_started(ctx: &mut crate::HttpFilterContext<'_>, filter_id: usize) {
+        if let Some(hooks) = ctx.extensions.get_mut::<Self>().filter(|hooks| hooks.track_started) {
+            branch::record_executed_branch_filter(&mut hooks.started, filter_id);
+        }
+    }
+
+    /// Whether a callout entered this invocation.
+    fn started(ctx: &crate::HttpFilterContext<'_>, filter_id: usize) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .is_some_and(|hooks| branch::branch_filter_executed(&hooks.started, filter_id))
+    }
+
     /// Record whether one final response hook was eligible.
     fn mark(&mut self, filter_id: usize, eligible: bool) {
-        if self.0.len() <= filter_id {
-            self.0.resize(filter_id.saturating_add(1), None);
+        if self.decisions.len() <= filter_id {
+            self.decisions.resize(filter_id.saturating_add(1), None);
         }
-        if let Some(decision) = self.0.get_mut(filter_id) {
+        if let Some(decision) = self.decisions.get_mut(filter_id) {
             *decision = Some(eligible);
         }
     }
 
     /// The final response decision, or none if no final hook reached it.
     fn decision(&self, filter_id: usize) -> Option<bool> {
-        self.0.get(filter_id).copied().flatten()
+        self.decisions.get(filter_id).copied().flatten()
     }
 }
 
@@ -407,7 +449,10 @@ impl FilterPipeline {
         self.request_body_ceiling
     }
 
-    /// Effective request-body byte limit for the selected-upstream phase.
+    /// Conservative build-time byte limit for the selected-upstream phase.
+    ///
+    /// Runtime adapters select this request's mode with [`Self::request_body_mode_for`]
+    /// and apply its limit; this getter preserves the static inventory contract.
     ///
     /// The adapted output is checked against the merged `StreamBuffer` limit
     /// clamped to the listener ceiling — the same bound that governed the
@@ -428,7 +473,12 @@ impl FilterPipeline {
     /// ```
     #[must_use]
     pub fn selected_upstream_request_body_limit(&self) -> usize {
-        let mode_limit = match self.body_capabilities().request_body_mode {
+        self.request_body_limit(self.body_capabilities().request_body_mode)
+    }
+
+    /// Buffered output limit derived from this request's selected delivery mode.
+    pub(crate) fn request_body_limit(&self, mode: BodyMode) -> usize {
+        let mode_limit = match mode {
             BodyMode::StreamBuffer { max_bytes } => max_bytes.unwrap_or(self.buffer_cap),
             // Defensive default: selected-upstream participation always merges the
             // request-body mode to StreamBuffer (see `selected_upstream_body_mode`
@@ -455,9 +505,39 @@ impl FilterPipeline {
         self.response_body_ceiling
     }
 
-    /// Pre-computed body processing capabilities for this pipeline.
+    /// Conservative build-time inventory, including conditionally inactive filters.
+    ///
+    /// HTTP adapters must use [`Self::request_body_mode_for`] before reading a
+    /// request body. Response capabilities and static introspection use this inventory.
     pub fn body_capabilities(&self) -> &BodyCapabilities {
         &self.body_capabilities
+    }
+
+    /// Request delivery mode after excluding inapplicable request-body filters.
+    ///
+    /// Call before reading the body. Other filters, post-routing body phases,
+    /// listener transfer ceilings, and the buffering cap remain authoritative.
+    /// Static capabilities remain the conservative build-time inventory.
+    #[must_use]
+    pub fn request_body_mode_for(&self, request: &crate::Request) -> BodyMode {
+        if self.conditional_request_body_indices.iter().all(|idx| {
+            self.filters
+                .get(*idx)
+                .is_none_or(|pf| crate::condition::may_execute_before_body(&pf.conditions, request))
+        }) {
+            return self.body_capabilities.request_body_mode;
+        }
+        let caps = body::request_body_capabilities_for(&self.filters, request);
+        let mode = caps.request_body_mode;
+        let mode = self
+            .request_body_ceiling
+            .map_or(mode, |ceiling| clamp_body_mode(mode, ceiling, caps.needs_request_body));
+        match mode {
+            BodyMode::StreamBuffer { max_bytes } => BodyMode::StreamBuffer {
+                max_bytes: Some(max_bytes.unwrap_or(self.buffer_cap).min(self.buffer_cap)),
+            },
+            BodyMode::Stream | BodyMode::SizeLimit { .. } => mode,
+        }
     }
 
     /// Reset request-body completion flags before replaying an upstream attempt.
@@ -653,9 +733,9 @@ impl FilterPipeline {
             if !eligible {
                 continue;
             }
-            let previous_filter_id = ctx.current_filter_id.replace(entry.filter_id);
-            let claimed = entry.filter.emit_deferred_record(ctx, status);
-            ctx.current_filter_id = previous_filter_id;
+            let invocation = entry.enter(ctx);
+            let claimed = entry.filter.emit_deferred_record(&invocation, status);
+            drop(invocation);
             return claimed;
         }
         false
@@ -685,12 +765,16 @@ impl FilterPipeline {
             return;
         }
         for (index, entry) in self.filters.iter().enumerate() {
-            if ctx.executed_filter_indices.get(index) == Some(&true) {
+            if ctx.executed_filter_indices.get(index) == Some(&true)
+                || CompletionResponseHooks::started(ctx, entry.filter_id)
+            {
                 emit_completion_entry(entry, ctx, status);
             }
             for branch in &entry.branches {
                 for_each_pipeline_filter(&branch.filters, &mut |child| {
-                    if branch::branch_filter_executed(&ctx.executed_branch_filters, child.filter_id) {
+                    if branch::branch_filter_executed(&ctx.executed_branch_filters, child.filter_id)
+                        || CompletionResponseHooks::started(ctx, child.filter_id)
+                    {
                         emit_completion_entry(child, ctx, status);
                     }
                 });
@@ -870,6 +954,10 @@ impl FilterPipeline {
         for_each_pipeline_filter(&self.filters, &mut |pf| {
             if let AnyFilter::Http(f) = &pf.filter {
                 files.extend(f.referenced_files());
+                #[cfg(feature = "chain-binding")]
+                if let Some(binding) = &pf.outbound_http {
+                    files.extend(binding.pipeline.referenced_files());
+                }
             }
         });
         files
@@ -905,10 +993,34 @@ impl FilterPipeline {
     /// [`InsecureOptions`]: praxis_core::config::InsecureOptions
     pub fn apply_insecure_options(&self, options: &InsecureOptions) {
         for_each_pipeline_filter(&self.filters, &mut |pf| {
+            #[cfg(feature = "chain-binding")]
+            if let Some(binding) = &pf.outbound_http {
+                binding.pipeline.apply_insecure_options(options);
+            }
             if let AnyFilter::Http(f) = &pf.filter {
                 f.apply_insecure_options(options);
             }
         });
+    }
+
+    /// Check the bound chain against its caller's static transport contract.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn validate_outbound_http(
+        &self,
+        requirements: crate::OutboundHttpRequirements,
+    ) -> Result<(), FilterError> {
+        if requirements.requires_streaming
+            && matches!(
+                self.body_capabilities().response_body_mode,
+                BodyMode::StreamBuffer { .. }
+            )
+        {
+            return Err("outbound_chain requires response buffering but its caller requires streaming".into());
+        }
+        if !requirements.caller_stages_destination && !outbound_can_answer_or_select(&self.filters) {
+            return Err("outbound_chain must select a destination or answer locally".into());
+        }
+        Ok(())
     }
 
     /// Apply a mutation to every pipeline directly embedded by a filter,
@@ -1020,9 +1132,9 @@ fn finish_access_logs(entries: &[PipelineFilter], ctx: &mut crate::HttpFilterCon
         if let AnyFilter::Http(filter) = &entry.filter
             && filter.name() == "access_log"
         {
-            let previous = ctx.current_filter_id.replace(entry.filter_id);
-            filter.finish_bodyless_access_record(ctx, status);
-            ctx.current_filter_id = previous;
+            let mut invocation = entry.enter(ctx);
+            filter.finish_bodyless_access_record(&mut invocation, status);
+            drop(invocation);
         }
     }
 }
@@ -1072,9 +1184,10 @@ fn emit_completion_entry(entry: &PipelineFilter, ctx: &mut crate::HttpFilterCont
             return;
         }
     }
-    let previous_filter_id = ctx.current_filter_id.replace(entry.filter_id);
-    entry.filter.on_request_complete(ctx, status);
-    ctx.current_filter_id = previous_filter_id;
+    let mut invocation = entry.enter(ctx);
+    let _activity = crate::metrics::FilterActivity::new(entry.filter.name());
+    entry.filter.on_request_complete(&mut invocation, status);
+    drop(invocation);
 }
 
 /// Collect every filter's cluster application-metadata declarations,
@@ -1107,6 +1220,20 @@ fn apply_filter_buffer_cap(filters: &mut [PipelineFilter], cap: usize) {
     }
 }
 
+/// Determine whether any reachable entry may select an endpoint or answer.
+#[cfg(feature = "chain-binding")]
+fn outbound_can_answer_or_select(filters: &[PipelineFilter]) -> bool {
+    filters.iter().any(|filter| {
+        filter.filter.selects_upstream_endpoint()
+            || filter::ANSWERING_FILTERS.contains(&filter.filter.name())
+            || matches!(&filter.filter, AnyFilter::Http(http) if http.answers_outbound_requests())
+            || filter
+                .branches
+                .iter()
+                .any(|branch| outbound_can_answer_or_select(&branch.filters))
+    })
+}
+
 /// Invoke each filter's [`visit_nested_pipelines`], descending recursively into
 /// branch sub-chains so pipelines embedded by branch-contained filters (for
 /// example an outbound chain bound by a callout placed inside a branch) receive
@@ -1115,6 +1242,14 @@ fn apply_filter_buffer_cap(filters: &mut [PipelineFilter], cap: usize) {
 /// [`visit_nested_pipelines`]: crate::HttpFilter::visit_nested_pipelines
 fn visit_branch_nested_pipelines(filters: &mut [PipelineFilter], visitor: &mut dyn FnMut(&mut FilterPipeline)) {
     for pf in filters {
+        #[cfg(feature = "chain-binding")]
+        if let Some(pipeline) = pf
+            .outbound_http
+            .as_mut()
+            .and_then(|binding| Arc::get_mut(&mut binding.pipeline))
+        {
+            visitor(pipeline);
+        }
         if let AnyFilter::Http(filter) = &mut pf.filter {
             filter.visit_nested_pipelines(visitor);
         }

@@ -39,6 +39,7 @@ mod endpoint_selector;
 mod errors_total;
 #[cfg(target_os = "linux")]
 mod file_descriptor_limits;
+mod filter_resource_metrics;
 #[cfg(feature = "forward-proxy")]
 mod forward_proxy;
 mod grpc_access_log;
@@ -105,9 +106,13 @@ mod policy_api_key;
 #[cfg(feature = "policy-builtins")]
 mod policy_assertions;
 #[cfg(feature = "policy-builtins")]
+mod policy_basic;
+#[cfg(feature = "policy-builtins")]
 mod policy_context;
 #[cfg(feature = "policy-builtins")]
 mod policy_dpop;
+#[cfg(feature = "policy-builtins")]
+mod policy_file_secret;
 #[cfg(feature = "policy-builtins")]
 mod policy_http;
 #[cfg(feature = "policy-builtins")]
@@ -126,6 +131,8 @@ mod policy_query_credential;
 mod policy_rate_limit;
 #[cfg(feature = "policy-builtins")]
 mod policy_request_context;
+#[cfg(feature = "policy-builtins")]
+mod policy_secret_refresh;
 mod priority_lb;
 mod process_logging;
 mod protocol_examples;

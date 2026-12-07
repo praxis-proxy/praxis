@@ -337,7 +337,31 @@ impl BoundUpstream {
 ///
 /// [`TypeId`]: std::any::TypeId
 #[derive(Default)]
-pub struct RequestExtensions(HashMap<std::any::TypeId, Box<dyn Any + Send + Sync>>);
+pub struct RequestExtensions {
+    /// Filter-projected values shared across phases.
+    values: HashMap<std::any::TypeId, Box<dyn Any + Send + Sync>>,
+    /// Framework-owned invocation state, kept separate from the filter type map.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) outbound: OutboundScope,
+}
+
+/// Scope visible only while a filter is executing.
+#[cfg(feature = "chain-binding")]
+#[derive(Default)]
+pub(crate) struct OutboundScope {
+    /// Outbound chain bound to the current filter instance.
+    pub(crate) binding: Option<crate::outbound_http::BoundOutboundHttp>,
+    /// Callout nesting depth of the current exchange.
+    pub(crate) depth: u8,
+}
+
+#[cfg(feature = "chain-binding")]
+impl OutboundScope {
+    /// Install the child depth and suspend the caller's active binding.
+    pub(crate) fn enter(&mut self, depth: u8) -> Self {
+        std::mem::replace(self, Self { binding: None, depth })
+    }
+}
 
 impl RequestExtensions {
     /// Create an empty extension container.
@@ -347,19 +371,19 @@ impl RequestExtensions {
 
     /// Insert a typed value, replacing any previous value of the same type.
     pub fn insert<T: Send + Sync + 'static>(&mut self, val: T) {
-        self.0.insert(std::any::TypeId::of::<T>(), Box::new(val));
+        self.values.insert(std::any::TypeId::of::<T>(), Box::new(val));
     }
 
     /// Get a shared reference to a stored value by type.
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.0
+        self.values
             .get(&std::any::TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast_ref())
     }
 
     /// Get an exclusive reference to a stored value by type.
     pub fn get_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
-        self.0
+        self.values
             .get_mut(&std::any::TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast_mut())
     }
@@ -373,7 +397,7 @@ impl RequestExtensions {
     /// the correct type.
     pub fn get_or_insert_with<T: Send + Sync + 'static>(&mut self, f: impl FnOnce() -> T) -> &mut T {
         #[expect(clippy::expect_used, reason = "downcast cannot fail after typed insert")]
-        self.0
+        self.values
             .entry(std::any::TypeId::of::<T>())
             .or_insert_with(|| Box::new(f()))
             .downcast_mut()
@@ -382,7 +406,7 @@ impl RequestExtensions {
 
     /// Remove a stored value by type, returning it if present.
     pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<T> {
-        self.0
+        self.values
             .remove(&std::any::TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast().ok())
             .map(|boxed| *boxed)

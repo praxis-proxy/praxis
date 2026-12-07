@@ -354,6 +354,49 @@ listeners:
       - routing
 ```
 
+### Outbound Chains
+
+With the `chain-binding` feature, a filter that makes its own HTTP calls
+accepts `outbound_chain`. Its requests then run through that chain before they
+leave the proxy. The value is either the name of a top-level chain or an
+inline chain, and each filter instance binds its own chain. The built-in filter
+that accepts it is `cloud_events`. Any other filter rejects the key at load.
+
+```yaml
+filter_chains:
+  - name: event-delivery
+    filters:
+      - filter: headers
+        request_set:
+          - name: X-Delivery-Source
+            value: praxis
+
+  - name: main
+    filters:
+      - filter: cloud_events
+        on: request_complete
+        destination: http://127.0.0.1:3001/events
+        source: urn:praxis:gateway
+        type: gateway.request.completed
+        outbound_chain: event-delivery
+```
+
+The configuration fails to load when the chain:
+
+- names a chain that does not exist,
+- references itself, directly or through other chains,
+- nests outbound chains more than 10 levels deep, or
+- can neither select an upstream nor answer locally, while the filter leaves
+  the destination to the chain.
+
+A destination the filter sets, such as the `cloud_events` `destination`,
+stays fixed. A callout whose chain selects no upstream at request time fails.
+Chains bound to a filter that streams its responses can't buffer response
+bodies. Request-body buffering still works.
+
+Files referenced by a bound chain are watched for reloads. A path that a
+later reload adds is watched only after a restart.
+
 ### Protocol Compatibility
 
 HTTP filters (e.g. `router`, `load_balancer`) only work on HTTP listeners.

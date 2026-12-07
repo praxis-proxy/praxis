@@ -17,9 +17,8 @@ name: FIPS
 # scanned, handed over as an artifact and checked by id, is attested, the
 # whole test suite runs as the FIPS build inside the UBI 9 toolchain image on
 # that host, and the image is run under PRAXIS_REQUIRE_FIPS=1 and probed from
-# outside. A self-hosted runner must never run a fork's code, so on pull
-# requests it runs only for same-repository branches; it also runs on every
-# push to main, nightly, and on dispatch.
+# outside. The host job runs weekly, on release tags, on dispatch, and
+# when an eligible same-repository PR receives the run-fips-host label.
 #
 # The hosted gate is the cargo-fips-check action
 # (https://github.com/praxis-proxy/cargo-fips-check), which other Rust
@@ -32,15 +31,20 @@ name: FIPS
 on:
   push:
     branches: [main]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   schedule:
-    # Nightly runtime proof; clear of the other nightly schedules.
-    - cron: "41 3 * * *"
+    # Weekly runtime proof on the default branch, Monday at 03:41 UTC.
+    - cron: "41 3 * * 1"
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Main pushes can replace pending runs in their group. Give the weekly run its own.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'labeled' && format('-label-{0}', github.event.label.name) || '' }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions: {}
@@ -51,6 +55,14 @@ jobs:
   # ----------------------------------------------------------------------------
 
   ubi-image:
+    # Keep label-triggered runs separate from the required image check.
+    name: ${{ github.event.action == 'labeled' && 'ubi-image (FIPS host request)' || 'ubi-image' }}
+    if: >-
+      !github.event.deleted
+      && (github.event.action != 'labeled'
+          || (github.event.label.name == 'run-fips-host'
+              && github.repository_owner == 'praxis-proxy'
+              && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -123,12 +135,17 @@ jobs:
 
   fips-host:
     needs: ubi-image
-    # Never a fork's code on the self-hosted runner: pull requests only from
-    # this repository's own branches.
+    # Only the owning org has the runner. Never run fork PR code on it.
     if: >-
       needs.ubi-image.result == 'success'
-      && (github.event_name != 'pull_request'
-          || github.event.pull_request.head.repo.full_name == github.repository)
+      && github.repository_owner == 'praxis-proxy'
+      && (github.event_name == 'schedule'
+          || github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'push' && github.ref_type == 'tag')
+          || (github.event_name == 'pull_request'
+              && github.event.action == 'labeled'
+              && github.event.label.name == 'run-fips-host'
+              && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: [self-hosted, fips, rhel]
     # One runner: queue behind any other run rather than share it.
     concurrency:
@@ -232,3 +249,40 @@ jobs:
       - name: Remove the loaded image
         if: always()
         run: podman rmi --force "localhost/praxis:$(make -s fips-version)-fips" || true
+
+  report-weekly-failure:
+    needs: [ubi-image, fips-host]
+    if: >-
+      always()
+      && github.event_name == 'schedule'
+      && github.repository == 'praxis-proxy/praxis'
+      && (needs.ubi-image.result != 'success' || needs.fips-host.result != 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the weekly FIPS failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTIFY_USER: ${{ vars.FIPS_FAILURE_NOTIFY_USER }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          IMAGE_RESULT: ${{ needs.ubi-image.result }}
+          HOST_RESULT: ${{ needs.fips-host.result }}
+        run: |
+          set -o pipefail
+          title='ci(fips): weekly FIPS verification failed'
+          body="The [weekly FIPS run]($RUN_URL) did not pass. Image check: $IMAGE_RESULT. Host check: $HOST_RESULT."
+          if [[ -n "$NOTIFY_USER" ]]; then
+            body="@$NOTIFY_USER $body"
+          fi
+          issue=$(gh issue list --state open --label area/fips --limit 100 --json number,title |
+            jq -r --arg title "$title" '[.[] | select(.title == $title)][0].number // empty')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --label area/fips --body "$body
+
+          Close this issue after a scheduled run succeeds."
+          fi

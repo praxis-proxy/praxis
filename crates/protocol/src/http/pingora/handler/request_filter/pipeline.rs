@@ -14,10 +14,8 @@ use bytes::Bytes;
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
 #[cfg(feature = "pingora")]
-use praxis_core::connectivity::normalize_mapped_ipv4;
-#[cfg(feature = "pingora")]
-use praxis_filter::{BodyMode, Rejection};
-use praxis_filter::{FilterAction, FilterError, FilterPipeline, Request, TrustedHeaderMutation};
+use praxis_filter::Rejection;
+use praxis_filter::{BodyMode, FilterAction, FilterError, FilterPipeline, Request, TrustedHeaderMutation};
 #[cfg(feature = "pingora")]
 use tracing::{Instrument as _, error, warn};
 
@@ -26,13 +24,15 @@ use super::{
     super::super::convert::{request_header_from_session, send_rejection_for},
     error_handling::handle_pre_read_io_error,
     header_mutations::{apply_pre_read_mutations, apply_request_mutations_to_session},
-    request_utils::{create_request_span, record_exported_trace_id, snapshot_for_early_exit},
+    request_utils::{create_request_span, record_exported_trace_id, record_session_addrs, snapshot_for_early_exit},
     stream_buffer::PreReadError,
     terminal_responses::{run_streaming_terminal_response, run_terminal_response},
 };
 use super::{
     super::{super::context::PingoraRequestCtx, body_util::clamp_body_mode_to_ceiling},
-    body_handling::{selected_upstream_body_limit, store_adapted_request_body, store_canonical_request_body},
+    body_handling::{
+        body_storage_changed, selected_upstream_body_limit, store_adapted_request_body, store_canonical_request_body,
+    },
     header_mutations::apply_pending_header_mutations,
     request_utils::templated_route,
 };
@@ -126,11 +126,10 @@ pub(in crate::http) async fn execute(
     if admit_websocket_upgrade(pipeline, session, &request, ctx).await? {
         return Ok(true);
     }
-    ctx.client_addr = session
-        .client_addr()
-        .and_then(|a| a.as_inet())
-        .map(std::net::SocketAddr::ip)
-        .map(normalize_mapped_ipv4);
+    #[cfg(feature = "managed-websocket")]
+    let managed_offer = (ctx.admitted_websocket.is_some() && pipeline.managed_websocket_claimants().next().is_some())
+        .then(|| crate::http::pingora::local_upgrade::PreparedLocalWebSocket::prepare(session));
+    record_session_addrs(session, ctx);
     let ssl_digest = session.digest().and_then(|d| d.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
     ctx.peer_identity = ssl_digest
@@ -151,7 +150,7 @@ pub(in crate::http) async fn execute(
     record_exported_trace_id(&ctx.request_span, &mut ctx.extensions);
 
     let caps = pipeline.body_capabilities();
-    ctx.request_body_mode = caps.request_body_mode;
+    ctx.request_body_mode = pipeline.request_body_mode_for(&request);
     ctx.response_body_mode = caps.response_body_mode;
 
     let span = ctx.request_span.clone();
@@ -162,7 +161,7 @@ pub(in crate::http) async fn execute(
         return Ok(true);
     }
 
-    if matches!(caps.request_body_mode, BodyMode::StreamBuffer { .. }) {
+    if matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. }) {
         tracing::debug!("pre-reading request body for StreamBuffer inspection");
         let span = ctx.request_span.clone();
         match super::stream_buffer::pre_read_body(pipeline, session, ctx, &request)
@@ -240,6 +239,10 @@ pub(in crate::http) async fn execute(
             }
             if reject_mutated_websocket(session, ctx).await {
                 return Ok(true);
+            }
+            #[cfg(feature = "managed-websocket")]
+            if let Some(offer) = managed_offer {
+                return super::managed_websocket::dispatch(pipeline, session, ctx, offer).await;
             }
             Ok(false)
         },
@@ -407,7 +410,7 @@ pub(in crate::http) async fn run_pipeline(
         canonical_body,
         adapted_body,
     ) = {
-        let selected_upstream_participates = pipeline.body_capabilities().needs_selected_upstream_request_body;
+        let selected_upstream_participates = matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. });
         // Canonical pre-read body for the selected-upstream phase. Read before
         // building the filter context, which borrows nothing from `ctx`.
         let pre_read_body = if selected_upstream_participates {
@@ -454,6 +457,9 @@ pub(in crate::http) async fn run_pipeline(
         // filter's `Release`/`BodyDone` into `Continue` (run_request_filter,
         // crates/filter/src/pipeline/http_utils.rs), so only `Continue` is
         // reachable here; the full set keeps the three gates in lockstep.
+        // Retain an immutable handle so a replaced body is distinguished from
+        // skipped/read-only/no-op selected filters without copying payload bytes.
+        let original_body = working_body.clone();
         let mut adapted_body: Option<AdaptedRequestBody> = None;
         if selected_upstream_participates
             && matches!(
@@ -469,22 +475,23 @@ pub(in crate::http) async fn run_pipeline(
                 Ok(FilterAction::Reject(rejection)) => {
                     action = Ok(FilterAction::Reject(rejection));
                 },
-                Ok(_) => {
-                    if pipeline.body_capabilities().any_selected_upstream_request_body_writer {
-                        let adapted_len = working_body.as_ref().map_or(0, Bytes::len);
-                        let limit = selected_upstream_body_limit(pipeline);
-                        if adapted_len > limit {
-                            action = Ok(FilterAction::Reject(body_limit_rejection(
-                                limit,
-                                u64::try_from(adapted_len).unwrap_or(u64::MAX),
-                                BodyLimitPhase::SelectedUpstream,
-                                &ctx.extensions,
-                            )));
-                        } else {
-                            adapted_body = Some(AdaptedRequestBody(working_body));
-                        }
+                // Pre-read enrichment is not selected-upstream output. Validate
+                // this phase's limit only when it replaced the immutable body.
+                Ok(_) if body_storage_changed(original_body.as_ref(), working_body.as_ref()) => {
+                    let adapted_len = working_body.as_ref().map_or(0, Bytes::len);
+                    let limit = selected_upstream_body_limit(pipeline, baseline_request_body_mode);
+                    if adapted_len > limit {
+                        action = Ok(FilterAction::Reject(body_limit_rejection(
+                            limit,
+                            u64::try_from(adapted_len).unwrap_or(u64::MAX),
+                            BodyLimitPhase::SelectedUpstream,
+                            &ctx.extensions,
+                        )));
+                    } else {
+                        adapted_body = Some(AdaptedRequestBody(working_body));
                     }
                 },
+                Ok(_) => {},
                 Err(e) => {
                     action = Err(e);
                 },
@@ -635,12 +642,10 @@ mod tests {
     use std::{collections::VecDeque, net::IpAddr, sync::atomic::Ordering as AtomicOrdering, time::Duration};
 
     use http::{HeaderMap, Method, Uri};
-    use praxis_core::config::FailureMode;
-    #[cfg(not(feature = "pingora"))]
-    use praxis_core::connectivity::normalize_mapped_ipv4;
+    use praxis_core::{config::FailureMode, connectivity::normalize_mapped_ipv4};
     use praxis_filter::FilterRegistry;
     #[cfg(not(feature = "pingora"))]
-    use praxis_filter::{BodyMode, Rejection};
+    use praxis_filter::Rejection;
 
     use super::*;
     use crate::http::pingora::handler::{response_filter::run_response_filters, retry_util::release_retry_state};
@@ -1302,6 +1307,156 @@ mod tests {
         FilterPipeline::build(&mut entries, &registry).unwrap()
     }
 
+    #[cfg(feature = "managed-websocket")]
+    mod managed_claim {
+        use praxis_filter::{
+            HttpFilter, HttpFilterContext,
+            managed_websocket::{
+                ManagedWebSocketApplication, ManagedWebSocketContext, ManagedWebSocketDecision, ManagedWebSocketIo,
+                ManagedWebSocketMessage,
+            },
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::*;
+
+        /// A filter which claims an upgrade after the HTTP request phase.
+        struct Claim;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for Claim {
+            fn name(&self) -> &'static str {
+                "managed_claim"
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+
+            fn can_claim_managed_websocket(&self) -> bool {
+                true
+            }
+
+            async fn on_managed_websocket(&self, context: &ManagedWebSocketContext) -> ManagedWebSocketDecision {
+                match context.target().path() {
+                    "/pass" => ManagedWebSocketDecision::Pass,
+                    "/reject" => ManagedWebSocketDecision::Reject(Rejection::status(403)),
+                    _ => ManagedWebSocketDecision::Claim(Box::new(Self)),
+                }
+            }
+
+            async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                if ctx.request.uri.path() == "/response-reject" {
+                    return Ok(FilterAction::Reject(Rejection::status(403)));
+                }
+                Ok(FilterAction::Continue)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ManagedWebSocketApplication for Claim {
+            async fn run(
+                self: Box<Self>,
+                context: ManagedWebSocketContext,
+                io: &mut dyn ManagedWebSocketIo,
+            ) -> Result<(), FilterError> {
+                if context.target().path() == "/pending" {
+                    return std::future::pending().await;
+                }
+                assert_eq!(context.target().path(), "/ws");
+                assert!(matches!(io.receive().await?, Some(ManagedWebSocketMessage::Text(text)) if text.is_empty()));
+                io.send(ManagedWebSocketMessage::Text("ok".into())).await
+            }
+        }
+
+        #[tokio::test]
+        async fn request_pipeline_handles_managed_websocket_decisions() {
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            for (path, framing, status) in [
+                ("/pass", "Content-Length: 0\r\n", None),
+                ("/reject", "", Some(http::StatusCode::FORBIDDEN)),
+                ("/response-reject", "", Some(http::StatusCode::FORBIDDEN)),
+            ] {
+                let (mut client, server) = tokio::io::duplex(2048);
+                let head = format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{framing}\r\n"
+                );
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                assert_eq!(
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                        .await
+                        .unwrap(),
+                    status.is_some()
+                );
+                assert_eq!(session.response_written().map(|response| response.status), status);
+            }
+        }
+
+        #[tokio::test]
+        async fn websocket_claim_is_rejected_during_shutdown() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let mut ctx = make_ctx();
+            let lifecycle = praxis_core::server::LifecycleHandle::new();
+            assert!(lifecycle.begin_drain());
+            ctx.lifecycle = Some(lifecycle);
+            assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+            assert_eq!(
+                session.response_written().unwrap().status,
+                http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+
+        #[tokio::test]
+        async fn disconnect_cancels_waiting_websocket_application() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /pending HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let mut context = make_ctx();
+            let close_peer = async move {
+                let mut status = [0; 12];
+                client.read_exact(&mut status).await.unwrap();
+                assert_eq!(&status, b"HTTP/1.1 101");
+            };
+            let server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let (handled, ()) =
+                tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, close_peer) })
+                    .await
+                    .unwrap();
+            assert!(handled.unwrap());
+        }
+
+        #[tokio::test]
+        async fn request_pipeline_runs_claimed_websocket() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x81\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            );
+            drop(session);
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            assert!(wire.starts_with(b"HTTP/1.1 101 "));
+            assert!(wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8"));
+        }
+    }
+
     /// Minimal selected upstream for gating the phase in unit tests.
     fn make_test_upstream() -> praxis_core::connectivity::Upstream {
         praxis_core::connectivity::Upstream {
@@ -1319,6 +1474,7 @@ mod tests {
             Box::new(SelectedUpstreamUppercaseFilter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         // Simulate pre-read having buffered the canonical body, and an upstream
         // having been selected during the request phase.
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"original")]));
@@ -1351,6 +1507,7 @@ mod tests {
             (b"-", Some(b"")),
         ] {
             let mut ctx = make_ctx();
+            ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
             ctx.pre_read_body = Some(VecDeque::from([Bytes::copy_from_slice(original)]));
             ctx.upstream = Some(make_test_upstream());
             let result = run_pipeline(&pipeline, make_request(), &mut ctx).await.unwrap();
@@ -1378,7 +1535,7 @@ mod tests {
         let mut pipeline = participant_pipeline("widen_body_modes", || Box::new(WidenBodyModesFilter));
         pipeline.apply_body_limits(Some(4), Some(7), false).unwrap();
         let mut ctx = make_ctx();
-        ctx.request_body_mode = pipeline.body_capabilities().request_body_mode;
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.response_body_mode = pipeline.body_capabilities().response_body_mode;
         let result = run_pipeline(&pipeline, make_request(), &mut ctx).await.unwrap();
         assert!(matches!(result.action, FilterAction::Continue));
@@ -1399,6 +1556,7 @@ mod tests {
             Box::new(SelectedUpstreamReject413Filter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.cluster = Some(Arc::from("backend"));
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"body")]));
         ctx.upstream = Some(make_test_upstream());
@@ -1424,6 +1582,7 @@ mod tests {
     async fn selected_upstream_phase_error_propagates() {
         let pipeline = participant_pipeline("selected_upstream_error", || Box::new(SelectedUpstreamErrorFilter));
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"body")]));
         ctx.upstream = Some(make_test_upstream());
 
@@ -1445,6 +1604,7 @@ mod tests {
             Box::new(SelectedUpstreamUppercaseFilter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"original")]));
         // No upstream selected -> phase must not run.
 

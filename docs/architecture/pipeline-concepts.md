@@ -85,6 +85,44 @@ Response:  [F3] <- [F2] <- [F1] <- [F0] <- upstream
 
 [Life of a Request](life-of-a-request.md) walks through every step.
 
+## Outbound HTTP chains
+
+An HTTP filter that returns `Some` from `outbound_http_requirements` accepts
+`outbound_chain`. [Outbound Chains](../operating/configuration.md#outbound-chains)
+covers the config key and its load-time checks. The pipeline builder resolves
+the chain once per filter instance.
+
+During a filter hook, `ctx.outbound_http()` returns an owned handle to that
+instance's chain, or `None` when the key is omitted. The handle runs the chain
+once per logical callout, retries included, and takes an explicit set of
+request extensions. A validated URL or staged cluster stays pinned. A custom
+filter that answers callouts locally through `FilterAction::Reject` declares
+`answers_outbound_requests`, as `static_response` does.
+
+A filter that sets `requires_streaming` gets upstream responses incrementally
+by default and can choose buffered or streaming delivery for each exchange.
+The client reports response-size overflow separately from an upstream HTTP
+error.
+
+The [CloudEvents outbound chain example](../../examples/configs/observability/cloud-events-outbound-chain.yaml)
+sets a header on delivery requests from one publisher instance and observes
+the delivery status from inside that outbound chain.
+
+## Outbound callout completion
+
+Filters in a bound outbound callout chain can observe request completion.
+Iterative request router steps are continuations of the listener request and
+reject completion observers. The callout executor
+dispatches completion once for the logical callout, after all retry attempts.
+For a streaming response, the body owns the child context until the caller
+reaches EOF, receives a terminal error, cancels, or drops the body.
+
+Completion reports the status the caller received, including a synthesized
+gateway response. A failure after headers keeps that status. An error or
+cancellation that returns no HTTP response reports zero. Response conditions
+use the outbound chain's own response evidence and the same dispatcher as
+listener requests. Nested calls each have their own completion scope.
+
 ## Filter Results
 
 Filters report outcomes without knowing about branches: a filter writes

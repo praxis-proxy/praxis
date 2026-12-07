@@ -187,7 +187,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust lint toolchain
-        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@2a0d28ddd3690ed73347ddbe59d08dac02f604ce # v0.5.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
 
       - name: Install cargo-machete
         # The shared Rust cache can restore a different or broken binary.
@@ -243,7 +243,7 @@ jobs:
           persist-credentials: false
 
       - name: Coverage check
-        uses: praxis-proxy/conventions/.github/actions/coverage-check@2a0d28ddd3690ed73347ddbe59d08dac02f604ce # v0.5.0
+        uses: praxis-proxy/conventions/.github/actions/coverage-check@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
 
   # ----------------------------------------------------------------------------
   # Phase 1 (tag push): verify crates package cleanly (publish dry run)
@@ -403,6 +403,74 @@ jobs:
           cache-from: type=gha,scope=fips
           cache-to: type=gha,mode=min,scope=fips
 
+  # A release tag starts the FIPS workflow independently. Wait for its full
+  # host suite to pass at the exact commit before requesting image attestation.
+  fips-proof:
+    needs: [validate]
+    runs-on: ubuntu-24.04
+    # Allow for the hosted image check and the full host suite.
+    timeout-minutes: 250
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require a green fips-host suites run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # An annotated tag's github.sha can name the tag object, not the
+          # commit; peel to the commit the release actually ships.
+          sha=$(git rev-parse 'HEAD^{commit}')
+          echo "requiring a successful fips-host run of the FIPS workflow at $sha"
+          deadline=$(( $(date +%s) + 245 * 60 ))
+          discovery_deadline=$(( $(date +%s) + 5 * 60 ))
+          while :; do
+            pending=""
+            # PR runs can report the head SHA while testing a merge commit.
+            if runs=$(gh api "repos/$REPO/actions/workflows/fips.yaml/runs?head_sha=$sha&per_page=100" \
+              --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.id) \(.status)"'); then
+              while read -r id status; do
+                [ -n "$id" ] || continue
+                job=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
+                  --jq '[.jobs[] | select(.name == "fips-host")] | first | if . == null then "absent" else (.conclusion // .status) end' \
+                  || echo "unknown")
+                case "$job" in
+                  success)
+                    echo "fips-host succeeded in run $id"
+                    exit 0
+                    ;;
+                  queued | in_progress | waiting | pending | unknown)
+                    pending="run $id (fips-host $job)"
+                    ;;
+                  absent)
+                    [ "$status" = "completed" ] || pending="run $id ($status, fips-host not scheduled yet)"
+                    ;;
+                esac
+              done <<< "$runs"
+              if [ -z "$pending" ]; then
+                if [ "$(date +%s)" -lt "$discovery_deadline" ]; then
+                  pending="the release tag's FIPS run to appear"
+                else
+                  echo "::error::no successful fips-host run for $sha and none in flight; make one pass (re-run its fips-host job, or dispatch the FIPS workflow on this ref), then re-run the release workflow"
+                  exit 1
+                fi
+              fi
+            else
+              pending="the runs listing (query failed)"
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for $pending"
+              exit 1
+            fi
+            echo "waiting on $pending"
+            sleep 120
+          done
+
   # ----------------------------------------------------------------------------
   # Phase 1 (tag push): the runtime proof of the pushed -fips image
   #
@@ -410,17 +478,18 @@ jobs:
   # the -fips image the container job just pushed, by digest, attest the host
   # and the module build the image carries, run it under PRAXIS_REQUIRE_FIPS=1
   # and probe its listener. The draft release waits for it, so a -fips image
-  # that does not prove out on a FIPS host is never released. The test suites
-  # are not repeated here; they ran for this commit on its way to main.
+  # that does not prove out on a FIPS host is never released. The full suites
+  # have already passed at the release commit.
   # ----------------------------------------------------------------------------
 
   fips-host:
-    needs: [validate, container]
+    needs: [validate, container, fips-proof]
     if: >-
       github.event_name == 'push'
       && !cancelled()
       && needs.validate.result == 'success'
       && needs.container.result == 'success'
+      && needs.fips-proof.result == 'success'
       && needs.container.outputs.fips-digest != ''
     runs-on: [self-hosted, fips, rhel]
     concurrency:
@@ -466,14 +535,15 @@ jobs:
   # ----------------------------------------------------------------------------
 
   draft-release:
-    needs: [validate, test, lint, audit, coverage, publish-dry-run, container, fips-host]
+    needs: [validate, test, lint, audit, coverage, publish-dry-run, container, fips-proof, fips-host]
     if: >-
       github.event_name == 'push'
       && !cancelled()
       && needs.validate.result == 'success'
       && needs.publish-dry-run.result == 'success'
       && needs.container.result == 'success'
-      && (needs.fips-host.result == 'success' || needs.fips-host.result == 'skipped')
+      && needs.fips-proof.result == 'success'
+      && needs.fips-host.result == 'success'
       && (needs.test.result == 'success' || needs.test.result == 'skipped')
       && (needs.lint.result == 'success' || needs.lint.result == 'skipped')
       && (needs.audit.result == 'success' || needs.audit.result == 'skipped')

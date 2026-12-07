@@ -211,6 +211,12 @@ pub struct HttpHandlerOptions {
     /// addresses (`insecure_options.allow_private_upstreams`). Off by
     /// default; unused without the `forward-proxy` feature.
     pub allow_private_upstreams: bool,
+
+    /// Whether a forward-proxy destination rule may list a loopback,
+    /// link-local, or cloud-metadata address
+    /// (`insecure_options.allow_private_endpoints`). Off by default, so such
+    /// a rule fails the listener; unused without the `forward-proxy` feature.
+    pub allow_private_endpoints: bool,
 }
 
 impl HttpHandlerOptions {
@@ -218,6 +224,13 @@ impl HttpHandlerOptions {
     #[must_use]
     pub fn with_allow_private_upstreams(mut self, allow: bool) -> Self {
         self.allow_private_upstreams = allow;
+        self
+    }
+
+    /// Set [`allow_private_endpoints`](Self::allow_private_endpoints).
+    #[must_use]
+    pub fn with_allow_private_endpoints(mut self, allow: bool) -> Self {
+        self.allow_private_endpoints = allow;
         self
     }
 }
@@ -230,9 +243,14 @@ impl HttpHandlerOptions {
 ///
 /// # Errors
 ///
-/// Returns [`ProxyError`] if the listener fails to bind, or if its
-/// `forward_proxy` destination rules cannot be built.
+/// Returns [`ProxyError`] if the listener fails to bind, or if its enabled
+/// `forward_proxy` block fails [`ForwardProxyConfig::validate`] or lists a
+/// sensitive address without
+/// [`allow_private_endpoints`](HttpHandlerOptions::allow_private_endpoints)
+/// (see [`ForwardProxyConfig::validate_listed_addresses`]).
 ///
+/// [`ForwardProxyConfig::validate`]: praxis_core::config::ForwardProxyConfig::validate
+/// [`ForwardProxyConfig::validate_listed_addresses`]: praxis_core::config::ForwardProxyConfig::validate_listed_addresses
 /// [`ProxyError`]: praxis_core::ProxyError
 #[cfg(feature = "pingora")]
 #[expect(
@@ -281,7 +299,7 @@ pub(super) fn load_http_handler_with_overload(
         .forward_proxy
         .as_ref()
         .filter(|config| config.enabled)
-        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options.allow_private_upstreams))
+        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options))
         .transpose()?;
     // Without the feature `listener.forward_proxy` is always `None` (the key
     // does not parse), so CONNECT stays gated off and the options go unused.

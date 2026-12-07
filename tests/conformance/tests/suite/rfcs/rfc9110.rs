@@ -173,6 +173,40 @@ fn rfc9110_duplicate_cl_same_value_collapsed() {
 }
 
 // -----------------------------------------------------------------------------
+// RFC 9110 Sections 11.6.1, 15.5.2 - 401 Challenge
+// -----------------------------------------------------------------------------
+
+/// [RFC 9110 Section 15.5.2]: a server generating a 401
+/// MUST send a `WWW-Authenticate` header field with at
+/// least one challenge, which [Section 11.6.1] defines
+/// as an auth-scheme token. Covers the `policy` filter's
+/// identity denial, with and without credentials.
+///
+/// [RFC 9110 Section 15.5.2]: https://datatracker.ietf.org/doc/html/rfc9110#section-15.5.2
+/// [Section 11.6.1]: https://datatracker.ietf.org/doc/html/rfc9110#section-11.6.1
+#[cfg(feature = "policy-builtins")]
+#[test]
+fn rfc9110_401_carries_a_challenge() {
+    let auth = super::test_utils::start_basic_auth_proxy();
+    for authorization in ["", "Authorization: Basic YWxpY2U6d3JvbmctcGFzc3dvcmQ=\r\n"] {
+        let raw = http_send(
+            auth.proxy.addr(),
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\n\r\n"),
+        );
+        assert_eq!(parse_status(&raw), 401, "an identity denial is a 401: {raw}");
+        let challenge = parse_header(&raw, "WWW-Authenticate").expect("a 401 must carry WWW-Authenticate");
+        let scheme = challenge.split(' ').next().unwrap_or_default();
+        assert!(
+            !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
+            "the challenge must start with an auth-scheme token: {challenge}"
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
 // RFC 9110 Section 15.6.3 - 502 Bad Gateway
 // -----------------------------------------------------------------------------
 

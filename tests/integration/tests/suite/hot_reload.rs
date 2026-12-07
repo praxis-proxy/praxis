@@ -870,7 +870,7 @@ impl ProbeBackend {
         let worker_stop = Arc::clone(&stop);
         let worker = std::thread::spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((stream, _)) => {
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))

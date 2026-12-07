@@ -19,7 +19,10 @@ use praxis_core::{
 };
 
 use super::continuation::FilteredSubrequestContinuation;
-use crate::{FilterError, FilterPipeline, SubRequest, SubResponse, actions::Rejection, extensions::RequestExtensions};
+use crate::{
+    FilterError, FilterPipeline, SubRequest, SubRequestResponseMode, SubResponse, actions::Rejection,
+    extensions::RequestExtensions,
+};
 
 // -----------------------------------------------------------------------------
 // Downstream Runtime
@@ -35,6 +38,10 @@ use crate::{FilterError, FilterPipeline, SubRequest, SubResponse, actions::Rejec
 pub struct SubrequestRuntime {
     /// Original downstream client address.
     pub(crate) client_addr: Option<std::net::IpAddr>,
+    /// Original downstream client address and port.
+    pub(crate) client_socket_addr: Option<SocketAddr>,
+    /// Local address and port the original downstream connection arrived on.
+    pub(crate) local_socket_addr: Option<SocketAddr>,
     /// Whether the original downstream uses TLS.
     pub(crate) downstream_tls: bool,
     /// Verified downstream peer identity.
@@ -49,7 +56,8 @@ impl SubrequestRuntime {
     /// `client_addr`, `downstream_tls`, and `peer_identity` come from the
     /// originating client connection; `request_start` is the instant the logical
     /// client request began, used for consistent duration accounting across the
-    /// sub-request.
+    /// sub-request. The connection's socket addresses stay unset; use
+    /// [`from_context`](Self::from_context) to carry them too.
     #[must_use]
     pub fn new(
         client_addr: Option<std::net::IpAddr>,
@@ -59,9 +67,25 @@ impl SubrequestRuntime {
     ) -> Self {
         Self {
             client_addr,
+            client_socket_addr: None,
+            local_socket_addr: None,
             downstream_tls,
             peer_identity,
             request_start,
+        }
+    }
+
+    /// Capture every downstream attribute of `ctx`, including the
+    /// connection's client and local socket addresses.
+    #[must_use]
+    pub fn from_context(ctx: &crate::HttpFilterContext<'_>) -> Self {
+        Self {
+            client_addr: ctx.client_addr,
+            client_socket_addr: ctx.client_socket_addr,
+            local_socket_addr: ctx.local_socket_addr,
+            downstream_tls: ctx.downstream_tls,
+            peer_identity: ctx.peer_identity.clone(),
+            request_start: ctx.request_start,
         }
     }
 }
@@ -83,7 +107,12 @@ pub(crate) enum ResponseOrigin {
 
 /// Transport failure classification used to synthesize a gateway response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TransportFailure {
+#[cfg_attr(
+    not(feature = "chain-binding"),
+    expect(unreachable_pub, reason = "the chain-binding API exposes this classification")
+)]
+#[non_exhaustive]
+pub enum TransportFailure {
     /// Admission control timed out before dispatch.
     AdmissionTimeout,
     /// The circuit breaker was open.
@@ -299,6 +328,31 @@ pub enum CalloutOutcome {
 }
 
 // -----------------------------------------------------------------------------
+// Staged Response Mode
+// -----------------------------------------------------------------------------
+
+/// Response delivery a caller stages for one callout.
+///
+/// Insert it in the request extensions passed to
+/// [`run`](super::FilteredSubrequestExecutor::run) to choose buffered or
+/// streaming delivery without a chain filter selecting it. Chain filters see
+/// the staged mode through
+/// [`subrequest_response_mode`](crate::HttpFilterContext::subrequest_response_mode),
+/// and the executor applies it again before dispatch, so they cannot change
+/// it. Staging [`SubRequestResponseMode::Streaming`] on a chain that buffers
+/// response bodies ([`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer))
+/// fails the callout before any chain filter runs.
+///
+/// ```
+/// use praxis_filter::{RequestExtensions, StagedResponseMode, SubRequestResponseMode};
+///
+/// let mut extensions = RequestExtensions::default();
+/// extensions.insert(StagedResponseMode(SubRequestResponseMode::Streaming));
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedResponseMode(pub SubRequestResponseMode);
+
+// -----------------------------------------------------------------------------
 // Staged Upstream
 // -----------------------------------------------------------------------------
 
@@ -416,18 +470,102 @@ impl StagedUpstreamFallback {
 /// Staging a `StagedCluster` together with a [`StagedUpstream`] or
 /// [`StagedUpstreamFallback`] fails the callout.
 ///
+/// [`with_endpoint`](Self::with_endpoint) pins the callout to one endpoint
+/// of the cluster, for state that lives only on the endpoint that created it
+/// (for example a backend session). Stage a [`DialedEndpoint`] to learn which
+/// endpoint a callout reached.
+///
 /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
 /// [`HttpFilterContext::cluster`]: crate::HttpFilterContext
 /// [`HttpFilterContext::upstream`]: crate::HttpFilterContext
 #[cfg(feature = "chain-binding")]
 #[derive(Clone, Debug)]
-pub struct StagedCluster(pub(crate) crate::ClusterRef);
+pub struct StagedCluster {
+    /// The staged cluster.
+    pub(crate) cluster: crate::ClusterRef,
+
+    /// The endpoint the callout is pinned to, if any.
+    pub(crate) endpoint: Option<Arc<str>>,
+}
 
 #[cfg(feature = "chain-binding")]
 impl StagedCluster {
     /// Stage `cluster` as the callout's destination.
     #[must_use]
     pub fn new(cluster: &crate::ClusterRef) -> Self {
-        Self(cluster.clone())
+        Self {
+            cluster: cluster.clone(),
+            endpoint: None,
+        }
+    }
+
+    /// Pin the callout to `endpoint`, an address from the cluster's
+    /// `endpoints` (as [`DialedEndpoint::get`] reports it).
+    ///
+    /// The executor dials `endpoint` instead of picking with the cluster's
+    /// `load_balancer_strategy`, even when health marks it down, and retries
+    /// under the cluster's `retry_policy` redial it instead of selecting
+    /// another endpoint. The callout fails when `endpoint` is not one of the
+    /// cluster's endpoints, for example after a config reload removed it.
+    /// `max_connections` admission, passive health, and the cluster's TLS,
+    /// authority, and connection options still apply. Like a
+    /// `load_balancer` session-affinity pin, the pick is not counted by
+    /// strategies that track in-flight load.
+    #[must_use]
+    pub fn with_endpoint(mut self, endpoint: impl Into<Arc<str>>) -> Self {
+        self.endpoint = Some(endpoint.into());
+        self
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Dialed Endpoint
+// -----------------------------------------------------------------------------
+
+/// Reports which endpoint a callout dialed.
+///
+/// Stage a clone in the callout's extensions and keep the original; after
+/// the executor returns, [`get`](Self::get) holds the endpoint address the
+/// last transport attempt dialed, whether or not its connection succeeded,
+/// or `None` when no attempt got as far as dialing (for example a refused
+/// private address or a failed lookup). The executor clears it when the
+/// callout starts, so a handle reused by a later callout never reports an
+/// earlier one. Concurrent callouts need a handle each:
+///
+/// ```ignore
+/// let dialed = DialedEndpoint::default();
+/// extensions.insert(StagedCluster::new(&cluster));
+/// extensions.insert(dialed.clone());
+/// executor.run(&outbound, &request, extensions, deadline).await?;
+/// let endpoint = dialed.get(); // Option<Arc<str>>
+/// ```
+///
+/// For a [`StagedCluster`] callout the address is the cluster endpoint as
+/// configured, ready for [`StagedCluster::with_endpoint`]. For other
+/// callouts it is the address of the selected upstream; with a
+/// [`StagedUpstreamFallback`] set, it is the fallback address the attempt
+/// dialed last, the one that took the connection when any did. The executor
+/// takes it out of the extensions before the outbound chain runs, so chain
+/// filters cannot read or replace it.
+#[cfg(feature = "chain-binding")]
+#[derive(Clone, Debug, Default)]
+pub struct DialedEndpoint(Arc<parking_lot::Mutex<Option<Arc<str>>>>);
+
+#[cfg(feature = "chain-binding")]
+impl DialedEndpoint {
+    /// Forget any endpoint an earlier callout recorded.
+    pub(crate) fn clear(&self) {
+        *self.0.lock() = None;
+    }
+
+    /// The endpoint the last attempt dialed, if any.
+    #[must_use]
+    pub fn get(&self) -> Option<Arc<str>> {
+        self.0.lock().clone()
+    }
+
+    /// Record `endpoint` as dialed.
+    pub(crate) fn set(&self, endpoint: Arc<str>) {
+        *self.0.lock() = Some(endpoint);
     }
 }

@@ -31,6 +31,10 @@ const MIB: u64 = 1_048_576;
 /// Deadline for an individual socket or backend receipt.
 const WAIT: Duration = Duration::from_secs(30);
 
+/// Bound allocator arena reservations independently of the runner's CPU count.
+pub(super) const LIMITED_ALLOCATOR_ENV: &[(&str, &str)] =
+    &[("_RJEM_MALLOC_CONF", "narenas:2"), ("MALLOC_ARENA_MAX", "2")];
+
 /// Prevent resource tests in this binary from perturbing each other's samples.
 static RESOURCE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -387,7 +391,7 @@ pub(super) fn sink(expected: Vec<u8>, count: usize) -> Sink {
     let worker = thread::spawn(move || {
         let mut handlers = Vec::new();
         while !flag.load(Ordering::Relaxed) && handlers.len() < count {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => {
                     let mut active_sockets = sockets.lock().unwrap();
                     if flag.load(Ordering::Relaxed) {
@@ -1706,6 +1710,13 @@ fn proc_status_bytes(pid: u32, field: &str) -> u64 {
     kib * 1024
 }
 
+/// Start a metadata test child with bounded native-library allocator arenas.
+/// Glibc's CPU-dependent arena reservations can otherwise consume the startup
+/// headroom without representing payload allocations, especially under coverage.
+pub(super) fn metadata_proxy(yaml: &str, addr: &str) -> PraxisProcess {
+    PraxisProcess::spawn_with_ulimit_and_env(yaml, addr, Some("-S -v 983040"), LIMITED_ALLOCATOR_ENV)
+}
+
 /// Confirm the child actually has the requested address-space limit and
 /// sufficient startup headroom; failed limits or an OS-killed proxy fail.
 fn assert_metadata_limit(process: &PraxisProcess) -> u64 {
@@ -1772,7 +1783,7 @@ fn metadata_peer() -> MetadataPeer {
     let (tx, requests) = mpsc::channel();
     let worker = thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => {
                     let mut guard = socket.lock().unwrap();
                     if flag.load(Ordering::Relaxed) {
@@ -1861,7 +1872,7 @@ fn bodyless_huge_lengths_stay_bounded_and_preserve_connection_framing() {
     let addr = format!("127.0.0.1:{port}");
     let yaml =
         config(port, peer.port, clean.port(), "", "").replace("max_response_bytes: null", "max_response_bytes: 1024");
-    let mut process = PraxisProcess::spawn_with_ulimit(&yaml, &addr, Some("-S -v 983040"));
+    let mut process = metadata_proxy(&yaml, &addr);
     let baseline_vm = assert_metadata_limit(&process);
     let before = sample_process(process.pid()).expect("proxy must survive startup");
     let (_, samples) = measure(process.pid(), || {
@@ -1959,7 +1970,7 @@ fn oversized_trailer_failures_preserve_resources_and_never_dispatch() {
     let yaml = config(port, backend.port, clean.port(), filters, "")
         .replace("max_request_bytes: 67108864", "max_request_bytes: 16")
         .replace("max_response_bytes: null", "max_response_bytes: 1024");
-    let mut process = PraxisProcess::spawn_with_ulimit(&yaml, &addr, Some("-S -v 983040"));
+    let mut process = metadata_proxy(&yaml, &addr);
     let baseline_vm = assert_metadata_limit(&process);
     let before = sample_process(process.pid()).expect("proxy must survive startup");
     let (_, samples) = measure(process.pid(), || {

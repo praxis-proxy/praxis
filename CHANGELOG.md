@@ -19,6 +19,74 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- The `policy` filter registers Policy's Vault secret provider, so a
+  `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
+  `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
+  and its private-address rules.
+
+- The `policy` filter re-reads the secret values its policy declares in the
+  background, so requests after a successful refresh use a rotated credential
+  without a restart (#1597). `secrets.refresh_interval_secs` sets the period (60 by
+  default; `0` turns refresh off and needs `secrets.watch_files: false`).
+  With `secrets.watch_files`, the refresher watches each `file` provider's
+  `base_dir` and each value's directory and refreshes soon after a change
+  there, which includes Kubernetes secret volume updates (the `..data` swap).
+  Other layouts, such as a symlink elsewhere in the path changing, are picked
+  up by the timer, so watching without it fails to load. A failed read, including a
+  deleted secret, keeps the last good value until a later read succeeds.
+  Replacing a secret changes what Praxis sends after a successful read but
+  does not revoke the old credential. The metrics confirm a successful
+  reread, not which value was read, and cover only filters that refresh: a
+  listener using the same policy with refresh turned off needs a rebuild.
+  Confirm the replacement is in use, for example with a controlled request,
+  before revoking the old credential at the issuer or upstream. A refresh
+  never waits for a `runtime.subrequest_max_connections` slot: with every
+  slot busy its read fails and is retried on the next refresh. While it runs
+  it holds a slot, so a request-time call can wait for one. Failures are
+  logged by error class, never with backend error text. Failures show in `praxis_policy_secrets_healthy`,
+  `praxis_policy_secrets_refresh_failures_total` and
+  `praxis_policy_secrets_last_success_timestamp_seconds`, labeled by provider
+  and `config_path`; alert on the age of the last success, since a `file`
+  read blocked on a stalled mount stops the series without reporting `0`,
+  and on a missing series before the first refresh finishes.
+  Each assertion reads the current value, so one request can see the old
+  value in one assertion and the new in another when a refresh lands between
+  them (praxis-proxy/policy#425).
+
+- The `policy` filter registers Policy's `file` secret provider (#1409). It
+  requires `base_dir`: a reference is opened beneath that directory in one
+  step, so a symlink leaving it is refused even when swapped in mid-read. A
+  `file` provider without `base_dir` fails to load; `base_dir: /` allows any
+  path explicitly. A host factory registered as `file` is exempt. This
+  needs `praxis-policy` 0.8.0, which Praxis now uses.
+
+- Embedders can add `secrets:` provider kinds to the `policy` filter with
+  `register_secret_provider_factory` (#1409). A host kind replaces a bundled
+  one of the same name, and registrations persist across config reloads.
+  A registered host kind blocks FIPS mode, as host plugin factories do.
+
+- HTTP filters can read the downstream connection's client port and local
+  address from `HttpFilterContext::client_socket_addr` and
+  `local_socket_addr`, including in outbound chains and on `CONNECT`.
+  `SubrequestRuntime::from_context` carries them into a filtered
+  sub-request.
+
+- `StagedResponseMode` lets a `FilteredSubrequestExecutor` caller choose
+  buffered or streaming delivery for one callout without a mode-selecting chain
+  filter (#1731). Chain filters cannot override it, and staging streaming on a
+  chain that buffers response bodies fails the callout.
+
+- With `chain-binding`, participating HTTP filters can bind a named or
+  inline `outbound_chain` per instance. CloudEvents delivery supports the
+  common binding and reads streamed delivery responses to completion. Changes
+  to policy files referenced by an outbound chain at startup trigger reloads.
+
+- Filters in outbound HTTP chains can observe request completion. The hook
+  runs once per callout, including when the caller drops a streaming response.
+
+- Experimental Pingora builds with `managed-websocket` can dispatch a local
+  WebSocket upgrade to a filter-provided application.
+
 - An opt-in `status_code` label on `praxis_http_requests_total`, enabled
   with `metrics.labels.status_code: true`. It separates an auth
   rejection from a rate limit, which `status_class` reports as one `4xx`
@@ -63,6 +131,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Core policy-enforcement guide with PPE use cases, integration conditions,
   and links from onboarding, architecture, and security documentation.
+- Experimental `bandwidth` filter-library support for independent upload
+  and download budgets, per downstream connection or source IP, with burst
+  allowances, bounded tracking, and cancellable prefix reservations. Optional
+  `ipv6_prefix_len` groups IPv6 clients by a configured network prefix.
+
 - Expose compact JSON sizing and capped serialization utilities in
   `praxis_filter::json_size` for built-in and external filters.
 - Add cluster-staged callouts behind the experimental `chain-binding` feature
@@ -73,6 +146,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   honours the cluster's `retry_policy`, and reports each attempt to passive
   health. `credential_injection` now applies inside such callouts' outbound
   chains.
+- Pin a cluster-staged callout to one endpoint behind the experimental
+  `chain-binding` feature (#1645). `StagedCluster::with_endpoint` dials the
+  named endpoint instead of the cluster's strategy, even when unhealthy, and
+  retries on it; the callout fails when the endpoint left the cluster.
+  `DialedEndpoint` reports which endpoint a callout dialed.
 
 - Policy request metadata now carries the exported root HTTP request span's
   trace ID when the `otel` feature is compiled in and an exporter is
@@ -118,6 +196,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `runtime.overload_purge: false` disables explicit allocator purging while
   retaining the other overload actions; changing it requires a restart.
 
+- `praxis_filter_active{filter}` reports running or awaiting HTTP and TCP filter
+  hooks, including branch request hooks. `praxis_body_buffer_bytes` reports
+  retained body payload through buffer freezing and shared body ownership.
+  Both metrics are independent of overload protection.
+
 ### Changed
 
 - **Breaking:** Body-limit `413` rejections now use shared error formatting,
@@ -131,6 +214,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `{"error":"request body too large"}` JSON. Clients that parse the old
   envelope must read `detail` instead of `error`. Plain HTTP body-limit
   responses bypass proxy compression and include `Cache-Control: no-transform`.
+
+- **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
+  `local_socket_addr`; custom constructors must initialize them, to `None`
+  when the connection's addresses are unknown.
+
+- **Breaking:** with PPE 0.8.0, a `policy` filter config fails to load
+  when an assertion targets `Authorization`, `Proxy-Authorization`, `Cookie`
+  or `Set-Cookie` without `allow_credential_target: true` on that assertion,
+  or when a JWT issuer has an empty HMAC secret (#1409). Add the field to
+  assertions that set credentials on purpose, and give each HMAC issuer a
+  non-empty secret.
+
+- Existing configurations with method/path conditions on request-body filters
+  now stream nonmatching requests when no other filter requires buffering.
+  Matching requests keep complete-body inspection. Custom adapters must use
+  `FilterPipeline::request_body_mode_for`; static capabilities retain legacy
+  behavior. Configured body limits and deferred conditions remain authoritative.
 
 - **Breaking:** `metrics.labels` takes one `true`/`false` setting per
   dimension instead of the `disabled` list. The list could only remove a
@@ -150,6 +250,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Update the policy engine from PPE 0.6.0 to 0.7.0, including Limitador
   0.14.1. This removes `heapless` and its nine temporary RustSec advisory
   exceptions from the audit and deny configurations.
+
+- Update the policy engine from PPE 0.7.0 to 0.8.0 (#1409). With
+  `policy-builtins`, a policy can authenticate opaque tokens through OAuth
+  introspection or a Kubernetes TokenReview, discover JWT keys through OIDC
+  Discovery, check token revocation under `revocation:`, authorize through a
+  Kubernetes SubjectAccessReview, fetch facts with `metadata/http`, and
+  verify usernames and passwords with `identity/basic`. Its failure limit
+  counts per user and `http.client_address`, and its denial carries a Basic
+  challenge. A plugin declaring `ratelimit.llm_input`, which the filter does
+  not dispatch, is refused at load; see
+  `docs/filters/http/security/policy.md`.
 
 - The `policy` filter admits at the request head: it runs
   `ratelimit.pre_identity` and the baseline identity check before any filter
@@ -264,6 +375,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Streaming callouts release their admission slot within the stream deadline
+  even when returning the connection to the pool stalls after EOF.
+
 - Deprecation warnings describe settings in the candidate configuration without
   implying that the configuration is already active.
 - Validate the final WebSocket handshake after response filters and reject
@@ -280,6 +394,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Return gRPC `DEADLINE_EXCEEDED` when Pingora's rounded upstream timeout fires just before the call's exact deadline, while preserving earlier transport timeouts.
 - Strip reserved and hop-by-hop headers from preformatted gRPC rejections while retaining safe gRPC fields, and frame empty HTTP/1 responses with one correct zero length even when filters supply stale or conflicting lengths.
 - Preserve final body-filter bytes with forwarded trailers on Hyper; abort Pingora delivery when both outputs cannot be represented or EOF filtering fails, while retaining ordinary trailers and deliberate conversion.
+
+- Record Hyper subrequest forwarding at dispatch rather than header staging,
+  while preserving Pingora's header-write evidence during upload admission.
+
+- Scale bounded zero-burst callout prefixes with the byte rate to amortize
+  timer resolution, and preserve available upstream rejections after paced upload failures.
+- Upgrade `url` to 2.5.9 to prevent stack overflow when deriving origins from
+  nested `blob:` URLs (RUSTSEC-2026-0592).
+- Check every logical subrequest output against its size limit before pacing,
+  including output following empty emissions or consuming callbacks.
+
+- Bound buffered IRR emissions retained across steps by the overall request
+  deadline rather than the timeout of their completed producing step.
+
+- Pace chunks emitted by buffered IRR steps using their originating download
+  budgets, including selected abnormal terminal output.
+
+- Preserve bandwidth accounting for successful body-consuming transforms,
+  reject ordinary IRR output above its ceiling before pacing, and allow
+  independent writers to use burst allowance not held by pending writes.
+
+- Keep transformed bandwidth charges as unreserved plans until each bounded
+  portion is admitted, preventing oversized shared debt when another writer
+  reserves concurrently.
+
+- Pace strongly shrinking bodies without oversized admission stalls, isolate
+  nested-body bandwidth attachments, and check completion output limits before
+  pacing. Completion output within an available burst survives a step timeout.
+- Preserve bandwidth charges across body transformations and release streaming
+  completion output in refundable, bounded prefixes. HTTP `per_connection`
+  library hosts must supply a stable identity and a live `ConnectionAlive` watch.
+- Resolve the pinned Pingora upload APIs for external source consumers without
+  requiring their workspaces to inherit dependency patches.
 - Keep requests streaming when any repeated Accept field contains text/event-stream.
 - Correct the multi-listener body example description to match its field extraction and routing behavior.
 - Clarify request ID handling, rewrite scope, and routing order in the logging and transformation examples.
@@ -384,6 +531,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- With the `spiffe` feature, a certificate is rejected when its subject
+  alternative name holds a name the parser cannot read, such as a URI that is
+  not UTF-8. Such a name went uncounted, so a certificate with a valid SPIFFE
+  URI and a second, unreadable URI passed the one-URI rule of the X509-SVID
+  standard.
+- With the `spiffe` feature, an intermediate whose `keyUsage` is present
+  without `keyCertSign` no longer issues peer certificates on a
+  `require_named` listener or a pinned upstream. rustls-webpki ignores
+  `keyUsage` when it validates a path.
 - Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
 - Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
 - Count pending TCP TLS handshakes against global and listener-group connection
@@ -461,8 +617,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `HTTP_PROXY` clients send for `http://` URLs) run the same pipeline and
   pass the same destination rules, with private and reserved
   destinations, literal or resolved, refused unless
-  `insecure_options.allow_private_upstreams` is set. The filters see such
-  a request with the canonical `Host` its target names, whatever `Host`
+  `insecure_options.allow_private_upstreams` is set or the target is an IP
+  literal the destination rules list on that port; a name that resolves to
+  a listed address does not get this exception. The filters see such a
+  request with the canonical `Host` its target names, whatever `Host`
   the client sent or omitted (RFC 9112 Section 3.2.2), and an origin
   receives that `Host`: an HTTP/1.0 request without `Host` still meets a
   `Host` condition or `policy` rule, and a padded, empty, or default port
@@ -490,6 +648,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   failure.
   Example configs: `security/forward-proxy.yaml` (destination allowlist)
   and `security/forward-proxy-ip-acl.yaml` (client ACL).
+- Forward-proxy `allow_destinations` entries can list an IP address with a
+  port (`host: 127.0.0.1`, `port: 11434`), matching only that address on
+  that port, so a forward proxy can reach one service on its own host, such
+  as a local Ollama server. A listed address skips the runtime
+  private-address guard; a loopback, link-local, or cloud-metadata entry
+  needs `insecure_options.allow_private_endpoints` instead, the config-time
+  flag cluster endpoints use, so `allow_private_upstreams` can stay off for
+  the destinations clients choose. A library caller that loads the
+  listener itself passes the flag with
+  `HttpHandlerOptions::with_allow_private_endpoints`; the default options
+  refuse such an entry. An IP entry without a port, or in a NAT64 prefix
+  (`64:ff9b::/96`, `64:ff9b:1::/48`), is rejected.
+  Example config: `security/forward-proxy-local-service.yaml`.
 - `praxis_filter::ClusterNotContacted`, a request extension an HTTP
   adapter publishes for a request that will not reach the cluster a
   router selects for it, such as a forward-proxy CONNECT;
@@ -497,7 +668,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `praxis_protocol::http::load_http_handler_with_options` and
   `HttpHandlerOptions`, for library callers that load HTTP listeners
   themselves and need settings from outside the listener, such as
-  `insecure_options.allow_private_upstreams` for a forward-proxy
+  `insecure_options.allow_private_upstreams` and
+  `insecure_options.allow_private_endpoints` for a forward-proxy
   listener. `load_http_handler` keeps its signature and uses the
   defaults.
 
