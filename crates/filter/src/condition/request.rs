@@ -215,6 +215,27 @@ pub(crate) fn should_execute_from<S: HeaderSource>(
     Ok(true)
 }
 
+/// Whether method/path conditions still permit pre-read body processing.
+///
+/// A `when` target mismatch is conclusive even with additional predicates.
+/// An `unless` match excludes processing only when every predicate is known.
+/// Headers and upstream metadata may become available during body processing.
+pub(crate) fn may_execute_before_body(conditions: &[Condition], req: &Request) -> bool {
+    conditions.iter().all(|condition| match condition {
+        Condition::When(m) => matches_request_target(m, req),
+        Condition::Unless(m) => !matches_request_target(m, req) || has_deferred_predicate(m),
+    })
+}
+
+/// Predicates not resolved by the original method and URI.
+fn has_deferred_predicate(m: &ConditionMatch) -> bool {
+    m.grpc.is_some()
+        || m.headers.is_some()
+        || m.headers_present.is_some()
+        || m.bound_upstream.is_some()
+        || m.selected_upstream.is_some()
+}
+
 /// Returns true if the request's intrinsic attributes (gRPC kind, path, method)
 /// satisfy the predicate. These fields read only `req`, so they are independent
 /// of the header source and bound/selected-upstream metadata. Unset fields
@@ -226,6 +247,11 @@ fn matches_request_intrinsics(m: &ConditionMatch, req: &Request) -> bool {
         return false;
     }
 
+    matches_request_target(m, req)
+}
+
+/// Match the original method and URI without consulting mutable metadata.
+fn matches_request_target(m: &ConditionMatch, req: &Request) -> bool {
     if let Some(exact) = &m.path
         && req.uri.path() != exact
     {
@@ -363,6 +389,82 @@ mod tests {
     fn empty_conditions_always_execute() {
         let req = make_request(Method::GET, "/anything", HeaderMap::new());
         assert!(should_execute(&[], &req));
+    }
+
+    /// Method/path decisions, including predicates that must remain deferred.
+    const PRE_READ_CASES: [(&str, Method, &str, bool); 19] = [
+        ("[]", Method::GET, "/any", true),
+        (
+            "- when: {path: /inspect, methods: [post]}",
+            Method::POST,
+            "/inspect?x=1",
+            true,
+        ),
+        (
+            "- when: {path: /inspect, methods: [POST]}",
+            Method::GET,
+            "/inspect",
+            false,
+        ),
+        ("- when: {path: /inspect}", Method::POST, "/other", false),
+        ("- when: {path_prefix: /api}", Method::POST, "/apikeys", false),
+        ("- when: {path_prefix: /api}", Method::POST, "/api/inspect", true),
+        ("- unless: {path: /inspect}", Method::POST, "/inspect", false),
+        ("- unless: {path: /inspect}", Method::POST, "/other", true),
+        ("- unless: {methods: [GET]}", Method::GET, "/any", false),
+        (
+            "- when: {path: /inspect, headers: {x-fact: ready}}",
+            Method::POST,
+            "/other",
+            false,
+        ),
+        (
+            "- when: {path: /inspect, headers: {x-fact: ready}}",
+            Method::POST,
+            "/inspect",
+            true,
+        ),
+        (
+            "- unless: {path: /inspect, headers: {x-fact: ready}}",
+            Method::POST,
+            "/inspect",
+            true,
+        ),
+        ("- when: {headers_present: [x-fact]}", Method::POST, "/any", true),
+        ("- unless: {headers_present: [x-fact]}", Method::POST, "/any", true),
+        ("- unless: {grpc: true}", Method::POST, "/any", true),
+        ("- when: {grpc: true}", Method::POST, "/any", true),
+        (
+            "- unless: {bound_upstream: {application_provider: openai}}",
+            Method::POST,
+            "/any",
+            true,
+        ),
+        (
+            "- when: {selected_upstream: {application_provider: openai}}",
+            Method::POST,
+            "/any",
+            true,
+        ),
+        (
+            "- when: {headers_present: [x-fact]}\n- unless: {methods: [GET]}",
+            Method::GET,
+            "/any",
+            false,
+        ),
+    ];
+
+    #[test]
+    fn pre_read_conditions_exclude_only_proven_method_path_mismatches() {
+        for (yaml, method, path, possible) in PRE_READ_CASES {
+            let conditions: Vec<Condition> = serde_yaml::from_str(yaml).unwrap();
+            let request = make_request(method, path, HeaderMap::new());
+            assert_eq!(
+                may_execute_before_body(&conditions, &request),
+                possible,
+                "{yaml}: {path}"
+            );
+        }
     }
 
     #[test]

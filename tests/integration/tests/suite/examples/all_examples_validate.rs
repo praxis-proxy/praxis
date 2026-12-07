@@ -695,6 +695,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/assertions-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-secret-refresh.yaml" => &[ExternalFile {
+            path: "/etc/praxis/secret-refresh-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-request-context.yaml" => &[ExternalFile {
             path: "/etc/praxis/request-context-policy.yaml",
             loader: FileLoader::Policy,
@@ -709,6 +713,14 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
         }],
         "security/policy-admission.yaml" => &[ExternalFile {
             path: "/etc/praxis/admission-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-basic.yaml" => &[ExternalFile {
+            path: "/etc/praxis/basic-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-file-secret.yaml" => &[ExternalFile {
+            path: "/etc/praxis/file-secret-policy.yaml",
             loader: FileLoader::Policy,
         }],
         "security/policy-http.yaml" => &[ExternalFile {

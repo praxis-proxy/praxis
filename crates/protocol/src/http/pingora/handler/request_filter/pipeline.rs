@@ -14,10 +14,8 @@ use bytes::Bytes;
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
 #[cfg(feature = "pingora")]
-use praxis_core::connectivity::normalize_mapped_ipv4;
-#[cfg(feature = "pingora")]
-use praxis_filter::{BodyMode, Rejection};
-use praxis_filter::{FilterAction, FilterError, FilterPipeline, Request, TrustedHeaderMutation};
+use praxis_filter::Rejection;
+use praxis_filter::{BodyMode, FilterAction, FilterError, FilterPipeline, Request, TrustedHeaderMutation};
 #[cfg(feature = "pingora")]
 use tracing::{Instrument as _, error, warn};
 
@@ -26,13 +24,15 @@ use super::{
     super::super::convert::{request_header_from_session, send_rejection_for},
     error_handling::handle_pre_read_io_error,
     header_mutations::{apply_pre_read_mutations, apply_request_mutations_to_session},
-    request_utils::{create_request_span, record_exported_trace_id, snapshot_for_early_exit},
+    request_utils::{create_request_span, record_exported_trace_id, record_session_addrs, snapshot_for_early_exit},
     stream_buffer::PreReadError,
     terminal_responses::{run_streaming_terminal_response, run_terminal_response},
 };
 use super::{
     super::{super::context::PingoraRequestCtx, body_util::clamp_body_mode_to_ceiling},
-    body_handling::{selected_upstream_body_limit, store_adapted_request_body, store_canonical_request_body},
+    body_handling::{
+        body_storage_changed, selected_upstream_body_limit, store_adapted_request_body, store_canonical_request_body,
+    },
     header_mutations::apply_pending_header_mutations,
     request_utils::templated_route,
 };
@@ -129,11 +129,7 @@ pub(in crate::http) async fn execute(
     #[cfg(feature = "managed-websocket")]
     let managed_offer = (ctx.admitted_websocket.is_some() && pipeline.managed_websocket_claimants().next().is_some())
         .then(|| crate::http::pingora::local_upgrade::PreparedLocalWebSocket::prepare(session));
-    ctx.client_addr = session
-        .client_addr()
-        .and_then(|a| a.as_inet())
-        .map(std::net::SocketAddr::ip)
-        .map(normalize_mapped_ipv4);
+    record_session_addrs(session, ctx);
     let ssl_digest = session.digest().and_then(|d| d.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
     ctx.peer_identity = ssl_digest
@@ -154,7 +150,7 @@ pub(in crate::http) async fn execute(
     record_exported_trace_id(&ctx.request_span, &mut ctx.extensions);
 
     let caps = pipeline.body_capabilities();
-    ctx.request_body_mode = caps.request_body_mode;
+    ctx.request_body_mode = pipeline.request_body_mode_for(&request);
     ctx.response_body_mode = caps.response_body_mode;
 
     let span = ctx.request_span.clone();
@@ -165,7 +161,7 @@ pub(in crate::http) async fn execute(
         return Ok(true);
     }
 
-    if matches!(caps.request_body_mode, BodyMode::StreamBuffer { .. }) {
+    if matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. }) {
         tracing::debug!("pre-reading request body for StreamBuffer inspection");
         let span = ctx.request_span.clone();
         match super::stream_buffer::pre_read_body(pipeline, session, ctx, &request)
@@ -414,7 +410,7 @@ pub(in crate::http) async fn run_pipeline(
         canonical_body,
         adapted_body,
     ) = {
-        let selected_upstream_participates = pipeline.body_capabilities().needs_selected_upstream_request_body;
+        let selected_upstream_participates = matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. });
         // Canonical pre-read body for the selected-upstream phase. Read before
         // building the filter context, which borrows nothing from `ctx`.
         let pre_read_body = if selected_upstream_participates {
@@ -461,6 +457,9 @@ pub(in crate::http) async fn run_pipeline(
         // filter's `Release`/`BodyDone` into `Continue` (run_request_filter,
         // crates/filter/src/pipeline/http_utils.rs), so only `Continue` is
         // reachable here; the full set keeps the three gates in lockstep.
+        // Retain an immutable handle so a replaced body is distinguished from
+        // skipped/read-only/no-op selected filters without copying payload bytes.
+        let original_body = working_body.clone();
         let mut adapted_body: Option<AdaptedRequestBody> = None;
         if selected_upstream_participates
             && matches!(
@@ -476,21 +475,22 @@ pub(in crate::http) async fn run_pipeline(
                 Ok(FilterAction::Reject(rejection)) => {
                     action = Ok(FilterAction::Reject(rejection));
                 },
-                Ok(_) => {
-                    if pipeline.body_capabilities().any_selected_upstream_request_body_writer {
-                        let adapted_len = working_body.as_ref().map_or(0, Bytes::len);
-                        let limit = selected_upstream_body_limit(pipeline);
-                        if adapted_len > limit {
-                            action = Ok(FilterAction::Reject(body_limit_rejection(
-                                limit,
-                                u64::try_from(adapted_len).unwrap_or(u64::MAX),
-                                BodyLimitPhase::SelectedUpstream,
-                            )));
-                        } else {
-                            adapted_body = Some(AdaptedRequestBody(working_body));
-                        }
+                // Pre-read enrichment is not selected-upstream output. Validate
+                // this phase's limit only when it replaced the immutable body.
+                Ok(_) if body_storage_changed(original_body.as_ref(), working_body.as_ref()) => {
+                    let adapted_len = working_body.as_ref().map_or(0, Bytes::len);
+                    let limit = selected_upstream_body_limit(pipeline, baseline_request_body_mode);
+                    if adapted_len > limit {
+                        action = Ok(FilterAction::Reject(body_limit_rejection(
+                            limit,
+                            u64::try_from(adapted_len).unwrap_or(u64::MAX),
+                            BodyLimitPhase::SelectedUpstream,
+                        )));
+                    } else {
+                        adapted_body = Some(AdaptedRequestBody(working_body));
                     }
                 },
+                Ok(_) => {},
                 Err(e) => {
                     action = Err(e);
                 },
@@ -641,12 +641,10 @@ mod tests {
     use std::{collections::VecDeque, net::IpAddr, sync::atomic::Ordering as AtomicOrdering, time::Duration};
 
     use http::{HeaderMap, Method, Uri};
-    use praxis_core::config::FailureMode;
-    #[cfg(not(feature = "pingora"))]
-    use praxis_core::connectivity::normalize_mapped_ipv4;
+    use praxis_core::{config::FailureMode, connectivity::normalize_mapped_ipv4};
     use praxis_filter::FilterRegistry;
     #[cfg(not(feature = "pingora"))]
-    use praxis_filter::{BodyMode, Rejection};
+    use praxis_filter::Rejection;
 
     use super::*;
     use crate::http::pingora::handler::{response_filter::run_response_filters, retry_util::release_retry_state};
@@ -1475,6 +1473,7 @@ mod tests {
             Box::new(SelectedUpstreamUppercaseFilter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         // Simulate pre-read having buffered the canonical body, and an upstream
         // having been selected during the request phase.
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"original")]));
@@ -1507,6 +1506,7 @@ mod tests {
             (b"-", Some(b"")),
         ] {
             let mut ctx = make_ctx();
+            ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
             ctx.pre_read_body = Some(VecDeque::from([Bytes::copy_from_slice(original)]));
             ctx.upstream = Some(make_test_upstream());
             let result = run_pipeline(&pipeline, make_request(), &mut ctx).await.unwrap();
@@ -1534,7 +1534,7 @@ mod tests {
         let mut pipeline = participant_pipeline("widen_body_modes", || Box::new(WidenBodyModesFilter));
         pipeline.apply_body_limits(Some(4), Some(7), false).unwrap();
         let mut ctx = make_ctx();
-        ctx.request_body_mode = pipeline.body_capabilities().request_body_mode;
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.response_body_mode = pipeline.body_capabilities().response_body_mode;
         let result = run_pipeline(&pipeline, make_request(), &mut ctx).await.unwrap();
         assert!(matches!(result.action, FilterAction::Continue));
@@ -1555,6 +1555,7 @@ mod tests {
             Box::new(SelectedUpstreamReject413Filter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.cluster = Some(Arc::from("backend"));
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"body")]));
         ctx.upstream = Some(make_test_upstream());
@@ -1580,6 +1581,7 @@ mod tests {
     async fn selected_upstream_phase_error_propagates() {
         let pipeline = participant_pipeline("selected_upstream_error", || Box::new(SelectedUpstreamErrorFilter));
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"body")]));
         ctx.upstream = Some(make_test_upstream());
 
@@ -1601,6 +1603,7 @@ mod tests {
             Box::new(SelectedUpstreamUppercaseFilter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"original")]));
         // No upstream selected -> phase must not run.
 

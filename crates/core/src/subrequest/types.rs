@@ -259,6 +259,14 @@ pub enum SubRequestError {
         max_connections: usize,
     },
 
+    /// A connector that does not wait for admission found every slot busy.
+    /// Nothing was sent.
+    #[error("sub-request admission unavailable (all {max_connections} slots busy, not waiting)")]
+    AdmissionUnavailable {
+        /// Configured concurrency limit.
+        max_connections: usize,
+    },
+
     /// Failed to connect to the upstream.
     #[error("sub-request connect error: {0}")]
     Connect(String),
