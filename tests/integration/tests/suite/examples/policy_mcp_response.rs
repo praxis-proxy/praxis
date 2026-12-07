@@ -179,7 +179,7 @@ fn failure_mode_open_passes_an_uninspectable_response_through() {
 }
 
 // -----------------------------------------------------------------------------
-// Utilities
+// Test Utilities
 // -----------------------------------------------------------------------------
 
 /// Serve `upstream` from a backend behind the example and return the raw
@@ -220,6 +220,8 @@ fn load_example(proxy_port: u16, backend_port: u16) -> Config {
 /// Same as [`load_example`] but with `failure_mode: open` on the policy filter
 /// and `allow_open_security_filters` enabled, so an uninspectable response
 /// passes through instead of failing closed.
+///
+/// [`load_example`]: load_example
 fn load_example_open(proxy_port: u16, backend_port: u16) -> Config {
     let example = example_config_path("security/policy-mcp-response.yaml");
     let policy = format!("{}/fixtures/mcp-response-policy.yaml", env!("CARGO_MANIFEST_DIR"));

@@ -58,11 +58,7 @@ impl ParsedEnvelope {
         self.0.get(name)
     }
 
-    /// Identify a JSON-RPC error without treating arbitrary objects as errors.
-    ///
-    /// A response carries exactly one of `result` or `error`, so an envelope
-    /// that also has a `result` is not an error: treating it as one would let
-    /// that result skip inspection.
+    /// Return whether the envelope is a valid JSON-RPC error with no `result`.
     pub(super) fn is_json_rpc_error(&self) -> bool {
         let Some(object) = self.0.as_object() else {
             return false;
@@ -238,26 +234,18 @@ pub(super) fn reserialize_json_rpc_body(envelope: serde_json::Value, method: &st
 // Response-side: body → typed ContentPart list (post-phase)
 // -----------------------------------------------------------------------------
 
-/// Build the typed CMF `ContentPart` list from a JSON-RPC *response*
-/// body — the post-phase mirror of [`build_content_for_method`].
-/// `tools/call` produces a structured `ToolResult`, `resources/read` one
-/// `Resource` per entry and `prompts/get` one `PromptResult` (see
-/// [`build_resource_result`] and [`build_prompt_result`]). Other methods
-/// produce no content parts.
+/// Build CMF content for `tools/call`, `resources/read`, or `prompts/get` responses.
 ///
-/// The actual tool data lives in `result.content[].text` (a
-/// JSON-stringified payload) and/or `result.structuredContent`. We prefer
-/// `structuredContent` for `result.*` projection; alongside it,
-/// expose each text block as CMF Text for whole-message scanners. Without
-/// structured content, fold **every** text block. A lone text block that
-/// parses as JSON is exposed as that
-/// object (so `result.<field>` predicates resolve); otherwise the raw
-/// text — or the concatenation of multiple blocks — is wrapped as
-/// `{ "text": "<raw>" }` so `result.text` predicates still resolve.
+/// Tool results expose `structuredContent` when present, plus each text block
+/// as a `Text` part for whole-message scanners. Otherwise, a single JSON text
+/// block becomes the result value; raw or multiple text blocks become
+/// `{ "text": "<raw>" }`, with multiple blocks joined by newlines.
 ///
-/// PPE's `result.*` projection still prefers the structured `ToolResult`;
-/// secondary Text parts are visible only to scanners of the whole CMF
-/// message. No-mutation allows keep the original response bytes.
+/// Supported resource and prompt results yield one typed part, including
+/// empty results. Missing results, unsupported methods, and uninspectable
+/// results yield no parts. See [`PolicyFilter`] for supported response shapes.
+///
+/// [`PolicyFilter`]: super::PolicyFilter
 #[expect(
     clippy::too_many_lines,
     reason = "per-method envelope orchestration; splitting per-method obscures the JSON-RPC shape"
@@ -327,20 +315,13 @@ pub(super) fn build_response_content_for_method(
     parts
 }
 
-/// `resources/read` response → one `ContentPart::Resource` per
-/// `result.contents[]` entry, in order.
+/// Build one `ContentPart::Resource` from a `resources/read` result.
 ///
-/// Every entry gets a part, a `blob`-only entry included (with no `content`),
-/// so part `i` always corresponds to entry `i` on write-back.
+/// An empty `contents` list or a blob-only entry yields a part with no
+/// `content`. Missing `contents`, multiple entries, or an entry that fails
+/// [`is_inspectable_resource_entry`] yield no parts.
 ///
-/// Limitation: PPE projects only the first `Resource` part of a message, so
-/// entries after the first would reach the client uninspected. A response with
-/// more than one entry is therefore uninspectable: this returns no parts and
-/// the caller fails it closed. This lifts once PPE issue 76 projects every
-/// part. No text is joined across entries.
-///
-/// An entry that is not [inspectable](is_inspectable_resource_entry) also
-/// returns no parts, so a malformed entry cannot pass through uninspected.
+/// [`is_inspectable_resource_entry`]: is_inspectable_resource_entry
 fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlation_id: &str) -> Vec<ContentPart> {
     let Some(entries) = result.get("contents").and_then(serde_json::Value::as_array) else {
         return Vec::new();
@@ -377,8 +358,7 @@ fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlat
 
 /// Whether a `resources/read` entry has a shape policy can inspect: an object
 /// with a string `uri`, exactly one of a string `text` or `blob`, and a string
-/// `mimeType` when present. Any other entry would reach the client without its
-/// text being inspected, so the response is failed closed instead.
+/// `mimeType` when present.
 fn is_inspectable_resource_entry(entry: &serde_json::Value) -> bool {
     let Some(object) = entry.as_object() else {
         return false;
@@ -392,19 +372,13 @@ fn is_inspectable_resource_entry(entry: &serde_json::Value) -> bool {
     uri && one_body && mime_type
 }
 
-/// `prompts/get` response → one `ContentPart::PromptResult`.
+/// Build one `ContentPart::PromptResult` from a `prompts/get` result.
 ///
-/// `content` is the first message's text, which is what PPE inspects today.
-/// No text is joined across messages.
+/// `content` holds the message's text, or is absent for an empty `messages`
+/// list. Missing `messages`, multiple messages, a non-string `description`,
+/// or a message that fails [`is_inspectable_prompt_message`] yield no parts.
 ///
-/// Limitation: PPE inspects only the first message, so messages after the
-/// first would reach the client uninspected. A response with more than one
-/// message is therefore uninspectable: this returns no parts and the caller
-/// fails it closed. This lifts once PPE issue 76 projects every message.
-///
-/// A message that is not [inspectable](is_inspectable_prompt_message), or a
-/// non-string `description`, also returns no parts, so a malformed or
-/// non-text message cannot pass through uninspected.
+/// [`is_inspectable_prompt_message`]: is_inspectable_prompt_message
 fn build_prompt_result(result: &serde_json::Value, entity_name: &str, correlation_id: &str) -> Vec<ContentPart> {
     // A valid prompt with no messages still yields a part (no `content`), so
     // it is not mistaken for an uninspectable response and failed closed.
@@ -431,8 +405,7 @@ fn build_prompt_result(result: &serde_json::Value, entity_name: &str, correlatio
 
 /// Whether a `prompts/get` message has a shape policy can inspect: an object
 /// with role `user` or `assistant` and one `text` content block with a string
-/// `text`. Other blocks (image, audio, embedded resource, a list of blocks)
-/// are not inspected yet, so a message carrying one fails the response closed.
+/// `text`.
 fn is_inspectable_prompt_message(message: &serde_json::Value) -> bool {
     let role = matches!(string_field(message, "role"), Some("user" | "assistant"));
     let text = message.get("content").is_some_and(|content| {
@@ -460,8 +433,7 @@ fn prompt_message(message: &serde_json::Value) -> Message {
 }
 
 /// The text of an MCP prompt message's `content` block, when that block is
-/// `text`. MCP gives a message exactly one block; anything else is rejected
-/// before this runs (see [`is_inspectable_prompt_message`]).
+/// `text`.
 fn message_text(message: &serde_json::Value) -> Option<&str> {
     message
         .get("content")
@@ -473,25 +445,18 @@ fn message_text(message: &serde_json::Value) -> Option<&str> {
 // Response-side: re-serialize mutated payload back into the body
 // -----------------------------------------------------------------------------
 
-/// Re-serialize a JSON-RPC response body, replacing only the fields
-/// the post-phase policy pipeline mutated. Mirror of
-/// [`reserialize_json_rpc_body`] for the response side.
+/// Rewrite a JSON-RPC response body from the vetted CMF message.
 ///
-/// When the original response carried a `result.content` array, the
-/// **entire** array is replaced with a single canonical text block
-/// holding the vetted `ToolResult.content` (JSON-stringified — the
-/// legacy JSON-RPC shape every client supports). Collapsing to one block is
-/// deliberate: a mutator rewrites the selected `ToolResult`, not each parallel
-/// text or binary representation. Dropping the original blocks prevents a
-/// stale unmodified copy from surviving the mutation.
+/// A tool's `result.content` array becomes one text block containing the
+/// JSON-serialized `ToolResult.content`. Its `structuredContent` follows the
+/// same value when the original result had that field.
 ///
-/// `result.structuredContent` is mirrored to the same value, but
-/// only when the original response already had it (we don't invent
-/// fields).
+/// Resource and prompt results follow [`rewrite_resource_result`] and
+/// [`rewrite_prompt_result`]. Unsupported methods or unmappable edits return
+/// `None`.
 ///
-/// `resources/read` and `prompts/get` are rewritten from the one folded part
-/// [`build_response_content_for_method`] built; see [`rewrite_resource_result`]
-/// and [`rewrite_prompt_result`].
+/// [`rewrite_resource_result`]: rewrite_resource_result
+/// [`rewrite_prompt_result`]: rewrite_prompt_result
 pub(super) fn reserialize_json_rpc_response_body(
     envelope: serde_json::Value,
     method: &str,
@@ -532,13 +497,11 @@ fn rewrite_tool_result(result_obj: &mut serde_json::Map<String, serde_json::Valu
 
 /// Rewrite a `resources/read` result from the vetted `Resource` parts.
 ///
-/// Part `i` is written into `result.contents[i]` (see
-/// [`build_resource_result`]), so the response keeps its entries and their
-/// order. Only `text` and `mimeType` change; `uri` and `blob` stay as sent.
+/// Only `text` and `mimeType` change; `uri`, `blob`, and entry order are
+/// preserved. Removed text becomes empty text; a removed MIME type is omitted.
 ///
-/// A plugin may drop, add or reorder parts. Pairing by position is safe only
-/// when there is one vetted part per entry, each carrying its entry's URI, so
-/// anything else returns `None` and the caller denies the response.
+/// Return `None` unless there is one resource part per entry and each part
+/// matches its entry's URI when present.
 fn rewrite_resource_result(
     result_obj: &mut serde_json::Map<String, serde_json::Value>,
     message: &Message,
@@ -582,17 +545,13 @@ fn rewrite_resource_result(
 
 /// Rewrite a `prompts/get` result from the vetted `PromptResult`.
 ///
-/// The response keeps its message and role. The message's text comes from
-/// `PromptResult.content`, the copy policy inspects and the PPE host guide
-/// makes authoritative. Removed text is sent as empty text, never the
-/// original. `result.description` follows the vetted value.
+/// `PromptResult.content` supplies the message's text; removed text becomes
+/// empty text. The role is preserved, and `description` follows the vetted
+/// value.
 ///
-/// The text also sits in `PromptResult.messages[0]`, which PPE never edits.
-/// A host plugin that changed that copy to something other than `content`
-/// made an edit that cannot be honoured, so this returns `None` and the
-/// caller denies the response. A prompt with more than one message is
-/// rejected before policy runs (see [`build_prompt_result`]), and is refused
-/// here too rather than sending later messages unvetted.
+/// Return `None` for a missing prompt part, more than one original message,
+/// or an edit to `PromptResult.messages[0]` that differs from both the original
+/// text and the vetted `content`.
 fn rewrite_prompt_result(result_obj: &mut serde_json::Map<String, serde_json::Value>, message: &Message) -> Option<()> {
     let prompt = message.content.iter().find_map(|part| match part {
         ContentPart::PromptResult { content } => Some(content),
@@ -626,8 +585,7 @@ fn first_text_part(message: &Message) -> Option<&str> {
     })
 }
 
-/// Set the text of an MCP prompt message: the `text` block [`message_text`]
-/// reads. A message with no text block is left unchanged.
+/// Set an MCP prompt message's text, leaving messages without a text block unchanged.
 fn set_message_text(message: &mut serde_json::Value, text: &str) {
     let block = message
         .get_mut("content")

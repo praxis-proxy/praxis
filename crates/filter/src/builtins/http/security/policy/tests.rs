@@ -3682,6 +3682,8 @@ const PROMPT_REWRITE_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"descri
      {"role":"user","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#;
 
 /// The original text of the message in [`PROMPT_REWRITE_BODY`].
+///
+/// [`PROMPT_REWRITE_BODY`]: PROMPT_REWRITE_BODY
 const PROMPT_ORIGINAL_TEXT: &str = "SSN 123-45-6789";
 
 /// A successful `summarize` prompt result part with the given vetted fields.
@@ -3706,6 +3708,8 @@ fn prompt_result_part(
 }
 
 /// Write back a vetted `content` and `messages[0]` text over [`PROMPT_REWRITE_BODY`].
+///
+/// [`PROMPT_REWRITE_BODY`]: PROMPT_REWRITE_BODY
 fn rewrite_prompt(content: &str, nested: &str) -> Option<bytes::Bytes> {
     use ppe::praxis_policy_core::cmf::{Message, Role};
 
@@ -4550,6 +4554,8 @@ impl HookHandler<CmfHook> for ContentDropper {
 }
 
 /// Factory serving [`ContentDropper`] on the prompt and resource post hooks.
+///
+/// [`ContentDropper`]: ContentDropper
 struct ContentDropperFactory;
 
 impl PluginFactory for ContentDropperFactory {
@@ -9893,6 +9899,8 @@ async fn uninspectable_prompt_and_resource_responses_fail_closed() {
 }
 
 /// Write a `route` whose post hook runs [`ContentDropper`].
+///
+/// [`ContentDropper`]: ContentDropper
 fn write_content_dropper_config(route: &str) -> (TempDir, String) {
     register_policy_plugin_factory("test/content-dropper", Arc::new(|| Box::new(ContentDropperFactory)));
     let (dir, path) = write_entity_config_with_routes(&format!(

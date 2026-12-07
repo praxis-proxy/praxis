@@ -650,14 +650,10 @@ pub(super) enum ResponseCustomState {
 /// filters execute in reverse order.
 ///
 /// `body_access: read_write` also enables response-phase `tool:`, `prompt:`,
-/// and `resource:` rules, including attribute-only `post_invocation` rules. Under `read_only`, these
-/// rules are skipped and a warning is emitted. A response-only route adds no
-/// request-phase route rule; identity checks and `global` policy still apply.
-/// When tool response hooks are configured, a nonempty classified `tools/call`
-/// response that is malformed or contains neither a result nor a valid
-/// JSON-RPC error produces a filter error instead of silently skipping
-/// inspection. The pipeline's `failure_mode` controls that error; valid
-/// JSON-RPC error responses continue unchanged.
+/// and `resource:` rules, including attribute-only `post_invocation` rules.
+/// Under `read_only`, these rules are skipped and a warning is emitted. A
+/// response-only route adds no request-phase route rule; identity checks and
+/// `global` policy still apply.
 ///
 /// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
 /// On a `resource:` route, `result.content` (the entry's `text`) and
@@ -669,25 +665,19 @@ pub(super) enum ResponseCustomState {
 /// `PromptResult.content` is the authoritative text of the first message; an
 /// edit to `messages[0]` that conflicts with it rejects the response.
 ///
-/// A `resources/read` response with more than one `contents` entry, or a
-/// `prompts/get` response with more than one message, cannot be fully
-/// inspected today because PPE reads only the first one. Such a response
-/// produces a filter error that `failure_mode` controls: `closed` (the
-/// default) fails the response, so the client receives an error instead of
-/// its body; `open` passes the body through unfiltered. This limit lifts once
-/// PPE inspects every entry.
+/// A `resources/read` result supports zero or one `contents` entry. The entry
+/// must be an object with a string `uri`, exactly one of a string `text` or
+/// `blob`, and, if present, a string `mimeType`. A `prompts/get` result supports
+/// zero or one message, with role `user` or `assistant` and one `text` content
+/// block containing a string `text`; `description` must be a string when
+/// present. Other prompt content types are uninspectable.
 ///
-/// The filter also rejects a response whose entries are not in a shape it can
-/// inspect, following the MCP schema. Each `contents` entry of a
-/// `resources/read` response must be an object with a string `uri`, exactly
-/// one of a string `text` or `blob`, and, if present, a string `mimeType`.
-/// Each `prompts/get` message must be an object with role `user` or
-/// `assistant` and a single `text` content block; a non-string `description`
-/// is also rejected. Prompt messages with `image`, `audio`, `resource_link`, or
-/// embedded `resource` content are rejected for now because their content is
-/// not inspected. Like the limit above, such a response produces a filter error
-/// that `failure_mode` controls: `closed` fails it, `open` passes it through
-/// unfiltered.
+/// When a method has a response hook, a nonempty response that is malformed
+/// or contains neither an inspectable result nor a valid JSON-RPC error
+/// produces a filter error. The pipeline's `failure_mode` controls that error:
+/// `closed` fails the response; `open` passes the body through unfiltered.
+/// Valid JSON-RPC errors reach prompt and resource hooks without result
+/// content; tool errors continue unchanged.
 ///
 /// Policies with MCP entity routes cannot declare `authorization:` on an
 /// `http:` route. Use `global` for shared authorization; route-scoped
@@ -2040,8 +2030,7 @@ impl PolicyFilter {
         state.identity = Some(identity);
     }
 
-    /// Whether the policy has a response hook for this MCP method, so a
-    /// response it cannot inspect must fail closed rather than pass through.
+    /// Whether the policy requires response inspection for this MCP method.
     fn inspects_mcp_response(&self, method: &str) -> bool {
         match method {
             "tools/call" => self.mcp_post_tool,
