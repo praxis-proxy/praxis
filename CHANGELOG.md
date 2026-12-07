@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Response filters can tell when an upstream response ended with its head:
+  the HTTP adapter publishes `UpstreamResponseEndedAtHead` in the request
+  extensions before `on_response` runs (#1743). An HTTP/2 response that ends
+  on its HEADERS frame without `Content-Length` runs no body hook, so this is
+  the only end-of-stream signal for it.
+
 - The `policy` filter registers Policy's Vault secret provider, so a
   `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
