@@ -9,9 +9,11 @@ publish = false
 
 [features]
 # The network backend of the proxy under test; see tests/integration/Cargo.toml.
-default = ["pingora"]
+default = ["pingora", "policy-builtins"]
 pingora = ["praxis-test-utils/pingora"]
 hyper = ["praxis-test-utils/hyper"]
+# The `policy` filter, for the authentication challenge tests.
+policy-builtins = ["praxis-test-utils/policy-builtins"]
 
 [lints]
 workspace = true
@@ -22,5 +24,6 @@ http = { workspace = true }
 praxis-core = { workspace = true }
 praxis-test-utils = { workspace = true }
 rustls = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros"] }
 tokio-rustls = { workspace = true }

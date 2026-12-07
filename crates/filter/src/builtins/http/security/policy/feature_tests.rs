@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig},
+    config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
     filter::{PolicyFilter, declares_rate_limits},
 };
 
@@ -286,6 +286,7 @@ pub(super) fn filter_config(config_path: String) -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: std::collections::HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     }
 }
 

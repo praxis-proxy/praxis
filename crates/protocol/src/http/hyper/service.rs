@@ -538,6 +538,7 @@ mod tests {
     /// The facts of a plain connection from a local client.
     fn facts() -> Arc<ConnectionFacts> {
         Arc::new(ConnectionFacts {
+            local: None,
             peer: "127.0.0.1:40000".parse().unwrap(),
             tls: false,
             peer_identity: None,

@@ -19,7 +19,10 @@ use praxis_core::{
 };
 
 use super::continuation::FilteredSubrequestContinuation;
-use crate::{FilterError, FilterPipeline, SubRequest, SubResponse, actions::Rejection, extensions::RequestExtensions};
+use crate::{
+    FilterError, FilterPipeline, SubRequest, SubRequestResponseMode, SubResponse, actions::Rejection,
+    extensions::RequestExtensions,
+};
 
 // -----------------------------------------------------------------------------
 // Downstream Runtime
@@ -35,6 +38,10 @@ use crate::{FilterError, FilterPipeline, SubRequest, SubResponse, actions::Rejec
 pub struct SubrequestRuntime {
     /// Original downstream client address.
     pub(crate) client_addr: Option<std::net::IpAddr>,
+    /// Original downstream client address and port.
+    pub(crate) client_socket_addr: Option<SocketAddr>,
+    /// Local address and port the original downstream connection arrived on.
+    pub(crate) local_socket_addr: Option<SocketAddr>,
     /// Whether the original downstream uses TLS.
     pub(crate) downstream_tls: bool,
     /// Verified downstream peer identity.
@@ -49,7 +56,8 @@ impl SubrequestRuntime {
     /// `client_addr`, `downstream_tls`, and `peer_identity` come from the
     /// originating client connection; `request_start` is the instant the logical
     /// client request began, used for consistent duration accounting across the
-    /// sub-request.
+    /// sub-request. The connection's socket addresses stay unset; use
+    /// [`from_context`](Self::from_context) to carry them too.
     #[must_use]
     pub fn new(
         client_addr: Option<std::net::IpAddr>,
@@ -59,9 +67,25 @@ impl SubrequestRuntime {
     ) -> Self {
         Self {
             client_addr,
+            client_socket_addr: None,
+            local_socket_addr: None,
             downstream_tls,
             peer_identity,
             request_start,
+        }
+    }
+
+    /// Capture every downstream attribute of `ctx`, including the
+    /// connection's client and local socket addresses.
+    #[must_use]
+    pub fn from_context(ctx: &crate::HttpFilterContext<'_>) -> Self {
+        Self {
+            client_addr: ctx.client_addr,
+            client_socket_addr: ctx.client_socket_addr,
+            local_socket_addr: ctx.local_socket_addr,
+            downstream_tls: ctx.downstream_tls,
+            peer_identity: ctx.peer_identity.clone(),
+            request_start: ctx.request_start,
         }
     }
 }
@@ -302,6 +326,31 @@ pub enum CalloutOutcome {
         limit: usize,
     },
 }
+
+// -----------------------------------------------------------------------------
+// Staged Response Mode
+// -----------------------------------------------------------------------------
+
+/// Response delivery a caller stages for one callout.
+///
+/// Insert it in the request extensions passed to
+/// [`run`](super::FilteredSubrequestExecutor::run) to choose buffered or
+/// streaming delivery without a chain filter selecting it. Chain filters see
+/// the staged mode through
+/// [`subrequest_response_mode`](crate::HttpFilterContext::subrequest_response_mode),
+/// and the executor applies it again before dispatch, so they cannot change
+/// it. Staging [`SubRequestResponseMode::Streaming`] on a chain that buffers
+/// response bodies ([`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer))
+/// fails the callout before any chain filter runs.
+///
+/// ```
+/// use praxis_filter::{RequestExtensions, StagedResponseMode, SubRequestResponseMode};
+///
+/// let mut extensions = RequestExtensions::default();
+/// extensions.insert(StagedResponseMode(SubRequestResponseMode::Streaming));
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedResponseMode(pub SubRequestResponseMode);
 
 // -----------------------------------------------------------------------------
 // Staged Upstream

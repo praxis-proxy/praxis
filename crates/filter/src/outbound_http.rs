@@ -9,7 +9,7 @@ use praxis_core::{connectivity::PreparedTarget, subrequest::SubRequestClient};
 
 use crate::{
     CalloutOutcome, FilterError, FilterPipeline, FilteredSubrequestExecutor, HttpFilterContext, RequestExtensions,
-    StagedUpstream, StagedUpstreamFallback, SubRequest, SubrequestRuntime,
+    StagedResponseMode, StagedUpstream, StagedUpstreamFallback, SubRequest, SubrequestRuntime,
 };
 
 /// Transport requirements declared by a filter that adopts Core binding.
@@ -37,11 +37,14 @@ impl OutboundHttpRequirements {
         {
             return Err("outbound HTTP callout requires a staged destination".into());
         }
-        if mode == Some(Streaming) && !self.requires_streaming {
+        // A caller may also stage the mode in its extensions; an explicit mode
+        // replaces it below, so check whichever one the executor will apply.
+        let effective = mode.or_else(|| extensions.get::<StagedResponseMode>().map(|staged| staged.0));
+        if effective == Some(Streaming) && !self.requires_streaming {
             return Err("outbound HTTP caller must declare streaming support".into());
         }
         if let Some(selected) = mode.or_else(|| self.requires_streaming.then_some(Streaming)) {
-            extensions.insert(CalloutMode(selected));
+            extensions.insert(StagedResponseMode(selected));
         }
         Ok(())
     }
@@ -68,9 +71,6 @@ pub struct OutboundHttpClient {
     depth: u8,
 }
 
-/// Call-scoped transport mode consumed by the executor before filter hooks.
-pub(crate) struct CalloutMode(pub(crate) crate::SubRequestResponseMode);
-
 /// A classified callout result and the transport failure behind any synthetic response.
 pub struct OutboundHttpOutcome {
     /// Response or size-limit outcome seen by the caller.
@@ -87,12 +87,7 @@ impl OutboundHttpClient {
             binding: ctx.extensions.outbound.binding.clone()?,
             client: ctx.subrequest_client()?.clone(),
             depth: ctx.extensions.outbound.depth,
-            runtime: SubrequestRuntime::new(
-                ctx.client_addr,
-                ctx.downstream_tls,
-                ctx.peer_identity.clone(),
-                ctx.request_start,
-            ),
+            runtime: SubrequestRuntime::from_context(ctx),
         })
     }
 
@@ -412,6 +407,43 @@ mod tests {
         ));
         assert_eq!(ctx.extensions.get::<ObservedStatuses>().unwrap().0, [201, 202]);
         assert!(ctx.outbound_http().is_none(), "the binding is scoped to the invocation");
+    }
+
+    #[test]
+    fn staged_streaming_requires_a_streaming_declaration() {
+        use crate::{
+            RequestExtensions, StagedResponseMode,
+            SubRequestResponseMode::{Buffered, Streaming},
+        };
+
+        let staged = || {
+            let mut extensions = RequestExtensions::default();
+            extensions.insert(StagedResponseMode(Streaming));
+            extensions
+        };
+        let undeclared = OutboundHttpRequirements::default();
+        let error = undeclared
+            .prepare(&mut staged(), None)
+            .expect_err("a staged streaming mode must not bypass the declaration");
+        assert!(error.to_string().contains("declare streaming support"), "{error}");
+
+        let mut extensions = staged();
+        undeclared
+            .prepare(&mut extensions, Some(Buffered))
+            .expect("an explicit buffered mode replaces the staged one");
+        assert_eq!(
+            extensions.get::<StagedResponseMode>(),
+            Some(&StagedResponseMode(Buffered)),
+            "the explicit mode is what the executor applies"
+        );
+
+        let declared = OutboundHttpRequirements {
+            requires_streaming: true,
+            ..OutboundHttpRequirements::default()
+        };
+        declared
+            .prepare(&mut staged(), None)
+            .expect("a streaming caller may stage streaming");
     }
 
     #[test]

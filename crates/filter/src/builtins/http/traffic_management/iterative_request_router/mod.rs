@@ -673,12 +673,7 @@ impl IterativeRequestRouterFilter {
             depth,
             max_response_bytes,
             self.max_state_bytes,
-            SubrequestRuntime {
-                client_addr: ctx.client_addr,
-                downstream_tls: ctx.downstream_tls,
-                peer_identity: ctx.peer_identity.clone(),
-                request_start: ctx.request_start,
-            },
+            SubrequestRuntime::from_context(ctx),
             self.step_pipelines.clone(),
             self.step_timeout,
         );
