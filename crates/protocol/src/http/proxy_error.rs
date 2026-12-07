@@ -4,9 +4,9 @@
 //! Classified proxy errors and their downstream formatting.
 //!
 //! Backend-neutral: both the Pingora and hyper adapters classify fatal
-//! proxy failures into a [`ProxyError`] and render it with
-//! [`format_error_response`], so the wire format is identical across
-//! adapters.
+//! proxy failures into a [`ProxyError`](crate::http::proxy_error::ProxyError)
+//! and render it with [`format_error_response`](crate::http::proxy_error::format_error_response),
+//! so the wire format is identical across adapters.
 
 use http::HeaderValue;
 use praxis_filter::{ErrorResponseContext, ErrorResponseFormatterHandle, FormattedErrorResponse};
