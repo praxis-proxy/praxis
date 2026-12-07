@@ -26,8 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   pipeline rebuild. The knob is opt-in, requires the `config-reload` build
   feature and at least one of `tls.client_cert` or `tls.ca`, and reuses a
   refcounted per-path-set watcher across config reloads. TLS and HTTPS health
-  probes rebuild their connector when the material rotates, so probes never
-  keep presenting an expired identity after the data path has rotated.
+  probes attempt to rebuild their connector after the data path rotates. If the
+  rebuild fails, the probe keeps the previous connector and retries on the
+  next probe.
   Existing connections keep their negotiated TLS, matching listener reload
   semantics. See `docs/operating/tls.md`.
 
@@ -86,6 +87,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Core policy-enforcement guide with PPE use cases, integration conditions,
   and links from onboarding, architecture, and security documentation.
+- Experimental `bandwidth` filter-library support for independent upload
+  and download budgets, per downstream connection or source IP, with burst
+  allowances, bounded tracking, and cancellable prefix reservations. Optional
+  `ipv6_prefix_len` groups IPv6 clients by a configured network prefix.
+
 - Expose compact JSON sizing and capped serialization utilities in
   `praxis_filter::json_size` for built-in and external filters.
 - Add cluster-staged callouts behind the experimental `chain-binding` feature
@@ -126,7 +132,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   are rejected at startup. Unrepresentable clock values leave the timestamp unset.
 
 
+- Experimental `runtime.overload_actions` (requires
+  `runtime.overload_gauges` and the `overload-actions` Cargo feature)
+  requests allocator purging under memory pressure when a callback is registered,
+  disables HTTP/1
+  keep-alive above 50% pressure with recovery at 40%, and fails
+  `/ready` after sustained saturation. It now includes validated per-resource
+  bands, server-scoped transport admission, connect/header timeout scaling,
+  and idle pool aging, with
+  `praxis_overload_action` exposing the applied policy.
+  The Unix binary registers its jemalloc callback automatically; embedded hosts
+  must register an allocator callback themselves.
+  `runtime.overload_purge: false` disables explicit allocator purging while
+  retaining the other overload actions; changing it requires a restart.
+
+- `praxis_filter_active{filter}` reports running or awaiting HTTP and TCP filter
+  hooks, including branch request hooks. `praxis_body_buffer_bytes` reports
+  retained body payload through buffer freezing and shared body ownership.
+  Both metrics are independent of overload protection.
+
 ### Changed
+
+- **Breaking:** `metrics.labels` takes one `true`/`false` setting per
+  dimension instead of the `disabled` list. The list could only remove a
+  dimension, so the new off-by-default `status_code` would have needed a
+  second, opposite list; one setting per dimension adds it without adding
+  a config surface. Omitted dimensions keep their defaults. A config using
+  `disabled` is rejected at startup with a message naming its replacement;
+  configs that never set `metrics.labels` are unaffected. Migrate
+  `disabled: [route, endpoint]` to `route: false` and `endpoint: false`.
+  A dimension set more than once is rejected rather than resolved to the
+  last value, matching how every other config struct treats a repeated
+  field.
 
 - Update the policy engine from PPE 0.6.0 to 0.7.0, including Limitador
   0.14.1. This removes `heapless` and its nine temporary RustSec advisory
