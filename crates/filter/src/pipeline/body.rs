@@ -80,6 +80,49 @@ pub(super) fn compute_body_capabilities(filters: &[PipelineFilter]) -> BodyCapab
     caps
 }
 
+/// Merge this request's participating body requirements across every request phase.
+pub(super) fn request_body_capabilities_for(filters: &[PipelineFilter], request: &crate::Request) -> BodyCapabilities {
+    let mut caps = BodyCapabilities::default();
+    for pf in filters {
+        let AnyFilter::Http(filter) = &pf.filter else { continue };
+        if !crate::condition::may_execute_before_body(&pf.conditions, request) {
+            if has_request_body_access(pf) {
+                tracing::debug!(filter = filter.name(), method = %request.method,
+                    "filter excluded from full-body read by method/path conditions");
+            }
+            continue;
+        }
+        match effective_request_body_phase(pf) {
+            RequestBodyPhase::PreRead => {
+                accumulate_request_body(&mut caps, filter.as_ref());
+            },
+            RequestBodyPhase::BoundUpstream => {
+                #[cfg(feature = "bound-upstream-request-body")]
+                accumulate_bound_upstream_request_body(&mut caps, filter.as_ref());
+            },
+            RequestBodyPhase::None => {},
+        }
+        accumulate_selected_upstream_request_body(&mut caps, filter.as_ref());
+    }
+    caps
+}
+
+/// Whether this top-level filter contributes to any request-body phase.
+fn has_request_body_access(pf: &PipelineFilter) -> bool {
+    effective_request_body_phase(pf) != RequestBodyPhase::None
+        || matches!(&pf.filter, AnyFilter::Http(filter) if filter.selected_upstream_request_body_access() != BodyAccess::None)
+}
+
+/// Conditional body participants across pre-read, bound, and selected phases.
+pub(super) fn conditional_request_body_indices(filters: &[PipelineFilter]) -> Vec<usize> {
+    filters
+        .iter()
+        .enumerate()
+        .filter(|(_, pf)| !pf.conditions.is_empty() && has_request_body_access(pf))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Precompute the pipeline indices of filters that declared body access.
 ///
 /// The body-chunk loops run once per chunk; walking only these indices
@@ -742,6 +785,8 @@ mod tests {
         let branch_filter = PipelineFilter {
             filter_id: 100,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -759,6 +804,8 @@ mod tests {
         let parent = PipelineFilter {
             filter_id: 0,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![branch],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -824,6 +871,8 @@ mod tests {
         let parent = PipelineFilter {
             filter_id: 0,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![branch],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -859,6 +908,8 @@ mod tests {
         let parent = PipelineFilter {
             filter_id: 0,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![branch],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -986,6 +1037,8 @@ mod tests {
         let parent = PipelineFilter {
             filter_id: 0,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![branch],
             conditions: vec![],
             failure_mode: FailureMode::default(),
@@ -1111,6 +1164,8 @@ mod tests {
         let parent = PipelineFilter {
             filter_id: 0,
             is_security: false,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
             branches: vec![branch],
             conditions: vec![],
             failure_mode: FailureMode::default(),

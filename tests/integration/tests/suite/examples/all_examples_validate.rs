@@ -36,6 +36,11 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
+        // The Hyper adapter rejects this Pingora-only passthrough config.
+        #[cfg(feature = "hyper")]
+        if path.file_name().is_some_and(|name| name == "websocket.yaml") {
+            continue;
+        }
         #[cfg(not(feature = "tls-health-check"))]
         if path.file_name().is_some_and(|name| name == "tls-health-check.yaml") {
             continue;
@@ -53,10 +58,11 @@ fn every_example_resolves_its_pipelines() {
             continue;
         }
         #[cfg(not(feature = "forward-proxy"))]
-        if path
-            .file_name()
-            .is_some_and(|name| name == "forward-proxy.yaml" || name == "forward-proxy-ip-acl.yaml")
-        {
+        if path.file_name().is_some_and(|name| {
+            name == "forward-proxy.yaml"
+                || name == "forward-proxy-ip-acl.yaml"
+                || name == "forward-proxy-local-service.yaml"
+        }) {
             continue;
         }
         let relative = path.strip_prefix(&root).expect("example under root");
@@ -498,6 +504,13 @@ fn write_example_with_client_cert(path: &std::path::Path, yaml: &str, cert_path:
 /// Match environment exceptions only at the stage that can produce them.
 fn skip_reason(example: &std::path::Path, failure: &ResolveFailure) -> Option<&'static str> {
     match failure {
+        ResolveFailure::Pipeline(error, _)
+            if !cfg!(feature = "chain-binding")
+                && example.to_str() == Some("observability/cloud-events-outbound-chain.yaml")
+                && error.ends_with("uses outbound_chain, which requires chain-binding") =>
+        {
+            Some("disabled chain-binding feature")
+        },
         ResolveFailure::Pipeline(error, config) => environmental(error, external_files(example), config),
         ResolveFailure::Config(error) => (!cfg!(feature = "upstream-binding")
             && matches!(
@@ -681,6 +694,14 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/assertions-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-secret-refresh.yaml" => &[ExternalFile {
+            path: "/etc/praxis/secret-refresh-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-request-context.yaml" => &[ExternalFile {
+            path: "/etc/praxis/request-context-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy.yaml" | "security/policy-context.yaml" => &[ExternalFile {
             path: "/etc/praxis/policy.yaml",
             loader: FileLoader::Policy,
@@ -691,6 +712,14 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
         }],
         "security/policy-admission.yaml" => &[ExternalFile {
             path: "/etc/praxis/admission-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-basic.yaml" => &[ExternalFile {
+            path: "/etc/praxis/basic-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-file-secret.yaml" => &[ExternalFile {
+            path: "/etc/praxis/file-secret-policy.yaml",
             loader: FileLoader::Policy,
         }],
         "security/policy-http.yaml" => &[ExternalFile {

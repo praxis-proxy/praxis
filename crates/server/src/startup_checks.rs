@@ -23,6 +23,17 @@ pub(crate) fn warn_overload_gauges_without_exporter(config: &Config) {
              be scraped"
         );
     }
+    if config.runtime.overload_actions && !config.runtime.overload_gauges {
+        tracing::warn!(
+            "runtime.overload_actions is set without runtime.overload_gauges; \
+             actions require gauges to be enabled and will have no effect"
+        );
+    }
+    if config.runtime.overload_actions && !cfg!(feature = "overload-actions") {
+        tracing::warn!(
+            "runtime.overload_actions requires a build with --features overload-actions; actions are disabled"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -103,7 +114,7 @@ pub fn check_root_privilege(allow_root: bool, euid: u32) -> Option<String> {
         "Praxis refuses to run as root (UID 0). Running a proxy as root is a security risk.\n\
          Use one of these alternatives:\n  \
          - Run as a non-root user with CAP_NET_BIND_SERVICE for low ports\n  \
-         - Use a reverse proxy or socket activation\n  \
+         - Run behind a reverse proxy or load balancer for low ports\n  \
          - Set insecure_options.allow_root: true in config to override (not recommended)"
             .to_owned(),
     )
@@ -416,7 +427,9 @@ const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
     ("hedged-requests", cfg!(feature = "hedged-requests")),
     ("hyper", cfg!(feature = "hyper")),
     ("iterative-request-router", cfg!(feature = "iterative-request-router")),
+    ("jobs-config", cfg!(feature = "jobs-config")),
     ("local-http", cfg!(feature = "local-http")),
+    ("overload-actions", cfg!(feature = "overload-actions")),
     (
         "policy-experimental-ratelimit",
         cfg!(feature = "policy-experimental-ratelimit"),
@@ -458,6 +471,25 @@ pub(crate) fn warn_admin_configured_without_feature(config: &Config) {
         tracing::warn!(
             "admin.address or admin.metrics_address is set but this build lacks the `admin-api` feature; \
             the admin API (/api/*) and health/metrics endpoints (/healthy, /ready, /metrics) are disabled"
+        );
+    }
+}
+
+/// Warn when the `jobs` section is configured but no job runtime exists yet.
+///
+/// The `jobs` bounds land before the queue that reads them, so an operator
+/// who configures the section now would otherwise get no behaviour and no
+/// explanation. Remove this once the job runtime consumes the section.
+///
+/// Compiled with the `jobs-config` feature: without it the section is an
+/// unknown key the config loader already rejects, so there is nothing to
+/// warn about.
+#[cfg(feature = "jobs-config")]
+pub(crate) fn warn_jobs_configured_without_runtime(config: &Config) {
+    if config.jobs.is_some() {
+        tracing::warn!(
+            "jobs is set but this version has no background job runtime yet; \
+            the queue settings have no effect"
         );
     }
 }
@@ -518,6 +550,19 @@ pub(crate) fn warn_policy_filter_without_feature(registry: &praxis_filter::Filte
 // Tests
 // -----------------------------------------------------------------------------
 
+/// Warn when the configured RSS backstop sits above the kernel-enforced memory cap.
+pub(crate) fn warn_overload_memory_limit(cap: Option<usize>, limit: Option<u64>) {
+    if let (Some(cap), Some(limit)) = (cap, limit)
+        && u64::try_from(cap).is_ok_and(|cap| cap > limit)
+    {
+        tracing::warn!(
+            max_memory_bytes = cap,
+            cgroup_memory_limit = limit,
+            "configured RSS cap exceeds finite cgroup limit; cgroup pressure takes precedence for overload actions"
+        );
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(
@@ -551,6 +596,21 @@ mod tests {
     fn insecure_warn_inactive_emits_nothing() {
         let warnings = capture_warnings(|| super::insecure_warn(false, "test_flag: inactive"));
         assert!(warnings.is_empty(), "inactive flag should produce no warnings");
+    }
+
+    #[test]
+    fn rss_cap_above_a_finite_cgroup_limit_warns() {
+        let warnings = capture_warnings(|| super::warn_overload_memory_limit(Some(2048), Some(1024)));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("RSS cap exceeds finite cgroup limit"));
+        for (cap, limit) in [
+            (Some(1024), Some(2048)),
+            (Some(1024), Some(1024)),
+            (None, Some(1024)),
+            (Some(2048), None),
+        ] {
+            assert!(capture_warnings(|| super::warn_overload_memory_limit(cap, limit)).is_empty());
+        }
     }
 
     #[test]
@@ -591,6 +651,29 @@ mod tests {
             let warnings = capture_warnings(|| super::warn_overload_gauges_without_exporter(config));
             assert!(warnings.is_empty(), "{label} should stay quiet: {warnings:?}");
         }
+    }
+
+    #[test]
+    fn overload_actions_without_gauges_warns() {
+        let mut config = minimal_config();
+        config.runtime.overload_actions = true;
+        let warnings = capture_warnings(|| super::warn_overload_gauges_without_exporter(&config));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("without runtime.overload_gauges")),
+            "actions without gauges should warn: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn overload_actions_requires_the_build_feature() {
+        let mut config = minimal_config();
+        config.runtime.overload_actions = true;
+        config.runtime.overload_gauges = true;
+        config.admin.metrics_address = Some("127.0.0.1:9091".to_owned());
+        let warnings = capture_warnings(|| super::warn_overload_gauges_without_exporter(&config));
+        assert_eq!(warnings.is_empty(), cfg!(feature = "overload-actions"), "{warnings:?}");
     }
 
     #[test]
@@ -1264,6 +1347,31 @@ filter_chains:
 "#,
         )
         .expect("minimal config should parse")
+    }
+
+    #[test]
+    #[cfg(feature = "jobs-config")]
+    fn warn_jobs_configured_without_runtime_emits_warning() {
+        let mut config = minimal_config();
+        config.jobs = Some(praxis_core::config::JobsConfig::default());
+        let warnings = capture_warnings(|| super::warn_jobs_configured_without_runtime(&config));
+        assert_eq!(warnings.len(), 1, "a jobs section should produce one warning");
+        assert!(
+            warnings[0].contains("jobs"),
+            "warning should name the section: got {:?}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "jobs-config")]
+    fn warn_jobs_configured_without_runtime_absent_section_emits_nothing() {
+        let config = minimal_config();
+        let warnings = capture_warnings(|| super::warn_jobs_configured_without_runtime(&config));
+        assert!(
+            warnings.is_empty(),
+            "no jobs section should produce no warnings, got: {warnings:?}"
+        );
     }
 
     #[cfg(unix)]

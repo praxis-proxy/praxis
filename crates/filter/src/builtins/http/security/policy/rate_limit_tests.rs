@@ -28,7 +28,7 @@ use ppe::{
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig},
+    config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
     filter::PolicyFilter,
     register_policy_plugin_factory,
     request_state::state_mut,
@@ -523,6 +523,7 @@ fn filter_behind(path: String, trusted_proxies: Vec<String>) -> PolicyFilter {
 pub(super) fn filter_config(path: String) -> PolicyFilterConfig {
     PolicyFilterConfig {
         config_path: path,
+        environment: None,
         allow_private_idp: false,
         trusted_private_endpoints: vec![],
         trusted_proxies: vec![],
@@ -533,6 +534,7 @@ pub(super) fn filter_config(path: String) -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     }
 }
 

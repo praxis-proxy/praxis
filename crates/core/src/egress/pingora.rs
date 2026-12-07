@@ -85,7 +85,23 @@ pub fn http_peer(spec: &PeerSpec) -> Result<HttpPeer, EgressError> {
 #[derive(Clone)]
 pub struct PingoraConnector {
     /// Shared Pingora HTTP connector.
-    pub(crate) inner: Arc<HttpConnector<()>>,
+    inner: Option<Arc<HttpConnector<()>>>,
+}
+
+impl PingoraConnector {
+    /// Offline candidates never dial, so they need neither a pool nor native TLS roots.
+    pub(crate) fn offline() -> Self {
+        Self { inner: None }
+    }
+
+    /// A connector over a new pool, offline when this one is, so deriving a
+    /// pool never lets a validation connector dial.
+    pub(crate) fn with_new_pool(&self, keepalive_pool_size: usize) -> Self {
+        match self.inner {
+            Some(_) => Self::new(keepalive_pool_size),
+            None => Self::offline(),
+        }
+    }
 }
 
 impl std::fmt::Debug for PingoraConnector {
@@ -102,7 +118,7 @@ impl Connector for PingoraConnector {
     fn new(keepalive_pool_size: usize) -> Self {
         let options = ConnectorOptions::new(keepalive_pool_size);
         Self {
-            inner: Arc::new(HttpConnector::new(Some(options))),
+            inner: Some(Arc::new(HttpConnector::new(Some(options)))),
         }
     }
 
@@ -117,6 +133,8 @@ impl Connector for PingoraConnector {
 
         let (inner, reused) = self
             .inner
+            .as_ref()
+            .ok_or(EgressError::Unavailable)?
             .get_http_session(&http_peer)
             .await
             .map_err(|err| EgressError::Connect(err.to_string()))?;
@@ -131,10 +149,12 @@ impl Connector for PingoraConnector {
     #[expect(clippy::large_stack_frames, reason = "Pingora's session types are large")]
     async fn release(&self, session: PingoraSession, keepalive: bool) {
         let PingoraSession { mut inner, peer, .. } = session;
+        let Some(pool) = self.inner.as_ref() else {
+            inner.shutdown().await;
+            return;
+        };
         if keepalive {
-            self.inner
-                .release_http_session(inner, &peer, peer.options.idle_timeout)
-                .await;
+            pool.release_http_session(inner, &peer, peer.options.idle_timeout).await;
             return;
         }
 
@@ -143,9 +163,7 @@ impl Connector for PingoraConnector {
         // the connection alive for the others. An H1 connection stays shut,
         // because unread bytes would corrupt the next response on it.
         if matches!(inner, HttpSession::H2(_)) {
-            self.inner
-                .release_http_session(inner, &peer, peer.options.idle_timeout)
-                .await;
+            pool.release_http_session(inner, &peer, peer.options.idle_timeout).await;
         }
     }
 }
@@ -274,9 +292,12 @@ fn bounded(configured: Option<Duration>, timeout: Duration) -> Duration {
     configured.map_or(timeout, |configured| configured.min(timeout))
 }
 
-/// Map a Pingora transport error onto the exchange error.
+/// Map a Pingora transport error onto the exchange error, keeping the
+/// HTTP/2 reason of any error caused by one: Pingora reports header reads
+/// as `H2Error` but body and trailer reads as `ReadError`.
 fn io_error(err: &pingora_core::Error) -> EgressError {
-    EgressError::Io(err.to_string())
+    let h2_error = err.root_cause().downcast_ref::<h2::Error>();
+    super::exchange_error(h2_error, err.to_string())
 }
 
 // -----------------------------------------------------------------------------
@@ -291,6 +312,43 @@ mod tests {
 
     use super::*;
     use crate::connectivity::ConnectionOptions;
+
+    /// A Pingora `H2Error` caused by an HTTP/2 reset with `reason`.
+    fn h2_reset(reason: h2::Reason) -> pingora_core::BError {
+        pingora_core::Error::because(pingora_core::ErrorType::H2Error, "h2 stream", h2::Error::from(reason))
+    }
+
+    #[test]
+    fn http2_reset_while_reading_the_body_keeps_its_retry_class() {
+        // Pingora reports body-read failures as `ReadError`, with the
+        // `h2::Error` as the cause.
+        let reset = pingora_core::Error::because(
+            pingora_core::ErrorType::ReadError,
+            "while read h2 response body",
+            h2::Error::from(h2::Reason::INTERNAL_ERROR),
+        );
+        assert!(
+            matches!(io_error(&reset), EgressError::Aborted(_)),
+            "a reset after the body started may follow a processed request"
+        );
+    }
+
+    #[test]
+    fn http2_errors_keep_their_retry_class() {
+        assert!(
+            matches!(io_error(&h2_reset(h2::Reason::INTERNAL_ERROR)), EgressError::Aborted(_)),
+            "an INTERNAL_ERROR may follow a processed request"
+        );
+        assert!(
+            matches!(io_error(&h2_reset(h2::Reason::REFUSED_STREAM)), EgressError::Refused(_)),
+            "REFUSED_STREAM proves the request was not processed"
+        );
+        let closed = pingora_core::Error::new(pingora_core::ErrorType::ConnectionClosed);
+        assert!(
+            matches!(io_error(&closed), EgressError::Io(_)),
+            "other transport errors stay plain I/O failures"
+        );
+    }
 
     #[test]
     fn http_peer_carries_group_and_connection_options() {
@@ -568,7 +626,7 @@ mod tests {
         let second = first.clone();
 
         assert!(
-            Arc::ptr_eq(&first.inner, &second.inner),
+            Arc::ptr_eq(first.inner.as_ref().unwrap(), second.inner.as_ref().unwrap()),
             "a cloned connector must share the pool"
         );
     }

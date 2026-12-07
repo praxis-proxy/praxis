@@ -29,6 +29,7 @@ mod client;
 pub(crate) mod internals;
 /// Data types for sub-request exchanges.
 mod types;
+mod upload;
 
 /// Backend-neutral buffered completion contract regression tests.
 #[cfg(test)]
@@ -45,6 +46,7 @@ mod tests;
 pub use client::{SubRequestClient, record_http_client_status};
 pub use internals::{SubRequestConnector, SubRequestConnectorOptions};
 pub use types::{
-    DEPTH_HEADER, FrameworkHeaders, RequestProgress, StreamLimits, StreamingSubResponse, SubRequest, SubRequestError,
-    SubResponse, SubResponseBody, UrlSubRequestError,
+    DEPTH_HEADER, ExchangeFailure, FrameworkHeaders, RequestProgress, StreamLimits, StreamingSubResponse, SubRequest,
+    SubRequestError, SubResponse, SubResponseBody, UrlSubRequestError,
 };
+pub use upload::UploadControl;

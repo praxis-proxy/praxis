@@ -4,13 +4,16 @@
 //! Functional tests for the forward-proxy example configurations.
 //!
 //! Each test starts the example's listener against loopback backends and
-//! drives it the way an `HTTPS_PROXY` client does: a real `CONNECT` tunnel
-//! carrying bytes both ways.
+//! drives it the way an `HTTP_PROXY`/`HTTPS_PROXY` client does: a real
+//! `CONNECT` tunnel carrying bytes both ways, and absolute-form plain
+//! requests (`GET http://host/path`).
 //!
 //! The examples allowlist public hostnames; the tests swap those for
 //! `localhost` on the backends' ports, and turn on
 //! `insecure_options.allow_private_upstreams` because `localhost` resolves
 //! to loopback, which the runtime's private-address guard refuses otherwise.
+//! The local-service example lists a loopback address itself, so its tests
+//! only move that address to a backend's port and leave the guard on.
 
 use std::{
     collections::HashMap,
@@ -22,8 +25,8 @@ use std::{
 use praxis_core::config::Config;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection};
 use praxis_test_utils::{
-    ProxyGuard, example_config_path, free_port, patch_yaml, registry_with, start_proxy, start_proxy_with_registry,
-    start_tcp_echo_backend,
+    BackendGuard, ProxyGuard, example_config_path, free_port, patch_yaml, registry_with, start_proxy,
+    start_proxy_with_registry, start_tcp_echo_backend, start_uri_echo_backend,
 };
 
 // -----------------------------------------------------------------------------
@@ -60,8 +63,8 @@ fn allowlist_example_rejects_connect_outside_the_allowlist() {
         ),
         ("other.example.org:443".to_owned(), "a host no rule matches"),
         (
-            "example.com:443".to_owned(),
-            "the apex of an allowlisted wildcard domain",
+            "internal.example.com:443".to_owned(),
+            "the apex of the allowlisted wildcard domain",
         ),
         (
             format!("127.0.0.1:{echo_port}"),
@@ -70,6 +73,45 @@ fn allowlist_example_rejects_connect_outside_the_allowlist() {
     ] {
         let tunnel = connect_tunnel(proxy.addr(), &target);
         assert_eq!(tunnel.status, 403, "CONNECT to {why} ({target}) must be denied");
+    }
+}
+
+#[test]
+fn allowlist_example_portless_rule_tunnels_on_any_port() {
+    // Only the portless rule (`docs.example.com`, here `localhost`) admits
+    // the echo port: the exact-port rule stays on `api.example.com:443`.
+    let echo_port = start_tcp_echo_backend();
+    let proxy = start_example(&allowlist_rule_forms_yaml());
+
+    let mut tunnel = connect_tunnel(proxy.addr(), &format!("localhost:{echo_port}"));
+    assert_eq!(tunnel.status, 200, "the portless rule should admit any port");
+    tunnel.stream.write_all(b"through the portless rule").unwrap();
+    assert_eq!(
+        read_exact_len(&mut tunnel.stream, 25),
+        b"through the portless rule",
+        "the tunnel should relay bytes to the destination and back"
+    );
+}
+
+#[test]
+fn allowlist_example_wildcard_rule_admits_subdomains_on_its_port_only() {
+    // The wildcard keeps its form, under `.invalid` (RFC 6761) so no name
+    // resolves: an admitted CONNECT gets past the destination rules and fails
+    // at the dial with 502, and a refused one is answered with 403 before it.
+    let proxy = start_example(&allowlist_rule_forms_yaml());
+
+    for (target, status, why) in [
+        ("svc.internal.invalid:443", 502, "a subdomain on the rule's port"),
+        (
+            "a.svc.internal.invalid:443",
+            502,
+            "a deeper subdomain on the rule's port",
+        ),
+        ("internal.invalid:443", 403, "the wildcard's apex"),
+        ("svc.internal.invalid:8443", 403, "a subdomain on another port"),
+    ] {
+        let tunnel = connect_tunnel(proxy.addr(), target);
+        assert_eq!(tunnel.status, status, "CONNECT to {why} ({target})");
     }
 }
 
@@ -138,9 +180,169 @@ fn allowlist_example_keeps_the_upload_after_the_destination_half_closes() {
     });
 }
 
+#[test]
+fn allowlist_example_forwards_absolute_form_to_allowed_origin() {
+    let echo_port = start_tcp_echo_backend();
+    let (proxy, http_backend) = start_allowlist_example_with_origin(echo_port, "");
+    let origin = format!("localhost:{}", http_backend.port());
+
+    let (status, body) = send_request(
+        proxy.addr(),
+        &format!("GET http://{origin}/search?q=praxis HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"),
+    );
+
+    assert_eq!(status, 200, "allowlisted absolute-form request should be forwarded");
+    assert_eq!(
+        body, "/search?q=praxis",
+        "the origin should receive the origin-form path and query"
+    );
+}
+
+#[test]
+fn allowlist_example_rejects_absolute_form_outside_the_allowlist() {
+    let echo_port = start_tcp_echo_backend();
+    let proxy = start_allowlist_example(echo_port);
+
+    let (status, _) = send_request(
+        proxy.addr(),
+        "GET http://other.example.org/ HTTP/1.1\r\nHost: other.example.org\r\nConnection: close\r\n\r\n",
+    );
+
+    assert_eq!(status, 403, "absolute-form request to an unlisted host must be denied");
+}
+
+#[test]
+fn allowlist_example_refuses_absolute_form_hosts_in_another_spelling() {
+    // Filters judge the request by `Host`, equal to the target authority;
+    // the gate checks the canonical host. A spelling where the two differ
+    // is refused before any filter or dial, never forwarded.
+    let echo_port = start_tcp_echo_backend();
+    let (proxy, http_backend) = start_allowlist_example_with_origin(echo_port, "");
+    let port = http_backend.port();
+    for authority in [
+        format!("[localhost]:{port}"),
+        format!("LOCALHOST:{port}"),
+        format!("localhost.:{port}"),
+        format!("[::FFFF:7F00:1]:{port}"),
+        format!("[0:0:0:0:0:0:0:1]:{port}"),
+    ] {
+        let (status, body) = send_request(
+            proxy.addr(),
+            &format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(status, 400, "{authority} must not be forwarded, got body: {body:?}");
+    }
+}
+
+#[test]
+fn allowlist_example_host_conditions_hold_for_absolute_form() {
+    // A condition on `Host` sees the canonical authority: the fork holds
+    // `Host` equal to it, and any other spelling is refused before the
+    // pipeline. No spelling forwards past the condition.
+    let echo_port = start_tcp_echo_backend();
+    let http_backend = start_uri_echo_backend();
+    let port = http_backend.port();
+    let gate = format!(
+        "      - filter: static_response\n        status: 451\n        conditions:\n          - when:\n              \
+         headers:\n                host: \"localhost:{port}\"\n"
+    );
+    let yaml = allowlist_example_yaml(echo_port, &gate).replacen(
+        "- host: docs.example.com",
+        &format!("- host: localhost\n          port: {port}"),
+        1,
+    );
+    let proxy = start_example(&yaml);
+    for (authority, expected) in [
+        (format!("localhost:{port}"), 451),
+        (format!("LOCALHOST:{port}"), 400),
+        (format!("localhost.:{port}"), 400),
+        (format!("Localhost.:{port}"), 400),
+    ] {
+        let (status, body) = send_request(
+            proxy.addr(),
+            &format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(
+            status, expected,
+            "{authority} must not reach the origin, got body: {body:?}"
+        );
+    }
+}
+
+#[test]
+fn allowlist_example_rejects_origin_form_requests_with_400() {
+    let echo_port = start_tcp_echo_backend();
+    let proxy = start_allowlist_example(echo_port);
+
+    let (status, _) = send_request(
+        proxy.addr(),
+        "GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+
+    assert_eq!(
+        status, 400,
+        "an origin-form request names no destination and the example routes none"
+    );
+}
+
+#[test]
+fn allowlist_example_with_router_keeps_reverse_proxying_origin_form() {
+    let echo_port = start_tcp_echo_backend();
+    let reverse_backend = start_uri_echo_backend();
+    let (proxy, http_backend) = start_allowlist_example_with_origin(echo_port, &reverse_route(reverse_backend.port()));
+
+    let (status, body) = send_request(
+        proxy.addr(),
+        "GET /app/page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(
+        status, 200,
+        "a routed origin-form request must be reverse-proxied, not refused"
+    );
+    assert_eq!(body, "/app/page", "the reverse-proxy backend should serve it");
+
+    let origin = format!("localhost:{}", http_backend.port());
+    let (status, body) = send_request(
+        proxy.addr(),
+        &format!("GET http://{origin}/fwd HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(
+        status, 200,
+        "absolute-form requests are still forwarded on the same port"
+    );
+    assert_eq!(body, "/fwd", "the forward origin should serve it");
+}
+
 // -----------------------------------------------------------------------------
 // Tests: security/forward-proxy-ip-acl.yaml (client ACL, no allowlist)
 // -----------------------------------------------------------------------------
+
+#[test]
+fn ip_acl_example_rejects_origin_form_requests_with_400() {
+    let proxy = start_ip_acl_example("127.0.0.0/8", true);
+
+    let (status, _) = send_request(
+        proxy.addr(),
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+
+    assert_eq!(
+        status, 400,
+        "an admitted client's origin-form request is a client error"
+    );
+}
+
+#[test]
+fn ip_acl_example_denies_unlisted_clients_before_the_400() {
+    let proxy = start_ip_acl_example("10.0.0.0/8", true);
+
+    let (status, _) = send_request(
+        proxy.addr(),
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+
+    assert_eq!(status, 403, "the ACL decides first; a denied client never sees the 400");
+}
 
 #[test]
 fn ip_acl_example_tunnels_for_allowed_clients() {
@@ -204,6 +406,106 @@ fn ip_acl_example_refuses_private_literal_destinations_by_default() {
             "CONNECT to a private IP literal ({target}) must not be dialed"
         );
     }
+
+    let http_backend = start_uri_echo_backend();
+    let origin = format!("127.0.0.1:{}", http_backend.port());
+    let (status, body) = send_request(
+        proxy.addr(),
+        &format!("GET http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(
+        status, 502,
+        "absolute-form request to a private IP literal must not be forwarded, got body: {body:?}"
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Tests: security/forward-proxy-local-service.yaml (listed local address)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn local_service_example_tunnels_connect_to_the_listed_address() {
+    let echo_port = start_tcp_echo_backend();
+    let proxy = start_example(&local_service_example_yaml(echo_port, ""));
+
+    let mut tunnel = connect_tunnel(proxy.addr(), &format!("127.0.0.1:{echo_port}"));
+    assert_eq!(
+        tunnel.status, 200,
+        "a listed loopback address opens a tunnel without allow_private_upstreams"
+    );
+    tunnel.stream.write_all(b"to the local service").unwrap();
+    assert_eq!(
+        read_exact_len(&mut tunnel.stream, 20),
+        b"to the local service",
+        "tunnel should relay bytes"
+    );
+}
+
+#[test]
+fn local_service_example_forwards_plain_requests_to_the_listed_address() {
+    let backend_port = praxis_test_utils::start_backend("local service says hi");
+    let proxy = start_example(&local_service_example_yaml(backend_port, ""));
+
+    let response = praxis_test_utils::http_send(
+        proxy.addr(),
+        &format!(
+            "GET http://127.0.0.1:{backend_port}/api/tags HTTP/1.1\r\n\
+             Host: 127.0.0.1:{backend_port}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(
+        parse_status(&response),
+        200,
+        "an absolute-form request to the listed address is forwarded: {response}"
+    );
+    assert_eq!(praxis_test_utils::parse_body(&response), "local service says hi");
+}
+
+#[test]
+fn local_service_example_keeps_the_guard_for_other_destinations() {
+    let echo_port = start_tcp_echo_backend();
+    // A name rule beside the listed address: the name resolves to the same
+    // loopback address, but the client chose it, so the guard refuses it.
+    let proxy = start_example(&local_service_example_yaml(echo_port, "        - host: localhost\n"));
+
+    for (target, status, why) in [
+        (
+            format!("127.0.0.1:{}", free_port()),
+            403,
+            "another port of the listed address",
+        ),
+        (format!("127.0.0.2:{echo_port}"), 403, "an unlisted loopback address"),
+        (
+            format!("localhost:{echo_port}"),
+            502,
+            "a name resolving to the listed address",
+        ),
+    ] {
+        let tunnel = connect_tunnel(proxy.addr(), &target);
+        assert_eq!(tunnel.status, status, "CONNECT to {why} ({target})");
+    }
+    let unlisted = free_port();
+    let response = praxis_test_utils::http_send(
+        proxy.addr(),
+        &format!(
+            "GET http://127.0.0.1:{unlisted}/ HTTP/1.1\r\nHost: 127.0.0.1:{unlisted}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(
+        parse_status(&response),
+        403,
+        "an absolute-form request to an unlisted port is denied: {response}"
+    );
+}
+
+#[test]
+fn local_service_example_needs_allow_private_endpoints() {
+    let yaml = local_service_example_yaml(free_port(), "");
+    let (without_flag, _insecure) = yaml
+        .split_once("insecure_options:")
+        .expect("the example sets insecure_options");
+    let err = Config::from_yaml(without_flag).expect_err("listing loopback must be opted in to");
+    assert!(err.to_string().contains("allow_private_endpoints"), "{err}");
 }
 
 // -----------------------------------------------------------------------------
@@ -297,7 +599,10 @@ fn response_hook_rejection_refuses_the_tunnel() {
     let (mut dialed, _peer) = destination.accept().unwrap();
     dialed.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut byte = [0_u8; 1];
-    assert_eq!(dialed.read(&mut byte).unwrap_or(0), 0, "the refused dial is closed");
+    let read = dialed
+        .read(&mut byte)
+        .expect("the refused dial must end in EOF, not a read timeout on a socket the proxy kept");
+    assert_eq!(read, 0, "the refused dial is closed");
 }
 
 #[test]
@@ -513,6 +818,22 @@ fn start_allowlist_example_with_registry(
     start_proxy_with_registry(&config, registry)
 }
 
+/// [`start_allowlist_example_with`] with the `docs.example.com` rule also
+/// pointed at a loopback HTTP origin, returned alongside the proxy.
+fn start_allowlist_example_with_origin(echo_port: u16, extra_filters: &str) -> (ProxyGuard, BackendGuard) {
+    let http_backend = start_uri_echo_backend();
+    let yaml = allowlist_example_yaml(echo_port, extra_filters).replacen(
+        "- host: docs.example.com",
+        &format!("- host: localhost\n          port: {}", http_backend.port()),
+        1,
+    );
+    assert!(
+        !yaml.contains("- host: docs.example.com"),
+        "the docs.example.com rule should be patched to the HTTP origin"
+    );
+    (start_example(&yaml), http_backend)
+}
+
 /// `security/forward-proxy.yaml` patched for loopback destinations, with
 /// `extra_filters` appended to its chain.
 fn allowlist_example_yaml(echo_port: u16, extra_filters: &str) -> String {
@@ -530,6 +851,27 @@ fn allowlist_example_yaml(echo_port: u16, extra_filters: &str) -> String {
     assert!(
         !yaml.contains("- host: api.example.com"),
         "example destinations should be patched to the test backends"
+    );
+    with_private_upstreams(&yaml)
+}
+
+/// `security/forward-proxy.yaml` with its portless and wildcard rules kept in
+/// their forms: `docs.example.com` (any port) becomes `localhost`, and
+/// `*.internal.example.com` (port 443) becomes `*.internal.invalid`. The
+/// exact-port rule is left on `api.example.com:443`.
+fn allowlist_rule_forms_yaml() -> String {
+    let example = read_example("security/forward-proxy.yaml", free_port());
+    let yaml = example
+        .replacen("- host: docs.example.com\n", "- host: localhost\n", 1)
+        .replacen(
+            "- host: \"*.internal.example.com\"\n          port: 443\n",
+            "- host: \"*.internal.invalid\"\n          port: 443\n",
+            1,
+        );
+    assert!(
+        yaml.contains("- host: localhost\n        # Any subdomain")
+            && yaml.contains("- host: \"*.internal.invalid\"\n          port: 443\n"),
+        "the portless and wildcard rules should be patched in place"
     );
     with_private_upstreams(&yaml)
 }
@@ -554,6 +896,25 @@ fn start_ip_acl_example(allow_cidr: &str, allow_private_upstreams: bool) -> Prox
     }
 }
 
+/// `security/forward-proxy-local-service.yaml` with its listed address moved
+/// to `port`, and `extra_rules` (YAML list items, indented for
+/// `allow_destinations`) appended to its destination rules.
+fn local_service_example_yaml(port: u16, extra_rules: &str) -> String {
+    let example = read_example("security/forward-proxy-local-service.yaml", free_port());
+    let listed = "        - host: 127.0.0.1\n          port: 11434\n";
+    assert!(example.contains(listed), "the example lists 127.0.0.1:11434");
+    let yaml = example.replacen(
+        listed,
+        &format!("        - host: 127.0.0.1\n          port: {port}\n{extra_rules}"),
+        1,
+    );
+    assert!(
+        !yaml.contains("allow_private_upstreams: true"),
+        "the listed address must work with the runtime guard on"
+    );
+    yaml
+}
+
 /// Read an example config with its listener moved to `proxy_port`.
 fn read_example(filename: &str, proxy_port: u16) -> String {
     let path = example_config_path(filename);
@@ -561,13 +922,24 @@ fn read_example(filename: &str, proxy_port: u16) -> String {
     patch_yaml(&yaml, proxy_port, &HashMap::new())
 }
 
-/// Append the insecure option loopback test destinations need.
+/// A `router` and `load_balancer` sending every origin-form request to the
+/// loopback backend on `port`, as chain list items.
+fn reverse_route(port: u16) -> String {
+    format!(
+        "      - filter: router\n        routes:\n          - path_prefix: \"/\"\n            cluster: app\n      \
+         - filter: load_balancer\n        clusters:\n          - name: app\n            endpoints:\n              - \
+         \"127.0.0.1:{port}\"\n"
+    )
+}
+
+/// Append the insecure options loopback test backends need: dialing
+/// `localhost` destinations, and loopback endpoints for added routes.
 fn with_private_upstreams(yaml: &str) -> String {
     assert!(
         !yaml.contains("insecure_options:"),
         "example should not set insecure_options"
     );
-    format!("{yaml}\ninsecure_options:\n  allow_private_upstreams: true\n")
+    format!("{yaml}\ninsecure_options:\n  allow_private_upstreams: true\n  allow_private_endpoints: true\n")
 }
 
 /// Parse and start a patched example.
@@ -600,6 +972,17 @@ fn connect_tunnel(proxy: &str, target: &str) -> Tunnel {
         head,
         stream,
     }
+}
+
+/// Send a raw request and return its status and body.
+fn send_request(proxy: &str, request: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(proxy).expect("connect to proxy");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    drop(stream.read_to_string(&mut response));
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    (parse_status(head), body.to_owned())
 }
 
 /// Read up to and including the blank line ending a response head, one byte

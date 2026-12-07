@@ -131,8 +131,10 @@ pub use with_body::PingoraHttpHandler;
 ///     downstream_read_timeout_ms: None,
 ///     filter_chains: vec![],
 ///     forward_proxy: None,
+///     job_queue: None,
 ///     max_connections: None,
 ///     protocol: Default::default(),
+///     upgrade_policy: None,
 ///     tcp_session_timeout_ms: None,
 ///     tcp_max_duration_secs: None,
 ///     tls: None,
@@ -209,6 +211,12 @@ pub struct HttpHandlerOptions {
     /// addresses (`insecure_options.allow_private_upstreams`). Off by
     /// default; unused without the `forward-proxy` feature.
     pub allow_private_upstreams: bool,
+
+    /// Whether a forward-proxy destination rule may list a loopback,
+    /// link-local, or cloud-metadata address
+    /// (`insecure_options.allow_private_endpoints`). Off by default, so such
+    /// a rule fails the listener; unused without the `forward-proxy` feature.
+    pub allow_private_endpoints: bool,
 }
 
 impl HttpHandlerOptions {
@@ -216,6 +224,13 @@ impl HttpHandlerOptions {
     #[must_use]
     pub fn with_allow_private_upstreams(mut self, allow: bool) -> Self {
         self.allow_private_upstreams = allow;
+        self
+    }
+
+    /// Set [`allow_private_endpoints`](Self::allow_private_endpoints).
+    #[must_use]
+    pub fn with_allow_private_endpoints(mut self, allow: bool) -> Self {
+        self.allow_private_endpoints = allow;
         self
     }
 }
@@ -228,9 +243,14 @@ impl HttpHandlerOptions {
 ///
 /// # Errors
 ///
-/// Returns [`ProxyError`] if the listener fails to bind, or if its
-/// `forward_proxy` destination rules cannot be built.
+/// Returns [`ProxyError`] if the listener fails to bind, or if its enabled
+/// `forward_proxy` block fails [`ForwardProxyConfig::validate`] or lists a
+/// sensitive address without
+/// [`allow_private_endpoints`](HttpHandlerOptions::allow_private_endpoints)
+/// (see [`ForwardProxyConfig::validate_listed_addresses`]).
 ///
+/// [`ForwardProxyConfig::validate`]: praxis_core::config::ForwardProxyConfig::validate
+/// [`ForwardProxyConfig::validate_listed_addresses`]: praxis_core::config::ForwardProxyConfig::validate_listed_addresses
 /// [`ProxyError`]: praxis_core::ProxyError
 #[cfg(feature = "pingora")]
 #[expect(
@@ -244,6 +264,24 @@ pub fn load_http_handler_with_options(
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     lifecycle: LifecycleHandle,
     options: &HttpHandlerOptions,
+) -> Result<(), praxis_core::ProxyError> {
+    load_http_handler_with_overload(
+        server,
+        listener,
+        pipeline,
+        cert_watcher_shutdowns,
+        (lifecycle, Arc::default(), options),
+    )
+}
+
+/// Register a listener with its lifecycle, overload controller and handler options.
+#[cfg(feature = "pingora")]
+pub(super) fn load_http_handler_with_overload(
+    server: &mut Server,
+    listener: &praxis_core::config::Listener,
+    pipeline: Arc<ArcSwap<FilterPipeline>>,
+    cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
+    (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<(), praxis_core::ProxyError> {
     #[cfg(feature = "local-http")]
     crate::http::local::require_supported_adapter(&pipeline.load())
@@ -266,7 +304,7 @@ pub fn load_http_handler_with_options(
     // Always use the body-capable handler: a reload may add body
     // filters, and compression init is one-shot in Pingora.
     debug!(listener = %listener.name, "loading HTTP handler with body filters");
-    let handler = PingoraHttpHandler::new(
+    let mut handler = PingoraHttpHandler::new(
         pipeline,
         downstream_read_timeout,
         downstream_keepalive_timeout_secs,
@@ -279,7 +317,8 @@ pub fn load_http_handler_with_options(
         forward_proxy,
         lifecycle,
     );
-    wire_service(server, listener, handler, cert_watcher_shutdowns)?;
+    handler.overload = Arc::clone(&overload);
+    wire_service(server, listener, handler, cert_watcher_shutdowns, overload)?;
     Ok(())
 }
 
@@ -295,7 +334,7 @@ fn build_forward_proxy_runtime(
         .forward_proxy
         .as_ref()
         .filter(|config| config.enabled)
-        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options.allow_private_upstreams))
+        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options))
         .transpose()
 }
 
@@ -306,6 +345,7 @@ fn wire_service<H>(
     listener: &praxis_core::config::Listener,
     handler: H,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
+    overload: Arc<praxis_core::overload::Signal>,
 ) -> Result<(), praxis_core::ProxyError>
 where
     H: pingora_proxy::ProxyHttp + Send + Sync + 'static,
@@ -322,7 +362,9 @@ where
         cfg!(feature = "forward-proxy") && listener.forward_proxy.as_ref().is_some_and(|config| config.enabled);
     proxy.server_options = Some(server_options::h2c_server_options(allow_connect));
     proxy.h2_options = Some(server_options::h2_server_options());
-    let mut service = Service::new(service_name, proxy);
+    let app = crate::overload::http_app(proxy, listener, Arc::clone(&overload));
+    let mut service = Service::new(service_name, app);
+    service.set_connection_filter(Arc::new(crate::overload::AdmissionFilter(overload)));
     if let Some(tx) = super::listener::add_listener(&mut service, listener)? {
         cert_watcher_shutdowns.push(tx);
     }
@@ -365,6 +407,24 @@ mod tests {
 
     /// Default Pingora retry body buffer limit (64 `KiB`).
     const RETRY_BODY_LIMIT: u64 = praxis_core::config::DEFAULT_RETRY_BODY_LIMIT_BYTES;
+
+    #[test]
+    fn new_context_carries_the_owning_listener_name() {
+        use pingora_proxy::ProxyHttp as _;
+
+        let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+        let handler = PingoraHttpHandler::new(
+            Arc::new(ArcSwap::from_pointee(pipeline)),
+            None,
+            None,
+            None,
+            "websocket-listener".into(),
+            #[cfg(feature = "forward-proxy")]
+            None,
+            LifecycleHandle::new(),
+        );
+        assert_eq!(handler.new_ctx().listener_name.as_ref(), "websocket-listener");
+    }
 
     #[tokio::test]
     async fn pending_local_rejection_stops_explicit_and_reused_connection_retries() {

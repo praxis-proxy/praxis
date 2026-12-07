@@ -1,6 +1,6 @@
 # Examples
 
-Configuration examples organized by category.
+Configuration examples, grouped by category.
 
 ## Running an Example
 
@@ -9,30 +9,25 @@ cargo run -p praxis-proxy -- -c examples/configs/traffic-management/basic-revers
 curl http://localhost:8080/
 ```
 
-Configs use local ports (`3000`, `3001`, ...) for
-upstreams. For quick experiments without a real backend,
-use `static_response` (see
-[static-response.yaml](configs/traffic-management/static-response.yaml))
-or run Praxis with no config file for a built-in welcome
-page.
+Configs send upstream traffic to local ports (`3000`, `3001`, ...). Without a
+real backend, use `static_response` (see
+[static-response.yaml](configs/traffic-management/static-response.yaml)) or
+run Praxis with no config file for a built-in welcome page.
 
 ## Quick Test Utilities
 
-**Echo server** for testing without configuration:
+`cargo xtask echo` serves static responses without a config, and
+`cargo xtask debug` runs an example with debug logs, an admin API on :9090,
+and one thread:
 
 ```console
 cargo xtask echo
 curl http://127.0.0.1:8080/
-```
-
-**Debug mode** runs examples with dev-friendly settings (debug logs, admin API on :9090, single-threaded):
-
-```console
 cargo xtask debug examples/configs/security/guardrails-per-model.yaml
 ```
 
-See [Build from source](../docs/getting-started/build-from-source.md#quick-test-servers)
-for full options.
+Options are in
+[Build from source](../docs/getting-started/build-from-source.md#quick-test-servers).
 
 ## Configs
 
@@ -59,17 +54,21 @@ for full options.
 | [access-log-syslog.yaml](configs/observability/access-log-syslog.yaml) | Ships access log records to a syslog daemon as RFC 3164 messages, bypassing the tracing subscriber |
 | [access-log-template.yaml](configs/observability/access-log-template.yaml) | Renders a configurable text line for each request |
 | [access-logging.yaml](configs/observability/access-logging.yaml) | Structured JSON logging with sampling; logs ~10% of requests. request_id ensures each log line has a correlation ID. access_log emits method, path, status, and timing |
+| [cloud-events-outbound-chain.yaml](configs/observability/cloud-events-outbound-chain.yaml) | Attaches a named outbound chain to one CloudEvents filter instance so its delivery requests carry a header configured independently of ingress traffic |
 | [cloud-events-request-complete.yaml](configs/observability/cloud-events-request-complete.yaml) | Publishes a bounded, best-effort CloudEvent when a request ends, including responses that abort after their headers are sent |
 | [cloud-events.yaml](configs/observability/cloud-events.yaml) | Publishes a bounded, best-effort CloudEvents 1.0 response event after a final bodyless response or response end-of-stream |
 | [errors-total.yaml](configs/observability/errors-total.yaml) | Prometheus counter for proxy errors classified by cause, covering filter rejections, timeouts, unreachable upstreams and internal faults |
+| [filter-resource-metrics.yaml](configs/observability/filter-resource-metrics.yaml) | Observe active filter hooks and retained body payload bytes while a JSON rewrite buffers a request |
 | [grpc-access-log.yaml](configs/observability/grpc-access-log.yaml) | Logs how each gRPC call ended |
 | [grpc-health-check.yaml](configs/observability/grpc-health-check.yaml) | Probes upstream endpoints with `grpc.health.v1.Health/Check` instead of an HTTP GET |
 | [http-active-requests.yaml](configs/observability/http-active-requests.yaml) | Prometheus gauge for HTTP requests currently in flight per listener |
 | [logging.yaml](configs/observability/logging.yaml) | request_id — ensures every request has a correlation ID |
 | [metric-label-sets.yaml](configs/observability/metric-label-sets.yaml) | Selectively disables individual label dimensions on Prometheus metrics to bound total time-series cardinality |
+| [overload-actions.yaml](configs/observability/overload-actions.yaml) | Purges unused allocator pages under memory pressure, closes HTTP/1 keep-alives, scales transport deadlines and idle pools, and refuses new work at sustained saturation while admitted streams complete |
 | [overload-gauges.yaml](configs/observability/overload-gauges.yaml) | Publishes smoothed `praxis_overload_pressure` gauges for cgroup memory, anonymous resident memory, CPU stall time, connections, and file descriptors |
 | [process-logging.yaml](configs/observability/process-logging.yaml) | Non-blocking process logs written to a file |
 | [route-templates.yaml](configs/observability/route-templates.yaml) | Collapses dynamic path segments in the Prometheus route label into stable templates, so high-variety URLs share one series instead of widening cardinality |
+| [status-code-label.yaml](configs/observability/status-code-label.yaml) | Adds the opt-in `status_code` label to `praxis_http_requests_total`, so a rate limit (429) and a missing route (404) stop sharing one `4xx` series |
 | [tcp-access-log.yaml](configs/observability/tcp-access-log.yaml) | Structured JSON logging of TCP connection events (connect and disconnect) |
 | [tcp-active-connections.yaml](configs/observability/tcp-active-connections.yaml) | Prometheus gauge for TCP connections currently open per listener |
 | [tcp-byte-counters.yaml](configs/observability/tcp-byte-counters.yaml) | Prometheus counters for bytes forwarded over TCP connections in each direction, labeled by listener |
@@ -154,7 +153,7 @@ for full options.
 | [tls-version-constraint.yaml](configs/protocols/tls-version-constraint.yaml) | Restrict accepted TLS versions via `min_version` |
 | [upstream-ca-file.yaml](configs/protocols/upstream-ca-file.yaml) | Sets a trusted CA bundle for all upstream TLS connections via `runtime.upstream_ca_file` |
 | [upstream-tls.yaml](configs/protocols/upstream-tls.yaml) | Plain HTTP on the listener; TLS to the upstream |
-| [websocket.yaml](configs/protocols/websocket.yaml) | HTTP listener that transparently proxies WebSocket upgrade requests |
+| [websocket.yaml](configs/protocols/websocket.yaml) | HTTP listener that explicitly permits opaque WebSocket passthrough |
 
 ### Security
 
@@ -166,8 +165,9 @@ for full options.
 | [credential-injection.yaml](configs/security/credential-injection.yaml) | Injects per-cluster API credentials into upstream requests |
 | [csrf.yaml](configs/security/csrf.yaml) | Cross-site request forgery protection via origin validation |
 | [downstream-read-timeout.yaml](configs/security/downstream-read-timeout.yaml) | Protects against slow client attacks by limiting how long the proxy waits for data from downstream clients |
-| [forward-proxy-ip-acl.yaml](configs/security/forward-proxy-ip-acl.yaml) | Forward proxy with no destination allowlist: any destination other than a private or reserved address is reachable, and egress control rests on the ip_acl filter gating which clients may open tunnels |
-| [forward-proxy.yaml](configs/security/forward-proxy.yaml) | HTTP listener that doubles as an egress gateway for clients configured with HTTPS_PROXY: CONNECT tunnels reach only the destinations in allow_destinations |
+| [forward-proxy-ip-acl.yaml](configs/security/forward-proxy-ip-acl.yaml) | Forward proxy with no destination allowlist: any destination other than a private or reserved address is reachable, and egress control rests on the ip_acl filter gating which clients may use the proxy |
+| [forward-proxy-local-service.yaml](configs/security/forward-proxy-local-service.yaml) | Forward proxy that also reaches one service on the proxy's own host, such as an Ollama server on 127.0.0.1:11434, by listing its address and port as a destination |
+| [forward-proxy.yaml](configs/security/forward-proxy.yaml) | HTTP listener that doubles as an egress gateway for clients configured with HTTP_PROXY/HTTPS_PROXY: CONNECT tunnels and absolute-form plain requests reach only the destinations in allow_destinations |
 | [forwarded-headers.yaml](configs/security/forwarded-headers.yaml) | Injects X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host into upstream requests |
 | [guardrails-per-model.yaml](configs/security/guardrails-per-model.yaml) | Runs body-inspecting guardrails only for a model selected from the request body |
 | [guardrails.yaml](configs/security/guardrails.yaml) | Reject requests that match header or body inspection rules |
@@ -176,13 +176,17 @@ for full options.
 | [policy-admission.yaml](configs/security/policy-admission.yaml) | The `policy` filter rate-limits and authenticates from the request head, before any filter reads the body, even when a body-reading filter comes first in the chain |
 | [policy-api-key.yaml](configs/security/policy-api-key.yaml) | Authenticates generic HTTP traffic with API keys using the Praxis Policy Engine |
 | [policy-assertions.yaml](configs/security/policy-assertions.yaml) | Projects policy-derived identity into request headers and removes credentials that should not reach the upstream |
+| [policy-basic.yaml](configs/security/policy-basic.yaml) | Authenticates generic HTTP traffic with usernames and passwords using the Praxis Policy Engine |
 | [policy-context.yaml](configs/security/policy-context.yaml) | Demonstrates the host-supplied context surface: `context_headers` maps reserved-prefix HTTP headers to agent / framework extension fields so APL rules can reference them; `context_meta` stamps operator-defined scope, tags, and properties onto every policy evaluation |
+| [policy-file-secret.yaml](configs/security/policy-file-secret.yaml) | Injects an upstream API key read from a file, such as a mounted Kubernetes Secret, so the key never appears in the proxy or policy configuration |
 | [policy-http.yaml](configs/security/policy-http.yaml) | Generic-HTTP authorization for non-MCP traffic using the Praxis Policy Engine |
 | [policy-jwt-fips.yaml](configs/security/policy-jwt-fips.yaml) | Authenticates generic HTTP traffic with asymmetric JWTs, verified through the system OpenSSL FIPS provider |
 | [policy-llm-input.yaml](configs/security/policy-llm-input.yaml) | Denies inference requests by what they ask of the model, using the normalized `llm.input.*` facts the proxy derives from the request body: offered tools, tool choice, completion cap, and ordered instructions |
 | [policy-llm.yaml](configs/security/policy-llm.yaml) | Authorizes body-addressed inference requests against `llm:` policy routes |
 | [policy-query-credential.yaml](configs/security/policy-query-credential.yaml) | Authenticates requests whose API key arrives in the query string, as WebSocket and SSE clients that cannot set headers send it |
 | [policy-rate-limit.yaml](configs/security/policy-rate-limit.yaml) | Rate limits requests in two stages with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador`, experimental) |
+| [policy-request-context.yaml](configs/security/policy-request-context.yaml) | Supplies request and trace identifiers, a timestamp, and the deployment environment to policy rules in both request and response phases |
+| [policy-secret-refresh.yaml](configs/security/policy-secret-refresh.yaml) | Re-reads the policy's declared secret values in the background, so requests after a successful refresh send a rotated credential upstream without a restart or config reload |
 | [policy.yaml](configs/security/policy.yaml) | Embeds the Praxis Policy Engine in-process to enforce multi-source identity, APL route policy, RFC 8693 OAuth 2.0 token exchange, field redaction, session taint, audit emission, and (under `body_access: read_write`) request / response body rewriting |
 
 ### Traffic Management
@@ -196,7 +200,7 @@ for full options.
 | [bound-upstream-dispatch.yaml](configs/traffic-management/bound-upstream-dispatch.yaml) | Selects an upstream endpoint straight from the logical binding, with no second router |
 | [canary-routing.yaml](configs/traffic-management/canary-routing.yaml) | Sends ~10% of traffic to a canary backend while the stable backend handles the remaining ~90% |
 | [circuit-breaker.yaml](configs/traffic-management/circuit-breaker.yaml) | Prevents cascading failures by tracking consecutive upstream errors per cluster |
-| [cluster-application-metadata.yaml](configs/traffic-management/cluster-application-metadata.yaml) | Tags an upstream cluster with opaque application metadata that consuming filters interpret |
+| [cluster-application-metadata.yaml](configs/traffic-management/cluster-application-metadata.yaml) | Declares application protocol, provider, and input modalities for routed upstream clusters |
 | [cluster-base-path.yaml](configs/traffic-management/cluster-base-path.yaml) | Prepends a path to the upstream request for the cluster the load balancer selected, so one gateway can front several upstreams that each serve the same API under their own prefix |
 | [cluster-max-connections.yaml](configs/traffic-management/cluster-max-connections.yaml) | Caps the concurrent in-flight requests the load balancer will send to one cluster, so a single slow upstream cannot consume all available capacity |
 | [cluster-references.yaml](configs/traffic-management/cluster-references.yaml) | An inline load-balancer cluster that shares its name with a top-level declaration may omit its endpoints: validation fills them in from the declaration, so the routed addresses and the health-checked addresses cannot drift apart |

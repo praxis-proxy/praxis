@@ -17,12 +17,13 @@ pub use backend::{
     Backend, BackendGuard, BackendReceipt, CountingBackend, GrpcBackend, GrpcBackendGuard, PayloadResponseBackend,
     PayloadResponseFraming, PayloadResponseReceipt, RecordedRequest, RequestLog, ReusedConnectionLog, RoutedBackend,
     WsBackendGuard, read_http_request, spawn_raw_http_backend, start_backend, start_backend_v6,
-    start_backend_with_shutdown, start_counting_backend, start_echo_backend, start_grpc_backend,
-    start_gzip_encoded_backend, start_header_echo_backend, start_hop_by_hop_response_backend, start_keepalive_backend,
-    start_keepalive_poison_backend, start_malicious_response_header_backend, start_payload_response_backend,
-    start_recording_backend, start_request_counting_backend, start_reserved_header_response_backend,
-    start_response_header_backend, start_reused_connection_kill_backend, start_slow_backend, start_stateful_backend,
-    start_tagged_header_echo_backend, start_uri_echo_backend, start_websocket_echo_backend,
+    start_backend_with_shutdown, start_counting_backend, start_counting_backend_with_read_timeout, start_echo_backend,
+    start_grpc_backend, start_gzip_encoded_backend, start_header_echo_backend, start_hop_by_hop_response_backend,
+    start_keepalive_backend, start_keepalive_poison_backend, start_malicious_response_header_backend,
+    start_payload_response_backend, start_recording_backend, start_request_counting_backend,
+    start_reserved_header_response_backend, start_response_header_backend, start_reused_connection_kill_backend,
+    start_slow_backend, start_stateful_backend, start_tagged_header_echo_backend, start_uri_echo_backend,
+    start_websocket_echo_backend,
 };
 pub(crate) use http_client::try_http_send_on_connection_until;
 pub use http_client::{
@@ -36,9 +37,10 @@ pub use http2::{
     start_h2_upload_paused_after_prefix,
 };
 pub use port::{
-    PortGuard, bind_unique_port, bind_unique_port_on, free_port, free_port_guard, free_port_v6, ipv6_available,
+    PortGuard, accept_blocking, bind_unique_port, bind_unique_port_on, free_port, free_port_guard, free_port_v6,
+    ipv6_available, refusing_addr,
 };
-pub use postgres::{PostgresGuard, start_postgres};
+pub use postgres::{PostgresGuard, detect_container_engine, start_postgres};
 pub use tls::{
     ClientCert, TestCertificates, TlsProbeEnd, TlsProbeOutcome, ensure_crypto_provider, https_client_config, https_get,
     https_get_attempt, https_get_attempt_on, parse_cert_chain_and_key, start_counting_tls_backend, start_mtls_backend,

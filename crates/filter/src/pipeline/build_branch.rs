@@ -8,7 +8,7 @@
 //! [`FilterPipeline::build`](super::FilterPipeline::build) (in
 //! [`build`]) skips branch resolution;
 //! [`FilterPipeline::build_with_chains`](super::FilterPipeline::build_with_chains)
-//! delegates here via [`resolve_chain_filters`].
+//! delegates here via [`resolve_chain_filters_in`].
 //!
 //! ## Resolution flow
 //!
@@ -134,6 +134,7 @@ struct BuildContext<'a> {
 /// resolves nested branches up to [`MAX_BRANCH_DEPTH`].
 ///
 /// [`ResolvedBranch`]: super::branch::ResolvedBranch
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the shared build resources plus the cluster declarations the binding path needs"
@@ -146,8 +147,32 @@ pub(super) fn resolve_chain_filters(
     insecure: &InsecureOptions,
     top_level_clusters: &[Cluster],
 ) -> Result<Vec<PipelineFilter>, FilterError> {
-    let mut next_filter_id: usize = 0;
     let stack = ResolutionStack::new();
+    resolve_chain_filters_in(entries, registry, chains, depth, insecure, top_level_clusters, &stack)
+}
+
+/// Resolve filter entries with a caller-owned resolution stack, so the caller
+/// can read build-wide state (the bound cluster handles) afterwards.
+///
+/// Builds filters from entries, resolves `branch_chains` on each entry into
+/// runtime [`ResolvedBranch`] types, and recursively resolves nested branches
+/// up to [`MAX_BRANCH_DEPTH`].
+///
+/// [`ResolvedBranch`]: super::branch::ResolvedBranch
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the shared build resources plus the caller-owned stack"
+)]
+pub(super) fn resolve_chain_filters_in(
+    entries: &mut [FilterEntry],
+    registry: &FilterRegistry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    depth: usize,
+    insecure: &InsecureOptions,
+    top_level_clusters: &[Cluster],
+    stack: &ResolutionStack,
+) -> Result<Vec<PipelineFilter>, FilterError> {
+    let mut next_filter_id: usize = 0;
     let budget = Cell::new(0);
     // Seed the shared branch budget with the configuration-wide branch count —
     // this pipeline's own entries plus every named chain — so bound outbound
@@ -168,7 +193,7 @@ pub(super) fn resolve_chain_filters(
         depth,
         &mut next_filter_id,
         insecure,
-        &stack,
+        stack,
         &budget,
         &branch_budget,
         0,
@@ -255,9 +280,31 @@ fn build_filters(
     let mut filters = Vec::with_capacity(entries.len());
     let mut branch_configs: BranchConfigs = Vec::with_capacity(entries.len());
     for entry in entries.iter_mut() {
-        let filter = binding_ctx
-            .registry()
-            .create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?;
+        let registry = binding_ctx.registry();
+        let common = entry.config.get("outbound_chain");
+        #[cfg(feature = "chain-binding")]
+        let common = common.filter(|_| !registry.owns_outbound_binding(&entry.filter_type));
+        #[cfg(feature = "chain-binding")]
+        let (filter, outbound_http) = if let Some(outbound) = common {
+            let (filter, binding) = binding_ctx.build_outbound_http(&entry.filter_type, &entry.config, outbound)?;
+            (filter, Some(binding))
+        } else {
+            (
+                registry.create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?,
+                None,
+            )
+        };
+        #[cfg(not(feature = "chain-binding"))]
+        let filter = {
+            if common.is_some() {
+                return Err(format!(
+                    "filter '{}' uses outbound_chain, which requires chain-binding",
+                    entry.filter_type
+                )
+                .into());
+            }
+            registry.create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?
+        };
         super::build::reject_tcp_unsupported_fields(&filter, entry)?;
         let has_conditions = !entry.conditions.is_empty() || !entry.response_conditions.is_empty();
         debug!(
@@ -285,6 +332,10 @@ fn build_filters(
             mem::take(&mut entry.conditions),
             mem::take(&mut entry.response_conditions),
         );
+        #[cfg(feature = "chain-binding")]
+        {
+            pf.outbound_http = outbound_http;
+        }
         pf.failure_mode = entry.failure_mode;
         pf.is_security = binding_ctx.registry().is_security_filter(&entry.filter_type);
         pf.name = entry.name.as_ref().map(|n| Arc::from(n.as_str()));

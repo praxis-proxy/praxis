@@ -110,10 +110,9 @@ fn ordered_delegation_reaches_the_backend_only_as_assertions_permit() {
                 .retain(|name| name.as_str() != Some("authorization"));
         }
         if replace {
-            contract["headers"]
-                .as_sequence_mut()
-                .unwrap()
-                .push(serde_yaml::from_str("name: authorization\nfrom: subject.id").unwrap());
+            contract["headers"].as_sequence_mut().unwrap().push(
+                serde_yaml::from_str("name: authorization\nfrom: subject.id\nallow_credential_target: true").unwrap(),
+            );
         }
         std::fs::write(&path, serde_yaml::to_string(&policy).unwrap()).unwrap();
         let mut config = config(backend.port(), &path);

@@ -61,6 +61,7 @@ mod conditions;
 mod cors;
 mod credential_store_parity;
 mod csrf;
+mod downstream_addrs;
 mod downstream_keepalive;
 mod downstream_read_timeout;
 mod drain_handoff;
@@ -87,6 +88,7 @@ mod iterative_request_router;
 mod json_body_field;
 mod json_rpc;
 mod kv_admin;
+mod metric_labels;
 mod path_rewrite;
 mod payload_processing;
 mod payload_transport;
@@ -112,11 +114,15 @@ mod selected_upstream_body;
 mod selected_upstream_body_subrequests;
 mod selected_upstream_preset_endpoint;
 mod sni_router;
+#[cfg(feature = "chain-binding")]
+mod staged_cluster_callout;
 mod stats_admin;
 mod stdout_sink;
 mod stream_buffer_adapter;
 mod stream_buffer_disconnect;
 mod streaming_terminal_response;
+#[cfg(feature = "spiffe")]
+mod svid_differential;
 mod tcp_access_log;
 mod tcp_active_connections;
 mod tcp_byte_counters;
@@ -133,6 +139,8 @@ mod url_rewrite;
 mod url_target_tls;
 mod via;
 mod websocket;
+#[cfg(feature = "pingora")]
+mod websocket_admission;
 mod wildcard_routing;
 
 #[cfg(feature = "tls-health-check")]

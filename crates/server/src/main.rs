@@ -23,7 +23,7 @@ mod dump;
 use std::process::ExitCode;
 
 use clap::Parser;
-use praxis_core::config::{Config, ConfigFile};
+use praxis_core::config::{Config, ConfigFile, DeprecationWarnings};
 use tracing::info;
 
 // -----------------------------------------------------------------------------
@@ -91,8 +91,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (config, config_file) = load_serving_config(explicit.as_deref());
+    // Register the jemalloc heap purge callback before the server starts.
+    // The overload manager calls this when pressure rises, to return unused
+    // pages to the OS.
+    #[cfg(all(unix, feature = "overload-actions"))]
+    praxis_core::overload::set_heap_purge(praxis::allocator::jemalloc_purge);
+
+    let (config, config_file, warnings) = load_serving_config(explicit.as_deref());
     let tracing_guard = praxis::init_tracing(&config).unwrap_or_else(|error| praxis::fatal(&error));
+    warnings.emit();
     let log_level = Some(tracing_guard.log_level_state());
     let log_output = config.runtime.logging.output;
     info!(version = env!("PRAXIS_VERSION"), "starting server");
@@ -107,7 +114,7 @@ fn main() -> ExitCode {
 /// that runs, the file the reload watcher watches, and the baseline it
 /// compares against are all the same bytes. Exits on failure: tracing is not
 /// up yet, so there is nothing to flush.
-fn load_serving_config(explicit: Option<&str>) -> (Config, Option<ConfigFile>) {
+fn load_serving_config(explicit: Option<&str>) -> (Config, Option<ConfigFile>, DeprecationWarnings) {
     let config_path = praxis::resolve_config_path(explicit);
     let config_file = config_path
         .as_deref()
@@ -115,11 +122,14 @@ fn load_serving_config(explicit: Option<&str>) -> (Config, Option<ConfigFile>) {
         .transpose()
         .unwrap_or_else(|error| praxis::fatal(&error));
     // Validation warns before the configured subscriber can exist.
-    let config = praxis::with_bootstrap_logging(|| {
-        Config::from_config_file_or(config_file.as_ref(), praxis_core::config::DEFAULT_CONFIG)
+    let (config, warnings) = praxis::with_bootstrap_logging(|| {
+        let yaml = config_file
+            .as_ref()
+            .map_or(praxis_core::config::DEFAULT_CONFIG, |file| file.content.as_str());
+        Config::from_yaml_with_deprecations(yaml)
     })
     .unwrap_or_else(|error| praxis::fatal(&error));
-    (config, config_file)
+    (config, config_file, warnings)
 }
 
 // -----------------------------------------------------------------------------
@@ -130,6 +140,21 @@ fn load_serving_config(explicit: Option<&str>) -> (Config, Option<ConfigFile>) {
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
+    #[cfg(all(unix, feature = "overload-actions"))]
+    #[test]
+    fn process_allocations_are_visible_to_the_purge_allocator() {
+        let before = praxis::allocator::allocated_bytes().unwrap();
+        let allocation = vec![7_u8; 16_777_216];
+        std::hint::black_box(&allocation);
+        let during = praxis::allocator::allocated_bytes().unwrap();
+        assert!(
+            during >= before.saturating_add(8_388_608), // 8 MiB: allow unrelated parallel tests to release memory.
+            "binary allocations must use the same jemalloc as mallctl: before={before}, during={during}"
+        );
+        assert!(praxis::allocator::jemalloc_purge());
+        assert_eq!(allocation.first(), Some(&7));
+    }
+
     use clap::Parser as _;
 
     use super::Cli;

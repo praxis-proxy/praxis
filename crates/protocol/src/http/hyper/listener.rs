@@ -77,6 +77,11 @@ const H2_MAX_CONCURRENT_STREAMS: u32 = 128; // streams
 /// How long a client may take to complete the TLS handshake, as on Pingora.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60); // 60 s
 
+tokio::task_local! {
+    /// Carry the first-byte wait into this connection's first HTTP/1 header timer.
+    static INITIAL_HEADER_DEADLINE: std::cell::Cell<Option<tokio::time::Instant>>;
+}
+
 // -----------------------------------------------------------------------------
 // ListenerShared
 // -----------------------------------------------------------------------------
@@ -85,6 +90,8 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60); // 60 s
 pub(super) struct ListenerShared {
     /// Process lifecycle, used to stop reusing HTTP/1 connections while draining.
     pub(super) lifecycle: LifecycleHandle,
+    /// Server-scoped overload controller.
+    pub(super) overload: Arc<praxis_core::overload::Signal>,
     /// Listener name, as the active-request gauge labels it.
     pub(super) name: ::metrics::SharedString,
 
@@ -124,6 +131,7 @@ impl ListenerShared {
             .map(|millis| Duration::from_secs(millis.div_ceil(1_000)));
         Self {
             lifecycle,
+            overload: Arc::default(),
             name: ::metrics::SharedString::from_shared(Arc::from(listener.name.as_str())),
             connection_limit: listener
                 .max_connections
@@ -156,6 +164,9 @@ pub(super) struct ConnectionFacts {
     /// The client's address.
     pub(super) peer: SocketAddr,
 
+    /// The local address the client connected to.
+    pub(super) local: Option<SocketAddr>,
+
     /// Whether the connection is TLS.
     pub(super) tls: bool,
 
@@ -173,22 +184,14 @@ pub(super) struct ConnectionFacts {
 ///
 /// Returns [`ProxyError::Config`] naming the address when it cannot be
 /// parsed or bound, or when its TLS settings cannot be built.
-#[expect(
-    clippy::too_many_lines,
-    reason = "registration binds, wraps TLS, and starts the accept loop in one flow"
-)]
 pub(super) fn register(
     runtime: &mut HyperRuntime,
     listener: &Listener,
     shared: ListenerShared,
     cert_watcher_shutdowns: &mut Vec<watch::Sender<bool>>,
 ) -> Result<(), ProxyError> {
-    let socket = bind_listener_socket(&listener.address).map_err(|err| {
-        ProxyError::Config(format!(
-            "failed to bind HTTP listener {address}: {err}",
-            address = listener.address
-        ))
-    })?;
+    validate_upgrade_support(listener)?;
+    let socket = bind_http_listener(&listener.address)?;
     let acceptor = match &listener.tls {
         Some(tls) => {
             let (config, watcher) = crate::tls_setup::build_listener_tls(tls, &listener.address, "HTTP", true)?;
@@ -218,6 +221,27 @@ pub(super) fn register(
     Ok(())
 }
 
+/// Bind one HTTP listener socket with a listener-specific configuration error.
+fn bind_http_listener(address: &str) -> Result<TcpSocket, ProxyError> {
+    bind_listener_socket(address)
+        .map_err(|err| ProxyError::Config(format!("failed to bind HTTP listener {address}: {err}")))
+}
+
+/// Reject listener policies that ask Hyper to tunnel a WebSocket.
+fn validate_upgrade_support(listener: &Listener) -> Result<(), ProxyError> {
+    if listener
+        .upgrade_policy
+        .as_ref()
+        .is_some_and(praxis_core::config::UpgradePolicy::permits_websocket)
+    {
+        return Err(ProxyError::Config(format!(
+            "HTTP listener '{name}' cannot permit WebSocket passthrough with the Hyper backend",
+            name = listener.name
+        )));
+    }
+    Ok(())
+}
+
 /// The hyper connection builder, configured like Pingora's HTTP server.
 fn connection_builder(shared: &ListenerShared) -> auto::Builder<TokioExecutor> {
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -229,7 +253,7 @@ fn connection_builder(shared: &ListenerShared) -> auto::Builder<TokioExecutor> {
         .half_close(true)
         .max_headers(H1_MAX_HEADERS)
         .header_read_timeout(shared.header_timeout)
-        .timer(TokioTimer::new());
+        .timer(HeaderTimer(Arc::clone(&shared.overload)));
     builder
         .http2()
         .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
@@ -247,7 +271,7 @@ struct AcceptLoop {
     /// TLS acceptor for a TLS listener.
     acceptor: Option<TlsAcceptor>,
 
-    /// The connection builder every connection of the listener uses.
+    /// Immutable listener settings; `HeaderTimer` reads the shared signal live.
     builder: Arc<auto::Builder<TokioExecutor>>,
 
     /// How long connections may take to finish once shutdown starts: less
@@ -269,17 +293,22 @@ impl AcceptLoop {
     ) {
         match accepted {
             Ok((stream, peer)) => {
+                if self.shared.overload.is_saturated() {
+                    crate::http::metrics::record_overload_reject("pre_tls_pressure");
+                    return;
+                }
                 if let Err(err) = stream.set_nodelay(true) {
                     debug!(%peer, error = %err, "could not set TCP_NODELAY on the client socket");
                 }
                 let connection = Connection {
                     acceptor: self.acceptor.clone(),
                     builder: Arc::clone(&self.builder),
+                    local: stream.local_addr().ok(),
                     peer,
                     shared: Arc::clone(&self.shared),
                     shutdown: shutdown.clone(),
                 };
-                connections.spawn(connection.serve(stream));
+                connections.spawn(INITIAL_HEADER_DEADLINE.scope(std::cell::Cell::new(None), connection.serve(stream)));
             },
             Err(err) => {
                 warn!(name = %self.shared.name, error = %err, "failed to accept an HTTP connection");
@@ -349,6 +378,9 @@ struct Connection {
     /// The listener's connection builder.
     builder: Arc<auto::Builder<TokioExecutor>>,
 
+    /// The local address the client connected to.
+    local: Option<SocketAddr>,
+
     /// The client's address.
     peer: SocketAddr,
 
@@ -371,8 +403,12 @@ impl Connection {
     /// keep-alive handling applies.
     async fn first_bytes(&mut self, socket: &TcpStream) -> bool {
         let mut probe = [0_u8; 1];
+        let deadline = tokio::time::Instant::now() + self.shared.overload.scale_timeout(self.shared.header_timeout);
+        if self.shared.overload.is_enabled() {
+            let _stored = INITIAL_HEADER_DEADLINE.try_with(|initial| initial.set(Some(deadline)));
+        }
         let peeked = tokio::select! {
-            peeked = tokio::time::timeout(self.shared.header_timeout, socket.peek(&mut probe)) => peeked,
+            peeked = tokio::time::timeout_at(deadline, socket.peek(&mut probe)) => peeked,
             _stopping = self.shutdown.wait_for(|stopping| *stopping) => return false,
         };
         match peeked {
@@ -432,6 +468,7 @@ impl Connection {
     {
         let service = ProxyService {
             connection: Arc::new(ConnectionFacts {
+                local: self.local,
                 peer: self.peer,
                 tls,
                 peer_identity,
@@ -569,6 +606,36 @@ fn tls_holds_data(tls: &mut TlsStream<TcpStream>) -> bool {
 // Tests
 // -----------------------------------------------------------------------------
 
+/// Resample overload whenever Hyper starts a new header wait, including reuse.
+/// This timer is installed only on HTTP/1's header parser, never body I/O.
+#[derive(Clone, Debug)]
+struct HeaderTimer(Arc<praxis_core::overload::Signal>);
+
+impl hyper::rt::Timer for HeaderTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        let scaled = self.0.scale_timeout(duration);
+        let initial = INITIAL_HEADER_DEADLINE.try_with(std::cell::Cell::take).ok().flatten();
+        let remaining = initial.map_or(scaled, |deadline| {
+            scaled.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        });
+        hyper::rt::Timer::sleep(&TokioTimer::new(), remaining)
+    }
+
+    fn sleep_until(&self, deadline: std::time::Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        self.sleep(deadline.saturating_duration_since(self.now()))
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, new_deadline: std::time::Instant) {
+        let now = self.now();
+        let scaled = now + self.0.scale_timeout(new_deadline.saturating_duration_since(now));
+        hyper::rt::Timer::reset(&TokioTimer::new(), sleep, scaled);
+    }
+
+    fn now(&self) -> std::time::Instant {
+        hyper::rt::Timer::now(&TokioTimer::new())
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(
@@ -614,6 +681,23 @@ mod tests {
                 "a keep-alive timeout of {millis} ms waits {seconds} s, as Pingora rounds it"
             );
         }
+    }
+
+    #[test]
+    fn websocket_passthrough_policy_is_rejected_at_startup() {
+        let error = register_listener(
+            r#"
+name: web
+address: "127.0.0.1:0"
+upgrade_policy:
+  default: deny
+  protocols:
+    websocket: passthrough
+"#,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("cannot permit WebSocket passthrough"));
     }
 
     #[test]
@@ -689,6 +773,37 @@ mod tests {
         assert!(
             closed.is_ok_and(|response| !response.starts_with(b"HTTP/1.1 200")),
             "a client that never finishes its request head is disconnected"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_header_deadline_includes_probe_and_continuous_drips() {
+        let mut shared = shared("");
+        shared.header_timeout = Duration::from_secs(4);
+        shared
+            .overload
+            .update(praxis_core::overload::EngagedActions::default(), 1.0);
+        let initial = tokio::time::Instant::now() + Duration::from_millis(400);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let mut client = serve_with_initial_deadline(&shared, Some(initial));
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Drip: ")
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        for step in 0..4 {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            let sent = client.write_all(b"x").await;
+            assert!(
+                step >= 2 || sent.is_ok(),
+                "the header must stay open before its deadline"
+            );
+            tokio::task::yield_now().await;
+        }
+        let closed = tokio::time::timeout(Duration::ZERO, read_to_close(&mut client)).await;
+        assert!(
+            closed.is_ok_and(|response| !response.starts_with(b"HTTP/1.1 200")),
+            "the probe starts one 400ms budget; controlled 50ms drips cannot renew it"
         );
     }
 
@@ -925,6 +1040,7 @@ mod tests {
             let connection = Connection {
                 acceptor,
                 builder,
+                local: stream.local_addr().ok(),
                 peer,
                 shared: Arc::new(shared),
                 shutdown,
@@ -984,18 +1100,26 @@ mod tests {
     /// builder and a service answering every request with `200 ok`; the
     /// client's end.
     fn serve(shared: &ListenerShared) -> DuplexStream {
+        serve_with_initial_deadline(shared, None)
+    }
+
+    /// Simulate a completed protocol probe without relying on client scheduling.
+    fn serve_with_initial_deadline(shared: &ListenerShared, initial: Option<tokio::time::Instant>) -> DuplexStream {
         let (client, server) = tokio::io::duplex(1_048_576); // 1 MiB
         let service = service_fn(|_request: Request<Incoming>| async {
             Ok::<_, Infallible>(Response::new(ProxyBody::full(Bytes::from_static(b"ok"))))
         });
         let builder = connection_builder(shared);
-        drop(tokio::spawn(async move {
-            drop(
-                builder
-                    .serve_connection_with_upgrades(TokioIo::new(server), service)
-                    .await,
-            );
-        }));
+        drop(tokio::spawn(INITIAL_HEADER_DEADLINE.scope(
+            std::cell::Cell::new(initial),
+            async move {
+                drop(
+                    builder
+                        .serve_connection_with_upgrades(TokioIo::new(server), service)
+                        .await,
+                );
+            },
+        )));
         client
     }
 

@@ -37,6 +37,10 @@ use crate::{
 /// Experimental: requires the off-by-default `cloud-events-filter` feature.
 /// Review its best-effort delivery limitations before using it in production.
 ///
+/// With `chain-binding`, set the common `outbound_chain` field on a publisher
+/// instance to filter its delivery requests. The configured `destination`
+/// remains pinned.
+///
 /// # YAML configuration
 ///
 /// ```yaml
@@ -142,10 +146,10 @@ pub struct CloudEventsFilter {
 struct CloudEventsFilterConfig {
     /// Choose `response_complete` for a final bodyless response or response-body
     /// end-of-stream, and `request_complete` for terminal success, aborts, or
-    /// early failures. `request_complete` is supported only in listener
-    /// pipelines. Response conditions use the final response at this filter's
-    /// position; if unavailable, header-dependent conditions skip publication
-    /// and status-only conditions require a known written status. For
+    /// early failures. `request_complete` is supported in listener pipelines
+    /// and outbound callouts. Iterative router steps do not support it.
+    /// Response conditions use the final response at this filter's position; if unavailable, header-dependent
+    /// conditions skip publication and status-only conditions require a known written status. For
     /// `request_complete`, `response.status` is unavailable when no status was
     /// written; a required mapping then suppresses the event.
     on: CloudEventsPhase,
@@ -408,9 +412,13 @@ impl CloudEventsFilter {
     }
 
     /// Enqueue one bounded best-effort delivery without changing filter state.
-    #[expect(
+    #[expect(clippy::allow_attributes, reason = "future sizes vary with transport features")]
+    #[allow(
         clippy::large_futures,
         clippy::large_stack_frames,
+        reason = "the bounded delivery runs in its own task"
+    )]
+    #[expect(
         clippy::too_many_lines,
         reason = "delivery preparation and bounded failure telemetry stay together"
     )]
@@ -432,6 +440,8 @@ impl CloudEventsFilter {
             return false;
         };
 
+        #[cfg(feature = "chain-binding")]
+        let outbound = ctx.outbound_http();
         let destination = self.destination.clone();
         let timeout = self.delivery_timeout;
         let mut headers =
@@ -471,62 +481,35 @@ impl CloudEventsFilter {
                 );
                 return;
             };
-            let prepared = target.bind(request);
-            let Some(peer) = prepared.peer_at(0) else {
-                crate::metrics::record_cloud_events_publish(
-                    "failure",
-                    "destination",
-                    None,
-                    started.elapsed().as_secs_f64(),
-                );
-                return;
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                crate::metrics::record_cloud_events_publish(
-                    "failure",
-                    "timeout",
-                    None,
-                    started.elapsed().as_secs_f64(),
-                );
-                return;
-            }
-            match client
-                .execute(&peer, prepared.request(), MAX_DELIVERY_RESPONSE_BYTES, remaining, None)
-                .await
-            {
-                Ok(response) if (200..300).contains(&response.status) => {
-                    crate::metrics::record_cloud_events_publish(
-                        "success",
-                        "none",
-                        Some(response.status),
-                        started.elapsed().as_secs_f64(),
-                    );
-                },
-                Ok(response) => {
-                    if matches!(response.status, 401 | 403) {
-                        tracing::warn!(
-                            destination = %destination,
-                            status = response.status,
-                            "cloud_events: receiver rejected event delivery"
-                        );
-                    }
-                    crate::metrics::record_cloud_events_publish(
-                        "failure",
-                        "http_status",
-                        Some(response.status),
-                        started.elapsed().as_secs_f64(),
-                    );
-                },
-                Err(error) => {
-                    crate::metrics::record_cloud_events_publish(
-                        "failure",
-                        cloud_events_failure_class(&error),
+            let outcome = async {
+                #[cfg(feature = "chain-binding")]
+                if let Some(outbound) = outbound {
+                    let response = Box::pin(outbound.send_prepared(
+                        target,
+                        request,
+                        crate::RequestExtensions::default(),
                         None,
-                        started.elapsed().as_secs_f64(),
-                    );
-                },
+                        MAX_DELIVERY_RESPONSE_BYTES,
+                        deadline,
+                    ))
+                    .await
+                    .map_err(|_error| "outbound_chain")?;
+                    return Box::pin(delivery_status(response)).await;
+                }
+                let prepared = target.bind(request);
+                let peer = prepared.peer_at(0).ok_or("destination")?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("timeout");
+                }
+                client
+                    .execute(&peer, prepared.request(), MAX_DELIVERY_RESPONSE_BYTES, remaining, None)
+                    .await
+                    .map(|response| response.status)
+                    .map_err(|error| cloud_events_failure_class(&error))
             }
+            .await;
+            Self::record_delivery(&destination, outcome, started);
         };
         // Give detached delivery its own child span. Cloning the request span
         // into this task keeps the SERVER span open until the best-effort
@@ -536,6 +519,21 @@ impl CloudEventsFilter {
         let delivery_span = tracing::info_span!("cloud_events.delivery");
         tokio::spawn(delivery.instrument(delivery_span));
         true
+    }
+
+    /// Record the bounded delivery outcome for either transport path.
+    fn record_delivery(destination: &str, outcome: Result<u16, &'static str>, started: Instant) {
+        let (result, class, status) = match outcome {
+            Ok(status) if (200..300).contains(&status) => ("success", "none", Some(status)),
+            Ok(status) => {
+                if matches!(status, 401 | 403) {
+                    tracing::warn!(%destination, status, "cloud_events: event delivery was rejected");
+                }
+                ("failure", "http_status", Some(status))
+            },
+            Err(class) => ("failure", class, None),
+        };
+        crate::metrics::record_cloud_events_publish(result, class, status, started.elapsed().as_secs_f64());
     }
 
     /// Mark this filter invocation as having completed its publication decision.
@@ -681,6 +679,14 @@ impl CloudEventsFilter {
 )]
 #[async_trait]
 impl HttpFilter for CloudEventsFilter {
+    #[cfg(feature = "chain-binding")]
+    fn outbound_http_requirements(&self) -> Option<crate::OutboundHttpRequirements> {
+        Some(crate::OutboundHttpRequirements {
+            caller_stages_destination: true,
+            requires_streaming: false,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "cloud_events"
     }
@@ -792,6 +798,49 @@ impl HttpFilter for CloudEventsFilter {
             self.maybe_emit(ctx);
         }
         Ok(FilterAction::Continue)
+    }
+}
+
+/// Consume delivery replies so the outcome includes byte limits, body filters and stream failures.
+#[cfg(feature = "chain-binding")]
+async fn delivery_status(result: crate::OutboundHttpOutcome) -> Result<u16, &'static str> {
+    use crate::CalloutTransportFailure as Failure;
+
+    if let Some(failure) = result.transport_failure {
+        return Err(match failure {
+            Failure::AdmissionTimeout => "admission",
+            Failure::CircuitOpen => "circuit_open",
+            Failure::Connect | Failure::Io => "transport",
+            Failure::DeadlineExceeded => "timeout",
+            Failure::InvalidRequest => "request",
+            Failure::ResponseTooLarge { .. } => "response_too_large",
+        });
+    }
+    match result.outcome {
+        crate::CalloutOutcome::ResponseTooLarge { .. } => Err("response_too_large"),
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => Ok(response.status),
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { response, mut body }) => loop {
+            match body.next_chunk().await {
+                Err(error) if error.is::<crate::CalloutResponseTooLarge>() => return Err("response_too_large"),
+                Err(error) => return Err(stream_failure_class(error.as_ref())),
+                Ok(None) => return Ok(response.status),
+                Ok(Some(_)) => {},
+            }
+        },
+    }
+}
+
+/// Classify a terminal error after the receiver sent its response headers.
+#[cfg(feature = "chain-binding")]
+fn stream_failure_class(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    use crate::StreamTerminationCause as Cause;
+
+    match error.downcast_ref::<Cause>() {
+        Some(Cause::DeadlineExceeded | Cause::IdleTimeout) => "timeout",
+        Some(Cause::ResponseTooLarge) => "response_too_large",
+        Some(Cause::AdmissionTimeout) => "admission",
+        Some(Cause::CircuitOpen) => "circuit_open",
+        Some(Cause::Connect | Cause::Io | Cause::Filter) | None => "transport",
     }
 }
 
@@ -1178,6 +1227,85 @@ mod tests {
         CloudEventsPhase, CloudEventsValueType,
     };
     use crate::{FilterAction, filter::HttpFilter as _};
+
+    /// Count body polls and return a terminal error after the first chunk.
+    #[cfg(feature = "chain-binding")]
+    struct FailingDeliveryBody(Option<crate::FilterError>, bool);
+
+    #[cfg(feature = "chain-binding")]
+    #[async_trait::async_trait]
+    impl crate::StreamingResponseBody for FailingDeliveryBody {
+        async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, crate::FilterError> {
+            if std::mem::take(&mut self.1) {
+                Ok(Some(bytes::Bytes::from_static(b"ack")))
+            } else {
+                Err(self.0.take().expect("polled after terminal error"))
+            }
+        }
+
+        async fn suppress(&mut self) -> Result<(), crate::FilterError> {
+            Ok(())
+        }
+
+        async fn cancel(&mut self) {}
+    }
+
+    #[cfg(feature = "chain-binding")]
+    #[tokio::test]
+    async fn bound_delivery_retains_transport_failure_class() {
+        use crate::CalloutTransportFailure as Failure;
+
+        for (failure, expected) in [
+            (Failure::Connect, "transport"),
+            (Failure::DeadlineExceeded, "timeout"),
+            (Failure::AdmissionTimeout, "admission"),
+            (Failure::CircuitOpen, "circuit_open"),
+            (Failure::InvalidRequest, "request"),
+            (Failure::Io, "transport"),
+        ] {
+            let result = crate::OutboundHttpOutcome {
+                outcome: crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(
+                    praxis_core::subrequest::SubResponse {
+                        status: 502,
+                        version: http::Version::HTTP_11,
+                        headers: http::HeaderMap::new(),
+                        body: bytes::Bytes::new(),
+                    },
+                )),
+                transport_failure: Some(failure),
+            };
+            assert_eq!(super::delivery_status(result).await, Err(expected));
+        }
+    }
+
+    #[cfg(feature = "chain-binding")]
+    #[tokio::test]
+    async fn delivery_failure_after_successful_headers_is_counted() {
+        let response = praxis_core::subrequest::SubResponse {
+            status: 200,
+            version: http::Version::HTTP_11,
+            headers: http::HeaderMap::new(),
+            body: bytes::Bytes::new(),
+        };
+        let failures: [(crate::FilterError, &str); 3] = [
+            (
+                Box::new(crate::CalloutResponseTooLarge { limit: 3 }),
+                "response_too_large",
+            ),
+            (Box::new(crate::StreamTerminationCause::IdleTimeout), "timeout"),
+            (Box::new(crate::StreamTerminationCause::DeadlineExceeded), "timeout"),
+        ];
+        for (error, expected) in failures {
+            let outcome = crate::OutboundHttpOutcome {
+                outcome: crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming {
+                    response: response.clone(),
+                    body: Box::new(FailingDeliveryBody(Some(error), true)),
+                }),
+                transport_failure: None,
+            };
+            assert_eq!(super::delivery_status(outcome).await, Err(expected));
+        }
+    }
 
     fn config(extra: &str) -> serde_yaml::Value {
         let mut base: serde_yaml::Value = serde_yaml::from_str(

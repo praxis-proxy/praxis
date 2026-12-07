@@ -3,17 +3,38 @@
 
 //! Per-request context that carries filter pipeline results through Pingora's request/response lifecycle hooks.
 
-use std::{collections::VecDeque, net::IpAddr, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
 
 use bytes::Bytes;
-use praxis_core::{connectivity::Upstream, server::LifecycleHandle};
+use praxis_core::{
+    connectivity::{Upstream, normalize_mapped_socket_addr},
+    server::LifecycleHandle,
+};
 use praxis_filter::{BodyBuffer, BodyMode, FilterPipeline, Request, Response, TrustedHeaderMutation};
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::Span;
 
+#[cfg(feature = "pingora")]
+use crate::http::upgrade::WebSocketOffer;
+
 // -----------------------------------------------------------------------------
 // PingoraRequestCtx
 // -----------------------------------------------------------------------------
+
+/// Source of a refused protocol switch, used for retry and endpoint health.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpgradeFailure {
+    /// The backend sent an invalid switching response.
+    #[cfg(feature = "pingora")]
+    Upstream,
+    /// Local policy or a filter prevented an otherwise ordinary exchange.
+    Local,
+}
 
 /// Per-request context carrying filter pipeline results through Pingora hooks.
 ///
@@ -39,6 +60,17 @@ pub struct PingoraRequestCtx {
     /// Process lifecycle used by direct response writers during drain.
     pub lifecycle: Option<LifecycleHandle>,
 
+    /// Listener that owns this request's pinned pipeline generation.
+    #[cfg(feature = "pingora")]
+    pub(crate) listener_name: ::metrics::SharedString,
+
+    /// Valid client WebSocket handshake admitted by this request's pinned pipeline.
+    #[cfg(feature = "pingora")]
+    pub(crate) admitted_websocket: Option<Box<WebSocketOffer>>,
+
+    /// Owning server controller; standalone default contexts leave actions disabled.
+    pub overload: Option<Arc<praxis_core::overload::Signal>>,
+
     /// Connection permit from the per-listener semaphore.
     ///
     /// Held for the request's lifetime; released on drop,
@@ -52,6 +84,12 @@ pub struct PingoraRequestCtx {
 
     /// Downstream client IP address.
     pub client_addr: Option<IpAddr>,
+
+    /// Downstream client address and port.
+    pub client_socket_addr: Option<SocketAddr>,
+
+    /// Local address and port the downstream connection arrived on.
+    pub local_socket_addr: Option<SocketAddr>,
 
     /// HTTP version of the downstream client request.
     ///
@@ -101,6 +139,9 @@ pub struct PingoraRequestCtx {
     /// Body filter hooks skip processing when true, since post-upgrade
     /// bytes are raw protocol frames (e.g. `WebSocket`), not HTTP bodies.
     pub connection_upgraded: bool,
+
+    /// Final upgrade refusal, independent of the first error recorded for metrics.
+    pub(crate) upgrade_failure: Option<UpgradeFailure>,
 
     /// Type-safe request-scoped extension container. Swapped into each
     /// [`HttpFilterContext`] and written back after filter execution,
@@ -417,6 +458,12 @@ pub struct PingoraRequestCtx {
     /// request that never reached the cluster. Reset per request.
     pub upstream_contacted: bool,
 
+    /// Whether `upstream` is a client-chosen forward-proxy destination rather
+    /// than an endpoint from configuration. Metrics then label it with a
+    /// fixed endpoint, so each destination a client names does not add a
+    /// series that is never removed.
+    pub(crate) upstream_is_forward_destination: bool,
+
     /// Set in the logging phase when the client went away before the
     /// upstream answered, so the cleanup response pass does not report the
     /// upstream as reached and a circuit breaker releases instead of
@@ -443,6 +490,8 @@ macro_rules! filter_context {
             body_done_indices: std::mem::take(&mut $ctx.cached_body_done_indices),
             branch_iterations: std::collections::HashMap::new(),
             client_addr: $ctx.client_addr,
+            client_socket_addr: $ctx.client_socket_addr,
+            local_socket_addr: $ctx.local_socket_addr,
             cluster: $ctx.cluster.take(),
             current_filter_id: None,
             downstream_tls: $ctx.downstream_tls,
@@ -474,6 +523,7 @@ macro_rules! filter_context {
             request_body_mode: $ctx.request_body_mode,
             request_start: $ctx.request_start,
             response_body_bytes: $ctx.response_body_bytes,
+            response_delivery_complete: Some($ctx.response_delivery_complete),
             response_body_mode: $ctx.response_body_mode,
             response_header: $response_header,
             response_headers_modified: false,
@@ -494,6 +544,16 @@ macro_rules! filter_context {
 }
 
 impl PingoraRequestCtx {
+    /// Record the downstream connection's client and local addresses.
+    ///
+    /// IPv4-mapped IPv6 addresses are normalized to IPv4, and `client_addr`
+    /// takes the client's IP, so it always matches `client_socket_addr`.
+    pub fn record_downstream_addrs(&mut self, client: Option<SocketAddr>, local: Option<SocketAddr>) {
+        self.client_socket_addr = client.map(normalize_mapped_socket_addr);
+        self.client_addr = self.client_socket_addr.map(|addr| addr.ip());
+        self.local_socket_addr = local.map(normalize_mapped_socket_addr);
+    }
+
     /// Build an [`HttpFilterContext`] using an external request reference.
     ///
     /// Takes `cluster` and `upstream` from `self` (leaving `None`
@@ -624,20 +684,28 @@ impl PingoraRequestCtx {
 impl Default for PingoraRequestCtx {
     #[expect(
         clippy::too_many_lines,
-        reason = "context default enumerates all lifecycle fields explicitly"
+        reason = "context construction enumerates all lifecycle fields explicitly"
     )]
     fn default() -> Self {
         Self {
+            #[cfg(feature = "pingora")]
+            admitted_websocket: None,
+            #[cfg(feature = "pingora")]
+            listener_name: ::metrics::SharedString::const_str("unknown"),
+            overload: None,
             _connection_permit: None,
             _global_connection_permit: None,
             cached_body_done_indices: Vec::new(),
             cached_executed_branch_filters: Vec::new(),
             cached_executed_filter_indices: Vec::new(),
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             lifecycle: None,
             client_http_version: None,
             cluster: None,
             connection_upgraded: false,
+            upgrade_failure: None,
             downstream_tls: false,
             peer_identity: None,
             extensions: praxis_filter::RequestExtensions::new(),
@@ -699,6 +767,7 @@ impl Default for PingoraRequestCtx {
             upstream: None,
             upstream_for_retry: None,
             upstream_contacted: false,
+            upstream_is_forward_destination: false,
             ended_by_client: false,
         }
     }
@@ -730,6 +799,30 @@ mod tests {
     fn default_state_has_no_client_addr() {
         let ctx = default_ctx();
         assert!(ctx.client_addr.is_none(), "default client_addr should be None");
+    }
+
+    #[test]
+    fn recorded_downstream_addrs_are_normalized_and_agree() {
+        let mut ctx = default_ctx();
+        ctx.record_downstream_addrs(
+            Some("[::ffff:192.0.2.7]:50123".parse().unwrap()),
+            Some("[::ffff:127.0.0.1]:8080".parse().unwrap()),
+        );
+        assert_eq!(
+            ctx.client_socket_addr,
+            Some("192.0.2.7:50123".parse().unwrap()),
+            "the mapped client keeps its port"
+        );
+        assert_eq!(
+            ctx.client_addr,
+            Some("192.0.2.7".parse().unwrap()),
+            "IP matches the socket"
+        );
+        assert_eq!(
+            ctx.local_socket_addr,
+            Some("127.0.0.1:8080".parse().unwrap()),
+            "the mapped local address is IPv4"
+        );
     }
 
     #[test]

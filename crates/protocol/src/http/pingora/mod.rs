@@ -52,6 +52,8 @@ pub mod kv;
 /// Listener configuration and TLS setup.
 #[cfg(feature = "pingora")]
 pub mod listener;
+#[cfg(feature = "managed-websocket")]
+pub mod local_upgrade;
 /// Prometheus metrics: recorder, HTTP request counters, and scrape endpoint.
 pub mod metrics;
 /// Bounded cleanup of unread HTTP/1 uploads after local responses.
@@ -92,7 +94,8 @@ impl Protocol for PingoraHttp {
         }
 
         let options = handler::HttpHandlerOptions::default()
-            .with_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
+            .with_allow_private_upstreams(config.insecure_options.allow_private_upstreams)
+            .with_allow_private_endpoints(config.insecure_options.allow_private_endpoints);
         let mut cert_watcher_shutdowns = crate::cert_watcher_shutdowns::RegistrationWatchers::default();
         let lifecycle = server.lifecycle();
         for listener in &http_listeners {
@@ -100,13 +103,12 @@ impl Protocol for PingoraHttp {
                 ProxyError::Config(format!("no pipeline for listener '{name}'", name = listener.name))
             })?;
 
-            handler::load_http_handler_with_options(
+            handler::load_http_handler_with_overload(
                 server.server_mut(),
                 listener,
                 pipeline,
                 cert_watcher_shutdowns.senders_mut(),
-                lifecycle.clone(),
-                &options,
+                (lifecycle.clone(), pipelines.overload(), &options),
             )?;
         }
 
@@ -149,6 +151,7 @@ mod tests {
             clusters: vec![],
             filter_chains: vec![],
             insecure_options: InsecureOptions::default(),
+            jobs: None,
             listeners,
             metrics: MetricsConfig::default(),
             runtime: RuntimeConfig::default(),
@@ -170,6 +173,7 @@ mod tests {
             downstream_read_timeout_ms: None,
             filter_chains: vec![],
             forward_proxy: None,
+            job_queue: None,
             max_connections: None,
             tcp_max_duration_secs: None,
             tcp_session_timeout_ms: None,
@@ -390,3 +394,7 @@ mod tests {
         assert!(http_listeners.iter().all(|l| l.protocol == ProtocolKind::Http));
     }
 }
+
+/// Bounded WebSocket messages over the local upgrade transport.
+#[cfg(feature = "managed-websocket")]
+pub mod websocket_session;

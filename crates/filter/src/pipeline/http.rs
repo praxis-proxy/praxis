@@ -112,6 +112,19 @@ fn take_pre_request_results(
     reason = "pipeline concerns are split across modules"
 )]
 impl FilterPipeline {
+    /// Visit claim-capable top-level HTTP filters in pipeline order.
+    #[cfg(feature = "managed-websocket")]
+    #[doc(hidden)]
+    pub fn managed_websocket_claimants(&self) -> impl Iterator<Item = (usize, &(dyn crate::HttpFilter + 'static))> {
+        self.filters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.filter {
+                AnyFilter::Http(filter) if filter.can_claim_managed_websocket() => Some((index, filter.as_ref())),
+                AnyFilter::Http(_) | AnyFilter::Tcp(_) => None,
+            })
+    }
+
     /// Whether a main-path request-body writer can run in this body phase.
     ///
     /// Request-phase execution indices already encode conditions and branch
@@ -181,15 +194,16 @@ impl FilterPipeline {
             if let Some(rejection) = super::upgrade::select_filter_requirements(ctx, pf) {
                 return Ok(FilterAction::Reject(rejection));
             }
-            ctx.current_filter_id = Some(pf.filter_id);
+            let mut invocation = pf.enter(ctx);
+            self.ensure_matching_trace_context(&mut invocation);
             let outcome = run_request_head_filter(
                 http_filter.as_ref(),
-                ctx,
+                &mut invocation,
                 pf.failure_mode,
                 self.record_filter_duration_metrics,
             )
             .await;
-            ctx.current_filter_id = None;
+            drop(invocation);
             capture_pre_request_results(ctx, pf);
             if let Some(rejection) = outcome? {
                 return Ok(FilterAction::Reject(rejection));
@@ -254,6 +268,7 @@ impl FilterPipeline {
         // Head and pre-read body results belong to their producer's filter ID.
         // Preserve type-keyed direct seeds only where no staged owner exists.
         let (mut staged_results, mut pre_read_results) = take_pre_request_results(ctx);
+        let track_started = self.has_request_completion_observer && super::CompletionResponseHooks::tracks_started(ctx);
         let mut idx = 0;
         while idx < self.filters.len() {
             if let Some(held) = held.take_if(|held| held.index <= idx) {
@@ -293,10 +308,18 @@ impl FilterPipeline {
             if let Some(rejection) = super::upgrade::select_filter_requirements(ctx, pf) {
                 return Ok(FilterAction::Reject(rejection));
             }
-            ctx.current_filter_id = Some(pf.filter_id);
-            let outcome =
-                run_request_filter(http_filter, ctx, pf.failure_mode, self.record_filter_duration_metrics).await;
-            ctx.current_filter_id = None;
+            if track_started && http_filter.observes_request_completion() {
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
+            }
+            let mut invocation = pf.enter(ctx);
+            let outcome = run_request_filter(
+                http_filter,
+                &mut invocation,
+                pf.failure_mode,
+                self.record_filter_duration_metrics,
+            )
+            .await;
+            drop(invocation);
             match outcome? {
                 HeaderFilterOutcome::Rejected(r) => {
                     ctx.executed_filter_indices[idx] = true;
@@ -324,7 +347,7 @@ impl FilterPipeline {
                 }
             }
             let upstream_before = ctx.upstream.as_ref().map(|upstream| Arc::clone(&upstream.address));
-            match super::evaluate::evaluate_branches(&pf.branches, ctx).await? {
+            match super::evaluate::evaluate_branches(&pf.branches, ctx, track_started).await? {
                 BranchOutcome::Continue => idx += 1,
                 BranchOutcome::Terminal => {
                     if branch_selected_upstream(upstream_before.as_ref(), ctx) {
@@ -501,15 +524,15 @@ impl FilterPipeline {
             }
             return Ok(None);
         }
-        ctx.current_filter_id = Some(pf.filter_id);
+        let mut invocation = pf.enter(ctx);
         let outcome = run_response_filter(
             http_filter.as_ref(),
-            ctx,
+            &mut invocation,
             pf.failure_mode,
             self.record_filter_duration_metrics,
         )
         .await;
-        ctx.current_filter_id = None;
+        drop(invocation);
         let outcome = outcome?;
         if track_completion {
             ctx.extensions
@@ -582,17 +605,23 @@ impl FilterPipeline {
             if let Some(rejection) = super::upgrade::select_request_body_requirement(ctx, pf.filter_id, http_filter) {
                 return Ok(FilterAction::Reject(rejection));
             }
-            ctx.current_filter_id = Some(pf.filter_id);
+            if !request_phase_tracked
+                && self.has_request_completion_observer
+                && http_filter.observes_request_completion()
+            {
+                super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
+            }
+            let mut invocation = pf.enter(ctx);
             let outcome = run_request_body_filter(
                 http_filter,
-                ctx,
+                &mut invocation,
                 body,
                 end_of_stream,
                 pf.failure_mode,
                 self.record_filter_duration_metrics,
             )
             .await;
-            ctx.current_filter_id = None;
+            drop(invocation);
             if !request_phase_tracked {
                 capture_pre_request_results(ctx, pf);
             }
@@ -621,7 +650,7 @@ impl FilterPipeline {
 
     /// Initialize correlation when a trace filter matches the evolving pre-read headers.
     ///
-    /// Only for a `StreamBuffer` pre-read, which runs before the request phase.
+    /// Used during head admission and a `StreamBuffer` pre-read, before the request phase.
     /// Once the request phase has run, it decided whether `trace_context` ran,
     /// and re-matching against the rewritten request would start a context for
     /// a request whose trace filter was skipped.
@@ -637,6 +666,18 @@ impl FilterPipeline {
             Ok(false) => {},
             Err(error) => debug!(%error, "trace_context: pre-read headers are ambiguous; not starting early"),
         }
+    }
+
+    /// Whether an actual request-phase participant can adapt a selected body.
+    pub(crate) fn selected_body_writer_for(&self, ctx: &HttpFilterContext<'_>) -> bool {
+        let tracked = request_phase_tracked(ctx, self.filters.len());
+        self.selected_upstream_request_body_filter_indices.iter().any(|&index| {
+            self.filters.get(index).is_some_and(|pf| {
+                !skipped_in_request_phase(ctx, tracked, index)
+                    && crate::condition::may_execute_before_body(&pf.conditions, ctx.request)
+                    && matches!(&pf.filter, AnyFilter::Http(filter) if filter.selected_upstream_request_body_access().is_writable())
+            })
+        })
     }
 
     /// Run all selected-upstream request body filters in pipeline order.
@@ -677,7 +718,9 @@ impl FilterPipeline {
             let Some(pf) = self.filters.get(idx) else {
                 continue;
             };
-            if skipped_in_request_phase(ctx, request_phase_tracked, idx) {
+            if skipped_in_request_phase(ctx, request_phase_tracked, idx)
+                || !crate::condition::may_execute_before_body(&pf.conditions, ctx.request)
+            {
                 trace!(
                     filter = pf.filter.name(),
                     "skipped selected-upstream request body (not executed in request phase)"
@@ -692,16 +735,16 @@ impl FilterPipeline {
             {
                 return Ok(FilterAction::Reject(rejection));
             }
-            ctx.current_filter_id = Some(pf.filter_id);
+            let mut invocation = pf.enter(ctx);
             let outcome = run_selected_upstream_request_body_filter(
                 http_filter.as_ref(),
-                ctx,
+                &mut invocation,
                 body,
                 pf.failure_mode,
                 self.record_filter_duration_metrics,
             )
             .await;
-            ctx.current_filter_id = None;
+            drop(invocation);
             match outcome? {
                 SelectedUpstreamBodyOutcome::Continue => {},
                 SelectedUpstreamBodyOutcome::Reject(rejection) => return Ok(FilterAction::Reject(rejection)),
@@ -733,10 +776,11 @@ impl FilterPipeline {
         if self.bound_upstream_request_body_filter_indices.is_empty() {
             return Ok(FilterAction::Continue);
         }
+        let limit = self.request_body_limit(self.request_body_mode_for(ctx.request));
         let (action, rewrote) = self.execute_http_bound_upstream_request_body(ctx).await?;
         if rewrote && matches!(action, FilterAction::Continue) {
             let rewritten = ctx.buffered_request_body.clone().unwrap_or_default();
-            if rewritten.len() > self.selected_upstream_request_body_limit() {
+            if rewritten.len() > limit {
                 return Ok(FilterAction::Reject(Rejection::status(413)));
             }
             ctx.extensions.insert(BoundRequestBodyRewrite(rewritten));
@@ -812,17 +856,20 @@ impl FilterPipeline {
                 result = Ok(FilterAction::Reject(rejection));
                 break;
             }
-            ctx.current_filter_id = Some(pf.filter_id);
+            let mut invocation = pf.enter(ctx);
+            if self.has_request_completion_observer && http_filter.observes_request_completion() {
+                super::CompletionResponseHooks::record_started(&mut invocation, pf.filter_id);
+            }
             body = body.filter(|bytes| !bytes.is_empty());
             let outcome = super::http_utils::run_bound_upstream_request_body_filter(
                 http_filter.as_ref(),
-                ctx,
+                &mut invocation,
                 &mut body,
                 pf.failure_mode,
                 self.record_filter_duration_metrics,
             )
             .await;
-            ctx.current_filter_id = None;
+            drop(invocation);
             match outcome {
                 Ok((BoundUpstreamBodyOutcome::Continue, wrote)) => rewrote |= wrote,
                 Ok((BoundUpstreamBodyOutcome::Reject(rejection), _)) => {
@@ -909,16 +956,16 @@ impl FilterPipeline {
             else {
                 continue;
             };
-            ctx.current_filter_id = Some(pf.filter_id);
+            let mut invocation = pf.enter(ctx);
             let outcome = run_response_body_filter(
                 http_filter,
-                ctx,
+                &mut invocation,
                 body,
                 end_of_stream,
                 pf.failure_mode,
                 self.record_filter_duration_metrics,
             );
-            ctx.current_filter_id = None;
+            drop(invocation);
             match outcome? {
                 BodyFilterOutcome::Continue => {},
                 BodyFilterOutcome::Released => released = true,
@@ -963,9 +1010,10 @@ impl FilterPipeline {
             let AnyFilter::Http(http_filter) = &pf.filter else {
                 continue;
             };
-            ctx.current_filter_id = Some(pf.filter_id);
-            let produced = http_filter.on_response_trailers(ctx, trailers);
-            ctx.current_filter_id = None;
+            let mut invocation = pf.enter(ctx);
+            let _activity = crate::metrics::FilterActivity::new(http_filter.name());
+            let produced = http_filter.on_response_trailers(&mut invocation, trailers);
+            drop(invocation);
             if let Some(bytes) = produced? {
                 return Ok(Some(bytes));
             }

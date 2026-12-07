@@ -614,7 +614,7 @@ impl LargeBackend {
         let count = Arc::clone(&accepted);
         let worker = thread::spawn(move || {
             while !stopped.load(Ordering::SeqCst) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut socket, _)) => {
                         socket.set_read_timeout(Some(WAIT)).unwrap();
                         socket.set_write_timeout(Some(WAIT)).unwrap();
@@ -873,7 +873,7 @@ impl SlowEvents {
                     }
                     worker_held.store(0, Ordering::SeqCst);
                 }
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut socket, _)) => {
                         socket.set_read_timeout(Some(WAIT)).unwrap();
                         socket.set_write_timeout(Some(WAIT)).unwrap();

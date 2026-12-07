@@ -24,7 +24,7 @@ use ppe::{
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextMetaConfig, LlmOptions, PolicyFilterConfig},
+    config::{BodyAccessMode, ContextMetaConfig, LlmOptions, PolicyFilterConfig, SecretRefreshConfig},
     filter::{PolicyFilter, identity_only_fallback_warnings},
     register_policy_plugin_factory,
 };
@@ -389,6 +389,7 @@ async fn a_fallback_without_a_model_enforces_http_admission() {
 #[test]
 fn identity_only_fallbacks_beside_http_rules_warn_at_startup() {
     let base = PolicyFilterConfig {
+        environment: None,
         config_path: String::new(),
         allow_private_idp: false,
         trusted_private_endpoints: vec![],
@@ -400,6 +401,7 @@ fn identity_only_fallbacks_beside_http_rules_warn_at_startup() {
         llm: LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     assert!(identity_only_fallback_warnings(&base, true, true).is_empty());
     let no_model = PolicyFilterConfig {
@@ -499,6 +501,7 @@ fn policy(kind: &'static str, rest: &str) -> (TempDir, String, Resolutions) {
 fn filter_with(path: String, llm: LlmOptions) -> PolicyFilter {
     PolicyFilter::new(
         PolicyFilterConfig {
+            environment: None,
             config_path: path,
             allow_private_idp: false,
             trusted_private_endpoints: vec![],
@@ -510,6 +513,7 @@ fn filter_with(path: String, llm: LlmOptions) -> PolicyFilter {
             llm,
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )

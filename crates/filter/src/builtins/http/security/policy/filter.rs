@@ -31,7 +31,6 @@ use ppe::praxis_policy_core::{
     http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
     identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
     ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
-    secrets::backends::EnvSecretProviderFactory,
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 
@@ -43,8 +42,9 @@ use super::{
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post},
     config::{BodyAccessMode, PolicyFilterConfig},
     construction::{
-        engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
-        refuse_query_credentials_with_delegation, require_dpop_external_base_url,
+        FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
+        refuse_llm_input_limiters, refuse_query_credentials_with_delegation, require_dpop_external_base_url,
+        require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
     dispatch::{block_on_bounded, ensure_dispatch_runtime, response_dispatch_timeout},
@@ -52,6 +52,7 @@ use super::{
         VIOLATION_HEADER, auth_rejection, deny_with_body, json_rpc_error_envelope_bytes, json_rpc_error_rejection,
         llm_deny_rejection, llm_error_envelope_bytes_within, rate_limit_json_rpc_rejection, rate_limit_rejection,
     },
+    host_plugins::PolicyPluginFactoryFn,
     json_rpc::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
         reserialize_json_rpc_response_body,
@@ -61,6 +62,8 @@ use super::{
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
     response_rules::{ensure_supported_entity_results, metadata_only_policy},
+    secret_providers::secret_provider_registry,
+    secret_refresh::SecretRefresher,
     transport::PolicyHttpTransport,
 };
 use crate::{
@@ -76,6 +79,188 @@ use crate::{
 
 /// Empty request body used for parsing bodyless requests.
 static EMPTY_BODY: Bytes = Bytes::new();
+
+/// Extra wait past `init_timeout_secs` before giving up on the init thread.
+const INIT_JOIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Detached initializations per policy and engine before new builds are refused.
+const MAX_UNFINISHED_INITS: usize = 4;
+
+/// Detached initialization threads across all policies, a ceiling on what
+/// many distinct stalled policies can leave behind.
+const MAX_UNFINISHED_INITS_TOTAL: usize = 32;
+
+/// Detached initialization threads that have not exited, in total and per
+/// policy key.
+struct InitCounts {
+    /// All detached threads.
+    total: usize,
+    /// Detached threads per policy key.
+    per_policy: std::collections::BTreeMap<u64, usize>,
+}
+
+impl InitCounts {
+    /// No detached threads.
+    const fn new() -> Self {
+        Self {
+            total: 0,
+            per_policy: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Detached initialization counts across policies and engines.
+static UNFINISHED_INITS: std::sync::Mutex<InitCounts> = std::sync::Mutex::new(InitCounts::new());
+
+/// Initialization admission key for a policy's source, original contents and engine.
+fn init_key(source: &str, yaml: &str, engine: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    // Use the original contents for derived engines too, so a comment-only
+    // edit gives every engine a fresh admission key.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (source, yaml, engine).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A ticket for one initialization counted under `key`, or the refusal when
+/// too many earlier ones are still blocked.
+fn admit_init(key: u64) -> Result<InitTicket, FilterError> {
+    InitTicket::admit(&UNFINISHED_INITS, key, MAX_UNFINISHED_INITS, MAX_UNFINISHED_INITS_TOTAL).ok_or_else(|| {
+        format!(
+            "policy: {MAX_UNFINISHED_INITS} earlier initializations are still blocked, \
+             for example reading a file on a stalled mount; not starting another"
+        )
+        .into()
+    })
+}
+
+/// Where one initialization thread is in its life.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitState {
+    /// Running, and its caller is waiting.
+    Running,
+    /// Running after its caller gave up waiting.
+    Detached,
+    /// Exited.
+    Done,
+}
+
+/// Lock `mutex`, recovering the value if a holder panicked.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One initialization thread's lifecycle, shared by the caller and the thread.
+struct InitTicket {
+    /// The initialization thread's lifecycle state.
+    state: Arc<std::sync::Mutex<InitState>>,
+    /// Detached threads that have not exited.
+    detached: &'static std::sync::Mutex<InitCounts>,
+    /// The policy key the thread is counted under once detached.
+    key: u64,
+}
+
+impl InitTicket {
+    /// A ticket for a new thread of the policy `key`, or `None` when `max`
+    /// detached threads of that policy, or `total_max` in all, are still
+    /// running.
+    fn admit(detached: &'static std::sync::Mutex<InitCounts>, key: u64, max: usize, total_max: usize) -> Option<Self> {
+        // Count only detached threads, so overlapping healthy builds remain
+        // admissible. Builds already running can detach after the cap is reached.
+        let counts = lock(detached);
+        let open = counts.total < total_max && counts.per_policy.get(&key).copied().unwrap_or(0) < max;
+        drop(counts);
+        open.then(|| Self {
+            state: Arc::new(std::sync::Mutex::new(InitState::Running)),
+            detached,
+            key,
+        })
+    }
+
+    /// The guard the thread holds until it exits.
+    fn exit_guard(&self) -> InitExit {
+        InitExit {
+            state: Arc::clone(&self.state),
+            detached: self.detached,
+            key: self.key,
+        }
+    }
+
+    /// Record that the caller stopped waiting; counts only if still running.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "both locks are held across the state change on purpose"
+    )]
+    fn detach(&self) {
+        let mut counts = lock(self.detached);
+        let mut state = lock(&self.state);
+        if *state == InitState::Running {
+            *state = InitState::Detached;
+            counts.total = counts.total.saturating_add(1);
+            let per = counts.per_policy.entry(self.key).or_insert(0);
+            *per = per.saturating_add(1);
+        }
+    }
+}
+
+/// Held by an initialization thread; dropping it marks the thread exited.
+pub(super) struct InitExit {
+    /// The ticket's shared state.
+    state: Arc<std::sync::Mutex<InitState>>,
+    /// Detached threads that have not exited.
+    detached: &'static std::sync::Mutex<InitCounts>,
+    /// The policy key the thread is counted under once detached.
+    key: u64,
+}
+
+impl Drop for InitExit {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "both locks are held across the state change on purpose"
+    )]
+    fn drop(&mut self) {
+        let mut counts = lock(self.detached);
+        let mut state = lock(&self.state);
+        if *state == InitState::Detached {
+            counts.total = counts.total.saturating_sub(1);
+            if let Some(per) = counts.per_policy.get_mut(&self.key) {
+                *per = per.saturating_sub(1);
+                if *per == 0 {
+                    counts.per_policy.remove(&self.key);
+                }
+            }
+        }
+        *state = InitState::Done;
+    }
+}
+
+/// Wait for an initialization thread's result, detaching it unless it
+/// succeeded in time.
+fn await_init(
+    outcome: &std::sync::mpsc::Receiver<Result<(), FilterError>>,
+    ticket: &InitTicket,
+    init_timeout: std::time::Duration,
+) -> Result<(), FilterError> {
+    // The grace lets a yielding provider report its own timeout first.
+    let init = match outcome.recv_timeout(init_timeout.saturating_add(INIT_JOIN_GRACE)) {
+        // The thread has only its engine reference left to drop, and the
+        // caller holds another, so it is not counted while it exits.
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "policy: PolicyEngine::initialize did not return within {}s (init_timeout_secs); \
+             a plugin or secret provider is blocked, for example reading a file on a stalled mount",
+            init_timeout.as_secs(),
+        )
+        .into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("policy: PolicyEngine::initialize exited without a result".into())
+        },
+    };
+    // A no-op once the thread has exited; otherwise it counts until it does.
+    ticket.detach();
+    init
+}
 
 /// How a response policy handled the custom extension namespace.
 pub(super) enum ResponseCustomState {
@@ -107,8 +292,9 @@ pub(super) enum ResponseCustomState {
 ///
 /// It provides:
 ///
-/// - **Identity and authorization:** independently validated user, agent and workload identities through JWTs or API
-///   keys; attribute-based rules and embedded Cedar, CEL and OPA/Rego decisions.
+/// - **Identity and authorization:** independently validated user, agent and workload identities through JWTs, API
+///   keys, OAuth token introspection or Kubernetes `TokenReview`, with optional revocation checks; attribute-based
+///   rules, embedded Cedar, CEL and OPA/Rego decisions, and Kubernetes `SubjectAccessReview`.
 ///
 /// - **Identity delegation:** act on behalf of a user or as an application or workload, select the delegation subject
 ///   and actor, and obtain upstream credentials scoped to the target audience and permissions through OAuth token
@@ -139,14 +325,43 @@ pub(super) enum ResponseCustomState {
 /// selects `policy-builtins`, which registers every Policy builtin plugin
 /// kind, including `ratelimit/limitador`. A narrower build names `policy-engine` or individual `policy-*` builtins plus
 /// one crypto backend; a policy naming a plugin kind the build did not compile in
-/// fails to load. `--no-default-features` leaves the filter out.
+/// fails to load. `identity/basic`, `identity/kubernetes-token-review`,
+/// `oauth/introspection`, `metadata/http` and the `kubernetes-sar` PDP have no
+/// `policy-*` feature of their own and come only with `policy-builtins`.
+/// `--no-default-features` leaves the filter out.
 ///
 /// Authentication uses `identity/jwt` for verified JWTs, including OIDC tokens
 /// and SPIFFE JWT-SVIDs, or `identity/api-key` for opaque keys resolved through
 /// a file or HTTP directory. JWT credentials can come from headers, cookies
 /// or query parameters; header credentials can require `DPoP` proofs. Multiple
 /// resolvers independently populate user, client and workload identity slots.
-/// See [Identity configuration].
+/// `identity/jwt` can discover its JWKS and algorithms from the issuer with
+/// `decoding_key: { kind: oidc_discovery }`. `oauth/introspection` authenticates
+/// opaque bearer tokens through RFC 7662 introspection, and
+/// `identity/kubernetes-token-review` through a Kubernetes `TokenReview`. See
+/// [Identity configuration].
+///
+/// `revocation:` lists `revocation.check` plugins, such as
+/// `oauth/introspection`, that confirm each resolved identity's token is
+/// still active. The engine runs them while evaluating the route, and a
+/// checker that cannot answer denies the request.
+/// `engine_settings.require_revocation: true` fails the load when a route
+/// that authenticates callers has no checker.
+///
+/// The Kubernetes `TokenReview` resolver and the `kubernetes-sar` PDP
+/// (`pdp(kubernetes-sar)` steps) call the API server through the policy
+/// engine's HTTP client. List its host, such as `kubernetes.default.svc`, in
+/// `trusted_private_endpoints`. The platform trust store must include the
+/// cluster CA, for example through `SSL_CERT_FILE`.
+///
+/// `identity/basic` verifies a username and password against a directory.
+/// Its failure limit counts per user and client address, the same address as
+/// `http.client_address`, so set `trusted_proxies` behind a load balancer or
+/// every caller shares the balancer's budget. A denial carries the plugin's
+/// `Basic realm=...` challenge. Basic sends the password in the clear on
+/// every request, so accept it only over TLS, and list `authorization` under
+/// `assertions.request.strip` so the upstream never receives it. On an MCP
+/// route the denial is the same HTTP 401, not a JSON-RPC error.
 ///
 /// The JWT plugin maps verified OIDC claims into identity attributes through
 /// `claim_mapper` presets (`standard`, `keycloak`, `auth0`, `cognito`,
@@ -157,10 +372,35 @@ pub(super) enum ResponseCustomState {
 /// Header assertions project verified identity and mapped claims onto the wire.
 /// `assertions.request` sets upstream headers; `assertions.response` controls
 /// headers sent to the client. Incoming values for asserted names are removed
-/// before injection, even when the source is absent. `strip:` removes additional header names or
-/// prefix patterns. Response contracts must be declared at `global`,
+/// before injection, even when the source is absent. An entry targeting
+/// `Authorization`, `Proxy-Authorization`, `Cookie` or `Set-Cookie` needs
+/// `allow_credential_target: true`, or the policy fails to load. `strip:`
+/// removes additional header names or prefix patterns. Response contracts must be declared at `global`,
 /// `global.defaults.http` or an `http:` route; other placements fail to load.
 /// See [Header assertions].
+///
+/// Request correlation is captured at this filter's first head, request, or body
+/// callback and reused in response hooks. `request.trace_id` prefers the
+/// exported root HTTP request span's trace ID, published when the `otel`
+/// feature is compiled in and an exporter is configured, so an audit record
+/// joins the trace a collector exports; the span-level and filter-level IDs
+/// agree whenever an inbound trace was joined. Without an active exporter the
+/// matching `trace_context` filter supplies it. `request.request_id` always
+/// comes from that context, and `request.timestamp` is the capture time from
+/// the request clock, in RFC 3339 UTC with millisecond precision, or absent if
+/// the clock value cannot be represented. The pipeline
+/// initializes matching top-level trace filters before executing the chain.
+/// Missing trace context logs at debug and leaves the
+/// request slot absent, or environment-only when `environment` is configured.
+/// `request.span_id` is unset: no exported span ID is carried.
+/// Head admission and body pre-read can run before ordinary request filters.
+/// ID changes after the first policy callback do not update its snapshot.
+///
+/// Both IDs can originate from inbound client headers, depending on how the
+/// `trace_context` and `request_id` filters are configured, so they are
+/// client-influenced. Policy authors should use `request.request_id` and
+/// `request.trace_id` for correlation and audit only, and base authorization
+/// decisions on verified identity fields from the identity plugins.
 ///
 /// On the body phase, the filter consumes protocol classifier filter metadata
 /// (from the `praxis-ai` package) to dispatch the matching CMF
@@ -251,7 +491,15 @@ pub(super) enum ResponseCustomState {
 /// JSON-RPC error carrying the request `id`, under the same status. Counters
 /// belong to each limiter instance: they are not shared between replicas and
 /// reset when the configuration reloads. Each IPv6 /64 is one address key,
-/// so pair a per-address limit with a coarser one.
+/// so pair a per-address limit with a coarser one. The filter does not
+/// dispatch `ratelimit.llm_input`, so a plugin declaring that hook is refused
+/// at load; limit inference with `ratelimit.post_identity` on the `llm:`
+/// route, binding `llm.model_id`.
+///
+/// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
+/// endpoint whose scheme, host and port are fixed at load, through the policy
+/// engine's HTTP client. Rules and assertions read the response as
+/// `metadata.<name>`. See [Fetched metadata].
 ///
 /// Policy can read a credential from a query parameter
 /// (`credential: { kind: query_param, name: ... }`, with the `read_query`
@@ -266,10 +514,81 @@ pub(super) enum ResponseCustomState {
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
 ///
 /// Vault delegation is separate from the policy's `secrets:` registry.
-/// The filter registers only the `env` secret provider. A `secrets:` block
-/// naming any other provider kind, including `file`, fails to load. Secret
-/// values are read when the filter is built, so a changed value takes effect
-/// on the next restart.
+/// The filter registers the `env` and `file` secret providers, `vault` (Vault
+/// KV v2) in builds with `policy-builtins` or `policy-secrets-vault`, and
+/// every kind the embedding host adds with `register_secret_provider_factory`;
+/// a host kind replaces a bundled one of the same name. A `secrets:` block
+/// naming any other provider kind fails to load. A `file` provider with
+/// `base_dir` opens each reference beneath that directory and refuses a
+/// symlink that leaves it, and any absolute symlink; relative links inside
+/// it, as in a Kubernetes secret volume, are followed. A `file` provider
+/// without `base_dir` fails to load; `base_dir: /` explicitly allows any path
+/// the proxy can read, with references written relative to `/`. These
+/// guarantees and the requirement belong to
+/// the bundled `file` provider: a host factory registered as `file` replaces
+/// it and decides for itself what `base_dir` means. Vault calls go through the
+/// policy engine's HTTP client, so a Vault at a private address needs
+/// `trusted_private_endpoints`. A policy with an inference post hook builds a
+/// second engine for the response, which reads every declared secret again
+/// under its own `init_timeout_secs`: each build or reload logs in to Vault
+/// twice, and either read failing fails construction.
+///
+/// Declared secret values are re-read off the request path every
+/// `secrets.refresh_interval_secs` (60 by default, 5 to 86400), counted from
+/// the end of the previous refresh. `0` turns refresh off and requires
+/// `secrets.watch_files: false`. A policy declaring no values starts no
+/// refresher. `env` values change only on restart.
+///
+/// With `secrets.watch_files`, the refresher watches each `file` provider's
+/// `base_dir` and each value's directory. A change triggers a refresh about
+/// 500 ms later, subject to a minimum gap of 5 s after the previous refresh
+/// finishes. This covers a Kubernetes secret volume's `..data` swap; kubelet
+/// propagation adds its own delay. Watching is best-effort and requires the
+/// timer to pick up missed events and other layouts, such as a symlink higher
+/// in the path changing.
+///
+/// Each engine refreshes providers in sequence, with a deadline of twice
+/// `engine_settings.plugin_timeout` (at least 1 s). A provider that stalls
+/// holds back later providers until that deadline. A synchronous `file` read
+/// blocked in the operating system cannot be interrupted, but blocks only
+/// its refresher. A failed read keeps the last good value until a later read
+/// succeeds or the filter is rebuilt. A configuration reload rebuilds the
+/// filter and re-reads every value.
+///
+/// Dropping the filter requests shutdown without waiting for an ongoing
+/// refresh. A filter whose refresh thread cannot start logs an error and
+/// continues without background refresh.
+///
+/// Refresh calls use a separate HTTP pool under the proxy's shared admission
+/// limit and circuit breakers. They never wait for an admission slot: when
+/// every slot is busy, the read fails without a retry in that pass and is
+/// tried again on the next refresh. An admitted refresh holds a slot until
+/// its call ends, so request-time calls may wait for capacity until their
+/// deadlines.
+///
+/// Each engine uses a replacement once its refresh reads it. An engine whose
+/// read fails keeps its old value, so engines can temporarily disagree. Each
+/// assertion reads the current value; a request spanning a refresh can use
+/// old and new values in different assertions.
+///
+/// Rotation does not revoke the old credential. Before revoking it at the
+/// issuer or upstream, confirm the replacement is in use with an upstream
+/// credential identifier or a controlled request. A successful reread can
+/// still read the old value if a Kubernetes update has not reached the mount.
+/// Rebuild any listener that uses the policy with refresh turned off.
+///
+/// See [Policy secret metrics] for provider health, last-success age and
+/// alerting guidance. These metrics cover only filters that refresh.
+/// Refresh failures are logged by secret name, provider and error class,
+/// never by value or backend error text.
+///
+/// Host factories, the providers and plugins they build, and anything they
+/// capture must not block when dropped; register them at startup or between
+/// reloads, not while filters are being built. A read that blocks without
+/// yielding fails construction at `init_timeout_secs`. While four
+/// initializations of one policy are stuck, for example on a stalled mount,
+/// new attempts for that policy are refused; they resume once those threads
+/// exit, or right away for changed contents.
 ///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
@@ -359,8 +678,8 @@ pub(super) enum ResponseCustomState {
 /// Outbound policy calls share the proxy's sub-request limits and circuit
 /// breaker, use HTTP/1.1, and keep a separate 1 MiB response ceiling. Calls
 /// made by response-body hooks use their own pool on the dispatch runtime,
-/// with the same connection limit but no circuit breaker. TLS
-/// uses the platform trust store; cluster private CAs and client
+/// under the same connection limit and circuit breaker. TLS uses the
+/// platform trust store; cluster private CAs and client
 /// certificates do not apply. A private destination requires
 /// `trusted_private_endpoints` for a specific host, or `allow_private_idp`
 /// to relax every callout.
@@ -386,14 +705,19 @@ pub(super) enum ResponseCustomState {
 ///   require_model: true
 ///   require_route: true
 ///   provider: openai
+/// secrets:
+///   refresh_interval_secs: 60   # optional; 0 turns refresh off, with watch_files: false
+///   watch_files: true           # optional
 /// ```
 ///
 /// [PPE documentation]: https://github.com/praxis-proxy/policy/blob/main/docs/content/index.md
 /// [Policy enforcement with PPE]: https://github.com/praxis-proxy/praxis/blob/main/docs/security/policy-enforcement.md
 /// [Identity configuration]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/identity.md
-/// [OIDC claim mapping]: https://github.com/praxis-proxy/policy/blob/main/docs/content/identity-delegation.md#reading-claims-the-way-your-idp-writes-them
-/// [Header assertions]: https://github.com/praxis-proxy/policy/blob/main/docs/content/assertions.md
-/// [Vault delegation recipes]: https://github.com/praxis-proxy/policy/blob/main/docs/content/identity-delegation.md#recipe-8-a-users-vault-stored-credential
+/// [OIDC claim mapping]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#reading-claims-the-way-your-idp-writes-them
+/// [Header assertions]: https://github.com/praxis-proxy/policy/blob/main/docs/content/reference/assertions.md
+/// [Fetched metadata]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/metadata.md
+/// [Policy secret metrics]: https://github.com/praxis-proxy/praxis/blob/main/docs/operating/observability.md#policy-secret-metrics
+/// [Vault delegation recipes]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential
 /// [Structured request input]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/pdp.md#structured-request-input
 /// [normalized LLM input example]: https://github.com/praxis-proxy/praxis/blob/main/examples/configs/security/policy-llm-input.yaml
 #[expect(
@@ -412,6 +736,9 @@ pub struct PolicyFilter {
     mgr: Arc<PolicyEngine>,
     /// Policy engine view containing only post rules that can run without a response body.
     response_context_mgr: Option<Arc<PolicyEngine>>,
+    /// Re-reads declared secret values in the background; dropping the
+    /// filter stops it.
+    _secret_refresher: Option<Box<SecretRefresher>>,
     /// Derived from the loaded policy: it declares per-entity routes
     /// (tool/prompt/resource/llm). When true, authorization runs at the
     /// body phase, once the request is attributed to an entity.
@@ -518,21 +845,40 @@ impl PolicyFilter {
     /// # Errors
     ///
     /// Returns [`FilterError`] if the referenced YAML cannot be read,
-    /// the policy document fails to parse, or plugin initialization
-    /// fails (e.g., a JWKS endpoint is unreachable).
+    /// the policy document fails to parse, or initialization fails (e.g., a
+    /// JWKS endpoint or a Vault holding declared secrets is unreachable).
     ///
     /// [`FilterError`]: FilterError
-    #[expect(
-        clippy::too_many_lines,
-        reason = "linear construction + init steps; splitting obscures the startup flow"
-    )]
     pub(crate) fn new(
         cfg: PolicyFilterConfig,
         subrequest_connector: Option<SubRequestConnector>,
     ) -> Result<Self, FilterError> {
+        Self::build(cfg, subrequest_connector, false)
+    }
+
+    /// Compile policy and optionally initialize runtime resources.
+    #[expect(clippy::too_many_lines, reason = "linear construction and policy shape validation")]
+    fn build(
+        cfg: PolicyFilterConfig,
+        subrequest_connector: Option<SubRequestConnector>,
+        validation_only: bool,
+    ) -> Result<Self, FilterError> {
         cfg.validate_context_headers()
             .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
-        refuse_fips_blockers(praxis_tls::provider::required())?;
+        cfg.secrets
+            .validate()
+            .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
+        if cfg
+            .environment
+            .as_ref()
+            .is_some_and(|environment| environment.trim().is_empty())
+        {
+            return Err("policy: environment must contain a non-whitespace character".into());
+        }
+        // One copy of the host registrations serves the FIPS check and every
+        // engine below, so a registration made mid-build reaches neither.
+        let host = super::HostRegistrations::snapshot();
+        refuse_fips_blockers(praxis_tls::provider::required(), &host)?;
 
         // Validate addressable, nonzero limits. The pipeline additionally clamps
         // accumulation to body_limits.max_buffer_bytes before invoking this filter.
@@ -587,19 +933,7 @@ impl PolicyFilter {
             );
         }
 
-        // `env` only. PPE's `file` provider confirms `base_dir` containment by
-        // resolving the path again after opening it, so a writer inside
-        // `base_dir` who swaps a symlink between the two can have a file
-        // outside it accepted. A document whose `secrets:` block names any
-        // other provider kind fails at `initialize()`, naming `env`.
-        let mut secret_providers = ppe::SecretProviderRegistry::new();
-        secret_providers.register(Box::new(EnvSecretProviderFactory));
-        if !mgr.set_secret_providers(secret_providers) {
-            tracing::warn!(
-                target: "policy.filter",
-                "policy: secret providers were already registered on a fresh engine"
-            );
-        }
+        let secret_providers = secret_provider_registry(&transport, &host.secret_providers)?;
 
         // Host-supplied factories, for `kind:` values the engine does not
         // bundle. After the builtins on purpose: the factory registry is
@@ -610,17 +944,8 @@ impl PolicyFilter {
         // again on each hot reload, and a registry emptied by the first read
         // would fail the reload with "no factory registered" for a config that
         // had been serving traffic.
-        let host_factories = super::host_plugins::host_plugin_factories();
-        if !host_factories.is_empty() {
-            tracing::info!(
-                count = super::host_plugins::host_plugin_count(),
-                "policy: registering host-supplied plugin factories"
-            );
-        }
-        for (kind, factory) in host_factories {
-            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
-            mgr.register_factory(kind, factory);
-        }
+        let builtin_jwt = !host.plugins.iter().any(|(kind, _)| kind == "identity/jwt");
+        Self::register_host_plugins(&mgr, &host.plugins);
 
         // Parsed separately because the engine does not retain the document.
         // The DPoP check runs before the engine builds any plugin, since the
@@ -630,56 +955,31 @@ impl PolicyFilter {
         if let Ok(document) = &parsed {
             require_dpop_external_base_url(document)?;
             refuse_query_credentials_with_delegation(document)?;
+            refuse_llm_input_limiters(document)?;
+            let host_file = host.secret_providers.iter().any(|(kind, _)| kind == FILE_SECRET_KIND);
+            require_file_secret_base_dir(document, host_file)?;
+            if validation_only {
+                for (name, provider) in &document.secrets.providers {
+                    secret_providers.build(name, provider)?;
+                }
+            }
+        }
+        if !mgr.set_secret_providers(secret_providers) {
+            tracing::warn!(
+                target: "policy.filter",
+                "policy: secret providers were already registered on a fresh engine"
+            );
         }
         mgr.load_config_yaml(&yaml)
             .map_err(|e: Box<PluginError>| engine_error("load_config_yaml", &cfg.config_path, &e))?;
 
-        // `initialize()` is async. The praxis filter-factory signature
-        // is sync, so we drive init to completion here. We spawn a
-        // dedicated OS thread to build a single-threaded runtime and
-        // call `block_on` there — running `block_on` on the current
-        // thread would panic if any caller (notably `#[tokio::test]`)
-        // already has a runtime attached. Production startup has no
-        // caller runtime; tests do; the thread hop is correct in both.
-        //
-        // The init future is wrapped in `tokio::time::timeout` so a
-        // misbehaving plugin's `initialize()` future can't hang startup
-        // / hot-reload indefinitely. The bundled identity-jwt plugin
-        // already has its own JWKS connect/request timeouts plus
-        // soft-fail-at-boot, so this is defense-in-depth for other
-        // init paths (custom plugins, future hooks) where a future
-        // could legitimately stall.
-        let mgr_for_init = Arc::clone(&mgr);
-        let init_timeout = std::time::Duration::from_secs(cfg.init_timeout_secs);
-        let config_path = cfg.config_path.clone();
-        let init: Result<(), FilterError> = std::thread::spawn(move || -> Result<(), FilterError> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("policy: failed to build init runtime: {e}"))?;
-            rt.block_on(async move {
-                match tokio::time::timeout(init_timeout, mgr_for_init.initialize()).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(engine_error("PolicyEngine::initialize", &config_path, &e)),
-                    Err(_) => Err(format!(
-                        "policy: PolicyEngine::initialize timed out after {}s \
-                         (init_timeout_secs); likely a JWKS / OAuth endpoint is unreachable",
-                        init_timeout.as_secs(),
-                    )
-                    .into()),
-                }
-            })
-        })
-        .join()
-        .map_err(|panic| {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "<no panic message>".to_owned());
-            format!("policy: PolicyEngine::initialize panicked in init thread: {msg}")
-        })?;
-        init?;
+        if builtin_jwt && let Ok(document) = &parsed {
+            super::construction::validate_jwks_sources(&mgr, document)?;
+        }
+        if !validation_only {
+            let key = init_key(&cfg.config_path, &yaml, "main");
+            Self::initialize_policy(&mgr, &cfg.config_path, key, cfg.init_timeout_secs)?;
+        }
 
         // Derive the evaluation shape from the loaded policy so the filter
         // needs no operator-set mode. `has_hooks_for` reports whether a hook
@@ -709,14 +1009,16 @@ impl PolicyFilter {
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT) || llm_post;
         let entity_routes = mcp_routes || llm_routes;
 
-        let policy_config = parsed.map_err(|e: Box<PluginError>| -> FilterError {
+        // Shared once here so moving it into the route table does not copy
+        // the whole config through this frame.
+        let policy_config = Arc::new(parsed.map_err(|e: Box<PluginError>| -> FilterError {
             format!(
                 "policy: the engine accepted {} but praxis could not re-read it for the \
                      assertions contract: {e}",
                 cfg.config_path
             )
             .into()
-        })?;
+        })?);
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         ensure_supported_entity_results(&yaml, &policy_config)?;
         let response_context_mgr = if llm_post {
@@ -726,15 +1028,17 @@ impl PolicyFilter {
                         &filtered,
                         &cfg.config_path,
                         Arc::clone(&transport),
-                        cfg.init_timeout_secs,
+                        (!validation_only)
+                            .then(|| (init_key(&cfg.config_path, &yaml, "response"), cfg.init_timeout_secs)),
                         Arc::clone(&session_store),
+                        &host,
                     )
                 })
                 .transpose()?
         } else {
             None
         };
-        if entity_routes {
+        if entity_routes && !validation_only {
             ensure_dispatch_runtime()
                 .map_err(|e| -> FilterError { format!("policy: response hooks cannot run: {e}").into() })?;
         }
@@ -781,13 +1085,29 @@ impl PolicyFilter {
         if let Some(blocker) = blocker.as_deref() {
             HeadAdmission::warn_on_defer(&cfg, blocker, llm_routes);
         }
-        let llm_route_table = llm_routes.then(|| Arc::new(policy_config));
+        let secret_refresher = (!validation_only)
+            .then(|| {
+                let engines = std::iter::once(&mgr)
+                    .chain(response_context_mgr.as_ref())
+                    .map(Arc::downgrade);
+                SecretRefresher::start(
+                    &cfg.secrets,
+                    &policy_config.secrets,
+                    &cfg.config_path,
+                    engines.collect(),
+                    dispatch_timeout,
+                )
+            })
+            .flatten()
+            .map(Box::new);
+        let llm_route_table = llm_routes.then_some(policy_config);
         let limit_post = mgr.has_hooks_for(HOOK_RATELIMIT_POST_IDENTITY);
 
         Ok(Self {
             cfg,
             mgr,
             response_context_mgr,
+            _secret_refresher: secret_refresher,
             entity_routes,
             mcp_routes,
             mcp_post_tool,
@@ -811,23 +1131,64 @@ impl PolicyFilter {
         })
     }
 
-    /// Load and initialize one PPE view of the policy document.
+    /// Initialize a policy within `timeout_secs`, subject to initialization admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if initialization fails, exceeds its deadline,
+    /// or cannot start.
+    ///
+    /// [`FilterError`]: crate::FilterError
+    fn initialize_policy(
+        manager: &Arc<PolicyEngine>,
+        source: &str,
+        key: u64,
+        timeout_secs: u64,
+    ) -> Result<(), FilterError> {
+        let ticket = admit_init(key)?;
+        let init_timeout = std::time::Duration::from_secs(timeout_secs);
+        let config_path = source.to_owned();
+        let (done, outcome) = std::sync::mpsc::sync_channel(1);
+        let exit = ticket.exit_guard();
+        let mgr = Arc::clone(manager);
+        // A synchronous factory may run inside an async runtime, and a provider
+        // can block without yielding. Both require a separate initialization thread.
+        std::thread::Builder::new()
+            .name("policy-init".to_owned())
+            .spawn(move || {
+                let init = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_initialize(&mgr, &config_path, init_timeout)
+                }))
+                .unwrap_or_else(|panic| Err(init_panic_error(&*panic)));
+                let _unused = done.send(init);
+                // The engine reference goes first, so a detached thread stays
+                // counted until it is released.
+                drop(mgr);
+                drop(exit);
+            })
+            .map_err(|e| format!("policy: failed to spawn init thread: {e}"))?;
+        // The channel deadline also bounds reads that a Tokio timeout cannot interrupt.
+        await_init(&outcome, &ticket, init_timeout)
+    }
+
+    /// Load one PPE view of the policy document, with the host factories in
+    /// `host`, and initialize it when `init` gives its admission key and
+    /// timeout.
     #[expect(
-        clippy::too_many_lines,
-        reason = "linear engine registration, load, and bounded initialization"
+        clippy::too_many_arguments,
+        reason = "the engine inputs one filter build shares across its engines"
     )]
     fn load_policy_engine(
         yaml: &str,
         source: &str,
         transport: Arc<PolicyHttpTransport>,
-        init_timeout_secs: u64,
+        init: Option<(u64, u64)>,
         session_store: Arc<dyn ppe::SessionStore>,
+        host: &super::HostRegistrations,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
-        let mut secret_providers = ppe::SecretProviderRegistry::new();
-        secret_providers.register(Box::new(EnvSecretProviderFactory));
-        if !manager.set_secret_providers(secret_providers) {
+        if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
             tracing::warn!(
                 target: "policy.filter",
                 "policy: secret providers were already registered on a fresh engine"
@@ -839,54 +1200,92 @@ impl PolicyFilter {
                 "policy: an HTTP transport was already installed on a fresh engine"
             );
         }
-
-        let host_factories = super::host_plugins::host_plugin_factories();
-        if !host_factories.is_empty() {
-            tracing::info!(
-                count = super::host_plugins::host_plugin_count(),
-                "policy: registering host-supplied plugin factories"
-            );
-        }
-        for (kind, factory) in host_factories {
-            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
-            manager.register_factory(kind, factory);
-        }
+        Self::register_host_plugins(&manager, &host.plugins);
         manager
             .load_config_yaml(yaml)
             .map_err(|error: Box<PluginError>| -> FilterError {
                 format!("policy: load_config_yaml failed for {source}: {error}").into()
             })?;
 
-        let manager_for_init = Arc::clone(&manager);
-        let init_timeout = std::time::Duration::from_secs(init_timeout_secs);
-        let init = std::thread::spawn(move || -> Result<(), String> {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| format!("policy: failed to build init runtime: {error}"))?;
-            runtime.block_on(async move {
-                match tokio::time::timeout(init_timeout, manager_for_init.initialize()).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(format!("policy: PolicyEngine::initialize failed: {error}")),
-                    Err(_) => Err(format!(
-                        "policy: PolicyEngine::initialize timed out after {}s \
-                         (init_timeout_secs); likely a JWKS / OAuth endpoint is unreachable",
-                        init_timeout.as_secs(),
-                    )),
-                }
-            })
-        })
-        .join()
-        .map_err(|panic| {
-            let message = panic
-                .downcast_ref::<&str>()
-                .map(|value| (*value).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "<no panic message>".to_owned());
-            format!("policy: PolicyEngine::initialize panicked in init thread: {message}")
-        })?;
-        init.map_err(|message: String| -> FilterError { message.into() })?;
+        if let Some((key, timeout_secs)) = init {
+            Self::initialize_policy(&manager, source, key, timeout_secs)?;
+        }
         Ok(manager)
+    }
+
+    /// Register a fresh factory from each host plugin registration in `makers`.
+    fn register_host_plugins(manager: &PolicyEngine, makers: &[(String, PolicyPluginFactoryFn)]) {
+        if !makers.is_empty() {
+            tracing::info!(
+                count = makers.len(),
+                "policy: registering host-supplied plugin factories"
+            );
+        }
+        for (kind, factory) in super::host_plugins::host_plugin_factories(makers) {
+            tracing::debug!(target: "policy.filter", kind = %kind, "registering host plugin factory");
+            manager.register_factory(kind, factory);
+        }
+    }
+
+    /// Fill the detached-initialization cap of one policy's main engine, as
+    /// stalled builds would; dropping the guards lets those builds exit.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn stall_inits(source: &str, yaml: &str) -> Vec<InitExit> {
+        std::iter::from_fn(|| {
+            let ticket = admit_init(init_key(source, yaml, "main")).ok()?;
+            ticket.detach();
+            Some(ticket.exit_guard())
+        })
+        .collect()
+    }
+
+    /// Test whether the validation filter initialized runtime resources.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn engine_is_initialized(&self) -> bool {
+        self.mgr.is_initialized()
+    }
+
+    /// Test accessor for the main engine.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn engine(&self) -> &PolicyEngine {
+        &self.mgr
+    }
+
+    /// Test accessor for the engine the response half dispatches to, if any.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn response_context_engine(&self) -> Option<&PolicyEngine> {
+        self.response_context_mgr.as_deref()
+    }
+
+    /// Test accessor: whether a refresh thread runs for this filter.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the field is otherwise held only for its Drop"
+    )]
+    pub(super) fn refreshes_secrets(&self) -> bool {
+        self._secret_refresher
+            .as_ref()
+            .is_some_and(|refresher| refresher.is_running())
+    }
+
+    /// Test accessor: reports when this filter's refresh thread exits.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the field is otherwise held only for its Drop"
+    )]
+    pub(super) fn secret_refresh_exited(&self) -> Option<super::secret_refresh::Exited> {
+        self._secret_refresher.as_ref()?.exited()
+    }
+
+    /// Test accessor for every engine the filter owns.
+    #[cfg(all(test, feature = "policy-builtins"))]
+    pub(super) fn engines(&self) -> Vec<Arc<PolicyEngine>> {
+        std::iter::once(&self.mgr)
+            .chain(self.response_context_mgr.as_ref())
+            .cloned()
+            .collect()
     }
 
     /// Test accessor for the transport installed on the engine.
@@ -1102,9 +1501,10 @@ impl PolicyFilter {
     pub(crate) fn from_config_with_connector(
         config: &serde_yaml::Value,
         subrequest_connector: Option<SubRequestConnector>,
+        validation_only: bool,
     ) -> Result<Self, FilterError> {
         let cfg: PolicyFilterConfig = parse_filter_config("policy", config)?;
-        Self::new(cfg, subrequest_connector)
+        Self::build(cfg, subrequest_connector, validation_only)
     }
 
     /// The current request's headers, lowercased, duplicate field lines
@@ -1203,11 +1603,17 @@ impl PolicyFilter {
         }
     }
 
-    /// Build a fresh `IdentityPayload` from pre-snapshotted headers.
-    /// `raw_token` is left empty: each registered identity plugin
-    /// reads its own configured header from `headers` instead.
-    fn identity_payload(headers: std::collections::HashMap<String, String>) -> IdentityPayload {
-        IdentityPayload::new(String::new(), TokenSource::Bearer).with_headers(headers)
+    /// Build a fresh `IdentityPayload` from the view's headers and client
+    /// address. `raw_token` is left empty: each registered identity plugin
+    /// reads its own configured header from `headers` instead. The client
+    /// host is the `http.client_address` value, so a plugin's per-client
+    /// state (the `identity/basic` failure limit) keys on the same address.
+    fn identity_payload(view: &RequestView) -> IdentityPayload {
+        let payload = IdentityPayload::new(String::new(), TokenSource::Bearer).with_headers(view.headers().clone());
+        match view.client_address() {
+            Some(address) => payload.with_client_host(address),
+            None => payload,
+        }
     }
 
     /// Build identity extensions with route coordinates and request attributes.
@@ -1218,16 +1624,17 @@ impl PolicyFilter {
         view: &RequestView,
         entity_type: &str,
         entity_name: &str,
-        scope: Option<&str>,
+        cfg: &PolicyFilterConfig,
     ) -> Extensions {
         Extensions {
             meta: Some(Arc::new(MetaExtension {
                 entity_type: Some(entity_type.to_owned()),
                 entity_name: Some(entity_name.to_owned()),
-                scope: scope.map(ToOwned::to_owned),
+                scope: cfg.context_meta.scope.clone(),
                 ..Default::default()
             })),
             http: Some(Arc::new(view.http_extension())),
+            request: view.get_request_context_with_environment(cfg.environment.as_deref()),
             ..Default::default()
         }
     }
@@ -1247,12 +1654,7 @@ impl PolicyFilter {
             return Ok(None);
         }
         state_mut(ctx).limits.pre_identity = true;
-        let ext = Self::identity_extensions(
-            view,
-            ENTITY_HTTP,
-            ENTITY_NAME_GLOBAL,
-            self.cfg.context_meta.scope.as_deref(),
-        );
+        let ext = Self::identity_extensions(view, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
         let result = self
             .invoke::<HttpHook>(ctx, HOOK_RATELIMIT_PRE_IDENTITY, HttpPayload, ext)
             .await?;
@@ -1330,9 +1732,8 @@ impl PolicyFilter {
         if let Some(rejection) = self.pre_identity_limit(ctx, view).await? {
             return Ok(Err(rejection));
         }
-        let route_ext =
-            Self::identity_extensions(view, entity_type, entity_name, self.cfg.context_meta.scope.as_deref());
-        let payload = Self::identity_payload(view.headers().clone());
+        let route_ext = Self::identity_extensions(view, entity_type, entity_name, &self.cfg);
+        let payload = Self::identity_payload(view);
         let id_result = self
             .invoke::<IdentityHook>(ctx, HOOK_IDENTITY_RESOLVE, payload, route_ext)
             .await?;
@@ -1360,6 +1761,7 @@ impl PolicyFilter {
         let headers = view.headers();
         let mut ext = identity.apply_to_extensions(Extensions {
             http: Some(Arc::new(view.http_extension())),
+            request: view.get_request_context_with_environment(cfg.environment.as_deref()),
             ..Default::default()
         });
 
@@ -1634,13 +2036,8 @@ impl PolicyFilter {
         if let Some(rejection) = self.pre_identity_limit(ctx, view).await? {
             return Ok(Err(rejection));
         }
-        let gate_ext = Self::identity_extensions(
-            view,
-            ENTITY_HTTP,
-            ENTITY_NAME_GLOBAL,
-            self.cfg.context_meta.scope.as_deref(),
-        );
-        let payload = Self::identity_payload(view.headers().clone());
+        let gate_ext = Self::identity_extensions(view, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
+        let payload = Self::identity_payload(view);
         let result = self
             .invoke::<IdentityHook>(ctx, HOOK_IDENTITY_RESOLVE, payload, gate_ext)
             .await?;
@@ -1735,7 +2132,9 @@ impl PolicyFilter {
     }
 
     /// Request view including trusted header mutations from earlier head filters.
-    fn head_view(&self, ctx: &HttpFilterContext<'_>) -> RequestView {
+    fn head_view(&self, ctx: &mut HttpFilterContext<'_>) -> RequestView {
+        let request = super::request_context::get_request_context(ctx);
+        state_mut(ctx).head_request.get_or_init(|| request);
         let facts = RequestFacts::capture_head(ctx, &self.trusted_proxies);
         let headers = facts.headers();
         RequestView::new(Arc::new(facts), headers, SecretHeaderProvenance::default())
@@ -2357,6 +2756,7 @@ impl PolicyFilter {
             );
             let mut ext = Self::entity_less_extensions();
             Self::stamp_operator_context(&mut ext, view.headers(), cfg, None);
+            ext.request = view.get_request_context_with_environment(cfg.environment.as_deref());
             ext
         };
         // Keep the request line, so a response contract resolves the same route
@@ -2599,6 +2999,41 @@ impl PolicyFilter {
             );
         }
     }
+}
+
+/// Drive `initialize()` to completion under `init_timeout` on a fresh runtime.
+fn run_initialize(
+    manager: &PolicyEngine,
+    config_path: &str,
+    init_timeout: std::time::Duration,
+) -> Result<(), FilterError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("policy: failed to build init runtime: {e}"))?;
+    rt.block_on(async {
+        match tokio::time::timeout(init_timeout, manager.initialize()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(engine_error("PolicyEngine::initialize", config_path, &e)),
+            Err(_) => Err(format!(
+                "policy: PolicyEngine::initialize timed out after {}s \
+                 (init_timeout_secs); an identity, secret or other init endpoint is likely \
+                 unreachable",
+                init_timeout.as_secs(),
+            )
+            .into()),
+        }
+    })
+}
+
+/// Describe a panic caught on the init thread.
+fn init_panic_error(panic: &(dyn std::any::Any + Send)) -> FilterError {
+    let msg = panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "<no panic message>".to_owned());
+    format!("policy: PolicyEngine::initialize panicked in init thread: {msg}").into()
 }
 
 /// Whether an inference selector is the bare `*` catch-all.
@@ -3694,7 +4129,156 @@ fn inbound_source_header(source: &Credential) -> Option<&str> {
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use super::PolicyFilter;
+    use std::sync::Mutex;
+
+    use super::{InitCounts, InitTicket, PolicyFilter, await_init, init_key};
+
+    #[test]
+    fn each_engine_is_keyed_on_the_policy_as_written() {
+        let (path, before) = ("/etc/praxis/policy.yaml", "# a\npolicy: {}\n");
+        let edited = "# b\npolicy: {}\n";
+        assert_ne!(
+            init_key(path, before, "response"),
+            init_key(path, edited, "response"),
+            "a comment-only edit gives the derived engine a fresh count too"
+        );
+        assert_ne!(
+            init_key(path, before, "main"),
+            init_key(path, before, "response"),
+            "each engine of one policy keeps its own count"
+        );
+    }
+
+    #[test]
+    fn only_detached_initializations_count_against_the_cap() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let healthy: Vec<_> = std::iter::repeat_with(|| InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap())
+            .take(4)
+            .collect();
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_some(),
+            "threads still within their deadline do not hold the cap"
+        );
+
+        let stuck = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+        let stuck_exit = stuck.exit_guard();
+        stuck.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_none(),
+            "a detached thread that has not exited holds the cap"
+        );
+
+        let finished = healthy.first().unwrap();
+        drop(finished.exit_guard());
+        finished.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_none(),
+            "detaching a thread that already exited does not count twice or free the cap"
+        );
+
+        drop(stuck_exit);
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_some(),
+            "the detached thread exiting frees the cap"
+        );
+    }
+
+    #[test]
+    fn a_changed_policy_loads_while_another_one_is_stuck() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let (stalled, corrected) = (1, 2);
+        let stuck = InitTicket::admit(&DETACHED, stalled, 1, 2).unwrap();
+        let stuck_exit = stuck.exit_guard();
+        stuck.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, stalled, 1, 2).is_none(),
+            "the same policy stops spawning threads while its cap is held"
+        );
+        assert!(
+            InitTicket::admit(&DETACHED, corrected, 1, 2).is_some(),
+            "a changed policy counts separately and can load"
+        );
+
+        let other = InitTicket::admit(&DETACHED, corrected, 1, 2).unwrap();
+        let other_exit = other.exit_guard();
+        other.detach();
+        assert!(
+            InitTicket::admit(&DETACHED, 3, 1, 2).is_none(),
+            "the total ceiling bounds threads across policies"
+        );
+
+        drop(stuck_exit);
+        drop(other_exit);
+        assert!(
+            InitTicket::admit(&DETACHED, stalled, 1, 2).is_some(),
+            "exited threads free both counts"
+        );
+    }
+
+    #[test]
+    fn a_thread_exiting_as_its_caller_detaches_is_counted_once_at_most() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        for _ in 0..200 {
+            let ticket = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+            let exit = ticket.exit_guard();
+            let thread = std::thread::spawn(move || drop(exit));
+            ticket.detach();
+            thread.join().unwrap();
+            assert_eq!(
+                DETACHED.lock().unwrap().total,
+                0,
+                "an exited thread leaves no detached count behind"
+            );
+        }
+    }
+
+    #[test]
+    fn a_successful_handoff_is_not_counted_while_the_thread_exits() -> Result<(), crate::FilterError> {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let ticket = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+        // Held here, as a worker that sent its result but has not exited.
+        let exit = ticket.exit_guard();
+        let (done, outcome) = std::sync::mpsc::sync_channel(1);
+        done.send(Ok(())).unwrap();
+
+        await_init(&outcome, &ticket, std::time::Duration::from_secs(10))?;
+
+        assert_eq!(
+            DETACHED.lock().unwrap().total,
+            0,
+            "an accepted handoff is not counted against the cap"
+        );
+        drop(exit);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_initialization_is_counted_until_the_thread_exits() {
+        static DETACHED: Mutex<InitCounts> = Mutex::new(InitCounts::new());
+        let ticket = InitTicket::admit(&DETACHED, 0, 1, usize::MAX).unwrap();
+        // Held here, as a worker that reported an error but has not exited.
+        let exit = ticket.exit_guard();
+        let (done, outcome) = std::sync::mpsc::sync_channel(1);
+        done.send(Err("init failed".into())).unwrap();
+
+        let error = await_init(&outcome, &ticket, std::time::Duration::from_secs(10))
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("init failed"),
+            "the caller gets the worker's own error"
+        );
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_none(),
+            "a failed thread that has not exited holds the cap"
+        );
+        drop(exit);
+        assert!(
+            InitTicket::admit(&DETACHED, 0, 1, usize::MAX).is_some(),
+            "the thread exiting frees the cap"
+        );
+    }
 
     #[test]
     fn snapshot_headers_comma_joins_duplicate_field_lines() {

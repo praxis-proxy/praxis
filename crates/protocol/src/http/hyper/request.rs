@@ -11,7 +11,6 @@
 //! forwarded head.
 
 use http::request::Parts;
-use praxis_core::connectivity::normalize_mapped_ipv4;
 use praxis_filter::{BodyMode, FilterAction, Rejection, Request, StreamingTerminalResponse};
 use tracing::{Instrument as _, debug, error};
 
@@ -28,7 +27,7 @@ use crate::http::pingora::{
         header_mutations::apply_pre_read_mutations_to_request,
         pipeline::{PipelineResult, run_pipeline},
         request_head::run_head_filters,
-        request_utils::create_request_span_for,
+        request_utils::{create_request_span_for, record_exported_trace_id},
         stream_buffer::{PreReadMutations, PreReadPass, PreReadStop},
     },
     metrics,
@@ -68,6 +67,9 @@ pub(super) async fn run(
     }
 
     let mut request = capture_client(flight, connection, parts);
+    if let Some(phase) = reject_unsupported_upgrade(flight, &request) {
+        return phase;
+    }
     if let Err(phase) = Box::pin(head_phase(flight, &mut request)).await {
         return phase;
     }
@@ -82,6 +84,26 @@ pub(super) async fn run(
     Box::pin(outcome(flight, result)).await
 }
 
+/// Refuse malformed, denied, or adapter-unsupported HTTP upgrade requests.
+fn reject_unsupported_upgrade(flight: &mut Flight, request: &Request) -> Option<RequestPhase> {
+    let refusal = match crate::http::upgrade::classify_request(
+        &request.headers,
+        &request.method,
+        flight.version,
+        flight.pipeline.permits_upgrade("websocket"),
+    ) {
+        Ok(Some(_offer)) => crate::http::upgrade::unsupported_upgrade(),
+        Ok(None) => return None,
+        Err(refusal) => refusal,
+    };
+    flight.ctx.stamp_error_type(refusal.code);
+    Some(refuse(
+        flight,
+        request,
+        Rejection::status(refusal.status).with_body(refusal.message.as_bytes()),
+    ))
+}
+
 /// Record the request for a pre-pipeline exit, so the fallback access record
 /// and the skipped response phase still see it.
 fn early_exit(flight: &mut Flight, connection: &ConnectionFacts, parts: Parts) {
@@ -93,7 +115,9 @@ fn early_exit(flight: &mut Flight, connection: &ConnectionFacts, parts: Parts) {
         });
     }
     if flight.ctx.client_addr.is_none() {
-        flight.ctx.client_addr = Some(normalize_mapped_ipv4(connection.peer.ip()));
+        flight
+            .ctx
+            .record_downstream_addrs(Some(connection.peer), connection.local);
     }
 }
 
@@ -101,21 +125,26 @@ fn early_exit(flight: &mut Flight, connection: &ConnectionFacts, parts: Parts) {
 /// body modes, and turn the head into the pipeline's request.
 fn capture_client(flight: &mut Flight, connection: &ConnectionFacts, parts: Parts) -> Request {
     flight.ctx.client_http_version = Some(parts.version);
-    flight.ctx.client_addr = Some(normalize_mapped_ipv4(connection.peer.ip()));
+    flight
+        .ctx
+        .record_downstream_addrs(Some(connection.peer), connection.local);
     flight.ctx.downstream_tls = connection.tls;
     flight.ctx.peer_identity.clone_from(&connection.peer_identity);
     flight.ctx.request_is_idempotent = praxis_core::retry::replays_without_opt_in(&parts.method);
     flight.ctx.request_span =
         create_request_span_for(parts.method.as_str(), parts.uri.path(), &parts.headers, &flight.ctx);
+    record_exported_trace_id(&flight.ctx.request_span, &mut flight.ctx.extensions);
 
     let caps = flight.pipeline.body_capabilities();
-    flight.ctx.request_body_mode = caps.request_body_mode;
+
     flight.ctx.response_body_mode = caps.response_body_mode;
-    Request {
+    let request = Request {
         method: parts.method,
         uri: parts.uri,
         headers: parts.headers,
-    }
+    };
+    flight.ctx.request_body_mode = flight.pipeline.request_body_mode_for(&request);
+    request
 }
 
 /// Prepare the request head and reject an oversized declared input body.
@@ -123,10 +152,13 @@ async fn head_phase(flight: &mut Flight, request: &mut Request) -> Result<(), Re
     if flight.pipeline.has_request_head_phase() {
         run_head_phase(flight, request).await?;
     }
-    let rejection = flight
-        .ctx
-        .request_span
-        .in_scope(|| crate::http::body_limit::declared_body_rejection(&request.headers, &flight.pipeline));
+    let rejection = flight.ctx.request_span.in_scope(|| {
+        crate::http::body_limit::declared_body_rejection(
+            &request.headers,
+            &flight.pipeline,
+            flight.ctx.request_body_mode,
+        )
+    });
     if let Some(rejection) = rejection {
         flight.ctx.stamp_error_type(metrics::ERROR_TYPE_FILTER_REJECT);
         return Err(refuse(flight, request, rejection));
@@ -194,7 +226,7 @@ async fn read_body(
     request: &Request,
     body: &mut DownstreamBody,
 ) -> Result<PreReadMutations, PreReadEnd> {
-    let Some(mut pass) = PreReadPass::new(&flight.pipeline) else {
+    let Some(mut pass) = PreReadPass::new(&flight.pipeline, flight.ctx.request_body_mode) else {
         return Ok(PreReadMutations { mutations: Vec::new() });
     };
     loop {
@@ -327,6 +359,11 @@ mod tests {
             Some("10.0.0.7".parse::<IpAddr>().unwrap()),
             "the client address is recorded too"
         );
+        assert_eq!(
+            flight.ctx.client_socket_addr,
+            Some("10.0.0.7:4000".parse().unwrap()),
+            "and its port"
+        );
     }
 
     #[tokio::test]
@@ -391,6 +428,16 @@ mod tests {
             flight.ctx.client_addr,
             Some("10.1.2.3".parse::<IpAddr>().unwrap()),
             "a dual-stack socket's mapped address is the IPv4 client"
+        );
+        assert_eq!(
+            flight.ctx.client_socket_addr,
+            Some("10.1.2.3:443".parse().unwrap()),
+            "the mapped client keeps its port"
+        );
+        assert_eq!(
+            flight.ctx.local_socket_addr,
+            Some("127.0.0.1:8080".parse().unwrap()),
+            "the mapped local address is IPv4 too"
         );
     }
 
@@ -868,6 +915,7 @@ mod tests {
     /// The facts of a connection from `peer`.
     fn facts(peer: &str, tls: bool) -> ConnectionFacts {
         ConnectionFacts {
+            local: Some("[::ffff:127.0.0.1]:8080".parse().unwrap()),
             peer: peer.parse().unwrap(),
             tls,
             peer_identity: None,

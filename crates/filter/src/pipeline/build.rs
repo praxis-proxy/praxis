@@ -7,12 +7,12 @@
 //! which instantiate filters from [`FilterEntry`] slices via the
 //! [`FilterRegistry`], compute [`BodyCapabilities`], and run ordering
 //! validation checks. Branch-aware builds delegate to
-//! [`build_branch::resolve_chain_filters`] for recursive resolution.
+//! [`build_branch::resolve_chain_filters_in`] for recursive resolution.
 //!
 //! [`FilterEntry`]: praxis_core::config::FilterEntry
 //! [`FilterRegistry`]: crate::registry::FilterRegistry
 //! [`BodyCapabilities`]: crate::body::BodyCapabilities
-//! [`build_branch::resolve_chain_filters`]: super::build_branch::resolve_chain_filters
+//! [`build_branch::resolve_chain_filters_in`]: super::build_branch::resolve_chain_filters_in
 
 use std::{collections::HashMap, mem, sync::Arc};
 
@@ -49,6 +49,9 @@ impl FilterPipeline {
     ///
     /// Returns [`FilterError`] if any filter fails to instantiate.
     pub fn build(entries: &mut [FilterEntry], registry: &FilterRegistry) -> Result<Self, FilterError> {
+        if entries.iter().any(|entry| entry.config.get("outbound_chain").is_some()) {
+            return Self::build_with_chains(entries, registry, &HashMap::new(), &InsecureOptions::default(), &[]);
+        }
         let mut filters = Vec::with_capacity(entries.len());
         for (filter_id, entry) in entries.iter_mut().enumerate() {
             let filter = registry.create(&entry.filter_type, &entry.config)?;
@@ -72,12 +75,7 @@ impl FilterPipeline {
         }
         let pipeline = Self::from_filters(filters);
         #[cfg(feature = "local-http")]
-        {
-            pipeline.validate_local_http()?;
-            if pipeline.has_local_http_routes() && entries.iter().any(|entry| entry.branch_chains.is_some()) {
-                return Err("local HTTP pipelines cannot contain branch chains".into());
-            }
-        }
+        validate_local_http_build(&pipeline, entries.iter().any(|entry| entry.branch_chains.is_some()))?;
         Ok(pipeline)
     }
 
@@ -120,22 +118,27 @@ impl FilterPipeline {
     ) -> Result<Self, FilterError> {
         #[cfg(feature = "local-http")]
         let declares_branches = entries.iter().any(|entry| entry.branch_chains.is_some());
-        let filters = super::build_branch::resolve_chain_filters(
+        let stack = crate::binding::ResolutionStack::new();
+        let filters = super::build_branch::resolve_chain_filters_in(
             entries,
             registry,
             chains,
             0,
             insecure_options,
             top_level_clusters,
+            &stack,
         )?;
-        let pipeline = Self::from_filters(filters);
-        #[cfg(feature = "local-http")]
+        #[cfg_attr(
+            not(all(feature = "chain-binding", feature = "slow-start")),
+            expect(unused_mut, reason = "only bound clusters are attached after construction")
+        )]
+        let mut pipeline = Self::from_filters(filters);
+        #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         {
-            pipeline.validate_local_http()?;
-            if pipeline.has_local_http_routes() && declares_branches {
-                return Err("local HTTP pipelines cannot contain branch chains".into());
-            }
+            pipeline.bound_clusters = stack.into_clusters();
         }
+        #[cfg(feature = "local-http")]
+        validate_local_http_build(&pipeline, declares_branches)?;
         Ok(pipeline)
     }
 
@@ -168,6 +171,7 @@ impl FilterPipeline {
         let request_head_filter_indices = request_head_filter_indices(&filters);
         let shielded_admitter_indices = super::body::shielded_admitter_indices(&filters);
         let (request_body_filter_indices, response_body_filter_indices) = body_filter_indices(&filters);
+        let conditional_request_body_indices = super::body::conditional_request_body_indices(&filters);
         let selected_upstream_request_body_filter_indices = selected_upstream_request_body_indices(&filters);
         #[cfg(feature = "bound-upstream-request-body")]
         let bound_upstream_request_body_filter_indices = super::body::bound_upstream_request_body_indices(&filters);
@@ -201,6 +205,7 @@ impl FilterPipeline {
             request_head_filter_indices,
             shielded_admitter_indices,
             request_body_filter_indices,
+            conditional_request_body_indices,
             response_body_filter_indices,
             selected_upstream_request_body_filter_indices,
             #[cfg(feature = "bound-upstream-request-body")]
@@ -212,6 +217,8 @@ impl FilterPipeline {
             kv_stores: None,
             session_stores: None,
             slow_start_registry: None,
+            #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
+            bound_clusters: Vec::new(),
             pipeline_extensions: Vec::new(),
             record_filter_duration_metrics: false,
             route_templates: Arc::default(),
@@ -448,6 +455,16 @@ impl FilterPipeline {
 
         warnings
     }
+}
+
+/// Enforce local route constraints, including empty branch declarations.
+#[cfg(feature = "local-http")]
+fn validate_local_http_build(pipeline: &FilterPipeline, declares_branches: bool) -> Result<(), FilterError> {
+    pipeline.validate_local_http()?;
+    if declares_branches && pipeline.has_local_http_routes() {
+        return Err("local HTTP pipelines cannot contain branch chains".into());
+    }
+    Ok(())
 }
 
 /// Enable logical binding only on routers in a pipeline that actually uses it,

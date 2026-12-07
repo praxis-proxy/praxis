@@ -6,15 +6,16 @@
 use std::{
     any::Any,
     borrow::Cow,
-    collections::{HashMap, VecDeque},
-    net::IpAddr,
+    collections::{BTreeSet, HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use http::{HeaderMap, Method, StatusCode, Uri, header::HeaderName};
 use praxis_core::{
-    connectivity::Upstream, health::HealthRegistry, id::IdGenerator, kv::KvStoreRegistry, time::TimeSource,
+    config::InputModality, connectivity::Upstream, health::HealthRegistry, id::IdGenerator, kv::KvStoreRegistry,
+    time::TimeSource,
 };
 use praxis_tls::TlsPeerIdentity;
 
@@ -70,6 +71,11 @@ impl PendingStreamChunks {
             max_retained_bytes,
             retained_bytes: 0,
         }
+    }
+
+    /// Total queued output used for admission before any bandwidth wait.
+    pub(crate) fn len_bytes(&self) -> usize {
+        self.retained_bytes
     }
 
     /// Consume the accounting wrapper and return its FIFO queue.
@@ -224,7 +230,9 @@ pub enum SubRequestResponseMode {
 }
 
 /// Provider-neutral reason an owned streaming source terminated abnormally.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Callout bodies return this error when completion filters leave the termination unhandled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("filtered_subrequest: unhandled upstream stream termination: {self:?}")]
 pub enum StreamTerminationCause {
     /// Admission capacity was not acquired in time.
     AdmissionTimeout,
@@ -300,7 +308,40 @@ pub struct HttpFilterContext<'a> {
     pub branch_iterations: HashMap<Arc<str>, u32>,
 
     /// Downstream client IP address (from the TCP connection).
+    ///
+    /// IPv4-mapped IPv6 addresses such as `::ffff:192.0.2.7` are normalized
+    /// to IPv4, so compare against the IPv4 form.
     pub client_addr: Option<IpAddr>,
+
+    /// Downstream client address and port (from the TCP connection).
+    ///
+    /// With [`local_socket_addr`], this is the connection's 4-tuple. The port
+    /// alone tells apart connections from one IP to the same local address,
+    /// such as every client of a loopback listener. Its IP matches
+    /// [`client_addr`], normalized the same way. `None` on a Unix-socket
+    /// listener, and in a sub-request whose [`SubrequestRuntime`] was built
+    /// with [`new`] rather than [`from_context`].
+    ///
+    /// [`local_socket_addr`]: Self::local_socket_addr
+    /// [`client_addr`]: Self::client_addr
+    /// [`SubrequestRuntime`]: crate::SubrequestRuntime
+    /// [`new`]: crate::SubrequestRuntime::new
+    /// [`from_context`]: crate::SubrequestRuntime::from_context
+    pub client_socket_addr: Option<SocketAddr>,
+
+    /// Local address and port the downstream connection arrived on.
+    ///
+    /// With [`client_socket_addr`], this is the connection's 4-tuple. A
+    /// listener bound to a wildcard such as `0.0.0.0` reports the specific
+    /// local IP that accepted the connection. That address is after any
+    /// destination NAT: behind a Docker port mapping or a Kubernetes Service
+    /// it is the container or pod address, not the one the client dialed.
+    /// IPv4-mapped IPv6 addresses are normalized to IPv4. `None` on a
+    /// Unix-socket listener, and in the sub-requests
+    /// [`client_socket_addr`] describes.
+    ///
+    /// [`client_socket_addr`]: Self::client_socket_addr
+    pub local_socket_addr: Option<SocketAddr>,
 
     /// The cluster name selected by the router filter.
     pub cluster: Option<Arc<str>>,
@@ -502,6 +543,10 @@ pub struct HttpFilterContext<'a> {
     /// [`set_response_body_mode`]: Self::set_response_body_mode
     pub response_body_mode: BodyMode,
 
+    /// Whether the protocol adapter completed delivery of the response.
+    /// Subrequest contexts have no adapter completion hook and leave this unset.
+    pub response_delivery_complete: Option<bool>,
+
     /// The upstream response headers, available during `on_response`.
     /// `None` during the request phase.
     pub response_header: Option<&'a mut Response>,
@@ -617,6 +662,14 @@ impl StreamDeadlineCap {
 }
 
 impl HttpFilterContext<'_> {
+    /// Get an owned client for this invocation's configured outbound chain.
+    /// An unconfigured invocation can continue using its direct transport.
+    #[cfg(feature = "chain-binding")]
+    #[must_use]
+    pub fn outbound_http(&self) -> Option<crate::OutboundHttpClient> {
+        crate::OutboundHttpClient::from_context(self)
+    }
+
     /// Return admission and the selected endpoint once the final response is accepted.
     ///
     /// Call only after deciding against a retry, before conditional response hooks.
@@ -741,6 +794,14 @@ impl HttpFilterContext<'_> {
             .and_then(SelectedClusterApplication::provider)
     }
 
+    /// Whether the upstream selected for this exchange explicitly declares this input modality.
+    /// Returns false before selection or when the modality is absent.
+    pub fn selected_input_modality_declared(&self, modality: InputModality) -> bool {
+        self.extensions
+            .get::<SelectedClusterApplication>()
+            .is_some_and(|application| application.declares(modality))
+    }
+
     /// Publish the selected cluster's opaque application metadata into the
     /// request-scoped extensions.
     ///
@@ -751,8 +812,13 @@ impl HttpFilterContext<'_> {
     /// steps; without the removal, a later step selecting an untagged cluster
     /// would leave the previous step's protocol/provider visible and a consuming
     /// filter could apply the wrong transformation.
-    pub(crate) fn publish_selected_application(&mut self, protocol: Option<Arc<str>>, provider: Option<Arc<str>>) {
-        match SelectedClusterApplication::new(protocol, provider) {
+    pub(crate) fn publish_selected_application(
+        &mut self,
+        protocol: Option<Arc<str>>,
+        provider: Option<Arc<str>>,
+        input_modalities: Option<Arc<BTreeSet<InputModality>>>,
+    ) {
+        match SelectedClusterApplication::new(protocol, provider, input_modalities) {
             Some(app) => self.extensions.insert(app),
             None => {
                 self.extensions.remove::<SelectedClusterApplication>();
@@ -2135,7 +2201,7 @@ mod tests {
         server.await.unwrap()
     }
 
-    async fn start_header_capture_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+    async fn start_header_capture_server() -> (SocketAddr, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { read_observed_request(listener).await });
@@ -3403,7 +3469,11 @@ content-length: 0
     fn publish_selected_application_exposes_both_fields() {
         let req = crate::test_utils::make_request(Method::GET, "/");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.publish_selected_application(Some(Arc::from("openai_chat_completions")), Some(Arc::from("vllm")));
+        ctx.publish_selected_application(
+            Some(Arc::from("openai_chat_completions")),
+            Some(Arc::from("vllm")),
+            None,
+        );
         assert_eq!(
             ctx.selected_application_protocol(),
             Some("openai_chat_completions"),
@@ -3420,7 +3490,7 @@ content-length: 0
     fn publish_selected_application_protocol_only() {
         let req = crate::test_utils::make_request(Method::GET, "/");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.publish_selected_application(Some(Arc::from("openai_responses")), None);
+        ctx.publish_selected_application(Some(Arc::from("openai_responses")), None, None);
         assert_eq!(
             ctx.selected_application_protocol(),
             Some("openai_responses"),
@@ -3436,7 +3506,7 @@ content-length: 0
     fn publish_selected_application_provider_only() {
         let req = crate::test_utils::make_request(Method::GET, "/");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.publish_selected_application(None, Some(Arc::from("openai")));
+        ctx.publish_selected_application(None, Some(Arc::from("openai")), None);
         assert!(
             ctx.selected_application_protocol().is_none(),
             "an unpublished protocol should stay absent"
@@ -3452,7 +3522,7 @@ content-length: 0
     fn publish_selected_application_is_noop_when_both_absent() {
         let req = crate::test_utils::make_request(Method::GET, "/");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.publish_selected_application(None, None);
+        ctx.publish_selected_application(None, None, None);
         assert!(
             ctx.selected_application_protocol().is_none(),
             "publishing nothing must leave the protocol absent"
@@ -3471,8 +3541,12 @@ content-length: 0
     fn publish_selected_application_untagged_clears_prior_selection() {
         let req = crate::test_utils::make_request(Method::GET, "/");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.publish_selected_application(Some(Arc::from("openai_chat_completions")), Some(Arc::from("vllm")));
-        ctx.publish_selected_application(None, None);
+        ctx.publish_selected_application(
+            Some(Arc::from("openai_chat_completions")),
+            Some(Arc::from("vllm")),
+            None,
+        );
+        ctx.publish_selected_application(None, None, None);
         assert!(
             ctx.selected_application_protocol().is_none(),
             "a later untagged selection must clear the prior protocol so a reused context cannot leak stale metadata"
@@ -3491,8 +3565,12 @@ content-length: 0
     fn publish_selected_application_replaces_prior_selection() {
         let req = crate::test_utils::make_request(Method::GET, "/");
         let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.publish_selected_application(Some(Arc::from("openai_chat_completions")), Some(Arc::from("vllm")));
-        ctx.publish_selected_application(Some(Arc::from("anthropic_messages")), Some(Arc::from("bedrock")));
+        ctx.publish_selected_application(
+            Some(Arc::from("openai_chat_completions")),
+            Some(Arc::from("vllm")),
+            None,
+        );
+        ctx.publish_selected_application(Some(Arc::from("anthropic_messages")), Some(Arc::from("bedrock")), None);
         assert_eq!(
             ctx.selected_application_protocol(),
             Some("anthropic_messages"),

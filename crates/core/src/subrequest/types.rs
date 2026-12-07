@@ -13,7 +13,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -26,26 +26,85 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::internals::SubRequestConnector;
 use crate::{backend, egress::Connector};
 
-/// Per-exchange evidence that a connected transport accepted the request head.
+/// Per-exchange evidence that the transport dispatched the request.
 ///
 /// Create a fresh witness for each attempt. Clones observe the same attempt,
 /// including after its future is cancelled. A true value does not prove that
 /// the backend processed the request; it preserves that possibility after a
-/// response read fails. Admission, validation and failed dials leave it false.
+/// response read fails. Validation, connection admission and failed dials leave
+/// it false. Upload admission retains any head already dispatched.
+///
+/// It also keeps how an HTTP/2 exchange failed ([`ExchangeFailure`]), which
+/// [`SubRequestError::Io`] does not carry: for a buffered exchange, through
+/// the whole response; for a streaming one, up to its response head. Errors
+/// from a streaming body after that are not recorded.
 #[derive(Clone, Debug, Default)]
-pub struct RequestProgress(Arc<AtomicBool>);
+pub struct RequestProgress(Arc<Witness>);
+
+/// The shared state behind a [`RequestProgress`].
+#[derive(Debug, Default)]
+struct Witness {
+    /// 0 before dialing, 1 once dialing started.
+    stage: AtomicU8,
+    /// Shared with the backend that owns the request dispatch boundary.
+    dispatched: Arc<AtomicBool>,
+    /// 0 for none, then [`ExchangeFailure::Refused`] (1) or `Aborted` (2).
+    failure: AtomicU8,
+}
 
 impl RequestProgress {
-    /// Whether this attempt successfully sent its request head.
+    /// Whether this attempt reached the backend's request dispatch boundary.
     #[must_use]
     pub fn forwarded(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.dispatched.load(Ordering::Acquire)
     }
 
-    /// Publish forwarding only after the transport's head write succeeds.
-    pub(super) fn mark_forwarded(&self) {
-        self.0.store(true, Ordering::Release);
+    /// Whether the transport began dialing after local admission.
+    #[must_use]
+    pub fn dial_started(&self) -> bool {
+        self.0.stage.load(Ordering::Acquire) != 0
     }
+
+    /// How the exchange failed at the HTTP/2 layer, when it did.
+    #[must_use]
+    pub fn exchange_failure(&self) -> Option<ExchangeFailure> {
+        match self.0.failure.load(Ordering::Acquire) {
+            1 => Some(ExchangeFailure::Refused),
+            2 => Some(ExchangeFailure::Aborted),
+            _ => None,
+        }
+    }
+
+    /// Record how the exchange failed at the HTTP/2 layer.
+    pub fn record_exchange_failure(&self, failure: ExchangeFailure) {
+        let code = match failure {
+            ExchangeFailure::Refused => 1,
+            ExchangeFailure::Aborted => 2,
+        };
+        self.0.failure.store(code, Ordering::Release);
+    }
+
+    /// Record the start of the connection attempt.
+    pub(super) fn mark_dial_started(&self) {
+        self.0.stage.store(1, Ordering::Release);
+    }
+
+    /// Share the witness with the backend that owns the dispatch boundary.
+    pub(super) fn dispatch_witness(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.dispatched)
+    }
+}
+
+/// How an HTTP/2 exchange failed, for deciding whether to replay it.
+///
+/// Reported as [`SubRequestError::Io`]; the class is kept on the attempt's
+/// [`RequestProgress`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExchangeFailure {
+    /// The peer refused the stream (`REFUSED_STREAM`) without processing it.
+    Refused,
+    /// The peer may have acted on the request before the exchange failed.
+    Aborted,
 }
 
 /// An outbound HTTP request for a sub-request exchange.
@@ -196,6 +255,14 @@ pub enum SubRequestError {
     /// became available.
     #[error("sub-request admission timeout (all {max_connections} slots busy)")]
     AdmissionTimeout {
+        /// Configured concurrency limit.
+        max_connections: usize,
+    },
+
+    /// A connector that does not wait for admission found every slot busy.
+    /// Nothing was sent.
+    #[error("sub-request admission unavailable (all {max_connections} slots busy, not waiting)")]
+    AdmissionUnavailable {
         /// Configured concurrency limit.
         max_connections: usize,
     },

@@ -316,6 +316,10 @@ async fn accept_until_shutdown(
             Some(joined) = connections.join_next(), if !connections.is_empty() => log_connection_end(&joined),
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
+                    if proxy.overload.is_saturated() {
+                        crate::http::metrics::record_overload_reject("pre_tls_pressure");
+                        continue;
+                    }
                     if let Some(admission) = proxy.try_admit(&peer.to_string()) {
                         let accepted = AcceptedTcp { stream, peer, admission };
                         connections.spawn(handle_connection(Arc::clone(&proxy), accepted, tls.clone(), shutdown.clone()));
@@ -544,7 +548,7 @@ mod tests {
     #[test]
     fn grouped_listeners_forward_to_the_static_upstream() {
         let echo = echo_backend();
-        let (first, second) = (free_addr(), free_addr());
+        let [first, second] = free_addrs();
         let config = tcp_config(&format!(
             "{}{}",
             tcp_listener("db-a", &first, &echo, ""),
@@ -564,9 +568,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs Linux bind semantics: a second SO_REUSEADDR bind of an address bound but not yet listening succeeds \
+                  there, so the runtime's listen() can be made to fail; macOS and the BSDs refuse that bind instead"
+    )]
     fn grouped_listener_startup_failure_stops_the_runtime() {
-        let address = free_addr();
-        let blocked_address = free_addr();
+        let [address, blocked_address] = free_addrs();
         let config = tcp_config(&format!(
             "{}{}",
             tcp_listener("first", &address, "127.0.0.1:1", ""),
@@ -697,7 +705,7 @@ mod tests {
 
     #[test]
     fn register_rejects_inconsistent_groups() {
-        let (first, second) = (free_addr(), free_addr());
+        let [first, second] = free_addrs();
         let config = tcp_config(&format!(
             "{}{}",
             tcp_listener("db-a", &first, "127.0.0.1:9", "    max_connections: 1\n"),
@@ -851,8 +859,14 @@ mod tests {
 
     /// A loopback address with a port nothing is listening on right now.
     fn free_addr() -> String {
-        let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().to_string()
+        let [address] = free_addrs();
+        address
+    }
+
+    /// Hold every reservation until selection completes so addresses stay distinct.
+    fn free_addrs<const N: usize>() -> [String; N] {
+        let probes: [_; N] = std::array::from_fn(|_| StdTcpListener::bind("127.0.0.1:0").unwrap());
+        probes.each_ref().map(|probe| probe.local_addr().unwrap().to_string())
     }
 
     /// Pipelines with no listener entries, so every group runs the fallback.

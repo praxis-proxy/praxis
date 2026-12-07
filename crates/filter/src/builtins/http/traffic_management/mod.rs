@@ -3,6 +3,8 @@
 
 //! HTTP traffic management filters: routing, load balancing, timeout enforcement, redirects and static responses.
 
+#[cfg(feature = "bandwidth")]
+mod bandwidth_limit;
 mod circuit_breaker;
 mod endpoint_selector;
 mod grpc_detection;
@@ -19,6 +21,8 @@ pub(crate) mod sticky_sessions;
 mod timeout;
 pub(crate) mod token_bucket;
 
+#[cfg(feature = "bandwidth")]
+pub use bandwidth_limit::{BandwidthLimitFilter, BandwidthMode};
 pub use circuit_breaker::CircuitBreakerFilter;
 pub use endpoint_selector::EndpointSelectorFilter;
 pub use grpc_detection::GrpcDetectionFilter;
@@ -26,6 +30,8 @@ pub use grpc_timeout::GrpcTimeoutFilter;
 pub use head_classifier::HeadClassifierFilter;
 #[cfg(feature = "iterative-request-router")]
 pub use iterative_request_router::IterativeRequestRouterFilter;
+#[cfg(feature = "chain-binding")]
+pub(crate) use load_balancer::{ClusterEntry, build_cluster_entry};
 pub use load_balancer::{EndpointReselector, LoadBalancerFilter};
 pub use rate_limit::{RateLimitFilter, RateLimitMode, RateLimitScope};
 pub use redirect::{RedirectFilter, RedirectStatus};

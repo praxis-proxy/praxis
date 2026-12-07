@@ -1,137 +1,45 @@
 # Observability
 
-Praxis exposes Prometheus metrics, structured access
-logs, and health endpoints for monitoring proxy
-behavior. This guide covers setup, metric reference,
-logging configuration, and usage patterns.
-
-## OTLP Trace Export
-
-When Praxis is built with the `otel` feature and an OTLP endpoint is configured,
-OTLP/gRPC exports to HTTPS use the operating system's native certificate trust
-store and retain normal certificate-chain and hostname verification. The
-endpoint scheme controls transport: an explicit `http://` endpoint remains
-plaintext; an explicit `https://` endpoint uses verified TLS. For a scheme-less
-gRPC endpoint, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` takes precedence over
-`OTEL_EXPORTER_OTLP_INSECURE`; only the value `true` (case-insensitive) selects
-plaintext, matching the OpenTelemetry OTLP exporter contract.
-
-Install private collector CAs in the platform trust store, or point
-`SSL_CERT_FILE` at a PEM bundle or `SSL_CERT_DIR` at a directory of PEM
-certificates. These variables are consumed by Tonic's native-root loader. When
-either variable is set, certificates are loaded from those explicit locations
-instead of the platform defaults. If both public and private roots are needed,
-provide a bundle containing both; these overrides do not append to system
-roots. Praxis never disables peer or hostname verification as a fallback. The
-HTTP/protobuf exporter remains governed by its URL scheme and is not changed by
-the gRPC trust configuration.
-
-See the [OTLP tracing configuration example][otlp-tracing-config] for endpoint,
-sampling, batching, and header settings.
-
-[otlp-tracing-config]: ../../examples/configs/observability/tracing-otlp.yaml
+Praxis exposes Prometheus metrics, access logs, process logs, and health
+endpoints. Span export over OTLP is covered in
+[Distributed Tracing](tracing.md).
 
 ## Admin and Metrics Endpoints
 
-Health and metrics endpoints use a dedicated listener. Configure
-`admin.metrics_address`; the separate `admin.address` is reserved for `/api/*`:
+`admin.metrics_address` serves `/healthy`, `/ready`, and `/metrics`;
+`admin.address` serves the `/api/*` management API, including
+`/api/log-level`. [Admin](configuration.md#admin) covers the binding rules
+(loopback-only admin API unless `insecure_options.allow_public_admin: true`,
+no authentication on either listener), and
+[Health Checking](health-checking.md#admin-health-endpoints) the `/healthy`
+and `/ready` responses.
 
 ```yaml
 admin:
   metrics_address: "127.0.0.1:9902"
 ```
 
-The health and metrics listener exposes these endpoints:
-
-| Path | Purpose |
-| ----------- | ----------------------------------------- |
-| `/healthy` | Liveness probe - returns `200` once the server is accepting connections |
-| `/ready` | Readiness probe - returns cluster health status; the default `readiness: serving` stays `200` through an upstream outage, while `readiness: upstreams` returns `503` when any cluster has zero healthy endpoints |
-| `/metrics` | Prometheus text exposition format |
-
-The separate `admin.address` listener exposes the management API, including
-`/api/log-level`. The admin API is restricted to loopback by default and
-requires `insecure_options.allow_public_admin: true` for a non-loopback bind.
-The health and metrics listener may bind to a non-loopback address without
-that flag; use network controls to restrict access because it has no
-authentication.
-
-A loopback listener answers `421` on every path
-unless `Host` is a loopback IP literal or `localhost`
-(a request without `Host` is served), which blocks
-DNS rebinding attacks from a browser. Point probes and
-scrapers at `127.0.0.1`, `[::1]`, or `localhost`. See
+A loopback listener answers `421` on every path unless `Host` is a loopback
+IP literal or `localhost` (a request without `Host` is served). This blocks
+browser DNS rebinding attacks. Point probes and scrapers at `127.0.0.1`,
+`[::1]`, or `localhost`. See
 [Admin DNS Rebinding](security-hardening.md#admin-dns-rebinding).
 
-The admin and health/metrics surfaces are compiled
-in by the `admin-api` build feature, on by default. A
-binary built without it exposes no admin endpoints
-regardless of either address. See
+Both listeners are compiled in by the `admin-api` build feature, on by
+default. Without it, neither address exposes anything. See
 [Build Features](build-features.md).
 
 ### Verbose Readiness
 
-By default, `/ready` returns aggregate counts only
-(total, healthy, degraded clusters) without cluster
-names. Set `verbose: true` to include per-cluster
-detail:
-
-```yaml
-admin:
-  metrics_address: "127.0.0.1:9902"
-  verbose: true
-```
-
-Non-verbose response (default):
-
-```json
-{
-  "status": "ok",
-  "clusters": {
-    "total": 2,
-    "healthy": 2,
-    "degraded": 0
-  }
-}
-```
-
-Verbose response:
-
-```json
-{
-  "status": "ok",
-  "clusters": {
-    "total": 2,
-    "healthy": 2,
-    "degraded": 0,
-    "detail": {
-      "api": {
-        "healthy": 3,
-        "unhealthy": 0,
-        "total": 3
-      },
-      "web": {
-        "healthy": 2,
-        "unhealthy": 0,
-        "total": 2
-      }
-    }
-  }
-}
-```
-
-Verbose mode exposes internal topology (cluster
-names, endpoint counts). Keep it off in production
-unless the health/metrics listener is network-isolated.
+`admin.verbose: true` adds per-cluster detail to `/ready`; the response is in
+[Verbose Mode](health-checking.md#verbose-mode).
 
 ### Runtime log levels (`/api/log-level`)
 
-Adjust process tracing verbosity at runtime without
-restarting. The admin API layers temporary overlays on
-top of the startup baseline (`RUST_LOG` plus
-`runtime.log_overrides`). Overlays auto-revert after
-`duration_secs` (default **300** seconds, maximum
-**86400**).
+The admin API changes log verbosity without a restart by layering temporary
+overlays on the startup baseline (`RUST_LOG` plus `runtime.log_overrides`).
+Overlays revert after `duration_secs` (default 300 seconds, maximum
+86400).
 
 | Method | Purpose |
 | ------ | ------- |
@@ -139,8 +47,6 @@ top of the startup baseline (`RUST_LOG` plus
 | `GET` | Read baseline, active overlays, and effective directive |
 | `HEAD` | Same as `GET` without a body |
 | `DELETE` | Clear overlay(s) before timer expiry (`?module=`, or `?all=true`) |
-
-Example per-module temporary raise:
 
 ```http
 PUT /api/log-level
@@ -153,32 +59,30 @@ Content-Type: application/json
 }
 ```
 
-`GET /api/log-level` returns structured JSON including
-`baseline_directive`, `overlays` (with `expires_at` in
-RFC 3339 UTC), and `effective_directive`. Invalid
-levels, empty `module`, and out-of-range durations
-return **400** JSON errors.
+`GET /api/log-level` returns JSON with `baseline_directive`, `overlays` (each
+with `expires_at` in RFC 3339 UTC), and `effective_directive`. Invalid levels,
+an empty `module`, and out-of-range durations return 400 JSON errors.
 
 ## Metrics Reference
 
 Praxis records Prometheus metrics in three
 categories: HTTP request metrics, TCP connection
 metrics (both always on when admin is enabled), and
-per-filter duration histograms (opt-in).
+per-filter duration summaries (opt-in).
 
 Recorder upkeep runs every five seconds whenever the
 admin endpoint is enabled. It is independent of
-Prometheus scrape traffic, so histogram buffers are
-drained even when `/metrics` is not being scraped.
+Prometheus scrape traffic, so distribution buffers
+are drained even when `/metrics` is not being
+scraped.
 
 ### HTTP Request Metrics
 
-These are recorded automatically for every proxied
-request when the admin endpoint is enabled.
+Recorded for every proxied request.
 
 #### `praxis_http_requests_total` (counter)
 
-Total completed HTTP requests.
+Completed HTTP requests.
 
 | Label | Values |
 | -------------- | ---------------------------------------- |
@@ -186,49 +90,54 @@ Total completed HTTP requests.
 | `status_class` | `1xx`, `2xx`, `3xx`, `4xx`, `5xx`, `unknown` |
 | `route` | Route path-match pattern (e.g. `/api/*`), a configured path template, or `"unknown"` |
 | `cluster` | Cluster name or `"none"` |
+| `status_code` | Opt-in. `400`, `401`, `403`, `404`, `405`, `413`, `429`, `500`, `502`, `503`, `504`, or the `status_class` value for any other code |
 
-Non-standard HTTP methods (e.g. `PURGE`) are
-collapsed to `OTHER` to bound cardinality. Status
-code `0` (no response written) maps to `unknown`.
+Non-standard methods (e.g. `PURGE`) collapse to `OTHER` to bound cardinality.
+Status code `0` (no response written) maps to `unknown`.
 
-#### `praxis_http_request_duration_seconds` (histogram)
+`status_class` cannot separate an auth rejection
+(`401`) from a rate limit (`429`): a gateway running
+both reports them as one `4xx` series. Enabling
+`status_code` splits that series by code while
+leaving `status_class` in place, so existing
+`status_class` selectors still match. A query can
+return extra series and create extra alert instances;
+wrap it in
+`sum without (status_code) (rate(praxis_http_requests_total[5m]))`
+to preserve the old grouping. It is off by default
+and bounded to an allowlist; see
+[Metric Label Sets](#metric-label-sets).
+
+#### `praxis_http_request_duration_seconds` (summary)
 
 Wall-clock duration of completed HTTP requests in
 seconds. Uses the same label set as
-`praxis_http_requests_total`.
+`praxis_http_requests_total`, except `status_code`,
+which it never carries.
+
+Exposed as a Prometheus summary with a `quantile`
+label (`0`, `0.5`, `0.9`, `0.95`, `0.99`, `0.999`,
+`1`), not as a bucketed histogram. Read a quantile
+directly; it cannot be re-aggregated across labels
+with `histogram_quantile`.
 
 #### `praxis_http_active_requests` (gauge)
 
-HTTP requests currently in flight, incremented when a
-request is admitted and decremented when it finishes.
-
-| Label | Values |
-| ---------- | ---------------------------------------- |
-| `listener` | Listener name from config |
-
-Requests rejected by overload protection (memory
-pressure, file descriptor pressure, global or
-per-listener connection limits) are never admitted and
-do not appear here. The
-decrement is tied to the request context's lifetime,
-so it also fires when a client aborts mid-body or an
-HTTP/2 stream is reset.
-
-This series carries only HTTP requests; TCP
-connections are tracked separately by
+HTTP requests in flight, by `listener` (listener name from config).
+Incremented when a request is admitted, decremented when it finishes. Requests
+rejected by overload protection (memory pressure, file descriptor pressure,
+global or per-listener connection limits) are never admitted and never appear.
+The decrement is tied to the request context's lifetime, so it also fires when
+a client aborts mid-body or an HTTP/2 stream is reset. TCP connections are in
 `praxis_tcp_active_connections`.
 
 ### Error Metrics
 
 #### `praxis_errors_total` (counter)
 
-Proxy errors, classified by cause.
+Proxy errors, by cause in the `type` label.
 
-| Label | Values |
-| ------ | ---------------------------------------- |
-| `type` | `filter_reject`, `timeout`, `upstream_unavailable`, `upstream_protocol`, `downstream`, `internal` |
-
-| Type | Meaning |
+| `type` | Meaning |
 | ---------------------- | ---------------------------------------- |
 | `filter_reject` | A filter or a request-body limit rejected the request |
 | `timeout` | An upstream connect, read or write timed out |
@@ -237,99 +146,106 @@ Proxy errors, classified by cause.
 | `downstream` | The client connection failed |
 | `internal` | An internal proxy fault |
 
-The error type is classified at the sites that
-terminate a request (the terminal failure hook and
-the request- and body-filter rejection paths) and
-recorded first-write-wins on the request context. The
-counter is incremented once per request, from the same
-hook that records `praxis_http_requests_total`, so a
-request that fails and retries counts once rather than
-once per attempt.
+The type is set first-write-wins on the request context at the sites that end
+a request (the terminal failure hook and the request- and body-filter
+rejection paths). The counter is incremented once per request, from the hook
+that records `praxis_http_requests_total`, so a request that fails and retries
+counts once.
 
-Overload rejections are counted by
-`praxis_overload_rejects_total` and are not repeated
-here. Connect failures do appear under
-`upstream_unavailable` as well as in
-`praxis_upstream_connect_failures_total`, so this
-counter stands on its own as an error denominator
-rather than needing the connect-failure counter added
-in.
+Overload rejections are counted only in `praxis_overload_rejects_total`.
+Connect failures count here under `upstream_unavailable` and also in
+`praxis_upstream_connect_failures_total`, so this counter works as an error
+denominator on its own.
+
+### Filter and Body Resource Metrics
+
+`praxis_filter_active{filter}` counts filter hooks currently running or awaiting
+external work. It covers HTTP request, response, head, body, trailer and completion hooks,
+branch request hooks, and TCP connect/disconnect hooks. Each guard ends with
+its hook, including cancellation and errors. Labels use registered filter
+types, never request paths or client-supplied values.
+
+Request- and response-body hooks resolve their gauge lazily on the first chunk
+and cache it by pipeline filter ID in request extensions. Later chunks reuse it;
+the active guard still ends after each hook. New requests resolve their own
+handles, so pipeline construction cannot capture an uninstalled recorder.
+
+`praxis_body_buffer_bytes` is an unlabeled, process-wide gauge of retained
+payload bytes accumulated by `BodyBuffer`; it does not attribute bytes to
+listeners, routes or filters. Freezing transfers accounting to the `Bytes` owner;
+the gauge decreases only when the final shared owner drops. Cloning a body
+does not double-count its shared payload. Overflow and abandoned buffers
+release their accounting normally. Capacity, allocator overhead, private
+filter allocations, and transport buffers are outside this gauge.
+
+Both gauges are always instrumented, independently of overload flags and
+`metrics.filter_duration`; there is no separate activity-gauge opt-out. Each
+instrumented hook increments and decrements its activity gauge, including each
+body chunk, even when duration metrics are disabled.
+Correlate them with `praxis_http_active_requests`,
+`praxis_tcp_active_connections`, and the optional
+`praxis_filter_duration_seconds` Prometheus summary to investigate retained bodies and
+filter concurrency. Active hooks include I/O waits and do not measure CPU time.
 
 ### Overload and Process Metrics
 
 #### `praxis_overload_rejects_total` (counter)
 
-Requests (HTTP) and connections (TCP) rejected by
-overload protection before any filter runs. HTTP
-rejections answer `503` with `Retry-After`; TCP
-rejections close the connection.
+HTTP requests and TCP connections rejected by overload protection before any
+filter runs. Parsed HTTP rejections get `503` with `Retry-After`; TCP
+and pre-TLS rejections close the connection.
 
 | Label | Values |
 | -------- | ---------------------------------------- |
-| `reason` | `memory`, `file_descriptors`, `global_connections`, `listener_connections` |
+| `reason` | `memory`, `file_descriptors`, `global_connections`, `listener_connections`, `pressure`, `pre_tls_pressure` |
 
-`file_descriptors` counts requests shed because open
-descriptors neared the process limit (see
-`runtime.shed_on_fd_pressure`). A steady rate means
-the limit is too small for the traffic.
+`pressure` counts new HTTP requests and TCP sessions refused during sustained
+resource saturation. `pre_tls_pressure` counts data sockets refused before
+TLS or HTTP parsing; these refusals cannot return an HTTP response.
+
+`file_descriptors` counts requests shed because open descriptors neared the
+process limit (`runtime.shed_on_fd_pressure`). A steady rate means the limit
+is too small for the traffic.
 
 #### `praxis_cluster_overload_rejects_total` (counter)
 
-Requests shed by a cluster's `max_connections` ceiling,
-answered with `503` and `Retry-After: 1`. Separate from
-`praxis_overload_rejects_total`, which counts only the
-protections that run before any filter and carries no
-cluster label.
+Requests shed by a cluster's `max_connections` ceiling, answered with `503`
+and `Retry-After: 1`, by `cluster`. `praxis_overload_rejects_total` counts
+only the pre-filter protections and has no cluster label.
 
-| Label | Values |
-| --------- | --------------------------------- |
-| `cluster` | The cluster name that shed the request |
-
-A steady rate on one cluster means its ceiling is below
-what the upstream can actually serve, or that the upstream
-has slowed down and requests are occupying slots longer.
-Requests pinned by session affinity bypass the ceiling and
-so are never counted here.
+A steady rate on one cluster means its ceiling is below what the upstream can
+serve, or the upstream has slowed and requests hold slots longer. Requests
+pinned by session affinity bypass the ceiling and are never counted.
 
 #### `praxis_overload_pressure` (gauge)
 
-Smoothed pressure from 0 to 1 for one resource.
-Published only when `runtime.overload_gauges` is true,
-and scraped from `/metrics` on `admin.metrics_address`.
-`admin.address` answers `/metrics` with 404, and
-`/api/stats` omits these gauges. A resource with no
-sample is absent: no cgroup limit, no PSI file, no
-`runtime.max_memory_bytes` for heap, no connection
-cap, or no descriptor usage (including non-Linux).
-The gauge does not refuse work.
+Smoothed pressure from 0 to 1 for one resource, published only when
+`runtime.overload_gauges` is true. Scrape it from `/metrics` on
+`admin.metrics_address`; `admin.address` answers `/metrics` with 404, and
+`/api/stats` omits these gauges. The gauge does not refuse work. Each series
+carries a process-local `server` slot so embedded servers with different
+threshold bands retain distinct values.
 
 | Label | Values |
 | ---------- | -------------------------------------------------------- |
 | `resource` | `cgroup_memory`, `heap`, `cpu`, `connections`, `file_descriptors` |
+| `server` | Process-local reusable controller slot |
 
-`cgroup_memory` is the highest working-set ratio of this
-process's cgroup and its ancestors, up to the cgroup
-root. Each level is `(memory.current - inactive_file) /
-memory.max`. A level whose `memory.max` is `max` does
-not constrain the process, so a limit set on a parent
-slice still counts when the service cgroup itself is
-unlimited. A finite limit whose `memory.current` or
-`memory.stat` cannot be read keeps the previous
-pressure.
-`heap` is anonymous resident memory (`RssAnon`) over
-`runtime.max_memory_bytes`. `cpu` is Linux PSI stall
-time (per-cgroup when available, host-wide as
-fallback), not core utilization. `connections` is admitted requests over
-`runtime.max_connections`. Each in-flight HTTP request
-or active TCP session holds one permit; idle HTTP/1
-keep-alive connections do not, and a single HTTP/2
-connection may hold many.
-`file_descriptors` is open descriptors over the
-process limit.
+A resource with no sample is absent: no cgroup limit, no PSI file, no
+`runtime.max_memory_bytes` for heap, no connection cap, or no descriptor usage
+(including non-Linux). If a read fails after an earlier sample, the gauge
+keeps its last value.
 
-Each sample maps usage to a pressure from 0 to 1. Pressure is 0 at
-or below the resource's scaling threshold and 1 at or above its
-saturation threshold.
+| Resource | Usage ratio |
+| -------- | ----------- |
+| `cgroup_memory` | Highest working-set ratio of this process's cgroup and its ancestors up to the root. Each level is `(memory.current - inactive_file) / memory.max`. A level with `memory.max` of `max` does not constrain, so a parent slice's limit counts when the service cgroup is unlimited. A finite limit whose `memory.current` or `memory.stat` cannot be read keeps the previous pressure. |
+| `heap` | Anonymous resident memory (`RssAnon`) over `runtime.max_memory_bytes` |
+| `cpu` | Linux PSI stall time, not core utilization: `avg10` (stall averaged over 10 seconds) from the `some` line. On cgroup v2 (kernels ≥ 4.20) the per-cgroup `cpu.pressure` file is read first; without it, host-wide `/proc/pressure/cpu`. |
+| `connections` | Admitted requests over `runtime.max_connections`. Each in-flight HTTP request or active TCP session holds one permit; idle HTTP/1 keep-alive connections hold none, and one HTTP/2 connection may hold many. |
+| `file_descriptors` | Open descriptors over the process limit |
+
+Each sample maps usage to pressure: 0 at or below the scaling threshold, 1 at
+or above the saturation threshold.
 
 | Resource | Scaling threshold | Saturation threshold |
 | ---------- | ----: | ----: |
@@ -339,30 +255,14 @@ saturation threshold.
 | `connections` | 0.70 | 0.95 |
 | `file_descriptors` | 0.70 | 0.95 |
 
-The published gauge smooths these samples. The first sample sets the
-gauge directly. Each later sample moves the gauge 30% of the way
-toward its pressure. A gauge at 0 reads 0.3 after one saturated
-sample, so it can read less than 1 at first saturation.
-Saturation is logged from the raw sample. Three
-consecutive samples at the saturation threshold log
-saturation while the gauge is still climbing. One
-sample does not, and one dip does not clear it.
-
-`cpu` uses the `avg10` value from the `some` line of
-Linux PSI. On cgroup v2 (kernels ≥ 4.20) the per-cgroup
-`cpu.pressure` file is read first so the gauge reflects
-this process's cgroup. When that file is absent the
-monitor falls back to host-wide `/proc/pressure/cpu`,
-which covers the whole node. It averages stall time
-over the preceding 10 seconds.
-
-If a read fails after an earlier sample, the gauge keeps its last
-value. A resource is absent only before its first sample.
+The first sample sets the gauge; each later one moves it 30% of the way
+toward the new pressure. A gauge at 0 reads 0.3 after one saturated sample,
+so it can read below 1 at first saturation. Saturation is logged from raw
+samples: three consecutive samples at the saturation threshold log it while
+the gauge is still climbing. One sample does not, and one dip does not clear
+it.
 
 ##### Label mapping to `praxis_overload_rejects_total`
-
-The pressure gauge and the reject counter use different
-label schemes. The mapping between them is:
 
 | Pressure `resource` | Reject `reason` |
 | -------------------- | -------------------------------- |
@@ -372,36 +272,180 @@ label schemes. The mapping between them is:
 | `file_descriptors` | `file_descriptors` |
 | `cpu` | _(no reject reason today)_ |
 
-`listener_connections` rejects are per-listener and have
-no matching pressure gauge.
+`listener_connections` rejects are per-listener and have no pressure gauge.
+
+#### `praxis_overload_action` (gauge)
+
+Published when the binary is built with `--features overload-actions`
+and both `runtime.overload_gauges` and `runtime.overload_actions` are
+true. Each series includes a `server` identity, stable for that server's
+lifetime and across reloads. Concurrent embedded servers publish independent
+action series; stopping one resets only its pressure and action series.
+Slots are reused after the controller’s final owner is dropped. Retained
+zero-valued series are therefore bounded by the peak number of concurrent
+controllers in the process (at most five pressure and six action series per
+slot), rather than the total number of server restarts. A slot identifies
+a live controller, not a persistent server across restarts. Cleared resource
+series may remain at zero when the next owner leaves that resource unconfigured.
+The `action` label
+identifies the applied policy:
+
+- `purge_heap`: 1 when unused jemalloc pages were successfully purged
+  since the previous sampling cycle; 0 when no purge completed, the
+  allocator callback is unavailable, or the purge failed. Purges are
+  requested only under memory pressure on a blocking worker. Only one
+  purge can run at a time; samplers do not wait for it.
+- `disable_keepalive`: 1 after peak effective pressure exceeds 0.5.
+  HTTP/1 connections close after completing their response. Keep-alive
+  is restored when pressure falls to 0.4 or below. HTTP/2 is unchanged.
+- `scale_timeouts` and `scale_idle_timeout`: 1 while quantized effective
+  pressure shortens connect/header waits and idle pool retention.
+  The factor is `1 - 0.9 * pressure`, rounded to 1% pressure steps.
+  Body, stream, and total session deadlines stay unchanged.
+- `refuse_before_tls`: 1 at sustained saturation. HTTP/TCP data listeners
+  close new sockets before TLS; management listeners remain available.
+  New HTTP requests on existing connections receive 503 with Retry-After.
+- `fail_readiness`: 1 after three consecutive raw saturated samples
+  for an effective resource. `/ready` then returns HTTP 503 with
+  `{"status":"overloaded"}`. Three consecutive raw samples below
+  saturation clear that resource's state. Any remaining saturated
+  resource keeps readiness failed. `/healthy` stays successful.
+
+Action pressure uses cgroup memory when a finite cgroup sample is
+available, falling back to heap pressure otherwise. Both gauges remain
+available independently. CPU, connection, and descriptor pressures
+also contribute to peak pressure and readiness. Only cgroup-local CPU
+readings drive actions; host-wide fallback CPU readings remain visible
+in gauges. A missing sample cannot count toward a saturation or recovery
+run. Ten consecutive missing samples stop that reading from driving
+actions and log a warning, while the gauge retains its last value.
+Fresh readings start a new saturation run.
+
+Pressure gauges keep the 30% moving average described above. Readiness
+uses debounced raw samples so it does not wait roughly a minute for an
+average starting at zero to approach 1. Pressure and action changes are
+logged. Existing hard admission limits remain in force.
+
+Connections returned to upstream pools use the shortened idle timeout.
+An unset idle timeout becomes 60 seconds when actions are enabled; previously
+idle entries keep their scheduled expiry. No active upstream connection or
+response body is interrupted to reclaim idle capacity.
+
+Correlate pressure with `praxis_http_active_requests{listener}` and
+`praxis_tcp_active_connections{listener}` for in-flight work. The existing
+opt-in `praxis_filter_duration_seconds` summary shows which filter consumes
+time. Labels use registered filter types and configured listeners, never
+request paths or arbitrary client values.
+
+Action signals belong to one server instance and survive pipeline reloads;
+stopping one embedded server does not reset another's controller. Exported
+resource gauges describe process-wide resources.
+
+Library embedders must register their allocator callback with
+`praxis_core::overload::set_heap_purge` before starting a server.
+Without a callback, heap purging is unavailable and its gauge stays 0.
+The shipped binary registers jemalloc on Unix.
+The callback is available as `praxis::allocator::jemalloc_purge` in Unix
+builds with the `overload-actions` feature; register it only when the
+embedding process uses jemalloc. Startup returns an error if the required
+housekeeping runtime cannot be created. Shutdown joins that runtime and
+clears both the request-path signal and all action gauges.
+
+See [the functional example](../../examples/configs/observability/overload-actions.yaml).
 
 #### `praxis_process_open_fds` / `praxis_process_max_fds` (gauges)
 
-File descriptors the process holds open, and its soft
-open file limit (`RLIMIT_NOFILE`). Sampled in the
-background on Linux; absent elsewhere. Alert well
-before the ratio reaches the shedding threshold (the
-limit less 5%, or less 64 on small limits). The admin
-`/api/stats` view reports the same numbers under
-`file_descriptors`.
+Open file descriptors and the soft open file limit (`RLIMIT_NOFILE`), sampled
+in the background on Linux and absent elsewhere. Alert well before the ratio
+reaches the shedding threshold (the limit less 5%, or less 64 on small
+limits). `/api/stats` reports the same numbers under `file_descriptors`. See
+[Capacity Planning](capacity-planning.md).
 
 ### Rate Limit Metrics
 
 #### `praxis_rate_limit_limited_total` (counter)
 
-Requests that exceeded a `rate_limit` filter's
-bucket, summed over every `rate_limit` entry in the
-process.
+Requests over a `rate_limit` filter's bucket, summed over every `rate_limit`
+entry in the process. `shadow="false"` counts requests rejected with `429`.
+`shadow="true"` counts requests a `shadow: true` limit would have rejected
+but let through, the number to watch when tuning a limit before enforcing it.
 
-| Label | Values |
-| -------- | --------------- |
-| `shadow` | `true`, `false` |
+### Policy Secret Metrics
 
-`shadow="false"` counts requests rejected with
-`429`. `shadow="true"` counts requests that a
-`shadow: true` limit would have rejected but let
-through: the number to watch when tuning a new
-limit before enforcing it.
+The `policy` filter publishes these after each background refresh of the
+secret values its policy declares, one series per provider that backs a
+declared value, labeled by that `provider` name and by the filter's
+`config_path`. The last-success gauge appears when the filter is built, the
+healthy gauge with its first finished refresh, and the failure counter with the
+first failed refresh. A filter whose policy declares no secret values, or
+that turns refresh off (`refresh_interval_secs: 0` with `watch_files: false`),
+publishes nothing. Several
+filters built from the same policy file, such as one chain on two listeners,
+publish one series: healthy only when each of them that has finished a
+refresh last read every value, with the oldest last success across all of
+them, where a filter yet to finish its first refresh counts from when it was
+built. Since a series lasts until
+restart, removing the last such filter sets its gauges to `0`, even before
+its first refresh; a rebuild does the same for each provider it no longer
+uses. See the
+[`policy` filter](../filters/http/security/policy.md) for the refresh settings.
+
+- `praxis_policy_secrets_healthy` (gauge): `1` when the provider's last
+  finished refresh read every value, `0` when one failed or was not read in
+  time, and its last good value is still in use. A refresh still running does
+  not change it.
+- `praxis_policy_secrets_refresh_failures_total` (counter): refreshes in which
+  the provider failed.
+- `praxis_policy_secrets_last_success_timestamp_seconds` (gauge): Unix time
+  of the provider's oldest confirmation across the filter's policy engines,
+  each of which keeps its own last success. Alarm on its age, and use
+  `praxis_policy_secrets_healthy` to tell whether the latest refresh read
+  every value on every engine.
+
+These metrics confirm a successful reread, not which value was read. A
+Kubernetes update that has not reached the mount can still read the old value
+successfully. A filter with refresh off contributes nothing to these series.
+Before retiring a credential, check health is `1` and the last success is
+later than the replacement, then confirm the actual credential in use.
+For rotation timing, admission behavior and retiring an old credential, see
+the [`policy` filter](../filters/http/security/policy.md).
+
+Each engine re-reads one provider at a time, so a provider that hangs, such as
+an unreachable Vault, holds back the providers after it until the refresh
+times out at twice the policy's `plugin_timeout` (at least 1 second). A
+provider that refresh did not read reports `0`. The timeout bounds only a
+read that yields: a `file` read blocked in the operating system, as on a
+stalled mount, cannot be interrupted, so that refresh never publishes and the
+providers after it do not report `0`. The series then stop changing, and an
+ageing `praxis_policy_secrets_last_success_timestamp_seconds` may be the only
+signal, so alert on its age rather than on `praxis_policy_secrets_healthy`
+alone. The same holds for a first refresh that stalls: the timestamp stays at
+the time the filter was built. The series is missing only when no filter
+refreshes that provider for that `config_path`, as when its policy failed to
+load, so also alert on a missing series for each policy expected to refresh.
+A filter rebuilt without refresh can leave `0` behind for the same policy and
+provider, which the age rule skips. `absent()` is empty once any sample
+matches its selector, so filter that selector by `> 0` to count a `0` as
+missing, and name each expected policy's `config_path`, and its scrape target,
+such as `instance`, when one rule covers several proxies.
+
+Every policy that refreshes has a timer, so even an idle one with no file
+changes confirms its values once per interval. Set each age threshold above
+that policy's `refresh_interval_secs`, plus how long a refresh can take (up to
+twice `plugin_timeout` for each engine) and a scrape margin. The timestamp
+starts when the filter is built, so a long interval, such as 3600 seconds,
+needs a threshold above it to pass its first tick. For a policy on the default
+60-second interval:
+
+```promql
+time() - (praxis_policy_secrets_last_success_timestamp_seconds{config_path="/etc/praxis/policy.yaml"} > 0) > 600
+absent(praxis_policy_secrets_last_success_timestamp_seconds{config_path="/etc/praxis/policy.yaml",provider="vault",instance="proxy-1:9090"} > 0)
+```
+
+A filter whose refresh thread fails to start logs an error and reports
+`praxis_policy_secrets_healthy` as `0`, with its last success held at the
+positive time it was built, so the age alert fires; the missing-series rule
+does not, since it covers only an absent or zero timestamp.
 
 ### Upstream Metrics
 
@@ -412,46 +456,40 @@ Requests that reached an upstream endpoint.
 | Label | Values |
 | -------------- | ---------------------------------------- |
 | `cluster` | Cluster name or `"none"` |
-| `endpoint` | Configured upstream address (`host:port`) |
+| `endpoint` | Configured upstream address (`host:port`), or `forward_proxy` |
 | `status_class` | `1xx`, `2xx`, `3xx`, `4xx`, `5xx`, `unknown` |
 
-Counted once per request, so a request retried across
-endpoints increments once, against the endpoint that
-answered. Requests that never reached an upstream
-(filter rejections, connect failures) are absent
-here but still counted by
-`praxis_http_requests_total`, so the difference
-between the two is proxy-generated responses.
+Counted once per request, against the endpoint that answered, even when the
+request was retried across endpoints. Requests that never reached an upstream
+(filter rejections, connect failures) are absent here but counted in
+`praxis_http_requests_total`; the difference is proxy-generated responses.
 
-The `endpoint` label is the address as configured,
-not the resolved peer, so its cardinality is bounded
-by the config rather than by DNS. Series are never
-removed, though, even across reloads: a deployment
-whose endpoints change over time (for example
-endpoints generated from pod IPs) keeps a set of
-series for every address it has ever configured, and
-`/metrics` grows with each one. Disable the `endpoint`
-dimension there (see [Metric Label Sets](#metric-label-sets)).
+`endpoint` is the configured address, not the resolved peer, so DNS does not
+grow its cardinality. Series are never removed, even across reloads, so a
+deployment whose endpoints change over time (for example, endpoints from pod
+IPs) keeps a series for every address it has ever configured. Disable the
+`endpoint` dimension there (see [Metric Label Sets](#metric-label-sets)).
+
+On a forward-proxy listener (`forward-proxy` builds), an absolute-form
+request (`GET http://host/path`) forwarded to the destination its target
+names is labeled `endpoint="forward_proxy"`, because the client picks the
+destination and per-address labels would grow without bound. A request the
+pipeline routes to a cluster keeps that endpoint's configured address.
 
 ### TCP Connection Metrics
 
-These are recorded automatically for every TCP
-connection when the admin endpoint is enabled.
+Recorded for every TCP connection. Every TCP metric carries `listener`
+(listener name from config).
 
-#### `praxis_tcp_connection_duration_seconds` (histogram)
+#### `praxis_tcp_connection_duration_seconds` (summary)
 
 Wall-clock lifetime of a TCP connection from accept
-to close, in seconds.
+to close, in seconds. Exposed as a summary with a
+`quantile` label, not as a bucketed histogram.
 
-| Label | Values |
-| ---------- | ---------------------------------------- |
-| `listener` | Listener name from config |
-| `reason` | `completed`, `error`, `shutdown`, `session_timeout`, `max_duration`, `sni_timeout`, `filter_rejection`, `connect_failure`, `peeked_write_error` |
+The `reason` label says why it closed:
 
-The `reason` label captures why the connection
-closed:
-
-| Reason | Meaning |
+| `reason` | Meaning |
 | --------------------- | ---------------------------------------- |
 | `completed` | Normal forwarding finished (both directions saw EOF) |
 | `error` | Forwarding stopped on an I/O error |
@@ -463,72 +501,52 @@ closed:
 | `connect_failure` | Upstream connection failed |
 | `peeked_write_error` | Writing peeked bytes to upstream failed |
 
-The first five reasons are reported after the
-forwarding phase; the last four are early closes that
-never reached forwarding.
+The first five are reported after forwarding; the last four are early closes
+that never reached it.
 
 #### `praxis_tcp_connections_total` (counter)
 
-Total accepted TCP connections.
-
-| Label | Values |
-| ---------- | ---------------------------------------- |
-| `listener` | Listener name from config |
-
-Incremented once per accepted connection after
-overload checks pass. Use with
-`praxis_tcp_active_connections` to derive connection
+Accepted TCP connections, incremented once per connection after overload
+checks pass. Combine with `praxis_tcp_active_connections` for connection
 rates and concurrency.
 
 #### `praxis_tcp_bytes_sent_total` / `praxis_tcp_bytes_received_total` (counters)
 
-Bytes forwarded over TCP connections, from the
-proxy's point of view: `received` is the
-client-to-upstream direction, `sent` is
-upstream-to-client.
-
-| Label | Values |
-| ---------- | ---------------------------------------- |
-| `listener` | Listener name from config |
-
-Recorded once per connection after forwarding ends.
-A session ended by an idle timeout, a server
-shutdown, or the `max_duration` force-close still
-reports the bytes it actually forwarded. Peeked TLS
-`ClientHello` bytes are included in `received`.
+Bytes forwarded, from the proxy's side: `received` is client to upstream,
+`sent` is upstream to client. Recorded once per connection after forwarding
+ends. A session closed by idle timeout, shutdown, or the `max_duration`
+force-close still reports what it forwarded. Peeked TLS `ClientHello` bytes
+count in `received`.
 
 #### `praxis_tcp_active_connections` (gauge)
 
-TCP connections currently open, incremented on accept
-and decremented when the session ends.
-
-| Label | Values |
-| ---------- | ---------------------------------------- |
-| `listener` | Listener name from config |
-
-Connections rejected by overload protection are never
-accepted and do not appear here. Early closes (SNI
-timeout, filter rejection, connect failure) decrement
-the gauge on the same path they log on.
-
-This series carries only TCP connections; HTTP
-requests are tracked separately by
+Open TCP connections, incremented on accept and decremented when the session
+ends. Connections rejected by overload protection are never accepted and
+never appear. Early closes (SNI timeout, filter rejection, connect failure)
+decrement the gauge on the same path they log on. HTTP requests are in
 `praxis_http_active_requests`.
 
 ### Metric Label Sets
 
-Every label dimension is emitted by default. In
+Most label dimensions are emitted by default. In
 large deployments the combination of dimensions can
 produce more time series than a Prometheus server
-should hold, so each can be turned off individually:
+should hold, so each takes its own `true`/`false`
+setting. A dimension that is off by default is turned
+on exactly the same way:
 
 ```yaml
 metrics:
   labels:
-    disabled:
-      - route
-      - endpoint
+    route: false
+    endpoint: false
+    status_code: true
 ```
+
+A dimension you leave out keeps the default below.
+Writing the value it already has changes nothing, so
+each dimension has one setting and the two can never
+disagree.
 
 | Dimension | Default | Grows with |
 | -------------- | ------- | ---------------------------------- |
@@ -538,26 +556,62 @@ metrics:
 | `method` | on | Bounded: ten values |
 | `route` | on | Configured routes, or path templates |
 | `status_class` | on | Bounded: six values |
+| `status_code` | off | Bounded: about seventeen values |
 
-Disabling a dimension drops it from every metric
+Turning a dimension off drops it from every metric
 that carries it; the metric itself stays available,
 with the series that differed only by that dimension
 collapsed into one. `endpoint` and `route` are the
 usual candidates, since they grow with traffic shape
 rather than with config size.
 
-The one exception is `cluster` on the per-cluster
-health gauges (`praxis_upstream_healthy_endpoints`
-and `praxis_upstream_total_endpoints`): those gauges
-are set rather than summed, so dropping the label
-would collapse every cluster onto one last-writer
-series rather than lowering cardinality. Disabling
-`cluster` therefore drops it from the additive
-cluster metrics but keeps it on those two gauges.
+`status_code` appears only on
+`praxis_http_requests_total`. Codes the proxy's own
+filters return (`400`, `401`, `403`, `404`, `405`,
+`413`, `429`, `500`, `502`, `503`, `504`) keep their
+own value and everything else collapses to its
+class, so an upstream returning unusual codes cannot
+grow the dimension. The increase depends on the mix
+of responses, not a fixed multiplier: with
+`status_class` enabled alongside it, one existing
+`4xx` series can split into eight when all seven
+listed `4xx` codes and the `4xx` fallback for any
+other code occur. Budget for that bound. The duration
+metric does not
+carry it: that metric is exposed as a summary, and
+summary quantiles cannot be aggregated back across a
+label, so splitting it by code would cost the
+overall latency view.
+
+The exception is `cluster` on `praxis_upstream_healthy_endpoints` and
+`praxis_upstream_total_endpoints`. Those gauges are set, not summed, so
+dropping the label would collapse every cluster into one last-writer series.
+Disabling `cluster` keeps it on those two gauges.
 
 Label selection is read once at startup and is not
 hot-reloadable; changing the label set requires a
 restart.
+
+> **Changed:** this setting previously took a `disabled`
+> list. A list could only remove a dimension, so adding
+> the off-by-default `status_code` would have required a
+> second list doing the opposite. One setting per
+> dimension adds it without adding a config surface. A
+> config still using `disabled` is rejected at startup
+> with a message naming the replacement:
+>
+> ```yaml
+> metrics:
+>   labels:
+>     disabled: [route, endpoint]   # old
+> ```
+>
+> ```yaml
+> metrics:
+>   labels:
+>     route: false                  # new
+>     endpoint: false
+> ```
 
 Templates are compiled at startup and indexed by
 segment count, so matching costs one walk of the
@@ -566,26 +620,20 @@ expressions.
 
 ### Filter Duration Histograms
 
-Per-filter hook timing is opt-in. Enable it in the
-`metrics` section:
+Per-filter hook timing is opt-in with `metrics.filter_duration: true`; see
+[Metrics](configuration.md#metrics) for the setting and its startup warning.
 
-```yaml
-metrics:
-  filter_duration: true
-```
-
-#### `praxis_filter_duration_seconds` (histogram)
+#### `praxis_filter_duration_seconds` (summary)
 
 Wall-clock duration of a single filter hook
-invocation in seconds.
+invocation in seconds. Exposed as a summary with a
+`quantile` label, not as a bucketed histogram.
 
 | Label | Values |
 | -------- | ------------------------------ |
 | `filter` | Filter name (e.g. `router`, `rate_limiter`, `access_log`) |
 | `phase` | `request_head`, `request`, `bound_upstream`, `selected_upstream`, or `response` |
 | `stream` | `headers` or `body` |
-
-The seven hook combinations are:
 
 | Phase + Stream | Hook |
 | -------------------- | -------------------- |
@@ -597,20 +645,10 @@ The seven hook combinations are:
 | `response` + `headers` | `on_response` |
 | `response` + `body` | `on_response_body` |
 
-`request_head` pairs only with `headers`; it has no body hook. `bound_upstream`
-and `selected_upstream` pair only with `body`; neither phase has a header hook.
-
-Enabling `filter_duration` without `admin.metrics_address`
-records metrics internally but does not expose them.
-A startup warning is logged in this case.
-
 ## Prometheus Scrape Configuration
 
-The `/metrics` endpoint returns Prometheus text
-exposition format with content type
+`/metrics` returns Prometheus text exposition format with content type
 `text/plain; version=0.0.4; charset=utf-8`.
-
-Example `prometheus.yml` scrape config:
 
 ```yaml
 scrape_configs:
@@ -622,18 +660,10 @@ scrape_configs:
 ```
 
 When Prometheus scrapes pod IPs, bind the metrics listener to a non-loopback
-interface. This listener does not require `insecure_options.allow_public_admin`;
-that setting applies only to the admin API listener:
-
-```yaml
-admin:
-  metrics_address: "0.0.0.0:9902"
-```
-
-Restrict access to the metrics port with network controls.
-
-For Kubernetes deployments with multiple replicas,
-use service discovery:
+interface (for example `metrics_address: "0.0.0.0:9902"`) and restrict the
+port with network controls. `insecure_options.allow_public_admin` is not
+needed; it applies only to the admin API listener. For multiple replicas on
+Kubernetes, use service discovery:
 
 ```yaml
 scrape_configs:
@@ -656,8 +686,6 @@ scrape_configs:
 
 ## PromQL Queries
 
-### Request Rate
-
 Requests per second by status class:
 
 ```promql
@@ -666,9 +694,7 @@ sum by (status_class) (
 )
 ```
 
-### Error Rate
-
-Percentage of 5xx responses:
+Share of 5xx responses:
 
 ```promql
 sum(rate(praxis_http_requests_total{status_class="5xx"}[5m]))
@@ -678,77 +704,92 @@ sum(rate(praxis_http_requests_total[5m]))
 
 ### Request Latency Percentiles
 
-p50, p95, and p99 latency:
+The duration metrics are summaries, so each quantile
+is already computed and is selected by its `quantile`
+label. There are no `_bucket` series and
+`histogram_quantile` does not apply.
+
+> **A quiet series reads as zero, not as absent.**
+> Each quantile is computed over a rolling **60-second**
+> window (three 20-second buckets). When a label
+> combination sees no traffic for that long, its
+> quantiles are published as `0` instead of
+> disappearing. On a dashboard that looks like latency
+> dropping to zero, not like traffic stopping.
+>
+> This matters because the default label set
+> (`method`, `status_class`, `route`, `cluster`) makes
+> many combinations, and most are idle at any scrape.
+> A per-route latency panel is the common place to get
+> caught.
+>
+> To get a value that goes absent instead of to zero,
+> use the mean from the counters, which are cumulative:
+>
+> ```promql
+> rate(praxis_http_request_duration_seconds_sum[5m])
+> /
+> rate(praxis_http_request_duration_seconds_count[5m])
+> ```
+>
+> That is a mean, not a percentile. Use the quantiles
+> for tail latency and this for "is it still moving",
+> or alert on `praxis_http_requests_total` rate so a
+> dead route is visible as missing traffic.
+
+p50 and p99 latency:
 
 ```promql
-histogram_quantile(0.50,
-  sum by (le) (
-    rate(praxis_http_request_duration_seconds_bucket[5m])
-  )
-)
+praxis_http_request_duration_seconds{quantile="0.5"}
 ```
 
 ```promql
-histogram_quantile(0.99,
-  sum by (le) (
-    rate(praxis_http_request_duration_seconds_bucket[5m])
-  )
-)
+praxis_http_request_duration_seconds{quantile="0.99"}
 ```
+
+Available quantiles are `0`, `0.5`, `0.9`, `0.95`,
+`0.99`, `0.999` and `1`.
+
+Each series is one label combination. To watch the
+worst one rather than reading them all:
+
+```promql
+max(praxis_http_request_duration_seconds{quantile="0.99"})
+```
+
+Summary quantiles cannot be averaged or summed across
+label combinations: the result would not be a
+quantile. Use `max` to find the worst case, or filter
+down to a single series.
 
 ### Latency by Cluster
 
-p99 latency broken down by upstream cluster:
+p99 latency for one upstream cluster:
 
 ```promql
-histogram_quantile(0.99,
-  sum by (le, cluster) (
-    rate(praxis_http_request_duration_seconds_bucket[5m])
-  )
-)
+praxis_http_request_duration_seconds{quantile="0.99",cluster="backend"}
 ```
 
-### Slowest Filters
-
-p95 filter execution time, ranked:
+The ten slowest filters at p95:
 
 ```promql
-topk(10,
-  histogram_quantile(0.95,
-    sum by (le, filter) (
-      rate(praxis_filter_duration_seconds_bucket[5m])
-    )
-  )
-)
+topk(10, praxis_filter_duration_seconds{quantile="0.95"})
 ```
 
-### Filter Duration by Phase
-
-Compare request vs response processing time for a
-specific filter:
+Request against response time for one filter:
 
 ```promql
-histogram_quantile(0.95,
-  sum by (le, phase) (
-    rate(
-      praxis_filter_duration_seconds_bucket{filter="router"}[5m]
-    )
-  )
-)
+praxis_filter_duration_seconds{quantile="0.95",filter="router"}
 ```
+
+The result has one series per `phase`.
 
 ## Access Logging
 
-Praxis uses the `access_log` filter for structured
-request/response logging. By default each record is
-emitted through the `tracing` subscriber, alongside
-process logs. A `sink` can instead write records
-straight to stdout or a dedicated file — see
-[Output Sinks](#output-sinks).
-
-### Enabling Access Logs
-
-Add the `access_log` filter to your filter chain:
+The [`access_log`](../filters/http/observability/access_log.md) filter writes
+one structured record per completed request. Its page lists every option
+(`fields`, `template`, `conditions`, `sink`). By default records go through
+the `tracing` subscriber with process logs.
 
 ```yaml
 filter_chains:
@@ -758,8 +799,7 @@ filter_chains:
       - filter: access_log
 ```
 
-Each completed request emits a structured log entry
-with these fields:
+The default fields:
 
 | Field | Description |
 | ---------------------- | --------------------------------- |
@@ -774,12 +814,15 @@ with these fields:
 | `request_body_bytes` | Request body size |
 | `response_body_bytes` | Response body size |
 
+`sample_rate` (in `(0.0, 1.0]`) cuts volume with a deterministic counter, not
+random selection: of the first N requests, exactly `floor(N × sample_rate)`
+are logged.
+
 ### gRPC Fields
 
-A gRPC call's outcome is not its HTTP status — that is
-`200` even for a failed call. It arrives in the response
-trailers instead, so these fields are opt-in via `fields:`
-and render `-` for non-gRPC responses:
+A failed gRPC call still has HTTP status `200`; the outcome is in the
+response trailers. These fields are opt-in through `fields:` and render `-`
+for non-gRPC responses:
 
 | Field | Description |
 | ------------------------- | ------------------------------------------- |
@@ -793,50 +836,21 @@ and render `-` for non-gRPC responses:
   fields: [method, path, status, grpc_status, grpc_status_name]
 ```
 
-Trailers exist only on an HTTP/2 upstream leg, so the
-cluster must set `http.version: h2` — see
+Trailers exist only on an HTTP/2 upstream leg, so the cluster must set
+`http.version: h2`; see
 [Upstream HTTP Version](load-balancing.md#upstream-http-version).
-`grpc_message` is logged in its wire form: decoding it
-would put control characters into a log line.
-
-### Sampling
-
-For high-traffic deployments, reduce log volume with
-`sample_rate`:
-
-```yaml
-filter_chains:
-  - name: observability
-    filters:
-      - filter: access_log
-        sample_rate: 0.1
-```
-
-`sample_rate` accepts values in `(0.0, 1.0]`. The
-value `0.1` logs 10% of requests. Sampling uses a
-deterministic counter (of the first N requests,
-exactly `floor(N × sample_rate)` are logged), not
-random selection.
+`grpc_message` stays in wire form, since decoding it would put control
+characters into a log line.
 
 ### Log Format
 
-Set `PRAXIS_LOG_FORMAT=json` for structured JSON
-output suitable for log aggregation pipelines:
-
-```console
-PRAXIS_LOG_FORMAT=json cargo run -p praxis-proxy
-```
-
-The default format is human-readable text. Both
-formats include the same structured fields.
+`PRAXIS_LOG_FORMAT=json` switches process and access logs from the default
+human-readable text to JSON. Both formats carry the same fields.
 
 ### Output Sinks
 
-By default access records flow through the `tracing`
-subscriber, so they share formatting, level filtering,
-and destination with process logs. A `sink` detaches
-them onto a dedicated writer that always emits NDJSON
-(one JSON object per line), bypassing the subscriber and
+A `sink` moves access records off the subscriber onto a dedicated writer that
+always emits NDJSON (one JSON object per line), skipping the subscriber and
 its INFO-level gate:
 
 ```yaml
@@ -846,70 +860,46 @@ its INFO-level gate:
     path: /var/log/praxis/access.log   # required for `file`
 ```
 
-Sinks are **best effort**. Each sink hands records to a
-background writer through a bounded queue (8192 records);
-once the queue is full — a slow or stalled disk, a burst
-faster than the writer drains — further records are
-dropped rather than blocking request handling, and a
-warning reports the running drop count. Use a sink for
-operational visibility, not as the system of record for
-audit-grade logging.
+Sinks are best effort. Each hands records to a background writer through
+a bounded queue (8192 records). When the queue is full (slow disk, or a burst
+faster than the writer drains), records are dropped rather than blocking
+requests, and a warning reports the running drop count. Use a sink for
+operational visibility, not as an audit-grade system of record.
 
-`{type: stdout}` writes to the same stdout as the
-process logs, so the two interleave unless you send
-process logs elsewhere with `runtime.logging.output`
-(`stderr` or `file`) — see
-[Process Logging Destination](#process-logging-destination).
-`{type: file}` opens the path in append mode (no
-rotation); secure its permissions and rotate it
-externally.
+`{type: stdout}` shares stdout with process logs, so the two interleave
+unless `runtime.logging.output` sends process logs elsewhere (see
+[Process Logging Destination](#process-logging-destination)).
+`{type: file}` opens the path in append mode with no rotation; secure its
+permissions and rotate it externally.
 
-Warnings raised while the config is loaded and
-validated (active `insecure_options`, degraded upstream
-TLS, likely filter config typos) are emitted before the
-configured subscriber exists, so they go to stderr in
-this format. `--validate` and `--dump` stop there. On
-the serving path the active `insecure_options` are
-warned about again once logging is initialized, so
-`runtime.logging.output` records them as well.
+Warnings raised while the config loads (active `insecure_options`, degraded
+upstream TLS, likely filter config typos) come before the configured
+subscriber exists, so they go to stderr in the `PRAXIS_LOG_FORMAT` format;
+`--validate` and `--dump` stop there. When serving, active `insecure_options`
+are warned about again after logging starts, so `runtime.logging.output`
+records them too.
 
 ### Log Level Overrides
 
-Control per-module log verbosity via
-`runtime.log_overrides` in your config:
+`runtime.log_overrides` sets per-module levels (see
+[Logging](configuration.md#logging) for the YAML). The base level comes from
+`RUST_LOG` (default `info`). Overrides are additive: they set levels for
+specific modules without changing the base. Valid levels: `error`, `warn`,
+`info`, `debug`, `trace`.
 
-```yaml
-runtime:
-  log_overrides:
-    praxis_filter::pipeline: trace
-    praxis_protocol: debug
-```
-
-The base log level comes from the `RUST_LOG`
-environment variable (defaults to `info`). Overrides
-are additive - they set the level for specific
-modules without changing the base level. Valid
-levels: `error`, `warn`, `info`, `debug`, `trace`.
-
-Each filter hook runs in its own `filter` span
-(`filter:<name>:<phase>` in OpenTelemetry). These spans
-are at `debug` level, so the default `info` level does
-not create them and adds no per-filter tracing cost. To
-export them, raise the pipeline module:
+Each filter hook runs in its own `filter` span (`filter:<name>:<phase>` in
+OpenTelemetry) at `debug` level, so at the default `info` the spans are not
+created and cost nothing. To export them, set
 `praxis_filter::pipeline: debug`.
 
 ### Process Logging Destination
 
-`runtime.logging` controls where Praxis writes process
-logs (the `tracing` subscriber backing access logs and
-startup messages). It is separate from
-`runtime.log_overrides`, which only adjusts per-module
-filter levels.
+`runtime.logging` sets where process logs go (the `tracing` subscriber behind
+access logs and startup messages). `runtime.log_overrides` only adjusts
+levels.
 
 ```yaml
 runtime:
-  log_overrides:
-    praxis_filter::pipeline: debug
   logging:
     output: stdout        # stdout (default) | stderr | file
     file_path: /var/log/praxis/proxy.log
@@ -917,74 +907,14 @@ runtime:
     buffer_size: 8192     # buffered lines; default 128000
 ```
 
-Defaults keep today's behavior: non-blocking stdout,
-text or JSON via `PRAXIS_LOG_FORMAT`, lossy overflow
-when the buffer is full.
+The defaults are non-blocking stdout, text or JSON per `PRAXIS_LOG_FORMAT`,
+and lossy overflow when the buffer is full. `buffer_size` sizes the
+non-blocking queue, so it is rejected when `non_blocking` is `false`.
 
-`buffer_size` sizes the non-blocking queue, so it is
-rejected when `non_blocking` is `false`.
+Praxis does not rotate log files: with `output: file` the log grows at
+`file_path`, and rotation and retention belong to the platform (journald,
+`logrotate`, or a container log driver). Logging to `stdout` or `stderr` and
+letting the platform capture and rotate is simplest.
 
-Praxis does not rotate log files. With `output: file`
-the log grows in place at `file_path`; rotation and
-retention are the platform's responsibility (journald,
-`logrotate`, or a container log driver). The simplest
-setup is to log to `stdout`/`stderr` and let the
-platform capture and rotate.
-
-Changing `runtime.logging` requires a process restart;
-reload validates the block but does not re-init the
-subscriber.
-
-## Full Example
-
-A complete config enabling all observability
-features:
-
-```yaml
-admin:
-  address: "127.0.0.1:9901"
-  metrics_address: "127.0.0.1:9902"
-  verbose: true
-
-metrics:
-  filter_duration: true
-
-listeners:
-  - name: web
-    address: "0.0.0.0:8080"
-    filter_chains:
-      - observability
-      - routing
-
-filter_chains:
-  - name: observability
-    filters:
-      - filter: request_id
-      - filter: access_log
-
-  - name: routing
-    filters:
-      - filter: router
-        routes:
-          - path_prefix: "/"
-            cluster: backend
-      - filter: load_balancer
-        clusters:
-          - name: backend
-            endpoints:
-              - "10.0.0.1:8080"
-            health_check:
-              type: http
-              interval_ms: 5000
-              path: /healthz
-```
-
-This enables:
-
-- Prometheus scraping on `127.0.0.1:9902/metrics`
-- Liveness and readiness probes with verbose cluster
-  detail
-- Per-filter hook duration histograms
-- Structured access logs with request correlation
-  IDs
-- Active health checks on the backend cluster
+Changing `runtime.logging` needs a restart; a reload validates the block but
+does not re-initialize the subscriber.

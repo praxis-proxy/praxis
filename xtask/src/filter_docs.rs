@@ -553,7 +553,10 @@ fn filter_name_from_register_call(expr: &syn::Expr) -> Option<String> {
         return None;
     };
     let function_name = func.path.segments.last()?.ident.to_string();
-    if !function_name.starts_with("register_http") && !function_name.starts_with("register_tcp") {
+    if !function_name.starts_with("register_http")
+        && !function_name.starts_with("register_tcp")
+        && function_name != "register_dual_security"
+    {
         return None;
     }
     call.args.iter().nth(1).and_then(extract_str_literal)
@@ -1431,16 +1434,20 @@ fn has_from_config_method(imp: &syn::ItemImpl) -> bool {
 
 /// Extract the config type name from `let cfg: T = parse_filter_config(...)`.
 fn extract_config_type_name(imp: &syn::ItemImpl) -> Option<String> {
-    let method = imp.items.iter().find_map(|item| {
-        if let syn::ImplItem::Fn(m) = item
-            && m.sig.ident == "from_config"
-        {
-            return Some(m);
-        }
-        None
-    })?;
-
-    for stmt in &method.block.stmts {
+    // Filters that defer runtime resources parse the same schema in their mode-aware factory.
+    let statements = imp
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::ImplItem::Fn(method)
+                if method.sig.ident == "from_config" || method.sig.ident == "from_config_with_mode" =>
+            {
+                Some(&method.block.stmts)
+            },
+            _ => None,
+        })
+        .flatten();
+    for stmt in statements {
         if let syn::Stmt::Local(local) = stmt {
             let Some(init) = local.init.as_ref() else {
                 continue;
@@ -1625,7 +1632,7 @@ fn render_type_path(tp: &syn::TypePath, enums: &BTreeMap<String, EnumInfo>) -> S
     let ident = last.ident.to_string();
 
     match ident.as_str() {
-        "Vec" => render_vec_type(last, enums),
+        "Vec" | "BTreeSet" => render_vec_type(last, enums),
         "Option" => render_inner_or(last, enums, "any"),
         "Arc" => render_arc_type(last, enums),
         "BTreeMap" | "HashMap" => render_map_type(last, enums),

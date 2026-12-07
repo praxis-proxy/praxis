@@ -58,20 +58,20 @@ hyper-util = { version = "0.1.21", default-features = false }
 loom = "0.7.3"
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
-nix = { version = "0.31.4", default-features = false, features = ["process", "resource", "signal", "user"] }
-notify = "8.2.2"
+nix = { version = "0.32.0", default-features = false, features = ["process", "resource", "signal", "user"] }
+notify = "9.0.0"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "http-proto", "reqwest-client", "tls-provider-agnostic", "tls-roots", "trace"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 # Temporary fork: https://github.com/praxis-proxy/pingora
-pingora-core = { version = "0.11.4", package = "quixotic-plecostomus-core", features = ["rustls"] }
+pingora-core = { version = "0.11.4", package = "quixotic-plecostomus-core", features = ["rustls", "connection_filter"] }
 pingora-http = { version = "0.11.4", package = "quixotic-plecostomus-http" }
 pingora-proxy = { version = "0.11.4", package = "quixotic-plecostomus-proxy", features = ["rustls"] }
 percent-encoding = "2.3.2"
 rand = "0.10.4"
 plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "line_series"] }
-ppe = { version = "0.7.0", package = "praxis-policy", default-features = false }
+ppe = { version = "0.8.0", package = "praxis-policy", default-features = false }
 parking_lot = "0.12.5"
 portable-atomic = "1.15.0"
 proptest = "1.12.0"
@@ -108,13 +108,16 @@ praxis-proxy-benchmarks = "0.2.2"
 # Backend-neutral: no member may select a jsonwebtoken crypto backend, which
 # would unify into Policy's copy and pull aws-lc-rs or RustCrypto into a FIPS
 # graph. Policy selects the backend; tests only install a rival provider.
-jsonwebtoken = { version = "11.1.0", default-features = false }
+jsonwebtoken = { version = "12.0.0", default-features = false }
 # System OpenSSL bindings, the same crate the rustls provider below uses; never
 # with the `vendored` feature, the platform library is the validated module.
 openssl = "0.10.82"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 smallvec = "1.16.6"
+# Bind-before-connect for test sockets (praxis-test-utils). Already in the
+# lock through Pingora, tokio and redis.
+socket2 = "0.6.5"
 serde_json = "1.0.154"
 subtle = "2.6.1"
 rcgen = "0.14.10"
@@ -147,8 +150,11 @@ tempfile = "3.27.0"
 # same way.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12"] }
 tokio-tungstenite = "0.30.0"
+tungstenite = { version = "0.30.0", default-features = false }
 thiserror = "2.0.21"
 tikv-jemallocator = "0.7.0"
+tikv-jemalloc-ctl = "0.7.0"
+tikv-jemalloc-sys = "0.7.0"
 tonic = "0.14.9"
 tonic-prost = "0.14.9"
 # Pingora 0.11 creates zero-capacity BufStreams, which Tokio 1.54 rejects.

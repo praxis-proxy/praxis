@@ -43,11 +43,17 @@
 
 mod actions;
 mod any_filter;
+#[cfg(feature = "bandwidth")]
+mod bandwidth;
+#[cfg(not(feature = "bandwidth"))]
+mod bandwidth_absent;
 mod binding;
 pub mod body;
 pub mod builtins;
 #[cfg(feature = "policy-engine")]
 mod client_address;
+#[cfg(feature = "chain-binding")]
+mod cluster_ref;
 mod condition;
 mod context;
 #[cfg(feature = "chain-binding")]
@@ -65,8 +71,12 @@ mod grpc_response;
 pub mod json_ops;
 pub mod json_size;
 pub(crate) mod load_balancing;
+#[cfg(feature = "managed-websocket")]
+pub mod managed_websocket;
 mod metadata;
 mod metrics;
+#[cfg(feature = "chain-binding")]
+mod outbound_http;
 pub(crate) mod path_match;
 mod pipeline;
 mod registration;
@@ -96,14 +106,13 @@ pub(crate) mod test_support {
     /// A loopback address that refuses every connection for as long as the
     /// returned socket lives.
     ///
-    /// The socket is bound but never listens, so a connect attempt is refused
-    /// while the port stays taken. Binding a listener and dropping it would
-    /// hand the port back to the kernel, and a backend spawned by another test
-    /// in this binary could pick it up before the refusal is observed.
+    /// Hold the client end of an established loopback connection. Its local
+    /// port stays reserved and refuses incoming connections on Linux and macOS.
     #[expect(clippy::unwrap_used, reason = "test helper")]
-    pub(crate) fn refusing_addr() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    pub(crate) fn refusing_addr() -> (std::net::TcpStream, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
         let addr = socket.local_addr().unwrap();
         (socket, addr)
     }
@@ -116,12 +125,27 @@ pub use actions::{
     TerminalResponse,
 };
 pub use any_filter::AnyFilter;
+#[cfg(feature = "bandwidth")]
+pub use bandwidth::{
+    ConnectionAlive, DownloadLimited, DownstreamConnectionId, PaceReservation, TcpBandwidthPacer, cancel_bandwidth,
+    cancel_download_pace, cancel_upload_pace, commit_download_pace, commit_upload_pace, connection_close_reason,
+    download_grants_pending, download_pace_delay, limits_download, reserve_generated_download, settle_bandwidth,
+    settle_download_write, upload_pace_delay,
+};
+#[cfg(not(feature = "bandwidth"))]
+pub use bandwidth_absent::{
+    ConnectionAlive, cancel_bandwidth, cancel_download_pace, cancel_upload_pace, commit_download_pace,
+    commit_upload_pace, connection_close_reason, download_pace_delay, reserve_generated_download, settle_bandwidth,
+    settle_download_write, upload_pace_delay,
+};
 pub use binding::ChainBindingContext;
 #[cfg(feature = "chain-binding")]
 pub use binding::ChainBindingHttpFactory;
 pub use body::{BodyAccess, BodyBuffer, BodyBufferOverflow, BodyCapabilities, BodyMode, BodyRequirement};
 #[cfg(feature = "basic-auth-filter")]
 pub use builtins::BasicAuthFilter;
+#[cfg(feature = "bandwidth")]
+pub use builtins::{BandwidthLimitFilter, BandwidthMode};
 pub use builtins::{
     CircuitBreakerFilter, ContainsValue, CredentialInjectionFilter, DisallowedOriginMode, EndpointReselector,
     EndpointSelectorFilter, GuardrailsAction, GuardrailsFilter, LoadBalancerFilter, PiiKind, RateLimitMode,
@@ -132,8 +156,8 @@ pub use builtins::{
 };
 #[cfg(feature = "policy-engine")]
 pub use builtins::{
-    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, fips_crypto_blocker,
-    register_policy_plugin_factory,
+    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, PolicySecretProviderFactoryFn,
+    fips_crypto_blocker, register_policy_plugin_factory, register_secret_provider_factory,
 };
 /// Why a `policy` filter registered by another factory cannot run under
 /// `PRAXIS_REQUIRE_FIPS`: this build has no Policy capability evidence for it.
@@ -145,6 +169,14 @@ pub use builtins::{
 pub fn fips_crypto_blocker() -> Option<String> {
     Some("this build has no Policy crypto capability evidence for a `policy` filter".to_owned())
 }
+#[cfg(feature = "bandwidth")]
+pub(crate) use bandwidth::HeldOutput;
+#[cfg(feature = "bandwidth")]
+pub use bandwidth::{take_download as take_download_pace, take_upload as take_upload_pace};
+#[cfg(all(not(feature = "bandwidth"), feature = "iterative-request-router"))]
+pub(crate) use bandwidth_absent::HeldOutput;
+#[cfg(feature = "chain-binding")]
+pub use cluster_ref::ClusterRef;
 pub use condition::{should_execute, should_execute_response, should_execute_response_ref};
 pub use context::{
     HttpFilterContext, PendingHeaderResult, Request, Response, StreamTermination, StreamTerminationCause,
@@ -156,7 +188,7 @@ pub use error_response::{
     ErrorResponseContext, ErrorResponseFormatter, ErrorResponseFormatterHandle, FormattedErrorResponse,
 };
 pub use extensions::{
-    AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, RequestExtensions,
+    AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId, RequestExtensions,
     ResponseTrailersPending, UpstreamForwardedEndpoint,
 };
 pub use factory::{
@@ -165,9 +197,11 @@ pub use factory::{
 };
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
 pub use filtered_subrequest::{
-    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedUpstream,
-    StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedResponseMode,
+    StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
 };
+#[cfg(feature = "chain-binding")]
+pub use filtered_subrequest::{DialedEndpoint, StagedCluster};
 pub use grpc_response::GrpcErrorMapping;
 pub use load_balancing::slow_start::{SlowStartGeneration, SlowStartRegistry};
 pub use metadata::{FilterMetadata, MetadataLimit, MetadataRejected};
@@ -185,6 +219,8 @@ pub use praxis_core::{
 pub use praxis_tls::TlsPeerIdentity;
 pub use registry::{FilterRegistry, SecurityClass};
 pub use results::{FilterResultSet, matches_filter_result};
+#[cfg(feature = "bandwidth")]
+pub use tcp_filter::TcpConnectState;
 pub use tcp_filter::{TcpFilter, TcpFilterContext, TcpLbSelection};
 pub use trace_context::TraceContext;
 
@@ -236,6 +272,8 @@ pub(crate) mod test_utils {
             branch_iterations: std::collections::HashMap::new(),
             grpc_completion: None,
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,
@@ -265,6 +303,7 @@ pub(crate) mod test_utils {
             request_body_mode: crate::body::BodyMode::Stream,
             request_start: std::time::Instant::now(),
             response_body_bytes: 0,
+            response_delivery_complete: Some(false),
             response_body_mode: crate::body::BodyMode::Stream,
             response_header: None,
             response_headers_modified: false,
@@ -308,9 +347,27 @@ pub(crate) mod test_utils {
         })
     }
 
+    /// Parse the complete activity sample, rejecting numeric-prefix matches.
+    #[cfg(test)]
+    pub(crate) fn filter_activity_sample(handle: &metrics_exporter_prometheus::PrometheusHandle, filter: &str) -> f64 {
+        let prefix = format!("praxis_filter_active{{filter=\"{filter}\"}} ");
+        handle
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .expect("the hook must register its activity gauge")
+            .parse()
+            .expect("activity gauge values must be numeric")
+    }
+
     /// Renders the current Prometheus metrics output as a string.
     #[cfg(test)]
     pub(crate) fn render_metrics() -> String {
         install_metrics_recorder().render()
     }
 }
+
+#[cfg(feature = "chain-binding")]
+pub use filtered_subrequest::TransportFailure as CalloutTransportFailure;
+#[cfg(feature = "chain-binding")]
+pub use outbound_http::{OutboundHttpClient, OutboundHttpOutcome, OutboundHttpRequirements};
