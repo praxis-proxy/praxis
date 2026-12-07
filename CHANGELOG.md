@@ -192,9 +192,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `failure_mode: closed` (the default) instead of being passed through;
   `failure_mode: open` passes it through unfiltered. This covers every prompt
   or resource of that method, including ones no route names. The multi-entry
-  limit lifts once PPE inspects every entry. A binary (`blob`) entry on a route
-  with a `result.content` rule is denied, because binary data cannot be
-  inspected.
+  limit lifts once PPE inspects every entry. A binary (`blob`) entry is denied
+  when a `result.content` rule needs or produces text for it, because binary
+  data cannot be inspected.
 
 - Experimental `runtime.overload_actions` (requires
   `runtime.overload_gauges` and the `overload-actions` Cargo feature)

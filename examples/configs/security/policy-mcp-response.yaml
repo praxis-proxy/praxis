@@ -17,8 +17,9 @@
 # is not a single text block. `closed` (the default) fails the response, so
 # the client receives an error instead of its body; `open` passes it through
 # unfiltered. This covers every prompt or resource of that method, including
-# ones no route names. A binary (`blob`) entry on a route that redacts
-# `result.content` is denied, because binary data cannot be inspected.
+# ones no route names. A binary (`blob`) entry is denied when a
+# `result.content` rule needs or produces text for it, because binary data
+# cannot be inspected.
 #
 # Point `config_path` at an operator-supplied policy. The integration fixture
 # at `tests/integration/fixtures/mcp-response-policy.yaml` provides a local
