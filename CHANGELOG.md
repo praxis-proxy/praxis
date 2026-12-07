@@ -619,8 +619,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `HTTP_PROXY` clients send for `http://` URLs) run the same pipeline and
   pass the same destination rules, with private and reserved
   destinations, literal or resolved, refused unless
-  `insecure_options.allow_private_upstreams` is set. The filters see such
-  a request with the canonical `Host` its target names, whatever `Host`
+  `insecure_options.allow_private_upstreams` is set or the target is an IP
+  literal the destination rules list on that port; a name that resolves to
+  a listed address does not get this exception. The filters see such a
+  request with the canonical `Host` its target names, whatever `Host`
   the client sent or omitted (RFC 9112 Section 3.2.2), and an origin
   receives that `Host`: an HTTP/1.0 request without `Host` still meets a
   `Host` condition or `policy` rule, and a padded, empty, or default port
@@ -648,6 +650,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   failure.
   Example configs: `security/forward-proxy.yaml` (destination allowlist)
   and `security/forward-proxy-ip-acl.yaml` (client ACL).
+- Forward-proxy `allow_destinations` entries can list an IP address with a
+  port (`host: 127.0.0.1`, `port: 11434`), matching only that address on
+  that port, so a forward proxy can reach one service on its own host, such
+  as a local Ollama server. A listed address skips the runtime
+  private-address guard; a loopback, link-local, or cloud-metadata entry
+  needs `insecure_options.allow_private_endpoints` instead, the config-time
+  flag cluster endpoints use, so `allow_private_upstreams` can stay off for
+  the destinations clients choose. A library caller that loads the
+  listener itself passes the flag with
+  `HttpHandlerOptions::with_allow_private_endpoints`; the default options
+  refuse such an entry. An IP entry without a port, or in a NAT64 prefix
+  (`64:ff9b::/96`, `64:ff9b:1::/48`), is rejected.
+  Example config: `security/forward-proxy-local-service.yaml`.
 - `praxis_filter::ClusterNotContacted`, a request extension an HTTP
   adapter publishes for a request that will not reach the cluster a
   router selects for it, such as a forward-proxy CONNECT;
@@ -655,7 +670,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `praxis_protocol::http::load_http_handler_with_options` and
   `HttpHandlerOptions`, for library callers that load HTTP listeners
   themselves and need settings from outside the listener, such as
-  `insecure_options.allow_private_upstreams` for a forward-proxy
+  `insecure_options.allow_private_upstreams` and
+  `insecure_options.allow_private_endpoints` for a forward-proxy
   listener. `load_http_handler` keeps its signature and uses the
   defaults.
 
