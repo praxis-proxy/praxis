@@ -19,6 +19,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- The `policy` filter registers Policy's Vault secret provider, so a
+  `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
+  `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
+  and its private-address rules.
+
+- The `policy` filter registers Policy's `file` secret provider (#1409). It
+  requires `base_dir`: a reference is opened beneath that directory in one
+  step, so a symlink leaving it is refused even when swapped in mid-read. A
+  `file` provider without `base_dir` fails to load; `base_dir: /` allows any
+  path explicitly. A host factory registered as `file` is exempt. This
+  needs `praxis-policy` 0.8.0, which Praxis now uses.
+
+- Embedders can add `secrets:` provider kinds to the `policy` filter with
+  `register_secret_provider_factory` (#1409). A host kind replaces a bundled
+  one of the same name, and registrations persist across config reloads.
+  A registered host kind blocks FIPS mode, as host plugin factories do.
+
 - HTTP filters can read the downstream connection's client port and local
   address from `HttpFilterContext::client_socket_addr` and
   `local_socket_addr`, including in outbound chains and on `CONNECT`.
@@ -161,6 +178,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `local_socket_addr`; custom constructors must initialize them, to `None`
   when the connection's addresses are unknown.
 
+- **Breaking:** with PPE 0.8.0, a `policy` filter config fails to load
+  when an assertion targets `Authorization`, `Proxy-Authorization`, `Cookie`
+  or `Set-Cookie` without `allow_credential_target: true` on that assertion,
+  or when a JWT issuer has an empty HMAC secret (#1409). Add the field to
+  assertions that set credentials on purpose, and give each HMAC issuer a
+  non-empty secret.
+
 - Existing configurations with method/path conditions on request-body filters
   now stream nonmatching requests when no other filter requires buffering.
   Matching requests keep complete-body inspection. Custom adapters must use
@@ -185,6 +209,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Update the policy engine from PPE 0.6.0 to 0.7.0, including Limitador
   0.14.1. This removes `heapless` and its nine temporary RustSec advisory
   exceptions from the audit and deny configurations.
+
+- Update the policy engine from PPE 0.7.0 to 0.8.0 (#1409). With
+  `policy-builtins`, a policy can authenticate opaque tokens through OAuth
+  introspection or a Kubernetes TokenReview, discover JWT keys through OIDC
+  Discovery, check token revocation under `revocation:`, authorize through a
+  Kubernetes SubjectAccessReview, fetch facts with `metadata/http`, and
+  verify usernames and passwords with `identity/basic`. Its failure limit
+  counts per user and `http.client_address`, and its denial carries a Basic
+  challenge. A plugin declaring `ratelimit.llm_input`, which the filter does
+  not dispatch, is refused at load; see
+  `docs/filters/http/security/policy.md`.
 
 - The `policy` filter admits at the request head: it runs
   `ratelimit.pre_identity` and the baseline identity check before any filter
