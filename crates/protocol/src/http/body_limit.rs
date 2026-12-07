@@ -69,6 +69,7 @@ pub(in crate::http) fn body_limit_rejection(
         http::HeaderValue::from_static("no-transform"),
     );
     let mut rejection = Rejection::status(413).with_body(body);
+    rejection.finalized_error_envelope = true;
     rejection.header_map = Some(Box::new(headers));
     rejection
 }
@@ -224,6 +225,11 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(body)?;
 
         assert_eq!(rejection.status, 413);
+        assert!(
+            rejection.finalized_error_envelope,
+            "deliver the formatted body unchanged"
+        );
+        assert!(!rejection.preserve_keepalive, "the oversized upload may be unread");
         assert_eq!(json.get("status").and_then(serde_json::Value::as_u64), Some(413));
         assert_eq!(
             json.get("detail").and_then(serde_json::Value::as_str),

@@ -266,6 +266,35 @@ fn body_limit_rejection_defaults_to_problem_details() {
 }
 
 #[test]
+fn chunked_body_limit_rejection_bypasses_compression() {
+    let backend = start_backend_with_shutdown("ok");
+    let proxy_port = free_port();
+    let yaml = simple_proxy_yaml(proxy_port, backend.port()).replacen(
+        "      - filter: router",
+        "      - filter: compression\n        min_size_bytes: 1\n      - filter: router",
+        1,
+    );
+    let config = Config::from_yaml(&format!("body_limits:\n  max_request_bytes: 1024\n{yaml}")).unwrap();
+    let proxy = start_proxy(&config);
+    let request =
+        oversized_chunked_upload().replacen("Connection: close", "Accept-Encoding: gzip\r\nConnection: close", 1);
+    let raw = http_send(proxy.addr(), &request);
+
+    assert_default_body_limit_response(&raw);
+    assert_eq!(parse_header(&raw, "cache-control").as_deref(), Some("no-transform"));
+    assert!(
+        parse_header(&raw, "content-encoding").is_none(),
+        "the 413 must not be compressed"
+    );
+    let body_length = parse_body(&raw).len().to_string();
+    assert_eq!(
+        parse_header(&raw, "content-length").as_deref(),
+        Some(body_length.as_str()),
+        "the length must describe the unchanged body"
+    );
+}
+
+#[test]
 fn error_response_bypasses_compression_module() {
     let dead_port = free_port();
     let proxy_port = free_port();

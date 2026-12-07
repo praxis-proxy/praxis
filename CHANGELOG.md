@@ -215,6 +215,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   envelope must read `detail` instead of `error`. Plain HTTP body-limit
   responses bypass proxy compression and include `Cache-Control: no-transform`.
 
+- **Breaking:** Custom filters that construct `Rejection` with a struct literal
+  must initialize `finalized_error_envelope` to `false` for ordinary rejections.
+  `Rejection::status()` supplies that default.
+
 - **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
   `local_socket_addr`; custom constructors must initialize them, to `None`
   when the connection's addresses are unknown.

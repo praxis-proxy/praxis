@@ -186,13 +186,10 @@ pub(crate) async fn send_rejection(session: &mut Session, rejection: Rejection) 
     if let Some(body) = &rejection.body {
         let _insert = header.insert_header("content-length", body.len().to_string());
     }
-    // The raw error writer closes the connection. Keep reusable responses on
-    // the normal path, but preserve finalized, non-reusable error envelopes.
+    // The raw error writer closes the connection, so keep reusable responses
+    // on the normal path even when the envelope is finalized.
     if !rejection.preserve_keepalive
-        && header
-            .headers
-            .get(http::header::CACHE_CONTROL)
-            .is_some_and(|value| value == "no-transform")
+        && rejection.finalized_error_envelope
         && let Some(body) = rejection.body
     {
         return send_error_response(session, header, body).await;
@@ -348,6 +345,48 @@ mod tests {
                 body,
                 if method == "HEAD" { "" } else { "too big" },
                 "only HEAD must suppress rejection payload bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_error_flag_selects_writer_independently_of_cache_control() {
+        use pingora_core::modules::http::{HttpModules, compression::ResponseCompressionBuilder};
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut modules = HttpModules::new();
+        modules.add_module(ResponseCompressionBuilder::enable(6));
+        for (cache_control, finalized, encoding) in [(Some("no-transform"), false, Some("gzip")), (None, true, None)] {
+            let mut rejection = Rejection::status(403)
+                .with_body("This rejection has a compressible response body.")
+                .with_header("content-type", "text/plain");
+            rejection.finalized_error_envelope = finalized;
+            if let Some(cache_control) = cache_control {
+                rejection = rejection.with_header("cache-control", cache_control);
+            }
+
+            let (mut client, server) = tokio::io::duplex(1024);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
+                .await
+                .unwrap();
+            let mut session = Session::new_h1_with_modules(Box::new(server), &modules);
+            assert!(session.read_request().await.unwrap(), "the request must parse");
+            let mut request_header = session.req_header().clone();
+            session
+                .downstream_modules_ctx
+                .request_header_filter(&mut request_header)
+                .await
+                .unwrap();
+            send_rejection(&mut session, rejection).await;
+
+            let headers = &session.response_written().unwrap().headers;
+            let actual = headers
+                .get(http::header::CONTENT_ENCODING)
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(
+                actual, encoding,
+                "only an explicitly finalized rejection bypasses compression"
             );
         }
     }
@@ -535,6 +574,7 @@ mod tests {
     fn invalid_rejection_status_falls_back_to_500() {
         let rejection = Rejection {
             body: None,
+            finalized_error_envelope: false,
             headers: Vec::new(),
             header_map: None,
             preserve_keepalive: false,

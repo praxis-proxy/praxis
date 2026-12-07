@@ -307,6 +307,12 @@ pub struct Rejection {
     /// Response body.
     pub body: Option<Bytes>,
 
+    /// Opt a finalized error into Pingora's direct writer, bypassing response modules.
+    ///
+    /// Pingora uses the direct writer only when a body is present and
+    /// `preserve_keepalive` is `false`. Other backends ignore this flag.
+    pub finalized_error_envelope: bool,
+
     /// Response headers.
     pub headers: Vec<(String, String)>,
 
@@ -344,6 +350,7 @@ impl Rejection {
             headers: Vec::new(),
             header_map: None,
             body: None,
+            finalized_error_envelope: false,
             preserve_keepalive: false,
         }
     }
@@ -459,6 +466,7 @@ mod tests {
             "byte-preserving headers should default to empty"
         );
         assert!(r.body.is_none(), "body should default to None");
+        assert!(!r.finalized_error_envelope, "direct delivery should be opt-in");
         assert!(!r.preserve_keepalive, "rejections should close by default");
     }
 
