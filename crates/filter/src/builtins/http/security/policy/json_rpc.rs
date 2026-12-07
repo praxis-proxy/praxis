@@ -329,13 +329,14 @@ fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlat
     if entries.len() > 1 || !entries.iter().all(is_inspectable_resource_entry) {
         return Vec::new();
     }
-    // A valid read with no entries still yields a part, carrying no content,
-    // so it is not mistaken for an uninspectable response and failed closed.
+    // A valid read with no entries still yields a part, with empty text, so it
+    // is not mistaken for an uninspectable response and failed closed.
     if entries.is_empty() {
         return vec![ContentPart::Resource {
             content: Resource {
                 resource_request_id: correlation_id.to_owned(),
                 uri: entity_name.to_owned(),
+                content: Some(String::new()),
                 resource_type: ResourceType::Uri,
                 ..Resource::default()
             },
@@ -348,12 +349,30 @@ fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlat
                 resource_request_id: correlation_id.to_owned(),
                 uri: string_field(entry, "uri").unwrap_or(entity_name).to_owned(),
                 mime_type: string_field(entry, "mimeType").map(str::to_owned),
-                content: string_field(entry, "text").map(str::to_owned),
+                // A `blob` entry has no text: project empty text so `str` rules accept it.
+                content: Some(string_field(entry, "text").unwrap_or_default().to_owned()),
                 resource_type: ResourceType::Uri,
                 ..Resource::default()
             },
         })
         .collect()
+}
+
+/// Why a response yielded no content parts, for the fail-closed error.
+pub(super) fn uninspectable_reason(method: &str, envelope: &ParsedEnvelope) -> &'static str {
+    let Some(result) = envelope.field("result") else {
+        return "no result";
+    };
+    let (items, many) = match method {
+        "resources/read" => (result.get("contents"), "more than one `contents` entry"),
+        "prompts/get" => (result.get("messages"), "more than one message"),
+        _ => return "no recognized result",
+    };
+    match items.and_then(serde_json::Value::as_array) {
+        None => "no `contents` or `messages` list",
+        Some(items) if items.len() > 1 => many,
+        Some(_) => "an entry, message or description it cannot inspect",
+    }
 }
 
 /// Whether a `resources/read` entry has a shape policy can inspect: an object
@@ -396,7 +415,7 @@ fn build_prompt_result(result: &serde_json::Value, entity_name: &str, correlatio
             prompt_name: entity_name.to_owned(),
             description: string_field(result, "description").map(str::to_owned),
             messages: messages.iter().map(prompt_message).collect(),
-            content: messages.first().and_then(message_text).map(str::to_owned),
+            content: Some(messages.first().and_then(message_text).unwrap_or_default().to_owned()),
             is_error: false,
             error_message: None,
         },
@@ -515,30 +534,42 @@ fn rewrite_resource_result(
         })
         .collect();
     let entries = result_obj.get_mut("contents")?.as_array_mut()?;
+    // An empty read carries no data, so there is nothing to rewrite or leak.
+    if entries.is_empty() {
+        return (resources.len() <= 1).then_some(());
+    }
     if resources.len() != entries.len() {
         return None;
     }
     for (entry, resource) in entries.iter_mut().zip(resources) {
-        // Non-object entries (e.g. null) carry no text to leak and produced
-        // an empty Resource part, so skipping them is safe.  Aborting via `?`
-        // would discard rewrites already applied to earlier entries.
-        let Some(entry) = entry.as_object_mut() else {
-            continue;
-        };
-        let uri = entry.get("uri").and_then(serde_json::Value::as_str);
-        if uri.is_some_and(|uri| uri != resource.uri) {
-            return None;
+        // The builder refuses non-object entries before policy runs; skipping
+        // one here keeps rewrites already applied to earlier entries.
+        if let Some(entry) = entry.as_object_mut() {
+            rewrite_resource_entry(entry, resource)?;
         }
-        // Policy removing the MIME type removes the field, never keeps the original.
-        match &resource.mime_type {
-            Some(mime_type) => entry.insert("mimeType".to_owned(), mime_type.clone().into()),
-            None => entry.remove("mimeType"),
-        };
-        // Policy removing the text sends empty text, never the original.
-        if resource.content.is_some() || entry.contains_key("text") {
-            let text = resource.content.clone().unwrap_or_default();
-            entry.insert("text".to_owned(), text.into());
-        }
+    }
+    Some(())
+}
+
+/// Write one vetted `Resource` back into its `resources/read` entry.
+fn rewrite_resource_entry(entry: &mut serde_json::Map<String, serde_json::Value>, resource: &Resource) -> Option<()> {
+    let uri = entry.get("uri").and_then(serde_json::Value::as_str);
+    if uri.is_some_and(|uri| uri != resource.uri) {
+        return None;
+    }
+    // Policy removing the MIME type removes the field, never keeps the original.
+    match &resource.mime_type {
+        Some(mime_type) => entry.insert("mimeType".to_owned(), mime_type.clone().into()),
+        None => entry.remove("mimeType"),
+    };
+    // Policy removing the text sends empty text, never the original. A `blob`
+    // entry cannot carry vetted text, so policy text for it fails closed rather
+    // than sending the binary data unchanged.
+    let text = resource.content.clone().unwrap_or_default();
+    if entry.contains_key("text") {
+        entry.insert("text".to_owned(), text.into());
+    } else if !text.is_empty() {
+        return None;
     }
     Some(())
 }

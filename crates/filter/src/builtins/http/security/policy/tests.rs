@@ -3339,8 +3339,6 @@ fn reserialize_response_collapses_to_single_vetted_block() {
     );
 }
 
-// -- resources/read and prompts/get: build and write back ----------------------
-
 /// The `Resource` parts of a message, in order.
 fn resource_parts(parts: &[ppe::praxis_policy_core::cmf::ContentPart]) -> Vec<&ppe::praxis_policy_core::cmf::Resource> {
     parts
@@ -3385,7 +3383,11 @@ fn build_resource_result_keeps_a_single_blob_entry_as_one_part() {
     );
     assert_eq!(resources[0].uri, "hr://b");
     assert_eq!(resources[0].mime_type.as_deref(), Some("image/png"));
-    assert_eq!(resources[0].content, None, "a blob entry carries no text");
+    assert_eq!(
+        resources[0].content.as_deref(),
+        Some(""),
+        "a blob entry projects empty text"
+    );
 }
 
 #[test]
@@ -3396,7 +3398,11 @@ fn build_resource_result_keeps_an_empty_read_inspectable() {
     let parts = build_response_content_for_method("resources/read", "hr://a", "corr-1", &ParsedEnvelope::parse(&empty));
     let resources = resource_parts(&parts);
     assert_eq!(resources.len(), 1, "an empty read still yields a part; got {parts:?}");
-    assert_eq!(resources[0].content, None);
+    assert_eq!(
+        resources[0].content.as_deref(),
+        Some(""),
+        "an empty read projects empty text"
+    );
 
     let shapeless = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":{"contents":"oops"}}"#);
     assert!(
@@ -9971,6 +9977,110 @@ async fn prompt_and_resource_errors_and_empty_results_still_reach_the_hook() {
             );
         }
     }
+}
+
+/// Responses with no data: an empty read and a prompt with no messages.
+const EMPTY_RESPONSES: [(&str, &str, &[u8], &str); 2] = [
+    (
+        "resources/read",
+        "file:///data.csv",
+        RESOURCE_REQUEST,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[]}}"#,
+    ),
+    (
+        "prompts/get",
+        "summarize",
+        PROMPT_REQUEST,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[]}}"#,
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_result_passes_a_typed_result_rule_unchanged() {
+    for (method, name, request, response) in EMPTY_RESPONSES {
+        let (_dir, path) = write_entity_config_with_routes(RESULT_REDACTION_ROUTES);
+        let served = post_only_round_trip(path, method, name, request, response).await;
+        assert_eq!(
+            served.as_ref(),
+            response.as_bytes(),
+            "an empty {method} result must pass a `str` result rule unchanged",
+        );
+    }
+}
+
+/// A `resources/read` whose only entry is binary, padded so a deny envelope fits.
+const BLOB_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","blob":"aGVsbG8=","mimeType":"application/octet-stream"}]},"padding":"long enough that a replacement deny envelope fits inside the committed content length"}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_entry_under_a_text_redaction_rule_fails_closed() {
+    let (_dir, path) = write_entity_config_with_routes(RESULT_REDACTION_ROUTES);
+    let served = post_only_round_trip(
+        path,
+        "resources/read",
+        "file:///data.csv",
+        RESOURCE_REQUEST,
+        BLOB_RESPONSE,
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
+    assert_eq!(
+        parsed["error"]["data"]["violation"], "gateway.response_rewrite_unmappable",
+        "binary data cannot be redacted, so the read must be denied",
+    );
+    assert!(
+        !String::from_utf8_lossy(&served).contains("aGVsbG8="),
+        "the binary data must not reach the client",
+    );
+}
+
+/// A `prompts/get` for a prompt no route names, with two messages.
+const UNROUTED_TWO_MESSAGE_PROMPT: (&[u8], &str) = (
+    br#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"other"}}"#,
+    r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":{"type":"text","text":"a"}},{"role":"user","content":{"type":"text","text":"b"}}]}}"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_closed_covers_every_prompt_once_a_prompt_rule_exists() {
+    let (request, response) = UNROUTED_TWO_MESSAGE_PROMPT;
+    let (_dir, path) = write_prompt_post_only_config();
+    let error = post_only_exchange(path, "prompts/get", "other", request, response)
+        .await
+        .expect_err("a prompt rule makes every uninspectable prompts/get fail closed");
+    assert!(
+        error.to_string().contains("more than one message"),
+        "the error must name why the response is uninspectable",
+    );
+
+    let (_dir, path) = write_resource_post_only_config();
+    let served = post_only_round_trip(path, "prompts/get", "other", request, response).await;
+    assert_eq!(
+        served.as_ref(),
+        response.as_bytes(),
+        "a policy with only resource rules must leave prompts/get responses alone",
+    );
+}
+
+#[test]
+fn reserialize_resource_refuses_text_for_a_blob_entry() {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let original = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","blob":"aGVsbG8="}]}}"#,
+    );
+    let message = Message::with_content(Role::Assistant, vec![resource_part("file:///data.csv", Some("text"))]);
+    assert!(
+        reserialize_json_rpc_response_body(parse_dom(&original), "resources/read", &message).is_none(),
+        "a blob entry has no text to receive vetted text",
+    );
+    let message = Message::with_content(Role::Assistant, vec![resource_part("file:///data.csv", Some(""))]);
+    let served = reserialize_json_rpc_response_body(parse_dom(&original), "resources/read", &message)
+        .expect("empty vetted text leaves a blob entry as sent");
+    assert!(
+        !String::from_utf8_lossy(&served).contains("\"text\""),
+        "a blob entry must not gain a `text` field",
+    );
 }
 
 /// Write a route that declares both halves: a pre-phase rule only `bob`

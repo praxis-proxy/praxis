@@ -190,8 +190,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   resource entry or more than one prompt message, a malformed entry, or a
   prompt message whose content is not a single text block, is rejected under
   `failure_mode: closed` (the default) instead of being passed through;
-  `failure_mode: open` passes it through unfiltered. The multi-entry limit
-  lifts once PPE inspects every entry.
+  `failure_mode: open` passes it through unfiltered. This covers every prompt
+  or resource of that method, including ones no route names. The multi-entry
+  limit lifts once PPE inspects every entry. A binary (`blob`) entry on a route
+  whose result rule produces text is denied, because binary data cannot be
+  redacted.
 
 - Experimental `runtime.overload_actions` (requires
   `runtime.overload_gauges` and the `overload-actions` Cargo feature)

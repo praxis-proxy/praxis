@@ -55,7 +55,7 @@ use super::{
     host_plugins::PolicyPluginFactoryFn,
     json_rpc::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
-        reserialize_json_rpc_response_body,
+        reserialize_json_rpc_response_body, uninspectable_reason,
     },
     llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message},
     request_facts::{RequestFacts, RequestView},
@@ -658,7 +658,10 @@ pub(super) enum ResponseCustomState {
 /// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
 /// On a `resource:` route, `result.content` (the entry's `text`) and
 /// `result.mime_type` (`mimeType`) can be changed or removed; `uri` and `blob`
-/// are never changed. On a `prompt:` route, `result.content` is the first
+/// are never changed. A `blob` entry, an empty read and a prompt with no
+/// messages project empty text; if policy produces text for a `blob` entry,
+/// the read is denied, because binary data cannot be redacted. On a `prompt:`
+/// route, `result.content` is the first
 /// message's text, and `result.description` is the prompt description; roles
 /// and message order are kept. Removed text is sent as empty text, never as
 /// the original. For host plugins on a `prompt:` route,
@@ -674,7 +677,9 @@ pub(super) enum ResponseCustomState {
 ///
 /// When a method has a response hook, a nonempty response that is malformed
 /// or contains neither an inspectable result nor a valid JSON-RPC error
-/// produces a filter error. The pipeline's `failure_mode` controls that error:
+/// produces a filter error naming the cause. This applies to every response of
+/// that method, including entities no route names: one `prompt:` response rule
+/// makes every uninspectable `prompts/get` response fail. The pipeline's `failure_mode` controls that error:
 /// `closed` fails the response; `open` passes the body through unfiltered.
 /// Valid JSON-RPC errors reach prompt and resource hooks without result
 /// content; tool errors continue unchanged.
@@ -3739,8 +3744,9 @@ impl HttpFilter for PolicyFilter {
         // fails closed when that entity has a response hook.
         if content.is_empty() {
             if self.inspects_mcp_response(&method) && !body_bytes.is_empty() && !parsed.is_json_rpc_error() {
+                let reason = uninspectable_reason(&method, &parsed);
                 return Err(format!(
-                    "policy: JSON-RPC {entity_type} response has no inspectable result or valid error"
+                    "policy: JSON-RPC {entity_type} response has no inspectable result or valid error: {reason}"
                 )
                 .into());
             }

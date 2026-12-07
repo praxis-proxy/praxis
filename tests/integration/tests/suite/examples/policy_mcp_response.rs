@@ -129,13 +129,10 @@ fn resource_and_prompt_text_is_redacted_before_it_reaches_the_client() {
 fn an_uninspectable_response_never_reaches_the_client() {
     for (case, exchange, upstream) in UNINSPECTABLE {
         let raw = exchange_through_example(exchange, upstream);
-        // The response is held until it is inspected, so the failure replaces
-        // the whole response. A request-phase rejection would carry a
-        // violation header instead, and never reach the response check.
         assert_eq!(
             parse_status(&raw),
             500,
-            "{case}: the response-phase failure is served as a 500; got:\n{raw}"
+            "{case}: the response is held until inspected, so the failure replaces it with a 500; got:\n{raw}"
         );
         assert!(
             !raw.to_ascii_lowercase().contains("x-policy-violation"),
