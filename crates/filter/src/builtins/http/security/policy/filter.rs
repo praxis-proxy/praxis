@@ -658,9 +658,10 @@ pub(super) enum ResponseCustomState {
 /// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
 /// On a `resource:` route, `result.content` (the entry's `text`) and
 /// `result.mime_type` (`mimeType`) can be changed or removed; `uri` and `blob`
-/// are never changed. A `blob` entry, an empty read and a prompt with no
-/// messages project empty text; if policy produces text for a `blob` entry,
-/// the read is denied, because binary data cannot be redacted. On a `prompt:`
+/// are never changed. An empty read and a prompt with no messages project
+/// empty text. A `blob` entry projects no text, so a `result.content` rule that
+/// needs text, or produces text for it, denies the read: binary data cannot be
+/// inspected or redacted. On a `prompt:`
 /// route, `result.content` is the first
 /// message's text, and `result.description` is the prompt description; roles
 /// and message order are kept. Removed text is sent as empty text, never as

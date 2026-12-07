@@ -349,8 +349,8 @@ fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlat
                 resource_request_id: correlation_id.to_owned(),
                 uri: string_field(entry, "uri").unwrap_or(entity_name).to_owned(),
                 mime_type: string_field(entry, "mimeType").map(str::to_owned),
-                // A `blob` entry has no text: project empty text so `str` rules accept it.
-                content: Some(string_field(entry, "text").unwrap_or_default().to_owned()),
+                // A `blob` entry has no text, so a rule that needs text fails it closed.
+                content: string_field(entry, "text").map(str::to_owned),
                 resource_type: ResourceType::Uri,
                 ..Resource::default()
             },

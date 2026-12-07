@@ -3383,11 +3383,7 @@ fn build_resource_result_keeps_a_single_blob_entry_as_one_part() {
     );
     assert_eq!(resources[0].uri, "hr://b");
     assert_eq!(resources[0].mime_type.as_deref(), Some("image/png"));
-    assert_eq!(
-        resources[0].content.as_deref(),
-        Some(""),
-        "a blob entry projects empty text"
-    );
+    assert_eq!(resources[0].content, None, "a blob entry carries no text");
 }
 
 #[test]
@@ -10023,9 +10019,9 @@ async fn a_blob_entry_under_a_text_redaction_rule_fails_closed() {
     )
     .await;
     let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
-    assert_eq!(
-        parsed["error"]["data"]["violation"], "gateway.response_rewrite_unmappable",
-        "binary data cannot be redacted, so the read must be denied",
+    assert!(
+        parsed.get("error").is_some() && parsed.get("result").is_none(),
+        "binary data cannot be inspected, so the read must be denied; got {parsed}",
     );
     assert!(
         !String::from_utf8_lossy(&served).contains("aGVsbG8="),
