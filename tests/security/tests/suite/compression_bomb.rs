@@ -355,7 +355,7 @@ fn accept_recording_socket(
     active: &Mutex<Option<TcpStream>>,
 ) -> Option<TcpStream> {
     while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
+        match praxis_test_utils::accept_blocking(listener) {
             Ok((socket, _)) => {
                 let mut current = active.lock().unwrap();
                 if stop.load(Ordering::SeqCst) {

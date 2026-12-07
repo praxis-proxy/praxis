@@ -677,6 +677,7 @@ mod tests {
         let (parts, incoming) = request.into_parts();
         let mut body = DownstreamBody::new(incoming, None);
         let facts = ConnectionFacts {
+            local: None,
             peer: "127.0.0.1:40000".parse().unwrap(),
             tls: false,
             peer_identity: None,

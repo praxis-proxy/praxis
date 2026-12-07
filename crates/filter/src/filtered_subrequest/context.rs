@@ -17,6 +17,12 @@ pub(super) struct SubrequestRuntimeResources<'a> {
     /// Original downstream client address.
     pub(super) client_addr: Option<std::net::IpAddr>,
 
+    /// Original downstream client address and port.
+    pub(super) client_socket_addr: Option<std::net::SocketAddr>,
+
+    /// Local address and port the original downstream connection arrived on.
+    pub(super) local_socket_addr: Option<std::net::SocketAddr>,
+
     /// Whether the original downstream connection uses TLS.
     pub(super) downstream_tls: bool,
 
@@ -224,6 +230,8 @@ pub(super) fn build_sub_filter_context<'a>(
         body_done_indices: Vec::new(),
         branch_iterations: HashMap::new(),
         client_addr: runtime.client_addr,
+        client_socket_addr: runtime.client_socket_addr,
+        local_socket_addr: runtime.local_socket_addr,
         cluster: None,
         current_filter_id: None,
         downstream_tls: runtime.downstream_tls,
@@ -244,7 +252,7 @@ pub(super) fn build_sub_filter_context<'a>(
         pre_read_mutations: Vec::new(),
         request,
         request_body_bytes: 0,
-        request_body_mode: pipeline.body_capabilities().request_body_mode,
+        request_body_mode: pipeline.request_body_mode_for(request),
         request_headers_to_remove: Vec::new(),
         request_headers_to_set: Vec::new(),
         request_header_mutations: Vec::new(),

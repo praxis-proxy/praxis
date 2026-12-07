@@ -24,6 +24,7 @@ managed-websocket = []
 # backend (`policy-crypto-default` or `policy-crypto-fips`); PPE refuses to
 # compile otherwise.
 policy-engine = [
+    "dep:notify",
     "dep:ppe",
     "dep:unicase",
     "tokio/rt-multi-thread",
@@ -134,6 +135,9 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 http = { workspace = true }
 metrics = { workspace = true }
+# Watches directories holding `file` secrets so the policy filter refreshes
+# them soon after a rotation.
+notify = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 # The workspace entry carries no defaults: the filter engine dials through the

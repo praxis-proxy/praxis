@@ -140,7 +140,7 @@ connection, so lean-build checks work. Library consumers that depend on
 | `policy-jwt` | via `policy-builtins` | The `identity/jwt` plugin on aws-lc-rs. | With a crypto backend for JWT authentication. Not FIPS. |
 | `policy-jwt-openssl-fips` | off | The `identity/jwt` plugin on system OpenSSL. | With `policy-crypto-fips`; excludes `policy-jwt`. |
 | `policy-experimental-ratelimit` | via `policy-builtins` (experimental) | The `ratelimit/limitador` plugin. Outside Policy's semver guarantees. | Name it in a granular build that needs the limiter. |
-| Other `policy-*` features | via `policy-builtins` | One builtin each: `policy-oauth`, `policy-delegator-vault`, `policy-elicitation-ciba`, `policy-cedar`, `policy-cel`, `policy-opa`, `policy-valkey`, `policy-secrets-vault`. | Combine only the builtins the policy documents reference. `policy-secrets-vault` compiles Policy's Vault secret backend, but the `policy` filter registers only the `env` secret provider, so a `kind: vault` secret still fails to load. |
+| Other `policy-*` features | via `policy-builtins` | One builtin each: `policy-oauth`, `policy-delegator-vault`, `policy-elicitation-ciba`, `policy-cedar`, `policy-cel`, `policy-opa`, `policy-valkey`, `policy-secrets-vault`. | Combine only the builtins the policy documents reference. `policy-secrets-vault` registers Policy's Vault secret backend, so a `secrets:` provider can use `kind: vault`. |
 | `basic-auth-filter` | off (experimental) | The `basic_auth` filter. | Dev and testing only. |
 | `bandwidth` | off (experimental library support) | Shared byte budgets and the `bandwidth_limit` filter. | Enable `praxis-proxy-filter/bandwidth`; server and listener adapters are in part 2. |
 | `cloud-events-filter` | off (experimental) | The `cloud_events` filter. | On for event export. Adds `chrono` and `url`. |
@@ -197,12 +197,16 @@ experimental build in production. Details beyond the table:
 - **`forward-proxy`**: turns a `protocol: http` listener into an HTTP CONNECT
   egress gateway. CONNECT requests run the filter pipeline, then the
   destination allowlist and the private-IP guard decide the dial, and the
-  tunnel relays raw bytes under the configured timeouts. An empty
-  `allow_destinations` list admits every destination through the allowlist;
-  the filters and the private-IP guard still apply, and validation then
-  requires an `ip_acl` or `policy` filter. Tunneled payloads are opaque to
-  body-inspecting filters, which see only the end of the CONNECT's own,
-  empty body.
+  tunnel relays raw bytes under the configured timeouts. A rule that lists
+  an IP address and port lets that address past the private-IP guard on that
+  port; a loopback, link-local, or cloud-metadata address then needs
+  `insecure_options.allow_private_endpoints`. See
+  [forward-proxy-local-service.yaml](../../examples/configs/security/forward-proxy-local-service.yaml).
+  An empty `allow_destinations` list admits every destination through the
+  allowlist; the filters and the private-IP guard still apply, and
+  validation then requires an `ip_acl` or `policy` filter. Tunneled payloads
+  are opaque to body-inspecting filters, which see only the end of the
+  CONNECT's own, empty body.
 - **`bound-upstream-request-body`**: the hook
   (`bound_upstream_request_body_access` and `on_bound_upstream_request_body`
   on `HttpFilter`) runs once per request, right after the binding `router`
@@ -218,7 +222,9 @@ experimental build in production. Details beyond the table:
   secret into an outbound sub-request only when the resolved destination
   matches the authority the credential was issued for, and the
   `ChainBindingContext::cluster` / `StagedCluster` pair, which sends a
-  callout to a named top-level cluster. No in-tree consumer yet.
+  callout to a named top-level cluster (optionally pinned to one of its
+  endpoints, with `DialedEndpoint` reporting the endpoint dialed). No in-tree
+  consumer yet.
 - **`spiffe`**: includes the `require_named` listener client-cert mode.
   `peer_identity_trust` works with any mTLS client certificate, not only
   SPIFFE, so a non-SPIFFE mTLS deployment still needs `spiffe` to use it.

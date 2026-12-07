@@ -4,6 +4,7 @@
 //! Tests for pipeline construction, body capabilities, execution, and ordering warnings.
 
 mod activity_metrics;
+mod body_participation;
 
 use std::{
     collections::HashMap,
@@ -3613,6 +3614,7 @@ async fn skip_to_excludes_skipped_filters_from_response() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -3701,6 +3703,7 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -3786,6 +3789,7 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -3865,6 +3869,7 @@ async fn all_executed_filters_run_on_response() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -4081,6 +4086,7 @@ async fn skipped_filter_skips_its_branches() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -5691,6 +5697,7 @@ fn with_body_indices(mut pipeline: FilterPipeline) -> FilterPipeline {
     pipeline.request_head_filter_indices = super::body::request_head_filter_indices(&pipeline.filters);
     pipeline.shielded_admitter_indices = super::body::shielded_admitter_indices(&pipeline.filters);
     pipeline.request_body_filter_indices = request;
+    pipeline.conditional_request_body_indices = super::body::conditional_request_body_indices(&pipeline.filters);
     pipeline.response_body_filter_indices = response;
     pipeline.selected_upstream_request_body_filter_indices =
         super::body::selected_upstream_request_body_indices(&pipeline.filters);
@@ -5731,6 +5738,7 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6179,6 +6187,7 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6225,6 +6234,7 @@ fn make_pipeline_with_conditions(
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6271,6 +6281,7 @@ fn make_pipeline_with_response_conditions(
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6978,6 +6989,7 @@ fn streaming_capability_detected_when_filter_declares_it() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]

@@ -17,9 +17,9 @@ use std::{
 use async_trait::async_trait;
 use praxis_core::config::{ChainRef, Config, InsecureOptions};
 use praxis_filter::{
-    CalloutResponse, ChainBindingContext, ClusterRef, FilterAction, FilterError, FilterPipeline, FilterRegistry,
-    FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions, StagedCluster,
-    StreamingTerminalResponse, SubRequest, SubRequestResponseMode, SubrequestRuntime,
+    CalloutResponse, ChainBindingContext, ClusterRef, DialedEndpoint, FilterAction, FilterError, FilterPipeline,
+    FilterRegistry, FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions,
+    StagedCluster, StreamingTerminalResponse, SubRequest, SubRequestResponseMode, SubrequestRuntime,
 };
 use praxis_test_utils::{
     BackendGuard, free_port, http_get, start_full_proxy_with_registry, start_header_echo_backend,
@@ -41,9 +41,37 @@ struct ClusterCalloutFilter {
     /// Whether the executor must return a streaming response; the callout
     /// fails when it returns the other variant.
     expect_streaming: bool,
+
+    /// With `sticky: true`, the endpoint the first callout dialed; every
+    /// later callout is pinned to it.
+    sticky: Option<std::sync::Mutex<Option<Arc<str>>>>,
 }
 
 impl ClusterCalloutFilter {
+    /// Stage the cluster, pinned to the remembered endpoint when sticky, and
+    /// a report of the endpoint the callout dials.
+    fn stage(&self, extensions: &mut RequestExtensions) -> DialedEndpoint {
+        let remembered = self.sticky.as_ref().and_then(|sticky| sticky.lock().unwrap().clone());
+        let staged = StagedCluster::new(&self.cluster);
+        extensions.insert(match remembered {
+            Some(endpoint) => staged.with_endpoint(endpoint),
+            None => staged,
+        });
+        let dialed = DialedEndpoint::default();
+        extensions.insert(dialed.clone());
+        dialed
+    }
+
+    /// Remember the endpoint the first callout dialed, when sticky.
+    fn remember(&self, dialed: &DialedEndpoint) {
+        if let Some(sticky) = &self.sticky {
+            let mut remembered = sticky.lock().unwrap();
+            if remembered.is_none() {
+                *remembered = dialed.get();
+            }
+        }
+    }
+
     /// Open the callout and verify the expected response framing.
     #[expect(
         clippy::large_stack_frames,
@@ -51,15 +79,10 @@ impl ClusterCalloutFilter {
     )]
     async fn call(&self, ctx: &HttpFilterContext<'_>) -> Result<CalloutResponse, FilterError> {
         let client = ctx.subrequest_client.ok_or("no sub-request client")?.clone();
-        let downstream = SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        );
+        let downstream = SubrequestRuntime::from_context(ctx);
         let executor = FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1 << 20, Duration::from_secs(5));
         let mut extensions = RequestExtensions::default();
-        extensions.insert(StagedCluster::new(&self.cluster));
+        let dialed = self.stage(&mut extensions);
         let request = SubRequest {
             method: http::Method::GET,
             uri: http::Uri::from_static("/callout"),
@@ -67,7 +90,9 @@ impl ClusterCalloutFilter {
             body: bytes::Bytes::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        match Box::pin(executor.run(&self.outbound, &request, extensions, deadline)).await? {
+        let response = Box::pin(executor.run(&self.outbound, &request, extensions, deadline)).await?;
+        self.remember(&dialed);
+        match response {
             CalloutResponse::Buffered(_) if self.expect_streaming => {
                 Err("expected a streaming callout response, got a buffered one".into())
             },
@@ -179,6 +204,8 @@ fn registry() -> FilterRegistry {
                     cluster: binding.cluster(name)?,
                     outbound: Arc::new(binding.bind_chain(&chain_ref)?),
                     expect_streaming,
+                    sticky: (config.get("sticky").and_then(serde_yaml::Value::as_bool) == Some(true))
+                        .then(std::sync::Mutex::default),
                 });
                 Ok(filter)
             }),
@@ -204,6 +231,9 @@ enum Mode {
     Buffered,
     /// `CalloutResponse::Streaming`.
     Streaming,
+    /// `CalloutResponse::Buffered`, every callout after the first pinned to
+    /// the endpoint the first one dialed.
+    Sticky,
 }
 
 /// Proxy config with one listener whose chain is the cluster callout.
@@ -215,6 +245,7 @@ fn config(proxy_port: u16, outbound: &str, cluster: &str, mode: Mode) -> Config 
     let mode = match mode {
         Mode::Buffered => "buffered",
         Mode::Streaming => "streaming",
+        Mode::Sticky => "buffered\n        sticky: true",
     };
     Config::from_yaml(&format!(
         "insecure_options:\n  allow_private_endpoints: true\n\
@@ -449,4 +480,25 @@ fn unknown_cluster_fails_config_load() {
         error.to_string().contains("unknown cluster 'missing'"),
         "the error names the missing cluster: {error}"
     );
+}
+
+#[test]
+fn cluster_callout_pinned_to_the_first_dialed_endpoint_stays_there() {
+    let first = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst");
+    let second = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond");
+    let cluster = cluster_yaml(&[first.port(), second.port()], "");
+    let unpinned = start_full_proxy_with_registry(&config(free_port(), "[]", &cluster, Mode::Buffered), &registry());
+    let rotating: Vec<String> = (0..2).map(|_| http_get(unpinned.addr(), "/", None).1).collect();
+    assert_ne!(rotating[0], rotating[1], "without a pin, round robin spreads callouts");
+
+    let proxy = start_full_proxy_with_registry(&config(free_port(), "[]", &cluster, Mode::Sticky), &registry());
+    let (status, chosen) = http_get(proxy.addr(), "/", None);
+    assert_eq!(status, 200, "the first callout reached the cluster: {chosen}");
+    for call in 1..5 {
+        assert_eq!(
+            http_get(proxy.addr(), "/", None),
+            (200, chosen.clone()),
+            "pinned callout {call} returns to the endpoint the first one dialed"
+        );
+    }
 }

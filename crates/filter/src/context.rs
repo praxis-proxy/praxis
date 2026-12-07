@@ -7,7 +7,7 @@ use std::{
     any::Any,
     borrow::Cow,
     collections::{BTreeSet, HashMap, VecDeque},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -308,7 +308,40 @@ pub struct HttpFilterContext<'a> {
     pub branch_iterations: HashMap<Arc<str>, u32>,
 
     /// Downstream client IP address (from the TCP connection).
+    ///
+    /// IPv4-mapped IPv6 addresses such as `::ffff:192.0.2.7` are normalized
+    /// to IPv4, so compare against the IPv4 form.
     pub client_addr: Option<IpAddr>,
+
+    /// Downstream client address and port (from the TCP connection).
+    ///
+    /// With [`local_socket_addr`], this is the connection's 4-tuple. The port
+    /// alone tells apart connections from one IP to the same local address,
+    /// such as every client of a loopback listener. Its IP matches
+    /// [`client_addr`], normalized the same way. `None` on a Unix-socket
+    /// listener, and in a sub-request whose [`SubrequestRuntime`] was built
+    /// with [`new`] rather than [`from_context`].
+    ///
+    /// [`local_socket_addr`]: Self::local_socket_addr
+    /// [`client_addr`]: Self::client_addr
+    /// [`SubrequestRuntime`]: crate::SubrequestRuntime
+    /// [`new`]: crate::SubrequestRuntime::new
+    /// [`from_context`]: crate::SubrequestRuntime::from_context
+    pub client_socket_addr: Option<SocketAddr>,
+
+    /// Local address and port the downstream connection arrived on.
+    ///
+    /// With [`client_socket_addr`], this is the connection's 4-tuple. A
+    /// listener bound to a wildcard such as `0.0.0.0` reports the specific
+    /// local IP that accepted the connection. That address is after any
+    /// destination NAT: behind a Docker port mapping or a Kubernetes Service
+    /// it is the container or pod address, not the one the client dialed.
+    /// IPv4-mapped IPv6 addresses are normalized to IPv4. `None` on a
+    /// Unix-socket listener, and in the sub-requests
+    /// [`client_socket_addr`] describes.
+    ///
+    /// [`client_socket_addr`]: Self::client_socket_addr
+    pub local_socket_addr: Option<SocketAddr>,
 
     /// The cluster name selected by the router filter.
     pub cluster: Option<Arc<str>>,
@@ -2168,7 +2201,7 @@ mod tests {
         server.await.unwrap()
     }
 
-    async fn start_header_capture_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+    async fn start_header_capture_server() -> (SocketAddr, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { read_observed_request(listener).await });

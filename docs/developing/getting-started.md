@@ -109,6 +109,58 @@ they can expire and cause spurious failures; set
 every readiness utility. `make coverage` and `make coverage-check` already
 set it.
 
+### Testing on macOS
+
+CI runs on Linux. On macOS the suites pass too, with two local differences.
+
+**Firewall prompts.** With the Application Firewall on, macOS asks whether
+each new test binary may accept incoming connections. Cargo signs every
+build ad hoc, so the question returns with each build. Answering is
+optional. Tests that listen on a non-loopback address still connect over
+loopback, which the firewall doesn't filter, so they pass whatever you
+answer. The exception is `trusted_private_endpoints`, whose backend listens
+on this host's private address: until its test binary is allowed, that test
+skips with a note.
+
+To answer once per test binary instead of once per build, you can sign
+Praxis test binaries with a stable identity:
+
+1. In Keychain Access, choose Certificate Assistant > Create a Certificate,
+   with the name `Praxis Test Signing`, identity type Self-Signed Root, and
+   certificate type Code Signing. Use it only for this, and leave it
+   untrusted.
+2. Add a runner to `~/.cargo/config.toml`, with `/path/to/praxis` replaced
+   by your checkout (use `x86_64-apple-darwin` on an Intel Mac):
+
+   ```toml
+   [target.aarch64-apple-darwin]
+   runner = ["sh", "-c", "case \"$0\" in /path/to/praxis/target/*) codesign --force --sign 'Praxis Test Signing' \"$0\" 2>/dev/null;; esac; exec \"$0\" \"$@\""]
+   ```
+
+   Cargo starts every binary it runs, in every project, through this
+   runner. The `case` signs only the test binaries under your checkout's
+   `target/`; without it, every `cargo run`, test, and doctest anywhere is
+   re-signed with this identity. Leave the repository's
+   `.cargo/config.toml` unchanged: a runner there replaces the one each
+   contributor sets. To check the runner, run a suite and pass the path
+   from one of cargo's `Running` lines to `codesign -dvv`; it prints
+   `Authority=Praxis Test Signing`.
+
+3. Allow each test binary when asked. A test binary keeps its path, and the
+   answer, until its features or dependencies change.
+
+**Ephemeral ports.** macOS has 16,384 ephemeral ports and holds a closed
+connection's port in `TIME_WAIT` for 30 s. The resilience suite's TCP
+benchmarks use about half of them, and on the hyper backend the rest of
+that suite uses the other half, so `make test-integration-hyper`, or any
+second resilience run within 30 s, can fail with `Can't assign requested
+address` or `failed to bind a unique port`. Shorten `TIME_WAIT` to 2 s
+until the next reboot:
+
+```console
+sudo sysctl -w net.inet.tcp.msl=1000
+```
+
 ### Supply Chain Safety
 
 `make audit` runs `cargo audit` and `cargo deny check`. `deny.toml` bans
@@ -202,9 +254,9 @@ insecure_options:
 | Flag | Effect |
 | ------ | -------- |
 | `allow_open_security_filters` | Allow filters registered as `SecurityClass::Security` (built-ins such as `ip_acl` and `forwarded_headers`, and custom filters registered that way) to use `failure_mode: open`. Without it they are rejected, because a runtime error would bypass security enforcement. |
-| `allow_private_endpoints` | Allow cluster endpoints to resolve to loopback, link-local, or cloud metadata addresses. Blocked by default as SSRF protection for upstream targets. |
+| `allow_private_endpoints` | Allow cluster endpoints to resolve to loopback, link-local, or cloud metadata addresses, and forward-proxy `allow_destinations` rules to list such an address. Blocked by default as SSRF protection for upstream targets. |
 | `allow_private_health_checks` | Allow health check endpoints that resolve to loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`), or cloud metadata addresses. Blocked by default as SSRF protection. The probed endpoints are also cluster endpoints, so they additionally need `allow_private_endpoints`. |
-| `allow_private_upstreams` | Allow upstream connections that resolve to private or reserved IP addresses at runtime. Without this flag, DNS-resolved upstream addresses in RFC 1918, loopback, link-local, CGNAT, and IPv6 unique-local ranges are rejected to prevent DNS rebinding and SSRF attacks, on both the TCP and HTTP data planes (including `iterative_request_router` sub-requests). Literal `host:port` upstreams are unaffected; those are gated at config time by `allow_private_endpoints`. |
+| `allow_private_upstreams` | Allow upstream connections that resolve to private or reserved IP addresses at runtime. Without this flag, DNS-resolved upstream addresses in RFC 1918, loopback, link-local, CGNAT, and IPv6 unique-local ranges are rejected to prevent DNS rebinding and SSRF attacks, on both the TCP and HTTP data planes (including `iterative_request_router` sub-requests). Literal `host:port` upstreams are unaffected; those are gated at config time by `allow_private_endpoints`, as are IP addresses a forward-proxy `allow_destinations` rule lists. |
 | `allow_public_admin` | Allow the admin API listener to bind to a non-loopback address (`0.0.0.0`, a LAN IP, etc.). The health/metrics listener is not restricted to loopback by this flag. |
 | `allow_root` | Allow starting as root (UID 0). Praxis refuses to run as root by default. |
 | `allow_tls_no_verify` | Allow disabling upstream TLS certificate verification (`tls.verify: false` on a cluster), otherwise a validation error. |

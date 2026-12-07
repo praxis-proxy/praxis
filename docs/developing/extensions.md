@@ -6,6 +6,39 @@ context access, and short-circuit behavior. For a first filter, follow the
 filter crate. The [filter system documentation](../filters/README.md) is the
 API reference.
 
+## Request-specific body processing
+
+Use existing filter conditions to limit full-body inspection to an endpoint:
+
+```yaml
+- filter: my_inspector
+  conditions:
+    - when:
+        methods: [POST]
+        path: /inspect
+```
+
+Before reading a request body, Core excludes request-body requirements proven
+inactive by the original method/path. The normal condition dispatcher also
+skips their hooks when another filter requires buffering. A matching `unless`
+excludes a filter only when its whole predicate is decidable at this point.
+Header, gRPC, and upstream predicates remain conservative because early
+method/path evaluation cannot settle them. The same target exclusion covers
+pre-read, bound-upstream, and selected-upstream body participants. Other
+applicable filters and configured transfer/buffer limits still apply.
+
+Custom protocol adapters must call
+`pipeline.request_body_mode_for(&request)` before reading a request body.
+`pipeline.body_capabilities().request_body_mode` remains the conservative
+static inventory: existing adapters still compile and retain legacy buffering
+and buffer limits until migrated. Response capabilities still use the inventory.
+
+Matching full-JSON inspections still wait for end-of-stream. A prefix can
+contain a useful field while later bytes contain malformed JSON or duplicate
+members. This API does not introduce early forwarding: the current pre-read
+pass records `Release` but continues reading to end-of-stream. An early-release
+implementation must preserve other readers, writers, limits, and retry replay.
+
 ## Auto-Discovery (Recommended)
 
 An external filter crate registers itself at build time. Praxis needs a
@@ -584,6 +617,40 @@ What the executor does with a staged cluster:
   the headers counts against the endpoint, including a stream that sends
   nothing for the stream idle timeout. A stream that ends on the caller's own
   step deadline is not counted.
+
+To keep state that lives on one endpoint (a backend session, say), pin later
+callouts to the endpoint an earlier one dialed. Stage a `DialedEndpoint` to
+learn it; the executor sets it to the endpoint the last attempt dialed,
+whether or not that connection succeeded, and leaves it `None` when no
+attempt dialed:
+
+```rust,ignore
+let dialed = DialedEndpoint::default();
+extensions.insert(StagedCluster::new(&cluster));
+extensions.insert(dialed.clone());
+executor.run(&outbound, &request, extensions, deadline).await?;
+let endpoint = dialed.get(); // Option<Arc<str>>, as listed in `endpoints`
+
+// Later calls:
+if let Some(endpoint) = endpoint {
+    extensions.insert(StagedCluster::new(&cluster).with_endpoint(endpoint));
+}
+```
+
+A pinned callout differs from the rules above in four ways:
+
+- The executor dials the pinned endpoint instead of picking with the
+  strategy, even when health marks it down.
+- The callout fails without dialing when the endpoint is not one of the
+  cluster's endpoints, for example after a reload removed it.
+- Retries under `retry_policy` redial the pinned endpoint.
+- Like a `load_balancer` session-affinity pin, it doesn't count toward the
+  in-flight load that strategies such as `least_connections` and `p2c` track.
+
+Admission, passive health, credentials, and the cluster's TLS, authority, and
+connection options apply as for any staged callout. The executor removes
+`DialedEndpoint` from the extensions before the outbound chain runs, so chain
+filters cannot read or replace it.
 
 Limitations: callout retries and passive-health transitions are logged but do
 not update `praxis_upstream_retries_total` or the health-transition metrics,

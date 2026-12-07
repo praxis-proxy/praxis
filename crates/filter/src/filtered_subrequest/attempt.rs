@@ -283,21 +283,23 @@ pub(super) struct RetryTarget<'a> {
 
 /// Choose the endpoint for the next attempt.
 ///
-/// A configured retry policy prefers an endpoint outside `attempted` and
-/// swaps the held lease. It redials `current`, as the main proxy path does,
-/// when no such endpoint is available or the one selected would receive a
-/// different set of staged credentials than the first attempt did. The
-/// legacy default always redials `current`, and so does any policy when the
-/// body was adapted for `current`, since that body may carry its
-/// credential. The retry is abandoned (`None`) only when the cluster's retry
-/// budget is spent; the budget is charged last, so it costs no token then.
+/// A callout the caller pinned to one endpoint always redials `current`.
+/// Otherwise a configured retry policy prefers an endpoint outside
+/// `attempted` and swaps the held lease. It redials `current`, as the main
+/// proxy path does, when no such endpoint is available or the one selected
+/// would receive a different set of staged credentials than the first
+/// attempt did. The legacy default always redials `current`, and so does any
+/// policy when the body was adapted for `current`, since that body may carry
+/// its credential. The retry is abandoned (`None`) only when the cluster's
+/// retry budget is spent; the budget is charged last, so it costs no token
+/// then.
 #[cfg(feature = "chain-binding")]
 pub(super) fn next_endpoint(
     ctx: &mut HttpFilterContext<'_>,
     pinned: &mut super::staged_cluster::PinnedCluster,
     target: &RetryTarget<'_>,
 ) -> Option<(Upstream, RetryReservation)> {
-    let reselect = pinned.cluster.entry().retry_policy().configured && !target.body_bound;
+    let reselect = pinned.cluster.entry().retry_policy().configured && !target.body_bound && !pinned.lease.is_pinned();
     if let Some((candidate, lease)) = reselect.then(|| alternate(ctx, pinned, target)).flatten() {
         let reservation = admit_retry(&pinned.cluster)?;
         ctx.selected_endpoint_index = Some(lease.index);

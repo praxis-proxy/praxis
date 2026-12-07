@@ -93,6 +93,15 @@ impl PingoraConnector {
     pub(crate) fn offline() -> Self {
         Self { inner: None }
     }
+
+    /// A connector over a new pool, offline when this one is, so deriving a
+    /// pool never lets a validation connector dial.
+    pub(crate) fn with_new_pool(&self, keepalive_pool_size: usize) -> Self {
+        match self.inner {
+            Some(_) => Self::new(keepalive_pool_size),
+            None => Self::offline(),
+        }
+    }
 }
 
 impl std::fmt::Debug for PingoraConnector {

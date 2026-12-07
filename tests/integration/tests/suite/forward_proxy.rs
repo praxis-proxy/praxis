@@ -23,15 +23,21 @@
 //! request before any upstream is contacted, an allowed one keeps the
 //! route, and a target the proxy cannot forward to is refused rather than
 //! taking the catch-all route.
+//!
+//! A listener loaded through the library API needs `allow_private_endpoints`
+//! in its handler options to list a sensitive address, whatever the config
+//! it came from allowed.
 
 use std::{
     io::{Read as _, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use praxis_core::config::Config;
+use praxis_core::{config::Config, server::LifecycleHandle};
+use praxis_protocol::http::{HttpHandlerOptions, load_http_handler, load_http_handler_with_options};
 use praxis_test_utils::{
     BackendGuard, ProxyGuard, RequestLog, free_port, http_get, start_full_proxy, start_recording_backend,
     start_stateful_backend, start_tcp_echo_backend, wait_for_tcp,
@@ -414,6 +420,59 @@ fn server_wide_options_on_a_hedged_route_keeps_the_asterisk_target() {
         lines.len() >= 2 && lines.iter().all(|line| line == "OPTIONS * HTTP/1.1"),
         "every attempt must ask about the server as a whole: {lines:?}"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Tests: a listed sensitive address on a listener loaded in code
+// -----------------------------------------------------------------------------
+
+#[test]
+fn loading_a_listed_metadata_address_needs_allow_private_endpoints() {
+    // The config opts in, so it validates; an embedder that loads its
+    // listener without carrying the flag must still not get a rule that
+    // dials cloud metadata past the private-address guard.
+    let config = Config::from_yaml(
+        r#"
+listeners:
+  - name: egress
+    address: "127.0.0.1:32123"
+    forward_proxy:
+      enabled: true
+      allow_destinations:
+        - host: 169.254.169.254
+          port: 80
+    filter_chains: [egress]
+filter_chains:
+  - name: egress
+    filters:
+      - filter: request_id
+insecure_options:
+  allow_private_endpoints: true
+"#,
+    )
+    .unwrap();
+    let listener = &config.listeners[0];
+    let mut server = praxis_core::server::build_http_server(config.shutdown_timeout_secs, &Default::default());
+    let pipeline = || {
+        let mut entries = config.filter_chains[0].filters.clone();
+        let registry = praxis_filter::FilterRegistry::with_builtins();
+        let pipeline = praxis_filter::FilterPipeline::build(&mut entries, &registry).unwrap();
+        Arc::new(arc_swap::ArcSwap::from_pointee(pipeline))
+    };
+
+    let err = load_http_handler(&mut server, listener, pipeline(), &mut Vec::new()).unwrap_err();
+    assert!(err.to_string().contains("allow_private_endpoints"), "{err}");
+
+    let options = HttpHandlerOptions::default().with_allow_private_endpoints(true);
+    load_http_handler_with_options(
+        &mut server,
+        listener,
+        pipeline(),
+        &mut Vec::new(),
+        LifecycleHandle::new(),
+        &options,
+    )
+    .expect("the opt-in loads the listener");
 }
 
 // -----------------------------------------------------------------------------

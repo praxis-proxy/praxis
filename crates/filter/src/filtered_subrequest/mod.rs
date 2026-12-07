@@ -17,12 +17,14 @@
 //!
 //! The executor owns three transient extension mechanisms end-to-end
 //! ([`RetainedFilterResults`], [`PendingStreamChunks`], and
-//! [`StreamTermination`]) and recognizes three framework-defined caller-staged
+//! [`StreamTermination`]) and recognizes four framework-defined caller-staged
 //! channels: [`PendingCredentials`], which it drains to materialize each
 //! authority-bound secret only after resolving the destination (see
 //! [`DeferredCredential`](crate::DeferredCredential)); [`StagedUpstream`],
 //! which it drains to seed the sub-request's upstream before the request phase so
 //! a callout can dial a known destination without an upstream-selecting filter;
+//! [`StagedResponseMode`], which selects buffered or streaming delivery without
+//! a mode-selecting filter;
 //! and, with the `chain-binding` feature, `StagedCluster`, which names a
 //! top-level cluster whose endpoint the executor selects, pins, retries under
 //! the cluster's retry policy, and reports to passive health.
@@ -50,6 +52,20 @@ mod pace;
 mod sanitize;
 #[cfg(feature = "chain-binding")]
 mod staged_cluster;
+#[cfg(test)]
+#[cfg(feature = "chain-binding")]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::large_futures,
+    clippy::large_stack_frames,
+    reason = "tests"
+)]
+mod staged_cluster_pin_tests;
 #[cfg(test)]
 #[cfg(feature = "chain-binding")]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -95,11 +111,11 @@ use praxis_core::{
 use tracing::{Instrument as _, warn};
 
 #[cfg(feature = "chain-binding")]
-pub use self::types::StagedCluster;
-#[cfg(feature = "chain-binding")]
 pub use self::types::TransportFailure;
 #[cfg(not(feature = "chain-binding"))]
 pub(crate) use self::types::TransportFailure;
+#[cfg(feature = "chain-binding")]
+pub use self::types::{DialedEndpoint, StagedCluster};
 use self::{
     attempt::AttemptResult,
     context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
@@ -124,7 +140,9 @@ pub(crate) use self::{
 };
 pub use self::{
     streaming::{CalloutResponseTooLarge, StreamBodySuppressed},
-    types::{CalloutOutcome, CalloutResponse, StagedUpstream, StagedUpstreamFallback, SubrequestRuntime},
+    types::{
+        CalloutOutcome, CalloutResponse, StagedResponseMode, StagedUpstream, StagedUpstreamFallback, SubrequestRuntime,
+    },
 };
 #[cfg(feature = "chain-binding")]
 use crate::credentials::{InjectedSet, PendingCredentials, ResolvedDestination};
@@ -630,6 +648,7 @@ impl FilteredSubrequestExecutor {
     ///     // and the downstream attributes it reads off its `HttpFilterContext`.
     ///     praxis_tls::provider::install(); // required before any connector is built
     ///     let client = SubRequestClient::new(SubRequestConnector::new(1, None));
+    ///     // A filter passes its context: `SubrequestRuntime::from_context(ctx)`.
     ///     let downstream = SubrequestRuntime::new(None, false, None, Instant::now());
     ///     let executor = FilteredSubrequestExecutor::for_callout(
     ///         client,
@@ -887,6 +906,12 @@ impl FilteredSubrequestExecutor {
             mut extensions,
             inherits_binding,
         } = input;
+        // Clear a caller-staged report first, so no early return below leaves a
+        // reused handle naming an earlier callout's endpoint.
+        #[cfg(feature = "chain-binding")]
+        if let Some(dialed) = extensions.get::<DialedEndpoint>() {
+            dialed.clear();
+        }
         // Every error below is handed back through `into_parts`, which restores
         // one parent checkpoint, so enter the scope before the first of them.
         enter_nested_upstream_scope(&mut extensions, inherits_binding);
@@ -923,6 +948,8 @@ impl FilteredSubrequestExecutor {
         };
         let resources = SubrequestRuntimeResources {
             client_addr: self.downstream.client_addr,
+            client_socket_addr: self.downstream.client_socket_addr,
+            local_socket_addr: self.downstream.local_socket_addr,
             downstream_tls: self.downstream.downstream_tls,
             health_registry: pipeline.health_registry(),
             id_generator: pipeline.id_generator(),
@@ -935,12 +962,9 @@ impl FilteredSubrequestExecutor {
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
         filter_ctx.extensions = std::mem::take(&mut extensions);
-        #[cfg(feature = "chain-binding")]
-        let response_mode = filter_ctx
-            .extensions
-            .remove::<crate::outbound_http::CalloutMode>()
-            .map(|mode| mode.0);
-        #[cfg(feature = "chain-binding")]
+        // A caller-staged response mode seeds the mode chain filters see, and is
+        // reapplied before dispatch so they cannot change it.
+        let response_mode = filter_ctx.extensions.remove::<StagedResponseMode>().map(|mode| mode.0);
         if let Some(mode) = response_mode {
             filter_ctx.subrequest_response_mode = mode;
         }
@@ -989,6 +1013,25 @@ impl FilteredSubrequestExecutor {
             .remove::<StagedUpstreamFallback>()
             .map(|fallback| fallback.0)
             .unwrap_or_default();
+        // A caller-staged report of the dialed endpoint, taken out before the
+        // request phase so chain filters can neither read nor replace it.
+        #[cfg(feature = "chain-binding")]
+        let dialed = filter_ctx.extensions.remove::<DialedEndpoint>();
+        // Streaming a chain that buffers response bodies cannot succeed, so a
+        // staged streaming mode fails before cluster admission and before any
+        // chain filter runs.
+        if response_mode == Some(SubRequestResponseMode::Streaming)
+            && matches!(
+                pipeline.body_capabilities().response_body_mode,
+                crate::BodyMode::StreamBuffer { .. }
+            )
+        {
+            return Err(FilteredSubrequestError::capture(
+                format!("filtered_subrequest: step '{label}' staged streaming despite a StreamBuffer response mode")
+                    .into(),
+                &mut filter_ctx,
+            ));
+        }
         // A callout may instead stage a named cluster. Its endpoint is selected
         // here, before the request phase, and pinned exactly like a staged
         // upstream; the cluster name is pinned with it so `ctx.cluster`
@@ -1036,14 +1079,14 @@ impl FilteredSubrequestExecutor {
             tokio::time::timeout_at(step_deadline.into(), async {
             let mut request_body = Some(current_request.body.clone());
             if body_exceeds_limit(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 request_body.as_ref().map_or(0, Bytes::len),
             ) {
                 return Ok(RawResponse::Rejected(Rejection::status(413)));
             }
 
             let pre_read_body = matches!(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 crate::BodyMode::StreamBuffer { .. }
             );
 
@@ -1119,7 +1162,7 @@ impl FilteredSubrequestExecutor {
             // canonical iteration input (D5). The transport reframes from the
             // adapted bytes, so no explicit Content-Length stamping is needed.
             // Gated on participation and a selected upstream.
-            if pipeline.body_capabilities().needs_selected_upstream_request_body
+            if matches!(filter_ctx.request_body_mode, crate::BodyMode::StreamBuffer { .. })
                 && filter_ctx.upstream.is_some()
             {
                 let action = pipeline
@@ -1128,12 +1171,10 @@ impl FilteredSubrequestExecutor {
                 if let FilterAction::Reject(rejection) = action {
                     return Ok(RawResponse::Rejected(rejection));
                 }
-                // A 413 is only meaningful when a writer may have grown the body;
-                // check against the same listener-clamped limit as every path.
-                if pipeline.body_capabilities().any_selected_upstream_request_body_writer
-                    && request_body.as_ref().map_or(0, Bytes::len)
-                        > pipeline.selected_upstream_request_body_limit()
-                {
+                let writer_ran = pipeline.selected_body_writer_for(&filter_ctx);
+                if writer_ran && request_body.as_ref().is_some_and(|body| {
+                    body.len() > pipeline.request_body_limit(pipeline.request_body_mode_for(filter_ctx.request))
+                }) {
                     return Ok(RawResponse::Rejected(Rejection::status(413)));
                 }
                 // Enforce the retained-state ceiling before dialing, like every
@@ -1147,7 +1188,7 @@ impl FilteredSubrequestExecutor {
                 }
                 #[cfg(feature = "chain-binding")]
                 {
-                    body_bound = pipeline.body_capabilities().any_selected_upstream_request_body_writer;
+                    body_bound = writer_ran;
                 }
                 // Re-pin the staged upstream once more. This phase received a
                 // mutable `ctx` and may have rewritten `ctx.upstream` after the
@@ -1180,7 +1221,6 @@ impl FilteredSubrequestExecutor {
             let mut framework_headers = FrameworkHeaders::new();
             framework_headers.set_depth(self.depth.saturating_add(1));
             filter_ctx.apply_trace_propagation(&mut framework_headers);
-            #[cfg(feature = "chain-binding")]
             if let Some(mode) = response_mode {
                 filter_ctx.subrequest_response_mode = mode;
             }
@@ -1355,6 +1395,10 @@ impl FilteredSubrequestExecutor {
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
                         }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
+                        }
                         response = match peer {
                             Ok(peer) => {
                                 request_client
@@ -1390,6 +1434,10 @@ impl FilteredSubrequestExecutor {
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
+                        }
+                        #[cfg(feature = "chain-binding")]
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                            dialed.set(Arc::clone(address));
                         }
                         let outcome = match peer {
                             Ok(peer) => {

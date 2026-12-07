@@ -152,8 +152,8 @@ pub use builtins::{
 };
 #[cfg(feature = "policy-engine")]
 pub use builtins::{
-    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, fips_crypto_blocker,
-    register_policy_plugin_factory,
+    PolicyFilter, PolicyPluginFactoryFn, PolicyResponseContext, PolicyResponseOutput, PolicySecretProviderFactoryFn,
+    fips_crypto_blocker, register_policy_plugin_factory, register_secret_provider_factory,
 };
 /// Why a `policy` filter registered by another factory cannot run under
 /// `PRAXIS_REQUIRE_FIPS`: this build has no Policy capability evidence for it.
@@ -192,12 +192,12 @@ pub use factory::{
     tcp_builtin,
 };
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
-#[cfg(feature = "chain-binding")]
-pub use filtered_subrequest::StagedCluster;
 pub use filtered_subrequest::{
-    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedUpstream,
-    StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedResponseMode,
+    StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
 };
+#[cfg(feature = "chain-binding")]
+pub use filtered_subrequest::{DialedEndpoint, StagedCluster};
 pub use grpc_response::GrpcErrorMapping;
 pub use load_balancing::slow_start::{SlowStartGeneration, SlowStartRegistry};
 pub use metadata::{FilterMetadata, MetadataLimit, MetadataRejected};
@@ -268,6 +268,8 @@ pub(crate) mod test_utils {
             branch_iterations: std::collections::HashMap::new(),
             grpc_completion: None,
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,

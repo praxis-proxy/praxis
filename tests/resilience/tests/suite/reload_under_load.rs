@@ -16,6 +16,13 @@ use std::{
 use praxis_test_utils::{free_port, http_get, start_backend_with_shutdown, start_reloadable_proxy};
 
 // -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Long enough for one config watcher debounce window to open and close.
+const DEBOUNCE_SETTLE: Duration = Duration::from_millis(1_000); // 500 ms debounce + margin
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -112,6 +119,11 @@ fn rapid_rewrites_debounce_to_final_config() {
     let (status, body) = http_get(proxy.addr(), "/", None);
     assert_eq!(status, 200, "initial request should succeed");
     assert_eq!(body, "origin", "should proxy to the backend initially");
+
+    // macOS reports the write that started the proxy after the watch
+    // begins, opening a debounce window that would close mid-burst and
+    // apply an intermediate config. Let any such window pass first.
+    thread::sleep(DEBOUNCE_SETTLE);
 
     // 10 rewrites well inside the 500ms debounce window; only the last
     // must ever take effect.

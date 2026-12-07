@@ -114,7 +114,7 @@ impl SseBackend {
         let worker_starts = Arc::clone(&starts);
         let worker = thread::spawn(move || {
             while worker_running.load(Ordering::SeqCst) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut stream, _)) => {
                         stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                         let mut request = [0_u8; 1024];

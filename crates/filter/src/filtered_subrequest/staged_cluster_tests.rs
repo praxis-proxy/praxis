@@ -29,7 +29,7 @@ use crate::{
 pub(super) const HEALTH_CHECKED: &str = "health_check:\n  type: tcp\n  interval_ms: 60000\n";
 
 /// Plain `200 ok` response.
-const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+pub(super) const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
 /// A cluster named `weather-mcp` over `endpoints`, with extra YAML appended.
 pub(super) fn cluster(endpoints: &[SocketAddr], extra: &str) -> Cluster {
@@ -85,7 +85,7 @@ pub(super) async fn run_buffered(
 }
 
 /// What a recorder saw: `(phase, ctx.cluster, ctx.upstream address)`.
-type Seen = Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
 
 /// Records `ctx.cluster` and `ctx.upstream` in the request and response phases.
 struct RecorderFilter {
@@ -185,7 +185,7 @@ impl HttpFilter for RejectFilter {
 }
 
 /// The callout registry plus the recorder, retarget, and reject filters.
-fn registry(seen: &Seen, redirect_to: SocketAddr) -> FilterRegistry {
+pub(super) fn registry(seen: &Seen, redirect_to: SocketAddr) -> FilterRegistry {
     let mut registry = callout_registry();
     let sink = Arc::clone(seen);
     registry
@@ -249,7 +249,7 @@ async fn spawn_silent_backend() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 /// A raw backend that counts the connections it answers.
-async fn spawn_counting_backend(
+pub(super) async fn spawn_counting_backend(
     response: &'static str,
 ) -> (
     SocketAddr,
@@ -277,7 +277,7 @@ async fn spawn_counting_backend(
 }
 
 /// Number of connections a counting backend answered.
-fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
+pub(super) fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
     counter.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -690,7 +690,7 @@ async fn staged_cluster_sheds_a_callout_at_max_connections() {
 // -----------------------------------------------------------------------------
 
 /// `503` with an empty body.
-const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+pub(super) const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
 
 /// An address nothing listens on, refused immediately.
 async fn closed_addr() -> SocketAddr {
@@ -699,7 +699,7 @@ async fn closed_addr() -> SocketAddr {
 }
 
 /// Retry policy YAML retrying `conditions`, with optional extra lines.
-fn retry_policy(conditions: &str, extra: &str) -> String {
+pub(super) fn retry_policy(conditions: &str, extra: &str) -> String {
     format!("retry_policy:\n  max_retries: 2\n  retriable_conditions: [{conditions}]\n{extra}")
 }
 
@@ -1697,4 +1697,69 @@ async fn cluster_upload_admission_deadline_is_not_an_endpoint_failure() {
         state.endpoints()[0].is_healthy(),
         "local pacing cannot eject the endpoint"
     );
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_does_not_reject_a_larger_unrelated_callout() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/other".parse().unwrap();
+    request.body = bytes::Bytes::from(vec![b'a'; 129]);
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(
+        response.status, 200,
+        "the excluded writer's 64-byte cap must not reject the callout"
+    );
+    assert_eq!(hits(&requests), 1, "the unrelated request actually reached the backend");
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_output_still_obeys_the_matching_limit() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let mut pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    Arc::get_mut(&mut pipeline)
+        .unwrap()
+        .apply_body_limits(Some(16), None, false)
+        .unwrap();
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/inspect".parse().unwrap();
+    request.body = bytes::Bytes::from_static(b"x");
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(response.status, 413, "the adapter's expanded output exceeds 16 bytes");
+    assert_eq!(hits(&requests), 0, "oversized adapted bytes must not reach the backend");
 }

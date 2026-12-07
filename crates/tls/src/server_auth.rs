@@ -25,7 +25,10 @@ use rustls::{
     server::ParsedCertificate,
 };
 
-use crate::{TlsError, spiffe::svid_id_matches};
+use crate::{
+    TlsError,
+    spiffe::{signing_intermediates, svid_id_matches},
+};
 
 /// Pins the peer to a SPIFFE identity for a client dialing a known peer.
 ///
@@ -69,11 +72,12 @@ impl ServerCertVerifier for SpiffePinnedPeer {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        // RFC 5280 §6 chain path, §4.2.1.12 serverAuth EKU.
+        // RFC 5280 §6 chain path, §4.2.1.12 serverAuth EKU, built only from
+        // intermediates that may sign.
         verify_server_cert_signed_by_trust_anchor(
             &ParsedCertificate::try_from(end_entity)?,
             &self.roots,
-            intermediates,
+            &signing_intermediates(intermediates),
             now,
             self.algorithms.all,
         )?;

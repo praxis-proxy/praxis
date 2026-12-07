@@ -121,10 +121,13 @@ and saves state for later hooks.
 version (for the Via header), TLS digest and peer identity (for mTLS
 filters), and an idempotency flag (GET/HEAD/OPTIONS).
 
-**Body mode seeding**: the pipeline's precomputed `BodyCapabilities` set
-`request_body_mode` and `response_body_mode` on the context. These baseline
+**Body mode seeding**: `request_body_mode_for(&request)` selects the request
+mode before reading bytes, excluding request-body filters ruled out by the
+original method/path. Deferred conditions remain conservative. The static
+`BodyCapabilities` inventory still supplies the response mode. These baseline
 modes are the byte ceiling for body buffering (see
-[Body Mode Clamping](#body-mode-clamping)).
+[Body Mode Clamping](#body-mode-clamping)). Custom adapters using the static
+request mode retain legacy buffering until migrated.
 
 After opted-in request-head filters run, a validated Content-Length above the
 effective input ceiling is rejected before any body data is read. The

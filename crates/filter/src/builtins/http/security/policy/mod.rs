@@ -177,7 +177,9 @@
 //! See [Vault delegation recipes].
 //!
 //! Vault delegation is separate from the `secrets:` registry, for which
-//! the filter registers only the `env` provider.
+//! the filter registers the `env` and `file` providers, `vault` when Policy's
+//! Vault backend is compiled in, and the kinds a host adds with
+//! [`register_secret_provider_factory`].
 //!
 //! # Header assertions
 //!
@@ -253,7 +255,7 @@
 //!
 //! | Outcome | Wire shape |
 //! |---|---|
-//! | Identity / transport failure | HTTP 401, `WWW-Authenticate: Bearer`, `X-Policy-Violation: <code>`. |
+//! | Identity / transport failure | HTTP 401, `X-Policy-Violation: <code>`, and `WWW-Authenticate`: the identity plugin's own challenge when it supplies a safe one (`identity/basic` sends `Basic realm="..."`), otherwise `Bearer`. |
 //! | Policy deny (PDP, predicate, PII, taint, delegation) | HTTP 200 with a JSON-RPC error envelope (`code -32001`) and `X-Policy-Violation: <code>` — per the JSON-RPC spec, gateway denials are JSON-RPC errors, not HTTP 4xx. |
 //! | Policy suspend (human-in-the-loop approval pending) | HTTP 200 with a JSON-RPC error envelope carrying the violation's `proto_error_code` (`-32120`) instead of the generic deny code, plus the elicitation bundle (`elicitation_id` / `approver` / `expires_at` / `channel`) in `error.data` — a distinct code so the client can retry rather than treat it as a flat deny. |
 //! | Generic-HTTP (L7) policy deny | Plain HTTP response (default 403) with status / body / headers from the policy's `denyWith`, plus `X-Policy-Violation: <code>` — a non-MCP client gets a real HTTP status, not a JSON-RPC envelope. |
@@ -285,6 +287,10 @@
 //! - `examples/configs/security/policy-llm.yaml` for inference (model) authorization.
 //! - The HR demo in the praxis-demos repository for an end-to-end walkthrough (identity, Cedar and CEL PDPs,
 //!   delegation, redaction, PII scanning, session taint).
+//!
+//! [`PolicyResponseContext`]: PolicyResponseContext
+//! [`PolicyResponseOutput`]: PolicyResponseOutput
+//! [`register_secret_provider_factory`]: register_secret_provider_factory
 
 mod assertions;
 mod common_message_format;
@@ -298,6 +304,7 @@ mod error;
 mod feature_tests;
 mod filter;
 mod host_plugins;
+mod host_secret_providers;
 mod json_rpc;
 mod llm;
 mod request_context;
@@ -305,17 +312,20 @@ mod request_facts;
 mod request_headers;
 mod request_state;
 mod response_rules;
+mod secret_providers;
+mod secret_refresh;
 mod transport;
 
 pub use context::{PolicyResponseContext, PolicyResponseOutput};
 pub use filter::PolicyFilter;
 pub use host_plugins::{PolicyPluginFactoryFn, register_policy_plugin_factory};
+pub use host_secret_providers::{PolicySecretProviderFactoryFn, register_secret_provider_factory};
 
 /// Why this build's `policy` filter cannot run under `PRAXIS_REQUIRE_FIPS`,
 /// if it cannot.
 ///
-/// Checks what is compiled in, not runtime readiness: host plugin factories
-/// carry no FIPS evidence, Policy's crypto capability report must be the
+/// Checks what is compiled in, not runtime readiness: host plugin and secret
+/// provider factories carry no FIPS evidence, Policy's crypto capability report must be the
 /// FIPS profile, and the request limiter has not been validated with
 /// the FIPS backend. A missing provider or non-FIPS OpenSSL defaults fail
 /// filter construction instead, when the engine initializes or JWT config
@@ -328,16 +338,64 @@ pub use host_plugins::{PolicyPluginFactoryFn, register_policy_plugin_factory};
 /// }
 /// ```
 pub fn fips_crypto_blocker() -> Option<String> {
-    assess_fips(host_plugins::host_plugin_count(), &ppe::crypto_capability_report())
+    HostRegistrations::snapshot().fips_blocker()
 }
 
-/// [`fips_crypto_blocker`] for a given host plugin count and capability report.
+/// Host factories available to one filter construction and its FIPS check.
+struct HostRegistrations {
+    /// Host plugin factories, by kind.
+    plugins: Vec<(String, PolicyPluginFactoryFn)>,
+    /// Host secret provider factories, by kind.
+    secret_providers: Vec<(String, PolicySecretProviderFactoryFn)>,
+}
+
+impl HostRegistrations {
+    /// Copy the current registrations.
+    fn snapshot() -> Self {
+        Self {
+            plugins: host_plugins::host_plugin_makers(),
+            secret_providers: host_secret_providers::host_secret_provider_makers(),
+        }
+    }
+
+    /// [`fips_crypto_blocker`] for these registrations.
+    ///
+    /// [`fips_crypto_blocker`]: fips_crypto_blocker
+    fn fips_blocker(&self) -> Option<String> {
+        assess_fips(
+            self.plugins.len(),
+            self.secret_providers.len(),
+            &ppe::crypto_capability_report(),
+        )
+    }
+}
+
+/// Insert `make` under `kind`, replacing any previous host registration.
+fn replace_maker<F>(registry: &std::sync::RwLock<std::collections::BTreeMap<String, F>>, kind: String, make: F) {
+    let mut makers = registry.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let replaced = makers.insert(kind, make);
+    // Drop host captures after releasing the lock: they may register another kind.
+    drop(makers);
+    drop(replaced);
+}
+
+/// [`fips_crypto_blocker`] for given host registration counts and capability
+/// report.
 ///
 /// [`fips_crypto_blocker`]: fips_crypto_blocker
-fn assess_fips(host_plugins: usize, report: &ppe::CryptoCapabilityReport) -> Option<String> {
+fn assess_fips(
+    host_plugins: usize,
+    host_secret_providers: usize,
+    report: &ppe::CryptoCapabilityReport,
+) -> Option<String> {
     if host_plugins > 0 {
         return Some(format!(
             "{host_plugins} host policy plugin factories are registered, with no FIPS capability evidence"
+        ));
+    }
+    if host_secret_providers > 0 {
+        return Some(format!(
+            "{host_secret_providers} host secret provider factories are registered, with no FIPS capability evidence"
         ));
     }
     if !report.fips_profile_is_safe() {
@@ -370,6 +428,10 @@ mod crypto_capabilities;
 ))]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
 mod api_key_tests;
+
+#[cfg(all(test, feature = "policy-builtins"))]
+#[expect(clippy::expect_used, clippy::panic, reason = "tests")]
+mod basic_tests;
 
 #[cfg(all(test, feature = "policy-builtins"))]
 #[expect(clippy::expect_used, clippy::panic, clippy::indexing_slicing, reason = "tests")]
@@ -405,6 +467,11 @@ mod bodyless_tests;
 #[cfg(feature = "policy-builtins")]
 #[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod head_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::expect_used, reason = "tests")]
+mod secret_refresh_tests;
 
 #[cfg(all(test, feature = "policy-crypto-fips"))]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
