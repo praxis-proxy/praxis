@@ -79,6 +79,9 @@ impl std::error::Error for JobSubmissionError {}
 // JobSpec
 // -----------------------------------------------------------------------------
 
+/// Boxed, sendable future returned by a background job.
+pub type JobFuture = Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>>;
+
 /// A unit of background work to submit.
 pub struct JobSpec {
     /// Human-readable label for logging and metrics.
@@ -88,7 +91,7 @@ pub struct JobSpec {
     pub timeout: Option<Duration>,
 
     /// The async closure to execute.
-    pub task: Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>>,
+    pub task: JobFuture,
 }
 
 impl fmt::Debug for JobSpec {
@@ -112,8 +115,11 @@ impl fmt::Debug for JobSpec {
 pub trait JobSubmitter: Send + Sync {
     /// Submit a job for background execution.
     ///
-    /// Returns the assigned [`JobId`] on success, or a
-    /// [`JobSubmissionError`] if the queue cannot accept the job.
+    /// Returns the assigned [`JobId`] on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobSubmissionError`] if the queue cannot accept the job.
     fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError>;
 }
 
@@ -139,6 +145,10 @@ impl JobHandle {
     }
 
     /// Submit a job through the underlying runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobSubmissionError`] if the queue cannot accept the job.
     pub fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError> {
         self.0.submit(spec)
     }
