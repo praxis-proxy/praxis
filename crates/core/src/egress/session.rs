@@ -234,6 +234,20 @@ pub trait Session: Send + 'static {
     /// Read the next body chunk; `None` at the end of the body.
     fn read_response_body(&mut self) -> impl Future<Output = Result<Option<Bytes>, EgressError>> + Send;
 
+    /// Read terminal response trailers after the body returns `None`.
+    ///
+    /// Call this once before [`completion`](Self::completion) so HTTP/2
+    /// streams that end with a trailer block finish cleanly. Returns
+    /// `Ok(None)` when the response ended without a trailer block, or when
+    /// the adapter cannot surface trailers (HTTP/1.1 on Pingora).
+    /// `Ok(Some(map))` means a trailer block was received; the map may be
+    /// empty. Repeated field values are preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EgressError::Io`] when reading trailers fails.
+    fn read_response_trailers(&mut self) -> impl Future<Output = Result<Option<HeaderMap>, EgressError>> + Send;
+
     /// Whether the body so far ended cleanly.
     ///
     /// # Errors

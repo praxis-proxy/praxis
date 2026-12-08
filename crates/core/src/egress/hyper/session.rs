@@ -658,6 +658,10 @@ impl Session for HyperSession {
         within(self.read_timeout, Phase::Read, self.next_chunk()).await?
     }
 
+    async fn read_response_trailers(&mut self) -> Result<Option<HeaderMap>, EgressError> {
+        Ok(self.take_trailers())
+    }
+
     fn completion(&mut self) -> Result<Completion, EgressError> {
         if let Inbound::Failed(message) = &self.inbound {
             return Err(EgressError::Io(message.clone()));

@@ -222,6 +222,7 @@ mod tests {
                 status: 200,
                 headers: HeaderMap::new(),
                 body: Bytes::from_static(b"response"),
+                trailers: None,
             }),
             accumulator,
             iteration: 1,
@@ -276,6 +277,7 @@ mod tests {
                 status: 200,
                 headers: HeaderMap::new(),
                 body: previous,
+                trailers: None,
             }),
             accumulator: HashMap::new(),
             iteration: 1,
@@ -293,6 +295,7 @@ mod tests {
             status: 200,
             headers: HeaderMap::new(),
             body: Bytes::from_static(b"new"),
+            trailers: None,
         });
         assert_eq!(
             drops.load(std::sync::atomic::Ordering::SeqCst),
@@ -359,6 +362,7 @@ mod tests {
                 h
             },
             body: Bytes::from_static(b"previous response body"),
+            trailers: None,
         };
 
         let state = IterationState {
