@@ -42,8 +42,6 @@ use crate::startup_checks::insecure_warn;
 use crate::startup_checks::warn_admin_configured_without_feature;
 #[cfg(feature = "experimental")]
 use crate::startup_checks::warn_experimental_features;
-#[cfg(feature = "jobs-config")]
-use crate::startup_checks::warn_jobs_configured_without_runtime;
 #[cfg(not(feature = "policy-engine"))]
 use crate::startup_checks::warn_policy_filter_without_feature;
 use crate::{
@@ -167,8 +165,6 @@ fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
     warn_experimental_features();
     #[cfg(not(feature = "admin-api"))]
     warn_admin_configured_without_feature(config);
-    #[cfg(feature = "jobs-config")]
-    warn_jobs_configured_without_runtime(config);
     enforce_root_check(config)?;
     warn_insecure_options(config);
     init_runtime_limits(&config.runtime);
@@ -640,6 +636,15 @@ struct ServerState {
     /// Shared sub-request client for iterative sub-requests.
     subrequest_client: SubRequestClient,
 
+    /// Background job runtime, if `jobs:` is configured.
+    #[cfg(feature = "jobs-config")]
+    #[expect(dead_code, reason = "wired in the lifecycle commit")]
+    job_runtime: Option<crate::jobs::JobRuntime>,
+
+    /// Job submission handle shared with pipelines.
+    #[cfg(feature = "jobs-config")]
+    job_handle: Option<praxis_filter::jobs::JobHandle>,
+
     /// Health check cancellation token.
     health_shutdown: Arc<Mutex<CancellationToken>>,
 
@@ -734,6 +739,7 @@ pub fn validate_parsed_config_pipelines(config: &Config, composition: ServerComp
         &slow_start_registry,
         &client,
         &pipeline,
+        None,
     )?;
     Ok(())
 }
@@ -760,6 +766,16 @@ fn build_server_state(
     #[cfg(not(feature = "policy-engine"))]
     warn_policy_filter_without_feature(&registry);
 
+    #[cfg(feature = "jobs-config")]
+    let (job_runtime, job_handle) = config
+        .jobs
+        .as_ref()
+        .map(|jobs_config| {
+            let (runtime, handle) = crate::jobs::JobRuntime::start(jobs_config);
+            (Some(runtime), Some(handle))
+        })
+        .unwrap_or((None, None));
+
     let session_stores = Arc::new(praxis_filter::SessionStoreRegistry::new());
     let slow_start_registry = Arc::new(praxis_filter::SlowStartRegistry::new());
     let slow_start_generation = slow_start_registry.enter_generation();
@@ -771,6 +787,10 @@ fn build_server_state(
         &slow_start_registry,
         &subrequest_client,
         &pipeline_composition,
+        #[cfg(feature = "jobs-config")]
+        job_handle.as_ref(),
+        #[cfg(not(feature = "jobs-config"))]
+        None,
     )?;
     // First installed generation. A reload publishes its own only after the
     // last fallible step, immediately before the pipeline swap.
@@ -813,6 +833,10 @@ fn build_server_state(
         session_stores,
         slow_start_registry,
         subrequest_client,
+        #[cfg(feature = "jobs-config")]
+        job_runtime,
+        #[cfg(feature = "jobs-config")]
+        job_handle,
         health_shutdown,
         health_lifecycle,
         #[cfg(feature = "admin-api")]
@@ -1020,6 +1044,10 @@ fn watcher_params(
         registry: Arc::new(registry),
         shutdown: CancellationToken::new(),
         subrequest_client: state.subrequest_client,
+        #[cfg(feature = "jobs-config")]
+        job_handle: state.job_handle,
+        #[cfg(not(feature = "jobs-config"))]
+        job_handle: None,
         log_level: state.log_level,
         pipeline_composition: state.pipeline_composition,
     })
