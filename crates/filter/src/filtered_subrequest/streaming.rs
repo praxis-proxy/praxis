@@ -564,29 +564,33 @@ impl FilteredStreamingBody {
             .filter(|bytes| !bytes.is_empty())
     }
 
+    /// Retain the raw chunk while leaving it available to hooks that can release the prefix.
+    fn retain_upstream_chunk(
+        &mut self,
+        chunk: Option<Bytes>,
+    ) -> Result<Option<Bytes>, praxis_core::subrequest::SubRequestError> {
+        if let (Some(buffer), Some(bytes)) = (self.buffer.as_mut(), chunk.as_ref()) {
+            buffer.push(bytes.clone()).map_err(|overflow| {
+                praxis_core::subrequest::SubRequestError::ResponseTooLarge {
+                    actual: overflow.attempted,
+                    limit: overflow.limit,
+                }
+            })?;
+        }
+        Ok(chunk)
+    }
+
     /// Pull until a body filter produces output or the upstream finishes.
     async fn pull_filtered(&mut self) -> Result<Option<Bytes>, FilterError> {
         loop {
-            let next = Box::pin(self.read_upstream_chunk()).await?;
+            let next = Box::pin(self.read_upstream_chunk())
+                .await?
+                .and_then(|chunk| self.retain_upstream_chunk(chunk));
 
             let body = match next {
-                Ok(Some(chunk)) => {
-                    // Body hooks inspect the incoming chunk and may release the accumulated prefix.
-                    if let Some(buffer) = self.buffer.as_mut()
-                        && let Err(overflow) = buffer.push(chunk.clone())
-                    {
-                        return Box::pin(self.handle_upstream_error(
-                            praxis_core::subrequest::SubRequestError::ResponseTooLarge {
-                                actual: overflow.attempted,
-                                limit: overflow.limit,
-                            },
-                        ))
-                        .await;
-                    }
-                    match self.filter_upstream_chunk(chunk) {
-                        Ok(bytes) => bytes,
-                        Err(error) => return Box::pin(self.handle_filter_error(error)).await,
-                    }
+                Ok(Some(chunk)) => match self.filter_upstream_chunk(chunk) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Box::pin(self.handle_filter_error(error)).await,
                 },
                 Ok(None) => return self.handle_upstream_eof(),
                 Err(e) => return Box::pin(self.handle_upstream_error(e)).await,
