@@ -162,11 +162,23 @@ async fn drive(
     drop(outbound);
     let Some(result) = result else {
         wire.shutdown().await;
-        return matches!(tokio::time::timeout(WRITE_LIMIT, application).await, Ok(Err(error)) if !error.is::<SessionClosed>());
+        return finish_peer_close(application).await;
     };
     drop(application);
     let _close = tokio::time::timeout(WRITE_LIMIT, wire.close(result)).await;
     result == CloseCode::Error
+}
+
+/// Allow bounded application cleanup after the peer has closed.
+async fn finish_peer_close(application: impl Future<Output = Result<(), FilterError>>) -> bool {
+    match tokio::time::timeout(WRITE_LIMIT, application).await {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => !is_session_closed(error.as_ref()),
+        Err(_elapsed) => {
+            tracing::warn!("managed WebSocket application exceeded peer-close cleanup deadline");
+            true
+        },
+    }
 }
 
 /// Move complete messages between the codec and the bounded application channels.
@@ -214,6 +226,26 @@ impl std::fmt::Display for SessionClosed {
 
 impl std::error::Error for SessionClosed {}
 
+/// Recognize closure even when the application wraps the send error.
+fn is_session_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error.is::<SessionClosed>() {
+            return true;
+        }
+        let inner_io_error = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref);
+        let Some(source) = inner_io_error
+            .map(|inner| {
+                let source: &dyn std::error::Error = inner;
+                source
+            })
+            .or_else(|| error.source())
+        else {
+            return false;
+        };
+        error = source;
+    }
+}
+
 /// Application write and its completion receipt.
 type WriteRequest = (Message, oneshot::Sender<tungstenite::Result<()>>);
 
@@ -258,6 +290,11 @@ mod tests {
 
     use super::*;
     use crate::http::pingora::local_upgrade::LocalWebSocket;
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_cleanup_timeout_reports_failure() {
+        assert!(finish_peer_close(pending()).await);
+    }
 
     #[tokio::test]
     async fn failed_wire_write_ends_relay_with_error() -> Result<(), FilterError> {

@@ -1379,7 +1379,10 @@ mod tests {
                 if context.target().path() == "/peer-close" {
                     assert!(io.receive().await?.is_none());
                     CLIENT_SAW_EOF.notified().await;
-                    return io.send(ManagedWebSocketMessage::Text("late reply".into())).await;
+                    return Ok(io
+                        .send(ManagedWebSocketMessage::Text("late reply".into()))
+                        .await
+                        .map_err(std::io::Error::other)?);
                 }
                 assert_eq!(context.target().path(), "/ws");
                 assert!(matches!(io.receive().await?, Some(ManagedWebSocketMessage::Text(text)) if text.is_empty()));
@@ -1481,6 +1484,29 @@ mod tests {
             })
             .await
             .unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn server_close_times_out_when_peer_stays_silent() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x81\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let started = tokio::time::Instant::now();
+            let handled = tokio::time::timeout(
+                Duration::from_secs(6),
+                Box::pin(execute(&pipeline, &mut session, &mut make_ctx())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(handled);
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            drop(session);
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            assert!(wire.ends_with(b"\x88\x02\x03\xe8"));
         }
 
         #[tokio::test]
