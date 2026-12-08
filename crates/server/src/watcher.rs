@@ -113,6 +113,9 @@ pub(crate) struct WatcherParams {
     /// Shared sub-request client for iterative sub-requests.
     pub(crate) subrequest_client: praxis_core::subrequest::SubRequestClient,
 
+    /// Background job submission handle, shared across reloads.
+    pub(crate) job_handle: Option<praxis_filter::jobs::JobHandle>,
+
     /// Runtime log-level state refreshed after successful reload.
     pub(crate) log_level: Option<Arc<praxis_core::logging::LogLevelState>>,
 }
@@ -233,6 +236,7 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
         &params.subrequest_client,
         params.log_level.as_ref(),
         &params.pipeline_composition,
+        params.job_handle.as_ref(),
     );
     // A change seen while backing off is remembered rather than dropped,
     // and retried when the window expires. The filesystem will not
@@ -284,6 +288,7 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
             &params.subrequest_client,
             params.log_level.as_ref(),
             &params.pipeline_composition,
+            params.job_handle.as_ref(),
         );
         update_reload_backoff(ok, &mut consecutive_failures, &mut last_failure);
         // Cleared on success; a failed attempt stays pending so the timer
@@ -340,6 +345,7 @@ fn handle_reload(
     subrequest_client: &praxis_core::subrequest::SubRequestClient,
     log_level: Option<&Arc<praxis_core::logging::LogLevelState>>,
     composition: &PipelineComposition,
+    job_handle: Option<&praxis_filter::jobs::JobHandle>,
 ) -> bool {
     let content = match praxis_core::config::read_config_file(config_path) {
         Ok(contents) => contents,
@@ -397,6 +403,7 @@ fn handle_reload(
         subrequest_client,
         log_level,
         composition,
+        job_handle,
     ) {
         Ok(()) => {
             *current_config = new_config;
@@ -1026,6 +1033,7 @@ mod tests {
             &subrequest_client,
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         assert!(!ok, "an unparseable config must report failure");
@@ -1052,6 +1060,7 @@ mod tests {
             &subrequest_client,
             None,
             &PipelineComposition::default(),
+            None,
         );
         assert!(recovered, "a subsequent valid config must reload");
     }
@@ -1110,6 +1119,7 @@ mod tests {
             &subrequest_client,
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         assert!(!ok, "a config with an invalid log_overrides level must not reload");
@@ -1204,6 +1214,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         std::thread::sleep(Duration::from_millis(100));
@@ -1260,6 +1271,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
@@ -1324,6 +1336,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
@@ -1418,6 +1431,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1494,6 +1508,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
@@ -1572,6 +1587,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         tracing::info!("waiting for startup pre-check reload (mismatched hash triggers swap)");
@@ -1649,6 +1665,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
@@ -1819,6 +1836,7 @@ mod tests {
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
         });
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
@@ -1914,6 +1932,7 @@ mod tests {
             &subrequest_client,
             None,
             &PipelineComposition::default(),
+            None,
         );
         let swapped = Arc::as_ptr(&pipelines.get("web").unwrap().load()) != started_with;
         (ok, hash, swapped)
