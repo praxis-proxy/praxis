@@ -345,9 +345,11 @@ pub enum CalloutOutcome {
 /// the staged mode through
 /// [`subrequest_response_mode`](crate::HttpFilterContext::subrequest_response_mode),
 /// and the executor applies it again before dispatch, so they cannot change
-/// it. Staging [`SubRequestResponseMode::Streaming`] on a chain that buffers
-/// response bodies ([`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer))
-/// fails the callout before any chain filter runs.
+/// it. A chain that declares [`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer)
+/// rejects staged streaming before its request filters run. A streaming chain
+/// can still select bounded buffering from the response headers. Its body hooks
+/// see individual chunks for early release and the complete entity at clean EOF
+/// if no hook released it earlier.
 ///
 /// ```
 /// use praxis_filter::{RequestExtensions, StagedResponseMode, SubRequestResponseMode};

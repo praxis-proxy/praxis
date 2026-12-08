@@ -1855,6 +1855,14 @@ impl FilteredSubrequestExecutor {
                 )
             },
             RawResponse::Streaming { body, outcome } => {
+                // A header filter can select buffering after a streaming transport has opened.
+                // Apply the same finite ceiling as a buffered exchange before handing off the body.
+                if let crate::BodyMode::StreamBuffer { max_bytes } = filter_ctx.response_body_mode {
+                    let ceiling = self.max_response_bytes.min(pipeline.response_buffer_limit());
+                    filter_ctx.response_body_mode = crate::BodyMode::StreamBuffer {
+                        max_bytes: Some(max_bytes.map_or(ceiling, |limit| limit.min(ceiling))),
+                    };
+                }
                 let snapshot = crate::Response {
                     status: http::StatusCode::from_u16(outcome.response.status)
                         .unwrap_or(http::StatusCode::BAD_GATEWAY),
