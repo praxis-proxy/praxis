@@ -145,11 +145,14 @@ pub(crate) async fn send_rejection_for(
 /// Prefers the rejection's own body when present: filters set it to name the
 /// rule that fired (for example "rate limit exceeded"), giving clients a more
 /// specific diagnostic than the HTTP status's canonical reason phrase.
+/// A finalized error envelope is a complete HTTP error document, not a short
+/// diagnostic, so its body is skipped.
 /// Falls back through: body text → status reason phrase → "proxy error".
 pub(in crate::http) fn grpc_error_message(rejection: &Rejection) -> &str {
     rejection
         .body
         .as_deref()
+        .filter(|_| !rejection.finalized_error_envelope)
         .and_then(|body| str::from_utf8(body).ok())
         .filter(|text| !text.is_empty())
         .or_else(|| {
