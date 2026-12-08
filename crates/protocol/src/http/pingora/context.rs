@@ -428,6 +428,9 @@ pub struct PingoraRequestCtx {
     /// so a cancelled phase cannot strand the slot or release it twice.
     pub cluster_admission: Option<Arc<praxis_core::retry::AdmissionLease>>,
 
+    /// The selected endpoint reservation, owned across filter phases.
+    pub endpoint_lease: Option<Arc<praxis_filter::EndpointLease>>,
+
     /// Reselector for alternate-host selection on retry.
     pub endpoint_reselector: Option<Arc<praxis_filter::EndpointReselector>>,
 
@@ -541,6 +544,7 @@ macro_rules! filter_context {
             route_retry_policy: $ctx.route_retry_policy.clone(),
             hedge_policy: $ctx.hedge_policy.clone(),
             cluster_admission: $ctx.cluster_admission.clone(),
+            endpoint_lease: $ctx.endpoint_lease.take(),
             endpoint_reselector: $ctx.endpoint_reselector.clone(),
             pinned_endpoint_address: None,
             time_source: $pipeline.time_source(),
@@ -768,6 +772,7 @@ impl Default for PingoraRequestCtx {
             route_retry_policy: None,
             hedge_policy: None,
             cluster_admission: None,
+            endpoint_lease: None,
             endpoint_reselector: None,
             pending_backoff: None,
             prior_attempt_sni: None,
