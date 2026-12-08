@@ -1895,6 +1895,11 @@ impl FilteredSubrequestExecutor {
         {
             continuation.extensions.outbound = std::mem::take(&mut filter_ctx.parent_scope);
             continuation.stream_health = stream_health;
+            if matches!(kind, OpenedResponse::Streaming { .. })
+                && let (Some(report), Some(pinned)) = (&dialed, &pinned_cluster)
+            {
+                report.opened_stream(pinned);
+            }
             continuation.lease = pinned_cluster.map(|pinned| pinned.lease);
         }
         Ok(OpenedSubrequest { continuation, kind })
