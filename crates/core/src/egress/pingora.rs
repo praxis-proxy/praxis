@@ -254,6 +254,16 @@ impl Session for PingoraSession {
         self.inner.read_response_body().await.map_err(|err| io_error(&err))
     }
 
+    async fn read_response_trailers(&mut self) -> Result<Option<http::HeaderMap>, EgressError> {
+        match &mut self.inner {
+            // The Pingora H1 body reader parses chunked trailers and discards
+            // them; this adapter documents that limit as `None`.
+            HttpSession::H1(_) => Ok(None),
+            HttpSession::H2(h2) => h2.read_trailers().await.map_err(|err| io_error(&err)),
+            HttpSession::Custom(custom) => custom.read_trailers().await.map_err(|err| io_error(&err)),
+        }
+    }
+
     fn completion(&mut self) -> Result<Completion, EgressError> {
         let finished = match &mut self.inner {
             HttpSession::H1(h1) => h1.is_body_done(),
