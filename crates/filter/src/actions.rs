@@ -309,12 +309,16 @@ pub struct Rejection {
 
     /// Opt a finalized error into Pingora's direct writer, bypassing response modules.
     ///
-    /// Pingora uses the direct writer only when a body is present and
-    /// `preserve_keepalive` is `false`, because that writer closes the
-    /// connection. If `preserve_keepalive` is `true`, this flag is ignored and
-    /// response modules (such as compression) still apply. Other backends
-    /// ignore this flag. Prefer
-    /// [`with_finalized_envelope`](Self::with_finalized_envelope).
+    /// Only a plain HTTP response on the Pingora backend uses the direct
+    /// writer, and only when a body is present. The flag has no effect when:
+    ///
+    /// - `preserve_keepalive` is `true`: the direct writer closes the connection, so response modules (such as
+    ///   compression) still apply.
+    /// - The rejection becomes a gRPC response: the body is not used as the `grpc-message`, which falls back to the
+    ///   status reason phrase.
+    /// - The backend is Hyper, which ignores the flag.
+    ///
+    /// Prefer [`with_finalized_envelope`](Self::with_finalized_envelope).
     pub finalized_error_envelope: bool,
 
     /// Response headers.
@@ -374,9 +378,8 @@ impl Rejection {
     /// Mark the body as a finalized error envelope.
     ///
     /// Pingora then writes it through the direct writer, bypassing response
-    /// modules. Ignored if keepalive is also preserved, since the direct writer
-    /// closes the connection. See
-    /// [`Rejection::finalized_error_envelope`].
+    /// modules. See [`Rejection::finalized_error_envelope`] for when the flag
+    /// has no effect.
     pub fn with_finalized_envelope(mut self) -> Self {
         self.finalized_error_envelope = true;
         self
