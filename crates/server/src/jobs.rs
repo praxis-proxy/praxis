@@ -9,7 +9,6 @@
 //! panic isolation. The runtime has process lifetime: it is created
 //! once at startup, survives config reloads, and drains on shutdown.
 
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +42,9 @@ impl JobRuntime {
     /// Returns the runtime (for lifecycle management) and a
     /// [`JobHandle`] that filters use to submit work.
     pub(crate) fn start(config: &praxis_core::config::JobsConfig) -> (Self, JobHandle) {
+        #[expect(clippy::as_conversions, reason = "u32 → usize is widening on all supported targets")]
         let queue_size = config.queue_size.get() as usize;
+        #[expect(clippy::as_conversions, reason = "u32 → usize is widening on all supported targets")]
         let worker_count = config.workers.get() as usize;
         let default_timeout = Duration::from_secs(config.timeout_secs.get());
 
@@ -82,8 +83,7 @@ impl JobRuntime {
         self.shutdown.cancel();
         if let Some(handle) = self.workers.take() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let rt = tokio::runtime::Handle::try_current();
-            if let Ok(rt) = rt {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 drop(rt.block_on(async { tokio::time::timeout(remaining, handle).await }));
             }
         }
@@ -100,6 +100,7 @@ impl Drop for JobRuntime {
 // Worker Loop
 // -----------------------------------------------------------------------------
 
+/// Receive jobs from the channel and execute them with bounded concurrency.
 async fn run_workers(
     mut rx: mpsc::Receiver<JobSpec>,
     max_workers: usize,
@@ -109,52 +110,50 @@ async fn run_workers(
     let mut tasks = JoinSet::new();
 
     loop {
-        // Wait for capacity or a job, respecting shutdown.
         tokio::select! {
             biased;
-
             () = shutdown.cancelled() => {
                 debug!(pending = tasks.len(), "job runtime shutting down, draining workers");
                 break;
             }
-
             spec = rx.recv() => {
-                let Some(spec) = spec else {
-                    debug!("job channel closed, draining workers");
-                    break;
-                };
-
-                // If at capacity, wait for one to finish before spawning.
-                while tasks.len() >= max_workers {
-                    if let Some(result) = tasks.join_next().await {
-                        log_completion(result);
-                    }
+                match spec {
+                    None => { debug!("job channel closed, draining workers"); break; }
+                    Some(spec) => dispatch(&mut tasks, spec, max_workers, default_timeout).await,
                 }
-
-                let timeout = spec.timeout.unwrap_or(default_timeout);
-                let label = spec.label.clone();
-                tasks.spawn(async move {
-                    execute_job(label, spec.task, timeout).await;
-                });
             }
-
-            // Reap completed tasks while waiting.
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                log_completion(result);
+                log_completion(&result);
             }
         }
     }
+    drain(&mut tasks).await;
+}
 
-    // Drain remaining tasks.
+/// Wait for capacity and spawn one job.
+async fn dispatch(tasks: &mut JoinSet<()>, spec: JobSpec, max_workers: usize, default_timeout: Duration) {
+    while tasks.len() >= max_workers {
+        if let Some(result) = tasks.join_next().await {
+            log_completion(&result);
+        }
+    }
+    let timeout = spec.timeout.unwrap_or(default_timeout);
+    let label = spec.label.clone();
+    tasks.spawn(execute_job(label, spec.task, timeout));
+}
+
+/// Drain remaining tasks after the main loop exits.
+async fn drain(tasks: &mut JoinSet<()>) {
     while let Some(result) = tasks.join_next().await {
-        log_completion(result);
+        log_completion(&result);
     }
     info!("background job runtime stopped");
 }
 
+/// Execute a single job with a per-job timeout.
 async fn execute_job(
     label: String,
-    task: Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>>,
+    task: praxis_filter::jobs::JobFuture,
     timeout: Duration,
 ) {
     debug!(label, timeout_secs = timeout.as_secs(), "executing job");
@@ -165,11 +164,12 @@ async fn execute_job(
     }
 }
 
-fn log_completion(result: Result<(), tokio::task::JoinError>) {
-    if let Err(err) = result {
-        if err.is_panic() {
-            error!("job worker panicked: {err}");
-        }
+/// Log panics from worker tasks; normal completions are silent.
+fn log_completion(result: &Result<(), tokio::task::JoinError>) {
+    if let Err(err) = result
+        && err.is_panic()
+    {
+        error!("job worker panicked: {err}");
     }
 }
 
@@ -179,7 +179,9 @@ fn log_completion(result: Result<(), tokio::task::JoinError>) {
 
 /// Channel-backed [`JobSubmitter`] implementation.
 struct JobRuntimeSubmitter {
+    /// Bounded channel sender for job submission.
     tx: mpsc::Sender<JobSpec>,
+    /// Monotonic job ID counter.
     next_id: AtomicU64,
 }
 
@@ -262,7 +264,6 @@ timeout_secs: 10
 
         let (mut runtime, handle) = JobRuntime::start(&config);
 
-        // Block the single worker with a long job.
         let (block_tx, block_rx) = tokio::sync::oneshot::channel::<()>();
         handle
             .submit(JobSpec {
@@ -275,10 +276,8 @@ timeout_secs: 10
             })
             .unwrap();
 
-        // Give the worker time to pick up the blocker.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Fill the single queue slot.
         handle
             .submit(JobSpec {
                 label: "queued".to_owned(),
@@ -287,7 +286,6 @@ timeout_secs: 10
             })
             .unwrap();
 
-        // This one should fail.
         let err = handle
             .submit(JobSpec {
                 label: "overflow".to_owned(),
@@ -318,7 +316,6 @@ timeout_secs: 1
 
         let (mut runtime, handle) = JobRuntime::start(&config);
 
-        // Submit a job that would run forever.
         handle
             .submit(JobSpec {
                 label: "forever".to_owned(),
@@ -330,7 +327,6 @@ timeout_secs: 1
             })
             .unwrap();
 
-        // Submit a follow-up that should complete after the timeout.
         let (tx, rx) = tokio::sync::oneshot::channel();
         handle
             .submit(JobSpec {

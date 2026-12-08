@@ -770,11 +770,10 @@ fn build_server_state(
     let (job_runtime, job_handle) = config
         .jobs
         .as_ref()
-        .map(|jobs_config| {
+        .map_or((None, None), |jobs_config| {
             let (runtime, handle) = crate::jobs::JobRuntime::start(jobs_config);
             (Some(runtime), Some(handle))
-        })
-        .unwrap_or((None, None));
+        });
 
     let session_stores = Arc::new(praxis_filter::SessionStoreRegistry::new());
     let slow_start_registry = Arc::new(praxis_filter::SlowStartRegistry::new());
