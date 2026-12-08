@@ -197,12 +197,16 @@ experimental build in production. Details beyond the table:
 - **`forward-proxy`**: turns a `protocol: http` listener into an HTTP CONNECT
   egress gateway. CONNECT requests run the filter pipeline, then the
   destination allowlist and the private-IP guard decide the dial, and the
-  tunnel relays raw bytes under the configured timeouts. An empty
-  `allow_destinations` list admits every destination through the allowlist;
-  the filters and the private-IP guard still apply, and validation then
-  requires an `ip_acl` or `policy` filter. Tunneled payloads are opaque to
-  body-inspecting filters, which see only the end of the CONNECT's own,
-  empty body.
+  tunnel relays raw bytes under the configured timeouts. A rule that lists
+  an IP address and port lets that address past the private-IP guard on that
+  port; a loopback, link-local, or cloud-metadata address then needs
+  `insecure_options.allow_private_endpoints`. See
+  [forward-proxy-local-service.yaml](../../examples/configs/security/forward-proxy-local-service.yaml).
+  An empty `allow_destinations` list admits every destination through the
+  allowlist; the filters and the private-IP guard still apply, and
+  validation then requires an `ip_acl` or `policy` filter. Tunneled payloads
+  are opaque to body-inspecting filters, which see only the end of the
+  CONNECT's own, empty body.
 - **`bound-upstream-request-body`**: the hook
   (`bound_upstream_request_body_access` and `on_bound_upstream_request_body`
   on `HttpFilter`) runs once per request, right after the binding `router`

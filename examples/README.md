@@ -166,6 +166,7 @@ Options are in
 | [csrf.yaml](configs/security/csrf.yaml) | Cross-site request forgery protection via origin validation |
 | [downstream-read-timeout.yaml](configs/security/downstream-read-timeout.yaml) | Protects against slow client attacks by limiting how long the proxy waits for data from downstream clients |
 | [forward-proxy-ip-acl.yaml](configs/security/forward-proxy-ip-acl.yaml) | Forward proxy with no destination allowlist: any destination other than a private or reserved address is reachable, and egress control rests on the ip_acl filter gating which clients may use the proxy |
+| [forward-proxy-local-service.yaml](configs/security/forward-proxy-local-service.yaml) | Forward proxy that also reaches one service on the proxy's own host, such as an Ollama server on 127.0.0.1:11434, by listing its address and port as a destination |
 | [forward-proxy.yaml](configs/security/forward-proxy.yaml) | HTTP listener that doubles as an egress gateway for clients configured with HTTP_PROXY/HTTPS_PROXY: CONNECT tunnels and absolute-form plain requests reach only the destinations in allow_destinations |
 | [forwarded-headers.yaml](configs/security/forwarded-headers.yaml) | Injects X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host into upstream requests |
 | [guardrails-per-model.yaml](configs/security/guardrails-per-model.yaml) | Runs body-inspecting guardrails only for a model selected from the request body |
@@ -182,6 +183,7 @@ Options are in
 | [policy-jwt-fips.yaml](configs/security/policy-jwt-fips.yaml) | Authenticates generic HTTP traffic with asymmetric JWTs, verified through the system OpenSSL FIPS provider |
 | [policy-llm-input.yaml](configs/security/policy-llm-input.yaml) | Denies inference requests by what they ask of the model, using the normalized `llm.input.*` facts the proxy derives from the request body: offered tools, tool choice, completion cap, and ordered instructions |
 | [policy-llm.yaml](configs/security/policy-llm.yaml) | Authorizes body-addressed inference requests against `llm:` policy routes |
+| [policy-mcp-response.yaml](configs/security/policy-mcp-response.yaml) | Inspects `resources/read` and `prompts/get` responses with `resource:` and `prompt:` policy routes, so `result.*` rules can redact or deny resource and prompt text before it reaches the client |
 | [policy-query-credential.yaml](configs/security/policy-query-credential.yaml) | Authenticates requests whose API key arrives in the query string, as WebSocket and SSE clients that cannot set headers send it |
 | [policy-rate-limit.yaml](configs/security/policy-rate-limit.yaml) | Rate limits requests in two stages with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador`, experimental) |
 | [policy-request-context.yaml](configs/security/policy-request-context.yaml) | Supplies request and trace identifiers, a timestamp, and the deployment environment to policy rules in both request and response phases |
