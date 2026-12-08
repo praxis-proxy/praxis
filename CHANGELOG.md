@@ -212,7 +212,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Without a custom formatter, the response uses RFC 9457 Problem Details
   (`application/problem+json`) instead of the previous
   `{"error":"request body too large"}` JSON. Clients that parse the old
-  envelope must read `detail` instead of `error`. Plain HTTP body-limit
+  envelope must read `detail` instead of `error`; the text is now
+  `Request body too large` (was `request body too large`). Plain HTTP body-limit
   responses bypass proxy compression and include `Cache-Control: no-transform`.
 
 - **Breaking:** Custom filters that construct `Rejection` with a struct literal
