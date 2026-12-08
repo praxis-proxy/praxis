@@ -212,22 +212,22 @@ mod tests {
     use super::*;
 
     fn test_config() -> praxis_core::config::JobsConfig {
-        serde_yaml::from_str(
-            r#"
-queue_size: 4
-workers: 2
-timeout_secs: 5
-"#,
-        )
-        .unwrap()
+        serde_yaml::from_str("queue_size: 4\nworkers: 2\ntimeout_secs: 5").unwrap()
+    }
+
+    async fn shutdown(runtime: &mut JobRuntime) {
+        runtime.shutdown.cancel();
+        if let Some(worker_handle) = runtime.workers.take() {
+            worker_handle.await.unwrap();
+        }
     }
 
     #[tokio::test]
     async fn submit_and_complete() {
-        let (mut runtime, handle) = JobRuntime::start(&test_config());
+        let (mut runtime, submitter) = JobRuntime::start(&test_config());
         let (tx, rx) = tokio::sync::oneshot::channel();
 
-        let id = handle
+        let id = submitter
             .submit(JobSpec {
                 label: "test-job".to_owned(),
                 timeout: None,
@@ -241,41 +241,29 @@ timeout_secs: 5
         assert_eq!(id.get(), 1);
         let result = tokio::time::timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
         assert_eq!(result, 42);
-
-        runtime.shutdown.cancel();
-        if let Some(handle) = runtime.workers.take() {
-            handle.await.unwrap();
-        }
+        shutdown(&mut runtime).await;
     }
 
     #[tokio::test]
     async fn queue_full_returns_error() {
-        let config: praxis_core::config::JobsConfig = serde_yaml::from_str(
-            r#"
-queue_size: 1
-workers: 1
-timeout_secs: 10
-"#,
-        )
-        .unwrap();
-
-        let (mut runtime, handle) = JobRuntime::start(&config);
+        let config: praxis_core::config::JobsConfig =
+            serde_yaml::from_str("queue_size: 1\nworkers: 1\ntimeout_secs: 10").unwrap();
+        let (mut runtime, submitter) = JobRuntime::start(&config);
 
         let (block_tx, block_rx) = tokio::sync::oneshot::channel::<()>();
-        handle
+        submitter
             .submit(JobSpec {
                 label: "blocker".to_owned(),
                 timeout: None,
                 task: Box::pin(async move {
-                    let _ = block_rx.await;
+                    drop(block_rx.await);
                     Ok(())
                 }),
             })
             .unwrap();
-
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        handle
+        submitter
             .submit(JobSpec {
                 label: "queued".to_owned(),
                 timeout: None,
@@ -283,37 +271,26 @@ timeout_secs: 10
             })
             .unwrap();
 
-        let err = handle
+        let err = submitter
             .submit(JobSpec {
                 label: "overflow".to_owned(),
                 timeout: None,
                 task: Box::pin(async { Ok(()) }),
             })
             .unwrap_err();
-
         assert!(matches!(err, JobSubmissionError::QueueFull));
 
         drop(block_tx);
-        runtime.shutdown.cancel();
-        if let Some(handle) = runtime.workers.take() {
-            handle.await.unwrap();
-        }
+        shutdown(&mut runtime).await;
     }
 
     #[tokio::test]
     async fn job_timeout_does_not_block_workers() {
-        let config: praxis_core::config::JobsConfig = serde_yaml::from_str(
-            r#"
-queue_size: 4
-workers: 1
-timeout_secs: 1
-"#,
-        )
-        .unwrap();
+        let config: praxis_core::config::JobsConfig =
+            serde_yaml::from_str("queue_size: 4\nworkers: 1\ntimeout_secs: 1").unwrap();
+        let (mut runtime, submitter) = JobRuntime::start(&config);
 
-        let (mut runtime, handle) = JobRuntime::start(&config);
-
-        handle
+        submitter
             .submit(JobSpec {
                 label: "forever".to_owned(),
                 timeout: Some(Duration::from_millis(100)),
@@ -325,7 +302,7 @@ timeout_secs: 1
             .unwrap();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        handle
+        submitter
             .submit(JobSpec {
                 label: "follower".to_owned(),
                 timeout: None,
@@ -338,25 +315,21 @@ timeout_secs: 1
 
         let done = tokio::time::timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
         assert!(done);
-
-        runtime.shutdown.cancel();
-        if let Some(handle) = runtime.workers.take() {
-            handle.await.unwrap();
-        }
+        shutdown(&mut runtime).await;
     }
 
     #[tokio::test]
     async fn sequential_ids() {
-        let (mut runtime, handle) = JobRuntime::start(&test_config());
+        let (mut runtime, submitter) = JobRuntime::start(&test_config());
 
-        let id1 = handle
+        let id1 = submitter
             .submit(JobSpec {
                 label: "a".to_owned(),
                 timeout: None,
                 task: Box::pin(async { Ok(()) }),
             })
             .unwrap();
-        let id2 = handle
+        let id2 = submitter
             .submit(JobSpec {
                 label: "b".to_owned(),
                 timeout: None,
@@ -366,10 +339,6 @@ timeout_secs: 1
 
         assert_eq!(id1.get(), 1);
         assert_eq!(id2.get(), 2);
-
-        runtime.shutdown.cancel();
-        if let Some(handle) = runtime.workers.take() {
-            handle.await.unwrap();
-        }
+        shutdown(&mut runtime).await;
     }
 }
