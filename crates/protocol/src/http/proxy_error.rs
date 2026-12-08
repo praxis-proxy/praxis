@@ -59,6 +59,26 @@ pub(in crate::http) fn status_title(status: u16) -> &'static str {
 }
 
 // -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+/// Formatter stand-in that renders the error code and status as JSON, shared by
+/// tests asserting that an installed formatter shapes a rejection.
+#[cfg(test)]
+pub(in crate::http) struct TestFormatter;
+
+#[cfg(test)]
+impl praxis_filter::ErrorResponseFormatter for TestFormatter {
+    fn format(&self, context: &ErrorResponseContext<'_>) -> FormattedErrorResponse {
+        FormattedErrorResponse::new(
+            format!(r#"{{"code":"{}","status":{}}}"#, context.code, context.status),
+            HeaderValue::from_static("application/vnd.praxis.test+json"),
+        )
+    }
+}
+
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -129,20 +149,5 @@ mod tests {
     #[test]
     fn status_title_falls_back_for_nonstandard_codes() {
         assert_eq!(status_title(599), "Proxy Error");
-    }
-
-    // -------------------------------------------------------------------------
-    // Test Utilities
-    // -------------------------------------------------------------------------
-
-    struct TestFormatter;
-
-    impl praxis_filter::ErrorResponseFormatter for TestFormatter {
-        fn format(&self, context: &ErrorResponseContext<'_>) -> FormattedErrorResponse {
-            FormattedErrorResponse::new(
-                format!(r#"{{"code":"{}","status":{}}}"#, context.code, context.status),
-                HeaderValue::from_static("application/vnd.praxis.test+json"),
-            )
-        }
     }
 }

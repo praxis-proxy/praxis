@@ -128,6 +128,7 @@ fn input_body_limit(pipeline: &FilterPipeline, mode: BodyMode) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::proxy_error::TestFormatter;
 
     #[test]
     fn declared_length_checks_the_exact_boundary() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -246,12 +247,12 @@ mod tests {
     #[test]
     fn body_limit_rejection_uses_the_installed_formatter() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut extensions = RequestExtensions::new();
-        extensions.insert(ErrorResponseFormatterHandle::new(TagFormatter));
+        extensions.insert(ErrorResponseFormatterHandle::new(TestFormatter));
         let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &extensions);
 
         assert_eq!(rejection.status, 413);
         let body = rejection.body.as_deref().ok_or("expected a formatted rejection body")?;
-        assert_eq!(body, b"tag:request_body_too_large");
+        assert_eq!(body, br#"{"code":"request_body_too_large","status":413}"#);
         assert_eq!(
             content_type(&rejection),
             Some(&http::HeaderValue::from_static("application/vnd.praxis.test+json"))
@@ -295,19 +296,6 @@ mod tests {
             let content_type = http::HeaderValue::from_bytes(OBS_TEXT_CONTENT_TYPE)
                 .unwrap_or_else(|_| http::HeaderValue::from_static("invalid"));
             FormattedErrorResponse::new(format!("obs:{}", context.code), content_type)
-        }
-    }
-
-    /// A formatter that echoes the error code, for asserting the installed
-    /// formatter shapes body-limit rejections.
-    struct TagFormatter;
-
-    impl praxis_filter::ErrorResponseFormatter for TagFormatter {
-        fn format(&self, context: &praxis_filter::ErrorResponseContext<'_>) -> FormattedErrorResponse {
-            FormattedErrorResponse::new(
-                format!("tag:{}", context.code),
-                http::HeaderValue::from_static("application/vnd.praxis.test+json"),
-            )
         }
     }
 

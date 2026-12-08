@@ -648,7 +648,10 @@ mod tests {
     use praxis_filter::Rejection;
 
     use super::*;
-    use crate::http::pingora::handler::{response_filter::run_response_filters, retry_util::release_retry_state};
+    use crate::http::{
+        pingora::handler::{response_filter::run_response_filters, retry_util::release_retry_state},
+        proxy_error::TestFormatter,
+    };
 
     /// Header mutation queued by the pre-read test.
     type TrustedHeaderMutation = praxis_filter::TrustedHeaderMutation;
@@ -1528,6 +1531,29 @@ mod tests {
             }
             assert_eq!(ctx.pre_read_body.unwrap().front().unwrap().as_ref(), original);
         }
+    }
+
+    #[tokio::test]
+    async fn selected_upstream_overflow_uses_the_installed_formatter() {
+        let mut pipeline = participant_pipeline("selected_upstream_resize", || Box::new(SelectedUpstreamResizeFilter));
+        pipeline.apply_body_limits(Some(4), None, false).unwrap();
+        let mut ctx = make_ctx();
+        ctx.extensions
+            .insert(praxis_filter::ErrorResponseFormatterHandle::new(TestFormatter));
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
+        ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"xyz")]));
+        ctx.upstream = Some(make_test_upstream());
+
+        let result = run_pipeline(&pipeline, make_request(), &mut ctx).await.unwrap();
+
+        let FilterAction::Reject(rejection) = result.action else {
+            unreachable!("expected a selected-upstream overflow rejection");
+        };
+        assert_eq!(rejection.status, 413);
+        assert_eq!(
+            rejection.body.as_deref(),
+            Some(br#"{"code":"request_body_too_large","status":413}"#.as_slice())
+        );
     }
 
     #[tokio::test]
