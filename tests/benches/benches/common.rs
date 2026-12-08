@@ -64,6 +64,7 @@ pub(crate) fn make_ctx(req: &Request) -> HttpFilterContext<'_> {
         kv_stores: None,
         session_stores: None,
         subrequest_client: None,
+        job_handle: None,
         subrequest_response_mode: praxis_filter::SubRequestResponseMode::Buffered,
         request: req,
         request_body_bytes: 0,

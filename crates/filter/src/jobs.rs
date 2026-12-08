@@ -169,8 +169,9 @@ impl fmt::Debug for JobHandle {
 /// Used as the default when no `jobs:` section is configured.
 ///
 /// ```
-/// use praxis_filter::jobs::{JobHandle, JobSpec, JobSubmissionError, NullJobSubmitter};
 /// use std::sync::Arc;
+///
+/// use praxis_filter::jobs::{JobHandle, JobSpec, JobSubmissionError, NullJobSubmitter};
 ///
 /// let handle = JobHandle::new(Arc::new(NullJobSubmitter));
 /// let spec = JobSpec {
