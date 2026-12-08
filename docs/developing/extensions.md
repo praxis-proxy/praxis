@@ -572,7 +572,7 @@ What the executor does with a staged cluster:
 - **Admission.** Staging a callout claims one of the cluster's
   `max_connections` slots, held across retries until its response ends (for
   a streaming callout, until the body finishes or is dropped). A callout
-  staged at a cluster at its ceiling fails without dialing.
+  that needs a fresh slot fails without dialing when the cluster is full.
 - **Pinning.** `ctx.upstream` is re-pinned after the request phase and after
   the selected-upstream body phase, so a chain filter cannot retarget the
   callout. If a chain filter changes `ctx.cluster` (a `router`, say), the
@@ -647,7 +647,13 @@ A pinned callout differs from the rules above in four ways:
 - Like a `load_balancer` session-affinity pin, it doesn't count toward the
   in-flight load that strategies such as `least_connections` and `p2c` track.
 
-Admission, passive health, credentials, and the cluster's TLS, authority, and
+An address pin claims its own `max_connections` slot. To reply to an open
+cluster stream, insert the destination returned by `dialed.follow_up()` into
+the reply's extensions. It targets the stream's resolved cluster and endpoint
+and shares its admission, so the reply can proceed when the cluster is full.
+Once the shared slot is released, staging that destination claims a fresh slot.
+
+Passive health, credentials, and the cluster's TLS, authority, and
 connection options apply as for any staged callout. The executor removes
 `DialedEndpoint` from the extensions before the outbound chain runs, so chain
 filters cannot read or replace it.
