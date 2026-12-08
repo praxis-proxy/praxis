@@ -576,3 +576,96 @@ async fn stale_pin_on_a_saturated_cluster_names_the_pin() {
         "the stale pin is reported, not the full cluster: {error}"
     );
 }
+
+/// End the chunked response only after receiving the pinned reply on a second connection.
+async fn serve_stream_and_reply(listener: tokio::net::TcpListener) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("GET "));
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    let (mut reply, _) = listener.accept().await.unwrap();
+    line.clear();
+    BufReader::new(&mut reply).read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("POST "));
+    reply.write_all(OK.as_bytes()).await.unwrap();
+    stream.write_all(b"4\r\ndone\r\n0\r\n\r\n").await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_waiting_for_pinned_reply_shares_one_slot() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let declared = cluster(&[listener.local_addr().unwrap()], "max_connections: 1\n");
+    let backend = tokio::spawn(serve_stream_and_reply(listener));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let streaming = pipeline(
+        "- filter: test_streaming_selector\n",
+        &callout_registry(),
+        std::slice::from_ref(&declared),
+    );
+    let buffered = pipeline("[]", &callout_registry(), &[declared]);
+    let executor = executor(Duration::from_secs(5));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut extensions = super::staged_cluster_tests::staged(&target);
+    let dialed = DialedEndpoint::default();
+    extensions.insert(dialed.clone());
+    let super::CalloutResponse::Streaming { mut body, .. } =
+        executor.run(&streaming, &get(), extensions, deadline).await.unwrap()
+    else {
+        panic!("expected an open stream");
+    };
+    let mut reply = get();
+    reply.method = http::Method::POST;
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(dialed.follow_up().unwrap());
+    extensions.insert(dialed.clone());
+    assert_eq!(
+        run_buffered(&executor, &buffered, &reply, extensions)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(target.active_requests(), 1);
+    assert!(dialed.follow_up().is_none(), "the buffered reply clears the stream pin");
+    assert_eq!(super::tests::drain(&mut body).await.unwrap(), b"done");
+    assert_eq!(target.active_requests(), 0);
+    backend.await.unwrap();
+}
+
+#[test]
+fn follow_up_claims_fresh_admission_after_release_or_repin() {
+    let address = "127.0.0.1:8080";
+    let target = ClusterRef::resolve(&cluster(&[address.parse().unwrap()], "max_connections: 1\n")).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.extensions.insert(StagedCluster::new(&target));
+    let (_, parent) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
+    let report = DialedEndpoint::default();
+    report.set(Arc::from(address));
+    report.opened_stream(&parent);
+    let pin = report.follow_up().unwrap();
+
+    ctx.extensions.insert(pin.clone().with_endpoint(address));
+    assert!(
+        matches!(super::staged_cluster::stage_cluster(&mut ctx, false), Err(err) if err.to_string().contains("max_connections"))
+    );
+    drop(parent);
+    assert_eq!(target.active_requests(), 0);
+    let other = target.admit().unwrap();
+    ctx.extensions.insert(pin.clone());
+    assert!(
+        matches!(super::staged_cluster::stage_cluster(&mut ctx, false), Err(err) if err.to_string().contains("max_connections"))
+    );
+    drop(other);
+    ctx.extensions.insert(pin);
+    let (_, fresh) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
+    assert_eq!(target.active_requests(), 1);
+    drop(fresh);
+    assert_eq!(target.active_requests(), 0);
+}

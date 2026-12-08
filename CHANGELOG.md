@@ -381,6 +381,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   applications observe peer closure, and server-initiated closure waits
   for the peer within a bounded deadline.
 
+- Replies staged with `DialedEndpoint::follow_up()` can complete when an
+  open cluster stream holds the last `max_connections` slot (#1747).
+
 - Streaming callouts release their admission slot within the stream deadline
   even when returning the connection to the pool stalls after EOF.
 
