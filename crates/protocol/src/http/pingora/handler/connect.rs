@@ -20,6 +20,7 @@
 mod tunnel;
 
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -36,6 +37,7 @@ use tracing::{Instrument as _, debug, info, warn};
 use tunnel::{TunnelCloseReason, TunnelStats, pump};
 
 use super::{
+    HttpHandlerOptions,
     body_util::BodyFilterOutput,
     inbound_admission::admit_inbound_session,
     request_body_filter::run_request_body,
@@ -91,6 +93,9 @@ pub(super) struct ForwardProxyRuntime {
     /// Host-to-ports destination matcher.
     matcher: SniMatcher<Vec<u16>>,
 
+    /// IP-literal destinations the rules list, each with its port.
+    addresses: BTreeSet<std::net::SocketAddr>,
+
     /// How long the tunnel may stay idle before closing, and the read and
     /// write timeout toward the destination an absolute-form request is
     /// forwarded to when no pipeline-selected upstream takes it.
@@ -107,44 +112,79 @@ pub(super) struct ForwardProxyRuntime {
 impl ForwardProxyRuntime {
     /// Build the runtime from validated configuration.
     ///
+    /// The block is validated again here, listed addresses included: a
+    /// config built in code skips the checks deserialization and
+    /// [`Config::validate`] run, and a listed address skips the
+    /// private-address guard, so a listed loopback or metadata address needs
+    /// [`HttpHandlerOptions::allow_private_endpoints`] here too.
+    ///
     /// # Errors
     ///
-    /// Returns [`ProxyError`] when the destination matcher cannot be
-    /// built. The patterns were already validated at config load; a
-    /// failed rebuild fails the listener rather than silently allowing
-    /// every destination.
+    /// Returns [`ProxyError`] when the block fails
+    /// [`ForwardProxyConfig::validate`] or
+    /// [`ForwardProxyConfig::validate_listed_addresses`]. A failed check
+    /// fails the listener rather than silently allowing or dropping
+    /// destinations.
+    ///
+    /// [`Config::validate`]: praxis_core::config::Config::validate
     pub(super) fn try_from_config(
         config: &ForwardProxyConfig,
-        allow_private_upstreams: bool,
+        options: &HttpHandlerOptions,
     ) -> Result<Self, ProxyError> {
+        config.validate()?;
+        config.validate_listed_addresses(options.allow_private_endpoints)?;
         Ok(Self {
             allow_all: config.allow_destinations.is_empty(),
             matcher: config.destination_matcher()?,
+            addresses: config.destination_addresses(),
             idle_timeout: Duration::from_millis(config.idle_timeout_ms),
             max_duration: config.max_duration_secs.map(Duration::from_secs),
-            allow_private_upstreams,
+            allow_private_upstreams: options.allow_private_upstreams,
         })
     }
 
     /// Whether `host`:`port` passes the destination rules.
     fn destination_allowed(&self, host: &str, port: u16) -> bool {
         self.allow_all
+            || self.listed_address(host, port)
             || self
                 .matcher
                 .lookup(host)
                 .is_some_and(|ports| ports.is_empty() || ports.contains(&port))
     }
 
+    /// Whether `host`:`port` is an IP-literal destination the rules list.
+    ///
+    /// `host` is in canonical form (see [`destination`]), as the listed
+    /// addresses are, so the comparison is exact.
+    fn listed_address(&self, host: &str, port: u16) -> bool {
+        host.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| self.addresses.contains(&std::net::SocketAddr::new(ip, port)))
+    }
+
+    /// Whether `host`:`port` may be dialed at a private or reserved
+    /// address.
+    ///
+    /// `insecure_options.allow_private_upstreams` allows every destination.
+    /// Otherwise only an address the rules list does: the operator chose
+    /// it, as with a cluster endpoint, and loading gated it with
+    /// `insecure_options.allow_private_endpoints`. Every destination a
+    /// client chooses, names included, still meets the guard.
+    fn private_allowed(&self, host: &str, port: u16) -> bool {
+        self.allow_private_upstreams || self.listed_address(host, port)
+    }
+
     /// Whether `host` is an IP literal in a private or reserved range that
-    /// the private-address guard refuses.
+    /// the private-address guard refuses on `port`.
     ///
     /// The HTTP upstream resolver checks only names it resolves and trusts
     /// literals, which in reverse-proxy mode come from validated config.
     /// Forward-proxy destinations come from the client, so a literal is
     /// checked here, with the same ranges (IPv4-mapped and NAT64 forms
-    /// included) the CONNECT dialer applies.
-    fn private_literal_refused(&self, host: &str) -> bool {
-        !self.allow_private_upstreams
+    /// included) the CONNECT dialer applies, and the same exemptions (see
+    /// [`private_allowed`](Self::private_allowed)).
+    fn private_literal_refused(&self, host: &str, port: u16) -> bool {
+        !self.private_allowed(host, port)
             && host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| is_private_upstream_ip(&ip))
@@ -796,12 +836,15 @@ async fn dial_destination(
         send_rejection_for(session, Rejection::status(403), ctx).await;
         return Ok(None);
     }
-    // The TCP proxy's private/reserved-IP guard, so a CONNECT cannot reach
-    // loopback or RFC 1918 space without
-    // `insecure_options.allow_private_upstreams`.
+    // The private/reserved-IP guard, so a CONNECT cannot reach loopback or
+    // RFC 1918 space without `insecure_options.allow_private_upstreams` or a
+    // rule listing the address. It runs here first for its log, which names
+    // the narrow fix; `connect_resolved` applies the TCP proxy's guard again.
     let upstream = match resolve_destination(address, host, port).await {
-        Some(addrs) => connect_resolved(address, &addrs, forward_proxy.allow_private_upstreams).await,
-        None => None,
+        Some(addrs) if !private_answer_refused(forward_proxy, address, host, port, &addrs) => {
+            connect_resolved(address, &addrs, forward_proxy.private_allowed(host, port)).await
+        },
+        Some(_) | None => None,
     };
     let Some(upstream) = upstream else {
         ctx.stamp_error_type(ERROR_TYPE_UPSTREAM_UNAVAILABLE);
@@ -831,6 +874,53 @@ async fn resolve_destination(address: &str, host: &str, port: u16) -> Option<Vec
         .await
         .inspect_err(|error| warn!(destination = %address, error = %error, "CONNECT destination did not resolve"))
         .ok()
+}
+
+/// What a refused private or reserved IP-literal destination's log says
+/// would allow it, narrowest first.
+const PRIVATE_LITERAL_HINT: &str = "to allow it, list the address and its port in \
+    forward_proxy.allow_destinations (a loopback, link-local, or cloud-metadata address also needs \
+    insecure_options.allow_private_endpoints), or set insecure_options.allow_private_upstreams to \
+    allow every private destination";
+
+/// What a refused name's log says would allow its private or reserved
+/// answer: names keep the guard, so the narrow fix is an IP rule.
+const PRIVATE_ANSWER_HINT: &str = "a name keeps the private-address guard; to allow one address, \
+    list it and its port in forward_proxy.allow_destinations and send requests to the address (a \
+    loopback, link-local, or cloud-metadata address also needs \
+    insecure_options.allow_private_endpoints), or set insecure_options.allow_private_upstreams to \
+    allow every private destination";
+
+/// Whether the private-address guard refuses the destination's resolved
+/// `addrs`, after logging why and what would allow it.
+///
+/// A private or reserved answer is refused unless
+/// [`private_allowed`](ForwardProxyRuntime::private_allowed). The CONNECT
+/// dialer's own guard would refuse the same answers, but its log names only
+/// the global `insecure_options.allow_private_upstreams`.
+fn private_answer_refused(
+    forward_proxy: &ForwardProxyRuntime,
+    address: &str,
+    host: &str,
+    port: u16,
+    addrs: &[std::net::SocketAddr],
+) -> bool {
+    let Some(private) = find_private_addr(addrs).filter(|_| !forward_proxy.private_allowed(host, port)) else {
+        return false;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        warn!(
+            destination = %address,
+            "forward-proxy destination is a private/reserved IP address; {PRIVATE_LITERAL_HINT}"
+        );
+    } else {
+        warn!(
+            destination = %address,
+            ip = %private,
+            "forward-proxy destination resolves to a private/reserved IP address; {PRIVATE_ANSWER_HINT}"
+        );
+    }
+    true
 }
 
 /// Filter metadata key holding how a tunnel closed
@@ -990,23 +1080,18 @@ fn authority_port(authority: &http::uri::Authority, default_port: u16) -> Option
 /// blocking thread per name, and client names never fill the shared cache.
 /// A name with any private or reserved answer is refused unless
 /// `insecure_options.allow_private_upstreams` is set, as the CONNECT dialer
-/// refuses it. IPv4 is preferred, as for configured endpoints. `None`,
-/// after logging why, when there is nothing to dial.
+/// refuses it; an IP literal the rules list on this port passes, with the
+/// same exemption the CONNECT dialer gives it
+/// ([`private_allowed`](ForwardProxyRuntime::private_allowed)). IPv4 is
+/// preferred, as for configured endpoints. `None`, after logging why, when
+/// there is nothing to dial.
 async fn checked_dial_address(
     forward_proxy: &ForwardProxyRuntime,
     destination: &ConnectDestination,
 ) -> Option<std::net::SocketAddr> {
     let address = dial_address(destination);
     let addrs = resolve_destination(&address, &destination.host, destination.port).await?;
-    if !forward_proxy.allow_private_upstreams
-        && let Some(private) = find_private_addr(&addrs)
-    {
-        warn!(
-            destination = %address,
-            ip = %private,
-            "forward request destination resolves to a private/reserved address; \
-             set insecure_options.allow_private_upstreams to allow"
-        );
+    if private_answer_refused(forward_proxy, &address, &destination.host, destination.port, &addrs) {
         return None;
     }
     addrs
@@ -1223,11 +1308,10 @@ fn refuse_destination(
         warn!(destination = %address, "forward request destination denied by allow_destinations");
         return Some((403, ERROR_TYPE_FILTER_REJECT));
     }
-    if forward_proxy.private_literal_refused(&destination.host) {
+    if forward_proxy.private_literal_refused(&destination.host, destination.port) {
         warn!(
             destination = %address,
-            "forward request destination is a private/reserved IP address; \
-             set insecure_options.allow_private_upstreams to allow"
+            "forward request destination is a private/reserved IP address; {PRIVATE_LITERAL_HINT}"
         );
         return Some((502, ERROR_TYPE_UPSTREAM_UNAVAILABLE));
     }
@@ -1493,10 +1577,20 @@ mod tests {
         assert_eq!(absolute_name("internal"), "internal.", "single label too");
     }
 
-    /// Build a runtime from YAML configuration text.
+    /// Build a runtime from YAML configuration text with the default options.
     fn runtime(config: &str) -> ForwardProxyRuntime {
+        runtime_with(config, &HttpHandlerOptions::default()).unwrap()
+    }
+
+    /// Build a runtime from YAML configuration text with `options`.
+    fn runtime_with(config: &str, options: &HttpHandlerOptions) -> Result<ForwardProxyRuntime, ProxyError> {
         let config: ForwardProxyConfig = serde_yaml::from_str(config).unwrap();
-        ForwardProxyRuntime::try_from_config(&config, false).unwrap()
+        ForwardProxyRuntime::try_from_config(&config, options)
+    }
+
+    /// Handler options with `insecure_options.allow_private_upstreams` set.
+    fn allowing_private_upstreams() -> HttpHandlerOptions {
+        HttpHandlerOptions::default().with_allow_private_upstreams(true)
     }
 
     #[test]
@@ -1540,16 +1634,16 @@ allow_destinations:
             "64:ff9b::a00:1",
         ] {
             assert!(
-                forward_proxy.private_literal_refused(host),
+                forward_proxy.private_literal_refused(host, 80),
                 "{host} is private or reserved and must be refused"
             );
         }
         assert!(
-            !forward_proxy.private_literal_refused("93.184.215.14"),
+            !forward_proxy.private_literal_refused("93.184.215.14", 80),
             "a public literal is not refused"
         );
         assert!(
-            !forward_proxy.private_literal_refused("localhost"),
+            !forward_proxy.private_literal_refused("localhost", 80),
             "names are checked when they resolve, not here"
         );
     }
@@ -1557,8 +1651,185 @@ allow_destinations:
     #[test]
     fn private_literal_destinations_pass_with_allow_private_upstreams() {
         let config: ForwardProxyConfig = serde_yaml::from_str("enabled: true\n").unwrap();
-        let forward_proxy = ForwardProxyRuntime::try_from_config(&config, true).unwrap();
-        assert!(!forward_proxy.private_literal_refused("127.0.0.1"));
+        let forward_proxy = ForwardProxyRuntime::try_from_config(&config, &allowing_private_upstreams()).unwrap();
+        assert!(!forward_proxy.private_literal_refused("127.0.0.1", 80));
+        assert!(forward_proxy.private_allowed("localhost", 80), "names too");
+    }
+
+    /// Destination rules listing loopback `127.0.0.1:11434` and `[::1]:11434`
+    /// beside a host pattern.
+    const LISTED_LOOPBACK: &str = r#"
+enabled: true
+allow_destinations:
+  - host: api.example.com
+    port: 443
+  - host: 127.0.0.1
+    port: 11434
+  - host: "::1"
+    port: 11434
+"#;
+
+    /// A runtime for [`LISTED_LOOPBACK`], with `allow_private_endpoints` and
+    /// without `allow_private_upstreams`.
+    fn runtime_with_listed_loopback() -> ForwardProxyRuntime {
+        runtime_with(
+            LISTED_LOOPBACK,
+            &HttpHandlerOptions::default().with_allow_private_endpoints(true),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn runtime_refuses_a_sensitive_listed_address_by_default() {
+        // A listener built in code never meets Config::validate, so the
+        // runtime gates the address that skips the private-address guard.
+        for rules in [
+            LISTED_LOOPBACK,
+            "enabled: true\nallow_destinations:\n  - host: 169.254.169.254\n    port: 80\n",
+        ] {
+            for options in [HttpHandlerOptions::default(), allowing_private_upstreams()] {
+                let err = runtime_with(rules, &options)
+                    .err()
+                    .expect("a sensitive listed address fails the listener");
+                assert!(err.to_string().contains("allow_private_endpoints"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn private_network_listed_address_loads_with_the_default_options() {
+        let forward_proxy = runtime("enabled: true\nallow_destinations:\n  - host: 10.0.0.5\n    port: 8080\n");
+        assert!(!forward_proxy.private_literal_refused("10.0.0.5", 8080));
+    }
+
+    #[test]
+    fn runtime_refuses_rules_that_skipped_validation() {
+        // Rules built in code never meet the check deserialization runs.
+        for (rule, error) in [
+            (
+                praxis_core::config::DestinationRule {
+                    host: "10.0.0.5".to_owned(),
+                    port: None,
+                },
+                "needs a port",
+            ),
+            (
+                praxis_core::config::DestinationRule {
+                    host: "64:ff9b::a9fe:a9fe".to_owned(),
+                    port: Some(80),
+                },
+                "NAT64",
+            ),
+        ] {
+            let mut config: ForwardProxyConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+            let host = rule.host.clone();
+            config.allow_destinations.push(rule);
+            let err = ForwardProxyRuntime::try_from_config(&config, &HttpHandlerOptions::default())
+                .err()
+                .expect("an invalid rule fails the listener");
+            assert!(err.to_string().contains(error), "{host}: {err}");
+        }
+    }
+
+    #[test]
+    fn runtime_allows_listed_addresses_on_their_port_only() {
+        let forward_proxy = runtime_with_listed_loopback();
+        assert!(forward_proxy.destination_allowed("127.0.0.1", 11434));
+        assert!(forward_proxy.destination_allowed("::1", 11434));
+        assert!(forward_proxy.destination_allowed("api.example.com", 443));
+        assert!(
+            !forward_proxy.destination_allowed("127.0.0.1", 8080),
+            "another port of a listed address is denied"
+        );
+        assert!(
+            !forward_proxy.destination_allowed("10.0.0.1", 11434),
+            "an unlisted address is denied"
+        );
+        assert!(
+            !forward_proxy.destination_allowed("localhost", 11434),
+            "a name for a listed address is not the address"
+        );
+    }
+
+    #[test]
+    fn listed_private_address_passes_the_private_guard() {
+        let forward_proxy = runtime_with_listed_loopback();
+        assert!(
+            !forward_proxy.private_literal_refused("127.0.0.1", 11434),
+            "the operator listed this address"
+        );
+        assert!(!forward_proxy.private_literal_refused("::1", 11434));
+        assert!(
+            forward_proxy.private_allowed("127.0.0.1", 11434),
+            "the CONNECT dial too"
+        );
+        assert!(
+            forward_proxy.private_literal_refused("127.0.0.1", 8080),
+            "other ports of the address keep the guard"
+        );
+        assert!(
+            forward_proxy.private_literal_refused("169.254.169.254", 80),
+            "unlisted private addresses keep the guard"
+        );
+        assert!(
+            !forward_proxy.private_allowed("localhost", 11434),
+            "a name keeps the guard: its answers are not what the operator listed"
+        );
+    }
+
+    #[test]
+    fn listed_address_matches_every_connect_spelling() {
+        // CONNECT targets are canonicalized before the rules see them;
+        // absolute-form targets in another spelling are refused at parse.
+        let forward_proxy = runtime_with_listed_loopback();
+        for target in ["[0:0:0:0:0:0:0:1]:11434", "[::ffff:127.0.0.1]:11434"] {
+            let parsed = parse_destination(target).unwrap();
+            assert!(
+                forward_proxy.destination_allowed(&parsed.host, parsed.port),
+                "{target} names a listed address"
+            );
+        }
+    }
+
+    #[test]
+    fn private_answer_refused_spares_only_a_listed_address_on_its_port() {
+        let forward_proxy = runtime_with_listed_loopback();
+        let loopback = ["127.0.0.1:11434".parse().unwrap()];
+        for (host, port, addrs, refused) in [
+            ("127.0.0.1", 11434, &loopback[..], false),
+            ("127.0.0.1", 8080, &["127.0.0.1:8080".parse().unwrap()][..], true),
+            ("localhost", 11434, &loopback[..], true),
+            (
+                "api.example.com",
+                443,
+                &["93.184.215.14:443".parse().unwrap()][..],
+                false,
+            ),
+        ] {
+            assert_eq!(
+                private_answer_refused(&forward_proxy, &format!("{host}:{port}"), host, port, addrs),
+                refused,
+                "{host}:{port}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn absolute_form_dial_passes_the_guard_for_a_listed_address_only() {
+        // The forwarded request's own check on the resolved answers gives a
+        // listed address the exemption the CONNECT dialer gives it, and no
+        // more: another port, or a name answering with the address, keeps
+        // the guard.
+        let forward_proxy = runtime_with_listed_loopback();
+        for (target, dialed) in [
+            ("http://127.0.0.1:11434/", Some("127.0.0.1:11434")),
+            ("http://[::1]:11434/", Some("[::1]:11434")),
+            ("http://127.0.0.1:8080/", None),
+            ("http://localhost:11434/", None),
+        ] {
+            let addr = checked_dial_address(&forward_proxy, &forwarded(target).destination).await;
+            assert_eq!(addr.map(|addr| addr.to_string()).as_deref(), dialed, "{target}");
+        }
     }
 
     #[test]
@@ -2349,7 +2620,7 @@ allow_destinations:
         let port = listener.local_addr().unwrap().port();
         let destination = tokio::spawn(async move { listener.accept().await.map(|(stream, _peer)| stream) });
         let config = serde_yaml::from_str("enabled: true\n").unwrap();
-        let forward_proxy = ForwardProxyRuntime::try_from_config(&config, true).unwrap();
+        let forward_proxy = ForwardProxyRuntime::try_from_config(&config, &allowing_private_upstreams()).unwrap();
         let (mut client, server) = tokio::io::duplex(65_536);
         let raw = format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         client.write_all(raw.as_bytes()).await.unwrap();
@@ -2784,7 +3055,7 @@ allow_destinations:
     async fn names_resolve_through_the_per_call_resolver_and_private_answers_are_refused() {
         let destination = forwarded("http://localhost:8080/").destination;
         let config: ForwardProxyConfig = serde_yaml::from_str("enabled: true\n").unwrap();
-        let allowing = ForwardProxyRuntime::try_from_config(&config, true).unwrap();
+        let allowing = ForwardProxyRuntime::try_from_config(&config, &allowing_private_upstreams()).unwrap();
         let addr = checked_dial_address(&allowing, &destination)
             .await
             .expect("localhost must resolve");
@@ -2800,7 +3071,7 @@ allow_destinations:
     #[tokio::test]
     async fn ip_literal_destinations_are_dialed_as_given() {
         let config: ForwardProxyConfig = serde_yaml::from_str("enabled: true\n").unwrap();
-        let allowing = ForwardProxyRuntime::try_from_config(&config, true).unwrap();
+        let allowing = ForwardProxyRuntime::try_from_config(&config, &allowing_private_upstreams()).unwrap();
         for (target, expected) in [
             ("http://10.0.0.1:8080/", "10.0.0.1:8080"),
             ("http://[::1]:8080/", "[::1]:8080"),
@@ -2831,7 +3102,7 @@ allow_destinations:
         for target in ["http://[::1]/", "http://[fd00::1]:8080/", "https://[64:ff9b::a00:1]/"] {
             let parsed = forwarded(target);
             assert!(
-                forward_proxy.private_literal_refused(&parsed.destination.host),
+                forward_proxy.private_literal_refused(&parsed.destination.host, parsed.destination.port),
                 "{target} must be refused"
             );
         }
