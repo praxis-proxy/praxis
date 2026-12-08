@@ -31,7 +31,7 @@ use crate::http::pingora::{
 const SESSION_LIMIT: Duration = Duration::from_secs(3600);
 /// Maximum interval without a complete inbound message or outbound work.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
-/// Maximum time allotted to an application write or server-initiated close.
+/// Maximum time allotted to an application write or session teardown.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Offer the handshake to claim-capable filters that ran in the request phase.
@@ -161,21 +161,27 @@ async fn drive(
     drop(inbound);
     drop(outbound);
     let Some(result) = result else {
-        wire.shutdown().await;
-        return finish_peer_close(application).await;
+        return finish_peer_close(wire.shutdown(), application).await;
     };
     drop(application);
     let _close = tokio::time::timeout(WRITE_LIMIT, wire.close(result)).await;
     result == CloseCode::Error
 }
 
-/// Allow bounded application cleanup after the peer has closed.
-async fn finish_peer_close(application: impl Future<Output = Result<(), FilterError>>) -> bool {
-    match tokio::time::timeout(WRITE_LIMIT, application).await {
+/// Shut down the transport before application cleanup, sharing one deadline.
+async fn finish_peer_close(
+    shutdown: impl Future<Output = ()>,
+    application: impl Future<Output = Result<(), FilterError>>,
+) -> bool {
+    let teardown = async move {
+        shutdown.await;
+        application.await
+    };
+    match tokio::time::timeout(WRITE_LIMIT, teardown).await {
         Ok(Ok(())) => false,
         Ok(Err(error)) => !is_session_closed(error.as_ref()),
         Err(_elapsed) => {
-            tracing::warn!("managed WebSocket application exceeded peer-close cleanup deadline");
+            tracing::warn!("managed WebSocket peer-close teardown exceeded deadline");
             true
         },
     }
@@ -293,7 +299,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn peer_close_cleanup_timeout_reports_failure() {
-        assert!(finish_peer_close(pending()).await);
+        let started = tokio::time::Instant::now();
+        assert!(finish_peer_close(tokio::time::sleep(Duration::from_secs(3)), pending()).await);
+        assert_eq!(started.elapsed(), WRITE_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_close_shutdown_drops_application_at_deadline() {
+        let (sender, receiver) = oneshot::channel::<()>();
+        let application = async move {
+            assert!(sender.send(()).is_ok());
+            Ok(())
+        };
+        let started = tokio::time::Instant::now();
+        assert!(finish_peer_close(pending(), application).await);
+        assert_eq!(started.elapsed(), WRITE_LIMIT);
+        assert!(receiver.await.is_err());
     }
 
     #[tokio::test]
