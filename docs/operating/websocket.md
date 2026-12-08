@@ -96,10 +96,11 @@ HTTP/2 requests go through the normal filter pipeline.
 With the protocol crate's experimental `managed-websocket` feature, a
 claim-capable top-level HTTP filter may return a configured exact path from
 `HttpFilter::managed_websocket_path`. For example, reserving `/v1/responses`
-sends GET requests on that path to the configured owner after request policy.
-The query string does not affect the match. POST on the same path follows the
-ordinary HTTP pipeline. A GET without a valid local handshake receives a local
-error. A terminal HTTP filter response keeps its original status. If the
+makes Praxis check the GET handshake before request filters run. A malformed
+handshake receives a local error before authentication or rate-limit filters see
+it. A valid handshake runs through request policy before Praxis offers it to
+the owner. The query string does not affect the match. POST on the same path
+follows the ordinary HTTP pipeline. A terminal HTTP filter response keeps its original status. If the
 pipeline continues, Praxis returns 403 when filters rewrite the target, skip
 the owner, or the owner declines. Exclude the reserved GET from path rewrites.
 Pipeline construction rejects duplicate paths, branch-local reservations,
