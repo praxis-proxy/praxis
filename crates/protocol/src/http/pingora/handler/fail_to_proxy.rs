@@ -286,7 +286,7 @@ async fn handle_downstream(
 fn is_connection_dead(etype: &ErrorType) -> bool {
     matches!(
         etype,
-        ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed
+        ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed | ErrorType::H2Error
     )
 }
 
@@ -886,6 +886,11 @@ mod tests {
     #[test]
     fn connection_closed_is_dead() {
         assert!(is_connection_dead(&ErrorType::ConnectionClosed));
+    }
+
+    #[test]
+    fn h2_reset_is_dead() {
+        assert!(is_connection_dead(&ErrorType::H2Error));
     }
 
     #[test]

@@ -209,7 +209,9 @@ impl Drop for ScopedSubrequestContext<'_> {
         if !lease.release() {
             return;
         }
-        if let (Some(reselector), Some(upstream)) = (&self.ctx.endpoint_reselector, &self.ctx.upstream) {
+        if let Some(endpoint_lease) = self.ctx.endpoint_lease.take() {
+            endpoint_lease.release();
+        } else if let (Some(reselector), Some(upstream)) = (&self.ctx.endpoint_reselector, &self.ctx.upstream) {
             reselector.release(&upstream.address);
         }
         tracing::debug!("returned a sub-request's cluster admission slot without a response phase");
@@ -270,6 +272,7 @@ pub(super) fn build_sub_filter_context<'a>(
         route_retry_policy: None,
         hedge_policy: None,
         cluster_admission: None,
+        endpoint_lease: None,
         endpoint_reselector: None,
         pinned_endpoint_address: None,
         structured_metadata: HashMap::new(),

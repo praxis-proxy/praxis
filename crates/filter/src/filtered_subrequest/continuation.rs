@@ -229,6 +229,7 @@ impl FilteredSubrequestContinuation {
             route_retry_policy: None,
             hedge_policy: None,
             cluster_admission: None,
+            endpoint_lease: None,
             endpoint_reselector: None,
             pinned_endpoint_address: None,
             session_stores: self.pipeline.session_stores(),

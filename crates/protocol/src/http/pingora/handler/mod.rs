@@ -1215,6 +1215,7 @@ mod tests {
             }),
             extensions,
             attempted_endpoints: Vec::new(),
+            endpoint_lease: None,
             filter_metadata,
             filter_state,
             executed_branch_filters: vec![false, true, true],

@@ -597,6 +597,9 @@ pub struct HttpFilterContext<'a> {
     /// returns the slot when the lease goes away.
     pub cluster_admission: Option<Arc<praxis_core::retry::AdmissionLease>>,
 
+    /// The selected endpoint reservation, if load balancing counted one.
+    pub endpoint_lease: Option<Arc<crate::EndpointLease>>,
+
     /// Reselector for alternate-host retries after connect/response failure.
     pub endpoint_reselector: Option<Arc<crate::EndpointReselector>>,
     /// Address of an endpoint pinned by session affinity.
@@ -696,8 +699,12 @@ impl HttpFilterContext<'_> {
         }
 
         tracing::trace!("releasing in-flight counter");
-        if selected && let (Some(reselector), Some(upstream)) = (&self.endpoint_reselector, &self.upstream) {
-            reselector.release(&upstream.address);
+        if selected {
+            if let Some(lease) = &self.endpoint_lease {
+                lease.release();
+            } else if let (Some(reselector), Some(upstream)) = (&self.endpoint_reselector, &self.upstream) {
+                reselector.release(&upstream.address);
+            }
         }
     }
 

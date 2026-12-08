@@ -198,7 +198,28 @@ pub(in crate::http) async fn execute(
     }
 
     let span = ctx.request_span.clone();
-    let pipeline_result = run_pipeline(pipeline, request, ctx).instrument(span).await;
+    let pipeline_result = match Box::pin(super::run_until_downstream_closes(
+        session,
+        run_pipeline(pipeline, request, ctx).instrument(span),
+    ))
+    .await
+    {
+        Ok(result) => result,
+        Err(closed) => {
+            let error = super::downstream_close_error(closed);
+            // `run_pipeline` owns the request while it is pending, so its
+            // write-back cannot populate the snapshot after cancellation.
+            // Preserve the ingress request for completion observers and
+            // fallback access logging before handing the error to Pingora.
+            snapshot_for_early_exit(session, ctx);
+            ctx.ended_by_client = true;
+            ctx.stamp_error_type(crate::http::pingora::metrics::error_type_for(
+                error.etype(),
+                error.esource(),
+            ));
+            return Err(error);
+        },
+    };
 
     match pipeline_result {
         Ok(PipelineResult {
@@ -396,6 +417,7 @@ pub(in crate::http) async fn run_pipeline(
         route_retry_policy,
         hedge_policy,
         cluster_admission,
+        endpoint_lease,
         endpoint_reselector,
         extensions,
         filter_metadata,
@@ -515,6 +537,7 @@ pub(in crate::http) async fn run_pipeline(
             filter_ctx.route_retry_policy,
             filter_ctx.hedge_policy,
             filter_ctx.cluster_admission,
+            filter_ctx.endpoint_lease,
             filter_ctx.endpoint_reselector,
             filter_ctx.extensions,
             filter_ctx.filter_metadata,
@@ -574,6 +597,7 @@ pub(in crate::http) async fn run_pipeline(
     ctx.upstream = upstream;
     ctx.selected_endpoint_index = selected_endpoint_index;
     ctx.cluster_admission = cluster_admission;
+    ctx.endpoint_lease = endpoint_lease;
     ctx.endpoint_reselector = endpoint_reselector;
 
     match action {
