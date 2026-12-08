@@ -45,15 +45,15 @@ pub use pingora::{health, metrics};
 /// # Errors
 /// Returns a configuration error for reservations on an unsupported listener.
 pub fn validate_managed_websocket_support(
-    listener: &praxis_core::config::Listener,
+    listener_name: &str,
+    protocol: Option<praxis_core::config::ProtocolKind>,
     pipeline: &praxis_filter::FilterPipeline,
 ) -> Result<(), praxis_core::ProxyError> {
     if pipeline.requires_managed_websocket()
-        && (!cfg!(feature = "managed-websocket") || listener.protocol != praxis_core::config::ProtocolKind::Http)
+        && (!cfg!(feature = "managed-websocket") || protocol != Some(praxis_core::config::ProtocolKind::Http))
     {
         return Err(praxis_core::ProxyError::Config(format!(
-            "listener '{}' requires an HTTP adapter built with managed-websocket for its reserved routes",
-            listener.name
+            "listener '{listener_name}' requires an HTTP adapter built with managed-websocket for its reserved routes"
         )));
     }
     Ok(())

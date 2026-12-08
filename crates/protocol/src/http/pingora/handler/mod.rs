@@ -283,7 +283,7 @@ pub(super) fn load_http_handler_with_overload(
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<(), praxis_core::ProxyError> {
-    crate::http::validate_managed_websocket_support(listener, &pipeline.load())?;
+    crate::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline.load())?;
     let downstream_read_timeout = listener.downstream_read_timeout_ms.map(Duration::from_millis);
     let downstream_keepalive_timeout_secs = listener
         .downstream_keepalive_timeout_ms

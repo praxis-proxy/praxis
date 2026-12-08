@@ -310,6 +310,10 @@ impl FilterPipeline {
 
     /// Whether this pipeline requires downstream managed WebSocket admission.
     #[must_use]
+    #[cfg_attr(
+        not(feature = "managed-websocket"),
+        expect(clippy::unused_self, reason = "builds without reservations have no route table")
+    )]
     pub fn requires_managed_websocket(&self) -> bool {
         #[cfg(feature = "managed-websocket")]
         {

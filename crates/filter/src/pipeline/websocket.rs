@@ -69,6 +69,7 @@ impl Routes {
             || !path
                 .parse::<http::uri::PathAndQuery>()
                 .is_ok_and(|parsed| parsed.path() == path)
+            || crate::has_dot_dot_traversal(path)
         {
             return Err(format!("managed WebSocket reservation '{path}' must be an exact URI path").into());
         }

@@ -1492,6 +1492,27 @@ mod tests {
             }
         }
 
+        #[test]
+        fn managed_reservation_swap_requires_a_known_http_listener() {
+            use praxis_core::config::ProtocolKind;
+            let reserved = Arc::new(build_claimants("- filter: reserved").unwrap());
+            for protocol in [None, Some(ProtocolKind::Tcp), Some(ProtocolKind::Http)] {
+                let old = Arc::new(build_claimants("[]").unwrap());
+                let pipelines = crate::ListenerPipelines::with_protocols(
+                    std::collections::HashMap::from([("web".into(), Arc::clone(&old))]),
+                    protocol.into_iter().map(|kind| ("web".into(), kind)).collect(),
+                );
+                pipelines.swap("web", Arc::clone(&reserved));
+                let installed = pipelines.get("web").unwrap().load_full();
+                let expected = if protocol == Some(ProtocolKind::Http) {
+                    &reserved
+                } else {
+                    &old
+                };
+                assert!(Arc::ptr_eq(&installed, expected));
+            }
+        }
+
         #[tokio::test]
         async fn skipped_or_rewritten_owner_refuses_the_reserved_get() {
             for yaml in [
