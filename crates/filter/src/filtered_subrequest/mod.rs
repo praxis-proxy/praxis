@@ -1450,7 +1450,7 @@ impl FilteredSubrequestExecutor {
                                         let (status, kind) = classify_transport_failure(&error);
                                         warn!(step = label, %error, status, "filtered sub-request buffered transport failure");
                                         let response =
-                                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
+                                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None };
                                         if matches!(error, SubRequestError::Connect(_)) {
                                             // Connection refused/unreachable: remember
                                             // it and try the next validated address.
@@ -1467,7 +1467,7 @@ impl FilteredSubrequestExecutor {
                                 // no TLS name): remember it and try the next
                                 // validated address.
                                 attempt = Some((
-                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() },
+                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() , trailers: None },
                                     ResponseOrigin::Transport,
                                     Some(TransportFailure::Connect),
                                 ));
@@ -1484,7 +1484,7 @@ impl FilteredSubrequestExecutor {
                             (502, TransportFailure::Connect)
                         };
                         (
-                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() },
+                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None },
                             ResponseOrigin::Transport,
                             Some(kind),
                         )
@@ -1592,7 +1592,7 @@ impl FilteredSubrequestExecutor {
                             Ok(RawResponse::Streaming {
                                 body: Box::new(response.body),
                                 outcome: SubrequestOutcome {
-                                    response: SubResponse { version: http::Version::HTTP_11, status: status.as_u16(), headers, body: Bytes::new() },
+                                    response: SubResponse { version: http::Version::HTTP_11, status: status.as_u16(), headers, body: Bytes::new() , trailers: None },
                                     origin: ResponseOrigin::Upstream,
                                     transport_error: None,
                                 },
@@ -1602,7 +1602,7 @@ impl FilteredSubrequestExecutor {
                             let (status, kind) = classify_transport_failure(&error);
                             transport_outcome_inner.response(status);
                             warn!(step = label, %error, status, "filtered sub-request streaming transport failure");
-                            let response = SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
+                            let response = SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None };
                             response_header.status = http::StatusCode::from_u16(status)
                                 .map_err(|source| -> FilterError { source.into() })?;
                             filter_ctx.response_header = Some(&mut response_header);
@@ -1626,6 +1626,7 @@ impl FilteredSubrequestExecutor {
                                     status: metadata.status.as_u16(),
                                     headers,
                                     body: response.body,
+                                    trailers: None,
                                 },
                                 origin: ResponseOrigin::Transport,
                                 transport_error: Some(kind),
@@ -1716,6 +1717,7 @@ impl FilteredSubrequestExecutor {
                     status: 504,
                     headers: HeaderMap::new(),
                     body: Bytes::new(),
+                    trailers: None,
                 },
                 origin: ResponseOrigin::Transport,
                 transport_error: Some(TransportFailure::DeadlineExceeded),

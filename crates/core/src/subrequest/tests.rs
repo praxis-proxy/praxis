@@ -271,6 +271,7 @@ fn subresponse_clone_preserves_fields() {
         status: 200,
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"world"),
+        trailers: None,
     };
     let cloned = resp.clone();
     assert_eq!(cloned.status, 200);
@@ -830,6 +831,7 @@ fn circuit_guard_success_records_success() {
         status: 200,
         headers: HeaderMap::new(),
         body: Bytes::new(),
+        trailers: None,
     });
     guard.finalize(&result);
     assert!(registry.precheck(&key), "peer should remain healthy after success");
@@ -3705,4 +3707,165 @@ fn transport_error_keeps_the_http2_class_on_the_attempt() {
         );
         assert_eq!(progress.exchange_failure(), expected, "the attempt keeps the class");
     }
+}
+
+// -----------------------------------------------------------------------------
+// HTTP/2 response trailers (#1740)
+// -----------------------------------------------------------------------------
+
+async fn spawn_h2_backend_with_trailers(
+    body: &'static [u8],
+    grpc_status: &'static str,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                while let Some(result) = connection.accept().await {
+                    let (_, mut respond) = result.unwrap();
+                    let response = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send_stream = respond.send_response(response, false).unwrap();
+                    send_stream.send_data(Bytes::from_static(body), false).unwrap();
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static(grpc_status));
+                    trailers.append("x-repeat", HeaderValue::from_static("a"));
+                    trailers.append("x-repeat", HeaderValue::from_static("b"));
+                    send_stream.send_trailers(trailers).unwrap();
+                }
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn buffered_h2_preserves_body_then_trailers() {
+    let (addr, backend) = spawn_h2_backend_with_trailers(b"hello", "0").await;
+    let client = super::client::SubRequestClient::new(test_connector(1, None));
+    let response = Box::pin(client.execute(
+        &h2_peer(addr),
+        &get_request("/trailers-ok"),
+        1024,
+        Duration::from_secs(5),
+        None,
+    ))
+    .await
+    .expect("body then trailers must complete cleanly");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body.as_ref(), b"hello");
+    let trailers = response.trailers.expect("trailers must be exposed");
+    assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+    let repeats: Vec<_> = trailers.get_all("x-repeat").iter().collect();
+    assert_eq!(repeats.len(), 2, "repeated trailer fields are preserved");
+    backend.abort();
+}
+
+#[tokio::test]
+async fn buffered_h2_preserves_nonzero_grpc_status_trailers() {
+    let (addr, backend) = spawn_h2_backend_with_trailers(b"payload", "8").await;
+    let client = super::client::SubRequestClient::new(test_connector(1, None));
+    let response = Box::pin(client.execute(
+        &h2_peer(addr),
+        &get_request("/trailers-exhausted"),
+        1024,
+        Duration::from_secs(5),
+        None,
+    ))
+    .await
+    .expect("nonzero grpc-status is still a clean transport completion");
+    assert_eq!(response.body.as_ref(), b"payload");
+    assert_eq!(
+        response.trailers.as_ref().and_then(|t| t.get("grpc-status")).unwrap(),
+        "8"
+    );
+    backend.abort();
+}
+
+#[tokio::test]
+async fn buffered_h2_reuses_connection_across_different_trailers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let connections_backend = Arc::clone(&connections);
+    let backend = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            connections_backend.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                let mut call = 0_u8;
+                while let Some(result) = connection.accept().await {
+                    let (_, mut respond) = result.unwrap();
+                    let response = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send_stream = respond.send_response(response, false).unwrap();
+                    let (body, status) = if call == 0 {
+                        (Bytes::from_static(b"first"), "0")
+                    } else {
+                        (Bytes::from_static(b"second"), "8")
+                    };
+                    call = call.saturating_add(1);
+                    send_stream.send_data(body, false).unwrap();
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static(status));
+                    send_stream.send_trailers(trailers).unwrap();
+                }
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let client = super::client::SubRequestClient::new(test_connector(4, None));
+    let peer = h2_peer(addr);
+    let first = Box::pin(client.execute(&peer, &get_request("/one"), 1024, Duration::from_secs(5), None))
+        .await
+        .expect("first call");
+    let second = Box::pin(client.execute(&peer, &get_request("/two"), 1024, Duration::from_secs(5), None))
+        .await
+        .expect("second call");
+    assert_eq!(first.body.as_ref(), b"first");
+    assert_eq!(first.trailers.as_ref().unwrap().get("grpc-status").unwrap(), "0");
+    assert_eq!(second.body.as_ref(), b"second");
+    assert_eq!(second.trailers.as_ref().unwrap().get("grpc-status").unwrap(), "8");
+    assert_eq!(
+        connections.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "both calls must reuse one HTTP/2 connection after clean trailer completion"
+    );
+    backend.abort();
+}
+
+#[tokio::test]
+async fn streaming_h2_completes_after_body_then_trailers() {
+    let (addr, backend) = spawn_h2_backend_with_trailers(b"stream", "0").await;
+    let client = super::client::SubRequestClient::new(test_connector(1, None));
+    let limits = StreamLimits {
+        idle_timeout: Duration::from_secs(5),
+        max_stream_duration: None,
+        max_total_bytes: None,
+    };
+    let StreamingSubResponse { status, mut body, .. } = Box::pin(client.send_streaming(
+        &h2_peer(addr),
+        &get_request("/stream-trailers"),
+        Duration::from_secs(5),
+        limits,
+        None,
+    ))
+    .await
+    .expect("streaming path must finish after draining trailers");
+    assert_eq!(status, 200);
+    let mut collected = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.unwrap() {
+        collected.extend_from_slice(&chunk);
+    }
+    assert_eq!(collected, b"stream");
+    assert!(body.is_done());
+    backend.abort();
 }

@@ -1270,6 +1270,7 @@ mod tests {
                         version: http::Version::HTTP_11,
                         headers: http::HeaderMap::new(),
                         body: bytes::Bytes::new(),
+                        trailers: None,
                     },
                 )),
                 transport_failure: Some(failure),
@@ -1286,6 +1287,7 @@ mod tests {
             version: http::Version::HTTP_11,
             headers: http::HeaderMap::new(),
             body: bytes::Bytes::new(),
+            trailers: None,
         };
         let failures: [(crate::FilterError, &str); 3] = [
             (
