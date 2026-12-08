@@ -99,6 +99,16 @@ pub trait HttpFilter: Send + Sync {
         false
     }
 
+    /// Reserve GET on one exact URI path for this top-level claimant, including
+    /// requests with missing upgrade headers. Query parameters do not affect matching.
+    /// Return a stable path from this filter's configuration. When request filters
+    /// continue to upgrade dispatch, a skipped claimant
+    /// or a `Pass` on its path causes a local refusal, as does a rewritten target.
+    #[cfg(feature = "managed-websocket")]
+    fn managed_websocket_path(&self) -> Option<&str> {
+        None
+    }
+
     /// Decide whether to claim a validated handshake after request authorization.
     /// The protocol layer calls this hook only for filters declaring the capability.
     #[cfg(feature = "managed-websocket")]

@@ -38,3 +38,23 @@ pub use pingora::{
     handler::{HttpHandlerOptions, load_http_handler, load_http_handler_with_options},
 };
 pub use pingora::{health, metrics};
+
+/// Check that the selected adapter can enforce the pipeline's reserved GET paths.
+/// Called before registering a listener or installing its replacement pipeline.
+///
+/// # Errors
+/// Returns a configuration error for reservations on an unsupported listener.
+pub fn validate_managed_websocket_support(
+    listener: &praxis_core::config::Listener,
+    pipeline: &praxis_filter::FilterPipeline,
+) -> Result<(), praxis_core::ProxyError> {
+    if pipeline.requires_managed_websocket()
+        && (!cfg!(feature = "managed-websocket") || listener.protocol != praxis_core::config::ProtocolKind::Http)
+    {
+        return Err(praxis_core::ProxyError::Config(format!(
+            "listener '{}' requires an HTTP adapter built with managed-websocket for its reserved routes",
+            listener.name
+        )));
+    }
+    Ok(())
+}

@@ -7,6 +7,10 @@
 #
 #   Client -> WS -> Praxis :8080 -> WS -> Backend :3000
 #
+# An embedder can add its registered managed_echo filter to main to reserve
+# GET /echo and forward POST /echo. Run this variant with:
+#   cargo test -p praxis-tests-integration --features managed-websocket --test suite reserved_get_and_http_post_share_one_listener
+#
 # Usage:
 #   cargo run -p praxis-proxy -- -c examples/configs/protocols/websocket.yaml
 

@@ -170,6 +170,7 @@ check-features: ## check each optional feature on its own
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
+	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
 	@for f in policy-builtins config-reload admin-api otel basic-auth-filter \
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
@@ -838,7 +839,7 @@ HYPER_CARGO_ARGS        := -p praxis-proxy --no-default-features --features $(HY
 # TLS health probes and the forward-proxy runtime select Pingora's transport
 # and cannot join a hyper build.
 hyper-suite-features = $(shell $(XTASK_FIPS) features --except pingora --except tls-health-check \
-	--except forward-proxy $(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
+	--except forward-proxy --except managed-websocket $(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
 HYPER_BIN               := PRAXIS_BIN=$(abspath $(HYPER_TARGET_DIR))/debug/praxis
 # The parity record: tests that do not pass on hyper yet, one per line with
 # its bucket in a comment, skipped by name so the suites stay untouched. A

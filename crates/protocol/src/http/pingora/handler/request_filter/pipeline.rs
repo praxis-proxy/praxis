@@ -127,8 +127,17 @@ pub(in crate::http) async fn execute(
         return Ok(true);
     }
     #[cfg(feature = "managed-websocket")]
-    let managed_offer = (ctx.admitted_websocket.is_some() && pipeline.managed_websocket_claimants().next().is_some())
-        .then(|| crate::http::pingora::local_upgrade::PreparedLocalWebSocket::prepare(session));
+    let managed_offer =
+        match super::managed_websocket::prepare(pipeline, &request, session, ctx.admitted_websocket.is_some()) {
+            Ok(offer) => offer,
+            Err(rejection) => {
+                ctx.stamp_error_type("managed_websocket_admission");
+                ctx.request_snapshot.get_or_insert(request);
+                snapshot_for_early_exit(session, ctx);
+                send_rejection_for(session, rejection, ctx).await;
+                return Ok(true);
+            },
+        };
     record_session_addrs(session, ctx);
     let ssl_digest = session.digest().and_then(|d| d.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
@@ -1409,6 +1418,123 @@ mod tests {
                 assert_eq!(context.target().path(), "/ws");
                 assert!(matches!(io.receive().await?, Some(ManagedWebSocketMessage::Text(text)) if text.is_empty()));
                 io.send(ManagedWebSocketMessage::Text("ok".into())).await
+            }
+        }
+
+        /// A configured application can claim or decline its reserved path.
+        struct Reserved;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for Reserved {
+            fn name(&self) -> &'static str {
+                "reserved"
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+
+            fn can_claim_managed_websocket(&self) -> bool {
+                true
+            }
+
+            fn managed_websocket_path(&self) -> Option<&str> {
+                Some("/ws")
+            }
+
+            async fn on_managed_websocket(&self, context: &ManagedWebSocketContext) -> ManagedWebSocketDecision {
+                assert_eq!(context.target().path(), "/ws");
+                if context.target().query() == Some("claim") {
+                    return ManagedWebSocketDecision::Claim(Box::new(Claim));
+                }
+                ManagedWebSocketDecision::Pass
+            }
+        }
+
+        /// Build a listener with a reserved and a legacy claimant from normal filter entries.
+        fn build_claimants(yaml: &str) -> Result<FilterPipeline, FilterError> {
+            let mut registry = FilterRegistry::with_builtins();
+            registry.register(
+                "reserved",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(Reserved)))),
+            )?;
+            registry.register(
+                "managed_claim",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(Claim)))),
+            )?;
+            let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(yaml)?;
+            FilterPipeline::build_with_chains(
+                &mut entries,
+                &registry,
+                &std::collections::HashMap::new(),
+                &praxis_core::config::InsecureOptions::default(),
+                &[],
+            )
+        }
+
+        #[test]
+        fn rejects_ambiguous_or_fail_open_reservations_at_build() {
+            for (yaml, message) in [
+                (
+                    "- filter: reserved\n- filter: reserved",
+                    "duplicate managed WebSocket reservation",
+                ),
+                (
+                    "- filter: reserved\n  failure_mode: open",
+                    "requires failure_mode: closed",
+                ),
+                (
+                    "- filter: managed_claim\n  branch_chains: [{name: nested, rejoin: next, chains: [{name: nested_chain, filters: [{filter: reserved}]}]}]",
+                    "must reserve paths at the top level",
+                ),
+            ] {
+                assert!(build_claimants(yaml).err().unwrap().to_string().contains(message));
+            }
+        }
+
+        #[tokio::test]
+        async fn skipped_or_rewritten_owner_refuses_the_reserved_get() {
+            for yaml in [
+                "- filter: managed_claim\n- filter: reserved\n  conditions: [{when: {methods: [POST]}}]",
+                "- filter: path_rewrite\n  strip_prefix: /ws\n- filter: reserved",
+            ] {
+                let pipeline = build_claimants(yaml).unwrap();
+                let (mut client, server) = tokio::io::duplex(2048);
+                client.write_all(b"GET /ws?claim HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                let mut ctx = make_ctx();
+                assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+                assert_eq!(session.response_written().unwrap().status, http::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    ctx.error_type,
+                    Some(crate::http::pingora::metrics::ERROR_TYPE_FILTER_REJECT)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn reserved_get_fails_locally_while_post_and_other_paths_continue() {
+            let pipeline = participant_pipeline("reserved", || Box::new(Reserved));
+            let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            for (method, path, headers, status) in [
+                ("GET", "/ws", "", Some(http::StatusCode::BAD_REQUEST)),
+                ("GET", "/ws?lane=1", upgrade, Some(http::StatusCode::FORBIDDEN)),
+                ("GET", "/another", upgrade, None),
+                ("POST", "/ws", "Content-Length: 0\r\n", None),
+            ] {
+                let (mut client, server) = tokio::io::duplex(2048);
+                let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                assert_eq!(
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                        .await
+                        .unwrap(),
+                    status.is_some()
+                );
+                assert_eq!(session.response_written().map(|response| response.status), status);
             }
         }
 

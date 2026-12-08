@@ -283,6 +283,7 @@ pub(super) fn load_http_handler_with_overload(
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<(), praxis_core::ProxyError> {
+    crate::http::validate_managed_websocket_support(listener, &pipeline.load())?;
     let downstream_read_timeout = listener.downstream_read_timeout_ms.map(Duration::from_millis);
     let downstream_keepalive_timeout_secs = listener
         .downstream_keepalive_timeout_ms
@@ -323,8 +324,7 @@ pub(super) fn load_http_handler_with_overload(
         lifecycle,
     );
     handler.overload = Arc::clone(&overload);
-    wire_service(server, listener, handler, cert_watcher_shutdowns, overload)?;
-    Ok(())
+    wire_service(server, listener, handler, cert_watcher_shutdowns, overload)
 }
 
 /// Create a Pingora HTTP proxy service, bind the listener, and add it to the server.
