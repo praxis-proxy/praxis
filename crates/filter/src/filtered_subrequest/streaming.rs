@@ -332,7 +332,8 @@ impl FilteredStreamingBody {
                 self.continuation.response_body_bytes = 0;
                 (buffer.total_bytes() != 0).then(|| buffer.freeze())
             } else {
-                // Completion observers still see the termination or suppression marker.
+                // Only an explicit recovery may emit and charge a new completion body.
+                crate::cancel_download_pace(&mut self.continuation.extensions);
                 if let Some(pending) = self.continuation.extensions.get_mut::<PendingStreamChunks>() {
                     drop(pending.drain_chunks());
                 }
@@ -449,11 +450,11 @@ impl FilteredStreamingBody {
             return Ok(None);
         }
         if self.buffer.is_some() {
-            // Admit this callback's pacing charge while holding generated output until release.
-            self.enqueue_callback(None);
-        } else {
-            self.enqueue_filtered(body);
+            // The download plan accumulates charges per schedule. Leave it unspent until
+            // the consumer can pull the released prefix or selected completion output.
+            return Ok(None);
         }
+        self.enqueue_filtered(body);
         Box::pin(self.release_pending()).await
     }
 
@@ -1675,6 +1676,48 @@ pub(crate) mod tests {
             schedule.prepare(100).delay().is_zero(),
             "a failed completion must not keep the burst charged"
         );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    async fn withheld_output() -> (FilteredStreamingBody, Arc<crate::bandwidth::Schedule>) {
+        let (mut body, schedule) = paced_output(1, 100, 0, 0);
+        body.buffer = Some(crate::BodyBuffer::new(100));
+        for _ in 0..2 {
+            let chunk = Bytes::from(vec![b'x'; 50]);
+            body.retain_upstream_chunk(Some(chunk)).unwrap();
+            crate::bandwidth::push_download(&mut body.continuation.extensions, schedule.prepare(50));
+            assert!(body.release_filtered(None).await.unwrap().is_none());
+        }
+        (body, schedule)
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn abandoned_buffer_preserves_the_shared_download_burst() {
+        let (mut body, schedule) = withheld_output().await;
+        crate::StreamingResponseBody::cancel(&mut body).await;
+        assert!(schedule.prepare(100).delay().is_zero());
+
+        let (mut body, schedule) = withheld_output().await;
+        crate::StreamingResponseBody::suppress(&mut body).await.unwrap();
+        assert!(schedule.prepare(100).delay().is_zero());
+
+        let (mut body, schedule) = withheld_output().await;
+        body.handle_upstream_error(SubRequestError::DeadlineExceeded)
+            .await
+            .unwrap();
+        assert!(schedule.prepare(100).delay().is_zero());
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn delivered_buffer_charges_the_shared_download_burst_at_handoff() {
+        let (mut body, schedule) = withheld_output().await;
+        body.handle_upstream_eof().unwrap();
+        let mut selected = body.deferred_completion_output.take().unwrap();
+        assert!(schedule.prepare(100).delay().is_zero(), "EOF still precedes hand-off");
+        assert_eq!(selected.next_chunk(|_| Ok(())).await.unwrap().unwrap().len(), 100);
+        assert!(schedule.prepare(100).delay() > Duration::from_secs(90));
     }
 
     #[cfg(feature = "bandwidth")]
