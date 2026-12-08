@@ -12,7 +12,7 @@ use praxis_filter::{
 };
 use praxis_test_utils::{
     custom_filter_yaml, free_port, http_get, http_send, parse_body, parse_header, parse_status, registry_with,
-    simple_proxy_yaml, start_backend_with_shutdown, start_proxy, start_proxy_with_registry,
+    simple_proxy_yaml, start_backend_with_shutdown, start_echo_backend, start_proxy, start_proxy_with_registry,
 };
 
 // -----------------------------------------------------------------------------
@@ -174,7 +174,7 @@ fn external_filter_controls_error_response_envelope() {
 
 #[test]
 fn external_filter_controls_body_limit_rejection_envelope() {
-    let backend = start_backend_with_shutdown("ok");
+    let backend = start_echo_backend();
     let proxy_port = free_port();
     let yaml = format!(
         "body_limits:\n  max_request_bytes: 1024\n{}",
@@ -232,7 +232,7 @@ fn assert_early_body_limit_responses(
 
 #[test]
 fn body_formatter_shapes_rejection_after_an_accepted_chunk() {
-    let backend = start_backend_with_shutdown("ok");
+    let backend = start_echo_backend();
     let proxy_port = free_port();
     let yaml = format!(
         "body_limits:\n  max_request_bytes: 1024\n{}",
@@ -253,7 +253,7 @@ fn body_formatter_shapes_rejection_after_an_accepted_chunk() {
 
 #[test]
 fn body_limit_rejection_defaults_to_problem_details() {
-    let backend = start_backend_with_shutdown("ok");
+    let backend = start_echo_backend();
     let proxy_port = free_port();
     let yaml = format!(
         "body_limits:\n  max_request_bytes: 1024\n{}",
@@ -267,7 +267,7 @@ fn body_limit_rejection_defaults_to_problem_details() {
 
 #[test]
 fn chunked_body_limit_rejection_bypasses_compression() {
-    let backend = start_backend_with_shutdown("ok");
+    let backend = start_echo_backend();
     let proxy_port = free_port();
     let yaml = simple_proxy_yaml(proxy_port, backend.port()).replacen(
         "      - filter: router",
