@@ -152,7 +152,7 @@ connection, so lean-build checks work. Library consumers that depend on
 | `bound-upstream-request-body` | off (experimental) | The `HttpFilter::on_bound_upstream_request_body` hook. | For out-of-tree filters that inspect or rewrite the request body against the bound upstream. Pulls in `upstream-binding`. |
 | `chain-binding` | off (experimental) | The `register_chain_binding` outbound-callout API, deferred credentials, and cluster-staged callouts. | For out-of-tree callout filters. |
 | `spiffe` | off (experimental) | SPIFFE X.509-SVID mTLS peer identity and the `peer_identity_trust` filter. | On for mTLS peer-identity authorization. Adds `spiffe` and `x509-parser`. |
-| `access-log-syslog` | off (experimental) | The `access_log` filter's syslog sink. | On to ship access logs to a syslog collector. Adds the optional `syslog` crate. |
+| `access-log-syslog` | off (experimental) | The `access_log` filter's syslog sink. | On to ship access logs to a syslog collector. Adds the optional `logforth-syslog` crate. |
 | `managed-websocket` (protocol crate) | off (experimental) | Local HTTP/1.1 WebSocket transport. Enables the protocol crate’s `pingora` feature. | For library integration. Listener configuration support is planned separately. |
 | `tls-health-check` | off (experimental) | TLS handshakes and HTTPS active health probes. Selects Pingora. | Enables `health_check.type: tls`; HTTP probes on TLS clusters use HTTPS. See [health checking](health-checking.md#tls-and-https-probes). |
 | `hedged-requests` | off (experimental) | Races one idempotent request across healthy endpoints and returns the first successful response. | On when a route sets `hedge_policy` with `max_attempts` greater than 1. Off, the policy is still parsed and every request stays on one upstream. |
@@ -231,8 +231,8 @@ experimental build in production. Details beyond the table:
 - **`access-log-syslog`**: `sink: {type: syslog}` sends each record as an
   RFC 3164 message over a Unix socket, UDP, or TCP. Each message is capped at
   1024 bytes (RFC 3164 §4.1), so a longer record is truncated and a
-  structured (e.g. JSON) payload may not stay valid. The `syslog` crate is
-  crypto-free and kept out of the default and FIPS builds.
+  structured (e.g. JSON) payload may not stay valid. The `logforth-syslog` crate
+  is crypto-free and kept out of the default and FIPS builds.
 
 ## Notes
 

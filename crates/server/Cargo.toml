@@ -107,7 +107,7 @@ spiffe = ["praxis-protocol/spiffe", "praxis-filter/spiffe", "experimental"]
 # Hedged requests. Off by default; experimental.
 hedged-requests = ["praxis-protocol/hedged-requests", "experimental"]
 # The `access_log` syslog sink (RFC 3164 over unix/UDP/TCP). Off by default;
-# experimental. Pulls in the `syslog` crate, kept out of the default/FIPS builds.
+# experimental. Pulls in the `logforth-syslog` crate, kept out of the default/FIPS builds.
 access-log-syslog = ["praxis-filter/access-log-syslog", "experimental"]
 # The `policy` filter (Praxis Policy Engine). `policy-builtins`, on by
 # default, is the standard bundle: every builtin, the RustCrypto backend and

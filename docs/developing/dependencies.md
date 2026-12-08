@@ -74,7 +74,7 @@ maintainer or organization behind it.
 | rustls project / RustCrypto | `rustls`, `rcgen`, `sha2`, `subtle`, `zeroize`; `secrecy` (below) |
 | Observability | `metrics`, `metrics-exporter-prometheus` (metrics-rs); `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `tracing-opentelemetry` (OpenTelemetry project); `tonic`, `tonic-prost` (hyperium) |
 | Serialization | `serde`, `serde_json` (dtolnay). `yaml_serde`: drop-in continuation of the deprecated `serde_yaml`, maintained by The YAML Organization (<https://github.com/yaml/yaml-serde>, published by a YAML language co-creator). |
-| Other canonical ecosystem crates | `arc-swap`, `base64`, `chrono`, `clap`, `dashmap`, `nix`, `notify`, `percent-encoding`, `smallvec`, `thiserror`, `tikv-jemallocator` (TiKV project), `tokio-tungstenite` (tests), `quote` / `syn` (dtolnay, dev tooling), `criterion` / `plotters` (benchmarks), `tempfile`; `syslog` (below) |
+| Other canonical ecosystem crates | `arc-swap`, `base64`, `chrono`, `clap`, `dashmap`, `nix`, `notify`, `percent-encoding`, `smallvec`, `thiserror`, `tikv-jemallocator` (TiKV project), `tokio-tungstenite` (tests), `quote` / `syn` (dtolnay, dev tooling), `criterion` / `plotters` (benchmarks), `tempfile`; `logforth-syslog` (below) |
 
 **`secrecy`** wraps the credentials held by the `credential_injection` filter
 so they are not accidentally logged and are zeroized on drop. It is the
@@ -103,15 +103,13 @@ initialization and locking assumptions in `crates/server/src/allocator.rs`.
 Run its `purge_contract_matches_locked_allocator` test with `overload-actions`;
 update the version tripwire only after reviewing the new vendored source.
 
-**`syslog`** backs the `access_log` filter's RFC 3164 sink. It is optional,
-pulled in only by the off-by-default experimental `access-log-syslog` feature.
-It is the de-facto Rust syslog client, maintained by Geoffroy Couprie (author
-of `nom`) at <https://github.com/Geal/rust-syslog>, MIT-licensed. It has no
-cryptography of its own (message framing is plain formatting, transport is
-`std` sockets); it stays out of the default and FIPS builds only to keep those
-trees minimal. If it goes dormant, vendor its narrow surface: RFC 3164
-formatting over the `std::net` / `std::os::unix::net` sockets Praxis already
-constructs directly.
+**`logforth-syslog`** backs the `access_log` filter's RFC 3164 sink. It is
+optional, pulled in only by the off-by-default experimental
+`access-log-syslog` feature. Maintained by FastLabs at
+<https://github.com/fast/logforth> and Apache-2.0 licensed, it has no
+cryptography of its own (RFC 3164 formatting with local timezone support via
+`jiff`, and transport over `std` sockets); it stays out of the default and FIPS
+builds only to keep those trees minimal.
 
 ## Review Cadence
 

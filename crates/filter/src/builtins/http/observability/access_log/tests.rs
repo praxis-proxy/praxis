@@ -1736,7 +1736,7 @@ fn assert_rfc3164(line: &str, expect_hostname: bool) {
 #[cfg(feature = "access-log-syslog")]
 #[test]
 fn syslog_udp_sink_emits_rfc3164_with_hostname() {
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
     receiver.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let address = receiver.local_addr().unwrap().to_string();
 
@@ -1837,30 +1837,29 @@ fn remote_address_rejects_malformed_host_port() {
     }
 }
 
-/// A formatter standing in for a real sink in connection-level tests.
+/// RFC 3164 header context for a local collector.
 #[cfg(feature = "access-log-syslog")]
-fn test_formatter() -> Rfc3164Formatter {
-    Rfc3164Formatter {
-        priority_base: SyslogFacility::Local0.priority_base(),
-        hostname: None,
-        process: "praxis".to_owned(),
-        pid: std::process::id(),
-        octet_framed: false,
-    }
+fn test_context() -> SyslogContext {
+    SyslogContext::empty()
+        .with_facility(SyslogFacility::Local0.to_facility())
+        .with_app_name("praxis")
+        .with_proc_id(std::process::id().to_string())
 }
 
 #[cfg(feature = "access-log-syslog")]
 #[test]
 fn rfc3164_timestamp_renders_wall_clock_in_its_own_offset() {
-    // 12:00:00Z at UTC-04:00 is 08:00:00 local; the HEADER must carry local
-    // wall-clock time, not UTC (the crate's formatter would emit 12:00:00).
-    use chrono::{FixedOffset, TimeZone as _};
-    let offset = FixedOffset::west_opt(4 * 3600).unwrap();
-    let instant = offset.with_ymd_and_hms(2026, 1, 2, 8, 0, 0).unwrap();
-    assert_eq!(rfc3164_timestamp(&instant), "Jan  2 08:00:00");
-    // The same instant one zone east renders a different wall clock.
-    let east = FixedOffset::east_opt(2 * 3600).unwrap();
-    assert_eq!(rfc3164_timestamp(&instant.with_timezone(&east)), "Jan  2 14:00:00");
+    use logforth_syslog::jiff::{
+        Timestamp,
+        tz::{Offset, TimeZone},
+    };
+
+    let instant = SystemTime::try_from("2026-01-02T12:00:00Z".parse::<Timestamp>().unwrap()).unwrap();
+    for (hours, header) in [(-4, "<134>Jan  2 08:00:00 "), (2, "<134>Jan  2 14:00:00 ")] {
+        let zone = TimeZone::fixed(Offset::from_hours(hours).unwrap());
+        let record = format_rfc3164_record(&test_context(), instant, &zone, "test").unwrap();
+        assert!(record.starts_with(header.as_bytes()));
+    }
 }
 
 #[cfg(feature = "access-log-syslog")]
@@ -1875,13 +1874,13 @@ fn syslog_unix_write_times_out_when_collector_stalls() {
     let path = dir.path().join("stall.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
 
-    let mut logger =
-        connect_unix(test_formatter(), path.to_str(), Duration::from_millis(200)).expect("connect to collector");
+    let mut sender = connect_unix(path.to_str(), Duration::from_millis(200)).expect("connect to collector");
     let payload = "x".repeat(8192);
+    let record = format_rfc3164_record(&test_context(), SystemTime::now(), &TimeZone::UTC, &payload).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut timed_out = false;
     while Instant::now() < deadline {
-        if logger.info(&payload).is_err() {
+        if sender.send(&record).is_err() {
             timed_out = true;
             break;
         }
@@ -1897,10 +1896,7 @@ fn syslog_unix_write_times_out_when_collector_stalls() {
 fn rfc3164_message_is_capped_at_1024_bytes() {
     // RFC 3164 §4.1 limits a complete message to 1024 bytes; an overlong rendered
     // line must be truncated on the wire rather than sent in full.
-    let formatter = test_formatter();
-    let mut out = Vec::new();
-    <Rfc3164Formatter as LogFormat<String>>::format(&formatter, &mut out, Severity::LOG_INFO, "a".repeat(4096))
-        .unwrap();
+    let out = format_rfc3164_record(&test_context(), SystemTime::now(), &TimeZone::UTC, &"a".repeat(4096)).unwrap();
     assert!(
         out.len() <= RFC3164_MAX_BYTES,
         "RFC 3164 §4.1 caps the message at {RFC3164_MAX_BYTES} bytes, got {}",
@@ -1935,13 +1931,13 @@ fn syslog_writer_backs_off_after_a_failed_connect() {
         destination: SyslogDestination::Unix {
             path: Some("/nonexistent/praxis-syslog-test.sock".to_owned()),
         },
-        formatter: test_formatter(),
+        context: test_context(),
         dest: Arc::from("syslog:unix:/nonexistent/praxis-syslog-test.sock"),
     };
     let mut state = SyslogWriterState::default();
     assert!(!state.in_cooldown(), "no cooldown before the first attempt");
     state.emit(&target, "first");
-    assert!(state.logger.is_none(), "a missing socket must not yield a logger");
+    assert!(state.sender.is_none(), "a missing socket must not yield a sender");
     assert!(
         state.in_cooldown(),
         "a failed connect must start the reconnect cooldown"
