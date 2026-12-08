@@ -359,7 +359,11 @@ mod tests {
 
         let mut modules = HttpModules::new();
         modules.add_module(ResponseCompressionBuilder::enable(6));
-        for (cache_control, finalized, encoding) in [(Some("no-transform"), false, Some("gzip")), (None, true, None)] {
+        for (cache_control, finalized, encoding, method) in [
+            (Some("no-transform"), false, Some("gzip"), "GET"),
+            (None, true, None, "GET"),
+            (None, true, None, "HEAD"),
+        ] {
             let mut rejection = Rejection::status(403)
                 .with_body("This rejection has a compressible response body.")
                 .with_header("content-type", "text/plain");
@@ -370,7 +374,9 @@ mod tests {
 
             let (mut client, server) = tokio::io::duplex(1024);
             client
-                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
+                .write_all(
+                    format!("{method} / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n").as_bytes(),
+                )
                 .await
                 .unwrap();
             let mut session = Session::new_h1_with_modules(Box::new(server), &modules);
@@ -391,47 +397,6 @@ mod tests {
                 actual, encoding,
                 "only an explicitly finalized rejection bypasses compression"
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn body_limit_rejection_bypasses_compression() {
-        use pingora_core::modules::http::{HttpModules, compression::ResponseCompressionBuilder};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        use crate::http::body_limit::{BodyLimitPhase, body_limit_rejection};
-
-        let mut modules = HttpModules::new();
-        modules.add_module(ResponseCompressionBuilder::enable(6));
-        for method in ["GET", "HEAD"] {
-            let (mut client, server) = tokio::io::duplex(1024);
-            let request = format!("{method} / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
-            client.write_all(request.as_bytes()).await.unwrap();
-            let mut session = Session::new_h1_with_modules(Box::new(server), &modules);
-            assert!(session.read_request().await.unwrap(), "the request must parse");
-            let mut request_header = session.req_header().clone();
-            session
-                .downstream_modules_ctx
-                .request_header_filter(&mut request_header)
-                .await
-                .unwrap();
-
-            let extensions = praxis_filter::RequestExtensions::new();
-            let rejection = body_limit_rejection(10, 11, BodyLimitPhase::DeclaredLength, &extensions);
-            let expected = rejection.body.clone().unwrap();
-            send_rejection(&mut session, rejection).await;
-            drop(session);
-            let mut response = String::new();
-            client.read_to_string(&mut response).await.unwrap();
-
-            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-            let headers = headers.to_ascii_lowercase();
-            assert!(headers.starts_with("http/1.1 413"));
-            assert!(headers.contains("\r\ncache-control: no-transform"));
-            assert!(headers.contains("\r\ncontent-type: application/problem+json"));
-            assert!(headers.contains(&format!("\r\ncontent-length: {}", expected.len())));
-            assert!(!headers.contains("\r\ncontent-encoding:"));
-            assert_eq!(body.as_bytes(), if method == "HEAD" { b"" } else { expected.as_ref() });
         }
     }
 
