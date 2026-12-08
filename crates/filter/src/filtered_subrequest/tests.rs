@@ -1557,6 +1557,7 @@ fn response_continuation_retains_branch_execution_across_callbacks() {
             peer_identity: None,
             request_start: Instant::now(),
             subrequest_client: None,
+            job_handle: None,
             time_source: pipeline.time_source(),
         },
     );
@@ -1679,6 +1680,7 @@ fn sub_filter_context_inherits_parent_runtime_resources() {
             peer_identity: None,
             request_start: std::time::Instant::now(),
             subrequest_client: Some(&client),
+            job_handle: None,
             time_source: &time_source,
         },
     );

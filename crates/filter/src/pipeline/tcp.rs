@@ -543,6 +543,7 @@ mod tests {
             #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
             bound_clusters: Vec::new(),
             subrequest_client: None,
+            job_handle: None,
             may_select_streaming_subrequest_response: false,
             trace_context_filter_indices: Vec::new(),
             pipeline_extensions: Vec::new(),
