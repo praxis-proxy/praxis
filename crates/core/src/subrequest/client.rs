@@ -540,7 +540,7 @@ impl<C: Connector> SubRequestClient<C> {
         // not interim.
         let read_timeout = peer.connection.read_timeout;
         let mut interim_count = 0_u32;
-        let (status, version, resp_headers) = loop {
+        let (status, version, resp_headers, connection_nominated) = loop {
             let read_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
             if read_budget.is_zero() {
                 session.shutdown().await;
@@ -572,10 +572,15 @@ impl<C: Connector> SubRequestClient<C> {
                 }
                 continue;
             }
+            let connection_nominated = connection_nominated_tokens(candidate.headers)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             break (
                 candidate.status,
                 candidate.version,
                 sanitize_response_headers(candidate.headers),
+                connection_nominated,
             );
         };
         record_http_client_status(client_span, status);
@@ -600,6 +605,7 @@ impl<C: Connector> SubRequestClient<C> {
             status,
             version,
             headers: resp_headers,
+            connection_nominated,
             circuit_guard,
             permit,
             deadline,
@@ -950,6 +956,7 @@ impl<C: Connector> SubRequestClient<C> {
             status,
             version,
             headers: resp_headers,
+            connection_nominated,
             circuit_guard,
             permit: _permit,
             deadline,
@@ -1024,7 +1031,7 @@ impl<C: Connector> SubRequestClient<C> {
                     }
                 }
 
-                let trailers = match read_sanitized_trailers(&mut session, progress).await {
+                let trailers = match read_sanitized_trailers(&mut session, progress, &connection_nominated).await {
                     Ok(trailers) => trailers,
                     Err(err) => {
                         session.shutdown().await;
@@ -1149,7 +1156,19 @@ fn build_request_head(
 
 /// Copy the response headers that may cross the sub-request boundary.
 fn sanitize_response_headers(received: &HeaderMap) -> HeaderMap {
-    let nominated = connection_nominated_tokens(received);
+    sanitize_response_headers_with_nominations(received, &[])
+}
+
+/// Like [`sanitize_response_headers`], also stripping names nominated by
+/// `extra_nominated` (for example `Connection` tokens from the response head
+/// when sanitising terminal trailers after that header was already removed).
+pub(super) fn sanitize_response_headers_with_nominations(
+    received: &HeaderMap,
+    extra_nominated: &[String],
+) -> HeaderMap {
+    let from_map = connection_nominated_tokens(received);
+    let mut nominated: Vec<&str> = from_map;
+    nominated.extend(extra_nominated.iter().map(String::as_str));
     let mut headers = HeaderMap::with_capacity(received.len());
     for (name, value) in received {
         if is_boundary_stripped(name, &nominated) {
@@ -1161,14 +1180,18 @@ fn sanitize_response_headers(received: &HeaderMap) -> HeaderMap {
 }
 
 /// Drain terminal trailers after the body ends, applying the same boundary
-/// sanitisation as response headers.
+/// sanitisation as response headers, including head `Connection` nominations.
 async fn read_sanitized_trailers(
     session: &mut impl crate::egress::Session,
     progress: Option<&RequestProgress>,
+    head_nominated: &[String],
 ) -> Result<Option<Box<HeaderMap>>, SubRequestError> {
     match session.read_response_trailers().await {
         Ok(None) => Ok(None),
-        Ok(Some(raw)) => Ok(Some(Box::new(sanitize_response_headers(&raw)))),
+        Ok(Some(raw)) => Ok(Some(Box::new(sanitize_response_headers_with_nominations(
+            &raw,
+            head_nominated,
+        )))),
         Err(err) => Err(transport_error(err, progress)),
     }
 }

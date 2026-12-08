@@ -702,6 +702,25 @@ fn response_predicate_strips_hop_by_hop_headers() {
     );
 }
 
+#[test]
+fn trailer_sanitizer_strips_fields_nominated_only_on_the_response_head() {
+    let head_nominated = vec!["x-hop".to_owned()];
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-hop", "secret".parse().unwrap());
+    trailers.insert("grpc-status", "0".parse().unwrap());
+    trailers.append("x-repeat", "a".parse().unwrap());
+    trailers.append("x-repeat", "b".parse().unwrap());
+
+    let sanitized = super::client::sanitize_response_headers_with_nominations(&trailers, &head_nominated);
+    assert!(
+        sanitized.get("x-hop").is_none(),
+        "head Connection nominations must strip matching trailer fields"
+    );
+    assert_eq!(sanitized.get("grpc-status").unwrap(), "0");
+    let repeats: Vec<_> = sanitized.get_all("x-repeat").iter().collect();
+    assert_eq!(repeats.len(), 2, "ordinary repeated trailers are preserved");
+}
+
 // -----------------------------------------------------------------------------
 // Reserved header sanitization
 // -----------------------------------------------------------------------------
