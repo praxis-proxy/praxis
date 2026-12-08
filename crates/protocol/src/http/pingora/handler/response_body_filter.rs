@@ -46,6 +46,37 @@ pub(super) fn execute(
         .map_err(|reason| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason))
 }
 
+/// Run the end-of-stream body filters for a response whose upstream head
+/// ended the stream.
+///
+/// Pingora delivers no body task after such a head, but filters get one
+/// `end_of_stream` call for every response that can carry a body, as on the
+/// hyper backend. The head reaches the client with the stream already ended,
+/// so bytes a filter returns here cannot be sent and are dropped.
+#[cfg(feature = "pingora")]
+pub(super) fn end_at_head(
+    pipeline: &FilterPipeline,
+    status: http::StatusCode,
+    ctx: &mut PingoraRequestCtx,
+) -> pingora_core::Result<()> {
+    let bodyless = ctx
+        .request_snapshot
+        .as_ref()
+        .is_some_and(|request| praxis_filter::bodyless_response(status, &request.method));
+    if bodyless {
+        return Ok(());
+    }
+    let mut body = None;
+    execute(pipeline, &mut body, true, ctx)?;
+    if let Some(dropped) = body.filter(|bytes| !bytes.is_empty()) {
+        tracing::warn!(
+            bytes = dropped.len(),
+            "dropping response body bytes produced after the upstream ended the response at its head"
+        );
+    }
+    Ok(())
+}
+
 /// Run body filters on a response body chunk; the backend-neutral core of
 /// `execute`.
 ///

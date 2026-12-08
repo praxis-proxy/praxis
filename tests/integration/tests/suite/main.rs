@@ -104,6 +104,7 @@ mod query;
 mod rate_limit;
 #[cfg(feature = "pingora")]
 mod rejection_lifecycle;
+mod response_body_end_of_stream;
 mod response_framing;
 mod retry;
 mod route_templates;
@@ -135,7 +136,6 @@ mod tls_handshake_logging;
 mod trace_context_propagation;
 mod upstream_http2;
 mod upstream_requests_total;
-mod upstream_response_end_at_head;
 mod url_rewrite;
 mod url_target_tls;
 mod via;

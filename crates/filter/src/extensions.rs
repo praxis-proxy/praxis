@@ -56,16 +56,6 @@ pub struct ResponseTrailersPending;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpstreamForwardedEndpoint(pub Arc<str>);
 
-/// The upstream ended its final response with the response head.
-///
-/// Published by an HTTP adapter when the final head also ends the stream, as
-/// an HTTP/2 HEADERS frame with `END_STREAM` does. No response-body hook
-/// follows such a response. `Content-Length` alone cannot establish this: an
-/// HTTP/2 response may omit it and send DATA later. Informational heads never
-/// publish it.
-#[derive(Clone, Copy, Debug)]
-pub struct UpstreamResponseEndedAtHead;
-
 /// Trace ID of the exported root HTTP request span.
 ///
 /// Published by an HTTP adapter right after it creates the root `http_request`

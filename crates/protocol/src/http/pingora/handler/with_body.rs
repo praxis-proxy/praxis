@@ -640,10 +640,8 @@ impl ProxyHttp for PingoraHttpHandler {
         Self::CTX: Send + Sync,
     {
         // Pingora reports the end of stream only here; `response_filter` gets
-        // the head alone. Record it before the response filters run.
-        if end_of_stream && !upstream_response.status.is_informational() {
-            ctx.extensions.insert(praxis_filter::UpstreamResponseEndedAtHead);
-        }
+        // the head alone.
+        ctx.upstream_head_ended_stream = end_of_stream && !upstream_response.status.is_informational();
         Ok(())
     }
 
@@ -656,6 +654,8 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        // Taken before a status retry can return, so it never reaches the next attempt.
+        let ended_at_head = std::mem::take(&mut ctx.upstream_head_ended_stream);
         close_keepalive_under_overload(session, ctx.overload.as_deref());
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
@@ -675,6 +675,9 @@ impl ProxyHttp for PingoraHttpHandler {
             adjust_compression(session, upstream_response, pipeline.compression_config());
             if ctx.connection_upgraded {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
+            }
+            if ended_at_head {
+                response_body_filter::end_at_head(&pipeline, upstream_response.status, ctx)?;
             }
             Ok(())
         }
