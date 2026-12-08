@@ -16,7 +16,7 @@ use praxis_filter::{
     BodyAccess, BodyRequirement, FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter,
     HttpFilterContext,
 };
-use praxis_test_utils::{Backend, free_port, http_get, start_full_proxy_with_registry, wait_for_tcp};
+use praxis_test_utils::{Backend, bind_unique_port, free_port, http_get, start_full_proxy_with_registry, wait_for_tcp};
 
 /// How long a backend serves before it stops, so a proxy that never connects
 /// cannot hang a test.
@@ -74,8 +74,7 @@ enum Ending {
 /// Serve prior-knowledge HTTP/2 requests with real frames, answering each
 /// with the next scripted `(status, ending)`, until [`BACKEND_DEADLINE`].
 fn start_h2_backend(script: Vec<(u16, Ending)>) -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind HTTP/2 backend");
-    let port = listener.local_addr().expect("backend address").port();
+    let (listener, port) = bind_unique_port();
     listener.set_nonblocking(true).expect("nonblocking backend");
     let script = Arc::new(Mutex::new(VecDeque::from(script)));
     drop(std::thread::spawn(move || {
