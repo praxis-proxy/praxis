@@ -958,6 +958,7 @@ impl FilteredSubrequestExecutor {
             peer_identity: self.downstream.peer_identity.as_ref(),
             request_start: self.downstream.request_start,
             subrequest_client: Some(&self.client),
+            job_handle: pipeline.job_handle(),
             time_source: pipeline.time_source(),
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);

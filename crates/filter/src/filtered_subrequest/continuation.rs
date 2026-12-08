@@ -237,6 +237,7 @@ impl FilteredSubrequestContinuation {
             subrequest_client: completion
                 .and_then(|snapshot| snapshot.client.as_ref())
                 .or_else(|| self.pipeline.subrequest_client()),
+            job_handle: self.pipeline.job_handle(),
             subrequest_response_mode: completion.map_or(crate::SubRequestResponseMode::Streaming, |snapshot| {
                 snapshot.response_mode
             }),
