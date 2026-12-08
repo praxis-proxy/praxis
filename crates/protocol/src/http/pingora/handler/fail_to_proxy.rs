@@ -308,10 +308,6 @@ async fn write_error_response(
     done(err.status)
 }
 
-// -----------------------------------------------------------------------------
-// Response Writing (continued)
-// -----------------------------------------------------------------------------
-
 /// Build a response header with content-type and content-length.
 #[cfg(feature = "pingora")]
 fn build_header(status: u16, content_length: usize, content_type: HeaderValue) -> Option<pingora_http::ResponseHeader> {

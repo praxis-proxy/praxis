@@ -310,7 +310,11 @@ pub struct Rejection {
     /// Opt a finalized error into Pingora's direct writer, bypassing response modules.
     ///
     /// Pingora uses the direct writer only when a body is present and
-    /// `preserve_keepalive` is `false`. Other backends ignore this flag.
+    /// `preserve_keepalive` is `false`, because that writer closes the
+    /// connection. If `preserve_keepalive` is `true`, this flag is ignored and
+    /// response modules (such as compression) still apply. Other backends
+    /// ignore this flag. Prefer
+    /// [`with_finalized_envelope`](Self::with_finalized_envelope).
     pub finalized_error_envelope: bool,
 
     /// Response headers.
@@ -364,6 +368,17 @@ impl Rejection {
     /// Add a header to the rejection response.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Mark the body as a finalized error envelope.
+    ///
+    /// Pingora then writes it through the direct writer, bypassing response
+    /// modules. Ignored if keepalive is also preserved, since the direct writer
+    /// closes the connection. See
+    /// [`Rejection::finalized_error_envelope`].
+    pub fn with_finalized_envelope(mut self) -> Self {
+        self.finalized_error_envelope = true;
         self
     }
 
@@ -468,6 +483,12 @@ mod tests {
         assert!(r.body.is_none(), "body should default to None");
         assert!(!r.finalized_error_envelope, "direct delivery should be opt-in");
         assert!(!r.preserve_keepalive, "rejections should close by default");
+        assert!(
+            Rejection::status(413)
+                .with_finalized_envelope()
+                .finalized_error_envelope,
+            "with_finalized_envelope should set the flag"
+        );
     }
 
     #[test]

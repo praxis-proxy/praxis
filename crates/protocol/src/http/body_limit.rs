@@ -3,7 +3,9 @@
 
 //! Shared request-body limit diagnostics and declared-length admission.
 
-use praxis_filter::{BodyMode, ErrorResponseFormatterHandle, FilterPipeline, FormattedErrorResponse, Rejection};
+use praxis_filter::{
+    BodyMode, ErrorResponseFormatterHandle, FilterPipeline, FormattedErrorResponse, Rejection, RequestExtensions,
+};
 
 use crate::http::proxy_error::{ProxyError, format_error_response};
 
@@ -38,7 +40,7 @@ pub(in crate::http) fn body_limit_rejection(
     limit: usize,
     attempted: u64,
     phase: BodyLimitPhase,
-    extensions: &praxis_filter::RequestExtensions,
+    extensions: &RequestExtensions,
 ) -> Rejection {
     let bytes_seen = if matches!(phase, BodyLimitPhase::DeclaredLength) {
         0
@@ -68,8 +70,7 @@ pub(in crate::http) fn body_limit_rejection(
         http::header::CACHE_CONTROL,
         http::HeaderValue::from_static("no-transform"),
     );
-    let mut rejection = Rejection::status(413).with_body(body);
-    rejection.finalized_error_envelope = true;
+    let mut rejection = Rejection::status(413).with_body(body).with_finalized_envelope();
     rejection.header_map = Some(Box::new(headers));
     rejection
 }
@@ -85,7 +86,7 @@ pub(in crate::http) fn declared_body_rejection(
     headers: &http::HeaderMap,
     pipeline: &FilterPipeline,
     mode: BodyMode,
-    extensions: &praxis_filter::RequestExtensions,
+    extensions: &RequestExtensions,
 ) -> Option<Rejection> {
     if headers.contains_key(http::header::TRANSFER_ENCODING) {
         return None;
@@ -220,7 +221,7 @@ mod tests {
     #[test]
     fn shared_body_limit_rejections_have_a_problem_details_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     {
-        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &praxis_filter::RequestExtensions::new());
+        let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &no_extensions());
         let body = rejection.body.as_deref().ok_or("expected a rejection body")?;
         let json: serde_json::Value = serde_json::from_slice(body)?;
 
@@ -244,7 +245,7 @@ mod tests {
 
     #[test]
     fn body_limit_rejection_uses_the_installed_formatter() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut extensions = praxis_filter::RequestExtensions::new();
+        let mut extensions = RequestExtensions::new();
         extensions.insert(ErrorResponseFormatterHandle::new(TagFormatter));
         let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &extensions);
 
@@ -260,7 +261,7 @@ mod tests {
 
     #[test]
     fn body_limit_rejection_keeps_an_obs_text_content_type() {
-        let mut extensions = praxis_filter::RequestExtensions::new();
+        let mut extensions = RequestExtensions::new();
         extensions.insert(ErrorResponseFormatterHandle::new(ObsTextFormatter));
         let rejection = body_limit_rejection(10, 11, BodyLimitPhase::Global, &extensions);
 
@@ -311,8 +312,8 @@ mod tests {
     }
 
     /// Empty request extensions: no formatter installed.
-    fn no_extensions() -> praxis_filter::RequestExtensions {
-        praxis_filter::RequestExtensions::new()
+    fn no_extensions() -> RequestExtensions {
+        RequestExtensions::new()
     }
 
     /// Build an inspection pipeline with independent buffer and listener limits.
