@@ -9,13 +9,16 @@
 //! panic isolation. The runtime has process lifetime: it is created
 //! once at startup, survives config reloads, and drains on shutdown.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use praxis_filter::jobs::{JobHandle, JobId, JobSpec, JobSubmissionError, JobSubmitter};
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -26,7 +29,7 @@ use tracing::{debug, error, info, warn};
 /// Process-lifetime background job runtime.
 ///
 /// Created once at startup from the `jobs:` config section and stored
-/// in [`ServerState`](super::ServerState). The runtime outlives config
+/// in `ServerState`. The runtime outlives config
 /// reloads: filters submit through a [`JobHandle`] that wraps the
 /// runtime's [`JobRuntimeSubmitter`].
 pub(crate) struct JobRuntime {
@@ -151,11 +154,7 @@ async fn drain(tasks: &mut JoinSet<()>) {
 }
 
 /// Execute a single job with a per-job timeout.
-async fn execute_job(
-    label: String,
-    task: praxis_filter::jobs::JobFuture,
-    timeout: Duration,
-) {
+async fn execute_job(label: String, task: praxis_filter::jobs::JobFuture, timeout: Duration) {
     debug!(label, timeout_secs = timeout.as_secs(), "executing job");
     match tokio::time::timeout(timeout, task).await {
         Ok(Ok(())) => debug!(label, "job completed"),
@@ -188,12 +187,10 @@ struct JobRuntimeSubmitter {
 impl JobSubmitter for JobRuntimeSubmitter {
     fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError> {
         let id = JobId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.tx
-            .try_send(spec)
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => JobSubmissionError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => JobSubmissionError::NoRuntime,
-            })?;
+        self.tx.try_send(spec).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => JobSubmissionError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => JobSubmissionError::NoRuntime,
+        })?;
         debug!(%id, "job submitted");
         Ok(id)
     }

@@ -767,13 +767,10 @@ fn build_server_state(
     warn_policy_filter_without_feature(&registry);
 
     #[cfg(feature = "jobs-config")]
-    let (job_runtime, job_handle) = config
-        .jobs
-        .as_ref()
-        .map_or((None, None), |jobs_config| {
-            let (runtime, handle) = crate::jobs::JobRuntime::start(jobs_config);
-            (Some(runtime), Some(handle))
-        });
+    let (job_runtime, job_handle) = config.jobs.as_ref().map_or((None, None), |jobs_config| {
+        let (runtime, handle) = crate::jobs::JobRuntime::start(jobs_config);
+        (Some(runtime), Some(handle))
+    });
 
     let session_stores = Arc::new(praxis_filter::SessionStoreRegistry::new());
     let slow_start_registry = Arc::new(praxis_filter::SlowStartRegistry::new());
