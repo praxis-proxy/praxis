@@ -21,11 +21,11 @@ launch that are easy to miss, not every option in the configuration.
 
 ## Configuration and change control
 
-- [ ] Validate every candidate config with `praxis --validate` in CI before it
-  can reach an environment.
+- [ ] Validate each candidate in CI with
+  `praxis --validate --config "$candidate"` before it can reach an environment.
   [Validating configuration](configuration.md#validating-configuration)
-- [ ] Review the effective config with `praxis --dump`, so applied defaults and
-  resolved listener chains are visible.
+- [ ] Review its applied defaults and resolved listener chains with
+  `praxis --dump --config "$candidate"`.
   [Dumping config](configuration.md#dumping-effective-configuration)
 - [ ] Rehearse a reload on a running instance. [Rehearse a reload](reload.md)
 - [ ] Know which settings need a restart and which changes a reload rejects.
@@ -50,7 +50,8 @@ launch that are easy to miss, not every option in the configuration.
   you need. [Listener TLS](tls.md#listener-tls)
 - [ ] If upstream TLS is used, trust only the CAs you intend.
   [Cluster TLS](tls.md#cluster-tls), [CA trust](tls.md#ca-trust)
-- [ ] Arrange certificate rotation and confirm the hot-reload path works.
+- [ ] Rehearse certificate rotation. Verify new connections receive the renewed
+  certificate after hot-reload or, for static certificates, after a restart.
   [Certificate hot-reload](tls.md#certificate-hot-reload)
 - [ ] Protect the key files and set their permissions.
   [Certificate and key security](tls.md#certificate-and-key-security)
