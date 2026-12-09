@@ -27,12 +27,14 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+#[cfg(feature = "access-log-syslog")]
+use chrono::Local;
 use chrono::{DateTime, SecondsFormat, Utc};
 use http::header::HeaderName;
 #[cfg(feature = "access-log-syslog")]
 use logforth_syslog::{
-    Facility, Framing, Sender, Severity, SyslogContext, TcpSender, UdpSender, UnixStreamSender, format_rfc3164,
-    jiff::tz::TimeZone,
+    Facility, Framing, Sender, Severity, SyslogContext, TcpSender, UdpSender, UnixDatagramSender, UnixStreamSender,
+    UtcOffset, format_rfc3164,
 };
 use serde::Deserialize;
 use tracing::info;
@@ -875,42 +877,27 @@ fn cap_rfc3164(record: &mut Vec<u8>) {
 fn format_rfc3164_record(
     context: &SyslogContext,
     time: SystemTime,
-    tz: &TimeZone,
+    offset: UtcOffset,
     message: &str,
 ) -> Result<Vec<u8>, logforth_syslog::FormatError> {
     let mut buf = Vec::new();
-    format_rfc3164(&mut buf, context, Severity::Informational, time, tz, message.as_bytes())?;
+    format_rfc3164(
+        &mut buf,
+        context,
+        Severity::Informational,
+        time,
+        offset,
+        message.as_bytes(),
+    )?;
     cap_rfc3164(&mut buf);
     Ok(buf)
 }
 
-/// Connected transport for a formatted RFC 3164 record.
+/// Return the local UTC offset in effect at the record timestamp.
 #[cfg(feature = "access-log-syslog")]
-enum SyslogSender {
-    /// Transport with framing handled by logforth-syslog.
-    Logforth(Sender),
-    /// Local datagram socket with a bounded write timeout.
-    UnixDatagram(UnixDatagram),
-}
-
-#[cfg(feature = "access-log-syslog")]
-impl SyslogSender {
-    /// Send one complete record using the transport's framing.
-    fn send(&mut self, message: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::Logforth(sender) => sender.send(message),
-            Self::UnixDatagram(socket) => {
-                let written = socket.send(message)?;
-                if written != message.len() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "incomplete syslog datagram",
-                    ));
-                }
-                Ok(())
-            },
-        }
-    }
+fn local_utc_offset(time: SystemTime) -> UtcOffset {
+    let seconds = DateTime::<Local>::from(time).offset().local_minus_utc();
+    UtcOffset::from_seconds(seconds).unwrap_or(UtcOffset::UTC)
 }
 
 /// Destination and header fields shared across reconnects.
@@ -999,7 +986,7 @@ const SYSLOG_RECONNECT_COOLDOWN: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct SyslogWriterState {
     /// Active sender, or `None` before the first record and after a failure.
-    sender: Option<SyslogSender>,
+    sender: Option<Sender>,
     /// Rate-limits connect/write failure warnings.
     throttle: WriteWarnThrottle,
     /// When set, reconnect attempts are suppressed until this instant.
@@ -1030,7 +1017,8 @@ impl SyslogWriterState {
                 },
             },
         };
-        let record = match format_rfc3164_record(&target.context, SystemTime::now(), &TimeZone::system(), line) {
+        let now = SystemTime::now();
+        let record = match format_rfc3164_record(&target.context, now, local_utc_offset(now), line) {
             Ok(record) => record,
             Err(e) => {
                 self.throttle.warn_display(&target.dest, &e);
@@ -1057,7 +1045,7 @@ impl SyslogWriterState {
 
 /// (Re)connect the syslog sender for the target's destination.
 #[cfg(feature = "access-log-syslog")]
-fn connect_sender(target: &SyslogTarget) -> std::io::Result<SyslogSender> {
+fn connect_sender(target: &SyslogTarget) -> std::io::Result<Sender> {
     match &target.destination {
         SyslogDestination::Unix { path } => connect_unix(path.as_deref(), SYSLOG_IO_TIMEOUT),
         SyslogDestination::Udp { address } => connect_udp(address, SYSLOG_IO_TIMEOUT),
@@ -1101,10 +1089,10 @@ fn resolve_addrs(address: &str, timeout: Duration) -> std::io::Result<Vec<Socket
 /// with the socket-type mismatch, so a missing socket or denied permission surfaces as
 /// itself rather than a masked stream-connect error.
 #[cfg(feature = "access-log-syslog")]
-fn connect_unix(path: Option<&str>, timeout: Duration) -> std::io::Result<SyslogSender> {
+fn connect_unix(path: Option<&str>, timeout: Duration) -> std::io::Result<Sender> {
     let path = path.unwrap_or("/dev/log");
     match unix_datagram(path, timeout) {
-        Ok(socket) => Ok(SyslogSender::UnixDatagram(socket)),
+        Ok(socket) => Ok(Sender::from(UnixDatagramSender::from_socket(socket))),
         Err(e) if is_wrong_socket_type(&e) => connect_unix_stream_sender(path, timeout),
         Err(e) => Err(e),
     }
@@ -1113,12 +1101,10 @@ fn connect_unix(path: Option<&str>, timeout: Duration) -> std::io::Result<Syslog
 /// Build a stream-backed Unix syslog sender for a `SOCK_STREAM` collector, bounding
 /// both the connect and subsequent writes by `timeout`.
 #[cfg(feature = "access-log-syslog")]
-fn connect_unix_stream_sender(path: &str, timeout: Duration) -> std::io::Result<SyslogSender> {
+fn connect_unix_stream_sender(path: &str, timeout: Duration) -> std::io::Result<Sender> {
     let stream = connect_unix_stream(path, timeout)?;
     stream.set_write_timeout(Some(timeout))?;
-    Ok(SyslogSender::Logforth(Sender::UnixStream(
-        UnixStreamSender::from_stream(stream, Framing::Nul),
-    )))
+    Ok(Sender::from(UnixStreamSender::from_stream(stream, Framing::Nul)))
 }
 
 /// Raw `EPROTOTYPE` errno: a datagram connect to a `SOCK_STREAM` endpoint reports it
@@ -1159,7 +1145,7 @@ fn unix_datagram(path: &str, write_timeout: Duration) -> std::io::Result<UnixDat
 /// Connect a UDP syslog sender, resolving the collector within `timeout` and binding
 /// the local socket in its address family so an IPv6 target (e.g. `[::1]:514`) works.
 #[cfg(feature = "access-log-syslog")]
-fn connect_udp(address: &str, timeout: Duration) -> std::io::Result<SyslogSender> {
+fn connect_udp(address: &str, timeout: Duration) -> std::io::Result<Sender> {
     let server = resolve_addrs(address, timeout)?
         .into_iter()
         .next()
@@ -1173,19 +1159,16 @@ fn connect_udp(address: &str, timeout: Duration) -> std::io::Result<SyslogSender
     let socket = UdpSocket::bind(local)?;
     socket.set_write_timeout(Some(timeout))?;
     socket.connect(server)?;
-    Ok(SyslogSender::Logforth(Sender::Udp(UdpSender::from_socket(socket))))
+    Ok(Sender::from(UdpSender::from_socket(socket)))
 }
 
 /// Connect a TCP syslog sender with bounded connect and write timeouts so a stalled
 /// collector cannot block the writer.
 #[cfg(feature = "access-log-syslog")]
-fn connect_tcp(address: &str, timeout: Duration) -> std::io::Result<SyslogSender> {
+fn connect_tcp(address: &str, timeout: Duration) -> std::io::Result<Sender> {
     let stream = dial_tcp(address, timeout)?;
     stream.set_write_timeout(Some(timeout))?;
-    Ok(SyslogSender::Logforth(Sender::Tcp(TcpSender::from_stream(
-        stream,
-        Framing::OctetCounting,
-    ))))
+    Ok(Sender::from(TcpSender::from_stream(stream, Framing::OctetCounting)))
 }
 
 /// Dial the first reachable address `address` resolves to, bounding both resolution

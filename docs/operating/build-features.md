@@ -232,7 +232,8 @@ experimental build in production. Details beyond the table:
   RFC 3164 message over a Unix socket, UDP, or TCP. Each message is capped at
   1024 bytes (RFC 3164 §4.1), so a longer record is truncated and a
   structured (e.g. JSON) payload may not stay valid. The `logforth-syslog` crate
-  is crypto-free and kept out of the default and FIPS builds.
+  is crypto-free, has no dependencies beyond `libc` on Unix, and is kept out
+  of the default and FIPS builds.
 
 ## Notes
 

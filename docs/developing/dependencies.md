@@ -107,9 +107,9 @@ update the version tripwire only after reviewing the new vendored source.
 optional, pulled in only by the off-by-default experimental
 `access-log-syslog` feature. Maintained by FastLabs at
 <https://github.com/fast/logforth> and Apache-2.0 licensed, it has no
-cryptography of its own (RFC 3164 formatting with local timezone support via
-`jiff`, and transport over `std` sockets); it stays out of the default and FIPS
-builds only to keep those trees minimal.
+cryptography of its own and zero dependencies beyond `libc` on Unix (RFC 3164
+formatting with caller-supplied UTC offsets and transport over `std` sockets);
+it stays out of the default and FIPS builds only to keep those trees minimal.
 
 ## Review Cadence
 
