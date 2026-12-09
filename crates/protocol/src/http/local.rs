@@ -188,21 +188,23 @@ impl LocalExchange {
             completion.outcome = LocalOutcome::PolicyDenied;
             return response;
         }
-        if let Some(length) = ctx.request.headers.get(http::header::CONTENT_LENGTH)
-            && length
-                .to_str()
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .is_none_or(|length| length > self.claim.route().request_limit)
-        {
+        if request::declared_length_exceeds_limit(&ctx.request.headers, self.route().request_limit) {
             completion.outcome = LocalOutcome::LimitExceeded;
             return LocalResponse::Buffered(praxis_filter::TerminalResponse::new(413));
         }
-        let Ok(handler) = self.claim.create_handler() else {
-            completion.outcome = LocalOutcome::Failed;
-            return LocalResponse::internal_error();
+        self.handler = match self.claim.create_handler() {
+            Ok(handler) => Some(handler),
+            Err(error) => {
+                completion.outcome = LocalOutcome::Failed;
+                tracing::error!(
+                    route_id = %self.route().id,
+                    outcome = ?completion.outcome,
+                    %error,
+                    "local HTTP handler factory failed"
+                );
+                return LocalResponse::internal_error();
+            },
         };
-        self.handler = Some(handler);
         self.execute_handler(ctx, transport, completion).await
     }
 
@@ -213,7 +215,8 @@ impl LocalExchange {
         transport: &mut dyn LocalTransport,
         completion: &mut LocalCompletion,
     ) -> LocalResponse {
-        let mut body = request::RequestStream::new(transport, self.claim.route().request_limit, &self.cancellation);
+        let route = self.claim.route();
+        let mut body = request::RequestStream::new(transport, route, &self.cancellation);
         let result = if let Some(handler) = &mut self.handler {
             tokio::select! {
                 biased;
@@ -229,11 +232,12 @@ impl LocalExchange {
         let fault = body
             .fault
             .or_else(|| self.claim.is_conflicted().then_some(LocalOutcome::Failed));
-        Self::resolve_result(&self.cancellation, result, fault, completion).await
+        Self::resolve_result(&route.id, &self.cancellation, result, fault, completion).await
     }
 
     /// Preserve sticky read failures and terminate discarded response sources.
     async fn resolve_result(
+        route_id: &str,
         cancellation: &LocalCancellation,
         result: Result<LocalResponse, FilterError>,
         fault: Option<LocalOutcome>,
@@ -249,23 +253,18 @@ impl LocalExchange {
         match result {
             Ok(mut response) if fault.is_some() || cancellation.is_cancelled() => {
                 Self::cancel_discarded_response(&mut response, cancellation).await;
-                LocalResponse::Buffered(praxis_filter::TerminalResponse::new(
-                    if fault == Some(LocalOutcome::LimitExceeded) {
-                        413
-                    } else {
-                        500
-                    },
-                ))
             },
-            Ok(response) => response,
-            Err(_) => LocalResponse::Buffered(praxis_filter::TerminalResponse::new(
-                if fault == Some(LocalOutcome::LimitExceeded) {
-                    413
-                } else {
-                    500
-                },
-            )),
+            Ok(response) => return response,
+            Err(error) => {
+                tracing::warn!(%route_id, outcome = ?completion.outcome, %error, "local HTTP handler execution failed");
+            },
         }
+        let status = if fault == Some(LocalOutcome::LimitExceeded) {
+            413
+        } else {
+            500
+        };
+        LocalResponse::Buffered(praxis_filter::TerminalResponse::new(status))
     }
 
     /// Attempt source cleanup before completion, bounded by cancellation or time.

@@ -37,12 +37,8 @@ impl Delivery<'_> {
         let result = self
             .deliver_inner(ctx, transport, response, &mut head, completion)
             .await;
-        if result.is_err() {
-            if self.cancellation.is_cancelled() {
-                completion.outcome = LocalOutcome::Cancelled;
-            } else if completion.outcome != LocalOutcome::LimitExceeded {
-                completion.outcome = LocalOutcome::Failed;
-            }
+        if let Err(error) = result {
+            self.record_failure(error.as_ref(), completion);
             self.cancellation.cancel();
             response.cancel().await;
             transport.abort().await;
@@ -51,6 +47,22 @@ impl Delivery<'_> {
         if let Some(slot) = ctx.response_header.as_deref_mut() {
             *slot = head;
         }
+    }
+
+    /// Record the delivery outcome before cleanup or fallback writes.
+    fn record_failure(&self, error: &dyn std::error::Error, completion: &mut LocalCompletion) {
+        if self.cancellation.is_cancelled() {
+            completion.outcome = LocalOutcome::Cancelled;
+        } else if completion.outcome != LocalOutcome::LimitExceeded {
+            completion.outcome = LocalOutcome::Failed;
+        }
+        tracing::warn!(
+            route_id = %self.claim.route().id,
+            outcome = ?completion.outcome,
+            committed = completion.committed,
+            %error,
+            "local HTTP response delivery failed"
+        );
     }
 
     /// Precommit failures replace the pending payload once, preserving policies.
@@ -72,7 +84,8 @@ impl Delivery<'_> {
         };
         let first = match self.first_chunk(ctx, response, head, &mut state, completion).await {
             Ok(chunk) => chunk,
-            Err(_) if !self.cancellation.is_cancelled() => {
+            Err(error) if !self.cancellation.is_cancelled() => {
+                self.record_failure(error.as_ref(), completion);
                 response.cancel().await;
                 return self.precommit_failure(ctx, transport, head, completion).await;
             },
@@ -103,9 +116,6 @@ impl Delivery<'_> {
         head: &mut Response,
         completion: &mut LocalCompletion,
     ) -> Result<(), FilterError> {
-        if completion.outcome != LocalOutcome::LimitExceeded {
-            completion.outcome = LocalOutcome::Failed;
-        }
         *head = LocalResponse::internal_error_with_policies(ctx).head();
         head.headers.remove(http::header::CONTENT_LENGTH);
         head.headers.remove(http::header::TRANSFER_ENCODING);

@@ -7,15 +7,28 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_filter::{
     FilterError,
-    local_http::{LocalByteCounter, LocalCancellation, LocalOutcome, LocalRequestBody},
+    local_http::{LocalByteCounter, LocalCancellation, LocalOutcome, LocalRequestBody, LocalRoute},
 };
 
 use super::LocalTransport;
+
+/// Reject invalid or oversized declared lengths before constructing the handler.
+pub(super) fn declared_length_exceeds_limit(headers: &http::HeaderMap, limit: u64) -> bool {
+    headers.get(http::header::CONTENT_LENGTH).is_some_and(|length| {
+        length
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_none_or(|length| length > limit)
+    })
+}
 
 /// No request read can occur except through this exclusively borrowed stream.
 pub(super) struct RequestStream<'transport> {
     /// Adapter body source, inaccessible to the handler.
     transport: &'transport mut dyn LocalTransport,
+    /// Admitted route identifier for transport errors.
+    route_id: &'transport str,
     /// Bytes counted before handoff.
     pub(super) counter: LocalByteCounter,
     /// Sticky EOF.
@@ -32,12 +45,13 @@ impl<'transport> RequestStream<'transport> {
     /// Bind only after header approval.
     pub(super) fn new(
         transport: &'transport mut dyn LocalTransport,
-        limit: u64,
+        route: &'transport LocalRoute,
         cancellation: &'transport LocalCancellation,
     ) -> Self {
         Self {
             transport,
-            counter: LocalByteCounter::new(limit),
+            route_id: &route.id,
+            counter: LocalByteCounter::new(route.request_limit),
             eof: false,
             fault: None,
             accepted: false,
@@ -77,8 +91,12 @@ impl LocalRequestBody for RequestStream<'_> {
             return Ok(None);
         }
         let result = self.read().await;
-        if result.is_err() && self.fault.is_none() {
-            self.fault = Some(LocalOutcome::Failed);
+        if let Err(error) = &result
+            && self.fault.is_none()
+        {
+            let outcome = LocalOutcome::Failed;
+            self.fault = Some(outcome);
+            tracing::warn!(route_id = %self.route_id, ?outcome, %error, "local HTTP request body transfer failed");
         }
         result
     }

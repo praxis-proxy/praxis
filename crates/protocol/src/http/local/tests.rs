@@ -324,6 +324,61 @@ async fn handler_and_factory_errors_are_local_and_response_filtered() {
     }
 }
 
+#[tokio::test]
+async fn local_failures_log_error_route_and_outcome() {
+    use tracing::instrument::WithSubscriber as _;
+
+    for (kind, error, level, status) in [
+        (HandlerKind::FactoryError, "factory failed", "ERROR", 500),
+        (HandlerKind::Error, "handler failed", "WARN", 500),
+        (HandlerKind::SwallowRead, "request read failed", "WARN", 500),
+        (HandlerKind::SourceErrorBefore, "source failed", "WARN", 500),
+        (HandlerKind::SourceErrorAfter, "source failed", "WARN", 200),
+        (HandlerKind::Consume, "disconnected", "WARN", 200),
+    ] {
+        let state = State::default();
+        if kind == HandlerKind::SwallowRead {
+            state.inner.lock().unwrap().fail_read = true;
+        }
+        if kind == HandlerKind::Consume {
+            state.inner.lock().unwrap().write_mode = WriteMode::Disconnected;
+        }
+        let mut owner = Fixture::owner(state.clone());
+        owner.handler = kind;
+        let pipeline = pipeline(vec![owner]);
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(output.reopen().unwrap())
+            .finish();
+
+        let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST)
+            .with_subscriber(subscriber)
+            .await;
+
+        assert_eq!(result.status, status, "{kind:?}");
+        assert_eq!(result.outcome, LocalOutcome::Failed, "{kind:?}");
+        if status == 500 {
+            assert!(
+                !state.events().contains(&"write".into()),
+                "{kind:?} wrote an error body"
+            );
+        }
+        let logs = std::fs::read_to_string(output.path()).unwrap();
+        assert!(
+            logs.lines().any(|line| {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                event.get("level").and_then(serde_json::Value::as_str) == Some(level)
+                    && event.pointer("/fields/error").and_then(serde_json::Value::as_str) == Some(error)
+                    && event.pointer("/fields/route_id").and_then(serde_json::Value::as_str) == Some("files")
+                    && event.pointer("/fields/outcome").and_then(serde_json::Value::as_str) == Some("Failed")
+            }),
+            "{kind:?} logged {logs}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn response_rejection_replaces_without_restarting_or_losing_earlier_headers() {
     let state = State::default();
@@ -1211,7 +1266,7 @@ async fn handler_identity_restores_after_success_error_cancellation_and_drop() {
             assert!(exchange.claim.approve(&mut fresh).await.is_none());
             fresh.current_filter_id = Some(98);
             let drop_signal = LocalCancellation::default();
-            let mut body = request::RequestStream::new(&mut transport, exchange.route().request_limit, &drop_signal);
+            let mut body = request::RequestStream::new(&mut transport, exchange.route(), &drop_signal);
             let mut handler = exchange.claim.create_handler().unwrap();
             let mut execution = Box::pin(exchange.claim.execute_handler(
                 handler.as_mut(),
