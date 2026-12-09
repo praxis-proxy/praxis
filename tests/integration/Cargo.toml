@@ -8,6 +8,8 @@ readme.workspace = true
 publish = false
 
 [features]
+# Exercise embedded managed WebSocket filters on Pingora.
+managed-websocket = ["pingora", "praxis-protocol/managed-websocket"]
 # TLS and HTTPS active probes. Off by default.
 tls-health-check = ["praxis/tls-health-check"]
 # Matches the binary's default so a single-test run exercises the

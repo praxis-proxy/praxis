@@ -1059,6 +1059,7 @@ fn caller_side_outcomes_are_not_endpoint_observations() {
                 status: 503,
                 headers: HeaderMap::new(),
                 body: bytes::Bytes::new(),
+                trailers: None,
             },
             ResponseOrigin::Transport,
             Some(failure),
@@ -1190,6 +1191,7 @@ fn local_request_errors_are_not_endpoint_observations() {
                 status: 502,
                 headers: HeaderMap::new(),
                 body: bytes::Bytes::new(),
+                trailers: None,
             },
             super::types::ResponseOrigin::Transport,
             Some(kind),
@@ -1573,6 +1575,7 @@ fn http2_failures_keep_their_retry_class() {
                 status: 502,
                 headers: HeaderMap::new(),
                 body: bytes::Bytes::new(),
+                trailers: None,
             },
             ResponseOrigin::Transport,
             Some(TransportFailure::Io),
@@ -1697,4 +1700,69 @@ async fn cluster_upload_admission_deadline_is_not_an_endpoint_failure() {
         state.endpoints()[0].is_healthy(),
         "local pacing cannot eject the endpoint"
     );
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_does_not_reject_a_larger_unrelated_callout() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/other".parse().unwrap();
+    request.body = bytes::Bytes::from(vec![b'a'; 129]);
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(
+        response.status, 200,
+        "the excluded writer's 64-byte cap must not reject the callout"
+    );
+    assert_eq!(hits(&requests), 1, "the unrelated request actually reached the backend");
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_output_still_obeys_the_matching_limit() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let mut pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    Arc::get_mut(&mut pipeline)
+        .unwrap()
+        .apply_body_limits(Some(16), None, false)
+        .unwrap();
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/inspect".parse().unwrap();
+    request.body = bytes::Bytes::from_static(b"x");
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(response.status, 413, "the adapter's expanded output exceeds 16 bytes");
+    assert_eq!(hits(&requests), 0, "oversized adapted bytes must not reach the backend");
 }

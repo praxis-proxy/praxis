@@ -199,7 +199,6 @@ fn record_streaming_writer(pipeline: &FilterPipeline, body: Option<&Bytes>, end:
         && ctx.retained_adapted_request_body.is_none()
         && !matches!(ctx.request_body_mode, BodyMode::SizeLimit { .. })
         && (body.is_some() || end)
-        && pipeline.body_capabilities().any_request_body_writer
         && pipeline.has_eligible_request_body_writer(&ctx.cached_executed_filter_indices, &ctx.cached_body_done_indices)
     {
         ctx.streaming_request_writer_ran = true;
@@ -359,7 +358,7 @@ impl ProxyHttp for PingoraHttpHandler {
             }
             connect::set_forward_host(session)?;
         }
-        if request_filter::execute(&pipeline, session, ctx).await? {
+        if Box::pin(request_filter::execute(&pipeline, session, ctx)).await? {
             return Ok(true);
         }
         // Forward-proxy egress for absolute-form plain requests; every other
@@ -630,6 +629,22 @@ impl ProxyHttp for PingoraHttpHandler {
         Ok(())
     }
 
+    async fn adjust_upstream_modules(
+        &self,
+        _session: &mut Session,
+        upstream_response: &pingora_http::ResponseHeader,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        // Pingora reports the end of stream only here; `response_filter` gets
+        // the head alone.
+        ctx.upstream_head_ended_stream = end_of_stream && !upstream_response.status.is_informational();
+        Ok(())
+    }
+
     async fn response_filter(
         &self,
         session: &mut Session,
@@ -639,6 +654,8 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        // Taken before a status retry can return, so it never reaches the next attempt.
+        let ended_at_head = std::mem::take(&mut ctx.upstream_head_ended_stream);
         close_keepalive_under_overload(session, ctx.overload.as_deref());
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
@@ -658,6 +675,9 @@ impl ProxyHttp for PingoraHttpHandler {
             adjust_compression(session, upstream_response, pipeline.compression_config());
             if ctx.connection_upgraded {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
+            }
+            if ended_at_head {
+                response_body_filter::end_at_head(&pipeline, upstream_response.status, ctx)?;
             }
             Ok(())
         }

@@ -849,6 +849,29 @@ fn transition_first_match_wins() {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn unrelayable_grpc_trailers_are_detected() {
+    use crate::SubResponse;
+
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+    let with_trailers = SubResponse {
+        version: http::Version::HTTP_2,
+        status: 200,
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::from_static(b"ok"),
+        trailers: Some(Box::new(trailers)),
+    };
+    assert!(
+        super::response_has_unrelayable_grpc_trailers(&with_trailers),
+        "grpc-status in trailers cannot be relayed yet"
+    );
+    assert!(
+        !super::response_has_unrelayable_grpc_trailers(&make_response(200)),
+        "plain HTTP responses stay relayable"
+    );
+}
+
+#[test]
 fn build_terminal_preserves_status() {
     let response = make_response(201);
     let terminal = super::build_terminal_response(&response, false);
@@ -881,6 +904,7 @@ fn build_terminal_preserves_body() {
         status: 200,
         headers: HeaderMap::new(),
         body: bytes::Bytes::from_static(b"test body"),
+        trailers: None,
     };
     let terminal = super::build_terminal_response(&response, false);
     assert_eq!(
@@ -906,6 +930,7 @@ fn build_terminal_preserves_headers() {
         status: 200,
         headers,
         body: bytes::Bytes::new(),
+        trailers: None,
     };
     let terminal = super::build_terminal_response(&response, false);
     assert_eq!(
@@ -1309,6 +1334,7 @@ fn make_response(status: u16) -> crate::SubResponse {
         version: http::Version::HTTP_11,
         headers: HeaderMap::new(),
         body: bytes::Bytes::new(),
+        trailers: None,
     }
 }
 
@@ -2595,6 +2621,7 @@ fn build_terminal_multiple_headers() {
         status: 200,
         headers,
         body: bytes::Bytes::new(),
+        trailers: None,
     };
     let terminal = super::build_terminal_response(&response, false);
     assert!(terminal.headers.len() >= 2, "terminal should preserve all headers");
@@ -2613,6 +2640,7 @@ fn build_terminal_reframes_empty_response_for_keepalive() {
         status: 200,
         headers,
         body: bytes::Bytes::new(),
+        trailers: None,
     };
 
     let terminal = super::build_terminal_response(&response, false);
@@ -2642,6 +2670,7 @@ fn build_terminal_preserves_head_content_length() {
         status: 200,
         headers,
         body: bytes::Bytes::new(),
+        trailers: None,
     };
 
     let terminal = super::build_terminal_response(&response, true);
@@ -2660,6 +2689,7 @@ fn build_terminal_preserves_opaque_header_bytes() {
         status: 200,
         headers,
         body: bytes::Bytes::new(),
+        trailers: None,
     };
 
     let terminal = super::build_terminal_response(&response, false);

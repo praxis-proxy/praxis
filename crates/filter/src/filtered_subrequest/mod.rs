@@ -1079,14 +1079,14 @@ impl FilteredSubrequestExecutor {
             tokio::time::timeout_at(step_deadline.into(), async {
             let mut request_body = Some(current_request.body.clone());
             if body_exceeds_limit(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 request_body.as_ref().map_or(0, Bytes::len),
             ) {
                 return Ok(RawResponse::Rejected(Rejection::status(413)));
             }
 
             let pre_read_body = matches!(
-                pipeline.body_capabilities().request_body_mode,
+                filter_ctx.request_body_mode,
                 crate::BodyMode::StreamBuffer { .. }
             );
 
@@ -1162,7 +1162,7 @@ impl FilteredSubrequestExecutor {
             // canonical iteration input (D5). The transport reframes from the
             // adapted bytes, so no explicit Content-Length stamping is needed.
             // Gated on participation and a selected upstream.
-            if pipeline.body_capabilities().needs_selected_upstream_request_body
+            if matches!(filter_ctx.request_body_mode, crate::BodyMode::StreamBuffer { .. })
                 && filter_ctx.upstream.is_some()
             {
                 let action = pipeline
@@ -1171,12 +1171,10 @@ impl FilteredSubrequestExecutor {
                 if let FilterAction::Reject(rejection) = action {
                     return Ok(RawResponse::Rejected(rejection));
                 }
-                // A 413 is only meaningful when a writer may have grown the body;
-                // check against the same listener-clamped limit as every path.
-                if pipeline.body_capabilities().any_selected_upstream_request_body_writer
-                    && request_body.as_ref().map_or(0, Bytes::len)
-                        > pipeline.selected_upstream_request_body_limit()
-                {
+                let writer_ran = pipeline.selected_body_writer_for(&filter_ctx);
+                if writer_ran && request_body.as_ref().is_some_and(|body| {
+                    body.len() > pipeline.request_body_limit(pipeline.request_body_mode_for(filter_ctx.request))
+                }) {
                     return Ok(RawResponse::Rejected(Rejection::status(413)));
                 }
                 // Enforce the retained-state ceiling before dialing, like every
@@ -1190,7 +1188,7 @@ impl FilteredSubrequestExecutor {
                 }
                 #[cfg(feature = "chain-binding")]
                 {
-                    body_bound = pipeline.body_capabilities().any_selected_upstream_request_body_writer;
+                    body_bound = writer_ran;
                 }
                 // Re-pin the staged upstream once more. This phase received a
                 // mutable `ctx` and may have rewritten `ctx.upstream` after the
@@ -1452,7 +1450,7 @@ impl FilteredSubrequestExecutor {
                                         let (status, kind) = classify_transport_failure(&error);
                                         warn!(step = label, %error, status, "filtered sub-request buffered transport failure");
                                         let response =
-                                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
+                                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None };
                                         if matches!(error, SubRequestError::Connect(_)) {
                                             // Connection refused/unreachable: remember
                                             // it and try the next validated address.
@@ -1469,7 +1467,7 @@ impl FilteredSubrequestExecutor {
                                 // no TLS name): remember it and try the next
                                 // validated address.
                                 attempt = Some((
-                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() },
+                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() , trailers: None },
                                     ResponseOrigin::Transport,
                                     Some(TransportFailure::Connect),
                                 ));
@@ -1486,7 +1484,7 @@ impl FilteredSubrequestExecutor {
                             (502, TransportFailure::Connect)
                         };
                         (
-                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() },
+                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None },
                             ResponseOrigin::Transport,
                             Some(kind),
                         )
@@ -1594,7 +1592,7 @@ impl FilteredSubrequestExecutor {
                             Ok(RawResponse::Streaming {
                                 body: Box::new(response.body),
                                 outcome: SubrequestOutcome {
-                                    response: SubResponse { version: http::Version::HTTP_11, status: status.as_u16(), headers, body: Bytes::new() },
+                                    response: SubResponse { version: http::Version::HTTP_11, status: status.as_u16(), headers, body: Bytes::new() , trailers: None },
                                     origin: ResponseOrigin::Upstream,
                                     transport_error: None,
                                 },
@@ -1604,7 +1602,7 @@ impl FilteredSubrequestExecutor {
                             let (status, kind) = classify_transport_failure(&error);
                             transport_outcome_inner.response(status);
                             warn!(step = label, %error, status, "filtered sub-request streaming transport failure");
-                            let response = SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
+                            let response = SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None };
                             response_header.status = http::StatusCode::from_u16(status)
                                 .map_err(|source| -> FilterError { source.into() })?;
                             filter_ctx.response_header = Some(&mut response_header);
@@ -1628,6 +1626,7 @@ impl FilteredSubrequestExecutor {
                                     status: metadata.status.as_u16(),
                                     headers,
                                     body: response.body,
+                                    trailers: None,
                                 },
                                 origin: ResponseOrigin::Transport,
                                 transport_error: Some(kind),
@@ -1718,6 +1717,7 @@ impl FilteredSubrequestExecutor {
                     status: 504,
                     headers: HeaderMap::new(),
                     body: Bytes::new(),
+                    trailers: None,
                 },
                 origin: ResponseOrigin::Transport,
                 transport_error: Some(TransportFailure::DeadlineExceeded),
@@ -1855,6 +1855,14 @@ impl FilteredSubrequestExecutor {
                 )
             },
             RawResponse::Streaming { body, outcome } => {
+                // A header filter can select buffering after a streaming transport has opened.
+                // Apply the same finite ceiling as a buffered exchange before handing off the body.
+                if let crate::BodyMode::StreamBuffer { max_bytes } = filter_ctx.response_body_mode {
+                    let ceiling = self.max_response_bytes.min(pipeline.response_buffer_limit());
+                    filter_ctx.response_body_mode = crate::BodyMode::StreamBuffer {
+                        max_bytes: Some(max_bytes.map_or(ceiling, |limit| limit.min(ceiling))),
+                    };
+                }
                 let snapshot = crate::Response {
                     status: http::StatusCode::from_u16(outcome.response.status)
                         .unwrap_or(http::StatusCode::BAD_GATEWAY),
@@ -1897,6 +1905,11 @@ impl FilteredSubrequestExecutor {
         {
             continuation.extensions.outbound = std::mem::take(&mut filter_ctx.parent_scope);
             continuation.stream_health = stream_health;
+            if matches!(kind, OpenedResponse::Streaming { .. })
+                && let (Some(report), Some(pinned)) = (&dialed, &pinned_cluster)
+            {
+                report.opened_stream(pinned);
+            }
             continuation.lease = pinned_cluster.map(|pinned| pinned.lease);
         }
         Ok(OpenedSubrequest { continuation, kind })

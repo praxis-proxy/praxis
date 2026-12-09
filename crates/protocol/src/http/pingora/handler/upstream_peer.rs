@@ -166,13 +166,14 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
                 .and_then(|reg| ctx.cluster.as_deref().and_then(|c| reg.get(c)));
             if let Some(addr) = reselector.select_address(health, &ctx.attempted_endpoints) {
                 debug!(upstream = %addr, "selected alternate host for retry");
-                if let Some(prev) = ctx.upstream_for_retry.as_ref() {
-                    reselector.release(&prev.address);
-                }
                 if !ctx.attempted_endpoints.iter().any(|e| e.as_ref() == addr.as_ref()) {
                     ctx.attempted_endpoints.push(Arc::clone(&addr));
                 }
                 ctx.selected_endpoint_index = Some(reselected_endpoint_index(health, &addr));
+                ctx.endpoint_lease = Some(Arc::new(praxis_filter::EndpointLease::new(
+                    Arc::clone(&reselector),
+                    Arc::clone(&addr),
+                )));
                 let mut upstream = reselector.build_upstream(addr);
                 carry_forward_sni(&mut upstream, prior_sni);
                 apply_per_try_timeout(ctx, &mut upstream);

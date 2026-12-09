@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! Construction-time refusals for the `policy` filter: `DPoP` issuers without
-//! a fixed external URL, query credentials beside delegation, crypto backend
-//! failures, and a build that cannot honor a FIPS requirement.
+//! a fixed external URL, query credentials beside delegation, limiters on a
+//! hook the filter never dispatches, `file` secret providers without
+//! `base_dir`, crypto backend failures, and a build that cannot honor a FIPS
+//! requirement.
 
 use ppe::praxis_policy_core::{
     CRYPTO_FAILED_CODE,
@@ -11,6 +13,7 @@ use ppe::praxis_policy_core::{
     delegation::HOOK_TOKEN_DELEGATE,
     error::PluginError,
     identity::RouteIdentityConfig,
+    ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT,
 };
 use praxis_core::connectivity::CidrRange;
 
@@ -29,6 +32,9 @@ const DELEGATOR_KIND_PREFIX: &str = "delegator/";
 /// `credential.kind` of a query-parameter credential.
 const QUERY_CREDENTIAL_KIND: &str = "query_param";
 
+/// The bundled secret provider kind that reads files.
+pub(super) const FILE_SECRET_KIND: &str = "file";
+
 // -----------------------------------------------------------------------------
 // Trusted proxies
 // -----------------------------------------------------------------------------
@@ -46,13 +52,12 @@ pub(super) fn parse_trusted_proxies(entries: &[String]) -> Result<Vec<CidrRange>
 // FIPS
 // -----------------------------------------------------------------------------
 
-/// Refuse construction when FIPS is `required` and [`super::fips_crypto_blocker`]
-/// names a blocker.
-///
-/// [`super::fips_crypto_blocker`]: super::fips_crypto_blocker
-pub(super) fn refuse_fips_blockers(required: bool) -> Result<(), FilterError> {
-    // Startup cannot cover host plugin factories registered before a later reload.
-    let Some(reason) = required.then(super::fips_crypto_blocker).flatten() else {
+/// Refuse construction when FIPS is `required` and `host`, the registrations
+/// this build installs, or the compiled crypto name a blocker.
+pub(super) fn refuse_fips_blockers(required: bool, host: &super::HostRegistrations) -> Result<(), FilterError> {
+    // Startup cannot cover host plugin or secret provider factories registered
+    // before a later reload.
+    let Some(reason) = required.then(|| host.fips_blocker()).flatten() else {
         return Ok(());
     };
     Err(format!(
@@ -68,9 +73,8 @@ pub(super) fn refuse_fips_blockers(required: bool) -> Result<(), FilterError> {
 
 /// Map an engine load or initialization error to a construction error.
 ///
-/// A crypto backend failure names the stable failure code and the remedy;
-/// [PPE](https://github.com/praxis-proxy/policy) has already raised the
-/// `policy_crypto_failure` alarm. Any other error keeps its message.
+/// Crypto failures include the failure code and remedy. Secret-resolution
+/// backend text is withheld; other errors keep their message.
 pub(super) fn engine_error(stage: &str, config_path: &str, error: &PluginError) -> FilterError {
     match error {
         PluginError::Crypto { source } => format!(
@@ -79,8 +83,29 @@ pub(super) fn engine_error(stage: &str, config_path: &str, error: &PluginError) 
              `default_properties = fips=yes`, before praxis starts"
         )
         .into(),
+        PluginError::Config { message } if let Some(message) = withhold_secret_detail(message) => {
+            format!("policy: {stage} failed for {config_path}: {message}").into()
+        },
         other => format!("policy: {stage} failed for {config_path}: {other}").into(),
     }
+}
+
+/// A secret-resolution error with backend text withheld, or `None` if no redaction applies.
+///
+/// Keeps the secret and provider names and reasons about the configured reference.
+fn withhold_secret_detail(message: &str) -> Option<String> {
+    // PPE flattens SecretResolveError into this message. Reference errors start
+    // with a backtick; other reasons are backend text that may echo credentials.
+    let rest = message.strip_prefix("secret `")?;
+    let (secret, rest) = rest.split_once("` via provider `")?;
+    let (provider, reason) = rest.split_once("`: ")?;
+    if reason.starts_with('`') {
+        return None;
+    }
+    Some(format!(
+        "secret `{secret}` via provider `{provider}` could not be resolved; the provider's error is \
+         withheld because it can repeat a credential"
+    ))
 }
 
 // -----------------------------------------------------------------------------
@@ -350,6 +375,71 @@ pub(super) fn refuse_query_credentials_with_delegation(policy: &PolicyConfig) ->
     }
 }
 
+/// Refuse a plugin declaring `ratelimit.llm_input`.
+///
+/// The filter never dispatches that hook, so such a limiter would never count
+/// and the policy would fail open on it.
+///
+/// # Errors
+///
+/// Returns a [`FilterError`] naming the plugin and the hook.
+///
+/// [`FilterError`]: FilterError
+pub(super) fn refuse_llm_input_limiters(policy: &PolicyConfig) -> Result<(), FilterError> {
+    let Some(plugin) = policy
+        .plugins
+        .iter()
+        .find(|plugin| plugin.hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_INPUT))
+    else {
+        return Ok(());
+    };
+    Err(format!(
+        "policy: plugin '{}' declares `{HOOK_RATELIMIT_LLM_INPUT}`, which this filter does not \
+         dispatch, so the limiter would never count; use `ratelimit.post_identity` on the `llm:` \
+         route instead (its bindings can read `llm.model_id`)",
+        plugin.name
+    )
+    .into())
+}
+
+/// Refuse a bundled `file` secret provider without `base_dir`, which would
+/// read any path; `base_dir: /` opts in to that. A host `file` factory
+/// (`host_file`) defines `base_dir` itself, so it is exempt.
+///
+/// # Errors
+///
+/// Returns a [`FilterError`] naming the provider.
+///
+/// [`FilterError`]: FilterError
+pub(super) fn require_file_secret_base_dir(policy: &PolicyConfig, host_file: bool) -> Result<(), FilterError> {
+    if host_file {
+        return Ok(());
+    }
+    let unconfined = policy
+        .secrets
+        .providers
+        .iter()
+        .filter(|(_, provider)| {
+            provider.kind == FILE_SECRET_KIND
+                && provider
+                    .settings
+                    .get("base_dir")
+                    .and_then(serde_yaml::Value::as_str)
+                    .is_none_or(str::is_empty)
+        })
+        .map(|(name, _)| name.as_str())
+        .min();
+    let Some(name) = unconfined else {
+        return Ok(());
+    };
+    Err(format!(
+        "policy: secret provider '{name}' is a `file` provider without `base_dir`; set \
+         `base_dir` to the directory its references live under, or `base_dir: /` to allow any \
+         path (references are then written relative to `/`)"
+    )
+    .into())
+}
+
 /// Whether a plugin config names a `query_param` credential.
 fn reads_query_credential(config: Option<&serde_json::Value>) -> bool {
     config
@@ -370,12 +460,49 @@ mod tests {
 
     use super::{
         super::{
+            HostRegistrations,
             feature_tests::{filter_config, write_policy},
             filter::PolicyFilter,
             register_policy_plugin_factory,
         },
-        refuse_fips_blockers, require_dpop_external_base_url,
+        PluginError, engine_error, refuse_fips_blockers, require_dpop_external_base_url, require_file_secret_base_dir,
     };
+
+    #[test]
+    fn a_secret_failure_keeps_the_names_and_withholds_the_providers_text() {
+        let error = PluginError::Config {
+            message: "secret `upstream` via provider `vault`: Vault login failed: echoed s.hunter2".to_owned(),
+        };
+        let message = engine_error("PolicyEngine::initialize", "/etc/praxis/policy.yaml", &error).to_string();
+        assert!(
+            message.contains("secret `upstream` via provider `vault`"),
+            "the secret and provider stay named"
+        );
+        assert!(!message.contains("hunter2"), "the provider's text is withheld");
+    }
+
+    #[test]
+    fn a_reference_failure_keeps_its_reason() {
+        let error = PluginError::Config {
+            message: "secret `key` via provider `local`: `../key` is not a reference this provider can address: \
+                      it leaves base_dir"
+                .to_owned(),
+        };
+        let message = engine_error("PolicyEngine::initialize", "/etc/praxis/policy.yaml", &error).to_string();
+        assert!(
+            message.contains("leaves base_dir"),
+            "a reason about the reference is kept"
+        );
+    }
+
+    #[test]
+    fn other_config_errors_keep_their_message() {
+        let error = PluginError::Config {
+            message: "unknown plugin kind `x`".to_owned(),
+        };
+        let message = engine_error("load_config_yaml", "/etc/praxis/policy.yaml", &error).to_string();
+        assert!(message.contains("unknown plugin kind `x`"), "the message is kept");
+    }
 
     #[test]
     fn a_dpop_issuer_without_an_external_base_url_is_refused_by_name() {
@@ -445,6 +572,61 @@ mod tests {
     }
 
     #[test]
+    fn construction_refuses_an_llm_input_limiter_by_hook() {
+        let yaml = "plugins:
+  - name: per-model
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    config:
+      namespace: per-model
+      bindings:
+        model: llm.model_id
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [model]
+routes:
+  - llm: \"*\"
+    rate_limits: [per-model]
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+        let (_dir, path) = write_policy(yaml);
+        let Err(error) = PolicyFilter::new(filter_config(path), None) else {
+            panic!("an llm_input limiter must fail construction");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("'per-model'") && error.contains("ratelimit.llm_input"),
+            "the refusal must name the plugin and the hook"
+        );
+    }
+
+    #[test]
+    fn a_file_secret_provider_needs_base_dir_unless_a_host_replaces_it() {
+        let check = |provider: &str, host_file: bool| {
+            let yaml = format!("secrets:\n  providers:\n    local: {{ kind: file{provider} }}\n");
+            let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+            require_file_secret_base_dir(&parsed, host_file)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let refused = check("", false).expect("a bundled `file` provider without `base_dir` is refused");
+        assert!(refused.contains("'local'"), "the refusal names the provider");
+        assert!(
+            check(", base_dir: \"\"", false).is_some(),
+            "an empty `base_dir` is refused"
+        );
+        assert_eq!(
+            check(", base_dir: /", false),
+            None,
+            "`base_dir: /` is the explicit opt-in"
+        );
+        assert_eq!(check("", true), None, "a host `file` factory defines `base_dir` itself");
+    }
+
+    #[test]
     fn a_crypto_failure_while_loading_fails_construction_with_the_crypto_code() {
         if fips_required() {
             return;
@@ -475,7 +657,7 @@ mod tests {
             "test/fips-unreviewed",
             Arc::new(|| -> Box<dyn ppe::PluginFactory> { Box::new(CryptoFailingFactory) }),
         );
-        let error = refuse_fips_blockers(true)
+        let error = refuse_fips_blockers(true, &HostRegistrations::snapshot())
             .expect_err("a host factory carries no FIPS evidence")
             .to_string();
         assert!(
@@ -483,7 +665,7 @@ mod tests {
             "the refusal must name the requirement and the blocker: {error}"
         );
         assert!(
-            refuse_fips_blockers(false).is_ok(),
+            refuse_fips_blockers(false, &HostRegistrations::snapshot()).is_ok(),
             "without the requirement nothing is refused"
         );
     }
@@ -530,11 +712,8 @@ mod tests {
     struct CryptoFailingFactory;
 
     impl ppe::PluginFactory for CryptoFailingFactory {
-        fn create(
-            &self,
-            _config: &ppe::prelude::PluginConfig,
-        ) -> Result<ppe::PluginInstance, Box<ppe::prelude::PluginError>> {
-            Err(Box::new(ppe::prelude::PluginError::Crypto {
+        fn create(&self, _config: &ppe::prelude::PluginConfig) -> Result<ppe::PluginInstance, Box<PluginError>> {
+            Err(Box::new(PluginError::Crypto {
                 source: ppe::CryptoError::DigestLength,
             }))
         }

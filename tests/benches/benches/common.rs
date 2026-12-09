@@ -81,6 +81,7 @@ pub(crate) fn make_ctx(req: &Request) -> HttpFilterContext<'_> {
         route_retry_policy: None,
         hedge_policy: None,
         cluster_admission: None,
+        endpoint_lease: None,
         endpoint_reselector: None,
         pinned_endpoint_address: None,
         time_source: &praxis_core::time::SystemTimeSource,

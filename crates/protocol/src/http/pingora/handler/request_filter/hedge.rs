@@ -135,11 +135,7 @@ pub(in crate::http) async fn dispatch(
         Ok(plan) => plan,
         Err(error) => return preparation_failed(ctx, error),
     };
-    let raced = tokio::select! {
-        biased;
-        delivery = Box::pin(race_attempts(ctx, plan)) => Ok(delivery),
-        closed = session.as_downstream_mut().read_body_or_idle(true) => Err(closed),
-    };
+    let raced = super::run_until_downstream_closes(session, race_attempts(ctx, plan)).await;
     let (delivery, miss) = match raced {
         Ok(pair) => pair,
         Err(closed) => return client_closed(ctx, closed),
@@ -167,10 +163,7 @@ pub(in crate::http) async fn dispatch(
 /// otherwise reuse the connection.
 fn client_closed(ctx: &mut PingoraRequestCtx, closed: Result<Option<Bytes>>) -> Result<bool> {
     end_lease(ctx);
-    let error = match closed {
-        Err(error) => error.into_down(),
-        Ok(_) => pingora_core::Error::new_down(pingora_core::ErrorType::ConnectionClosed),
-    };
+    let error = super::downstream_close_error(closed);
     ctx.stamp_error_type(crate::http::pingora::metrics::error_type_for(
         error.etype(),
         error.esource(),
@@ -271,7 +264,7 @@ async fn prepare_body(
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
 ) -> Result<PreparedBody> {
-    let limit = pipeline.selected_upstream_request_body_limit();
+    let limit = super::body_handling::selected_upstream_body_limit(pipeline, ctx.request_body_mode);
     if let Some(chunks) = ctx.adapted_request_body.take() {
         return Ok(concat(chunks, limit));
     }
@@ -358,7 +351,7 @@ async fn race_attempts(
         return (no_response(), None);
     };
     let misses = Arc::clone(&plan.misses);
-    let delivery = Box::pin(drive_plan(Box::new(plan), primary, policy, ctx)).await;
+    let delivery = Box::pin(drive_plan(Box::new(plan), Arc::clone(&primary), policy, ctx)).await;
     let miss = misses.lock().ok().and_then(|mut slot| slot.take());
     (delivery, miss)
 }
@@ -384,12 +377,22 @@ async fn drive_plan(
         .and_then(|pinned| pinned.health_registry().cloned());
     let cluster = ctx.cluster.clone();
     let reselector = Arc::clone(&plan.reselector);
+    let primary_for_pick = Arc::clone(&primary);
     drive(
         policy.start_race(),
-        move |exclude| next_address(&primary, &reselector, registry.as_ref(), cluster.as_deref(), exclude),
+        move |exclude| {
+            next_address(
+                &primary_for_pick,
+                &reselector,
+                registry.as_ref(),
+                cluster.as_deref(),
+                exclude,
+            )
+        },
         move |address| {
             let plan = plan.clone();
-            Box::pin(run_attempt(plan, address))
+            let is_primary = address.as_ref() == primary.as_ref();
+            Box::pin(run_attempt(plan, address, is_primary))
         },
     )
     .await
@@ -426,11 +429,13 @@ fn health_state<'a>(registry: Option<&'a HealthRegistry>, cluster: Option<&str>)
 }
 
 /// Dial one attempt. Dropping the future releases its load slot and drops the exchange.
-async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>) -> HedgeAttempt<SubResponse> {
-    let _release = Release {
+async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>, is_primary: bool) -> HedgeAttempt<SubResponse> {
+    // The primary reservation is owned by `ctx.endpoint_lease` and released
+    // by `end_lease` after the race.  Hedge copies own independent guards.
+    let _release = (!is_primary).then(|| Release {
         reselector: Arc::clone(&plan.reselector),
         address: Arc::clone(&address),
-    };
+    });
     let upstream = Box::new(prepared_upstream(plan.as_ref(), Arc::clone(&address)));
     let peer = PeerSpec::from_upstream(upstream.as_ref(), plan.allow_private);
     let Ok(mut peer) = Box::pin(peer).await else {
@@ -777,7 +782,9 @@ fn endpoint_index(ctx: &PingoraRequestCtx, address: &str) -> usize {
 
 /// Drop the primary's in-flight slot when this request never spawned an attempt.
 fn release_selected(ctx: &PingoraRequestCtx) {
-    if let (Some(reselector), Some(upstream)) = (&ctx.endpoint_reselector, &ctx.upstream) {
+    if let Some(endpoint_lease) = &ctx.endpoint_lease {
+        endpoint_lease.release();
+    } else if let (Some(reselector), Some(upstream)) = (&ctx.endpoint_reselector, &ctx.upstream) {
         reselector.release(upstream.address.as_ref());
     }
 }
@@ -787,6 +794,9 @@ fn end_lease(ctx: &mut PingoraRequestCtx) {
     ctx.filter_metadata.remove("lb.selected");
     if let Some(lease) = &ctx.cluster_admission {
         lease.release();
+    }
+    if let Some(endpoint_lease) = ctx.endpoint_lease.take() {
+        endpoint_lease.release();
     }
 }
 

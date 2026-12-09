@@ -528,6 +528,8 @@ mod tests {
             .map(|(i, f)| crate::pipeline::filter::PipelineFilter::new(i, AnyFilter::Tcp(f), vec![], vec![]))
             .collect();
         FilterPipeline {
+            #[cfg(feature = "managed-websocket")]
+            websocket_routes: crate::pipeline::websocket::Routes::default(),
             upgrade_policy: None,
             body_capabilities: BodyCapabilities::default(),
             has_request_completion_observer: false,
@@ -553,6 +555,7 @@ mod tests {
             request_head_filter_indices: Vec::new(),
             shielded_admitter_indices: Vec::new(),
             request_body_filter_indices: Vec::new(),
+            conditional_request_body_indices: Vec::new(),
             response_body_filter_indices: Vec::new(),
             selected_upstream_request_body_filter_indices: Vec::new(),
             #[cfg(feature = "bound-upstream-request-body")]
