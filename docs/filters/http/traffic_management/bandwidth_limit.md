@@ -9,7 +9,7 @@ Requires Cargo feature: `bandwidth`.
 
 ## Configuration Notes
 
-HTTP upload limits require the Hyper backend. With published Pingora 0.11.4, configuration validation rejects an HTTP filter that sets `upload_bytes_per_sec`. Pingora supports HTTP download limits and both TCP directions. The maintained writer hooks are tracked in [#1598](https://github.com/praxis-proxy/praxis/issues/1598).
+On Pingora, set `http1_only: true` on the listener to use `download_bytes_per_sec`. Validation rejects downloads on HTTP/2-capable Pingora listeners until the writer can account for partial writes ([#1764](https://github.com/praxis-proxy/praxis/issues/1764)). HTTP uploads require Hyper ([#1598](https://github.com/praxis-proxy/praxis/issues/1598)). Hyper supports HTTP/1 and HTTP/2 downloads. Both backends support both TCP directions.
 
 Configure `mode: per_connection` to share budgets across requests and HTTP/2 streams on one downstream connection, or `mode: per_ip` to share them across source addresses. At least one of `upload_bytes_per_sec` and `download_bytes_per_sec` must be positive; an omitted direction is unlimited. `burst_bytes` defaults to zero, pacing from the first byte. Larger chunks release in bounded portions as allowance refills.
 

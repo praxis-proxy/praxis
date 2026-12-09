@@ -118,10 +118,11 @@ impl TryFrom<u8> for Ipv6PrefixLength {
 
 /// Paces request and response bodies, or TCP payload bytes.
 ///
-/// HTTP upload limits require the Hyper backend. With published Pingora 0.11.4,
-/// configuration validation rejects an HTTP filter that sets `upload_bytes_per_sec`.
-/// Pingora supports HTTP download limits and both TCP directions. The maintained
-/// writer hooks are tracked in [#1598](https://github.com/praxis-proxy/praxis/issues/1598).
+/// On Pingora, set `http1_only: true` on the listener to use `download_bytes_per_sec`.
+/// Validation rejects downloads on HTTP/2-capable Pingora listeners until the writer can
+/// account for partial writes ([#1764](https://github.com/praxis-proxy/praxis/issues/1764)).
+/// HTTP uploads require Hyper ([#1598](https://github.com/praxis-proxy/praxis/issues/1598)).
+/// Hyper supports HTTP/1 and HTTP/2 downloads. Both backends support both TCP directions.
 ///
 /// Configure `mode: per_connection` to share budgets across requests and HTTP/2
 /// streams on one downstream connection, or `mode: per_ip` to share them across
@@ -242,13 +243,19 @@ impl BandwidthLimitFilter {
         Ok(Box::new(Self::parse(config)?))
     }
 
-    /// Build a download limiter for Pingora until its upstream writer exposes admission.
-    pub(crate) fn from_pingora_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let filter = Self::parse(config)?;
-        if filter.table.has_upload() {
+    /// Validate the directions the published Pingora writer can account for on this listener.
+    pub(crate) fn from_pingora_config(
+        config: &serde_yaml::Value,
+        http1_only: bool,
+    ) -> Result<Box<dyn HttpFilter>, FilterError> {
+        let cfg = Self::validated_config(config)?;
+        if cfg.upload_bytes_per_sec.is_some() {
             return Err("bandwidth_limit: HTTP upload_bytes_per_sec requires the Hyper backend; Pingora 0.11.4 lacks upload writer hooks (Praxis #1598)".into());
         }
-        Ok(Box::new(filter))
+        if !http1_only {
+            return Err("bandwidth_limit: Pingora HTTP/2 cannot account for partial downstream writes; set http1_only: true on the listener or use Hyper for download_bytes_per_sec (Praxis #1764)".into());
+        }
+        Ok(Box::new(Self::from_validated(&cfg)))
     }
 
     /// Build the TCP form of this filter from the same YAML.
@@ -262,12 +269,22 @@ impl BandwidthLimitFilter {
 
     /// Parse and validate YAML into an unboxed filter.
     fn parse(config: &serde_yaml::Value) -> Result<Self, FilterError> {
-        let cfg: BandwidthLimitConfig = parse_filter_config("bandwidth_limit", config)?;
+        Ok(Self::from_validated(&Self::validated_config(config)?))
+    }
+
+    /// Validate the YAML before allocating a table for this filter.
+    fn validated_config(config: &serde_yaml::Value) -> Result<BandwidthLimitConfig, FilterError> {
+        let cfg = parse_filter_config("bandwidth_limit", config)?;
         validate_rates(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Build the shared budgets for a supported configuration.
+    fn from_validated(cfg: &BandwidthLimitConfig) -> Self {
         let table = BandwidthTable::new(cfg.upload_bytes_per_sec, cfg.download_bytes_per_sec, cfg.burst_bytes);
         let mut filter = Self::from_table(cfg.mode, Arc::new(table));
         filter.ipv6_prefix_len = cfg.ipv6_prefix_len;
-        Ok(filter)
+        filter
     }
 
     /// Wrap a table that this instance owns.

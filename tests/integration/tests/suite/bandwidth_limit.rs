@@ -149,6 +149,105 @@ fn first_http1_burst_reaches_client_before_upstream_releases_tail() {
 
 #[cfg(feature = "pingora")]
 #[test]
+fn pingora_requires_http1_only_on_every_listener_using_a_download_limit() {
+    let yaml = bandwidth_yaml(free_port(), free_port(), 16, true);
+    let shared = yaml.replace(
+        "\nfilter_chains:",
+        &format!(
+            "\n  - name: mixed\n    address: \"127.0.0.1:{}\"\n    filter_chains: [main]\nfilter_chains:",
+            free_port()
+        ),
+    );
+    for candidate in [yaml.replace("    http1_only: true\n", ""), shared] {
+        let config = Config::from_yaml(&candidate).unwrap();
+        let error =
+            praxis::validate_parsed_config_pipelines(&config, praxis::ServerComposition::standard()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("Pingora HTTP/2")
+                && message.contains("http1_only: true")
+                && message.contains("download_bytes_per_sec"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn http1_only_bandwidth_listener_refuses_cleartext_http2() {
+    let backend = start_backend_with_shutdown("ready");
+    let yaml = bandwidth_yaml(free_port(), backend.port(), 16, true).replace("http1_only: false", "http1_only: true");
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    assert_eq!(http_get(proxy.addr(), "/", None), (200, "ready".into()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let socket = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let (sender, connection) = h2::client::handshake(socket).await?;
+            let driver = tokio::spawn(connection);
+            let mut sender = sender.ready().await?;
+            let (response, _) = sender.send_request(http::Request::get("http://localhost/").body(()).unwrap(), true)?;
+            let result = response.await;
+            driver.abort();
+            result
+        })
+        .await
+        .expect("HTTP/2 negotiation must finish promptly");
+        result.unwrap_err();
+    });
+}
+
+#[test]
+fn http1_only_bandwidth_listener_negotiates_only_http1_over_tls() {
+    use praxis_test_utils::{
+        TestCertificates, TlsProbeOutcome, read_h1_response, start_full_proxy, tls_handshake_probe, wait_for_tcp,
+    };
+
+    let backend = start_backend_with_shutdown("ready");
+    let certs = TestCertificates::generate();
+    let tls = format!(
+        "http1_only: true\n    tls:\n      certificates:\n        - cert_path: '{}'\n          key_path: '{}'",
+        certs.cert_path.display(),
+        certs.key_path.display()
+    );
+    let yaml = bandwidth_yaml(free_port(), backend.port(), 16, true)
+        .replace(&format!("http1_only: {}", cfg!(feature = "pingora")), &tls);
+    let proxy = start_full_proxy(&Config::from_yaml(&yaml).unwrap());
+    wait_for_tcp(proxy.addr());
+    let mut client = certs.client_config(); // The client initially offers only h2.
+    let outcome = tls_handshake_probe(proxy.addr(), "localhost", &client);
+    assert!(
+        matches!(
+            outcome,
+            TlsProbeOutcome::PeerAlert(rustls::AlertDescription::NoApplicationProtocol)
+        ),
+        "{outcome:?}"
+    );
+    std::sync::Arc::make_mut(&mut client)
+        .alpn_protocols
+        .push(b"http/1.1".to_vec());
+    let socket = TcpStream::connect(proxy.addr()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+    let conn = rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, socket);
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    tls.flush().unwrap();
+    assert_eq!(tls.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    let mut body = Vec::new();
+    let response = read_h1_response(&mut std::io::BufReader::new(tls), false, 5, |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    });
+    assert_eq!(response.status, Some(200), "{response:?}");
+    assert_eq!(body, b"ready");
+}
+
+#[cfg(feature = "pingora")]
+#[test]
 fn pingora_rejects_http_upload_limits_during_validation() {
     let config = Config::from_yaml(&bandwidth_yaml(free_port(), free_port(), 0, false)).unwrap();
     let error = praxis::validate_parsed_config_pipelines(&config, praxis::ServerComposition::standard()).unwrap_err();
@@ -178,6 +277,39 @@ fn upload_is_paced_when_there_is_no_burst() {
     assert!(
         elapsed >= Duration::from_millis(700),
         "8000 bytes at 8000 bytes per second should take about a second, elapsed {elapsed:?}"
+    );
+}
+
+#[cfg(feature = "pingora")]
+#[test]
+fn reload_cannot_install_http1_pacing_on_a_bound_http2_listener() {
+    let port = free_port();
+    let original = format!(
+        r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:{port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+        body: original
+"#
+    );
+    let valid = original.replace("body: original", "body: reloaded");
+    let limited = valid
+        .replace("    filter_chains: [main]", "    http1_only: true\n    filter_chains: [main]")
+        .replace("      - filter: static_response", "      - filter: bandwidth_limit\n        mode: per_ip\n        download_bytes_per_sec: 8000\n      - filter: static_response");
+    let proxy = praxis_test_utils::start_reloadable_proxy(&original);
+    let observe = || http_get(proxy.addr(), "/", None);
+    assert_eq!(observe(), (200, "original".to_owned()));
+    proxy.reload(&limited);
+    assert_eq!(observe(), (200, "original".to_owned()));
+    assert_eq!(
+        proxy.reload_until(&valid, observe, |(_, body)| body == "reloaded"),
+        (200, "reloaded".to_owned())
     );
 }
 
@@ -396,16 +528,19 @@ fn new_connections_have_independent_bursts() {
     );
 }
 
+#[cfg(feature = "hyper")]
 #[test]
 fn http2_streams_share_the_connection_burst() {
     assert_shared_http2_burst(false);
 }
 
+#[cfg(feature = "hyper")]
 #[test]
 fn generated_http2_responses_share_the_connection_burst() {
     assert_shared_http2_burst(true);
 }
 
+#[cfg(feature = "hyper")]
 fn assert_shared_http2_burst(generated: bool) {
     let expected = "x".repeat(8_000);
     let backend = start_backend_with_shutdown(&expected);
@@ -508,6 +643,7 @@ fn http2_uploads_share_the_connection_rate() {
 }
 
 /// Consume a complete HTTP/2 response while returning flow-control capacity.
+#[cfg(feature = "hyper")]
 async fn h2_body(response: h2::client::ResponseFuture) -> Vec<u8> {
     let response = response.await.unwrap();
     assert_eq!(response.status(), 200, "the paced H2 response must succeed");
@@ -598,6 +734,7 @@ impl praxis_filter::HttpFilter for CloseProbe {
     }
 }
 
+#[cfg(feature = "hyper")]
 #[test]
 fn http2_reset_refunds_unsent_bytes_for_a_sibling_stream() {
     let expected = "x".repeat(16_000);
@@ -757,6 +894,7 @@ fn payload_bytes(response: &[u8]) -> usize {
 
 /// Proxy config that paces either the response or the request.
 fn bandwidth_yaml(proxy_port: u16, backend_port: u16, burst_bytes: u64, download: bool) -> String {
+    let http1_only = cfg!(feature = "pingora");
     let direction = if download {
         "download_bytes_per_sec: 8000"
     } else {
@@ -767,6 +905,7 @@ fn bandwidth_yaml(proxy_port: u16, backend_port: u16, burst_bytes: u64, download
 listeners:
   - name: proxy
     address: "127.0.0.1:{proxy_port}"
+    http1_only: {http1_only}
     filter_chains:
       - main
 filter_chains:

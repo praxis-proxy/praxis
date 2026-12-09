@@ -131,6 +131,7 @@ pub use with_body::PingoraHttpHandler;
 ///     name: "http".into(),
 ///     address: "127.0.0.1:8080".into(),
 ///     cluster: None,
+///     http1_only: false,
 ///     downstream_keepalive_timeout_ms: None,
 ///     downstream_read_timeout_ms: None,
 ///     filter_chains: vec![],
@@ -353,7 +354,7 @@ where
     // reverse-proxy pipeline with no destination rules applied.
     let allow_connect =
         cfg!(feature = "forward-proxy") && listener.forward_proxy.as_ref().is_some_and(|config| config.enabled);
-    proxy.server_options = Some(server_options::h2c_server_options(allow_connect));
+    proxy.server_options = Some(server_options::http_server_options(!listener.http1_only, allow_connect));
     proxy.h2_options = Some(server_options::h2_server_options());
     let app = crate::overload::http_app(proxy, listener, Arc::clone(&overload));
     let mut service = Service::new(service_name, app);

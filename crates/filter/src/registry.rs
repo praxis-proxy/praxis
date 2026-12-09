@@ -207,28 +207,36 @@ impl FilterRegistry {
     /// Select dual built-ins for a listener, preserving custom registrations.
     #[must_use]
     pub fn for_protocol(&self, protocol: praxis_core::config::ProtocolKind) -> Self {
-        self.for_transport(protocol, false)
+        self.for_transport(protocol, None)
     }
 
     /// Select constructors compatible with the published Pingora HTTP and TCP writers.
     #[must_use]
     pub fn for_pingora_protocol(&self, protocol: praxis_core::config::ProtocolKind) -> Self {
-        self.for_transport(protocol, true)
+        self.for_transport(protocol, Some(false))
+    }
+
+    /// Bind filter factories to the protocols this Pingora listener can actually serve.
+    #[must_use]
+    pub fn for_pingora_listener(&self, listener: &praxis_core::config::Listener) -> Self {
+        self.for_transport(listener.protocol, Some(listener.http1_only))
     }
 
     /// Bind built-in factories at configuration time, including those used in branch chains.
-    fn for_transport(&self, protocol: praxis_core::config::ProtocolKind, pingora: bool) -> Self {
+    fn for_transport(&self, protocol: praxis_core::config::ProtocolKind, pingora_http1_only: Option<bool>) -> Self {
         #[cfg(feature = "bandwidth")]
         {
             let mut registry = self.clone();
             for (name, entry) in &mut registry.filters {
                 if let RegisteredFilterFactory::Dual { http, tcp, selected } = &mut entry.factory {
-                    let factory = match protocol {
-                        praxis_core::config::ProtocolKind::Http if pingora && name == "bandwidth_limit" => {
-                            http_builtin(crate::BandwidthLimitFilter::from_pingora_config)
+                    let factory = match (protocol, pingora_http1_only) {
+                        (praxis_core::config::ProtocolKind::Http, Some(http1_only)) if name == "bandwidth_limit" => {
+                            FilterFactory::Http(std::sync::Arc::new(move |config| {
+                                crate::BandwidthLimitFilter::from_pingora_config(config, http1_only)
+                            }))
                         },
-                        praxis_core::config::ProtocolKind::Http => http_builtin(*http),
-                        praxis_core::config::ProtocolKind::Tcp => tcp_builtin(*tcp),
+                        (praxis_core::config::ProtocolKind::Http, _) => http_builtin(*http),
+                        (praxis_core::config::ProtocolKind::Tcp, _) => tcp_builtin(*tcp),
                     };
                     *selected = Some(factory);
                 }
@@ -237,7 +245,7 @@ impl FilterRegistry {
         }
         #[cfg(not(feature = "bandwidth"))]
         {
-            let _ = (protocol, pingora);
+            let _ = (protocol, pingora_http1_only);
             self.clone()
         }
     }

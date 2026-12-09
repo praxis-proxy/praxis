@@ -168,7 +168,7 @@ fn validate_single_listener(listener: &mut Listener) -> Result<(), ProxyError> {
     if listener.protocol == ProtocolKind::Tcp {
         reject_http_only_fields(listener)?;
         reject_forward_proxy_on_tcp(listener)?;
-        reject_http_timeouts_on_tcp(listener)?;
+        reject_http_transport_settings_on_tcp(listener)?;
         validate_tcp_routing(listener)?;
     } else {
         reject_tcp_only_fields(listener)?;
@@ -195,9 +195,10 @@ fn validate_single_listener(listener: &mut Listener) -> Result<(), ProxyError> {
     Ok(())
 }
 
-/// Reject HTTP downstream timeout settings that the TCP adapter does not use.
-fn reject_http_timeouts_on_tcp(listener: &Listener) -> Result<(), ProxyError> {
+/// Reject HTTP downstream transport settings that the TCP adapter does not use.
+fn reject_http_transport_settings_on_tcp(listener: &Listener) -> Result<(), ProxyError> {
     let http_only = [
+        ("http1_only", listener.http1_only),
         (
             "downstream_read_timeout_ms",
             listener.downstream_read_timeout_ms.is_some(),
@@ -762,6 +763,7 @@ filter_chains:
             .map(|i| Listener {
                 address: format!("127.0.0.1:{}", 10_000 + i),
                 cluster: None,
+                http1_only: false,
                 downstream_keepalive_timeout_ms: None,
                 downstream_read_timeout_ms: None,
                 filter_chains: vec![],

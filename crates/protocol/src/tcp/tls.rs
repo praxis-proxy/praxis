@@ -65,5 +65,8 @@ fn build_tcp_tls_settings(
     ),
     ProxyError,
 > {
-    crate::tls_setup::build_tls_settings(tls, address, "TCP", false)
+    crate::tls_setup::build_tls_settings(
+        crate::tls_setup::build_listener_tls(tls, address, "TCP", false)?,
+        address,
+    )
 }

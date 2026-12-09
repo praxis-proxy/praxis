@@ -152,12 +152,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Core policy-enforcement guide with PPE use cases, integration conditions,
   and links from onboarding, architecture, and security documentation.
-- Experimental `bandwidth` support paces HTTP downloads on Pingora and Hyper,
-  HTTP uploads on Hyper, and both TCP payload directions. It also covers
+- Experimental `bandwidth` support paces HTTP/1 downloads on Pingora with `http1_only: true`,
+  HTTP uploads and downloads on Hyper, and both TCP payload directions. It also covers
   local responses and the prefix inspected for SNI routing. Proxied downloads
   spend allowance only when the response matches the filter. Requests answered
   locally preserve the upload burst for the next upstream request. Pingora rejects
-  HTTP upload limits at configuration time pending maintained writer hooks (#1598).
+  HTTP upload limits (#1598) and downloads on HTTP/2-capable listeners (#1764)
+  at configuration time.
   Hyper and TCP keep the opposite direction moving during bandwidth admission.
 
 - Experimental `bandwidth` filter-library support for independent upload
