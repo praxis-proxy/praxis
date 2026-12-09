@@ -3,6 +3,8 @@
 
 //! Integration tests for multi-filter body pipelines exercising Stream, Buffer, and StreamBuffer modes.
 
+#[cfg(feature = "pingora")]
+mod expect_continue;
 mod participation;
 mod pre_read_growth;
 

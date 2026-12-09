@@ -64,6 +64,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Send HTTP/1.1 `100 Continue` before Pingora body pre-reading so clients waiting for
+  permission to upload do not deadlock with body-inspecting filters. Declared
+  oversized requests still receive their final rejection before an upload is invited.
+  Locally satisfied `Expect` headers are removed before forwarding upstream.
+  Repeated `100-continue` list members and header fields are supported; HTTP/1.0
+  expectations do not trigger a local interim response.
+
 - Subrequest collectors on the Pingora HTTP/2 backend drain terminal
   trailers before treating the stream as complete, so a body followed by
   trailers (the usual unary gRPC shape) no longer fails with

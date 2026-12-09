@@ -17,6 +17,42 @@ use praxis_filter::FilterPipeline;
 use super::super::super::convert::request_header_from_session;
 use super::super::{super::context::PingoraRequestCtx, span_util::http_version_label};
 
+/// Invite an expected upload before Praxis reads it outside Pingora's forwarding path.
+/// Consume the satisfied expectation so the upstream does not repeat the interim response.
+#[cfg(feature = "pingora")]
+pub(super) async fn continue_before_body_read(session: &mut Session) -> pingora_core::Result<()> {
+    let request = session.req_header();
+    let expected = expects_continue(request.version, &request.headers);
+    if expected && !session.downstream_session.is_body_empty() {
+        session.write_continue_response().await?;
+        // This hop satisfied the expectation; do not ask the upstream to repeat it.
+        let _removed = session.req_header_mut().remove_header(&http::header::EXPECT);
+    }
+    Ok(())
+}
+
+/// Recognize supported expectation lists without claiming unsupported members were satisfied.
+#[cfg(feature = "pingora")]
+fn expects_continue(version: http::Version, headers: &http::HeaderMap) -> bool {
+    if version < http::Version::HTTP_11 {
+        return false;
+    }
+    let mut found = false;
+    for value in headers.get_all(http::header::EXPECT) {
+        for member in value.as_bytes().split(|byte| *byte == b',') {
+            let member = member.trim_ascii();
+            if member.is_empty() {
+                continue;
+            }
+            if !member.eq_ignore_ascii_case(b"100-continue") {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 /// Populate the request snapshot and client address for a pre-pipeline exit.
 ///
 /// The fallback access record built during the logging phase needs a
@@ -190,6 +226,70 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    /// Build repeated expectation fields without joining away their boundaries.
+    #[cfg(feature = "pingora")]
+    fn expectation_headers(values: &[&str]) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        for value in values {
+            headers.append(http::header::EXPECT, value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_support_lists_and_repeated_fields() {
+        let cases: &[&[&str]] = &[
+            &["100-continue"],
+            &["100-CONTINUE"],
+            &["100-continue, 100-CONTINUE"],
+            &[" \t100-continue ,\t100-CONTINUE "],
+            &["100-continue", "100-CONTINUE"],
+            &[", 100-continue,, 100-CONTINUE,"],
+        ];
+        for values in cases {
+            assert!(
+                expects_continue(http::Version::HTTP_11, &expectation_headers(values)),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_do_not_consume_unsupported_members() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &[""],
+            &[", ,"],
+            &["extension"],
+            &["100-continue, extension"],
+            &["100-continue", "extension"],
+            &["100-continue; parameter=value"],
+            &["extension=\"a,b\",100-continue"],
+        ];
+        for values in cases {
+            assert!(
+                !expects_continue(http::Version::HTTP_11, &expectation_headers(values)),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_require_http11_or_later() {
+        let headers = expectation_headers(&["100-continue"]);
+        for (version, expected) in [
+            (http::Version::HTTP_09, false),
+            (http::Version::HTTP_10, false),
+            (http::Version::HTTP_11, true),
+            (http::Version::HTTP_2, true),
+        ] {
+            assert_eq!(expects_continue(version, &headers), expected, "{version:?}");
+        }
+    }
 
     fn empty_pipeline() -> FilterPipeline {
         let registry = FilterRegistry::with_builtins();
