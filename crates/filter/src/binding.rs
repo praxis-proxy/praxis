@@ -361,7 +361,7 @@ impl<'a> ChainBindingContext<'a> {
             self.outbound_depth,
             self.top_level_clusters,
         )?;
-        Ok(FilterPipeline::from_filters(filters))
+        FilterPipeline::from_nested_filters(filters)
     }
 
     /// Resolve a top-level cluster into a handle a callout can be staged at.
@@ -447,7 +447,7 @@ impl<'a> ChainBindingContext<'a> {
             self.outbound_depth + 1,
             self.top_level_clusters,
         )?;
-        let pipeline = FilterPipeline::from_filters(filters);
+        let pipeline = FilterPipeline::from_nested_filters(filters)?;
         Self::reject_non_http_filters(&pipeline, name)?;
         Self::reject_terminal_filters(&pipeline, name)?;
         // A bound outbound chain is a real pipeline, so hold it to the same

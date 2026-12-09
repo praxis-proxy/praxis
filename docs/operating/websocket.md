@@ -90,3 +90,18 @@ preserve the negotiated subprotocol and extensions.
 General `CONNECT`, HTTP/2 extended CONNECT, multiple Upgrade protocols, and
 non-WebSocket upgrade passthrough are not supported. Ordinary HTTP/1.1 and
 HTTP/2 requests go through the normal filter pipeline.
+
+## Reserving a path in an embedded Pingora application
+
+With the protocol crate's experimental `managed-websocket` feature, a
+claim-capable top-level HTTP filter may return a configured exact path from
+`HttpFilter::managed_websocket_path`. For example, reserving `/v1/responses`
+makes Praxis check the GET handshake before request filters run. A malformed
+handshake receives a local error before authentication or rate-limit filters see
+it. A valid handshake runs through request policy before Praxis offers it to
+the owner. The query string does not affect the match. POST on the same path
+follows the ordinary HTTP pipeline. A terminal HTTP filter response keeps its original status. If the
+pipeline continues, Praxis returns 403 when filters rewrite the target, skip
+the owner, or the owner declines. Exclude the reserved GET from path rewrites.
+Pipeline construction rejects duplicate paths, branch-local reservations,
+and owners configured with `failure_mode: open`.

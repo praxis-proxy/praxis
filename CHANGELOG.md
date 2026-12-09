@@ -24,6 +24,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   trailer block (or an adapter that cannot surface one); `Some` is the
   received block, kept separate from initial headers. Building `SubResponse`
   by hand needs the new field.
+- Experimental Pingora managed WebSocket filters can reserve GET on an exact
+  path. A missing handshake or unclaimed reservation receives a local error.
+  Ordinary POST requests on that path continue through the HTTP pipeline.
 
 - The `policy` filter registers Policy's Vault secret provider, so a
   `secrets:` block can use `kind: vault` in builds with `policy-builtins` or

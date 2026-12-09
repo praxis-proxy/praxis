@@ -190,6 +190,7 @@ pub(super) fn register(
     shared: ListenerShared,
     cert_watcher_shutdowns: &mut Vec<watch::Sender<bool>>,
 ) -> Result<(), ProxyError> {
+    crate::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &shared.pipeline.load())?;
     validate_upgrade_support(listener)?;
     let socket = bind_http_listener(&listener.address)?;
     let acceptor = match &listener.tls {

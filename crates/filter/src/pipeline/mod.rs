@@ -51,6 +51,8 @@ mod tcp;
 #[cfg(test)]
 mod test_filters;
 mod upgrade;
+#[cfg(feature = "managed-websocket")]
+mod websocket;
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -109,6 +111,10 @@ use crate::{
     reason = "independent server-injected runtime toggles, not a state machine"
 )]
 pub struct FilterPipeline {
+    /// Managed routes compiled for this pipeline generation.
+    #[cfg(feature = "managed-websocket")]
+    websocket_routes: websocket::Routes,
+
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
 
@@ -300,6 +306,23 @@ impl FilterPipeline {
             || protocol.eq_ignore_ascii_case("websocket"),
             |policy| policy.action_for(protocol) == UpgradeAction::Passthrough,
         )
+    }
+
+    /// Whether this pipeline requires downstream managed WebSocket admission.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "managed-websocket"),
+        expect(clippy::unused_self, reason = "builds without reservations have no route table")
+    )]
+    pub fn requires_managed_websocket(&self) -> bool {
+        #[cfg(feature = "managed-websocket")]
+        {
+            !self.websocket_routes.owners.is_empty()
+        }
+        #[cfg(not(feature = "managed-websocket"))]
+        {
+            false
+        }
     }
 
     /// Whether the listener has an explicit upgrade policy.

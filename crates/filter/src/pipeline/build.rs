@@ -42,6 +42,9 @@ use crate::{FilterError, any_filter::AnyFilter, registry::FilterRegistry};
 impl FilterPipeline {
     /// Build a pipeline by instantiating each filter entry via the registry.
     ///
+    /// Use [`Self::build_with_chains`] for listener entries with branch chains;
+    /// the flat builder does not install filters from those branches.
+    ///
     /// Moves conditions out of each entry, so after this call every entry's
     /// condition vecs are empty.
     ///
@@ -73,7 +76,7 @@ impl FilterPipeline {
             pf.name = entry.name.as_ref().map(|n| Arc::from(n.as_str()));
             filters.push(pf);
         }
-        Ok(Self::from_filters(filters))
+        Self::try_from_filters(filters)
     }
 
     /// Build a pipeline with branch chain resolution.
@@ -127,11 +130,37 @@ impl FilterPipeline {
             not(all(feature = "chain-binding", feature = "slow-start")),
             expect(unused_mut, reason = "only bound clusters are attached after construction")
         )]
-        let mut pipeline = Self::from_filters(filters);
+        let mut pipeline = Self::try_from_filters(filters)?;
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         {
             pipeline.bound_clusters = stack.into_clusters();
         }
+        Ok(pipeline)
+    }
+
+    /// Compile route ownership once before a resolved pipeline can serve traffic.
+    #[cfg_attr(
+        not(feature = "managed-websocket"),
+        expect(clippy::unnecessary_wraps, reason = "reservation validation is feature-gated")
+    )]
+    pub(crate) fn try_from_filters(filters: Vec<PipelineFilter>) -> Result<Self, FilterError> {
+        #[cfg(feature = "managed-websocket")]
+        let routes = super::websocket::Routes::compile(&filters)?;
+        let pipeline = Self::from_filters(filters);
+        #[cfg(feature = "managed-websocket")]
+        let pipeline = Self {
+            websocket_routes: routes,
+            ..pipeline
+        };
+        Ok(pipeline)
+    }
+
+    /// Build a nested pipeline whose executor cannot accept a downstream upgrade.
+    #[cfg(any(feature = "chain-binding", feature = "iterative-request-router"))]
+    pub(crate) fn from_nested_filters(filters: Vec<PipelineFilter>) -> Result<Self, FilterError> {
+        let pipeline = Self::try_from_filters(filters)?;
+        #[cfg(feature = "managed-websocket")]
+        pipeline.reject_nested_websocket_reservations()?;
         Ok(pipeline)
     }
 
@@ -172,6 +201,8 @@ impl FilterPipeline {
         let id_generator = Arc::new(IdGenerator::new());
         let time_source: Arc<dyn praxis_core::time::TimeSource> = Arc::new(SystemTimeSource);
         let mut pipeline = Self {
+            #[cfg(feature = "managed-websocket")]
+            websocket_routes: crate::pipeline::websocket::Routes::default(),
             upgrade_policy: None,
             body_capabilities,
             has_request_completion_observer,
