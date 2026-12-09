@@ -215,6 +215,14 @@ mod tests {
         serde_yaml::from_str("queue_size: 4\nworkers: 2\ntimeout_secs: 5").unwrap()
     }
 
+    fn noop_spec(label: &str) -> JobSpec {
+        JobSpec {
+            label: label.to_owned(),
+            timeout: None,
+            task: Box::pin(async { Ok(()) }),
+        }
+    }
+
     async fn shutdown(runtime: &mut JobRuntime) {
         runtime.shutdown.cancel();
         if let Some(worker_handle) = runtime.workers.take() {
@@ -263,21 +271,8 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        submitter
-            .submit(JobSpec {
-                label: "queued".to_owned(),
-                timeout: None,
-                task: Box::pin(async { Ok(()) }),
-            })
-            .unwrap();
-
-        let err = submitter
-            .submit(JobSpec {
-                label: "overflow".to_owned(),
-                timeout: None,
-                task: Box::pin(async { Ok(()) }),
-            })
-            .unwrap_err();
+        submitter.submit(noop_spec("queued")).unwrap();
+        let err = submitter.submit(noop_spec("overflow")).unwrap_err();
         assert!(matches!(err, JobSubmissionError::QueueFull));
 
         drop(block_tx);
