@@ -691,11 +691,22 @@ pub trait HttpFilter: Send + Sync {
     /// Return [`FilterAction::Reject`] to abort with an error
     /// response.
     ///
+    /// A response delivered to completion gets exactly one call with
+    /// `end_of_stream = true`, including one whose upstream sent no
+    /// body (`body` is `None`). Responses that cannot carry a body
+    /// (1xx, 204, 304, and responses to `HEAD`) get no call, and
+    /// neither does a filter that returned
+    /// [`FilterAction::BodyDone`] on an earlier chunk. When
+    /// the upstream ends the response at its head, the client may
+    /// already have the end of the stream, so bytes added in that
+    /// call are not guaranteed to be sent.
+    ///
     /// # Errors
     ///
     /// Returns [`FilterError`] if body processing fails. The
     /// pipeline converts errors into 502 responses.
     ///
+    /// [`FilterAction::BodyDone`]: crate::FilterAction::BodyDone
     /// [`FilterAction::Reject`]: crate::FilterAction::Reject
     fn on_response_body(
         &self,

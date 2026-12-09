@@ -388,6 +388,12 @@ pub struct PingoraRequestCtx {
     #[cfg(feature = "pingora")]
     pub(crate) rejection_cleanup_pending: bool,
 
+    /// The upstream's final response head also ended its stream, so Pingora
+    /// will deliver no body task. Set per head and consumed by
+    /// `response_filter`, so it never outlives the attempt that produced it.
+    #[cfg(feature = "pingora")]
+    pub(crate) upstream_head_ended_stream: bool,
+
     /// Whether the response was delivered to completion: a bodyless
     /// response finished its response phase, or the response body
     /// reached end-of-stream. When still `false` in the `logging()`
@@ -756,6 +762,8 @@ impl Default for PingoraRequestCtx {
             pending_rejection: None,
             #[cfg(feature = "pingora")]
             rejection_cleanup_pending: false,
+            #[cfg(feature = "pingora")]
+            upstream_head_ended_stream: false,
             retries: 0,
             rewritten_path: None,
             selected_endpoint_index: None,
