@@ -137,8 +137,8 @@ pub(crate) struct PolicyFilterConfig {
     pub trusted_proxies: Vec<String>,
 
     /// Fail-closed policy gate for misconfigured chains. When `true`
-    /// (default), `on_request_body` rejects any request that reaches
-    /// it without `mcp.method` filter-metadata. The metadata is set
+    /// (default), `on_request_body` rejects any request with a body
+    /// that reaches it without `mcp.method` filter-metadata. The metadata is set
     /// by the protocol classifier filter (available in the `praxis-ai` package), so
     /// its absence means either (a) the protocol classifier filter is missing from
     /// the chain, or (b) it is ordered AFTER `policy` instead of
@@ -157,6 +157,13 @@ pub(crate) struct PolicyFilterConfig {
     /// `tools/list`, `initialize`, `prompts/list`) still pass;
     /// `require_protocol_metadata` only rejects when the metadata is
     /// missing entirely.
+    ///
+    /// A request whose body is zero bytes, whatever its method (such as
+    /// a `GET` or `DELETE` to the same endpoint), carries nothing to
+    /// classify, so the gate does not apply to it. It skips entity routing
+    /// and runs HTTP admission: identity, then the `global` HTTP rules,
+    /// delegation and request assertions when the policy declares any.
+    /// A body of any length, even `{}`, still needs the metadata.
     #[serde(default = "default_true")]
     pub require_protocol_metadata: bool,
 

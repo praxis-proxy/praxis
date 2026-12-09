@@ -331,6 +331,34 @@ fn a_classified_tool_call_is_authorized_after_head_admission() {
 }
 
 #[test]
+fn a_bodyless_request_needs_no_classification_but_still_needs_identity() {
+    let backend = start_header_echo_backend();
+    let dir = tempfile::TempDir::new().unwrap();
+    let yaml = mcp_yaml(&dir, free_port(), backend.port()).replace("      - filter: tool_tagger\n", "");
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let token = mint_fixture_jwt("alice");
+    for method in ["GET", "DELETE"] {
+        assert_eq!(
+            mcp_request(proxy.addr(), method, None, ""),
+            401,
+            "{method} without a token"
+        );
+        assert_eq!(mcp_request(proxy.addr(), method, Some(&token), ""), 200, "{method}");
+    }
+    assert_eq!(
+        mcp_request(proxy.addr(), "POST", Some(&token), ""),
+        200,
+        "a POST with zero body bytes has nothing to classify"
+    );
+    let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo"}}"#;
+    assert_eq!(
+        mcp_request(proxy.addr(), "POST", Some(&token), body),
+        500,
+        "a body without classification is still rejected"
+    );
+}
+
+#[test]
 fn a_request_admitted_before_a_reload_finishes_on_its_pipeline() {
     let backend = start_header_echo_backend();
     let dir = tempfile::TempDir::new().unwrap();
@@ -634,6 +662,13 @@ fn mint_fixture_jwt(subject: &str) -> String {
 /// The MCP policy: global JWT authentication, an `echo` tool any
 /// authenticated caller may use, and an `admin` tool no one may.
 fn mcp_config(dir: &tempfile::TempDir, proxy_port: u16, backend_port: u16) -> Config {
+    Config::from_yaml(&mcp_yaml(dir, proxy_port, backend_port)).unwrap()
+}
+
+/// The YAML behind [`mcp_config`].
+///
+/// [`mcp_config`]: mcp_config
+fn mcp_yaml(dir: &tempfile::TempDir, proxy_port: u16, backend_port: u16) -> String {
     let admission = format!("{}/fixtures/admission-policy.yaml", env!("CARGO_MANIFEST_DIR"));
     let fixture = std::fs::read_to_string(admission).unwrap();
     let jwt_plugin = fixture
@@ -660,7 +695,7 @@ routes:
     );
     let policy_path = dir.path().join("mcp-policy.yaml");
     std::fs::write(&policy_path, policy).unwrap();
-    let yaml = format!(
+    format!(
         "listeners:
   - name: default
     address: \"127.0.0.1:{proxy_port}\"
@@ -683,8 +718,25 @@ insecure_options:
   allow_private_endpoints: true
 ",
         policy_path.display()
-    );
-    Config::from_yaml(&yaml).unwrap()
+    )
+}
+
+/// The status of a `method` request to `/mcp` with `body`, and `token` if any.
+fn mcp_request(addr: &str, method: &str, token: Option<&str>, body: &str) -> u16 {
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let framing = if body.is_empty() && method != "POST" {
+        String::new()
+    } else {
+        format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len())
+    };
+    parse_status(&http_send(
+        addr,
+        &format!(
+            "{method} /mcp HTTP/1.1\r\nHost: localhost\r\n{authorization}{framing}Connection: close\r\n\r\n{body}"
+        ),
+    ))
 }
 
 /// `POST` a `tools/call` for `tool` with `token`.

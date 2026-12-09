@@ -88,7 +88,9 @@
 //! matching policy route. With `require_protocol_metadata: true` (the
 //! default), a request that reaches `policy` without `mcp.method` is
 //! rejected — catching a chain that is missing the protocol classifier filter or has
-//! it ordered after `policy`.
+//! it ordered after `policy`. A request with a zero-byte body has nothing to
+//! classify: it skips entity routing and runs HTTP admission, including global
+//! authorization and request assertions.
 //!
 //! # Inference calls
 //!
