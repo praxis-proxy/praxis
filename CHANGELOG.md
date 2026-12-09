@@ -203,6 +203,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking API change.** `praxis_protocol::ListenerPipelines::swap` now
+  returns `Result<(), FilterError>` in all builds, including builds with
+  `local-http` disabled. Callers must handle or propagate the result.
+
 - **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
   `local_socket_addr`; custom constructors must initialize them, to `None`
   when the connection's addresses are unknown.
