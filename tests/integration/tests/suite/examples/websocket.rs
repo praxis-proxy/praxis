@@ -200,7 +200,7 @@ mod managed {
                 };
                 tokio::select! {
                     () = context.closed() => Ok(()),
-                    result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap(),
+                    result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap().inspect_err(|error| eprintln!("{error}")),
                 }
             }
         }
@@ -211,16 +211,25 @@ mod managed {
                 let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let backend_port = backend.local_addr().unwrap().port();
                 let upstream = tokio::spawn(async move {
-                    let (stream, _) = backend.accept().await.unwrap();
-                    let mut stream = BufReader::new(stream);
-                    let mut headers = String::new();
-                    loop {
-                        let mut line = String::new();
-                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                        if line == "\r\n" { break; }
-                        headers.push_str(&line);
-                    }
-                    assert!(headers.starts_with("POST /inference HTTP/1.1"));
+                    let (mut stream, headers) = loop {
+                        let (stream, _) = backend.accept().await.unwrap();
+                        let mut stream = BufReader::new(stream);
+                        let mut headers = String::new();
+                        loop {
+                            let mut line = String::new();
+                            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                            if line == "\r\n" { break; }
+                            headers.push_str(&line);
+                        }
+                        if headers.starts_with("GET / HTTP/") {
+                            stream.get_mut().write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            ).await.unwrap();
+                        } else {
+                            break (stream, headers);
+                        }
+                    };
+                    assert!(headers.starts_with("POST /inference HTTP/"), "unexpected request: {headers:?}");
                     let mut request_body = [0; 5];
                     stream.read_exact(&mut request_body).await.unwrap();
                     assert_eq!(&request_body, b"hello");
@@ -242,8 +251,18 @@ mod managed {
                 entry["outbound_chain"]["filters"] = serde_yaml::to_value(outbound).unwrap();
                 config.filter_chains[0].filters.insert(0, serde_yaml::from_value(entry).unwrap());
                 let registry = registry_with("managed_bridge", || Box::new(Bridge));
-                let proxy = start_proxy_with_registry(&config, &registry);
-                let (mut socket, _) = connect_async(format!("ws://{}/bridge", proxy.addr())).await.unwrap();
+                let proxy = praxis_test_utils::start_full_proxy_with_registry(&config, &registry);
+                let (mut socket, _) = loop {
+                    match connect_async(format!("ws://{}/bridge", proxy.addr())).await {
+                        Ok(socket) => break socket,
+                        Err(tokio_tungstenite::tungstenite::Error::Io(error))
+                            if error.kind() == std::io::ErrorKind::ConnectionRefused =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        },
+                        Err(error) => panic!("managed handshake failed: {error}"),
+                    }
+                };
                 socket.send(Message::text("hello")).await.unwrap();
                 assert_eq!(socket.next().await.unwrap().unwrap(), Message::text("data: first\n\n"));
                 socket.close(None).await.unwrap();
