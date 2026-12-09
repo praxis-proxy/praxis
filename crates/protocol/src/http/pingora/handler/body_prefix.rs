@@ -44,12 +44,12 @@ pub(super) async fn write_response_prefixes(
     ctx: &mut PingoraRequestCtx,
     body: &mut Option<Bytes>,
     end: bool,
-) -> pingora_core::Result<bool> {
+) -> pingora_core::Result<()> {
     if !praxis_filter::limits_download(&ctx.extensions) {
-        return Ok(false);
+        return Ok(());
     }
     if !super::bandwidth::ensure_final_head(session, ctx).await? {
-        return Ok(false);
+        return Ok(());
     }
     // StreamBuffer will emit these bytes at release or EOF. Its earlier grants
     // must still be present when the accumulated body reaches the writer.
@@ -60,7 +60,7 @@ pub(super) async fn write_response_prefixes(
         flush_encoder(session).await?;
     }
     pause_compression(session, &mut ctx.extensions);
-    Ok(true)
+    Ok(())
 }
 
 /// Consume the grants prepared by body filters or by the generated-response path.

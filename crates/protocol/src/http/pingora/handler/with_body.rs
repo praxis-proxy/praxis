@@ -27,10 +27,11 @@ use praxis_filter::{BodyMode, CompressionConfig, FilterPipeline};
 use tokio::sync::Semaphore;
 use tracing::{Instrument as _, debug};
 
+#[cfg(feature = "bandwidth")]
+use super::bandwidth;
 #[cfg(feature = "forward-proxy")]
 use super::connect;
 use super::{
-    bandwidth,
     compression::{adjust_compression, configure_compression},
     connected_to_upstream, fail_to_proxy,
     health_util::{ended_by_client, record_passive_health},
@@ -455,7 +456,11 @@ impl ProxyHttp for PingoraHttpHandler {
             },
         };
         hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
-        complete_trailer_task(session, upstream_trailers, ctx, produced).await
+        let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
+        if delivery.is_err() {
+            abort_trailer_delivery(session, ctx).await;
+        }
+        delivery
     }
 
     async fn response_body_filter(
@@ -486,12 +491,12 @@ impl ProxyHttp for PingoraHttpHandler {
         let pipeline = ctx.pipeline(&self.pipeline);
         #[cfg(feature = "bandwidth")]
         super::body_prefix::restore_compression(session, &mut ctx.extensions);
-        let wait = filter_response_chunk(session, &pipeline, body, end_of_stream, ctx)?;
+        response_body_filter::execute(&pipeline, body, end_of_stream, ctx)?;
         #[cfg(feature = "bandwidth")]
-        if super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await? {
-            return Ok(None);
-        }
-        bandwidth::finish_response_body_wait(session, ctx, wait).await
+        super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
+        #[cfg(not(feature = "bandwidth"))]
+        let _ = session;
+        Ok(None)
     }
 
     fn fail_to_connect(
@@ -754,8 +759,8 @@ impl ProxyHttp for PingoraHttpHandler {
             release_retry_state(ctx);
             ctx.ended_by_client = ended_by_client(e, ctx.upstream_response_status);
             logging_cleanup(&pipeline, ctx).await;
-            bandwidth::settle_download_send(session.as_downstream().body_bytes_sent(), &mut ctx.extensions);
-            praxis_filter::settle_bandwidth(&mut ctx.extensions, e.is_none());
+            // The paced writer settles its own grants. Anything still here never reached it.
+            praxis_filter::cancel_bandwidth(&mut ctx.extensions);
             emit_completion_observers(&pipeline, written_status, ctx);
         }
         .instrument(span)
@@ -803,21 +808,6 @@ fn inject_upstream_trace_context(
 // Utilities
 // -----------------------------------------------------------------------------
 
-/// Run one response-body hook and keep download grants tied to bytes already sent.
-fn filter_response_chunk(
-    session: &Session,
-    pipeline: &FilterPipeline,
-    body: &mut Option<Bytes>,
-    end_of_stream: bool,
-    ctx: &mut PingoraRequestCtx,
-) -> Result<Option<Duration>> {
-    let sent = session.as_downstream().body_bytes_sent();
-    bandwidth::commit_sent_download(sent, &mut ctx.extensions);
-    let filtered = response_body_filter::execute(pipeline, body, end_of_stream, ctx);
-    bandwidth::note_download_grants(session.as_downstream().body_bytes_sent(), &mut ctx.extensions);
-    filtered
-}
-
 /// Complete the one task Pingora allows this callback to return.
 async fn complete_trailer_task(
     session: &mut Session,
@@ -832,10 +822,7 @@ async fn complete_trailer_task(
             response_trailer_filter::TrailerOutcome::Forward(body) => (body, false),
             response_trailer_filter::TrailerOutcome::Convert(body) => (Some(body), true),
         };
-        if let Err(error) = super::body_prefix::finish_before_trailers(session, &mut ctx.extensions, payload).await {
-            abort_trailer_delivery(session, ctx).await;
-            return Err(error);
-        }
+        super::body_prefix::finish_before_trailers(session, &mut ctx.extensions, payload).await?;
         return Ok(end_with_body.then(Bytes::new));
     }
     Ok(match outcome {
@@ -852,6 +839,7 @@ async fn complete_trailer_task(
 
 /// Mark trailer delivery incomplete and terminate the downstream message.
 async fn abort_trailer_delivery(session: &mut Session, ctx: &mut PingoraRequestCtx) {
+    praxis_filter::cancel_download_pace(&mut ctx.extensions);
     ctx.response_delivery_complete = false;
     ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
     session.as_downstream_mut().shutdown().await;
@@ -1174,11 +1162,9 @@ mod tests {
         ctx.extensions.insert(praxis_filter::DownloadLimited);
         bandwidth::prepare_response_head(&session, &mut head, &mut ctx);
         let mut body = Some(Bytes::from_static(b"ok"));
-        assert!(
-            super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, true)
-                .await
-                .unwrap()
-        );
+        super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, true)
+            .await
+            .unwrap();
         drop(ctx);
         let wire = finish_response(session, client).await;
         assert!(wire.starts_with(b"HTTP/1.1 103"));
@@ -1193,7 +1179,7 @@ mod tests {
         let (mut session, client) = http1_session().await;
         let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
         let mut body = Some(Bytes::from_static(b"tail"));
-        filter_response_chunk(&session, &pipeline, &mut body, true, &mut ctx).unwrap();
+        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).unwrap();
         bandwidth::prepare_response_head(&session, &mut head, &mut ctx);
         let outcome = response_trailer_filter::TrailerOutcome::Convert(Bytes::from_static(b"tailconverted"));
         let returned = complete_trailer_task(&mut session, &http::HeaderMap::new(), &mut ctx, outcome)
@@ -1208,6 +1194,36 @@ mod tests {
 
     #[cfg(feature = "bandwidth")]
     #[tokio::test]
+    async fn trailer_head_failure_refunds_the_synthetic_eof_tail() {
+        let (pipeline, mut ctx) = buffered_download();
+        let mut buffer = praxis_filter::BodyBuffer::new(16);
+        buffer.push(Bytes::from_static(b"tail")).unwrap();
+        ctx.response_body_buffer = Some(buffer);
+        let body = response_trailer_filter::dispatch_synthetic_eof(&pipeline, &mut ctx).unwrap();
+        assert_eq!(body.as_deref(), Some(b"tail".as_slice()));
+        assert!(praxis_filter::download_grants_pending(&ctx.extensions));
+
+        let (mut session, client) = http1_session().await;
+        let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
+        bandwidth::prepare_response_head(&session, &mut head, &mut ctx);
+        drop(client);
+        let outcome = response_trailer_filter::TrailerOutcome::Forward(body);
+        complete_trailer_task(&mut session, &http::HeaderMap::new(), &mut ctx, outcome)
+            .await
+            .expect_err("the downstream cannot receive the queued head");
+        assert!(!praxis_filter::download_grants_pending(&ctx.extensions));
+
+        praxis_filter::reserve_generated_download(&mut ctx.extensions, 16);
+        let mut next = praxis_filter::take_download_pace(&mut ctx.extensions).unwrap();
+        let (bytes, _permit) = tokio::time::timeout(Duration::from_millis(100), next.acquire_prefix(16, None))
+            .await
+            .expect("the unwritten tail should leave the full burst available")
+            .unwrap();
+        assert_eq!(bytes, 16);
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
     async fn buffered_download_spends_the_full_burst_on_the_delivered_body() {
         let (pipeline, mut ctx) = buffered_download();
         let (mut session, client) = http1_session().await;
@@ -1216,13 +1232,11 @@ mod tests {
         session.write_response_header(Box::new(head), false).await.unwrap();
         for (data, end) in [("abcdefghijkl", false), ("mnop", true)] {
             let mut body = Some(Bytes::from_static(data.as_bytes()));
-            filter_response_chunk(&session, &pipeline, &mut body, end, &mut ctx).unwrap();
+            response_body_filter::execute(&pipeline, &mut body, end, &mut ctx).unwrap();
             assert_eq!(body.is_some(), end);
-            assert!(
-                super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, end)
-                    .await
-                    .unwrap()
-            );
+            super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, end)
+                .await
+                .unwrap();
         }
         let wire = finish_response(session, client).await;
         assert!(wire.ends_with(b"\r\n\r\nabcdefghijklmnop"));

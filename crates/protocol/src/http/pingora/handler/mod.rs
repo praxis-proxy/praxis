@@ -1368,13 +1368,13 @@ mod tests {
         let mut ctx = PingoraRequestCtx::default();
         let mut body: Option<Bytes> = None;
 
-        let _timeout = response_body_filter::execute(&pipeline, &mut body, false, &mut ctx).unwrap();
+        response_body_filter::execute(&pipeline, &mut body, false, &mut ctx).unwrap();
         assert!(
             !ctx.response_delivery_complete,
             "mid-stream chunks must not mark delivery complete"
         );
 
-        let _timeout = response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).unwrap();
+        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).unwrap();
         assert!(ctx.response_delivery_complete, "end-of-stream marks delivery complete");
     }
 

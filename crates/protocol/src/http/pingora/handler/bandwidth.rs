@@ -3,16 +3,11 @@
 
 //! Protocol-side waits for bandwidth reservations.
 //!
-//! Filters only reserve bytes. Download waits sleep here. An upload wait is
+//! Filters only prepare charges. The paced writer admits download bytes. An upload wait is
 //! a deadline: Hyper races it with the upstream response and the read
 //! timeout. HTTP upload limits require the Hyper backend.
 //! A cancelled wait refunds bytes that were not sent.
 
-#[cfg(feature = "pingora")]
-use std::time::Duration;
-
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
-use pingora_core::modules::http::compression::ResponseCompression;
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
 #[cfg(feature = "bandwidth")]
@@ -27,7 +22,7 @@ use praxis_filter::{ConnectionAlive, RequestExtensions};
 #[cfg(feature = "hyper")]
 use tokio::time::Instant;
 
-#[cfg(feature = "pingora")]
+#[cfg(all(feature = "pingora", feature = "bandwidth"))]
 use super::super::context::PingoraRequestCtx;
 
 /// Remember the downstream connection on this request.
@@ -97,58 +92,6 @@ pub(in crate::http) fn cancel_upload_hold(extensions: &mut RequestExtensions) {
 #[cfg(all(test, feature = "hyper"))]
 pub(in crate::http) fn hold_upload_until(extensions: &mut RequestExtensions, deadline: Instant) {
     extensions.insert(UploadRelease(deadline));
-}
-
-/// `body_bytes_sent` when the current download grants were reserved.
-///
-/// Pingora may run several body hooks and only then write that batch.
-/// The counter distinguishes bytes already sent from grants still waiting.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
-struct DownloadWriteBaseline(usize);
-
-/// Commit download grants whose bytes Pingora has already sent.
-///
-/// A later body hook must not commit a grant from the same unwritten batch.
-#[cfg(feature = "pingora")]
-pub(in crate::http) fn commit_sent_download(sent: usize, extensions: &mut RequestExtensions) {
-    #[cfg(feature = "bandwidth")]
-    if extensions
-        .get::<DownloadWriteBaseline>()
-        .is_some_and(|baseline| sent > baseline.0)
-    {
-        praxis_filter::commit_download_pace(extensions);
-        extensions.remove::<DownloadWriteBaseline>();
-    }
-    #[cfg(not(feature = "bandwidth"))]
-    let _ = (sent, extensions);
-}
-
-/// Remember the send counter for grants that are still waiting on a write.
-#[cfg(feature = "pingora")]
-pub(in crate::http) fn note_download_grants(sent: usize, extensions: &mut RequestExtensions) {
-    #[cfg(feature = "bandwidth")]
-    {
-        if !download_grants_pending(extensions) {
-            extensions.remove::<DownloadWriteBaseline>();
-            return;
-        }
-        if extensions.get::<DownloadWriteBaseline>().is_none() {
-            extensions.insert(DownloadWriteBaseline(sent));
-        }
-    }
-    #[cfg(not(feature = "bandwidth"))]
-    let _ = (sent, extensions);
-}
-
-/// Commit or refund outstanding download grants from the bytes actually sent.
-#[cfg(feature = "pingora")]
-pub(in crate::http) fn settle_download_send(sent: usize, extensions: &mut RequestExtensions) {
-    #[cfg(feature = "bandwidth")]
-    if let Some(baseline) = extensions.remove::<DownloadWriteBaseline>() {
-        praxis_filter::settle_download_write(extensions, sent > baseline.0);
-    }
-    #[cfg(not(feature = "bandwidth"))]
-    let _ = (sent, extensions);
 }
 
 /// Write a local body with bounded grants, or use the ordinary unpaced path.
@@ -243,114 +186,15 @@ fn frame_flushed_head(header: &mut pingora_http::ResponseHeader, version: http::
     }
 }
 
-/// Apply `wait` only after the response head is on the wire.
-///
-/// A delay returned while the head is still queued makes Pingora sleep before
-/// it writes that batch, holding the status line for the whole body wait.
-#[cfg(feature = "pingora")]
-#[cfg_attr(
-    not(feature = "bandwidth"),
-    expect(clippy::unused_async, reason = "awaits pacing only with the bandwidth feature")
-)]
-pub(in crate::http) async fn finish_response_body_wait(
-    session: &mut Session,
-    ctx: &mut PingoraRequestCtx,
-    wait: Option<Duration>,
-) -> pingora_core::Result<Option<Duration>> {
-    #[cfg(feature = "bandwidth")]
-    {
-        return pace_after_head(session, ctx, wait).await;
-    }
-    #[cfg(not(feature = "bandwidth"))]
-    {
-        let _ = (session, ctx);
-        Ok(wait)
-    }
-}
-
-/// Send the filtered head, then sleep, before Pingora writes this body batch.
-///
-/// Compression rewrites the head while Pingora writes the batch. Sending it
-/// here would run that rewrite twice and panic. Return the delay to Pingora
-/// when compression must write the response head itself.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
-async fn pace_after_head(
-    session: &mut Session,
-    ctx: &mut PingoraRequestCtx,
-    wait: Option<Duration>,
-) -> pingora_core::Result<Option<Duration>> {
-    let Some(wait) = wait else {
-        return Ok(None);
-    };
-    if final_head_written(session) || compression_rewrites_head(session) {
-        return wait_or_defer_download(session, ctx, wait).await;
-    }
-    if !send_flushed_head(session, ctx).await? {
-        return wait_or_defer_download(session, ctx, wait).await;
-    }
-    wait_for_download(session, &mut ctx.extensions, wait).await?;
-    Ok(None)
-}
-
-/// Handle H2 stream cancellation directly; let Pingora delay an H1 write batch.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
-async fn wait_or_defer_download(
-    session: &mut Session,
-    ctx: &mut PingoraRequestCtx,
-    wait: Duration,
-) -> pingora_core::Result<Option<Duration>> {
-    if !session.as_downstream().is_http2() {
-        return Ok(Some(wait));
-    }
-    wait_for_download(session, &mut ctx.extensions, wait).await?;
-    Ok(None)
-}
-
-/// Refund an unsent H2 chunk when its stream closes during the pacing wait.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
-async fn wait_for_download(
-    session: &mut Session,
-    extensions: &mut RequestExtensions,
-    wait: Duration,
-) -> pingora_core::Result<()> {
-    let Some(closed) = session.as_downstream_mut().watch_h2_stream_close() else {
-        sleep_delay(wait).await;
-        return Ok(());
-    };
-    tokio::select! {
-        biased;
-        result = closed => {
-            praxis_filter::cancel_download_pace(extensions);
-            match result {
-                Ok(reason) => Err(pingora_core::Error::explain(
-                    pingora_core::ErrorType::H2Error,
-                    format!("downstream stream closed while bandwidth limited: {reason}"),
-                ).into_down()),
-                Err(error) => Err(error.into_down()),
-            }
-        },
-        () = sleep_delay(wait) => Ok(()),
-    }
-}
-
-/// Whether Pingora's compression module will rewrite this response head.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
-fn compression_rewrites_head(session: &Session) -> bool {
-    session
-        .downstream_modules_ctx
-        .get::<ResponseCompression>()
-        .is_some_and(|module| module.is_enabled())
-}
-
 /// Informational heads leave the HTTP/1 body writer uninitialized until the final head.
 #[cfg(all(feature = "pingora", feature = "bandwidth"))]
-pub(super) fn final_head_written(session: &Session) -> bool {
+fn final_head_written(session: &Session) -> bool {
     session
         .response_written()
         .is_some_and(|head| !head.status.is_informational() || head.status == http::StatusCode::SWITCHING_PROTOCOLS)
 }
 
-/// Write a final head before emitting payload from a callback in the same batch.
+/// Write the queued head before a paced payload. A failed write leaves no grant to settle.
 #[cfg(all(feature = "pingora", feature = "bandwidth"))]
 pub(super) async fn ensure_final_head(
     session: &mut Session,
@@ -359,15 +203,25 @@ pub(super) async fn ensure_final_head(
     if final_head_written(session) {
         return Ok(true);
     }
-    send_flushed_head(session, ctx).await
+    match send_flushed_head(session, ctx).await {
+        Ok(false) if download_grants_pending(&ctx.extensions) => {
+            praxis_filter::cancel_download_pace(&mut ctx.extensions);
+            Err(pingora_core::Error::explain(
+                pingora_core::ErrorType::InternalError,
+                "paced response body has no final response head",
+            ))
+        },
+        Err(error) => {
+            praxis_filter::cancel_download_pace(&mut ctx.extensions);
+            Err(error)
+        },
+        Ok(written) => Ok(written),
+    }
 }
 
 /// Write and flush the stashed head. `false` when there is nothing to send.
 #[cfg(all(feature = "pingora", feature = "bandwidth"))]
-pub(super) async fn send_flushed_head(
-    session: &mut Session,
-    ctx: &mut PingoraRequestCtx,
-) -> pingora_core::Result<bool> {
+async fn send_flushed_head(session: &mut Session, ctx: &mut PingoraRequestCtx) -> pingora_core::Result<bool> {
     let Some(PacedResponseHead(mut header)) = ctx.extensions.remove::<PacedResponseHead>() else {
         return Ok(false);
     };
@@ -388,12 +242,4 @@ pub(super) async fn send_flushed_head(
 pub(super) fn close_error(reason: &'static str) -> Box<pingora_core::Error> {
     tracing::warn!(%reason, "closing connection");
     pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason)
-}
-
-/// Sleep only when the reservation asked for a wait.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
-async fn sleep_delay(delay: Duration) {
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
-    }
 }

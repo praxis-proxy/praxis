@@ -12,9 +12,6 @@
 //! [`BodyMode`]: praxis_filter::BodyMode
 //! [`HttpFilter::on_response_body`]: praxis_filter::HttpFilter::on_response_body
 
-#[cfg(feature = "pingora")]
-use std::time::Duration;
-
 use bytes::Bytes;
 use praxis_filter::{BodyMode, FilterAction, FilterPipeline, cancel_download_pace};
 use tracing::{debug, error};
@@ -40,9 +37,8 @@ pub(super) fn execute(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
     ctx: &mut PingoraRequestCtx,
-) -> pingora_core::Result<Option<Duration>> {
+) -> pingora_core::Result<()> {
     run_response_body(pipeline, body, end_of_stream, ctx)
-        .map(|()| download_wait(ctx))
         .map_err(|reason| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason))
 }
 
@@ -67,7 +63,7 @@ pub(super) fn end_at_head(
         return Ok(());
     }
     let mut body = None;
-    let _delay = execute(pipeline, &mut body, true, ctx)?;
+    execute(pipeline, &mut body, true, ctx)?;
     cancel_download_pace(&mut ctx.extensions);
     if let Some(dropped) = body.filter(|bytes| !bytes.is_empty()) {
         tracing::warn!(
@@ -76,26 +72,6 @@ pub(super) fn end_at_head(
         );
     }
     Ok(())
-}
-
-/// Delay before this response chunk is written.
-///
-/// Pingora sleeps a returned delay before it writes the filtered batch, which
-/// still includes an unsent head. [`super::bandwidth::finish_response_body_wait`]
-/// flushes that head first and only then lets this delay hold the body.
-///
-/// Without the `bandwidth` feature there is nothing to wait for.
-#[cfg(feature = "pingora")]
-fn download_wait(ctx: &PingoraRequestCtx) -> Option<Duration> {
-    #[cfg(feature = "bandwidth")]
-    {
-        praxis_filter::download_pace_delay(&ctx.extensions)
-    }
-    #[cfg(not(feature = "bandwidth"))]
-    {
-        let _ = ctx;
-        None
-    }
 }
 
 /// Run body filters on a response body chunk; the backend-neutral core of
@@ -261,17 +237,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_body_capabilities_returns_none() {
-        let pipeline = make_pipeline();
-        let mut body: Option<Bytes> = None;
-        let mut ctx = make_ctx();
-
-        let result = execute(&pipeline, &mut body, true, &mut ctx);
-
-        assert_eq!(result.unwrap(), None, "should return None when no body capabilities");
-    }
-
-    #[test]
     fn body_untouched_when_no_capabilities() {
         let pipeline = make_pipeline();
         let mut body = Some(Bytes::from_static(b"response data"));
@@ -315,9 +280,7 @@ mod tests {
         let mut ctx = make_ctx();
         ctx.connection_upgraded = true;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx);
-
-        assert_eq!(result.unwrap(), None, "should return None when connection upgraded");
+        execute(&pipeline, &mut body, false, &mut ctx).unwrap();
         assert_eq!(
             body,
             Some(Bytes::from_static(b"should be ignored")),
