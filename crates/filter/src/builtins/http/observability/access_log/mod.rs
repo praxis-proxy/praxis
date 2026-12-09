@@ -875,22 +875,16 @@ fn cap_rfc3164(record: &mut Vec<u8>) {
 /// Format one informational record before transport framing.
 #[cfg(feature = "access-log-syslog")]
 fn format_rfc3164_record(
+    buf: &mut Vec<u8>,
     context: &SyslogContext,
     time: SystemTime,
     offset: UtcOffset,
     message: &str,
-) -> Result<Vec<u8>, logforth_syslog::FormatError> {
-    let mut buf = Vec::new();
-    format_rfc3164(
-        &mut buf,
-        context,
-        Severity::Informational,
-        time,
-        offset,
-        message.as_bytes(),
-    )?;
-    cap_rfc3164(&mut buf);
-    Ok(buf)
+) -> Result<(), logforth_syslog::FormatError> {
+    buf.clear();
+    format_rfc3164(buf, context, Severity::Informational, time, offset, message.as_bytes())?;
+    cap_rfc3164(buf);
+    Ok(())
 }
 
 /// Return the local UTC offset in effect at the record timestamp.
@@ -980,11 +974,12 @@ fn run_syslog_writer(rx: &Receiver<String>, target: &SyslogTarget, shutdown: &At
 #[cfg(feature = "access-log-syslog")]
 const SYSLOG_RECONNECT_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// State the syslog writer carries across records: the lazily connected sender, the
-/// failure-warning throttle, and the post-failure reconnect-cooldown deadline.
+/// State the syslog writer carries across access-log records.
 #[cfg(feature = "access-log-syslog")]
 #[derive(Default)]
 struct SyslogWriterState {
+    /// Formatting buffer reused for each RFC 3164 record.
+    buf: Vec<u8>,
     /// Active sender, or `None` before the first record and after a failure.
     sender: Option<Sender>,
     /// Rate-limits connect/write failure warnings.
@@ -1018,14 +1013,11 @@ impl SyslogWriterState {
             },
         };
         let now = SystemTime::now();
-        let record = match format_rfc3164_record(&target.context, now, local_utc_offset(now), line) {
-            Ok(record) => record,
-            Err(e) => {
-                self.throttle.warn_display(&target.dest, &e);
-                return;
-            },
-        };
-        if let Err(e) = sender.send(&record) {
+        if let Err(e) = format_rfc3164_record(&mut self.buf, &target.context, now, local_utc_offset(now), line) {
+            self.throttle.warn_display(&target.dest, &e);
+            return;
+        }
+        if let Err(e) = sender.send(&self.buf) {
             self.throttle.warn(&target.dest, &e);
             self.sender = None;
             self.start_cooldown();

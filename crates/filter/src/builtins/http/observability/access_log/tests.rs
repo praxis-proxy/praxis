@@ -1850,9 +1850,10 @@ fn test_context() -> SyslogContext {
 #[test]
 fn rfc3164_timestamp_renders_wall_clock_in_its_own_offset() {
     let instant = SystemTime::from(DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap());
+    let mut record = Vec::new();
     for (hours, header) in [(-4, "<134>Jan  2 08:00:00 "), (2, "<134>Jan  2 14:00:00 ")] {
         let offset = UtcOffset::from_seconds(hours * 3600).unwrap();
-        let record = format_rfc3164_record(&test_context(), instant, offset, "test").unwrap();
+        format_rfc3164_record(&mut record, &test_context(), instant, offset, "test").unwrap();
         assert!(record.starts_with(header.as_bytes()));
     }
 }
@@ -1871,7 +1872,15 @@ fn syslog_unix_write_times_out_when_collector_stalls() {
 
     let mut sender = connect_unix(path.to_str(), Duration::from_millis(200)).expect("connect to collector");
     let payload = "x".repeat(8192);
-    let record = format_rfc3164_record(&test_context(), SystemTime::now(), UtcOffset::UTC, &payload).unwrap();
+    let mut record = Vec::new();
+    format_rfc3164_record(
+        &mut record,
+        &test_context(),
+        SystemTime::now(),
+        UtcOffset::UTC,
+        &payload,
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut timed_out = false;
     while Instant::now() < deadline {
@@ -1891,7 +1900,15 @@ fn syslog_unix_write_times_out_when_collector_stalls() {
 fn rfc3164_message_is_capped_at_1024_bytes() {
     // RFC 3164 §4.1 limits a complete message to 1024 bytes; an overlong rendered
     // line must be truncated on the wire rather than sent in full.
-    let out = format_rfc3164_record(&test_context(), SystemTime::now(), UtcOffset::UTC, &"a".repeat(4096)).unwrap();
+    let mut out = Vec::new();
+    format_rfc3164_record(
+        &mut out,
+        &test_context(),
+        SystemTime::now(),
+        UtcOffset::UTC,
+        &"a".repeat(4096),
+    )
+    .unwrap();
     assert!(
         out.len() <= RFC3164_MAX_BYTES,
         "RFC 3164 §4.1 caps the message at {RFC3164_MAX_BYTES} bytes, got {}",
