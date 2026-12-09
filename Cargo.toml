@@ -56,7 +56,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.12.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 loom = "0.7.3"
-metrics = "0.24.6"
+metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 nix = { version = "0.32.0", default-features = false, features = ["process", "resource", "signal", "user"] }
 notify = "9.0.0"
