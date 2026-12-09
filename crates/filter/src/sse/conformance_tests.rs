@@ -131,8 +131,8 @@ fn id_ignores_nul_and_uses_the_last_valid_value() {
     }
 }
 
-/// [WHATWG Section 9.2.6]: `retry` accepts only all-digit ASCII values that fit
-/// in `u64`; an invalid later value does not clear an earlier valid one.
+/// [WHATWG Section 9.2.6] accepts ASCII digits for `retry`. The codec exposes
+/// values that fit in `u64` and preserves the last valid value on overflow.
 ///
 /// [WHATWG Section 9.2.6]: https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
 #[test]
@@ -418,8 +418,8 @@ fn framing_cases() -> Vec<Case> {
     let second_bom = case(
         "second leading BOM retained",
         Group::Bom,
-        b"\xEF\xBB\xBFdata: hi\n\n\xEF\xBB\xBFdata: bye\n\n",
-        vec![vec![data(b"hi")], vec![unknown(b"\xEF\xBB\xBFdata", b"bye")]],
+        b"\xEF\xBB\xBF\xEF\xBB\xBFdata: bye\n\n",
+        vec![vec![unknown(b"\xEF\xBB\xBFdata", b"bye")]],
     );
     let mut incomplete_event = case(
         "incomplete event is not dispatched",
