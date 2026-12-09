@@ -78,8 +78,9 @@ launch that are easy to miss, not every option in the configuration.
   set `terminationGracePeriodSeconds` to cover it.
   [Graceful shutdown](configuration.md#graceful-shutdown)
 - [ ] Drain traffic before SIGTERM when requests or streams need longer than
-  the post-SIGTERM window: at most five seconds with the default Pingora
-  backend.
+  the post-SIGTERM window. After `shutdown_drain_delay_secs` ends, in-flight
+  requests get at most five seconds with the default Pingora backend, however
+  high `shutdown_timeout_secs` is.
   [Draining before shutdown](diagnostics.md#draining-before-shutdown)
 - [ ] Choose load-balancing and health settings for each cluster.
   [Load balancing](load-balancing.md)
