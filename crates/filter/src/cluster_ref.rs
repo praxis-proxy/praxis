@@ -11,7 +11,7 @@
 //! failing a request.
 //!
 //! Code outside a pipeline build, such as a background task that holds a
-//! [`Cluster`](praxis_core::config::Cluster), calls [`ClusterRef::resolve`]
+//! [`Cluster`], calls [`ClusterRef::resolve`]
 //! directly.
 //!
 //! [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
@@ -72,6 +72,8 @@ impl ClusterRef {
     ///
     /// Returns [`FilterError`] when the cluster's TLS material or authority
     /// override cannot be prepared.
+    ///
+    /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
     pub fn resolve(cluster: &Cluster) -> Result<Self, FilterError> {
         Ok(Self {
             inner: Arc::new(ClusterRefInner {
