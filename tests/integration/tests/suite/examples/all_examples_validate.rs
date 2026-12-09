@@ -58,10 +58,11 @@ fn every_example_resolves_its_pipelines() {
             continue;
         }
         #[cfg(not(feature = "forward-proxy"))]
-        if path
-            .file_name()
-            .is_some_and(|name| name == "forward-proxy.yaml" || name == "forward-proxy-ip-acl.yaml")
-        {
+        if path.file_name().is_some_and(|name| {
+            name == "forward-proxy.yaml"
+                || name == "forward-proxy-ip-acl.yaml"
+                || name == "forward-proxy-local-service.yaml"
+        }) {
             continue;
         }
         let relative = path.strip_prefix(&root).expect("example under root");
@@ -693,6 +694,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/assertions-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-secret-refresh.yaml" => &[ExternalFile {
+            path: "/etc/praxis/secret-refresh-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-request-context.yaml" => &[ExternalFile {
             path: "/etc/praxis/request-context-policy.yaml",
             loader: FileLoader::Policy,
@@ -709,12 +714,24 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/admission-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-basic.yaml" => &[ExternalFile {
+            path: "/etc/praxis/basic-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-file-secret.yaml" => &[ExternalFile {
+            path: "/etc/praxis/file-secret-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-http.yaml" => &[ExternalFile {
             path: "/etc/praxis/http-policy.yaml",
             loader: FileLoader::Policy,
         }],
         "security/policy-llm-input.yaml" => &[ExternalFile {
             path: "/etc/praxis/llm-input-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-mcp-response.yaml" => &[ExternalFile {
+            path: "/etc/praxis/mcp-response-policy.yaml",
             loader: FileLoader::Policy,
         }],
         _ => &[],

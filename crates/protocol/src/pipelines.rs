@@ -124,14 +124,17 @@ impl ListenerPipelines {
     ///
     /// Called by protocol adapters on every request to access the filter
     /// pipeline. The returned [`ArcSwap`] reference allows protocol adapters
-    /// to load the current pipeline without blocking reload operations.
+    /// to load the current pipeline without blocking reload operations. Publish
+    /// replacements through [`Self::swap`] or validate them before storing directly.
     pub fn get(&self, listener_name: &str) -> Option<&Arc<ArcSwap<FilterPipeline>>> {
         self.pipelines.get(listener_name)
     }
 
     /// Atomically replace the pipeline for a listener.
     ///
-    /// No-op if the listener name is not present.
+    /// No-op if the listener name is absent. An unsupported managed WebSocket
+    /// reservation retains the installed pipeline and logs a configuration error.
+    /// Use [`Self::with_protocols`] to record the HTTP protocol for reservation swaps.
     ///
     /// ```
     /// use std::{collections::HashMap, sync::Arc};
@@ -155,6 +158,14 @@ impl ListenerPipelines {
     /// ```
     pub fn swap(&self, listener_name: &str, new_pipeline: Arc<FilterPipeline>) {
         if let Some(slot) = self.pipelines.get(listener_name) {
+            if let Err(error) = crate::http::validate_managed_websocket_support(
+                listener_name,
+                self.protocol(listener_name),
+                &new_pipeline,
+            ) {
+                tracing::warn!(%error, "refusing incompatible listener pipeline");
+                return;
+            }
             slot.store(new_pipeline);
         }
     }

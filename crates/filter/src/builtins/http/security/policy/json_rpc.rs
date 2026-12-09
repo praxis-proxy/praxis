@@ -13,7 +13,8 @@
 
 use bytes::Bytes;
 use ppe::praxis_policy_core::cmf::{
-    ContentPart, Message, PromptRequest, ResourceReference, ResourceType, ToolCall, ToolResult,
+    ContentPart, Message, PromptRequest, PromptResult, Resource, ResourceReference, ResourceType, Role, ToolCall,
+    ToolResult,
 };
 
 // -----------------------------------------------------------------------------
@@ -57,7 +58,7 @@ impl ParsedEnvelope {
         self.0.get(name)
     }
 
-    /// Identify a JSON-RPC error without treating arbitrary objects as errors.
+    /// Return whether the envelope is a valid JSON-RPC error with no `result`.
     pub(super) fn is_json_rpc_error(&self) -> bool {
         let Some(object) = self.0.as_object() else {
             return false;
@@ -66,6 +67,7 @@ impl ParsedEnvelope {
         let id = object
             .get("id")
             .is_some_and(|id| id.is_null() || id.is_string() || id.is_number());
+        let no_result = !object.contains_key("result");
         let error = object.get("error").and_then(serde_json::Value::as_object);
         let code = error
             .and_then(|error| error.get("code"))
@@ -73,7 +75,7 @@ impl ParsedEnvelope {
         let message = error
             .and_then(|error| error.get("message"))
             .is_some_and(serde_json::Value::is_string);
-        version && id && code.is_some_and(|code| code.is_i64() || code.is_u64()) && message
+        version && id && no_result && code.is_some_and(|code| code.is_i64() || code.is_u64()) && message
     }
 
     /// Consume the envelope, yielding the parsed DOM for rewriting.
@@ -232,24 +234,18 @@ pub(super) fn reserialize_json_rpc_body(envelope: serde_json::Value, method: &st
 // Response-side: body → typed ContentPart list (post-phase)
 // -----------------------------------------------------------------------------
 
-/// Build the typed CMF `ContentPart` list from a JSON-RPC *response*
-/// body — the post-phase mirror of [`build_content_for_method`]. Only
-/// `tools/call` produces a structured `ToolResult`; other methods,
-/// including `prompts/get` and `resources/read`, produce no content parts.
+/// Build CMF content for `tools/call`, `resources/read`, or `prompts/get` responses.
 ///
-/// The actual tool data lives in `result.content[].text` (a
-/// JSON-stringified payload) and/or `result.structuredContent`. We prefer
-/// `structuredContent` for `result.*` projection; alongside it,
-/// expose each text block as CMF Text for whole-message scanners. Without
-/// structured content, fold **every** text block. A lone text block that
-/// parses as JSON is exposed as that
-/// object (so `result.<field>` predicates resolve); otherwise the raw
-/// text — or the concatenation of multiple blocks — is wrapped as
-/// `{ "text": "<raw>" }` so `result.text` predicates still resolve.
+/// Tool results expose `structuredContent` when present, plus each text block
+/// as a `Text` part for whole-message scanners. Otherwise, a single JSON text
+/// block becomes the result value; raw or multiple text blocks become
+/// `{ "text": "<raw>" }`, with multiple blocks joined by newlines.
 ///
-/// PPE's `result.*` projection still prefers the structured `ToolResult`;
-/// secondary Text parts are visible only to scanners of the whole CMF
-/// message. No-mutation allows keep the original response bytes.
+/// Supported resource and prompt results yield one typed part, including
+/// empty results. Missing results, unsupported methods, and uninspectable
+/// results yield no parts. See [`PolicyFilter`] for supported response shapes.
+///
+/// [`PolicyFilter`]: super::PolicyFilter
 #[expect(
     clippy::too_many_lines,
     reason = "per-method envelope orchestration; splitting per-method obscures the JSON-RPC shape"
@@ -260,12 +256,15 @@ pub(super) fn build_response_content_for_method(
     correlation_id: &str,
     envelope: &ParsedEnvelope,
 ) -> Vec<ContentPart> {
-    if method != "tools/call" {
-        return Vec::new();
-    }
     let Some(result) = envelope.field("result") else {
         return Vec::new();
     };
+    match method {
+        "tools/call" => {},
+        "resources/read" => return build_resource_result(result, entity_name, correlation_id),
+        "prompts/get" => return build_prompt_result(result, entity_name, correlation_id),
+        _ => return Vec::new(),
+    }
     let is_error = result
         .get("isError")
         .and_then(serde_json::Value::as_bool)
@@ -316,37 +315,185 @@ pub(super) fn build_response_content_for_method(
     parts
 }
 
+/// Build one `ContentPart::Resource` from a `resources/read` result.
+///
+/// An empty `contents` list or a blob-only entry yields a part with no
+/// `content`. Missing `contents`, multiple entries, or an entry that fails
+/// [`is_inspectable_resource_entry`] yield no parts.
+///
+/// [`is_inspectable_resource_entry`]: is_inspectable_resource_entry
+fn build_resource_result(result: &serde_json::Value, entity_name: &str, correlation_id: &str) -> Vec<ContentPart> {
+    let Some(entries) = result.get("contents").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    if entries.len() > 1 || !entries.iter().all(is_inspectable_resource_entry) {
+        return Vec::new();
+    }
+    // A valid read with no entries still yields a part, with empty text, so it
+    // is not mistaken for an uninspectable response and failed closed.
+    if entries.is_empty() {
+        return vec![ContentPart::Resource {
+            content: Resource {
+                resource_request_id: correlation_id.to_owned(),
+                uri: entity_name.to_owned(),
+                content: Some(String::new()),
+                resource_type: ResourceType::Uri,
+                ..Resource::default()
+            },
+        }];
+    }
+    entries
+        .iter()
+        .map(|entry| ContentPart::Resource {
+            content: Resource {
+                resource_request_id: correlation_id.to_owned(),
+                uri: string_field(entry, "uri").unwrap_or(entity_name).to_owned(),
+                mime_type: string_field(entry, "mimeType").map(str::to_owned),
+                // A `blob` entry has no text, so a rule that needs text fails it closed.
+                content: string_field(entry, "text").map(str::to_owned),
+                resource_type: ResourceType::Uri,
+                ..Resource::default()
+            },
+        })
+        .collect()
+}
+
+/// Why a response yielded no content parts, for the fail-closed error.
+pub(super) fn uninspectable_reason(method: &str, envelope: &ParsedEnvelope) -> &'static str {
+    let Some(result) = envelope.field("result") else {
+        return "no result";
+    };
+    let (items, many) = match method {
+        "resources/read" => (result.get("contents"), "more than one `contents` entry"),
+        "prompts/get" => (result.get("messages"), "more than one message"),
+        _ => return "no recognized result",
+    };
+    match items.and_then(serde_json::Value::as_array) {
+        None => "no `contents` or `messages` list",
+        Some(items) if items.len() > 1 => many,
+        Some(_) => "an entry, message or description it cannot inspect",
+    }
+}
+
+/// Whether a `resources/read` entry has a shape policy can inspect: an object
+/// with a string `uri`, exactly one of a string `text` or `blob`, and a string
+/// `mimeType` when present.
+fn is_inspectable_resource_entry(entry: &serde_json::Value) -> bool {
+    let Some(object) = entry.as_object() else {
+        return false;
+    };
+    let one_body = match (object.get("text"), object.get("blob")) {
+        (Some(body), None) | (None, Some(body)) => body.is_string(),
+        (Some(_), Some(_)) | (None, None) => false,
+    };
+    let uri = object.get("uri").is_some_and(serde_json::Value::is_string);
+    let mime_type = object.get("mimeType").is_none_or(serde_json::Value::is_string);
+    uri && one_body && mime_type
+}
+
+/// Build one `ContentPart::PromptResult` from a `prompts/get` result.
+///
+/// `content` holds the message's text, or is absent for an empty `messages`
+/// list. Missing `messages`, multiple messages, a non-string `description`,
+/// or a message that fails [`is_inspectable_prompt_message`] yield no parts.
+///
+/// [`is_inspectable_prompt_message`]: is_inspectable_prompt_message
+fn build_prompt_result(result: &serde_json::Value, entity_name: &str, correlation_id: &str) -> Vec<ContentPart> {
+    // A valid prompt with no messages still yields a part (no `content`), so
+    // it is not mistaken for an uninspectable response and failed closed.
+    let Some(messages) = result.get("messages").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let description = result.get("description").is_none_or(serde_json::Value::is_string);
+    if messages.len() > 1 || !description || !messages.iter().all(is_inspectable_prompt_message) {
+        return Vec::new();
+    }
+
+    vec![ContentPart::PromptResult {
+        content: PromptResult {
+            prompt_request_id: correlation_id.to_owned(),
+            prompt_name: entity_name.to_owned(),
+            description: string_field(result, "description").map(str::to_owned),
+            messages: messages.iter().map(prompt_message).collect(),
+            content: Some(messages.first().and_then(message_text).unwrap_or_default().to_owned()),
+            is_error: false,
+            error_message: None,
+        },
+    }]
+}
+
+/// Whether a `prompts/get` message has a shape policy can inspect: an object
+/// with role `user` or `assistant` and one `text` content block with a string
+/// `text`.
+fn is_inspectable_prompt_message(message: &serde_json::Value) -> bool {
+    let role = matches!(string_field(message, "role"), Some("user" | "assistant"));
+    let text = message.get("content").is_some_and(|content| {
+        string_field(content, "type") == Some("text") && string_field(content, "text").is_some()
+    });
+    message.is_object() && role && text
+}
+
+/// A JSON object's string field, if present.
+fn string_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(serde_json::Value::as_str)
+}
+
+/// One MCP prompt message as a CMF message: its role, and its text as a
+/// `Text` part when it has one.
+fn prompt_message(message: &serde_json::Value) -> Message {
+    let role = match string_field(message, "role") {
+        Some("assistant") => Role::Assistant,
+        Some(_) | None => Role::User,
+    };
+    let content = message_text(message)
+        .map(|text| vec![ContentPart::Text { text: text.to_owned() }])
+        .unwrap_or_default();
+    Message::with_content(role, content)
+}
+
+/// The text of an MCP prompt message's `content` block, when that block is
+/// `text`.
+fn message_text(message: &serde_json::Value) -> Option<&str> {
+    message
+        .get("content")
+        .filter(|content| string_field(content, "type") == Some("text"))
+        .and_then(|content| string_field(content, "text"))
+}
+
 // -----------------------------------------------------------------------------
 // Response-side: re-serialize mutated payload back into the body
 // -----------------------------------------------------------------------------
 
-/// Re-serialize a JSON-RPC response body, replacing only the fields
-/// the post-phase policy pipeline mutated. Mirror of
-/// [`reserialize_json_rpc_body`] for the response side.
+/// Rewrite a JSON-RPC response body from the vetted CMF message.
 ///
-/// When the original response carried a `result.content` array, the
-/// **entire** array is replaced with a single canonical text block
-/// holding the vetted `ToolResult.content` (JSON-stringified — the
-/// legacy JSON-RPC shape every client supports). Collapsing to one block is
-/// deliberate: a mutator rewrites the selected `ToolResult`, not each parallel
-/// text or binary representation. Dropping the original blocks prevents a
-/// stale unmodified copy from surviving the mutation.
+/// A tool's `result.content` array becomes one text block containing the
+/// JSON-serialized `ToolResult.content`. Its `structuredContent` follows the
+/// same value when the original result had that field.
 ///
-/// `result.structuredContent` is mirrored to the same value, but
-/// only when the original response already had it (we don't invent
-/// fields).
+/// Resource and prompt results follow [`rewrite_resource_result`] and
+/// [`rewrite_prompt_result`]. Unsupported methods or unmappable edits return
+/// `None`.
+///
+/// [`rewrite_resource_result`]: rewrite_resource_result
+/// [`rewrite_prompt_result`]: rewrite_prompt_result
 pub(super) fn reserialize_json_rpc_response_body(
     envelope: serde_json::Value,
     method: &str,
     message: &Message,
 ) -> Option<Bytes> {
-    if method != "tools/call" {
-        return None;
-    }
     let mut envelope = envelope;
-    let result = envelope.get_mut("result")?;
-    let result_obj = result.as_object_mut()?;
+    let result_obj = envelope.get_mut("result")?.as_object_mut()?;
+    match method {
+        "tools/call" => rewrite_tool_result(result_obj, message)?,
+        "resources/read" => rewrite_resource_result(result_obj, message)?,
+        "prompts/get" => rewrite_prompt_result(result_obj, message)?,
+        _ => return None,
+    }
+    Some(Bytes::from(serde_json::to_vec(&envelope).ok()?))
+}
 
+/// Rewrite a `tools/call` result from the vetted `ToolResult`.
+fn rewrite_tool_result(result_obj: &mut serde_json::Map<String, serde_json::Value>, message: &Message) -> Option<()> {
     let new_content = message.content.iter().find_map(|part| match part {
         ContentPart::ToolResult { content } => Some(content.content.clone()),
         _ => None,
@@ -364,6 +511,117 @@ pub(super) fn reserialize_json_rpc_response_body(
     if result_obj.contains_key("structuredContent") {
         result_obj.insert("structuredContent".to_owned(), new_content);
     }
+    Some(())
+}
 
-    Some(Bytes::from(serde_json::to_vec(&envelope).ok()?))
+/// Rewrite a `resources/read` result from the vetted `Resource` parts.
+///
+/// Only `text` and `mimeType` change; `uri`, `blob`, and entry order are
+/// preserved. Removed text becomes empty text; a removed MIME type is omitted.
+///
+/// Return `None` unless there is one resource part per entry and each part
+/// matches its entry's URI when present.
+fn rewrite_resource_result(
+    result_obj: &mut serde_json::Map<String, serde_json::Value>,
+    message: &Message,
+) -> Option<()> {
+    let resources: Vec<&Resource> = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Resource { content } => Some(content),
+            _ => None,
+        })
+        .collect();
+    let entries = result_obj.get_mut("contents")?.as_array_mut()?;
+    // An empty read carries no data, so there is nothing to rewrite or leak.
+    if entries.is_empty() {
+        return (resources.len() <= 1).then_some(());
+    }
+    if resources.len() != entries.len() {
+        return None;
+    }
+    for (entry, resource) in entries.iter_mut().zip(resources) {
+        // The builder refuses non-object entries before policy runs; skipping
+        // one here keeps rewrites already applied to earlier entries.
+        if let Some(entry) = entry.as_object_mut() {
+            rewrite_resource_entry(entry, resource)?;
+        }
+    }
+    Some(())
+}
+
+/// Write one vetted `Resource` back into its `resources/read` entry.
+fn rewrite_resource_entry(entry: &mut serde_json::Map<String, serde_json::Value>, resource: &Resource) -> Option<()> {
+    let uri = entry.get("uri").and_then(serde_json::Value::as_str);
+    if uri.is_some_and(|uri| uri != resource.uri) {
+        return None;
+    }
+    // Policy removing the MIME type removes the field, never keeps the original.
+    match &resource.mime_type {
+        Some(mime_type) => entry.insert("mimeType".to_owned(), mime_type.clone().into()),
+        None => entry.remove("mimeType"),
+    };
+    // Policy removing the text sends empty text, never the original. A `blob`
+    // entry cannot carry vetted text, so policy text for it fails closed rather
+    // than sending the binary data unchanged.
+    let text = resource.content.clone().unwrap_or_default();
+    if entry.contains_key("text") {
+        entry.insert("text".to_owned(), text.into());
+    } else if !text.is_empty() {
+        return None;
+    }
+    Some(())
+}
+
+/// Rewrite a `prompts/get` result from the vetted `PromptResult`.
+///
+/// `PromptResult.content` supplies the message's text; removed text becomes
+/// empty text. The role is preserved, and `description` follows the vetted
+/// value.
+///
+/// Return `None` for a missing prompt part, more than one original message,
+/// or an edit to `PromptResult.messages[0]` that differs from both the original
+/// text and the vetted `content`.
+fn rewrite_prompt_result(result_obj: &mut serde_json::Map<String, serde_json::Value>, message: &Message) -> Option<()> {
+    let prompt = message.content.iter().find_map(|part| match part {
+        ContentPart::PromptResult { content } => Some(content),
+        _ => None,
+    })?;
+
+    let messages = result_obj.get_mut("messages")?.as_array_mut()?;
+    if messages.len() > 1 {
+        return None;
+    }
+    if let Some(first) = messages.first_mut() {
+        let content = prompt.content.as_deref().unwrap_or_default();
+        let nested = prompt.messages.first().and_then(first_text_part).unwrap_or_default();
+        if nested != message_text(first).unwrap_or_default() && nested != content {
+            return None;
+        }
+        set_message_text(first, content);
+    }
+    match &prompt.description {
+        Some(description) => result_obj.insert("description".to_owned(), description.clone().into()),
+        None => result_obj.remove("description"),
+    };
+    Some(())
+}
+
+/// The first `Text` part of a CMF message.
+fn first_text_part(message: &Message) -> Option<&str> {
+    message.content.iter().find_map(|part| match part {
+        ContentPart::Text { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// Set an MCP prompt message's text, leaving messages without a text block unchanged.
+fn set_message_text(message: &mut serde_json::Value, text: &str) {
+    let block = message
+        .get_mut("content")
+        .filter(|content| string_field(content, "type") == Some("text"));
+    if let Some(serde_json::Value::Object(block)) = block {
+        block.insert("text".to_owned(), text.to_owned().into());
+    }
 }

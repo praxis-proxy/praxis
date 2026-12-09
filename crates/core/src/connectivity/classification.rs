@@ -89,6 +89,9 @@ const V4_GLOBALLY_REACHABLE_EXCEPTIONS: &[Ipv4Addr] = &[
     Ipv4Addr::new(192, 0, 0, 10), // Traversal Using Relays around NAT Anycast
 ];
 
+/// The local-use NAT64 prefix `64:ff9b:1::/48` (RFC 8215).
+const LOCAL_USE_NAT64: V6Block = V6Block::new(Ipv6Addr::new(0x0064, 0xFF9B, 0x0001, 0, 0, 0, 0, 0), 48);
+
 /// IPv6 special-purpose blocks that are not globally reachable and not covered
 /// by loopback / unspecified / unique-local / link-local / multicast. The
 /// NAT64 well-known prefix `64:ff9b::/96` is handled by recursion, not here.
@@ -100,9 +103,9 @@ const V6_SPECIAL_USE: &[V6Block] = &[
     V6Block::new(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),      // 6to4 (RFC 3056)
     V6Block::new(Ipv6Addr::new(0x3FFF, 0, 0, 0, 0, 0, 0, 0), 20),      // Documentation (RFC 9637)
     V6Block::new(Ipv6Addr::new(0x5F00, 0, 0, 0, 0, 0, 0, 0), 16),      // SRv6 SIDs (RFC 9602)
-    V6Block::new(Ipv6Addr::new(0x0064, 0xFF9B, 0x0001, 0, 0, 0, 0, 0), 48), // Local-use NAT64 (RFC 8215)
-    V6Block::new(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),      // Discard-Only (RFC 6666)
-    V6Block::new(Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 0), 64),      // Dummy prefix (RFC 9780)
+    LOCAL_USE_NAT64,
+    V6Block::new(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64), // Discard-Only (RFC 6666)
+    V6Block::new(Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 0), 64), // Dummy prefix (RFC 9780)
 ];
 
 /// Globally reachable sub-blocks inside `2001::/23` that must *not* be treated
@@ -430,6 +433,19 @@ fn nat64_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let in_well_known_prefix =
         seg[0] == 0x0064 && seg[1] == 0xFF9B && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0;
     in_well_known_prefix.then(|| Ipv4Addr::from((u32::from(seg[6]) << 16) | u32::from(seg[7])))
+}
+
+/// Whether `ip` is in a NAT64 prefix: the well-known `64:ff9b::/96`
+/// (RFC 6052) or the local-use `64:ff9b:1::/48` (RFC 8215).
+///
+/// A translator delivers traffic for such an address to the IPv4 address it
+/// embeds, so the address does not name the destination it reaches.
+#[must_use]
+pub(crate) fn is_nat64(ip: &IpAddr) -> bool {
+    let IpAddr::V6(v6) = normalize_mapped_ipv4(*ip) else {
+        return false;
+    };
+    nat64_embedded_ipv4(v6).is_some() || LOCAL_USE_NAT64.contains(v6)
 }
 
 /// `true` for IANA IPv4 special-purpose blocks that are not globally reachable
@@ -804,6 +820,29 @@ mod tests {
             "normalized to plain v4"
         );
         assert!(!classify("::ffff:8.8.8.8").is_non_public(), "mapped 8.8.8.8 is public");
+    }
+
+    #[test]
+    fn is_nat64_covers_both_translator_prefixes_only() {
+        for nat64 in [
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1:ffff::1",
+        ] {
+            assert!(is_nat64(&nat64.parse().unwrap()), "{nat64} is in a NAT64 prefix");
+        }
+        for other in [
+            "169.254.169.254",
+            "::ffff:127.0.0.1",
+            "2001:db8::1",
+            "64:ff9b::1:0:0:1",
+            "64:ff9b:2::1",
+            "::1",
+        ] {
+            assert!(!is_nat64(&other.parse().unwrap()), "{other} is not in a NAT64 prefix");
+        }
     }
 
     #[test]

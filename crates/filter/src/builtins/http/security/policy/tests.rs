@@ -18,7 +18,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig},
+    config::{BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
     context::{PolicyResponseContext, PolicyResponseOutput},
     filter::{PolicyFilter, ResponseCustomState},
 };
@@ -940,6 +940,7 @@ fn build_filter_with_meta(config_path: String, context_meta: ContextMetaConfig) 
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             context_meta,
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -1063,6 +1064,7 @@ fn build_filter_with_context(
             llm: super::config::LlmOptions::default(),
             context_headers,
             context_meta,
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -1386,6 +1388,7 @@ fn filter_config(config_path: String) -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     }
 }
 
@@ -1623,6 +1626,7 @@ fn rejects_zero_max_buffer_bytes() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("zero max_buffer_bytes must be rejected"),
@@ -1646,6 +1650,7 @@ fn rejects_oversized_max_buffer_bytes() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("oversized max_buffer_bytes must be rejected"),
@@ -2748,6 +2753,7 @@ async fn missing_protocol_metadata_passes_when_not_required() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let filter = PolicyFilter::new(cfg, None).expect("filter should construct");
 
@@ -2850,6 +2856,40 @@ fn auth_rejection_shape_when_violation_present() {
         body.contains("auth.invalid_token") && body.contains("bad signature"),
         "body should surface both code and reason; got {body:?}",
     );
+}
+
+#[test]
+fn auth_rejection_uses_a_safe_plugin_challenge_else_bearer() {
+    use ppe::praxis_policy_core::error::PluginViolation;
+
+    use super::error::auth_rejection;
+
+    let challenge = |value: &str| {
+        let violation = PluginViolation::new("auth.invalid_credentials", "denied").with_details(HashMap::from([(
+            "http.headers".to_owned(),
+            serde_json::json!({ "WWW-Authenticate": value, "X-Other": "dropped" }),
+        )]));
+        let rej = auth_rejection(Some(&violation));
+        assert!(
+            !rej.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("X-Other")),
+            "only the challenge is taken from an identity violation"
+        );
+        rej.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("WWW-Authenticate"))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        challenge(r#"Basic realm="ops""#).as_deref(),
+        Some(r#"Basic realm="ops""#)
+    );
+    for unusable in ["Basic realm=\"ops\"\r\nSet-Cookie: x=1", "  "] {
+        assert_eq!(
+            challenge(unusable).as_deref(),
+            Some("Bearer"),
+            "a challenge with control characters or only whitespace falls back to Bearer"
+        );
+    }
 }
 
 #[test]
@@ -3058,6 +3098,23 @@ fn json_rpc_id_value_preserves_json_type() {
     assert_eq!(ParsedEnvelope::parse(&str_id).id_value(), serde_json::json!("req-1"));
     assert_eq!(ParsedEnvelope::parse(&num_id).id_value(), serde_json::json!(42));
     assert_eq!(ParsedEnvelope::parse(&bad).id_value(), serde_json::Value::Null);
+}
+
+#[test]
+fn json_rpc_error_requires_result_to_be_absent() {
+    use super::json_rpc::ParsedEnvelope;
+    let error = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"oops"}}"#);
+    let both = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"secret":"SSN 123-45-6789"},"error":{"code":-32000,"message":"oops"}}"#,
+    );
+    assert!(
+        ParsedEnvelope::parse(&error).is_json_rpc_error(),
+        "an error-only envelope is an error"
+    );
+    assert!(
+        !ParsedEnvelope::parse(&both).is_json_rpc_error(),
+        "an envelope with both result and error is not an error, so its result is not exempt from inspection",
+    );
 }
 
 #[test]
@@ -3280,6 +3337,512 @@ fn reserialize_response_collapses_to_single_vetted_block() {
         parsed["result"]["structuredContent"], vetted,
         "structuredContent mirrors vetted"
     );
+}
+
+/// The `Resource` parts of a message, in order.
+fn resource_parts(parts: &[ppe::praxis_policy_core::cmf::ContentPart]) -> Vec<&ppe::praxis_policy_core::cmf::Resource> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ppe::praxis_policy_core::cmf::ContentPart::Resource { content } => Some(content),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn build_resource_result_rejects_more_than_one_entry() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[
+             {"uri":"hr://a","mimeType":"application/json","text":"hello"},
+             {"uri":"hr://b","mimeType":"application/json","text":"SSN 123-45-6789"}]}}"#,
+    );
+    let parts = build_response_content_for_method("resources/read", "hr://a", "corr-1", &ParsedEnvelope::parse(&body));
+    assert!(
+        parts.is_empty(),
+        "PPE inspects only the first entry, so a multi-entry read yields no parts and fails closed; got {parts:?}"
+    );
+}
+
+#[test]
+fn build_resource_result_keeps_a_single_blob_entry_as_one_part() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[
+             {"uri":"hr://b","mimeType":"image/png","blob":"QUJD"}]}}"#,
+    );
+    let parts = build_response_content_for_method("resources/read", "hr://b", "corr-1", &ParsedEnvelope::parse(&body));
+    let resources = resource_parts(&parts);
+    assert_eq!(
+        resources.len(),
+        1,
+        "a blob-only entry still yields a part; got {parts:?}"
+    );
+    assert_eq!(resources[0].uri, "hr://b");
+    assert_eq!(resources[0].mime_type.as_deref(), Some("image/png"));
+    assert_eq!(resources[0].content, None, "a blob entry carries no text");
+}
+
+#[test]
+fn build_resource_result_keeps_an_empty_read_inspectable() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    let empty = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[]}}"#);
+    let parts = build_response_content_for_method("resources/read", "hr://a", "corr-1", &ParsedEnvelope::parse(&empty));
+    let resources = resource_parts(&parts);
+    assert_eq!(resources.len(), 1, "an empty read still yields a part; got {parts:?}");
+    assert_eq!(
+        resources[0].content.as_deref(),
+        Some(""),
+        "an empty read projects empty text"
+    );
+
+    let shapeless = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":{"contents":"oops"}}"#);
+    assert!(
+        build_response_content_for_method("resources/read", "hr://a", "corr-1", &ParsedEnvelope::parse(&shapeless))
+            .is_empty(),
+        "a `contents` that is not a list yields no part, so the response fails closed"
+    );
+}
+
+#[test]
+fn build_prompt_result_reads_a_single_message() {
+    use ppe::praxis_policy_core::cmf::{ContentPart, Role};
+
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"description":"a report","messages":[
+             {"role":"user","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#,
+    );
+    let parts = build_response_content_for_method("prompts/get", "summarize", "corr-1", &ParsedEnvelope::parse(&body));
+    let [ContentPart::PromptResult { content: prompt }] = parts.as_slice() else {
+        panic!("expected one PromptResult; got {parts:?}");
+    };
+    assert_eq!(prompt.prompt_name, "summarize");
+    assert_eq!(prompt.description.as_deref(), Some("a report"));
+    assert_eq!(prompt.content.as_deref(), Some("SSN 123-45-6789"));
+    assert_eq!(prompt.messages.len(), 1);
+    assert_eq!(prompt.messages[0].role, Role::User);
+}
+
+#[test]
+fn build_prompt_result_rejects_more_than_one_message() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"messages":[
+             {"role":"user","content":{"type":"text","text":"hello"}},
+             {"role":"assistant","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#,
+    );
+    let parts = build_response_content_for_method("prompts/get", "summarize", "corr-1", &ParsedEnvelope::parse(&body));
+    assert!(
+        parts.is_empty(),
+        "PPE inspects only the first message, so a multi-message prompt yields no parts and fails closed; got {parts:?}"
+    );
+}
+
+/// `resources/read` `contents` arrays whose only entry is not inspectable.
+const MALFORMED_RESOURCE_CONTENTS: [(&str, &str); 8] = [
+    ("a bare string", r#"["SSN 123-45-6789"]"#),
+    ("null", "[null]"),
+    ("a missing uri", r#"[{"text":"SSN 123-45-6789"}]"#),
+    ("a non-string uri", r#"[{"uri":7,"text":"SSN 123-45-6789"}]"#),
+    ("neither text nor blob", r#"[{"uri":"hr://a"}]"#),
+    (
+        "both text and blob",
+        r#"[{"uri":"hr://a","text":"SSN 123-45-6789","blob":"QUJD"}]"#,
+    ),
+    (
+        "a non-string text",
+        r#"[{"uri":"hr://a","text":{"ssn":"123-45-6789"}}]"#,
+    ),
+    (
+        "a non-string mimeType",
+        r#"[{"uri":"hr://a","mimeType":1,"text":"hello"}]"#,
+    ),
+];
+
+#[test]
+fn build_resource_result_rejects_malformed_entries() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    for (case, contents) in MALFORMED_RESOURCE_CONTENTS {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"contents":{contents}}}}}"#);
+        let envelope = ParsedEnvelope::parse(&bytes::Bytes::from(body));
+        let parts = build_response_content_for_method("resources/read", "hr://a", "corr-1", &envelope);
+        assert!(
+            parts.is_empty(),
+            "an entry with {case} must yield no parts and fail closed; got {parts:?}"
+        );
+    }
+}
+
+/// `prompts/get` results whose only message (or description) is not inspectable.
+const MALFORMED_PROMPT_RESULTS: [(&str, &str); 10] = [
+    ("a bare string message", r#"{"messages":["SSN 123-45-6789"]}"#),
+    (
+        "an unknown role",
+        r#"{"messages":[{"role":"system","content":{"type":"text","text":"SSN 123-45-6789"}}]}"#,
+    ),
+    (
+        "a missing role",
+        r#"{"messages":[{"content":{"type":"text","text":"SSN 123-45-6789"}}]}"#,
+    ),
+    (
+        "string content",
+        r#"{"messages":[{"role":"user","content":"SSN 123-45-6789"}]}"#,
+    ),
+    (
+        "a list of blocks",
+        r#"{"messages":[{"role":"user","content":[{"type":"text","text":"SSN 123-45-6789"}]}]}"#,
+    ),
+    (
+        "an image block",
+        r#"{"messages":[{"role":"user","content":{"type":"image","data":"QUJD","mimeType":"image/png"}}]}"#,
+    ),
+    (
+        "an audio block",
+        r#"{"messages":[{"role":"user","content":{"type":"audio","data":"QUJD","mimeType":"audio/wav"}}]}"#,
+    ),
+    (
+        "an embedded resource",
+        r#"{"messages":[{"role":"user","content":{"type":"resource","resource":{"uri":"hr://a","text":"SSN 123-45-6789"}}}]}"#,
+    ),
+    (
+        "a non-string text",
+        r#"{"messages":[{"role":"user","content":{"type":"text","text":{"ssn":"123-45-6789"}}}]}"#,
+    ),
+    (
+        "a non-string description",
+        r#"{"description":{"ssn":"123-45-6789"},"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]}"#,
+    ),
+];
+
+#[test]
+fn build_prompt_result_rejects_malformed_or_non_text_messages() {
+    use super::json_rpc::{ParsedEnvelope, build_response_content_for_method};
+
+    for (case, result) in MALFORMED_PROMPT_RESULTS {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+        let envelope = ParsedEnvelope::parse(&bytes::Bytes::from(body));
+        let parts = build_response_content_for_method("prompts/get", "summarize", "corr-1", &envelope);
+        assert!(
+            parts.is_empty(),
+            "a prompt with {case} must yield no parts and fail closed; got {parts:?}"
+        );
+    }
+}
+
+/// `resources/read` result with a text entry, a blob entry, and an entry policy empties.
+const RESOURCE_RESULT_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[
+     {"uri":"hr://a","mimeType":"application/json","text":"SSN 123-45-6789"},
+     {"uri":"hr://b","mimeType":"image/png","blob":"QUJD"},
+     {"uri":"hr://c","text":"removed by policy"}]}}"#;
+
+/// A `Resource` content part for `uri` carrying optional text `content`.
+fn resource_part(uri: &str, content: Option<&str>) -> ppe::praxis_policy_core::cmf::ContentPart {
+    use ppe::praxis_policy_core::cmf::{ContentPart, Resource};
+
+    ContentPart::Resource {
+        content: Resource {
+            uri: uri.to_owned(),
+            content: content.map(str::to_owned),
+            ..Resource::default()
+        },
+    }
+}
+
+#[test]
+fn reserialize_resource_follows_the_vetted_mime_type() {
+    use ppe::praxis_policy_core::cmf::{ContentPart, Message, Resource, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"hr://a","mimeType":"text/plain","text":"hello"}]}}"#,
+    );
+    for (case, vetted, expected) in [
+        ("an omitted MIME type", None, None),
+        ("a changed MIME type", Some("text/markdown"), Some("text/markdown")),
+    ] {
+        let part = ContentPart::Resource {
+            content: Resource {
+                uri: "hr://a".to_owned(),
+                mime_type: vetted.map(str::to_owned),
+                content: Some("hello".to_owned()),
+                ..Resource::default()
+            },
+        };
+        let message = Message::with_content(Role::Assistant, vec![part]);
+        let out = reserialize_json_rpc_response_body(parse_dom(&body), "resources/read", &message).expect("Some");
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+        assert_eq!(
+            parsed["result"]["contents"][0]
+                .get("mimeType")
+                .and_then(serde_json::Value::as_str),
+            expected,
+            "{case} must be sent as policy left it; got {parsed}",
+        );
+    }
+}
+
+#[test]
+fn reserialize_resource_writes_each_part_back_to_its_entry() {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let original = bytes::Bytes::from_static(RESOURCE_RESULT_BODY);
+    let message = Message::with_content(
+        Role::Assistant,
+        vec![
+            resource_part("hr://a", Some("[REDACTED]")),
+            resource_part("hr://b", None),
+            resource_part("hr://c", None),
+        ],
+    );
+    let out = reserialize_json_rpc_response_body(parse_dom(&original), "resources/read", &message).expect("Some");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let entries = parsed["result"]["contents"].as_array().expect("contents array");
+    assert_eq!(entries.len(), 3, "the response keeps its entries; got {entries:?}");
+    assert_eq!(entries[0]["text"], "[REDACTED]");
+    assert_eq!(entries[0]["uri"], "hr://a", "uri is never rewritten");
+    assert_eq!(entries[1]["blob"], "QUJD", "a blob entry is left as sent");
+    assert!(entries[1].get("text").is_none(), "no text is invented for a blob entry");
+    assert_eq!(
+        entries[2]["text"], "",
+        "text policy removed is sent empty, never the original"
+    );
+    assert!(!String::from_utf8_lossy(&out).contains("123-45-6789"));
+}
+
+#[test]
+fn reserialize_resource_skips_malformed_entry_without_discarding_rewrites() {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[
+             {"uri":"hr://a","text":"SSN 123-45-6789"},
+             null]}}"#,
+    );
+    let message = Message::with_content(
+        Role::Assistant,
+        vec![
+            resource_part("hr://a", Some("[REDACTED]")),
+            resource_part("hr://null", None),
+        ],
+    );
+    let out = reserialize_json_rpc_response_body(parse_dom(&body), "resources/read", &message).expect("Some");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let entries = parsed["result"]["contents"].as_array().expect("contents array");
+    assert_eq!(entries[0]["text"], "[REDACTED]", "valid entry must be rewritten");
+    assert!(
+        !String::from_utf8_lossy(&out).contains("123-45-6789"),
+        "original SSN must not leak"
+    );
+}
+
+#[test]
+fn reserialize_resource_refuses_parts_that_do_not_map_to_entries() {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let body = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"hr://a","text":"SSN 123-45-6789"}]}}"#,
+    );
+    for (case, parts) in [
+        ("a removed part", vec![]),
+        (
+            "an added part",
+            vec![
+                resource_part("hr://a", Some("[REDACTED]")),
+                resource_part("hr://b", Some("extra")),
+            ],
+        ),
+        (
+            "a part with another URI",
+            vec![resource_part("hr://b", Some("[REDACTED]"))],
+        ),
+    ] {
+        let message = Message::with_content(Role::Assistant, parts);
+        assert!(
+            reserialize_json_rpc_response_body(parse_dom(&body), "resources/read", &message).is_none(),
+            "{case} must not be paired with an entry by position",
+        );
+    }
+}
+
+/// `prompts/get` result with one text message carrying an SSN.
+const PROMPT_REWRITE_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"description":"old","messages":[
+     {"role":"user","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#;
+
+/// The original text of the message in [`PROMPT_REWRITE_BODY`].
+///
+/// [`PROMPT_REWRITE_BODY`]: PROMPT_REWRITE_BODY
+const PROMPT_ORIGINAL_TEXT: &str = "SSN 123-45-6789";
+
+/// A successful `summarize` prompt result part with the given vetted fields.
+fn prompt_result_part(
+    description: &str,
+    messages: Vec<ppe::praxis_policy_core::cmf::Message>,
+    content: &str,
+) -> ppe::praxis_policy_core::cmf::ContentPart {
+    use ppe::praxis_policy_core::cmf::{ContentPart, PromptResult};
+
+    ContentPart::PromptResult {
+        content: PromptResult {
+            prompt_request_id: "corr-1".to_owned(),
+            prompt_name: "summarize".to_owned(),
+            description: Some(description.to_owned()),
+            messages,
+            content: Some(content.to_owned()),
+            is_error: false,
+            error_message: None,
+        },
+    }
+}
+
+/// Write back a vetted `content` and `messages[0]` text over [`PROMPT_REWRITE_BODY`].
+///
+/// [`PROMPT_REWRITE_BODY`]: PROMPT_REWRITE_BODY
+fn rewrite_prompt(content: &str, nested: &str) -> Option<bytes::Bytes> {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let original = bytes::Bytes::from_static(PROMPT_REWRITE_BODY);
+    let part = prompt_result_part("new", vec![Message::text(Role::User, nested)], content);
+    let message = Message::with_content(Role::Assistant, vec![part]);
+    reserialize_json_rpc_response_body(parse_dom(&original), "prompts/get", &message)
+}
+
+#[test]
+fn reserialize_prompt_writes_the_authoritative_content_keeping_the_role() {
+    for (case, content, nested) in [
+        ("only `content` changed", "[REDACTED]", PROMPT_ORIGINAL_TEXT),
+        ("both copies changed the same way", "[REDACTED]", "[REDACTED]"),
+    ] {
+        let out = rewrite_prompt(content, nested).unwrap_or_else(|| panic!("{case}: the edit must be written back"));
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+        let messages = parsed["result"]["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 1, "{case}: the response keeps its message");
+        assert_eq!(messages[0]["role"], "user", "{case}: the role is kept");
+        assert_eq!(
+            messages[0]["content"]["text"], "[REDACTED]",
+            "{case}: the text comes from `content`"
+        );
+        assert_eq!(parsed["result"]["description"], "new", "{case}");
+        assert!(
+            !String::from_utf8_lossy(&out).contains("123-45-6789"),
+            "{case}: the SSN must not reach the client"
+        );
+    }
+}
+
+#[test]
+fn reserialize_prompt_keeps_an_unedited_message() {
+    let out = rewrite_prompt(PROMPT_ORIGINAL_TEXT, PROMPT_ORIGINAL_TEXT).expect("an unedited prompt is written back");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    assert_eq!(parsed["result"]["messages"][0]["content"]["text"], PROMPT_ORIGINAL_TEXT);
+}
+
+#[test]
+fn reserialize_prompt_refuses_a_conflicting_messages_edit() {
+    for (case, content, nested) in [
+        ("only `messages[0]` changed", PROMPT_ORIGINAL_TEXT, "[REDACTED]"),
+        ("the two copies changed differently", "[REDACTED]", "[MASKED]"),
+    ] {
+        assert!(
+            rewrite_prompt(content, nested).is_none(),
+            "{case}: an edit to `messages[0]` that conflicts with `content` must be refused so the response is denied",
+        );
+    }
+}
+
+#[test]
+fn reserialize_prompt_refuses_more_than_one_message() {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let original = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"messages":[
+             {"role":"user","content":{"type":"text","text":"first"}},
+             {"role":"assistant","content":{"type":"text","text":"second SSN 123-45-6789"}}]}}"#,
+    );
+    let part = prompt_result_part("new", vec![Message::text(Role::User, "first")], "first");
+    let message = Message::with_content(Role::Assistant, vec![part]);
+    assert!(
+        reserialize_json_rpc_response_body(parse_dom(&original), "prompts/get", &message).is_none(),
+        "later messages are never vetted, so a multi-message prompt must not be written back",
+    );
+}
+
+/// Routes that redact PII from a `summarize` prompt result and a CSV resource.
+const RESULT_REDACTION_ROUTES: &str = r#"routes:
+  - prompt: summarize
+    result:
+      content: "str | pii.redact"
+  - resource: "file:///data.csv"
+    result:
+      content: "str | pii.redact"
+"#;
+
+/// `prompts/get` result whose only message carries an SSN.
+const PROMPT_PII_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":{"type":"text","text":"Jane Smith, SSN 123-45-6789, salary 125000"}}]}}"#;
+
+/// `resources/read` result whose only entry carries an SSN.
+const RESOURCE_PII_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","text":"Jane Smith, SSN 123-45-6789, salary 125000"}]}}"#;
+
+/// One redaction case: (method, name, request, response, JSON pointer to the redacted text).
+type RedactionCase = (&'static str, &'static str, &'static [u8], &'static str, &'static str);
+
+/// Redaction cases for a prompt result and a resource result.
+const RESULT_REDACTION_CASES: [RedactionCase; 2] = [
+    (
+        "prompts/get",
+        "summarize",
+        PROMPT_REQUEST,
+        PROMPT_PII_RESPONSE,
+        "/result/messages/0/content/text",
+    ),
+    (
+        "resources/read",
+        "file:///data.csv",
+        RESOURCE_REQUEST,
+        RESOURCE_PII_RESPONSE,
+        "/result/contents/0/text",
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompt_and_resource_result_redaction_reaches_the_served_bytes() {
+    for (method, name, request, response, pointer) in RESULT_REDACTION_CASES {
+        let (_dir, path) = write_entity_config_with_routes(RESULT_REDACTION_ROUTES);
+        let served = post_only_round_trip(path, method, name, request, response).await;
+        assert_eq!(
+            served.len(),
+            response.len(),
+            "the served body fits the committed length"
+        );
+        assert!(
+            !String::from_utf8_lossy(&served).contains("123-45-6789"),
+            "{method}: the SSN must not reach the client; got {served:?}",
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
+        assert_eq!(
+            parsed.pointer(pointer),
+            Some(&serde_json::json!("[REDACTED]")),
+            "{method}: {parsed}"
+        );
+    }
 }
 
 #[test]
@@ -3595,6 +4158,7 @@ async fn response_phase_without_request_identity_fails_closed() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let filter = PolicyFilter::new(cfg, None).expect("filter should construct");
 
@@ -3966,6 +4530,50 @@ impl PluginFactory for InferencePayloadMutatorFactory {
     }
 }
 
+/// Host plugin that accepts a mutation dropping every content part, as a
+/// plugin removing a resource or a prompt result would.
+struct ContentDropper {
+    cfg: PluginConfig,
+}
+
+impl Plugin for ContentDropper {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CmfHook> for ContentDropper {
+    async fn handle(
+        &self,
+        payload: &MessagePayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let mut updated = payload.clone();
+        updated.message.content.clear();
+        PluginResult::modify_payload(updated)
+    }
+}
+
+/// Factory serving [`ContentDropper`] on the prompt and resource post hooks.
+///
+/// [`ContentDropper`]: ContentDropper
+struct ContentDropperFactory;
+
+impl PluginFactory for ContentDropperFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(ContentDropper { cfg: config.clone() });
+        let adapter: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![
+                ("cmf.prompt_post_invoke", Arc::clone(&adapter)),
+                ("cmf.resource_post_fetch", adapter),
+            ],
+        })
+    }
+}
+
 /// Counts how many times it built a plugin, so a test can tell one construction
 /// from two. Deliberately accepts any config, including one a bundled factory
 /// would reject — that difference is what the override test keys on.
@@ -4125,6 +4733,7 @@ fn try_build_filter_allowing_private(
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         Some(connector),
     )
@@ -4188,7 +4797,7 @@ fn a_factory_may_register_another_kind_while_factories_are_built() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let kinds: Vec<String> = super::host_plugins::host_plugin_factories()
+        let kinds: Vec<String> = super::host_plugins::host_plugin_factories(&super::host_plugins::host_plugin_makers())
             .into_iter()
             .map(|(kind, _)| kind)
             .collect();
@@ -4811,29 +5420,744 @@ async fn an_asserted_secret_stays_redacted_on_the_response_half() {
     );
 }
 
-/// PPE's `file` provider checks `base_dir` containment by re-resolving the
-/// path after opening it, which a symlink swap can defeat, so it stays
-/// unregistered.
+/// A `kind: file` provider body confined to `base_dir`, for
+/// [`write_secret_assertion_config`].
+///
+/// [`write_secret_assertion_config`]: write_secret_assertion_config
+fn file_provider(base_dir: &std::path::Path) -> String {
+    format!("file, base_dir: {:?}", base_dir.to_str().expect("utf8 path"))
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_backed_secret_is_refused_at_load() {
-    let (_dir, path) = write_secret_assertion_config("file", "upstream.key");
+async fn a_file_backed_secret_loads_and_resolves() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    std::fs::write(secrets.path().join("upstream.key"), "file-secret\n").expect("write secret");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(secrets.path()), "upstream.key");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("file-secret"),
+        "the file's bytes, less the trailing newline, are asserted"
+    );
+}
+
+#[test]
+fn a_file_secret_provider_without_base_dir_fails_to_load() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let key = secrets.path().join("upstream.key");
+    std::fs::write(&key, "file-secret").expect("write secret");
+    let (_dir, path) = write_secret_assertion_config("file", &format!("{:?}", key.to_str().expect("utf8 path")));
+
+    let message = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a `file` provider without `base_dir` must not load")
+        .to_string();
+    assert!(
+        message.contains("'local'") && message.contains("base_dir: /"),
+        "the error names the provider and the explicit opt-in"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_secret_provider_rooted_at_slash_reads_any_path() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let key = secrets
+        .path()
+        .canonicalize()
+        .expect("canonical dir")
+        .join("upstream.key");
+    std::fs::write(&key, "file-secret").expect("write secret");
+    let reference = key.to_str().expect("utf8 path").trim_start_matches('/').to_owned();
+    let (_dir, path) =
+        write_secret_assertion_config(&file_provider(std::path::Path::new("/")), &format!("{reference:?}"));
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("file-secret"),
+        "`base_dir: /` reads a reference relative to the root"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_secret_symlinked_outside_base_dir_is_refused() {
+    let root = TempDir::new().expect("create tempdir");
+    let base = root.path().join("secrets");
+    std::fs::create_dir(&base).expect("create base_dir");
+    std::fs::write(root.path().join("outside.key"), "outside").expect("write outside file");
+    std::os::unix::fs::symlink("../outside.key", base.join("upstream.key")).expect("symlink");
+    let (_dir, path) = write_secret_assertion_config(&file_provider(&base), "upstream.key");
+
+    let message = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a secret leaving `base_dir` must not load")
+        .to_string();
+    assert!(message.contains("base_dir"), "the error names the containment");
+    assert!(!message.contains("outside"), "the error must not echo the file");
+}
+
+/// A CMF handler that is also an audit sink, so the engine records a digest.
+struct ProvenanceProbe {
+    cfg: PluginConfig,
+}
+
+impl Plugin for ProvenanceProbe {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+
+    fn as_audit_handler(self: Arc<Self>) -> Option<Arc<dyn ppe::praxis_policy_core::audit::AuditHandler>> {
+        Some(self)
+    }
+}
+
+impl HookHandler<CmfHook> for ProvenanceProbe {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        _ext: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        PluginResult::allow()
+    }
+}
+
+#[async_trait::async_trait]
+impl ppe::praxis_policy_core::audit::AuditHandler for ProvenanceProbe {
+    async fn handle(
+        &self,
+        _payload: &dyn ppe::prelude::PluginPayload,
+        _extensions: &Extensions,
+        _decisions: &ppe::praxis_policy_core::decision::DecisionLog,
+    ) {
+    }
+}
+
+/// Write a policy that keys content provenance with a `file` secret under
+/// `base_dir`.
+fn write_provenance_policy(base_dir: &std::path::Path) -> (TempDir, String) {
+    let dir = TempDir::new().expect("create tempdir");
+    let path = dir.path().join("cpex.yaml");
+    let file = file_provider(base_dir);
+    std::fs::write(
+        &path,
+        format!(
+            "engine_settings:
+  capture_content_provenance: true
+  content_provenance_key: provenance_key
+secrets:
+  providers:
+    local: {{ kind: {file} }}
+  values:
+    provenance_key: {{ provider: local, ref: provenance.key }}
+"
+        ),
+    )
+    .expect("write policy");
+    (dir, path.to_str().expect("utf8 path").to_owned())
+}
+
+/// Invoke `cmf.tool_pre_invoke` with an audit probe attached and return the
+/// recorded input digest.
+async fn audited_input_hash(filter: &PolicyFilter, payload: MessagePayload) -> Option<String> {
+    let cfg = PluginConfig {
+        name: "provenance_probe".to_owned(),
+        kind: "test".to_owned(),
+        hooks: vec!["cmf.tool_pre_invoke".to_owned()],
+        ..PluginConfig::default()
+    };
+    filter
+        .engine()
+        .register_handler_for_names::<CmfHook, _>(
+            Arc::new(ProvenanceProbe { cfg: cfg.clone() }),
+            cfg,
+            &["cmf", "cmf.tool_pre_invoke"],
+        )
+        .expect("probe registers");
+    let (result, _) = Box::pin(filter.engine().invoke_by_name(
+        "cmf.tool_pre_invoke",
+        Box::new(payload),
+        Extensions::default(),
+        None,
+    ))
+    .await;
+    result.decision_log.input_hash().map(str::to_owned)
+}
+
+/// Hex HMAC-SHA256 of `bytes` under `key`.
+fn hmac_sha256_hex(key: &[u8], bytes: &[u8]) -> String {
+    let pkey = PKey::hmac(key).expect("hmac key");
+    let mut signer = Signer::new(MessageDigest::sha256(), &pkey).expect("hmac signer");
+    signer.update(bytes).expect("hmac update");
+    signer
+        .sign_to_vec()
+        .expect("hmac sign")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_backed_content_provenance_key_keys_the_digest() {
+    use ppe::{
+        praxis_policy_core::{
+            cmf::{Message, Role},
+            hooks::payload::ContentKey,
+        },
+        prelude::PluginPayload as _,
+    };
+
+    const KEY: &str = "file-backed-content-provenance-key-0123456789";
+    let secrets = TempDir::new().expect("create secrets dir");
+    std::fs::write(secrets.path().join("provenance.key"), KEY).expect("write key");
+    let (_dir, path) = write_provenance_policy(secrets.path());
+    let filter = build_filter(path);
+
+    let payload = MessagePayload {
+        message: Message::text(Role::User, "unchanged content"),
+    };
+    let bytes = payload.audit_bytes().expect("CMF audit bytes");
+    let digest = audited_input_hash(&filter, payload)
+        .await
+        .expect("an audited invocation records a digest");
+
+    assert!(digest.starts_with("hmac-sha256:"), "the digest is keyed");
+    assert!(
+        digest.ends_with(&format!(":{}", hmac_sha256_hex(KEY.as_bytes(), &bytes))),
+        "the digest is an HMAC under the file's bytes"
+    );
+    assert_ne!(
+        Some(digest),
+        ContentKey::Unkeyed.digest(&bytes),
+        "a keyed digest differs from plain SHA-256"
+    );
+}
+
+/// A `kind: vault` provider body for [`write_secret_assertion_config`], which
+/// splices it after `kind:` in a flow mapping.
+///
+/// [`write_secret_assertion_config`]: write_secret_assertion_config
+const VAULT_PROVIDER: &str =
+    r#"vault, address: "https://vault.example.test:8200", auth: { method: kubernetes, role: praxis }"#;
+
+#[test]
+fn a_vault_secret_provider_loads_in_validation() {
+    let (_dir, path) = write_secret_assertion_config(VAULT_PROVIDER, r#""secret/app#api_key""#);
     let registry = FilterRegistry::with_builtins().with_validation_only(true);
-    let offline = registry
+
+    assert!(
+        registry.build_policy(&policy_filter_config(&path)).is_ok(),
+        "a `vault` provider must load without contacting Vault"
+    );
+}
+
+#[test]
+fn a_vault_secret_provider_without_auth_is_refused_by_the_vault_backend() {
+    let provider = r#"vault, address: "https://vault.example.test:8200""#;
+    let (_dir, path) = write_secret_assertion_config(provider, r#""secret/app#api_key""#);
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    let message = registry
         .build_policy(&policy_filter_config(&path))
         .err()
-        .expect("validation must reject file providers");
-    let err = PolicyFilter::new(filter_config(path), None)
-        .err()
-        .expect("a `file` provider must not load");
+        .expect("a `vault` provider without `auth` must not load")
+        .to_string();
     assert!(
-        offline.to_string().contains("not registered"),
-        "expected the 'not registered' diagnostic"
+        message.contains("auth") && !message.contains("not registered"),
+        "the Vault backend, not a missing registration, rejects it"
     );
-    let msg = err.to_string();
+}
+
+// -----------------------------------------------------------------------------
+// Host-supplied secret providers
+// -----------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+
+use ppe::praxis_policy_core::secrets::{
+    SecretError, SecretProvider, SecretProviderConfig, SecretProviderFactory, SecretsHealth,
+    backends::EnvSecretProviderFactory,
+};
+
+use super::register_secret_provider_factory;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_registered_secret_provider_kind_resolves_secrets() {
+    let kind = "test-host-echo-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "echoed-value");
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
+    assert_eq!(
+        asserted_api_key(&ctx).as_deref(),
+        Some("echoed-value"),
+        "the host provider resolves the asserted secret"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_registered_secret_provider_replaces_env() {
+    register_secret_provider_factory("env", Arc::new(|| Box::new(MarkerEnvFactory)));
+    let (_dir, path) = write_secret_assertion_config("env", ENV_REPLACEMENT_MARKER_REF);
+    let filter = build_filter(path);
+
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "got {action:?}");
     assert!(
-        msg.contains("`file`") && msg.contains("not registered"),
-        "the error must name the unregistered kind"
+        asserted_api_key(&ctx).as_deref() == Some(ENV_REPLACEMENT_MARKER_VALUE),
+        "only the host `env` provider resolves this test's marker reference"
     );
+}
+
+#[test]
+fn host_secret_providers_survive_a_rebuild() {
+    let kind = "test-host-reload-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "stable");
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    for build in ["startup", "reload"] {
+        assert!(
+            registry.build_policy(&policy_filter_config(&path)).is_ok(),
+            "the {build} validation must accept the host kind"
+        );
+        assert!(
+            PolicyFilter::new(filter_config(path.clone()), None).is_ok(),
+            "the {build} build must accept the host kind"
+        );
+    }
+}
+
+#[test]
+fn a_provider_blocked_in_synchronous_io_fails_construction_at_the_deadline() {
+    let kind = "test-host-blocking-secrets";
+    register_secret_provider_factory(kind, Arc::new(|| Box::new(BlockingSecretProviderFactory)));
+    let (_dir, path) = write_secret_assertion_config(kind, "never-read");
+    let mut config = filter_config(path);
+    config.init_timeout_secs = 1;
+
+    // Build on another thread so a constructor that ignores its deadline
+    // fails this test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let builder = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let outcome = PolicyFilter::new(config, None).map(drop).map_err(|e| e.to_string());
+        drop(sender.send((outcome, started.elapsed())));
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    release_blocked_secret_reads();
+    builder.join().expect("the construction thread does not panic");
+
+    let Ok((outcome, elapsed)) = result else {
+        panic!("construction must return near the deadline, not when the read ends");
+    };
+    let Err(error) = outcome else {
+        panic!("a blocked secret read must fail construction");
+    };
+    assert!(
+        error.contains("did not return within 1s"),
+        "the error names the init deadline"
+    );
+    // The deadline, its join grace, and room for a loaded scheduler.
+    assert!(
+        elapsed <= std::time::Duration::from_millis(1_000 + 500 + 3_000),
+        "construction fails at the deadline, not long after it"
+    );
+}
+
+/// Released by [`release_blocked_secret_reads`]; [`BlockingSecretProvider`]
+/// blocks its thread until then.
+///
+/// [`BlockingSecretProvider`]: BlockingSecretProvider
+/// [`release_blocked_secret_reads`]: release_blocked_secret_reads
+static BLOCKED_SECRET_READS: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Let every read blocked in [`BlockingSecretProvider`] return.
+///
+/// [`BlockingSecretProvider`]: BlockingSecretProvider
+fn release_blocked_secret_reads() {
+    let (released, wake) = &BLOCKED_SECRET_READS;
+    *released.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    wake.notify_all();
+}
+
+/// A provider that blocks its thread without yielding, like a synchronous
+/// read on a stalled mount.
+struct BlockingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for BlockingSecretProvider {
+    async fn get_secret(&self, _reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        let (released, wake) = &BLOCKED_SECRET_READS;
+        let guard = released.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            wake.wait_while(guard, |released| !*released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        Err(SecretError::Backend {
+            reason: "released after the test".to_owned(),
+        })
+    }
+}
+
+/// Builds [`BlockingSecretProvider`].
+///
+/// [`BlockingSecretProvider`]: BlockingSecretProvider
+struct BlockingSecretProviderFactory;
+
+impl SecretProviderFactory for BlockingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-blocking-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(BlockingSecretProvider))
+    }
+}
+
+#[test]
+fn a_policy_at_its_blocked_init_cap_is_refused() {
+    let kind = "test-host-capped-secrets";
+    register_secret_provider_factory(kind, Arc::new(move || Box::new(EchoSecretProviderFactory(kind))));
+    let (_dir, path) = write_secret_assertion_config(kind, "capped");
+    let (_other_dir, other) = write_secret_assertion_config(kind, "capped");
+    let yaml = std::fs::read_to_string(&path).expect("read the policy");
+    let stalled = PolicyFilter::stall_inits(&path, &yaml);
+
+    let refused = PolicyFilter::new(filter_config(path), None).map(drop);
+    let other = PolicyFilter::new(filter_config(other), None).map(drop);
+    drop(stalled);
+
+    let Err(error) = refused else {
+        panic!("a policy at its cap must be refused");
+    };
+    assert!(
+        error.to_string().contains("still blocked"),
+        "the refusal names the blocked initializations"
+    );
+    assert!(other.is_ok(), "a different policy still loads");
+}
+
+/// An isolated host registry, so no build elsewhere holds its makers.
+type TestRegistry = std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn Fn() + Send + Sync>>>;
+
+/// The registry [`replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock`] owns.
+///
+/// [`replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock`]: replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock
+static REPLACED_MAKERS: TestRegistry = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Registers another kind in [`REPLACED_MAKERS`] when dropped, as a host
+/// maker's capture might.
+///
+/// [`REPLACED_MAKERS`]: REPLACED_MAKERS
+struct RegistersOnDrop;
+
+impl Drop for RegistersOnDrop {
+    fn drop(&mut self) {
+        super::replace_maker(&REPLACED_MAKERS, "registered-on-drop".to_owned(), Arc::new(|| {}));
+    }
+}
+
+#[test]
+fn replacing_a_maker_whose_capture_registers_on_drop_does_not_deadlock() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // Registered on another thread, so a deadlock fails this test instead of
+    // hanging it.
+    std::thread::spawn(move || {
+        let capture = RegistersOnDrop;
+        super::replace_maker(
+            &REPLACED_MAKERS,
+            "replaced".to_owned(),
+            Arc::new(move || {
+                let _held = &capture;
+            }),
+        );
+        // The registry holds the only reference, so this drops the capture.
+        super::replace_maker(&REPLACED_MAKERS, "replaced".to_owned(), Arc::new(|| {}));
+        let registered = REPLACED_MAKERS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key("registered-on-drop");
+        let _unused = sender.send(registered);
+    });
+
+    assert_eq!(
+        receiver.recv_timeout(std::time::Duration::from_secs(10)).ok(),
+        Some(true),
+        "the replaced maker is dropped after the lock is released, and its registration completes"
+    );
+}
+
+/// Set once the build thread of the mid-build registration test has built
+/// the kind it registered after its snapshot.
+static MID_BUILD_KIND_BUILT: AtomicBool = AtomicBool::new(false);
+
+/// Set once the build thread of the mid-build registration test has made
+/// its registration, so the test proves the snapshot boundary was crossed.
+static MID_BUILD_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// A reference only [`MarkerEnvFactory`] resolves. The bundled `env`
+/// provider fails on it, since no such variable is set, so a resolved value
+/// shows the replacement built this test's provider, whatever other tests do.
+///
+/// [`MarkerEnvFactory`]: MarkerEnvFactory
+const ENV_REPLACEMENT_MARKER_REF: &str = "PRAXIS_TEST_ENV_REPLACEMENT_MARKER_UNSET";
+
+/// The value [`MarkerEnvFactory`] returns for [`ENV_REPLACEMENT_MARKER_REF`].
+///
+/// [`ENV_REPLACEMENT_MARKER_REF`]: ENV_REPLACEMENT_MARKER_REF
+/// [`MarkerEnvFactory`]: MarkerEnvFactory
+const ENV_REPLACEMENT_MARKER_VALUE: &str = "env-replacement-marker";
+
+/// A secret provider that returns the reference as the value.
+struct EchoSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for EchoSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`EchoSecretProvider`] under the kind it holds.
+///
+/// [`EchoSecretProvider`]: EchoSecretProvider
+struct EchoSecretProviderFactory(&'static str);
+
+impl SecretProviderFactory for EchoSecretProviderFactory {
+    fn kind(&self) -> &str {
+        self.0
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(EchoSecretProvider))
+    }
+}
+
+/// An `env` factory whose provider answers [`ENV_REPLACEMENT_MARKER_REF`]
+/// and otherwise behaves like the bundled one, so tests sharing the process
+/// still read real variables.
+///
+/// [`ENV_REPLACEMENT_MARKER_REF`]: ENV_REPLACEMENT_MARKER_REF
+struct MarkerEnvFactory;
+
+impl SecretProviderFactory for MarkerEnvFactory {
+    fn kind(&self) -> &'static str {
+        "env"
+    }
+
+    fn build(&self, config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(MarkerEnvProvider(EnvSecretProviderFactory.build(config)?)))
+    }
+}
+
+/// Built by [`MarkerEnvFactory`]: the marker, or a read through the bundled
+/// `env` provider.
+struct MarkerEnvProvider(Arc<dyn SecretProvider>);
+
+#[async_trait::async_trait]
+impl SecretProvider for MarkerEnvProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        if reference == ENV_REPLACEMENT_MARKER_REF {
+            return Ok(zeroize::Zeroizing::new(ENV_REPLACEMENT_MARKER_VALUE.to_owned()));
+        }
+        self.0.get_secret(reference).await
+    }
+
+    fn tracks_rotation(&self) -> bool {
+        self.0.tracks_rotation()
+    }
+}
+
+/// Reads served by [`CountingSecretProvider`].
+///
+/// [`CountingSecretProvider`]: CountingSecretProvider
+static RESPONSE_ENGINE_SECRET_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// A secret provider that counts its reads and returns the reference.
+struct CountingSecretProvider;
+
+#[async_trait::async_trait]
+impl SecretProvider for CountingSecretProvider {
+    async fn get_secret(&self, reference: &str) -> Result<zeroize::Zeroizing<String>, SecretError> {
+        RESPONSE_ENGINE_SECRET_READS.fetch_add(1, Ordering::SeqCst);
+        Ok(zeroize::Zeroizing::new(reference.to_owned()))
+    }
+}
+
+/// Builds [`CountingSecretProvider`] for the response-engine test kind.
+///
+/// [`CountingSecretProvider`]: CountingSecretProvider
+struct CountingSecretProviderFactory;
+
+impl SecretProviderFactory for CountingSecretProviderFactory {
+    fn kind(&self) -> &'static str {
+        "test-host-response-engine-secrets"
+    }
+
+    fn build(&self, _config: &SecretProviderConfig) -> Result<Arc<dyn SecretProvider>, SecretError> {
+        Ok(Arc::new(CountingSecretProvider))
+    }
+}
+
+/// Prepend a `secrets:` block to the policy at `path`.
+fn declare_secrets(path: &str, block: &str) {
+    let yaml = std::fs::read_to_string(path).expect("read policy");
+    std::fs::write(path, format!("{block}{yaml}")).expect("write policy");
+}
+
+/// Write an inference policy with a response-context engine and secrets
+/// from a counting host provider and a `file` provider under `base_dir`.
+fn write_response_context_secrets_config(base_dir: &std::path::Path) -> (TempDir, String) {
+    register_secret_provider_factory(
+        "test-host-response-engine-secrets",
+        Arc::new(|| Box::new(CountingSecretProviderFactory)),
+    );
+    std::fs::write(base_dir.join("upstream.key"), "file-secret").expect("write secret");
+    let (dir, path) = write_llm_response_context_config(false);
+    let file = file_provider(base_dir);
+    declare_secrets(
+        &path,
+        &format!(
+            "secrets:
+  providers:
+    host: {{ kind: test-host-response-engine-secrets }}
+    local: {{ kind: {file} }}
+  values:
+    host_key: {{ provider: host, ref: host-value }}
+    file_key: {{ provider: local, ref: upstream.key }}
+"
+        ),
+    );
+    (dir, path)
+}
+
+#[test]
+fn declared_secrets_resolve_on_the_response_context_engine() {
+    let secrets = TempDir::new().expect("create secrets dir");
+    let (_dir, path) = write_response_context_secrets_config(secrets.path());
+    // Refresh off, so only initialization reads the provider.
+    let config = PolicyFilterConfig {
+        body_access: BodyAccessMode::ReadWrite,
+        secrets: SecretRefreshConfig {
+            refresh_interval_secs: super::config::RefreshInterval::try_from(0).expect("0 turns refresh off"),
+            watch_files: false,
+        },
+        ..filter_config(path)
+    };
+    let filter = PolicyFilter::new(config, None).expect("filter should construct");
+
+    let engine = filter
+        .response_context_engine()
+        .expect("an inference post hook builds a response-context engine");
+    for provider in ["host", "local"] {
+        assert!(
+            matches!(engine.secrets_health(provider), SecretsHealth::Resolved(_)),
+            "the response-context engine resolves `{provider}`"
+        );
+    }
+    assert_eq!(
+        RESPONSE_ENGINE_SECRET_READS.load(Ordering::SeqCst),
+        2,
+        "each engine reads the host secret itself"
+    );
+}
+
+/// Register a kind from inside a build on `owner`'s thread, after the build
+/// took its snapshot, and record that the registration happened.
+fn register_after_snapshot(owner: std::thread::ThreadId) {
+    register_secret_provider_factory(
+        "test-host-registered-mid-build",
+        Arc::new(move || {
+            if std::thread::current().id() == owner {
+                MID_BUILD_KIND_BUILT.store(true, Ordering::SeqCst);
+            }
+            Box::new(EchoSecretProviderFactory("test-host-registered-mid-build"))
+        }),
+    );
+    MID_BUILD_REGISTERED.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn a_registration_made_mid_build_reaches_no_engine_of_that_build() {
+    let owner = std::thread::current().id();
+    register_secret_provider_factory(
+        "test-host-registers-mid-build",
+        Arc::new(move || {
+            if std::thread::current().id() == owner {
+                register_after_snapshot(owner);
+            }
+            Box::new(EchoSecretProviderFactory("test-host-registers-mid-build"))
+        }),
+    );
+    let (_dir, path) = write_llm_response_context_config(false);
+    let filter = build_read_write_filter(path);
+
+    assert!(
+        filter.response_context_engine().is_some(),
+        "an inference post hook builds a second engine"
+    );
+    assert!(
+        MID_BUILD_REGISTERED.load(Ordering::SeqCst),
+        "the build must run the registering factory"
+    );
+    assert!(
+        !MID_BUILD_KIND_BUILT.load(Ordering::SeqCst),
+        "every engine installs the registrations the FIPS check counted, not later ones"
+    );
+}
+
+#[test]
+fn a_vault_secret_loads_with_a_response_context_engine_in_validation() -> Result<(), crate::FilterError> {
+    let (_dir, path) = write_llm_response_context_config(false);
+    declare_secrets(
+        &path,
+        &format!(
+            r#"secrets:
+  providers:
+    vault: {{ kind: {VAULT_PROVIDER} }}
+  values:
+    vault_key: {{ provider: vault, ref: "secret/app#api_key" }}
+"#
+        ),
+    );
+    let registry = FilterRegistry::with_builtins().with_validation_only(true);
+
+    let filter = registry.build_policy(&policy_filter_config(&path))?;
+    let engine = filter
+        .response_context_engine()
+        .expect("validation builds the response-context engine");
+    assert!(
+        !engine.is_initialized(),
+        "validation builds the response-context engine without initializing it"
+    );
+    Ok(())
+}
+
+/// The `x-api-key` value the request phase asserted, if any.
+fn asserted_api_key(ctx: &crate::HttpFilterContext<'_>) -> Option<String> {
+    ctx.request_headers_to_set
+        .iter()
+        .find(|(name, _)| name.as_str() == "x-api-key")
+        .and_then(|(_, value)| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4887,6 +6211,7 @@ routes:
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = PolicyFilter::new(cfg, None)
         .err()
@@ -5462,6 +6787,7 @@ fn build_filter_with_llm(config_path: String, llm: super::config::LlmOptions) ->
             llm,
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -5852,6 +7178,7 @@ fn the_lower_ceiling_binds_when_both_apply() {
             },
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -5920,21 +7247,11 @@ fn rejects_an_out_of_range_inference_ceiling() {
         let (_dir, path) = write_llm_route_config();
         let err = PolicyFilter::new(
             PolicyFilterConfig {
-                environment: None,
-                config_path: path,
-                allow_private_idp: false,
-                trusted_private_endpoints: vec![],
-                trusted_proxies: vec![],
-                body_access: BodyAccessMode::ReadOnly,
-                require_protocol_metadata: true,
-                init_timeout_secs: 30,
-                max_buffer_bytes: 10_485_760,
                 llm: super::config::LlmOptions {
                     max_request_bytes,
                     ..Default::default()
                 },
-                context_headers: HashMap::default(),
-                context_meta: ContextMetaConfig::default(),
+                ..filter_config(path)
             },
             None,
         )
@@ -6009,6 +7326,7 @@ fn build_read_write_filter(config_path: String) -> PolicyFilter {
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -6035,6 +7353,7 @@ fn build_hook_read_write_filter(config_path: String) -> PolicyFilter {
             llm,
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
         },
         None,
     )
@@ -8378,84 +9697,42 @@ fn a_post_only_resource_route_is_an_entity_route() {
 }
 
 #[test]
-fn prompt_and_resource_result_rules_fail_filter_construction() {
+fn prompt_and_resource_result_rules_build_a_filter() {
     for entity in ["prompt", "resource"] {
         let (_dir, path) = write_entity_config_with_routes(&format!(
-            "routes:\n  - {entity}: example\n    result:\n      ssn: \"str | mask(2)\"\n"
+            "routes:\n  - {entity}: example\n    result:\n      content: \"str | mask(2)\"\n"
         ));
-        for access in ["read_only", "read_write"] {
-            let config = serde_yaml::from_str(&format!("config_path: {path}\nbody_access: {access}\n"))
-                .expect("filter configuration");
-            let error = PolicyFilter::from_config(&config)
-                .err()
-                .expect("unsupported result rules must fail at load");
-            assert!(
-                error
-                    .to_string()
-                    .contains("declares `result:` field rules for prompt/resource routes"),
-                "a {entity} field rule must be refused under {access}; got {error}",
-            );
-        }
+        let config = serde_yaml::from_str(&format!("config_path: {path}\nbody_access: read_write\n"))
+            .expect("filter configuration");
+        assert!(
+            PolicyFilter::from_config(&config).is_ok(),
+            "a {entity} `result.content` rule must load now that its result is projected",
+        );
     }
 }
 
-#[test]
-fn inherited_prompt_and_resource_result_rules_are_rejected() -> Result<(), crate::FilterError> {
-    for entity in ["prompt", "resource"] {
-        for (source, yaml) in entity_result_inheritance_configs(entity) {
-            let config = ppe::praxis_policy_core::config::parse_config(&yaml)
-                .map_err(|error| -> crate::FilterError { error.to_string().into() })?;
-            let error = super::response_rules::ensure_supported_entity_results(&yaml, &config)
-                .expect_err("inherited result pipeline must fail");
-            assert!(
-                error.to_string().contains("projection is unavailable"),
-                "{entity} inherits an unsupported {source} field pipeline; got {error}",
-            );
-        }
-    }
-    Ok(())
-}
+/// A `prompts/get` response with one text message, roomy enough for a deny envelope.
+const ROOMY_PROMPT_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":{"type":"text","text":"ok, and long enough that a replacement error envelope fits inside the committed content length without being trimmed"}}]}}"#;
 
-#[test]
-fn tool_result_rules_and_attribute_only_entity_rules_remain_supported() -> Result<(), crate::FilterError> {
-    let yaml = r#"groups:
-  sensitive:
-    result:
-      ssn: "str | mask(2)"
-routes:
-  - tool: echo
-    groups: sensitive
-  - prompt: summarize
-    result: {}
-    authorization:
-      post_invocation:
-        - "authenticated: deny('withheld', 'withheld')"
-  - resource: "file:///data.csv"
-    authorization:
-      post_invocation:
-        - "authenticated: deny('withheld', 'withheld')"
-"#;
-    let config = ppe::praxis_policy_core::config::parse_config(yaml)
-        .map_err(|error| -> crate::FilterError { error.to_string().into() })?;
-    super::response_rules::ensure_supported_entity_results(yaml, &config)
-}
+/// A `resources/read` response with one text entry, roomy enough for a deny envelope.
+const ROOMY_RESOURCE_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","text":"ok, and long enough that a replacement error envelope fits inside the committed content length without being trimmed"}]}}"#;
 
-/// Test configurations for every layer contributing entity result pipelines.
-fn entity_result_inheritance_configs(entity: &str) -> [(&'static str, String); 3] {
-    let route = format!("routes:\n  - {entity}: example\n");
-    let bundle = "groups:\n  sensitive:\n    result:\n      ssn: \"str | mask(2)\"\n";
-    [
-        (
-            "defaults",
-            format!("global:\n  defaults:\n    {entity}:\n      result:\n        ssn: \"str | mask(2)\"\n{route}"),
-        ),
-        ("groups", format!("{bundle}{route}    groups: sensitive\n")),
-        ("tags", format!("{bundle}{route}    meta: {{tags: [sensitive]}}\n")),
-    ]
-}
+/// The `prompts/get` request the post-only prompt tests send.
+const PROMPT_REQUEST: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"summarize"}}"#;
 
-/// Run a post-only entity round trip and return the served response body.
-async fn post_only_round_trip(path: String, method: &str, name: &str, request_body: &'static [u8]) -> bytes::Bytes {
+/// The `resources/read` request the post-only resource tests send.
+const RESOURCE_REQUEST: &[u8] =
+    br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///data.csv"}}"#;
+
+/// Run a post-only entity exchange with `response` as the upstream body.
+/// Returns the served body, or the response phase's error when it fails closed.
+async fn post_only_exchange(
+    path: String,
+    method: &str,
+    name: &str,
+    request_body: &'static [u8],
+    response: &'static str,
+) -> Result<bytes::Bytes, crate::FilterError> {
     let filter = build_read_write_filter(path);
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
@@ -8465,31 +9742,36 @@ async fn post_only_round_trip(path: String, method: &str, name: &str, request_bo
     ctx.filter_metadata
         .insert("mcp.name", name)
         .expect("entry must fit in the filter's metadata");
-    drop(
-        filter
-            .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(request_body)), true)
-            .await
-            .expect("request phase ran"),
+    let action = filter
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(request_body)), true)
+        .await
+        .expect("request phase ran");
+    assert!(
+        !matches!(action, FilterAction::Reject(_)),
+        "the request must be admitted before a response is simulated; got {action:?}",
     );
-    let mut body = Some(bytes::Bytes::from_static(ROOMY_MCP_RESPONSE.as_bytes()));
-    drop(
-        filter
-            .on_response_body(&mut ctx, &mut body, true)
-            .expect("response phase ran"),
-    );
-    body.expect("response body")
+    let mut body = Some(bytes::Bytes::from_static(response.as_bytes()));
+    drop(filter.on_response_body(&mut ctx, &mut body, true)?);
+    Ok(body.expect("response body"))
+}
+
+/// Run a post-only entity round trip and return the served response body.
+async fn post_only_round_trip(
+    path: String,
+    method: &str,
+    name: &str,
+    request_body: &'static [u8],
+    response: &'static str,
+) -> bytes::Bytes {
+    post_only_exchange(path, method, name, request_body, response)
+        .await
+        .expect("response phase ran")
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_only_prompt_route_dispatches_its_hook() {
     let (_dir, path) = write_prompt_post_only_config();
-    let served = post_only_round_trip(
-        path,
-        "prompts/get",
-        "summarize",
-        br#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"summarize"}}"#,
-    )
-    .await;
+    let served = post_only_round_trip(path, "prompts/get", "summarize", PROMPT_REQUEST, ROOMY_PROMPT_RESPONSE).await;
     let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
     assert_eq!(
         parsed["error"]["data"]["violation"], "prompt_withheld",
@@ -8509,7 +9791,8 @@ async fn a_post_only_resource_route_dispatches_its_hook() {
         path,
         "resources/read",
         "file:///data.csv",
-        br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///data.csv"}}"#,
+        RESOURCE_REQUEST,
+        ROOMY_RESOURCE_RESPONSE,
     )
     .await;
     let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
@@ -8521,6 +9804,278 @@ async fn a_post_only_resource_route_dispatches_its_hook() {
     assert!(
         parsed.get("result").is_none(),
         "deny envelopes must not retain the upstream result",
+    );
+}
+
+/// One post-only prompt or resource route, with its request.
+struct EntityCase {
+    /// The entity, for assertion messages.
+    entity: &'static str,
+    /// Writes the post-only route for this entity.
+    config: fn() -> (TempDir, String),
+    /// The JSON-RPC method.
+    method: &'static str,
+    /// The classified `mcp.name`.
+    name: &'static str,
+    /// The request body.
+    request: &'static [u8],
+    /// The violation the route's post-phase deny emits.
+    violation: &'static str,
+    /// A response whose secret sits only in its second entry or message.
+    two_entries: &'static str,
+    /// A response whose only entry or message is not in an inspectable shape.
+    malformed_entry: &'static str,
+}
+
+/// The post-only prompt and resource routes the fail-closed tests run against.
+const ENTITY_CASES: [EntityCase; 2] = [
+    EntityCase {
+        entity: "prompt",
+        config: write_prompt_post_only_config,
+        method: "prompts/get",
+        name: "summarize",
+        request: PROMPT_REQUEST,
+        violation: "prompt_withheld",
+        two_entries: r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":{"type":"text","text":"hello"}},{"role":"user","content":{"type":"text","text":"SSN 123-45-6789"}}]}}"#,
+        malformed_entry: r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":"SSN 123-45-6789"}]}}"#,
+    },
+    EntityCase {
+        entity: "resource",
+        config: write_resource_post_only_config,
+        method: "resources/read",
+        name: "file:///data.csv",
+        request: RESOURCE_REQUEST,
+        violation: "resource_withheld",
+        two_entries: r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","text":"hello"},{"uri":"file:///data.csv","text":"SSN 123-45-6789"}]}}"#,
+        malformed_entry: r#"{"jsonrpc":"2.0","id":1,"result":{"contents":["SSN 123-45-6789"]}}"#,
+    },
+];
+
+/// Responses for `case` that cannot be inspected, each with the error it must raise.
+fn uninspectable_shapes(case: &EntityCase) -> [(&'static str, &'static str, &'static str); 5] {
+    let malformed = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"text":"SSN 123-45-6789"#;
+    [
+        (
+            "malformed JSON",
+            malformed,
+            "malformed JSON-RPC response cannot be inspected",
+        ),
+        (
+            "a tool-shaped result",
+            ROOMY_MCP_RESPONSE,
+            "response has no inspectable result",
+        ),
+        (
+            "a secret only in its second entry",
+            case.two_entries,
+            "response has no inspectable result",
+        ),
+        (
+            "a malformed entry",
+            case.malformed_entry,
+            "response has no inspectable result",
+        ),
+        (
+            "a result alongside a valid error",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"secret":"SSN 123-45-6789"},"error":{"code":-32000,"message":"oops"}}"#,
+            "response has no inspectable result",
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uninspectable_prompt_and_resource_responses_fail_closed() {
+    for case in ENTITY_CASES {
+        for (shape, response, expected) in uninspectable_shapes(&case) {
+            let (_dir, path) = (case.config)();
+            let error = post_only_exchange(path, case.method, case.name, case.request, response)
+                .await
+                .expect_err("an uninspectable response must not pass through");
+            assert!(
+                error.to_string().contains(expected),
+                "a {} response with {shape} must fail closed with `{expected}`; got {error}",
+                case.entity,
+            );
+        }
+    }
+}
+
+/// Write a `route` whose post hook runs [`ContentDropper`].
+///
+/// [`ContentDropper`]: ContentDropper
+fn write_content_dropper_config(route: &str) -> (TempDir, String) {
+    register_policy_plugin_factory("test/content-dropper", Arc::new(|| Box::new(ContentDropperFactory)));
+    let (dir, path) = write_entity_config_with_routes(&format!(
+        "routes:\n  - {route}\n    authorization:\n      post_invocation:\n        - \"run(content-dropper)\"\n"
+    ));
+    let original = std::fs::read_to_string(&path).expect("read entity policy");
+    let declaration = "  - name: content-dropper\n    kind: test/content-dropper\n    hooks:\n      - cmf.prompt_post_invoke\n      - cmf.resource_post_fetch\n    mode: sequential\n    on_error: fail\n";
+    std::fs::write(&path, original.replace("global:\n", &format!("{declaration}global:\n")))
+        .expect("write content dropper policy");
+    (dir, path)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_prompt_or_resource_result_is_denied_not_sent_as_original() {
+    for (route, method, name, request, response) in [
+        (
+            "prompt: summarize",
+            "prompts/get",
+            "summarize",
+            PROMPT_REQUEST,
+            ROOMY_PROMPT_RESPONSE,
+        ),
+        (
+            r#"resource: "file:///data.csv""#,
+            "resources/read",
+            "file:///data.csv",
+            RESOURCE_REQUEST,
+            ROOMY_RESOURCE_RESPONSE,
+        ),
+    ] {
+        let (_dir, path) = write_content_dropper_config(route);
+        let served = post_only_round_trip(path, method, name, request, response).await;
+        let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
+        assert_eq!(
+            parsed["error"]["data"]["violation"], "gateway.response_rewrite_unmappable",
+            "a {method} result the plugin removed must be denied, not sent as the original; got {served:?}",
+        );
+        assert!(
+            parsed.get("result").is_none(),
+            "the deny envelope must not retain the upstream result",
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompt_and_resource_errors_and_empty_results_still_reach_the_hook() {
+    let upstream_error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"upstream error, and long enough that a replacement deny envelope fits inside the committed content length without being trimmed"}}"#;
+    let empty_prompt = r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[]},"padding":"long enough that a replacement deny envelope fits inside the committed content length without being trimmed"}"#;
+    let empty_resource = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[]},"padding":"long enough that a replacement deny envelope fits inside the committed content length without being trimmed"}"#;
+    for case in ENTITY_CASES {
+        let empty = if case.entity == "prompt" {
+            empty_prompt
+        } else {
+            empty_resource
+        };
+        for (shape, response) in [("a JSON-RPC error", upstream_error), ("an empty result", empty)] {
+            let (_dir, path) = (case.config)();
+            let served = post_only_exchange(path, case.method, case.name, case.request, response)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("a {} response with {shape} must not fail closed: {error}", case.entity)
+                });
+            let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
+            assert_eq!(
+                parsed["error"]["data"]["violation"], case.violation,
+                "a {} response with {shape} must still run the route's post-phase rules; got {served:?}",
+                case.entity,
+            );
+        }
+    }
+}
+
+/// Responses with no data: an empty read and a prompt with no messages.
+const EMPTY_RESPONSES: [(&str, &str, &[u8], &str); 2] = [
+    (
+        "resources/read",
+        "file:///data.csv",
+        RESOURCE_REQUEST,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[]}}"#,
+    ),
+    (
+        "prompts/get",
+        "summarize",
+        PROMPT_REQUEST,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[]}}"#,
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_result_passes_a_typed_result_rule_unchanged() {
+    for (method, name, request, response) in EMPTY_RESPONSES {
+        let (_dir, path) = write_entity_config_with_routes(RESULT_REDACTION_ROUTES);
+        let served = post_only_round_trip(path, method, name, request, response).await;
+        assert_eq!(
+            served.as_ref(),
+            response.as_bytes(),
+            "an empty {method} result must pass a `str` result rule unchanged",
+        );
+    }
+}
+
+/// A `resources/read` whose only entry is binary, padded so a deny envelope fits.
+const BLOB_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","blob":"aGVsbG8=","mimeType":"application/octet-stream"}]},"padding":"long enough that a replacement deny envelope fits inside the committed content length"}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_entry_under_a_text_redaction_rule_fails_closed() {
+    let (_dir, path) = write_entity_config_with_routes(RESULT_REDACTION_ROUTES);
+    let served = post_only_round_trip(
+        path,
+        "resources/read",
+        "file:///data.csv",
+        RESOURCE_REQUEST,
+        BLOB_RESPONSE,
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::from_slice(&served).expect("served body is JSON");
+    assert!(
+        parsed.get("error").is_some() && parsed.get("result").is_none(),
+        "binary data cannot be inspected, so the read must be denied; got {parsed}",
+    );
+    assert!(
+        !String::from_utf8_lossy(&served).contains("aGVsbG8="),
+        "the binary data must not reach the client",
+    );
+}
+
+/// A `prompts/get` for a prompt no route names, with two messages.
+const UNROUTED_TWO_MESSAGE_PROMPT: (&[u8], &str) = (
+    br#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"other"}}"#,
+    r#"{"jsonrpc":"2.0","id":1,"result":{"messages":[{"role":"user","content":{"type":"text","text":"a"}},{"role":"user","content":{"type":"text","text":"b"}}]}}"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_closed_covers_every_prompt_once_a_prompt_rule_exists() {
+    let (request, response) = UNROUTED_TWO_MESSAGE_PROMPT;
+    let (_dir, path) = write_prompt_post_only_config();
+    let error = post_only_exchange(path, "prompts/get", "other", request, response)
+        .await
+        .expect_err("a prompt rule makes every uninspectable prompts/get fail closed");
+    assert!(
+        error.to_string().contains("more than one message"),
+        "the error must name why the response is uninspectable",
+    );
+
+    let (_dir, path) = write_resource_post_only_config();
+    let served = post_only_round_trip(path, "prompts/get", "other", request, response).await;
+    assert_eq!(
+        served.as_ref(),
+        response.as_bytes(),
+        "a policy with only resource rules must leave prompts/get responses alone",
+    );
+}
+
+#[test]
+fn reserialize_resource_refuses_text_for_a_blob_entry() {
+    use ppe::praxis_policy_core::cmf::{Message, Role};
+
+    use super::json_rpc::reserialize_json_rpc_response_body;
+
+    let original = bytes::Bytes::from_static(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"file:///data.csv","blob":"aGVsbG8="}]}}"#,
+    );
+    let message = Message::with_content(Role::Assistant, vec![resource_part("file:///data.csv", Some("text"))]);
+    assert!(
+        reserialize_json_rpc_response_body(parse_dom(&original), "resources/read", &message).is_none(),
+        "a blob entry has no text to receive vetted text",
+    );
+    let message = Message::with_content(Role::Assistant, vec![resource_part("file:///data.csv", Some(""))]);
+    let served = reserialize_json_rpc_response_body(parse_dom(&original), "resources/read", &message)
+        .expect("empty vetted text leaves a blob entry as sent");
+    assert!(
+        !String::from_utf8_lossy(&served).contains("\"text\""),
+        "a blob entry must not gain a `text` field",
     );
 }
 
@@ -9439,6 +10994,7 @@ fn an_http_route_beside_entity_routes_fails_filter_construction() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = PolicyFilter::new(cfg, None).err().expect("construction must fail");
     assert!(
@@ -9646,6 +11202,7 @@ fn minimal_cfg() -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     }
 }
 
@@ -9694,6 +11251,7 @@ fn policy_filter_new_rejects_non_reserved_context_header() {
         llm: super::config::LlmOptions::default(),
         context_headers,
         context_meta: ContextMetaConfig::default(),
+        secrets: SecretRefreshConfig::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("a non-reserved context_header must be rejected at construction"),

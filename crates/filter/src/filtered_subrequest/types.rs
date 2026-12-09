@@ -310,6 +310,12 @@ pub enum CalloutResponse {
 /// Marked `#[non_exhaustive]` so future classified outcomes can be added
 /// without breaking downstream `match` arms.
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Response carries CalloutResponse/SubResponse by value; boxing \
+              would churn every callout match for an 8-byte trailer pointer \
+              added in #1740"
+)]
 pub enum CalloutOutcome {
     /// The outbound chain produced a response — buffered or streaming.
     Response(CalloutResponse),
@@ -339,9 +345,11 @@ pub enum CalloutOutcome {
 /// the staged mode through
 /// [`subrequest_response_mode`](crate::HttpFilterContext::subrequest_response_mode),
 /// and the executor applies it again before dispatch, so they cannot change
-/// it. Staging [`SubRequestResponseMode::Streaming`] on a chain that buffers
-/// response bodies ([`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer))
-/// fails the callout before any chain filter runs.
+/// it. A chain that declares [`BodyMode::StreamBuffer`](crate::BodyMode::StreamBuffer)
+/// rejects staged streaming before its request filters run. A streaming chain
+/// can still select bounded buffering from the response headers. Its body hooks
+/// see individual chunks for early release and the complete entity at clean EOF
+/// if no hook released it earlier.
 ///
 /// ```
 /// use praxis_filter::{RequestExtensions, StagedResponseMode, SubRequestResponseMode};
@@ -473,7 +481,8 @@ impl StagedUpstreamFallback {
 /// [`with_endpoint`](Self::with_endpoint) pins the callout to one endpoint
 /// of the cluster, for state that lives only on the endpoint that created it
 /// (for example a backend session). Stage a [`DialedEndpoint`] to learn which
-/// endpoint a callout reached.
+/// endpoint a callout reached. Use [`DialedEndpoint::follow_up`] to reply to
+/// an open cluster stream under its admission slot.
 ///
 /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
 /// [`HttpFilterContext::cluster`]: crate::HttpFilterContext
@@ -486,6 +495,9 @@ pub struct StagedCluster {
 
     /// The endpoint the callout is pinned to, if any.
     pub(crate) endpoint: Option<Arc<str>>,
+
+    /// Shared admission for a follow-up to a streaming cluster callout.
+    pub(crate) admission: std::sync::Weak<praxis_core::retry::AdmissionLease>,
 }
 
 #[cfg(feature = "chain-binding")]
@@ -496,6 +508,7 @@ impl StagedCluster {
         Self {
             cluster: cluster.clone(),
             endpoint: None,
+            admission: std::sync::Weak::new(),
         }
     }
 
@@ -510,9 +523,11 @@ impl StagedCluster {
     /// `max_connections` admission, passive health, and the cluster's TLS,
     /// authority, and connection options still apply. Like a
     /// `load_balancer` session-affinity pin, the pick is not counted by
-    /// strategies that track in-flight load.
+    /// strategies that track in-flight load. Calling this method discards any
+    /// shared admission from [`DialedEndpoint::follow_up`], even for the same address.
     #[must_use]
     pub fn with_endpoint(mut self, endpoint: impl Into<Arc<str>>) -> Self {
+        self.admission = std::sync::Weak::new();
         self.endpoint = Some(endpoint.into());
         self
     }
@@ -549,23 +564,56 @@ impl StagedCluster {
 /// filters cannot read or replace it.
 #[cfg(feature = "chain-binding")]
 #[derive(Clone, Debug, Default)]
-pub struct DialedEndpoint(Arc<parking_lot::Mutex<Option<Arc<str>>>>);
+pub struct DialedEndpoint(Arc<parking_lot::Mutex<DialReport>>);
+
+/// Last dial attempt and the destination for a related streaming follow-up.
+#[cfg(feature = "chain-binding")]
+#[derive(Debug, Default)]
+struct DialReport {
+    /// Address attempted by the transport.
+    endpoint: Option<Arc<str>>,
+
+    /// Pin issued when the staged cluster returned an open stream.
+    follow_up: Option<StagedCluster>,
+}
 
 #[cfg(feature = "chain-binding")]
 impl DialedEndpoint {
     /// Forget any endpoint an earlier callout recorded.
     pub(crate) fn clear(&self) {
-        *self.0.lock() = None;
+        *self.0.lock() = DialReport::default();
     }
 
     /// The endpoint the last attempt dialed, if any.
     #[must_use]
     pub fn get(&self) -> Option<Arc<str>> {
-        self.0.lock().clone()
+        self.0.lock().endpoint.clone()
+    }
+
+    /// Stage a related callout at the endpoint of the reported cluster stream.
+    ///
+    /// Insert the returned destination into the follow-up's extensions. It
+    /// shares the stream's admission while the slot is held and claims a new
+    /// slot once released. Concurrent replies staged with this destination share
+    /// one slot. Keeping the destination alone does not hold a slot.
+    /// Returns `None` until a staged cluster callout opens a streaming response.
+    #[must_use]
+    pub fn follow_up(&self) -> Option<StagedCluster> {
+        self.0.lock().follow_up.clone()
+    }
+
+    /// Bind the last dialed endpoint to the open stream's cluster and admission.
+    pub(super) fn opened_stream(&self, pinned: &super::staged_cluster::PinnedCluster) {
+        let mut report = self.0.lock();
+        report.follow_up = report.endpoint.as_ref().map(|endpoint| StagedCluster {
+            cluster: pinned.cluster.clone(),
+            endpoint: Some(Arc::clone(endpoint)),
+            admission: Arc::downgrade(pinned.lease.admission()),
+        });
     }
 
     /// Record `endpoint` as dialed.
     pub(crate) fn set(&self, endpoint: Arc<str>) {
-        *self.0.lock() = Some(endpoint);
+        self.0.lock().endpoint = Some(endpoint);
     }
 }

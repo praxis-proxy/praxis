@@ -279,6 +279,7 @@ pub(crate) fn resolve_pipelines_with_composition(
             &config.insecure_options,
             &config.clusters,
         )?;
+        praxis_protocol::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline)?;
         let listener_session_stores = Arc::new(session_stores.candidate());
         pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
         configure_pipeline(

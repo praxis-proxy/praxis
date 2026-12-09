@@ -167,7 +167,17 @@ impl<'a> WebSocketSession<'a> {
         self.flush_output().await
     }
 
-    /// Send a server-initiated Close when the wire remains writable.
+    /// Whether a wire failure prevents further I/O.
+    pub(super) const fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    /// Release the peer before waiting for application cleanup.
+    pub(super) async fn shutdown(&mut self) {
+        self.transport.shutdown().await;
+    }
+
+    /// Send Close and read the reply. The caller bounds the entire closing phase.
     pub(super) async fn close(
         &mut self,
         code: tungstenite::protocol::frame::coding::CloseCode,
@@ -181,7 +191,7 @@ impl<'a> WebSocketSession<'a> {
             reason: "".into(),
         }))?;
         self.flush_output().await?;
-        self.terminal = true;
+        while self.receive().await?.is_some() {}
         Ok(())
     }
 

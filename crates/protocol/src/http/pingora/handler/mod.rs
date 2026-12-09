@@ -212,6 +212,12 @@ pub struct HttpHandlerOptions {
     /// addresses (`insecure_options.allow_private_upstreams`). Off by
     /// default; unused without the `forward-proxy` feature.
     pub allow_private_upstreams: bool,
+
+    /// Whether a forward-proxy destination rule may list a loopback,
+    /// link-local, or cloud-metadata address
+    /// (`insecure_options.allow_private_endpoints`). Off by default, so such
+    /// a rule fails the listener; unused without the `forward-proxy` feature.
+    pub allow_private_endpoints: bool,
 }
 
 impl HttpHandlerOptions {
@@ -219,6 +225,13 @@ impl HttpHandlerOptions {
     #[must_use]
     pub fn with_allow_private_upstreams(mut self, allow: bool) -> Self {
         self.allow_private_upstreams = allow;
+        self
+    }
+
+    /// Set [`allow_private_endpoints`](Self::allow_private_endpoints).
+    #[must_use]
+    pub fn with_allow_private_endpoints(mut self, allow: bool) -> Self {
+        self.allow_private_endpoints = allow;
         self
     }
 }
@@ -231,9 +244,14 @@ impl HttpHandlerOptions {
 ///
 /// # Errors
 ///
-/// Returns [`ProxyError`] if the listener fails to bind, or if its
-/// `forward_proxy` destination rules cannot be built.
+/// Returns [`ProxyError`] if the listener fails to bind, or if its enabled
+/// `forward_proxy` block fails [`ForwardProxyConfig::validate`] or lists a
+/// sensitive address without
+/// [`allow_private_endpoints`](HttpHandlerOptions::allow_private_endpoints)
+/// (see [`ForwardProxyConfig::validate_listed_addresses`]).
 ///
+/// [`ForwardProxyConfig::validate`]: praxis_core::config::ForwardProxyConfig::validate
+/// [`ForwardProxyConfig::validate_listed_addresses`]: praxis_core::config::ForwardProxyConfig::validate_listed_addresses
 /// [`ProxyError`]: praxis_core::ProxyError
 #[cfg(feature = "pingora")]
 #[expect(
@@ -266,6 +284,7 @@ pub(super) fn load_http_handler_with_overload(
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<(), praxis_core::ProxyError> {
+    crate::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline.load())?;
     let downstream_read_timeout = listener.downstream_read_timeout_ms.map(Duration::from_millis);
     let downstream_keepalive_timeout_secs = listener
         .downstream_keepalive_timeout_ms
@@ -282,7 +301,7 @@ pub(super) fn load_http_handler_with_overload(
         .forward_proxy
         .as_ref()
         .filter(|config| config.enabled)
-        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options.allow_private_upstreams))
+        .map(|config| connect::ForwardProxyRuntime::try_from_config(config, options))
         .transpose()?;
     // Without the feature `listener.forward_proxy` is always `None` (the key
     // does not parse), so CONNECT stays gated off and the options go unused.
@@ -306,8 +325,7 @@ pub(super) fn load_http_handler_with_overload(
         lifecycle,
     );
     handler.overload = Arc::clone(&overload);
-    wire_service(server, listener, handler, cert_watcher_shutdowns, overload)?;
-    Ok(())
+    wire_service(server, listener, handler, cert_watcher_shutdowns, overload)
 }
 
 /// Create a Pingora HTTP proxy service, bind the listener, and add it to the server.
@@ -1198,6 +1216,7 @@ mod tests {
             }),
             extensions,
             attempted_endpoints: Vec::new(),
+            endpoint_lease: None,
             filter_metadata,
             filter_state,
             executed_branch_filters: vec![false, true, true],

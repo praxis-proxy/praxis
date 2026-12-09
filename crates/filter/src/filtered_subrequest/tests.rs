@@ -9,6 +9,177 @@
 
 use http::HeaderMap;
 
+mod runtime_buffer;
+
+/// Counts request-mode evaluation while remaining a non-buffering body reader.
+struct RequestModeProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for RequestModeProbe {
+    fn name(&self) -> &'static str {
+        "request_mode_probe"
+    }
+
+    async fn on_request(
+        &self,
+        _: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn request_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Required)
+    }
+
+    fn request_body_mode(&self) -> crate::BodyMode {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::BodyMode::Stream
+    }
+}
+
+#[test]
+fn continuation_reuses_selected_request_body_mode_across_response_chunks() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = crate::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "scoped_callout_buffer",
+            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(ScopedCalloutBuffer)))),
+        )
+        .unwrap();
+    let probe_calls = Arc::clone(&calls);
+    registry
+        .register(
+            "request_mode_probe",
+            crate::FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(RequestModeProbe(Arc::clone(&probe_calls))))
+            })),
+        )
+        .unwrap();
+    let mut entries = serde_yaml::from_str::<Vec<crate::FilterEntry>>(
+        "- filter: scoped_callout_buffer\n  conditions:\n    - when:\n        path: /inspect\n- filter: request_mode_probe"
+    ).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::test_utils::make_request(http::Method::POST, "/other");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let response = crate::Response {
+        status: http::StatusCode::OK,
+        headers: HeaderMap::new(),
+    };
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        pipeline,
+        crate::test_utils::make_request(http::Method::POST, "/other"),
+        response,
+        &mut ctx,
+        false,
+        std::time::Instant::now(),
+    );
+    let selected_calls = calls.load(Ordering::SeqCst);
+    assert!(
+        selected_calls > 1,
+        "capture must select the request-specific mode after pipeline construction"
+    );
+    for _ in 0..4 {
+        continuation.with_response_context(|_, retained, _| {
+            assert_eq!(retained.request_body_mode, crate::BodyMode::Stream);
+            assert_eq!(retained.request.uri.path(), "/other");
+        });
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        selected_calls,
+        "streaming contexts must not re-plan request buffering"
+    );
+}
+
+/// A pre-read rejection limited to one outbound endpoint.
+struct ScopedCalloutBuffer;
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for ScopedCalloutBuffer {
+    fn name(&self) -> &'static str {
+        "scoped_callout_buffer"
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        if ctx.request.uri.path() != "/inspect" {
+            assert_eq!(ctx.request_body_mode, crate::BodyMode::Stream);
+        }
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn request_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Required)
+    }
+
+    fn request_body_mode(&self) -> crate::BodyMode {
+        crate::BodyMode::StreamBuffer { max_bytes: Some(128) }
+    }
+
+    fn needs_request_context(&self) -> bool {
+        true
+    }
+
+    async fn on_request_body(
+        &self,
+        _: &mut crate::HttpFilterContext<'_>,
+        _: &mut Option<bytes::Bytes>,
+        _: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Reject(crate::Rejection::status(403)))
+    }
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the filtered subrequest lifecycle")]
+async fn request_body_participation_scopes_callout_buffering_and_hooks() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    let mut registry = crate::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "scoped_callout_buffer",
+            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(ScopedCalloutBuffer)))),
+        )
+        .unwrap();
+    let mut entries = serde_yaml::from_str::<Vec<crate::FilterEntry>>(
+        "- filter: scoped_callout_buffer\n  conditions:\n    - when:\n        path: /inspect\n- filter: static_response\n  status: 201",
+    )
+    .unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let client = praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(1, None));
+    let runtime = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, runtime, 0, 1_048_576, Duration::from_secs(5));
+    for (uri, body, status) in [("/other", vec![b'a'; 129], 201), ("/inspect", vec![b'a'; 3], 403)] {
+        let request = crate::SubRequest {
+            method: http::Method::POST,
+            uri: uri.parse().unwrap(),
+            headers: HeaderMap::new(),
+            body: body.into(),
+        };
+        let result = executor
+            .run(
+                &pipeline,
+                &request,
+                crate::RequestExtensions::default(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, crate::CalloutResponse::Buffered(response) if response.status == status));
+    }
+}
+
 /// Collect completion statuses and prove the live invocation state reaches the hook.
 struct CalloutCompletionObserver(std::sync::Arc<std::sync::Mutex<Vec<u16>>>);
 
@@ -2326,6 +2497,7 @@ fn into_parent_extensions_restores_parent_upstream_scope() {
 
     let continuation = super::continuation::FilteredSubrequestContinuation {
         pipeline,
+        request_body_mode: crate::BodyMode::Stream,
         request_snapshot,
         response_snapshot,
         extensions,
@@ -2391,6 +2563,7 @@ fn into_completion_restores_parent_upstream_scope() {
 
     let continuation = super::continuation::FilteredSubrequestContinuation {
         pipeline,
+        request_body_mode: crate::BodyMode::Stream,
         request_snapshot,
         response_snapshot,
         extensions,

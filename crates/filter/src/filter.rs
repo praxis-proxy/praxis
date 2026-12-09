@@ -99,6 +99,16 @@ pub trait HttpFilter: Send + Sync {
         false
     }
 
+    /// Reserve GET on one exact URI path for this top-level claimant, including
+    /// requests with missing upgrade headers. Query parameters do not affect matching.
+    /// Return a stable path from this filter's configuration. When request filters
+    /// continue to upgrade dispatch, a skipped claimant
+    /// or a `Pass` on its path causes a local refusal, as does a rewritten target.
+    #[cfg(feature = "managed-websocket")]
+    fn managed_websocket_path(&self) -> Option<&str> {
+        None
+    }
+
     /// Decide whether to claim a validated handshake after request authorization.
     /// The protocol layer calls this hook only for filters declaring the capability.
     #[cfg(feature = "managed-websocket")]
@@ -691,11 +701,22 @@ pub trait HttpFilter: Send + Sync {
     /// Return [`FilterAction::Reject`] to abort with an error
     /// response.
     ///
+    /// A response delivered to completion gets exactly one call with
+    /// `end_of_stream = true`, including one whose upstream sent no
+    /// body (`body` is `None`). Responses that cannot carry a body
+    /// (1xx, 204, 304, and responses to `HEAD`) get no call, and
+    /// neither does a filter that returned
+    /// [`FilterAction::BodyDone`] on an earlier chunk. When
+    /// the upstream ends the response at its head, the client may
+    /// already have the end of the stream, so bytes added in that
+    /// call are not guaranteed to be sent.
+    ///
     /// # Errors
     ///
     /// Returns [`FilterError`] if body processing fails. The
     /// pipeline converts errors into 502 responses.
     ///
+    /// [`FilterAction::BodyDone`]: crate::FilterAction::BodyDone
     /// [`FilterAction::Reject`]: crate::FilterAction::Reject
     fn on_response_body(
         &self,
