@@ -326,22 +326,22 @@ impl PingoraTcpProxy {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let idle = IdleTracker::new();
+        let idle = self.idle_timeout.map(|_| IdleTracker::new());
         let mut counted = CountingStream {
             inner: session,
             counters: state.counters,
-            idle: &idle,
+            idle: idle.as_ref(),
         };
         let mut tracked_upstream = ActivityStream {
             inner: upstream,
-            idle: &idle,
+            idle: idle.as_ref(),
         };
         let copy_fut = forward_with_limits(
             tokio::io::copy_bidirectional(&mut counted, &mut tracked_upstream),
             shutdown_rx,
             self.session_timeout,
             self.idle_timeout,
-            &idle,
+            idle.as_ref(),
             state.upstream_addr,
         );
         let reason = if let Some(deadline) = state.deadline {
@@ -1002,7 +1002,7 @@ async fn forward_with_limits<F: Future<Output = io::Result<(u64, u64)>>>(
     shutdown_rx: &mut watch::Receiver<bool>,
     session_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
-    idle: &IdleTracker,
+    idle: Option<&IdleTracker>,
     upstream_addr: &str,
 ) -> TcpCloseReason {
     tokio::select! {
@@ -1048,9 +1048,10 @@ async fn sleep_for(timeout: Option<Duration>) {
 /// Return once no byte has moved in either direction for `timeout`.
 ///
 /// Recomputes the remaining time after each sleep, so activity resets the
-/// deadline without needing a timer per read or write.
-async fn wait_for_idle(idle: &IdleTracker, timeout: Option<Duration>) {
-    let Some(timeout) = timeout else {
+/// deadline without needing a timer per read or write. Stays pending forever
+/// when idle detection is off for the listener.
+async fn wait_for_idle(idle: Option<&IdleTracker>, timeout: Option<Duration>) {
+    let (Some(timeout), Some(idle)) = (timeout, idle) else {
         return std::future::pending::<()>().await;
     };
     loop {
@@ -1065,20 +1066,6 @@ async fn wait_for_idle(idle: &IdleTracker, timeout: Option<Duration>) {
 /// Remaining time in a close attempt, or zero once the deadline passed.
 fn close_budget(deadline: tokio::time::Instant) -> Duration {
     deadline.saturating_duration_since(tokio::time::Instant::now())
-}
-
-/// Shut down and drain one stream, best effort, within `deadline`.
-///
-/// Shutting down the write half sends FIN. Draining the read half afterwards
-/// discards buffered input so dropping a socket with unread data does not turn
-/// the close into a reset. Both steps are bounded by `deadline`.
-async fn close_quietly<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    upstream_addr: &str,
-    deadline: tokio::time::Instant,
-) {
-    shutdown_quietly(stream, upstream_addr, deadline).await;
-    drain_quietly(stream, upstream_addr, deadline).await;
 }
 
 /// Close both directions concurrently under the same deadline.
@@ -1174,15 +1161,15 @@ impl ByteCounters {
 
 /// Monotonic last-activity clock shared by both forwarding directions.
 ///
-/// Stored as milliseconds since construction so the read and write hot paths
-/// only need one relaxed atomic store. Millisecond resolution is well below
-/// any configurable idle timeout.
+/// Stored as nanoseconds since construction so the read and write hot paths
+/// only need one relaxed atomic store, while the idle comparison keeps
+/// sub-millisecond resolution.
 struct IdleTracker {
-    /// Reference point for the stored millisecond offset.
+    /// Reference point for the stored nanosecond offset.
     started: tokio::time::Instant,
 
-    /// Milliseconds since `started` at the last successful read or write.
-    last_activity_ms: AtomicU64,
+    /// Nanoseconds since `started` at the last successful read or write.
+    last_activity_ns: AtomicU64,
 }
 
 impl IdleTracker {
@@ -1190,35 +1177,33 @@ impl IdleTracker {
     fn new() -> Self {
         Self {
             started: tokio::time::Instant::now(),
-            last_activity_ms: AtomicU64::new(0),
+            last_activity_ns: AtomicU64::new(0),
         }
     }
 
     /// Record activity in either direction.
     fn touch(&self) {
-        self.last_activity_ms
-            .store(elapsed_millis(self.started), Ordering::Relaxed);
+        self.last_activity_ns
+            .store(elapsed_nanos(self.started), Ordering::Relaxed);
     }
 
     /// Time since the last recorded activity.
     fn idle_for(&self) -> Duration {
-        Duration::from_millis(
-            elapsed_millis(self.started).saturating_sub(self.last_activity_ms.load(Ordering::Relaxed)),
-        )
+        Duration::from_nanos(elapsed_nanos(self.started).saturating_sub(self.last_activity_ns.load(Ordering::Relaxed)))
     }
 }
 
-/// Milliseconds elapsed since `started`, saturating instead of truncating.
-fn elapsed_millis(started: tokio::time::Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+/// Nanoseconds elapsed since `started`, saturating instead of truncating.
+fn elapsed_nanos(started: tokio::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Downstream stream wrapper that tallies bytes as they pass through.
 ///
 /// Wrapping only the client side is sufficient: bytes read from the client
 /// are the client-to-upstream direction and bytes written to the client are
-/// the upstream-to-client direction. Both directions still record activity
-/// on the shared [`IdleTracker`].
+/// the upstream-to-client direction. Both directions record activity on the
+/// shared [`IdleTracker`] when the listener has an idle timeout.
 struct CountingStream<'a, S> {
     /// The wrapped downstream session.
     inner: &'a mut S,
@@ -1226,8 +1211,8 @@ struct CountingStream<'a, S> {
     /// Shared totals updated on every successful poll.
     counters: &'a ByteCounters,
 
-    /// Activity clock shared with the upstream wrapper.
-    idle: &'a IdleTracker,
+    /// Activity clock shared with the upstream wrapper, if idle detection is on.
+    idle: Option<&'a IdleTracker>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<'_, S> {
@@ -1237,8 +1222,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<'_, S> {
         if poll.is_ready() {
             let read = buf.filled().len().saturating_sub(before);
             self.counters.received.fetch_add(read as u64, Ordering::Relaxed);
-            if read > 0 {
-                self.idle.touch();
+            if read > 0
+                && let Some(idle) = self.idle
+            {
+                idle.touch();
             }
         }
         poll
@@ -1250,8 +1237,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<'_, S> {
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(written)) = &poll {
             self.counters.sent.fetch_add(*written as u64, Ordering::Relaxed);
-            if *written > 0 {
-                self.idle.touch();
+            if *written > 0
+                && let Some(idle) = self.idle
+            {
+                idle.touch();
             }
         }
         poll
@@ -1274,16 +1263,19 @@ struct ActivityStream<'a, S> {
     /// The wrapped upstream stream.
     inner: &'a mut S,
 
-    /// Activity clock shared with the downstream wrapper.
-    idle: &'a IdleTracker,
+    /// Activity clock shared with the downstream wrapper, if idle detection is on.
+    idle: Option<&'a IdleTracker>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<'_, S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
-        if poll.is_ready() && buf.filled().len() > before {
-            self.idle.touch();
+        if poll.is_ready()
+            && buf.filled().len() > before
+            && let Some(idle) = self.idle
+        {
+            idle.touch();
         }
         poll
     }
@@ -1294,8 +1286,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<'_, S> {
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(written)) = &poll
             && *written > 0
+            && let Some(idle) = self.idle
         {
-            self.idle.touch();
+            idle.touch();
         }
         poll
     }
@@ -1557,7 +1550,7 @@ mod tests {
             &mut rx,
             None,
             None,
-            &idle,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
@@ -1573,7 +1566,7 @@ mod tests {
             &mut rx,
             None,
             None,
-            &idle,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
@@ -1594,7 +1587,7 @@ mod tests {
             &mut rx,
             None,
             None,
-            &idle,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
@@ -1614,7 +1607,7 @@ mod tests {
             &mut rx,
             Some(Duration::from_millis(5)),
             None,
-            &idle,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
@@ -1634,7 +1627,7 @@ mod tests {
             &mut rx,
             None,
             Some(Duration::from_millis(5)),
-            &idle,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
@@ -1661,7 +1654,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn wait_for_idle_fires_after_the_configured_window() {
         let idle = IdleTracker::new();
-        let wait = wait_for_idle(&idle, Some(Duration::from_secs(5)));
+        let wait = wait_for_idle(Some(&idle), Some(Duration::from_secs(5)));
         tokio::pin!(wait);
         tokio::time::advance(Duration::from_secs(4)).await;
         assert!(
@@ -1677,7 +1670,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn activity_extends_the_idle_deadline() {
         let idle = IdleTracker::new();
-        let wait = wait_for_idle(&idle, Some(Duration::from_secs(10)));
+        let wait = wait_for_idle(Some(&idle), Some(Duration::from_secs(10)));
         tokio::pin!(wait);
 
         // Poll once so the waiter arms its sleep for the first window.
@@ -1708,10 +1701,23 @@ mod tests {
     async fn wait_for_idle_without_a_timeout_stays_pending() {
         let idle = IdleTracker::new();
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), wait_for_idle(&idle, None))
+            tokio::time::timeout(Duration::from_millis(1), wait_for_idle(Some(&idle), None))
                 .await
                 .is_err(),
             "an unset idle timeout must never close the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_idle_without_a_tracker_stays_pending() {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                wait_for_idle(None, Some(Duration::from_millis(1)))
+            )
+            .await
+            .is_err(),
+            "a listener without idle detection must never close the session"
         );
     }
 
@@ -1820,19 +1826,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_quietly_drains_buffered_input() {
+    async fn close_both_quietly_drains_buffered_input() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let (mut stream, mut peer) = tokio::io::duplex(64);
-        peer.write_all(b"pending").await.expect("peer write");
-        peer.shutdown().await.expect("peer shutdown");
+        let (mut client, mut client_peer) = tokio::io::duplex(64);
+        let (mut upstream, mut upstream_peer) = tokio::io::duplex(64);
+        client_peer.write_all(b"pending").await.expect("client peer write");
+        client_peer.shutdown().await.expect("client peer shutdown");
+        upstream_peer.write_all(b"pending").await.expect("upstream peer write");
+        upstream_peer.shutdown().await.expect("upstream peer shutdown");
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
-        close_quietly(&mut stream, "10.0.0.1:5432", deadline).await;
+        close_both_quietly(&mut client, &mut upstream, "10.0.0.1:5432", deadline).await;
         let mut byte = [0_u8; 1];
         assert_eq!(
-            stream.read(&mut byte).await.expect("stream read"),
+            client.read(&mut byte).await.expect("client read"),
             0,
-            "buffered input is drained before the stream is dropped"
+            "client buffered input is drained before the stream is dropped"
+        );
+        assert_eq!(
+            upstream.read(&mut byte).await.expect("upstream read"),
+            0,
+            "upstream buffered input is drained before the stream is dropped"
         );
     }
 
@@ -1847,7 +1861,7 @@ mod tests {
         peer.write_all(b"upstream").await.expect("peer write");
         let mut stream = ActivityStream {
             inner: &mut proxy_side,
-            idle: &idle,
+            idle: Some(&idle),
         };
         let mut buf = [0_u8; 8];
         stream.read_exact(&mut buf).await.expect("stream read");
@@ -1877,7 +1891,7 @@ mod tests {
         let mut counted = CountingStream {
             inner: &mut client,
             counters: &counters,
-            idle: &idle,
+            idle: Some(&idle),
         };
 
         peer.write_all(b"12345").await.expect("peer write");
@@ -1903,7 +1917,7 @@ mod tests {
         let mut counted = CountingStream {
             inner: &mut client,
             counters: &counters,
-            idle: &idle,
+            idle: Some(&idle),
         };
 
         peer.write_all(b"partial").await.expect("peer write");
