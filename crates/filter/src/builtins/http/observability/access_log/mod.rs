@@ -911,13 +911,12 @@ struct SyslogTarget {
 #[cfg(feature = "access-log-syslog")]
 fn syslog_sink(facility: SyslogFacility, destination: SyslogDestination) -> Result<Arc<DirectSink>, FilterError> {
     let dest: Arc<str> = Arc::from(syslog_dest(&destination));
-    let context = match destination {
-        SyslogDestination::Unix { .. } => SyslogContext::empty(),
-        SyslogDestination::Udp { .. } | SyslogDestination::Tcp { .. } => SyslogContext::from_system(),
+    let mut context = SyslogContext::from_system()
+        .with_facility(facility.to_facility())
+        .with_app_name("praxis");
+    if matches!(destination, SyslogDestination::Unix { .. }) {
+        context = context.without_hostname();
     }
-    .with_facility(facility.to_facility())
-    .with_app_name("praxis")
-    .with_proc_id(std::process::id().to_string());
     let target = SyslogTarget {
         destination,
         context,
