@@ -3380,6 +3380,11 @@ impl HttpFilter for PolicyFilter {
             return Ok(action);
         }
 
+        // A streamed body arrives in chunks, so remember whether any carried bytes.
+        if body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+            state_mut(ctx).request_body_seen = true;
+        }
+
         // Entity CMF dispatch waits for the full body so the protocol
         // classifier has finished writing route metadata.
         if !end_of_stream {
@@ -3442,7 +3447,7 @@ impl HttpFilter for PolicyFilter {
             // Report missing classification before a missing inference model.
             if self.mcp_routes && (!self.llm_routes || carries_envelope) && self.cfg.require_protocol_metadata {
                 // No body bytes means nothing a classifier could have read.
-                if body.as_ref().is_none_or(Bytes::is_empty) {
+                if !state(ctx).is_some_and(|request| request.request_body_seen) {
                     tracing::trace!(target: "policy.filter", "request carries no body; no entity dispatch");
                     return Box::pin(self.admit_http_fallback(ctx)).await;
                 }

@@ -441,6 +441,24 @@ async fn a_body_without_classification_on_a_tool_policy_is_still_rejected() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_body_ending_in_an_empty_chunk_is_not_bodyless() {
+    let (_dir, path, _count) = policy("test/bodyless-tool-streamed", TOOL_ALICE_ONLY);
+    let filter = filter(path);
+    for last in [None, Some(Bytes::new())] {
+        let req = request(Method::POST, "/mcp", "alice");
+        let mut ctx = context(&req);
+        let mut chunk = Some(Bytes::from_static(b"{\"jsonrpc\":\"2.0\"}"));
+        let first = filter.on_request_body(&mut ctx, &mut chunk, false).await.unwrap();
+        assert!(matches!(first, FilterAction::Continue), "{last:?}: {first:?}");
+        let action = body_phase_with(&filter, &mut ctx, last.clone()).await;
+        assert!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
+            "{last:?}: the earlier chunk carried bytes, got {action:?}"
+        );
+    }
+}
+
 #[expect(clippy::too_many_lines, reason = "one fixture and its cases")]
 #[test]
 fn identity_only_fallbacks_beside_http_rules_warn_at_startup() {
