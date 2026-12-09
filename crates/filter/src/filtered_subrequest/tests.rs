@@ -9,6 +9,8 @@
 
 use http::HeaderMap;
 
+mod runtime_buffer;
+
 /// Counts request-mode evaluation while remaining a non-buffering body reader.
 struct RequestModeProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 

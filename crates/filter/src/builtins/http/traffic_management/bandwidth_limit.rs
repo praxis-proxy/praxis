@@ -300,6 +300,16 @@ impl BandwidthLimitFilter {
         }
     }
 
+    /// Discard a withheld response before its body hooks can charge a recovery body.
+    pub(crate) fn discard_buffered_download(extensions: &mut RequestExtensions) {
+        crate::cancel_download_pace(extensions);
+        if let Some(attachments) = extensions.get_mut::<BandwidthAttachments>() {
+            for item in attachments.items.iter_mut().filter(|item| item.active) {
+                item.paced_download = 0;
+            }
+        }
+    }
+
     /// Restore known counters, or start fresh counters when entering a nested body.
     fn reset_body_counters(extensions: &mut RequestExtensions, counters: &[(u64, u64, u64)]) {
         if let Some(attachments) = extensions.get_mut::<BandwidthAttachments>() {

@@ -239,6 +239,8 @@ pub(crate) struct FilteredStreamingBody {
     upstream: Option<Box<SubResponseBody>>,
     /// Owned state for running the sub-request's response-body filters.
     continuation: FilteredSubrequestContinuation,
+    /// Raw body held when the response-header hooks requested bounded buffering.
+    buffer: Option<crate::BodyBuffer>,
     /// Whether the stream has finished (EOF or error).
     finished: bool,
     /// Completion-hook body output held until the caller selects a transition.
@@ -260,8 +262,15 @@ impl FilteredStreamingBody {
     pub(crate) fn new(mut upstream: Box<SubResponseBody>, continuation: FilteredSubrequestContinuation) -> Self {
         // Attach the deadline before the caller can cancel or drop an unread body.
         upstream.cap_stream_deadline(std_instant_to_tokio(continuation.step_deadline));
+        let buffer = match continuation.response_body_mode {
+            crate::BodyMode::StreamBuffer { max_bytes } => Some(crate::BodyBuffer::new(
+                max_bytes.unwrap_or_else(|| continuation.pipeline.response_buffer_limit()),
+            )),
+            _ => None,
+        };
         Self {
             upstream: Some(upstream),
+            buffer,
             continuation,
             finished: false,
             deferred_completion_output: None,
@@ -288,8 +297,8 @@ impl FilteredStreamingBody {
         std::mem::swap(&mut self.continuation.extensions, extensions);
     }
 
-    /// Run the sub-request's response-body filters on a single chunk.
-    fn run_step_body_filters(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> Result<(), FilterError> {
+    /// Run body hooks and report an explicit request to release buffered input.
+    fn run_step_body_filters(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> Result<bool, FilterError> {
         let (result, remaining_read_timeout, stream_deadline) =
             self.continuation.with_response_context(|pipeline, ctx, response| {
                 let result =
@@ -297,28 +306,41 @@ impl FilteredStreamingBody {
                 (result, leftover_stream_read_timeout(ctx), leftover_stream_deadline(ctx))
             });
 
-        if let crate::actions::FilterAction::Reject(_) = result? {
+        let action = result?;
+        if let crate::actions::FilterAction::Reject(_) = action {
             return Err("filtered_subrequest: step body filter rejected during stream"
                 .to_owned()
                 .into());
         }
         apply_leftover_read_timeout(&mut self.upstream, remaining_read_timeout);
         apply_leftover_stream_deadline(&mut self.upstream, stream_deadline);
-        Ok(())
+        Ok(matches!(action, crate::FilterAction::Release))
     }
 
     /// Run the sub-request's completion lifecycle exactly once.
     ///
-    /// Called after upstream EOF. Runs body filters with
-    /// `end_of_stream: true` to let them emit any buffered
-    /// completion chunk (e.g. a closing SSE comment or JSON
-    /// array bracket).
-    fn complete_step(&mut self) -> Result<Option<Bytes>, FilterError> {
+    /// On clean EOF the hooks receive the retained entity. On suppression or
+    /// failure they receive the termination marker and no partial entity.
+    fn complete_step(&mut self, clean_eof: bool) -> Result<Option<Bytes>, FilterError> {
         if self.continuation.completed {
             return Ok(None);
         }
         self.continuation.completed = true;
-        let mut body: Option<Bytes> = None;
+        let mut body = self.buffer.take().and_then(|buffer| {
+            if clean_eof {
+                // The pipeline counts the frozen entity at EOF after observing its individual chunks.
+                self.continuation.response_body_bytes = 0;
+                (buffer.total_bytes() != 0).then(|| buffer.freeze())
+            } else {
+                // Only an explicit recovery may emit and charge a new completion body.
+                #[cfg(feature = "bandwidth")]
+                crate::BandwidthLimitFilter::discard_buffered_download(&mut self.continuation.extensions);
+                if let Some(pending) = self.continuation.extensions.get_mut::<PendingStreamChunks>() {
+                    drop(pending.drain_chunks());
+                }
+                None
+            }
+        });
         self.run_step_body_filters(&mut body, true)?;
         Ok(body)
     }
@@ -326,7 +348,14 @@ impl FilteredStreamingBody {
     /// Handle a chunk received from the upstream.
     fn filter_upstream_chunk(&mut self, chunk: Bytes) -> Result<Option<Bytes>, FilterError> {
         let mut body = Some(chunk);
-        self.run_step_body_filters(&mut body, false)?;
+        let release = self.run_step_body_filters(&mut body, false)?;
+        if self.buffer.is_some() {
+            if release {
+                self.continuation.response_body_mode = crate::BodyMode::Stream;
+                return Ok(self.buffer.take().map(crate::BodyBuffer::freeze));
+            }
+            return Ok(None);
+        }
         Ok(body)
     }
 
@@ -421,6 +450,11 @@ impl FilteredStreamingBody {
             self.deferred_completion_output = self.release_completion(body)?;
             return Ok(None);
         }
+        if self.buffer.is_some() {
+            // The download plan accumulates charges per schedule. Leave it unspent until
+            // the consumer can pull the released prefix or selected completion output.
+            return Ok(None);
+        }
         self.enqueue_filtered(body);
         Box::pin(self.release_pending()).await
     }
@@ -435,7 +469,7 @@ impl FilteredStreamingBody {
             .extensions
             .insert(StreamTermination::new(StreamTerminationCause::Filter));
         crate::cancel_download_pace(&mut self.continuation.extensions);
-        let completion = self.complete_step().map_err(|completion_error| -> FilterError {
+        let completion = self.complete_step(false).map_err(|completion_error| -> FilterError {
             format!(
                 "filtered_subrequest: response filter failed ({error}); completion also failed ({completion_error})"
             )
@@ -454,7 +488,7 @@ impl FilteredStreamingBody {
         }
         self.finished = true;
         let completion = self
-            .complete_step()
+            .complete_step(true)
             .inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))?;
         self.deferred_completion_output = self.release_completion(completion)?;
         Ok(None)
@@ -481,7 +515,7 @@ impl FilteredStreamingBody {
             .extensions
             .insert(StreamTermination::new(termination_cause(&e)));
         let completion = self
-            .complete_step()
+            .complete_step(false)
             .inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))?;
         self.finished = true;
         self.deferred_completion_output = self.paced_completion(completion)?;
@@ -532,10 +566,28 @@ impl FilteredStreamingBody {
             .filter(|bytes| !bytes.is_empty())
     }
 
+    /// Retain the raw chunk while leaving it available to hooks that can release the prefix.
+    fn retain_upstream_chunk(
+        &mut self,
+        chunk: Option<Bytes>,
+    ) -> Result<Option<Bytes>, praxis_core::subrequest::SubRequestError> {
+        if let (Some(buffer), Some(bytes)) = (self.buffer.as_mut(), chunk.as_ref()) {
+            buffer.push(bytes.clone()).map_err(|overflow| {
+                praxis_core::subrequest::SubRequestError::ResponseTooLarge {
+                    actual: overflow.attempted,
+                    limit: overflow.limit,
+                }
+            })?;
+        }
+        Ok(chunk)
+    }
+
     /// Pull until a body filter produces output or the upstream finishes.
     async fn pull_filtered(&mut self) -> Result<Option<Bytes>, FilterError> {
         loop {
-            let next = Box::pin(self.read_upstream_chunk()).await?;
+            let next = Box::pin(self.read_upstream_chunk())
+                .await?
+                .and_then(|chunk| self.retain_upstream_chunk(chunk));
 
             let body = match next {
                 Ok(Some(chunk)) => match self.filter_upstream_chunk(chunk) {
@@ -578,7 +630,7 @@ impl StreamingResponseBody for FilteredStreamingBody {
                 (*upstream_body).cancel().await;
             }
             self.continuation.extensions.insert(StreamBodySuppressed);
-            let completion = self.complete_step();
+            let completion = self.complete_step(false);
             crate::cancel_download_pace(&mut self.continuation.extensions);
             let _ = self.continuation.extensions.remove::<StreamBodySuppressed>();
             completion?;
@@ -588,6 +640,7 @@ impl StreamingResponseBody for FilteredStreamingBody {
 
     async fn cancel(&mut self) {
         self.release_in_progress = false;
+        self.buffer = None;
         self.pending_chunks.clear();
         self.deferred_completion_output = None;
         self.continuation.extensions.remove::<PendingStreamChunks>();
@@ -1098,6 +1151,7 @@ pub(crate) mod tests {
             Instant::now() + Duration::from_secs(1),
         );
         let mut body = FilteredStreamingBody {
+            buffer: None,
             upstream: None,
             continuation,
             finished: false,
@@ -1243,10 +1297,18 @@ pub(crate) mod tests {
 
     #[cfg(feature = "bandwidth")]
     fn consuming_body(empty: bool, fail: bool) -> FilteredStreamingBody {
-        let (mut inner, _) = paced_output(1, 1000, 0, 0);
+        paced_pipeline(vec![Box::new(ConsumeResponse { empty, fail }), download_limiter()])
+    }
+
+    #[cfg(feature = "bandwidth")]
+    fn download_limiter() -> Box<dyn crate::HttpFilter> {
         let config = serde_yaml::from_str("mode: per_ip\ndownload_bytes_per_sec: 1\nburst_bytes: 1000").unwrap();
-        let limiter = crate::BandwidthLimitFilter::from_config(&config).unwrap();
-        let filters: Vec<Box<dyn crate::HttpFilter>> = vec![Box::new(ConsumeResponse { empty, fail }), limiter];
+        crate::BandwidthLimitFilter::from_config(&config).unwrap()
+    }
+
+    #[cfg(feature = "bandwidth")]
+    fn paced_pipeline(filters: Vec<Box<dyn crate::HttpFilter>>) -> FilteredStreamingBody {
+        let (mut inner, _) = paced_output(1, 1000, 0, 0);
         inner.continuation.pipeline = Arc::new(crate::FilterPipeline::from_filters(
             filters
                 .into_iter()
@@ -1462,7 +1524,9 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "bandwidth")]
-    struct DeadlineCompletionFilter;
+    struct DeadlineCompletionFilter {
+        emit: bool,
+    }
 
     #[cfg(feature = "bandwidth")]
     #[async_trait]
@@ -1479,17 +1543,22 @@ pub(crate) mod tests {
         }
 
         fn response_body_access(&self) -> crate::BodyAccess {
-            crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+            crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
         }
 
         fn on_response_body(
             &self,
             ctx: &mut crate::HttpFilterContext<'_>,
-            _body: &mut Option<Bytes>,
+            body: &mut Option<Bytes>,
             end_of_stream: bool,
         ) -> Result<crate::FilterAction, crate::FilterError> {
             if end_of_stream {
-                ctx.emit_stream_chunk(Bytes::from_static(b"timeout completion"))?;
+                let recovery = Bytes::from_static(b"timeout completion");
+                if self.emit {
+                    ctx.emit_stream_chunk(recovery)?;
+                } else {
+                    *body = Some(recovery);
+                }
                 assert!(ctx.mark_stream_termination_handled());
             }
             Ok(crate::FilterAction::Continue)
@@ -1504,7 +1573,7 @@ pub(crate) mod tests {
         inner.continuation.pipeline = Arc::new(crate::FilterPipeline::from_filters(vec![
             crate::pipeline::filter::PipelineFilter::new(
                 0,
-                crate::AnyFilter::Http(Box::new(DeadlineCompletionFilter)),
+                crate::AnyFilter::Http(Box::new(DeadlineCompletionFilter { emit: true })),
                 vec![],
                 vec![],
             ),
@@ -1539,7 +1608,7 @@ pub(crate) mod tests {
         inner.continuation.pipeline = Arc::new(crate::FilterPipeline::from_filters(vec![
             crate::pipeline::filter::PipelineFilter::new(
                 0,
-                crate::AnyFilter::Http(Box::new(DeadlineCompletionFilter)),
+                crate::AnyFilter::Http(Box::new(DeadlineCompletionFilter { emit: true })),
                 vec![],
                 vec![],
             ),
@@ -1623,6 +1692,84 @@ pub(crate) mod tests {
             schedule.prepare(100).delay().is_zero(),
             "a failed completion must not keep the burst charged"
         );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    async fn withheld_output() -> (FilteredStreamingBody, Arc<crate::bandwidth::Schedule>) {
+        let (mut body, schedule) = paced_output(1, 100, 0, 0);
+        body.buffer = Some(crate::BodyBuffer::new(100));
+        for _ in 0..2 {
+            let chunk = Bytes::from(vec![b'x'; 50]);
+            body.retain_upstream_chunk(Some(chunk)).unwrap();
+            crate::bandwidth::push_download(&mut body.continuation.extensions, schedule.prepare(50));
+            assert!(body.release_filtered(None).await.unwrap().is_none());
+        }
+        (body, schedule)
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn abandoned_buffer_preserves_the_shared_download_burst() {
+        let (mut body, schedule) = withheld_output().await;
+        crate::StreamingResponseBody::cancel(&mut body).await;
+        assert!(schedule.prepare(100).delay().is_zero());
+
+        let (mut body, schedule) = withheld_output().await;
+        crate::StreamingResponseBody::suppress(&mut body).await.unwrap();
+        assert!(schedule.prepare(100).delay().is_zero());
+
+        let (mut body, schedule) = withheld_output().await;
+        body.handle_upstream_error(SubRequestError::DeadlineExceeded)
+            .await
+            .unwrap();
+        assert!(schedule.prepare(100).delay().is_zero());
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn recovery_callback_charges_only_the_replacement_body() {
+        let mut body = paced_pipeline(vec![
+            download_limiter(),
+            Box::new(DeadlineCompletionFilter { emit: false }),
+        ]);
+        body.continuation.response_body_mode = crate::BodyMode::StreamBuffer { max_bytes: Some(100) };
+        body.buffer = Some(crate::BodyBuffer::new(100));
+        let raw = body
+            .retain_upstream_chunk(Some(Bytes::from(vec![b'x'; 100])))
+            .unwrap()
+            .unwrap();
+        let withheld = body.filter_upstream_chunk(raw).unwrap();
+        assert!(body.release_filtered(withheld).await.unwrap().is_none());
+
+        body.handle_upstream_error(SubRequestError::DeadlineExceeded)
+            .await
+            .unwrap();
+        let mut output = body.deferred_completion_output.take().unwrap();
+        drop(body);
+        let recovery = b"timeout completion";
+        let charge = output
+            .chunks
+            .front()
+            .unwrap()
+            .plan
+            .as_ref()
+            .map(crate::PaceReservation::remaining);
+        assert_eq!(charge, Some(u64::try_from(recovery.len()).unwrap()));
+        assert_eq!(
+            output.next_chunk(|_| Ok(())).await.unwrap().as_deref(),
+            Some(recovery.as_slice())
+        );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn delivered_buffer_charges_the_shared_download_burst_at_handoff() {
+        let (mut body, schedule) = withheld_output().await;
+        body.handle_upstream_eof().unwrap();
+        let mut selected = body.deferred_completion_output.take().unwrap();
+        assert!(schedule.prepare(100).delay().is_zero(), "EOF still precedes hand-off");
+        assert_eq!(selected.next_chunk(|_| Ok(())).await.unwrap().unwrap().len(), 100);
+        assert!(schedule.prepare(100).delay() > Duration::from_secs(90));
     }
 
     #[cfg(feature = "bandwidth")]

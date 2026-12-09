@@ -406,6 +406,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   made the call. Bytes a filter adds in that call are dropped, because the
   client already has the end of the stream.
 
+- A streaming filtered subrequest now honors bounded buffering selected from
+  upstream response headers. A filter can replace a complete response body
+  without sending the original bytes before its replacement (#1751).
+
 - Managed WebSocket upgrades strip response hop-by-hop fields. Managed
   applications observe peer closure, and server-initiated closure waits
   for the peer within a bounded deadline.
