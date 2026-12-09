@@ -17,13 +17,6 @@ use praxis_filter::{
     local_http::{LocalCancellation, LocalClaim, LocalHttpHandler, LocalOutcome, LocalResponse},
 };
 
-// -----------------------------------------------------------------------------
-// Constants
-// -----------------------------------------------------------------------------
-
-/// Discarded response cleanup must not indefinitely delay managed completion.
-const DISCARDED_RESPONSE_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// Live adapters currently cannot install local-handler pipelines.
 ///
 /// # Errors
@@ -281,7 +274,6 @@ impl LocalExchange {
             biased;
             () = response.cancel() => {},
             () = cancellation.cancelled() => {},
-            () = tokio::time::sleep(DISCARDED_RESPONSE_CLEANUP_TIMEOUT) => {},
         }
     }
 }

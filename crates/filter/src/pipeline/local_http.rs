@@ -285,8 +285,8 @@ async fn local_action(action: Result<FilterAction, FilterError>) -> Option<Local
         Ok(FilterAction::Reject(rejection)) => {
             Some(LocalResponse::rejection(rejection).unwrap_or_else(|_| LocalResponse::internal_error()))
         },
-        Ok(FilterAction::StreamingTerminalResponse(mut response)) => {
-            response.body.cancel().await;
+        Ok(FilterAction::StreamingTerminalResponse(response)) => {
+            LocalResponse::Streamed(*response).cancel().await;
             Some(LocalResponse::internal_error())
         },
         Ok(FilterAction::TerminalResponse(_) | FilterAction::Release | FilterAction::BodyDone) | Err(_) => {

@@ -324,9 +324,10 @@ async fn handler_and_factory_errors_are_local_and_response_filtered() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn response_rejection_replaces_without_restarting_or_losing_earlier_headers() {
     let state = State::default();
+    state.inner.lock().unwrap().block_source_cancel = true;
     let mut later = Fixture::policy("later", state.clone());
     later.behavior = Behavior::RejectResponse;
     let pipeline = pipeline(vec![
@@ -334,13 +335,25 @@ async fn response_rejection_replaces_without_restarting_or_losing_earlier_header
         Fixture::owner(state.clone()),
         later,
     ]);
-    let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
     assert_eq!(result.status, 451);
+    assert_eq!(result.outcome, LocalOutcome::PolicyDenied);
     assert_eq!(
         state.events().iter().filter(|event| *event == "response:later").count(),
         1
     );
-    assert_eq!(state.inner.lock().unwrap().source_cancels, 1);
+    let inner = state.inner.lock().unwrap();
+    assert_eq!(inner.source_cancels, 1);
+    assert_eq!(inner.source_cancel_completions, 0);
+    assert_eq!(inner.finalizations, [LocalOutcome::PolicyDenied]);
+    drop(inner);
     assert_complete(&state, 1);
 }
 
@@ -561,14 +574,22 @@ fn counter_overflow_is_a_sticky_limit_violation() {
     assert_eq!(counter.total(), u64::MAX);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn source_failure_before_and_after_commit_has_no_second_head() {
     for kind in [HandlerKind::SourceErrorBefore, HandlerKind::SourceErrorAfter] {
         let state = State::default();
+        state.inner.lock().unwrap().block_source_cancel = true;
         let mut owner = Fixture::owner(state.clone());
         owner.handler = kind;
         let pipeline = pipeline(vec![owner]);
-        let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(1), "{kind:?}");
         assert_eq!(result.outcome, LocalOutcome::Failed);
         assert_eq!(
             result.status,
@@ -579,7 +600,15 @@ async fn source_failure_before_and_after_commit_has_no_second_head() {
             }
         );
         assert_eq!(state.events().iter().filter(|event| *event == "headers").count(), 1);
-        assert_eq!(state.inner.lock().unwrap().source_cancels, 1);
+        assert_eq!(
+            state.events().contains(&"abort".into()),
+            kind == HandlerKind::SourceErrorAfter
+        );
+        let inner = state.inner.lock().unwrap();
+        assert_eq!(inner.source_cancels, 1);
+        assert_eq!(inner.source_cancel_completions, 0);
+        assert_eq!(inner.finalizations, [LocalOutcome::Failed]);
+        drop(inner);
         assert_complete(&state, 1);
     }
 }
@@ -1060,7 +1089,7 @@ async fn dropped_first_body_pull_resumes_interim_acceptance_without_duplicate() 
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn disconnect_and_external_cancellation_finalize_once() {
     for disconnect in [false, true] {
         let state = State::default();
@@ -1078,19 +1107,22 @@ async fn disconnect_and_external_cancellation_finalize_once() {
         ctx.response_header = Some(&mut head);
         let exchange = LocalExchange::claim(&pipeline, &mut ctx).unwrap();
         if disconnect {
-            state.inner.lock().unwrap().write_mode = WriteMode::Disconnected;
+            let mut inner = state.inner.lock().unwrap();
+            inner.write_mode = WriteMode::Disconnected;
+            inner.block_source_cancel = true;
         } else {
             state.inner.lock().unwrap().cancel_on_write = Some(exchange.cancellation());
         }
-        let result = exchange
-            .run(
-                &mut ctx,
-                &mut Transport {
-                    state: state.clone(),
-                    input: Input::bytes(1),
-                },
-            )
-            .await;
+        let mut transport = Transport {
+            state: state.clone(),
+            input: Input::bytes(1),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            exchange.run(&mut ctx, &mut transport),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             result.outcome,
             if disconnect {
@@ -1099,8 +1131,14 @@ async fn disconnect_and_external_cancellation_finalize_once() {
                 LocalOutcome::Cancelled
             }
         );
+        assert!(result.committed);
         assert!(state.events().contains(&"abort".into()));
-        assert_eq!(state.inner.lock().unwrap().source_cancels, 1);
+        assert!(praxis_filter::access_record_already_emitted(&ctx));
+        let inner = state.inner.lock().unwrap();
+        assert_eq!(inner.source_cancels, 1);
+        assert_eq!(inner.source_cancel_completions, usize::from(!disconnect));
+        assert_eq!(inner.finalizations, [result.outcome]);
+        drop(inner);
         assert_complete(&state, 1);
     }
 }
@@ -1425,7 +1463,7 @@ async fn invalid_streamed_status_cleanup_is_bounded_and_recovers_extensions() {
                 if disconnect {
                     std::time::Duration::ZERO
                 } else {
-                    DISCARDED_RESPONSE_CLEANUP_TIMEOUT
+                    std::time::Duration::from_secs(1)
                 }
             );
             let recovered = &ctx.extensions.get::<ExtensionState>().unwrap().0;

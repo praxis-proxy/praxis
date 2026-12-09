@@ -367,6 +367,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Bound local HTTP response-source cancellation to one second per attempt so
+  delivery failures and policy replacements can finish handler finalization,
+  access logging, and request metrics.
+
 - Local HTTP response policies retain their headers when a handler nominates
   the same fields in `Connection`; handler hop-by-hop fields are removed
   before policies run.

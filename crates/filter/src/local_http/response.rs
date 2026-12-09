@@ -3,10 +3,15 @@
 
 //! Local response sources reuse terminal response representations.
 
+use std::time::Duration;
+
 use crate::{
     FilterError, HttpFilterContext, Rejection, RequestExtensions, Response, StreamingTerminalResponse,
     TerminalResponse, extensions::AccessRecordEmitted,
 };
+
+/// Maximum time to await source cleanup before continuing the exchange.
+const RESPONSE_SOURCE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Local response before downstream commitment.
 #[derive(Debug)]
@@ -76,10 +81,10 @@ impl LocalResponse {
         *self = replacement;
     }
 
-    /// Abort an unread streaming source.
+    /// Attempt to abort the streaming source for up to one second.
     pub async fn cancel(&mut self) {
         if let Self::Streamed(response) = self {
-            response.body.cancel().await;
+            let _cleanup = tokio::time::timeout(RESPONSE_SOURCE_CLEANUP_TIMEOUT, response.body.cancel()).await;
         }
     }
 
