@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ClusterRef::resolve` is public, so code outside a pipeline build, such as a
+  background task, can stage a callout at a top-level cluster. Each call returns
+  an independent handle; chain-binding factories keep using `ChainBindingContext::cluster`.
+
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
   (`outcome`, optional `transport_failure`, `dial_attempts`) and the same
