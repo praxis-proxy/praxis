@@ -350,6 +350,7 @@ impl ProxyHttp for PingoraHttpHandler {
     )]
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         ctx.lifecycle = Some(self.lifecycle.clone());
+        request_filter::pipeline::remember_downstream_connection(session, ctx);
         let pipeline = ctx.pin_pipeline(&self.pipeline);
         // An absolute-form request reaches the filters with the canonical
         // `Host` its target names (RFC 9112 Section 3.2.2).

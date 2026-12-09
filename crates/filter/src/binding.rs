@@ -84,6 +84,13 @@ pub(crate) struct ResolutionStack {
     /// Names currently being resolved, innermost last.
     active: RefCell<Vec<Box<str>>>,
 
+    /// Factories for independent HTTP subrequests, shared by every step and callout in this build.
+    #[cfg(all(
+        feature = "bandwidth",
+        any(feature = "chain-binding", feature = "iterative-request-router")
+    ))]
+    subrequest_registry: std::cell::OnceCell<FilterRegistry>,
+
     /// Cluster handles resolved so far in this build, by name.
     ///
     /// The stack is the one value shared by every binding context of a build,
@@ -102,6 +109,11 @@ impl ResolutionStack {
     pub(crate) fn new() -> Self {
         Self {
             active: RefCell::new(Vec::new()),
+            #[cfg(all(
+                feature = "bandwidth",
+                any(feature = "chain-binding", feature = "iterative-request-router")
+            ))]
+            subrequest_registry: std::cell::OnceCell::new(),
             #[cfg(feature = "chain-binding")]
             clusters: RefCell::new(HashMap::new()),
             #[cfg(feature = "chain-binding")]
@@ -350,7 +362,7 @@ impl<'a> ChainBindingContext<'a> {
         let mut next_filter_id: usize = 0;
         let filters = crate::pipeline::build_branch::resolve_chain_filters_with_stack(
             entries,
-            self.registry,
+            self.subrequest_registry(),
             self.chains,
             0,
             &mut next_filter_id,
@@ -397,6 +409,19 @@ impl<'a> ChainBindingContext<'a> {
         self.registry
     }
 
+    /// A step or callout uses the executor's HTTP writer. Listener branches keep the listener's writer.
+    #[cfg(any(feature = "chain-binding", feature = "iterative-request-router"))]
+    fn subrequest_registry(&self) -> &FilterRegistry {
+        #[cfg(feature = "bandwidth")]
+        {
+            self.stack
+                .subrequest_registry
+                .get_or_init(|| self.registry.for_protocol(praxis_core::config::ProtocolKind::Http))
+        }
+        #[cfg(not(feature = "bandwidth"))]
+        self.registry
+    }
+
     /// Resolve a chain reference into a prebuilt outbound [`FilterPipeline`].
     ///
     /// Named references resolve against the top-level `filter_chains`; inline
@@ -436,7 +461,7 @@ impl<'a> ChainBindingContext<'a> {
         let mut next_filter_id: usize = 0;
         let filters = crate::pipeline::build_branch::resolve_chain_filters_with_stack(
             &mut entries,
-            self.registry,
+            self.subrequest_registry(),
             self.chains,
             0,
             &mut next_filter_id,

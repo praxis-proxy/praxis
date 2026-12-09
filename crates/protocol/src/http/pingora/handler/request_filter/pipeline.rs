@@ -139,7 +139,6 @@ pub(in crate::http) async fn execute(
             },
         };
     record_session_addrs(session, ctx);
-    remember_downstream_connection(session, ctx);
     let ssl_digest = session.digest().and_then(|d| d.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
     ctx.peer_identity = ssl_digest
@@ -408,7 +407,10 @@ async fn admit_websocket_upgrade(
 
 /// Watch the socket digest so a per-connection budget ends with the connection.
 #[cfg(feature = "pingora")]
-fn remember_downstream_connection(session: &Session, ctx: &mut PingoraRequestCtx) {
+pub(in crate::http::pingora::handler) fn remember_downstream_connection(
+    session: &Session,
+    ctx: &mut PingoraRequestCtx,
+) {
     if let Some(id) = socket_connection_id(session) {
         super::super::bandwidth::remember_connection(&mut ctx.extensions, id, connection_watch(session));
     }
