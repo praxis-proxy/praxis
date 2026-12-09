@@ -22,7 +22,7 @@ use super::super::{super::context::PingoraRequestCtx, span_util::http_version_la
 #[cfg(feature = "pingora")]
 pub(super) async fn continue_before_body_read(session: &mut Session) -> pingora_core::Result<()> {
     let request = session.req_header();
-    let expected = expects_continue(request.version, &request.headers);
+    let expected = expects_continue(request.version, &request.headers)?;
     if expected && !session.downstream_session.is_body_empty() {
         session.write_continue_response().await?;
         // This hop satisfied the expectation; do not ask the upstream to repeat it.
@@ -31,11 +31,11 @@ pub(super) async fn continue_before_body_read(session: &mut Session) -> pingora_
     Ok(())
 }
 
-/// Recognize supported expectation lists without claiming unsupported members were satisfied.
+/// Reject unsupported expectations before local body capture can wait for an upload.
 #[cfg(feature = "pingora")]
-fn expects_continue(version: http::Version, headers: &http::HeaderMap) -> bool {
+fn expects_continue(version: http::Version, headers: &http::HeaderMap) -> pingora_core::Result<bool> {
     if version < http::Version::HTTP_11 {
-        return false;
+        return Ok(false);
     }
     let mut found = false;
     for value in headers.get_all(http::header::EXPECT) {
@@ -45,12 +45,16 @@ fn expects_continue(version: http::Version, headers: &http::HeaderMap) -> bool {
                 continue;
             }
             if !member.eq_ignore_ascii_case(b"100-continue") {
-                return false;
+                return Err(pingora_core::Error::explain(
+                    pingora_core::ErrorType::HTTPStatus(417),
+                    "unsupported request expectation",
+                )
+                .into_down());
             }
             found = true;
         }
     }
-    found
+    Ok(found)
 }
 
 /// Populate the request snapshot and client address for a pre-pipeline exit.
@@ -250,7 +254,7 @@ mod tests {
         ];
         for values in cases {
             assert!(
-                expects_continue(http::Version::HTTP_11, &expectation_headers(values)),
+                expects_continue(http::Version::HTTP_11, &expectation_headers(values)).unwrap(),
                 "{values:?}"
             );
         }
@@ -258,22 +262,31 @@ mod tests {
 
     #[test]
     #[cfg(feature = "pingora")]
-    fn continue_expectations_do_not_consume_unsupported_members() {
+    fn continue_expectations_reject_unsupported_members() {
         let cases: &[&[&str]] = &[
-            &[],
-            &[""],
-            &[", ,"],
             &["extension"],
             &["100-continue, extension"],
+            &["extension, 100-continue"],
             &["100-continue", "extension"],
+            &["extension", "100-continue"],
             &["100-continue; parameter=value"],
             &["extension=\"a,b\",100-continue"],
         ];
+        for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+            for values in cases {
+                let error = expects_continue(version, &expectation_headers(values)).unwrap_err();
+                assert_eq!(error.etype(), &pingora_core::ErrorType::HTTPStatus(417), "{values:?}");
+                assert!(matches!(error.esource(), pingora_core::ErrorSource::Downstream));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_ignore_missing_and_empty_lists() {
+        let cases: &[&[&str]] = &[&[], &[""], &[", ,"]];
         for values in cases {
-            assert!(
-                !expects_continue(http::Version::HTTP_11, &expectation_headers(values)),
-                "{values:?}"
-            );
+            assert!(!expects_continue(http::Version::HTTP_11, &expectation_headers(values)).unwrap());
         }
     }
 
@@ -287,7 +300,11 @@ mod tests {
             (http::Version::HTTP_11, true),
             (http::Version::HTTP_2, true),
         ] {
-            assert_eq!(expects_continue(version, &headers), expected, "{version:?}");
+            assert_eq!(expects_continue(version, &headers).unwrap(), expected, "{version:?}");
+        }
+        let unsupported = expectation_headers(&["100-continue", "extension"]);
+        for version in [http::Version::HTTP_09, http::Version::HTTP_10] {
+            assert!(!expects_continue(version, &unsupported).unwrap());
         }
     }
 

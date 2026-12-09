@@ -164,3 +164,79 @@ fn declared_oversize_is_rejected_without_inviting_the_body() {
     write!(client, "POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
     assert_eq!(parse_status(&read_head(&mut client)), 413);
 }
+
+/// Check the final status without sending a fixed-length or chunked upload.
+fn assert_unsupported_expectations_rejected(address: &str, method: &str, path: &str) {
+    for expectation in [
+        "Expect: 100-continue\r\nExpect: extension\r\n",
+        "Expect: extension\r\nExpect: 100-continue\r\n",
+        "Expect: 100-continue, extension\r\n",
+        "Expect: extension, 100-continue\r\n",
+        "Expect: 100-continue; parameter=value\r\n",
+        "Expect: extension\r\n",
+    ] {
+        for framing in ["Content-Length: 2", "Transfer-Encoding: chunked"] {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                client,
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n{expectation}Connection: close\r\n\r\n"
+            )
+            .unwrap();
+            assert_eq!(
+                parse_status(&read_head(&mut client)),
+                417,
+                "unsupported expectations must get a final response before upload: {expectation:?}"
+            );
+        }
+    }
+}
+
+/// RFC 9110 section 10.1.1: reject unsupported expectations without waiting for content.
+#[test]
+fn unsupported_expectations_reject_before_pre_read_waits() {
+    let (selected, selected_log) = praxis_test_utils::start_recording_backend(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let (other, other_log) = praxis_test_utils::start_recording_backend(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let config = Config::from_yaml(&stream_buffer_routing_yaml(free_port(), selected.port(), other.port())).unwrap();
+    let proxy = praxis_test_utils::start_full_proxy(&config);
+    praxis_test_utils::wait_for_tcp(proxy.addr());
+    assert_unsupported_expectations_rejected(proxy.addr(), "POST", "/v1/chat");
+    assert!(selected_log.lock().unwrap().is_empty());
+    assert!(other_log.lock().unwrap().is_empty());
+}
+
+/// RFC 9110 section 10.1.1: hedge capture must reject before waiting for an upload.
+#[cfg(feature = "hedged-requests")]
+#[test]
+fn unsupported_expectations_reject_before_hedge_capture_waits() {
+    let (primary, primary_log) = praxis_test_utils::start_recording_backend(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let (copy, copy_log) = praxis_test_utils::start_recording_backend(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let config = praxis_test_utils::load_example_config(
+        "traffic-management/hedged-requests.yaml",
+        free_port(),
+        std::collections::HashMap::from([("127.0.0.1:3001", primary.port()), ("127.0.0.1:3002", copy.port())]),
+    );
+    let proxy = praxis_test_utils::start_full_proxy(&config);
+    praxis_test_utils::wait_for_tcp(proxy.addr());
+    assert_unsupported_expectations_rejected(proxy.addr(), "QUERY", "/");
+    assert!(primary_log.lock().unwrap().is_empty());
+    assert!(copy_log.lock().unwrap().is_empty());
+    let mut client = TcpStream::connect(proxy.addr()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    client.write_all(b"QUERY / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
+    assert_eq!(parse_status(&read_head(&mut client)), 100);
+    client.write_all(b"{}").unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert_eq!(parse_status(&response), 200, "{response}");
+    assert!(response.ends_with("ok"));
+    assert!(!primary_log.lock().unwrap().is_empty() || !copy_log.lock().unwrap().is_empty());
+}
