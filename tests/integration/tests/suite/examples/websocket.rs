@@ -124,4 +124,131 @@ mod managed {
         assert_eq!(http_get(proxy.addr(), "/other", None), (200, "origin".into()));
         assert_eq!(requests.load(Ordering::SeqCst), initial_requests + 2);
     }
+    #[cfg(feature = "chain-binding")]
+    mod callout {
+        use std::time::{Duration, Instant};
+
+        use praxis_filter::{CalloutOutcome, CalloutResponse, OutboundHttpRequirements, SubRequest};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        use super::*;
+
+        struct Bridge;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for Bridge {
+            fn name(&self) -> &'static str {
+                "managed_bridge"
+            }
+
+            fn can_claim_managed_websocket(&self) -> bool {
+                true
+            }
+
+            fn managed_websocket_path(&self) -> Option<&str> {
+                Some("/bridge")
+            }
+
+            fn outbound_http_requirements(&self) -> Option<OutboundHttpRequirements> {
+                Some(OutboundHttpRequirements {
+                    requires_streaming: true,
+                    ..Default::default()
+                })
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+
+            async fn on_managed_websocket(&self, _: &ManagedWebSocketContext) -> ManagedWebSocketDecision {
+                ManagedWebSocketDecision::Claim(Box::new(Self))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ManagedWebSocketApplication for Bridge {
+            async fn run(
+                self: Box<Self>,
+                context: ManagedWebSocketContext,
+                io: &mut dyn ManagedWebSocketIo,
+            ) -> Result<(), FilterError> {
+                use praxis_filter::managed_websocket::ManagedWebSocketMessage::Text;
+                let Some(Text(input)) = io.receive().await? else {
+                    return Ok(());
+                };
+                let request = SubRequest {
+                    method: "POST".parse().unwrap(),
+                    uri: "/inference".parse().unwrap(),
+                    headers: Default::default(),
+                    body: input.into(),
+                };
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let operation = async {
+                    let result = context.send_http(&request, 1024, 1024, deadline).await?;
+                    let CalloutOutcome::Response(CalloutResponse::Streaming { mut body, .. }) = result.outcome else {
+                        return Err("expected streaming response".into());
+                    };
+                    let mut pending = Vec::new();
+                    while let Some(chunk) = body.next_chunk().await? {
+                        pending.extend_from_slice(&chunk);
+                        while let Some(end) = pending.windows(2).position(|bytes| bytes == b"\n\n") {
+                            let event = pending.drain(..end + 2).collect::<Vec<_>>();
+                            io.send(Text(String::from_utf8(event).unwrap())).await?;
+                        }
+                    }
+                    Ok(())
+                };
+                tokio::select! {
+                    () = context.closed() => Ok(()),
+                    result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap(),
+                }
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn managed_callout_streams_and_cancels() {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let backend_port = backend.local_addr().unwrap().port();
+                let upstream = tokio::spawn(async move {
+                    let (stream, _) = backend.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut headers = String::new();
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" { break; }
+                        headers.push_str(&line);
+                    }
+                    assert!(headers.starts_with("POST /inference HTTP/1.1"));
+                    let mut request_body = [0; 5];
+                    stream.read_exact(&mut request_body).await.unwrap();
+                    assert_eq!(&request_body, b"hello");
+                    let wire = stream.get_mut();
+                    wire.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata: \r\n").await.unwrap();
+                    wire.write_all(b"7\r\nfirst\n\n\r\n").await.unwrap();
+                    // Keep the response open. EOF here proves the cancelled exchange
+                    // disposed of the incomplete upstream connection.
+                    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                });
+                let mut config = super::super::super::load_example_config(
+                    "protocols/websocket.yaml",
+                    free_port(),
+                    HashMap::from([("127.0.0.1:3000", backend_port)]),
+                );
+                let outbound = config.filter_chains[0].filters.clone();
+                let mut entry = serde_yaml::from_str::<serde_yaml::Value>("filter: managed_bridge").unwrap();
+                entry["outbound_chain"] = serde_yaml::from_str("name: bridge_backend").unwrap();
+                entry["outbound_chain"]["filters"] = serde_yaml::to_value(outbound).unwrap();
+                config.filter_chains[0].filters.insert(0, serde_yaml::from_value(entry).unwrap());
+                let registry = registry_with("managed_bridge", || Box::new(Bridge));
+                let proxy = start_proxy_with_registry(&config, &registry);
+                let (mut socket, _) = connect_async(format!("ws://{}/bridge", proxy.addr())).await.unwrap();
+                socket.send(Message::text("hello")).await.unwrap();
+                assert_eq!(socket.next().await.unwrap().unwrap(), Message::text("data: first\n\n"));
+                socket.close(None).await.unwrap();
+                upstream.await.unwrap();
+            }).await.unwrap();
+        }
+    }
 }

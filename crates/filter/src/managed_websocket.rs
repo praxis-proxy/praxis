@@ -15,13 +15,91 @@ pub struct ManagedWebSocketContext {
     target: Uri,
     /// Identity established by authentication filters, when present.
     identity: Option<AuthenticatedIdentity>,
+    /// Outbound chain of the accepted claimant.
+    #[cfg(feature = "chain-binding")]
+    outbound_http: Option<crate::OutboundHttpClient>,
+    /// Notification that the session is ending.
+    closing: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 impl ManagedWebSocketContext {
     /// Build the context from the approved target and authenticated identity.
     #[must_use]
     pub const fn new(target: Uri, identity: Option<AuthenticatedIdentity>) -> Self {
-        Self { target, identity }
+        Self {
+            target,
+            identity,
+            #[cfg(feature = "chain-binding")]
+            outbound_http: None,
+            closing: None,
+        }
+    }
+
+    /// Attach the accepted application's outbound capability and close notification.
+    #[doc(hidden)]
+    pub fn attach_runtime(
+        &mut self,
+        #[cfg(feature = "chain-binding")] outbound_http: Option<crate::OutboundHttpClient>,
+        closing: tokio::sync::watch::Receiver<()>,
+    ) {
+        #[cfg(feature = "chain-binding")]
+        {
+            self.outbound_http = outbound_http;
+        }
+        self.closing = Some(closing);
+    }
+
+    /// Borrow the HTTP client for the claimant's configured outbound chain.
+    #[must_use]
+    #[cfg(feature = "chain-binding")]
+    const fn outbound_http(&self) -> Option<&crate::OutboundHttpClient> {
+        self.outbound_http.as_ref()
+    }
+
+    /// Dispatch an operation through the accepted claimant's outbound chain.
+    ///
+    /// The caller must race streaming body consumption and downstream delivery
+    /// against the same deadline and [session closure](Self::closed).
+    ///
+    /// # Errors
+    /// Returns an error when the chain is absent, the request exceeds
+    /// its budget, the session closes, or dispatch fails.
+    #[cfg(feature = "chain-binding")]
+    pub async fn send_http(
+        &self,
+        request: &crate::SubRequest,
+        max_request_bytes: usize,
+        max_response_bytes: usize,
+        deadline: std::time::Instant,
+    ) -> Result<crate::OutboundHttpOutcome, FilterError> {
+        if request.body.len() > max_request_bytes {
+            return Err("managed WebSocket HTTP request exceeds its body limit".into());
+        }
+        let client = self
+            .outbound_http()
+            .ok_or("managed WebSocket has no outbound HTTP chain")?;
+        tokio::select! {
+            biased;
+            () = self.closed() => Err("managed WebSocket session closed".into()),
+            () = tokio::time::sleep_until(deadline.into()) => Err("managed WebSocket HTTP deadline elapsed".into()),
+            result = client.send(
+                request,
+                crate::RequestExtensions::default(),
+                Some(crate::SubRequestResponseMode::Streaming),
+                max_response_bytes,
+                deadline,
+            ) => result,
+        }
+    }
+
+    /// Wait until the driver ends the session. Race this against the entire
+    /// operation, including dispatch and streaming, so cancellation drops it.
+    pub async fn closed(&self) {
+        if let Some(closing) = &self.closing {
+            let _closed = closing.clone().changed().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Return the approved request target.

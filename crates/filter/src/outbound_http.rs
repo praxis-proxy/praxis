@@ -69,6 +69,8 @@ pub struct OutboundHttpClient {
     runtime: SubrequestRuntime,
     /// Nesting depth of the originating exchange.
     depth: u8,
+    /// Accepted WebSocket metadata, when this client belongs to a session.
+    session_identity: Option<Option<crate::AuthenticatedIdentity>>,
 }
 
 /// A classified callout result and the transport failure behind any synthetic response.
@@ -89,7 +91,21 @@ impl OutboundHttpClient {
             binding: ctx.extensions.outbound.binding.clone()?,
             client: ctx.subrequest_client()?.clone(),
             depth: ctx.extensions.outbound.depth,
+            session_identity: None,
             runtime: SubrequestRuntime::from_context(ctx),
+        })
+    }
+
+    /// Build a session client for the accepted top-level claimant.
+    #[cfg(feature = "managed-websocket")]
+    #[doc(hidden)]
+    pub fn for_managed_websocket(pipeline: &FilterPipeline, index: usize, ctx: &HttpFilterContext<'_>) -> Option<Self> {
+        Some(Self {
+            binding: pipeline.filters.get(index)?.outbound_http.clone()?,
+            client: pipeline.subrequest_client()?.clone(),
+            runtime: SubrequestRuntime::from_context(ctx),
+            depth: ctx.extensions.outbound.depth,
+            session_identity: Some(ctx.extensions.get().cloned()),
         })
     }
 
@@ -136,11 +152,20 @@ impl OutboundHttpClient {
         max_response_bytes: usize,
         deadline: Instant,
     ) -> Result<OutboundHttpOutcome, FilterError> {
-        self.binding.requirements.prepare(&mut extensions, mode)?;
         let timeout = deadline.saturating_duration_since(Instant::now());
+        let mut runtime = self.runtime.clone();
+        if let Some(identity) = &self.session_identity {
+            runtime.request_start = Instant::now();
+            let mut session_extensions = RequestExtensions::default();
+            if let Some(identity) = identity {
+                session_extensions.insert(identity.clone());
+            }
+            extensions = session_extensions;
+        }
+        self.binding.requirements.prepare(&mut extensions, mode)?;
         let executor = FilteredSubrequestExecutor::for_callout(
             self.client.clone(),
-            self.runtime.clone(),
+            runtime,
             self.depth,
             max_response_bytes,
             timeout,

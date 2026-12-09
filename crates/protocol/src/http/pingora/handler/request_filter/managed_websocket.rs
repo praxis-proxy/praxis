@@ -97,19 +97,35 @@ pub(super) async fn dispatch(
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
-        let context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned());
+        let mut context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned());
         match filter.on_managed_websocket(&context).await {
             ManagedWebSocketDecision::Pass => (),
             ManagedWebSocketDecision::Reject(rejection) => {
                 return Box::pin(reject(session, ctx, rejection)).await;
             },
             ManagedWebSocketDecision::Claim(application) => {
+                #[cfg(feature = "chain-binding")]
+                let client = {
+                    let request = crate::http::pingora::convert::request_header_from_session(session);
+                    let filter_ctx = ctx.build_filter_context(pipeline, &request, None);
+                    praxis_filter::OutboundHttpClient::for_managed_websocket(pipeline, index, &filter_ctx)
+                };
+                let (closing, closed) = tokio::sync::watch::channel(());
+                context.attach_runtime(
+                    #[cfg(feature = "chain-binding")]
+                    client,
+                    closed,
+                );
                 return Box::pin(run_claim(
                     pipeline,
                     session,
                     ctx,
                     offer?,
-                    ClaimedApplication { application, context },
+                    ClaimedApplication {
+                        application,
+                        context,
+                        closing,
+                    },
                 ))
                 .await;
             },
@@ -147,6 +163,8 @@ struct ClaimedApplication {
     application: Box<dyn ManagedWebSocketApplication>,
     /// Context delivered to the application after commitment.
     context: ManagedWebSocketContext,
+    /// Notifies the application that the transport is closing.
+    closing: tokio::sync::watch::Sender<()>,
 }
 
 /// Run response policy and release upstream reservations before taking over.
@@ -176,6 +194,7 @@ async fn run_claim(
         WebSocketSession::new(transport),
         claim.application,
         claim.context,
+        claim.closing,
         ctx.lifecycle.as_ref(),
     ))
     .await
@@ -205,6 +224,7 @@ async fn drive(
     mut wire: WebSocketSession<'_>,
     application: Box<dyn ManagedWebSocketApplication>,
     context: ManagedWebSocketContext,
+    closing: tokio::sync::watch::Sender<()>,
     lifecycle: Option<&LifecycleHandle>,
 ) -> bool {
     let (inbound, incoming) = mpsc::channel(1);
@@ -219,6 +239,7 @@ async fn drive(
         },
         result = relay(&mut wire, &inbound, &mut outbound) => result,
     };
+    drop(closing);
     drop(inbound);
     drop(outbound);
     let Some(result) = result else {
