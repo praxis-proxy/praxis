@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Buffered sub-responses expose terminal HTTP/2 trailers as
+  `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
+  trailer block (or an adapter that cannot surface one); `Some` is the
+  received block, kept separate from initial headers. Building `SubResponse`
+  by hand needs the new field.
+
 - The `policy` filter registers Policy's Vault secret provider, so a
   `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
@@ -52,6 +58,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Each assertion reads the current value, so one request can see the old
   value in one assertion and the new in another when a refresh lands between
   them (praxis-proxy/policy#425).
+
+### Fixed
+
+- Subrequest collectors on the Pingora HTTP/2 backend drain terminal
+  trailers before treating the stream as complete, so a body followed by
+  trailers (the usual unary gRPC shape) no longer fails with
+  `upstream closed without clean EOF` (#1740). Streaming drains trailers for
+  clean completion too; a public streaming trailer accessor is deferred.
+  `iterative_request_router` still returns a gateway 502 when a final
+  buffered response carries `grpc-status` in trailers it cannot relay.
+
+### Added
 
 - The `policy` filter registers Policy's `file` secret provider (#1409). It
   requires `base_dir`: a reference is opened beneath that directory in one
@@ -382,6 +400,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   CORS/CSRF settings.
 
 ### Fixed
+
+- On the Pingora backend, response body filters now get their end-of-stream
+  call when the upstream ends the response at its head, as an HTTP/2 HEADERS
+  frame with `END_STREAM` or an HTTP/1.1 `Content-Length: 0` response does
+  (#1743). Filters that finish work at end of stream, such as access logging
+  and completion reporting, missed these responses; the hyper backend already
+  made the call. Bytes a filter adds in that call are dropped, because the
+  client already has the end of the stream.
 
 - Managed WebSocket upgrades strip response hop-by-hop fields. Managed
   applications observe peer closure, and server-initiated closure waits

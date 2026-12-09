@@ -3759,9 +3759,11 @@ dependencies = [
 name = "praxis-tests-conformance"
 version = "0.8.0"
 dependencies = [
+ "bytes",
  "h2",
  "http",
  "praxis-proxy-core",
+ "praxis-proxy-tls",
  "praxis-test-utils",
  "rustls",
  "tempfile",

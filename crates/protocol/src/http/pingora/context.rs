@@ -388,6 +388,12 @@ pub struct PingoraRequestCtx {
     #[cfg(feature = "pingora")]
     pub(crate) rejection_cleanup_pending: bool,
 
+    /// The upstream's final response head also ended its stream, so Pingora
+    /// will deliver no body task. Set per head and consumed by
+    /// `response_filter`, so it never outlives the attempt that produced it.
+    #[cfg(feature = "pingora")]
+    pub(crate) upstream_head_ended_stream: bool,
+
     /// Whether the response was delivered to completion: a bodyless
     /// response finished its response phase, or the response body
     /// reached end-of-stream. When still `false` in the `logging()`
@@ -421,6 +427,9 @@ pub struct PingoraRequestCtx {
     /// Shared with the filter contexts the phases run on rather than copied,
     /// so a cancelled phase cannot strand the slot or release it twice.
     pub cluster_admission: Option<Arc<praxis_core::retry::AdmissionLease>>,
+
+    /// The selected endpoint reservation, owned across filter phases.
+    pub endpoint_lease: Option<Arc<praxis_filter::EndpointLease>>,
 
     /// Reselector for alternate-host selection on retry.
     pub endpoint_reselector: Option<Arc<praxis_filter::EndpointReselector>>,
@@ -535,6 +544,7 @@ macro_rules! filter_context {
             route_retry_policy: $ctx.route_retry_policy.clone(),
             hedge_policy: $ctx.hedge_policy.clone(),
             cluster_admission: $ctx.cluster_admission.clone(),
+            endpoint_lease: $ctx.endpoint_lease.take(),
             endpoint_reselector: $ctx.endpoint_reselector.clone(),
             pinned_endpoint_address: None,
             time_source: $pipeline.time_source(),
@@ -752,6 +762,8 @@ impl Default for PingoraRequestCtx {
             pending_rejection: None,
             #[cfg(feature = "pingora")]
             rejection_cleanup_pending: false,
+            #[cfg(feature = "pingora")]
+            upstream_head_ended_stream: false,
             retries: 0,
             rewritten_path: None,
             selected_endpoint_index: None,
@@ -760,6 +772,7 @@ impl Default for PingoraRequestCtx {
             route_retry_policy: None,
             hedge_policy: None,
             cluster_admission: None,
+            endpoint_lease: None,
             endpoint_reselector: None,
             pending_backoff: None,
             prior_attempt_sni: None,

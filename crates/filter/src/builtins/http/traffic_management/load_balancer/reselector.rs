@@ -3,7 +3,10 @@
 
 //! Endpoint re-selection for alternate-host retries.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use praxis_core::{
     config::{CachedClusterTls, RetryPolicy},
@@ -109,5 +112,41 @@ impl EndpointReselector {
     /// Release an in-flight counter for strategies that track load.
     pub fn release(&self, addr: &str) {
         self.strategy.release(addr);
+    }
+}
+
+/// Owns one load-balancer endpoint reservation.
+pub struct EndpointLease {
+    /// Reselection state that owns the endpoint counter.
+    reselector: Arc<EndpointReselector>,
+    /// Reserved endpoint.
+    address: Arc<str>,
+    /// Ensures retry and drop cleanup release exactly once.
+    released: AtomicBool,
+}
+
+impl EndpointLease {
+    /// Create a reservation for `address`.
+    pub fn new(reselector: Arc<EndpointReselector>, address: Arc<str>) -> Self {
+        Self {
+            reselector,
+            address,
+            released: AtomicBool::new(false),
+        }
+    }
+
+    /// Return the endpoint reservation, reporting whether this call did so.
+    pub fn release(&self) -> bool {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.reselector.release(self.address.as_ref());
+        true
+    }
+}
+
+impl Drop for EndpointLease {
+    fn drop(&mut self) {
+        let _returned = self.release();
     }
 }
