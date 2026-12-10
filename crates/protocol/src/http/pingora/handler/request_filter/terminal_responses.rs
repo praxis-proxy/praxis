@@ -206,7 +206,6 @@ impl Drop for TerminalExtensionLoan<'_, '_> {
 }
 
 /// Run one parent response-body filter invocation and persist its state.
-#[expect(clippy::too_many_lines, reason = "writeback destructuring")]
 pub(in crate::http) fn run_parent_terminal_body_filters(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
@@ -214,51 +213,13 @@ pub(in crate::http) fn run_parent_terminal_body_filters(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> Result<(), Rejection> {
-    let (
-        result,
-        response_body_bytes,
-        cluster,
-        upstream,
-        extensions,
-        filter_metadata,
-        filter_state,
-        filter_results,
-        structured_metadata,
-        executed_branch_filters,
-        executed_indices,
-        body_done,
-    ) = {
-        let Some(mut fctx) = ctx.filter_context_for(pipeline, None) else {
+    let result = {
+        let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
             warn!("request snapshot not set for terminal response body; sending as-is");
             return Ok(());
         };
-        let r = pipeline.execute_http_response_body_with_response_header(&mut fctx, body, end_of_stream, Some(resp));
-        (
-            r,
-            fctx.response_body_bytes,
-            fctx.cluster,
-            fctx.upstream,
-            fctx.extensions,
-            fctx.filter_metadata,
-            fctx.filter_state,
-            fctx.filter_results,
-            fctx.structured_metadata,
-            fctx.executed_branch_filters,
-            fctx.executed_filter_indices,
-            fctx.body_done_indices,
-        )
+        pipeline.execute_http_response_body_with_response_header(&mut loan.context, body, end_of_stream, Some(resp))
     };
-    ctx.response_body_bytes = response_body_bytes;
-    ctx.cluster = cluster;
-    ctx.upstream = upstream;
-    ctx.extensions = extensions;
-    ctx.filter_metadata = filter_metadata;
-    ctx.filter_state = filter_state;
-    ctx.filter_results = filter_results;
-    ctx.structured_metadata = structured_metadata;
-    ctx.cached_executed_branch_filters = executed_branch_filters;
-    ctx.cached_executed_filter_indices = executed_indices;
-    ctx.cached_body_done_indices = body_done;
 
     match result {
         Ok(FilterAction::Reject(rejection)) => {

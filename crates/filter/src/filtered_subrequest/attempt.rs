@@ -138,6 +138,7 @@ fn decided_by_caller(result: &AttemptResult) -> bool {
             response.as_ref(),
             Err(SubRequestError::InvalidRequest(_)
                 | SubRequestError::AdmissionTimeout { .. }
+                | SubRequestError::AdmissionUnavailable { .. }
                 | SubRequestError::CircuitOpen { .. }
                 | SubRequestError::ResponseTooLarge { .. })
         ),

@@ -1036,8 +1036,9 @@ impl FilteredSubrequestExecutor {
         let transport_outcome = NestedTransportOutcome::new(&in_transport);
         filter_ctx.extensions.insert(transport_outcome.clone());
         filter_ctx.enable_stream_chunk_emission(self.max_state_bytes);
-        // Counts each peer dial, including address-fallback retries. Stays zero
-        // when outbound filters reject before the attempt loop.
+        // Incremented inside RequestProgress when a dial starts (after circuit
+        // and admission). Stays zero for pre-dial rejection or open-circuit /
+        // admission timeout; survives cancel after dial start.
         let dial_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         // A callout may stage a pre-resolved upstream (for example a URL prepared
         // via `prepare_url_target`) so the executor dials a specific destination
@@ -1446,7 +1447,7 @@ impl FilteredSubrequestExecutor {
                             response = Err(SubRequestError::DeadlineExceeded);
                             break;
                         }
-                        let progress = RequestProgress::default();
+                        let progress = RequestProgress::with_dial_counter(Arc::clone(&dial_attempts));
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
@@ -1457,9 +1458,6 @@ impl FilteredSubrequestExecutor {
                         }
                         response = match peer {
                             Ok(peer) => {
-                                // Count only when a transport dial can start; peer
-                                // prep failures never reach the wire.
-                                dial_attempts.fetch_add(1, Ordering::Relaxed);
                                 request_client
                                     .send_streaming_with_progress(peer, &request, attempt_budget, limits.clone(), Some(&framework_headers), Some(&progress))
                                     .await
@@ -1489,7 +1487,7 @@ impl FilteredSubrequestExecutor {
                             attempt = None;
                             break;
                         }
-                        let progress = RequestProgress::default();
+                        let progress = RequestProgress::with_dial_counter(Arc::clone(&dial_attempts));
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
                             selected.address = Arc::clone(address);
@@ -1500,9 +1498,6 @@ impl FilteredSubrequestExecutor {
                         }
                         let outcome = match peer {
                             Ok(peer) => {
-                                // Count only when a transport dial can start; peer
-                                // prep failures never reach the wire.
-                                dial_attempts.fetch_add(1, Ordering::Relaxed);
                                 match request_client
                                     .execute_with_progress(peer, &request, self.max_response_bytes.min(pipeline.response_buffer_limit()), attempt_budget, Some(&framework_headers), &progress)
                                     .await
@@ -1554,7 +1549,20 @@ impl FilteredSubrequestExecutor {
                 };
                 #[cfg(feature = "bandwidth")]
                 if upload.as_ref().and_then(|upload| upload.take_error()).is_some() {
-                    return Ok(RawResponse::Rejected(Rejection::status(504)));
+                    // Upload pacing timed out before/during the exchange: surface
+                    // DeadlineExceeded so callers do not treat it as a real
+                    // upstream 504 (which leaves transport_failure unset).
+                    return Ok(RawResponse::Complete(SubrequestOutcome {
+                        response: SubResponse {
+                            version: http::Version::HTTP_11,
+                            status: 504,
+                            headers: HeaderMap::new(),
+                            body: Bytes::new(),
+                            trailers: None,
+                        },
+                        origin: ResponseOrigin::Local,
+                        transport_error: Some(TransportFailure::DeadlineExceeded),
+                    }));
                 }
                 // A cluster-staged callout reports every attempt to passive
                 // health, then retries under the cluster's policy when it allows.
