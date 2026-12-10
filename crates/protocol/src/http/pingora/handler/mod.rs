@@ -87,6 +87,9 @@ mod body_prefix;
 mod body_util;
 /// Passive health checking utilities.
 pub(in crate::http) mod health_util;
+/// Response-body context loans returned on hook return and unwind.
+#[cfg(test)]
+mod loan_tests;
 /// Fallback access log emission and response filter cleanup.
 pub(in crate::http) mod logging_util;
 /// Request metrics emission utilities.

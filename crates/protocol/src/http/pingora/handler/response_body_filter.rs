@@ -19,7 +19,7 @@ use tracing::{debug, error};
 use super::{
     super::context::PingoraRequestCtx,
     body_util::{
-        BodyFilterOutput, accumulate_stream_buffer, check_body_size_limit, exceeds_body_ceiling, release_stream_buffer,
+        accumulate_stream_buffer, check_body_size_limit, exceeds_body_ceiling, release_stream_buffer,
         suppress_stream_buffer_chunk,
     },
 };
@@ -141,16 +141,18 @@ pub(in crate::http) fn run_response_body(
         _ => tracing::error!("unhandled BodyMode variant in response body filter"),
     }
 
-    let (result, response_body_bytes, output) = {
-        let (mut fctx, response_header) = ctx
-            .response_body_context_for(pipeline)
+    let result = {
+        let mut loan = ctx
+            .lend_response_body_context(pipeline)
             .ok_or_else(|| "request snapshot not set when response body hooks are active".to_owned())?;
-        let r =
-            pipeline.execute_http_response_body_with_response_header(&mut fctx, body, end_of_stream, response_header);
-        (r, fctx.response_body_bytes, BodyFilterOutput::take_from(&mut fctx))
+        let response_header = loan.response_header;
+        pipeline.execute_http_response_body_with_response_header(
+            &mut loan.context,
+            body,
+            end_of_stream,
+            response_header,
+        )
     };
-    ctx.response_body_bytes = response_body_bytes;
-    output.write_back(ctx);
 
     match result {
         Ok(
