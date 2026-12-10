@@ -310,12 +310,6 @@ pub enum CalloutResponse {
 /// Marked `#[non_exhaustive]` so future classified outcomes can be added
 /// without breaking downstream `match` arms.
 #[non_exhaustive]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Response carries CalloutResponse/SubResponse by value; boxing \
-              would churn every callout match for an 8-byte trailer pointer \
-              added in #1740"
-)]
 pub enum CalloutOutcome {
     /// The outbound chain produced a response — buffered or streaming.
     Response(CalloutResponse),

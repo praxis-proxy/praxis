@@ -175,7 +175,7 @@ impl TrustedHeaderMutation {
             Self::Set(name, value) => {
                 headers.insert(name.clone(), value.clone());
             },
-            Self::Add(name, value) => match http::header::HeaderValue::from_str(value) {
+            Self::Add(name, value) => match http::header::HeaderValue::from_bytes(value.as_bytes()) {
                 Ok(value) => {
                     headers.append(name.clone(), value);
                 },
@@ -1349,7 +1349,7 @@ impl HttpFilterContext<'_> {
         let adds = self.extra_request_headers.iter().filter_map(|(name, value)| {
             let valid = HeaderName::from_bytes(name.as_bytes())
                 .ok()
-                .filter(|_| http::header::HeaderValue::from_str(value).is_ok());
+                .filter(|_| http::header::HeaderValue::from_bytes(value.as_bytes()).is_ok());
             if valid.is_none() {
                 tracing::warn!(header = %name, "skipping invalid promoted header");
             }

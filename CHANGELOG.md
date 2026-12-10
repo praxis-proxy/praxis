@@ -64,6 +64,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Preserve UTF-8 bytes when promoting JSON body fields to request headers.
+
 - Subrequest collectors on the Pingora HTTP/2 backend drain terminal
   trailers before treating the stream as complete, so a body followed by
   trailers (the usual unary gRPC shape) no longer fails with

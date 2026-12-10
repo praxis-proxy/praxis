@@ -258,6 +258,10 @@ pub(in crate::http) async fn execute(
             apply_request_mutations_to_session(session, &header_mutations);
             let req_headers = session.req_header_mut();
             for (name, value) in extra_headers {
+                let Ok(value) = http::HeaderValue::try_from(value.into_bytes()) else {
+                    warn!(header = %name, "skipping invalid promoted header");
+                    continue;
+                };
                 // Most promoted names are `Cow::Borrowed` statics
                 // ("X-Forwarded-For", …): Pingora converts a &'static
                 // str zero-copy, while `into_owned` heap-copied every
