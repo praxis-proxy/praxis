@@ -62,7 +62,10 @@ struct ClusterRefInner {
 }
 
 impl ClusterRef {
-    /// Resolve `cluster` into a handle, for callers outside a pipeline build.
+    /// Resolve a cluster from a validated configuration for use outside a pipeline build.
+    ///
+    /// This method assumes configuration validation has already checked endpoint
+    /// addresses and weights.
     ///
     /// A chain-binding factory should call [`ChainBindingContext::cluster`]
     /// instead: it checks the name against the top-level `clusters:` and hands
