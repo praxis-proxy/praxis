@@ -482,6 +482,7 @@ fn backend_listener(address: &str) -> Listener {
         name: "backend".to_owned(),
         protocol: ProtocolKind::default(),
         tcp_session_timeout_ms: None,
+        tcp_idle_timeout_ms: None,
         tcp_max_duration_secs: None,
         tls: None,
         upstream: None,

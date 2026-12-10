@@ -69,9 +69,9 @@ const UNKNOWN_ADDR: &str = "unknown";
 
 /// hyper-backed raw TCP/L4 protocol implementation.
 ///
-/// Groups TCP listeners by `(upstream, cluster, idle timeout, max duration)`
-/// the way the Pingora adapter does and registers one runtime service per
-/// group, accepting on every socket of the group.
+/// Groups TCP listeners by `(upstream, cluster, session timeout, idle
+/// timeout, max duration)` the way the Pingora adapter does and registers one
+/// runtime service per group, accepting on every socket of the group.
 pub struct HyperTcp;
 
 impl HyperTcp {

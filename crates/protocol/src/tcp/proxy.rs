@@ -69,6 +69,13 @@ pub(crate) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// hold a connection (and semaphore permit) indefinitely.
 const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Grace period for the FIN handshake after an idle or session timeout.
+///
+/// A peer that stopped reading can leave `shutdown` blocked on a full
+/// socket buffer, which would hold the connection permit. The buffered
+/// data is best-effort by this point, so give up after a short wait.
+const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Claims held from TCP admission until upstream and downstream close.
 pub(super) struct TcpAdmission {
     /// Descriptor forecast claim, settled on upstream connection.
@@ -215,6 +222,9 @@ pub(crate) struct PingoraTcpProxy {
     /// Optional session timeout for the bidirectional forwarding phase.
     session_timeout: Option<Duration>,
 
+    /// Optional idle timeout for the bidirectional forwarding phase.
+    idle_timeout: Option<Duration>,
+
     /// Swappable filter pipeline for TCP filter hooks.
     pipeline: Arc<ArcSwap<FilterPipeline>>,
 
@@ -230,6 +240,7 @@ impl PingoraTcpProxy {
         cluster: Option<Arc<str>>,
         pipeline: Arc<ArcSwap<FilterPipeline>>,
         session_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
         max_duration: Option<Duration>,
         connection_semaphore: Option<Arc<Semaphore>>,
         allow_private_upstreams: bool,
@@ -247,6 +258,7 @@ impl PingoraTcpProxy {
             listener_ports: ports_by_listener(&listener_names),
             listener_names,
             session_timeout,
+            idle_timeout,
             pipeline,
             upstream_addr,
         }
@@ -298,8 +310,12 @@ impl PingoraTcpProxy {
     /// Run bidirectional forwarding, returning the close reason.
     ///
     /// The reason lets the `connection_close` log distinguish a force-close
-    /// from a genuine completion. The copy is optionally wrapped in a
-    /// max-duration timeout.
+    /// from a genuine completion. The copy is bounded by the session, idle,
+    /// and max-duration deadlines; whichever expires first wins.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "forwarding setup, deadline selection, and graceful close in one path"
+    )]
     async fn forward<S>(
         &self,
         session: &mut S,
@@ -310,22 +326,25 @@ impl PingoraTcpProxy {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        let idle = self.idle_timeout.map(|_| IdleTracker::new());
         let mut counted = CountingStream {
             inner: session,
             counters: state.counters,
+            idle: idle.as_ref(),
         };
-        let copy_fut = async {
-            let copy_future = tokio::io::copy_bidirectional(&mut counted, upstream);
-            match self.session_timeout {
-                Some(timeout) => forward_with_timeout(copy_future, shutdown_rx, timeout, state.upstream_addr).await,
-                // Config validation applies a default session timeout to every
-                // TCP listener, so this arm is reachable only for a proxy
-                // constructed programmatically without one.
-                None => forward_no_timeout(copy_future, shutdown_rx, state.upstream_addr).await,
-            }
+        let mut tracked_upstream = ActivityStream {
+            inner: upstream,
+            idle: idle.as_ref(),
         };
-
-        if let Some(deadline) = state.deadline {
+        let copy_fut = forward_with_limits(
+            tokio::io::copy_bidirectional(&mut counted, &mut tracked_upstream),
+            shutdown_rx,
+            self.session_timeout,
+            self.idle_timeout,
+            idle.as_ref(),
+            state.upstream_addr,
+        );
+        let reason = if let Some(deadline) = state.deadline {
             if let Ok(r) = tokio::time::timeout_at(deadline, copy_fut).await {
                 r
             } else {
@@ -337,7 +356,25 @@ impl PingoraTcpProxy {
             }
         } else {
             copy_fut.await
+        };
+
+        if matches!(reason, TcpCloseReason::IdleTimeout | TcpCloseReason::SessionTimeout) {
+            // Bound the whole close by one grace period and the max-duration
+            // deadline, whichever is sooner.
+            let now = tokio::time::Instant::now();
+            let close_deadline = now + SHUTDOWN_GRACE_TIMEOUT;
+            let close_deadline = state
+                .deadline
+                .map_or(close_deadline, |deadline| deadline.min(close_deadline));
+            close_both_quietly(
+                &mut *counted.inner,
+                &mut *tracked_upstream.inner,
+                state.upstream_addr,
+                close_deadline,
+            )
+            .await;
         }
+        reason
     }
 
     /// Run TCP connect filters with caller-owned state for timeout cleanup.
@@ -628,12 +665,13 @@ pub(super) fn build_group_proxy(
     fallback_pipeline: &Arc<ArcSwap<FilterPipeline>>,
     config: &Config,
 ) -> PingoraTcpProxy {
-    let (upstream_opt, cluster_opt, timeout_ms, max_dur_secs) = group_key;
+    let (upstream_opt, cluster_opt, session_ms, idle_ms, max_dur_secs) = group_key;
     let pipeline = listeners
         .first()
         .and_then(|l| pipelines.get(&l.name))
         .map_or_else(|| Arc::clone(fallback_pipeline), Arc::clone);
-    let session_timeout = timeout_ms.map(Duration::from_millis);
+    let session_timeout = session_ms.map(Duration::from_millis);
+    let idle_timeout = idle_ms.map(Duration::from_millis);
     let max_duration = max_dur_secs.map(Duration::from_secs);
     let connection_semaphore = listeners
         .first()
@@ -645,6 +683,7 @@ pub(super) fn build_group_proxy(
         cluster_opt.clone().map(Arc::from),
         pipeline,
         session_timeout,
+        idle_timeout,
         max_duration,
         connection_semaphore,
         config.insecure_options.allow_private_upstreams,
@@ -933,6 +972,8 @@ enum TcpCloseReason {
     Shutdown,
     /// The hard `session_timeout` deadline elapsed.
     SessionTimeout,
+    /// No bytes moved in either direction for the `idle_timeout`.
+    IdleTimeout,
     /// The overall `max_duration` elapsed and the session was force-closed.
     MaxDuration,
 }
@@ -945,52 +986,149 @@ impl TcpCloseReason {
             Self::Error => "error",
             Self::Shutdown => "shutdown",
             Self::SessionTimeout => "session_timeout",
+            Self::IdleTimeout => "idle_timeout",
             Self::MaxDuration => "max_duration",
         }
     }
 }
 
-/// Forward under a hard session deadline, returning the close reason on shutdown or timeout.
-async fn forward_with_timeout<F: Future<Output = io::Result<(u64, u64)>>>(
+/// Forward until the copy completes, the server shuts down, or a deadline expires.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the forwarding phase carries its limits and diagnostics"
+)]
+async fn forward_with_limits<F: Future<Output = io::Result<(u64, u64)>>>(
     copy_future: F,
     shutdown_rx: &mut watch::Receiver<bool>,
-    timeout: Duration,
+    session_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    idle: Option<&IdleTracker>,
     upstream_addr: &str,
 ) -> TcpCloseReason {
     tokio::select! {
         biased;
         _ = shutdown_rx.changed() => TcpCloseReason::Shutdown,
-        r = tokio::time::timeout(timeout, copy_future) => match r {
-            Ok(Ok(_)) => TcpCloseReason::Completed,
-            Ok(Err(e)) => {
-                warn!(upstream = %upstream_addr, error = %e, phase = "forward", "connection_error");
-                TcpCloseReason::Error
-            },
-            Err(_) => {
-                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-                warn!(upstream = %upstream_addr, timeout_ms, "TCP session timed out");
-                TcpCloseReason::SessionTimeout
-            },
+        r = copy_future => classify_copy(r, upstream_addr),
+        _ = sleep_for(session_timeout) => {
+            let timeout_ms = session_timeout.map_or(0, |timeout| {
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+            });
+            warn!(upstream = %upstream_addr, timeout_ms, "TCP session timed out");
+            TcpCloseReason::SessionTimeout
+        },
+        _ = wait_for_idle(idle, idle_timeout) => {
+            let timeout_ms = idle_timeout.map_or(0, |timeout| {
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+            });
+            warn!(upstream = %upstream_addr, timeout_ms, "TCP session idle timeout elapsed");
+            TcpCloseReason::IdleTimeout
         },
     }
 }
 
-/// Forward without timeout, returning the close reason on shutdown.
-async fn forward_no_timeout<F: Future<Output = io::Result<(u64, u64)>>>(
-    copy_future: F,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    upstream_addr: &str,
-) -> TcpCloseReason {
-    tokio::select! {
-        biased;
-        _ = shutdown_rx.changed() => TcpCloseReason::Shutdown,
-        r = copy_future => match r {
-            Ok(_) => TcpCloseReason::Completed,
-            Err(e) => {
-                warn!(upstream = %upstream_addr, error = %e, phase = "forward", "connection_error");
-                TcpCloseReason::Error
-            },
+/// Classify the bidirectional copy result for the close log.
+fn classify_copy(result: io::Result<(u64, u64)>, upstream_addr: &str) -> TcpCloseReason {
+    match result {
+        Ok(_) => TcpCloseReason::Completed,
+        Err(e) => {
+            warn!(upstream = %upstream_addr, error = %e, phase = "forward", "connection_error");
+            TcpCloseReason::Error
         },
+    }
+}
+
+/// Sleep for an optional duration, or forever when it is unset.
+async fn sleep_for(timeout: Option<Duration>) {
+    match timeout {
+        Some(timeout) => tokio::time::sleep(timeout).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Return once no byte has moved in either direction for `timeout`.
+///
+/// Recomputes the remaining time after each sleep, so activity resets the
+/// deadline without needing a timer per read or write. Stays pending forever
+/// when idle detection is off for the listener.
+async fn wait_for_idle(idle: Option<&IdleTracker>, timeout: Option<Duration>) {
+    let (Some(timeout), Some(idle)) = (timeout, idle) else {
+        return std::future::pending::<()>().await;
+    };
+    loop {
+        let idle_for = idle.idle_for();
+        if idle_for >= timeout {
+            return;
+        }
+        tokio::time::sleep(timeout.saturating_sub(idle_for)).await;
+    }
+}
+
+/// Remaining time in a close attempt, or zero once the deadline passed.
+fn close_budget(deadline: tokio::time::Instant) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now())
+}
+
+/// Close both directions concurrently under the same deadline.
+///
+/// Starting the attempts together keeps one stalled half from consuming the
+/// budget before the other half has sent its FIN.
+async fn close_both_quietly<C, U>(client: &mut C, upstream: &mut U, upstream_addr: &str, deadline: tokio::time::Instant)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::join!(
+        shutdown_quietly(client, upstream_addr, deadline),
+        shutdown_quietly(upstream, upstream_addr, deadline)
+    );
+    tokio::join!(
+        drain_quietly(client, upstream_addr, deadline),
+        drain_quietly(upstream, upstream_addr, deadline)
+    );
+}
+
+/// Shut down a stream's write half, logging rather than failing the close path.
+///
+/// Bounded by `deadline` so a peer that stopped reading cannot block the flush
+/// and hold the connection permit.
+async fn shutdown_quietly<S: AsyncWrite + Unpin>(stream: &mut S, upstream_addr: &str, deadline: tokio::time::Instant) {
+    let budget = close_budget(deadline);
+    if budget.is_zero() {
+        debug!(upstream = %upstream_addr, "skipping TCP stream shutdown after the deadline");
+        return;
+    }
+    match tokio::time::timeout(budget, stream.shutdown()).await {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => debug!(upstream = %upstream_addr, error = %e, "could not shut down TCP stream"),
+        Err(_) => {
+            let timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+            debug!(upstream = %upstream_addr, timeout_ms, "TCP stream shutdown timed out");
+        },
+    }
+}
+
+/// Read and discard buffered input until EOF or the close deadline.
+async fn drain_quietly<S: AsyncRead + Unpin>(stream: &mut S, upstream_addr: &str, deadline: tokio::time::Instant) {
+    let budget = close_budget(deadline);
+    if budget.is_zero() {
+        return;
+    }
+    let mut buf = [0_u8; 4_096];
+    let result = tokio::time::timeout(budget, async {
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return,
+                Ok(_) => {},
+                Err(e) => {
+                    debug!(upstream = %upstream_addr, error = %e, "TCP stream drain ended");
+                    return;
+                },
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        debug!(upstream = %upstream_addr, "TCP stream drain timed out");
     }
 }
 
@@ -1021,17 +1159,60 @@ impl ByteCounters {
     }
 }
 
+/// Monotonic last-activity clock shared by both forwarding directions.
+///
+/// Stored as nanoseconds since construction so the read and write hot paths
+/// only need one relaxed atomic store, while the idle comparison keeps
+/// sub-millisecond resolution.
+struct IdleTracker {
+    /// Reference point for the stored nanosecond offset.
+    started: tokio::time::Instant,
+
+    /// Nanoseconds since `started` at the last successful read or write.
+    last_activity_ns: AtomicU64,
+}
+
+impl IdleTracker {
+    /// Start a tracker whose idle clock begins now.
+    fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            last_activity_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Record activity in either direction.
+    fn touch(&self) {
+        self.last_activity_ns
+            .store(elapsed_nanos(self.started), Ordering::Relaxed);
+    }
+
+    /// Time since the last recorded activity.
+    fn idle_for(&self) -> Duration {
+        Duration::from_nanos(elapsed_nanos(self.started).saturating_sub(self.last_activity_ns.load(Ordering::Relaxed)))
+    }
+}
+
+/// Nanoseconds elapsed since `started`, saturating instead of truncating.
+fn elapsed_nanos(started: tokio::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Downstream stream wrapper that tallies bytes as they pass through.
 ///
 /// Wrapping only the client side is sufficient: bytes read from the client
 /// are the client-to-upstream direction and bytes written to the client are
-/// the upstream-to-client direction.
+/// the upstream-to-client direction. Both directions record activity on the
+/// shared [`IdleTracker`] when the listener has an idle timeout.
 struct CountingStream<'a, S> {
     /// The wrapped downstream session.
     inner: &'a mut S,
 
     /// Shared totals updated on every successful poll.
     counters: &'a ByteCounters,
+
+    /// Activity clock shared with the upstream wrapper, if idle detection is on.
+    idle: Option<&'a IdleTracker>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<'_, S> {
@@ -1041,6 +1222,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<'_, S> {
         if poll.is_ready() {
             let read = buf.filled().len().saturating_sub(before);
             self.counters.received.fetch_add(read as u64, Ordering::Relaxed);
+            if read > 0
+                && let Some(idle) = self.idle
+            {
+                idle.touch();
+            }
         }
         poll
     }
@@ -1051,6 +1237,58 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<'_, S> {
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(written)) = &poll {
             self.counters.sent.fetch_add(*written as u64, Ordering::Relaxed);
+            if *written > 0
+                && let Some(idle) = self.idle
+            {
+                idle.touch();
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Upstream stream wrapper that records activity for the idle clock.
+///
+/// The downstream wrapper already counts bytes; this one only feeds the idle
+/// tracker so bytes moving upstream-to-client also reset the deadline.
+struct ActivityStream<'a, S> {
+    /// The wrapped upstream stream.
+    inner: &'a mut S,
+
+    /// Activity clock shared with the downstream wrapper, if idle detection is on.
+    idle: Option<&'a IdleTracker>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<'_, S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if poll.is_ready()
+            && buf.filled().len() > before
+            && let Some(idle) = self.idle
+        {
+            idle.touch();
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<'_, S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &poll
+            && *written > 0
+            && let Some(idle) = self.idle
+        {
+            idle.touch();
         }
         poll
     }
@@ -1228,25 +1466,107 @@ fn ports_by_listener(names: &HashMap<String, ::metrics::SharedString>) -> HashMa
     reason = "tests"
 )]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::{Mutex, atomic::AtomicUsize};
 
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
 
+    /// A stream whose write half never finishes shutting down.
+    struct StalledShutdown;
+
+    /// A stream with an immediate shutdown and a drain that records when it starts.
+    struct RecordingDrainStream {
+        drained: Rc<Cell<bool>>,
+    }
+
+    impl AsyncRead for RecordingDrainStream {
+        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            self.drained.set(true);
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for RecordingDrainStream {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A stalled shutdown that records whether its write half was attempted.
+    struct RecordingStalledShutdown(Rc<Cell<bool>>);
+
+    impl AsyncRead for RecordingStalledShutdown {
+        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for RecordingStalledShutdown {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0.set(true);
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StalledShutdown {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
     #[tokio::test]
     async fn forward_completed_returns_completed_reason() {
         let (_tx, mut rx) = watch::channel(false);
-        let reason = forward_no_timeout(async { Ok((5_u64, 7_u64)) }, &mut rx, "10.0.0.1:5432").await;
+        let idle = IdleTracker::new();
+        let reason = forward_with_limits(
+            async { Ok((5_u64, 7_u64)) },
+            &mut rx,
+            None,
+            None,
+            Some(&idle),
+            "10.0.0.1:5432",
+        )
+        .await;
         assert_eq!(reason, TcpCloseReason::Completed, "clean completion is 'completed'");
     }
 
     #[tokio::test]
     async fn forward_error_returns_error_reason() {
         let (_tx, mut rx) = watch::channel(false);
-        let reason = forward_no_timeout(
+        let idle = IdleTracker::new();
+        let reason = forward_with_limits(
             async { Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")) },
             &mut rx,
+            None,
+            None,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
@@ -1261,9 +1581,13 @@ mod tests {
     async fn forward_shutdown_returns_shutdown_reason() {
         let (tx, mut rx) = watch::channel(false);
         tx.send(true).expect("send shutdown");
-        let reason = forward_no_timeout(
+        let idle = IdleTracker::new();
+        let reason = forward_with_limits(
             std::future::pending::<io::Result<(u64, u64)>>(),
             &mut rx,
+            None,
+            None,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
@@ -1275,19 +1599,285 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_idle_timeout_returns_session_timeout_reason() {
+    async fn forward_session_timeout_returns_session_timeout_reason() {
         let (_tx, mut rx) = watch::channel(false);
-        let reason = forward_with_timeout(
+        let idle = IdleTracker::new();
+        let reason = forward_with_limits(
             std::future::pending::<io::Result<(u64, u64)>>(),
             &mut rx,
-            Duration::from_millis(5),
+            Some(Duration::from_millis(5)),
+            None,
+            Some(&idle),
             "10.0.0.1:5432",
         )
         .await;
         assert_eq!(
             reason,
             TcpCloseReason::SessionTimeout,
-            "an idle-timeout close must not be logged as 'completed'"
+            "a hard session deadline must not be logged as 'completed'"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_idle_timeout_returns_idle_timeout_reason() {
+        let (_tx, mut rx) = watch::channel(false);
+        let idle = IdleTracker::new();
+        let reason = forward_with_limits(
+            std::future::pending::<io::Result<(u64, u64)>>(),
+            &mut rx,
+            None,
+            Some(Duration::from_millis(5)),
+            Some(&idle),
+            "10.0.0.1:5432",
+        )
+        .await;
+        assert_eq!(
+            reason,
+            TcpCloseReason::IdleTimeout,
+            "an idle close must be distinguished from a hard session deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_tracker_resets_on_touch() {
+        let idle = IdleTracker::new();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            idle.idle_for(),
+            Duration::from_secs(2),
+            "the tracker starts idle from construction"
+        );
+        idle.touch();
+        assert_eq!(idle.idle_for(), Duration::ZERO, "activity resets the idle clock");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_idle_fires_after_the_configured_window() {
+        let idle = IdleTracker::new();
+        let wait = wait_for_idle(Some(&idle), Some(Duration::from_secs(5)));
+        tokio::pin!(wait);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut wait).await.is_err(),
+            "the idle future must stay pending before the window elapses"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("the idle future should complete once the window elapses");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_extends_the_idle_deadline() {
+        let idle = IdleTracker::new();
+        let wait = wait_for_idle(Some(&idle), Some(Duration::from_secs(10)));
+        tokio::pin!(wait);
+
+        // Poll once so the waiter arms its sleep for the first window.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut wait).await.is_err(),
+            "the idle future must stay pending before the window elapses"
+        );
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        idle.touch();
+
+        // Let the armed sleep expire, then poll again. The waiter must
+        // recheck the clock after waking instead of firing on the stale
+        // deadline.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut wait).await.is_err(),
+            "activity before the deadline must extend it"
+        );
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("the extended idle window should eventually elapse");
+    }
+
+    #[tokio::test]
+    async fn wait_for_idle_without_a_timeout_stays_pending() {
+        let idle = IdleTracker::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), wait_for_idle(Some(&idle), None))
+                .await
+                .is_err(),
+            "an unset idle timeout must never close the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_idle_without_a_tracker_stays_pending() {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                wait_for_idle(None, Some(Duration::from_millis(1)))
+            )
+            .await
+            .is_err(),
+            "a listener without idle detection must never close the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_quietly_closes_the_write_half() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (mut stream, mut peer) = tokio::io::duplex(8);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+        shutdown_quietly(&mut stream, "10.0.0.1:5432", deadline).await;
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            peer.read(&mut byte).await.expect("peer read"),
+            0,
+            "shutdown must send EOF to the peer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_quietly_gives_up_on_a_stalled_peer() {
+        let mut stream = StalledShutdown;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+        let shutdown = shutdown_quietly(&mut stream, "10.0.0.1:5432", deadline);
+        tokio::pin!(shutdown);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut shutdown)
+                .await
+                .is_err(),
+            "a stalled shutdown must not complete before the grace period"
+        );
+        tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT).await;
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .expect("the shutdown must give up after the grace period");
+    }
+
+    #[tokio::test]
+    async fn shutdown_quietly_skips_after_the_deadline() {
+        let mut stream = StalledShutdown;
+        let deadline = tokio::time::Instant::now();
+        let shutdown = shutdown_quietly(&mut stream, "10.0.0.1:5432", deadline);
+        tokio::time::timeout(Duration::from_millis(1), shutdown)
+            .await
+            .expect("an elapsed close deadline must not wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_both_starts_both_attempts_before_the_deadline() {
+        let client_attempted = Rc::new(Cell::new(false));
+        let upstream_attempted = Rc::new(Cell::new(false));
+        let mut client = RecordingStalledShutdown(Rc::clone(&client_attempted));
+        let mut upstream = RecordingStalledShutdown(Rc::clone(&upstream_attempted));
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+
+        let close = close_both_quietly(&mut client, &mut upstream, "10.0.0.1:5432", deadline);
+        tokio::pin!(close);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut close)
+                .await
+                .is_err()
+        );
+
+        assert!(client_attempted.get(), "the client shutdown must start");
+        assert!(
+            upstream_attempted.get(),
+            "the upstream shutdown must start even when the client stalls"
+        );
+
+        tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT).await;
+        tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("both attempts must finish at the shared deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_both_starts_upstream_shutdown_before_draining() {
+        let client_drained = Rc::new(Cell::new(false));
+        let upstream_shutdown = Rc::new(Cell::new(false));
+        let mut client = RecordingDrainStream {
+            drained: Rc::clone(&client_drained),
+        };
+        let mut upstream = RecordingStalledShutdown(Rc::clone(&upstream_shutdown));
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+
+        let close = close_both_quietly(&mut client, &mut upstream, "10.0.0.1:5432", deadline);
+        tokio::pin!(close);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut close)
+                .await
+                .is_err()
+        );
+
+        assert!(
+            upstream_shutdown.get(),
+            "the upstream FIN must start with the client shutdown"
+        );
+        assert!(
+            !client_drained.get(),
+            "the client must not drain before both shutdowns are initiated"
+        );
+
+        tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT).await;
+        tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("both attempts must finish at the shared deadline");
+    }
+
+    #[tokio::test]
+    async fn close_both_quietly_drains_buffered_input() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client, mut client_peer) = tokio::io::duplex(64);
+        let (mut upstream, mut upstream_peer) = tokio::io::duplex(64);
+        client_peer.write_all(b"pending").await.expect("client peer write");
+        client_peer.shutdown().await.expect("client peer shutdown");
+        upstream_peer.write_all(b"pending").await.expect("upstream peer write");
+        upstream_peer.shutdown().await.expect("upstream peer shutdown");
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+        close_both_quietly(&mut client, &mut upstream, "10.0.0.1:5432", deadline).await;
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            client.read(&mut byte).await.expect("client read"),
+            0,
+            "client buffered input is drained before the stream is dropped"
+        );
+        assert_eq!(
+            upstream.read(&mut byte).await.expect("upstream read"),
+            0,
+            "upstream buffered input is drained before the stream is dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_stream_records_both_directions() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let idle = IdleTracker::new();
+        let (mut proxy_side, mut peer) = tokio::io::duplex(64);
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        peer.write_all(b"upstream").await.expect("peer write");
+        let mut stream = ActivityStream {
+            inner: &mut proxy_side,
+            idle: Some(&idle),
+        };
+        let mut buf = [0_u8; 8];
+        stream.read_exact(&mut buf).await.expect("stream read");
+        assert_eq!(
+            idle.idle_for(),
+            Duration::ZERO,
+            "bytes read from upstream reset the idle clock"
+        );
+
+        tokio::time::advance(Duration::from_secs(3)).await;
+        stream.write_all(b"downstream").await.expect("stream write");
+        peer.read_exact(&mut [0_u8; 10]).await.expect("peer read");
+        assert_eq!(
+            idle.idle_for(),
+            Duration::ZERO,
+            "bytes written upstream reset the idle clock"
         );
     }
 
@@ -1296,10 +1886,12 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let counters = ByteCounters::default();
+        let idle = IdleTracker::new();
         let (mut client, mut peer) = tokio::io::duplex(64);
         let mut counted = CountingStream {
             inner: &mut client,
             counters: &counters,
+            idle: Some(&idle),
         };
 
         peer.write_all(b"12345").await.expect("peer write");
@@ -1320,10 +1912,12 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let counters = ByteCounters::default();
+        let idle = IdleTracker::new();
         let (mut client, mut peer) = tokio::io::duplex(64);
         let mut counted = CountingStream {
             inner: &mut client,
             counters: &counters,
+            idle: Some(&idle),
         };
 
         peer.write_all(b"partial").await.expect("peer write");
@@ -1346,6 +1940,7 @@ mod tests {
         assert_eq!(TcpCloseReason::Error.as_str(), "error");
         assert_eq!(TcpCloseReason::Shutdown.as_str(), "shutdown");
         assert_eq!(TcpCloseReason::SessionTimeout.as_str(), "session_timeout");
+        assert_eq!(TcpCloseReason::IdleTimeout.as_str(), "idle_timeout");
         assert_eq!(TcpCloseReason::MaxDuration.as_str(), "max_duration");
     }
 
@@ -2486,6 +3081,7 @@ mod tests {
                 None,
                 Arc::new(ArcSwap::from_pointee(pipeline)),
                 Some(Duration::from_secs(10)),
+                None,
                 Some(maximum),
                 None,
                 true,

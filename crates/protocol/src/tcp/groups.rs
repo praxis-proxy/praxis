@@ -17,8 +17,8 @@ use praxis_core::{
 // Types
 // -----------------------------------------------------------------------------
 
-/// Grouping key: `(upstream, cluster, idle_timeout_ms, max_duration_secs)`.
-pub(super) type TcpGroupKey = (Option<String>, Option<String>, Option<u64>, Option<u64>);
+/// Grouping key: `(upstream, cluster, session_timeout_ms, idle_timeout_ms, max_duration_secs)`.
+pub(super) type TcpGroupKey = (Option<String>, Option<String>, Option<u64>, Option<u64>, Option<u64>);
 
 // -----------------------------------------------------------------------------
 // Validation
@@ -63,7 +63,8 @@ pub fn validate_tcp_groups(config: &Config) -> Result<(), ProxyError> {
 // Grouping
 // -----------------------------------------------------------------------------
 
-/// Group TCP listeners by `(upstream, cluster, idle_timeout, max_duration)`.
+/// Group TCP listeners by `(upstream, cluster, session_timeout, idle_timeout,
+/// max_duration)`.
 pub(super) fn group_tcp_listeners(config: &Config) -> HashMap<TcpGroupKey, Vec<&Listener>> {
     let mut groups: HashMap<TcpGroupKey, Vec<&Listener>> = HashMap::new();
     for listener in &config.listeners {
@@ -74,6 +75,7 @@ pub(super) fn group_tcp_listeners(config: &Config) -> HashMap<TcpGroupKey, Vec<&
             listener.upstream.clone(),
             listener.cluster.clone(),
             listener.tcp_session_timeout_ms,
+            listener.tcp_idle_timeout_ms,
             listener.tcp_max_duration_secs,
         );
         groups.entry(key).or_default().push(listener);
@@ -87,8 +89,9 @@ pub(super) fn group_tcp_listeners(config: &Config) -> HashMap<TcpGroupKey, Vec<&
 
 /// Reject TCP groups where listeners have inconsistent settings.
 ///
-/// All listeners sharing the same `(upstream, cluster, timeout)`
-/// key are served by a single backend service, which uses
+/// All listeners sharing the same `(upstream, cluster, session timeout,
+/// idle timeout, max duration)` key are served by a single backend service,
+/// which uses
 /// one pipeline and one connection semaphore. Differing
 /// `filter_chains` or `max_connections` would be silently
 /// discarded; this check surfaces the misconfiguration early.
@@ -152,7 +155,14 @@ listeners:
 
         assert_eq!(groups.len(), 1, "same upstream + timeout should produce one group");
         let default_timeout = config.listeners[0].tcp_session_timeout_ms;
-        let key = (Some("10.0.0.1:5432".to_owned()), None, default_timeout, None);
+        let idle_timeout = config.listeners[0].tcp_idle_timeout_ms;
+        let key = (
+            Some("10.0.0.1:5432".to_owned()),
+            None,
+            default_timeout,
+            idle_timeout,
+            None,
+        );
         assert_eq!(groups[&key].len(), 2, "both listeners should be in the same group");
     }
 
@@ -259,18 +269,52 @@ listeners:
     }
 
     #[test]
+    fn group_tcp_listeners_separates_different_idle_timeouts() {
+        let config = Config::from_yaml(
+            r#"
+listeners:
+  - name: a
+    address: "0.0.0.0:5432"
+    protocol: tcp
+    upstream: "10.0.0.1:5432"
+    tcp_session_timeout_ms: 30000
+  - name: b
+    address: "0.0.0.0:5433"
+    protocol: tcp
+    upstream: "10.0.0.1:5432"
+    tcp_session_timeout_ms: 30000
+    tcp_idle_timeout_ms: 60000
+"#,
+        )
+        .unwrap();
+
+        let groups = group_tcp_listeners(&config);
+
+        assert_eq!(
+            groups.len(),
+            2,
+            "same upstream and session timeout but different idle timeouts should produce separate groups"
+        );
+    }
+
+    #[test]
     fn group_tcp_listeners_skips_http_listeners() {
         let config = config_with_http_and_tcp();
         let groups = group_tcp_listeners(&config);
 
         assert_eq!(groups.len(), 1, "HTTP listeners should be excluded");
-        let timeout = config
+        let tcp = config
             .listeners
             .iter()
             .find(|l| l.protocol == ProtocolKind::Tcp)
-            .unwrap()
-            .tcp_session_timeout_ms;
-        let key = (Some("10.0.0.1:5432".to_owned()), None, timeout, None);
+            .unwrap();
+        let key = (
+            Some("10.0.0.1:5432".to_owned()),
+            None,
+            tcp.tcp_session_timeout_ms,
+            tcp.tcp_idle_timeout_ms,
+            None,
+        );
         assert!(groups.contains_key(&key), "only TCP listener should be grouped");
     }
 
@@ -284,7 +328,7 @@ listeners:
             1,
             "TCP listener without upstream should be grouped with None key"
         );
-        let key = (None, None, None, None);
+        let key = (None, None, None, None, None);
         assert!(groups.contains_key(&key), "group key should have None upstream");
     }
 
@@ -455,6 +499,7 @@ insecure_options:
             max_connections: None,
             protocol: ProtocolKind::Tcp,
             tcp_session_timeout_ms: None,
+            tcp_idle_timeout_ms: None,
             tcp_max_duration_secs: None,
             tls: None,
             upstream: None,
@@ -522,6 +567,7 @@ insecure_options:
             protocol: ProtocolKind::Tcp,
             upgrade_policy: None,
             tcp_session_timeout_ms: None,
+            tcp_idle_timeout_ms: None,
             tcp_max_duration_secs: None,
             tls: None,
             upstream: Some("10.0.0.1:5432".to_owned()),
@@ -530,7 +576,7 @@ insecure_options:
 
     /// Wrap listeners into a single-group map.
     fn make_group(listeners: Vec<Listener>) -> HashMap<TcpGroupKey, Vec<Listener>> {
-        let key = (Some("10.0.0.1:5432".to_owned()), None, None, None);
+        let key = (Some("10.0.0.1:5432".to_owned()), None, None, None, None);
         let mut groups = HashMap::new();
         groups.insert(key, listeners);
         groups

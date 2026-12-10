@@ -461,8 +461,15 @@ fn reject_private_upstreams_flip_with_connect(
     Ok(())
 }
 
-/// Borrowed TCP group key: `(upstream, cluster, session_timeout_ms, max_duration_secs)`.
-type TcpGroupKeyRef<'cfg> = (Option<&'cfg str>, Option<&'cfg str>, Option<u64>, Option<u64>);
+/// Borrowed TCP group key:
+/// `(upstream, cluster, session_timeout_ms, idle_timeout_ms, max_duration_secs)`.
+type TcpGroupKeyRef<'cfg> = (
+    Option<&'cfg str>,
+    Option<&'cfg str>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+);
 
 /// The startup-captured settings that place a TCP listener in its group.
 fn tcp_group_key(listener: &praxis_core::config::Listener) -> TcpGroupKeyRef<'_> {
@@ -470,6 +477,7 @@ fn tcp_group_key(listener: &praxis_core::config::Listener) -> TcpGroupKeyRef<'_>
         listener.upstream.as_deref(),
         listener.cluster.as_deref(),
         listener.tcp_session_timeout_ms,
+        listener.tcp_idle_timeout_ms,
         listener.tcp_max_duration_secs,
     )
 }

@@ -136,6 +136,7 @@ pub use with_body::PingoraHttpHandler;
 ///     protocol: Default::default(),
 ///     upgrade_policy: None,
 ///     tcp_session_timeout_ms: None,
+///     tcp_idle_timeout_ms: None,
 ///     tcp_max_duration_secs: None,
 ///     tls: None,
 ///     upstream: None,
