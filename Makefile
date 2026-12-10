@@ -182,6 +182,7 @@ check-features: ## check each optional feature on its own
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
+	cargo check -p praxis-proxy-tls --no-default-features --features tunnel-intercept --all-targets
 	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \

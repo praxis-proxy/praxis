@@ -256,3 +256,58 @@ fn a_tls12_listener_still_requires_extended_master_secret_in_every_mode() {
         "Extended Master Secret is required on TLS 1.2 whatever the mode"
     );
 }
+
+/// A P-256 interception CA from rcgen, its key readable by its owner only:
+/// the directory, cert and key paths, and the cert's DER.
+#[cfg(feature = "tunnel-intercept")]
+fn interception_ca() -> (tempfile::TempDir, String, String, Vec<u8>) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let key = rcgen::KeyPair::generate().expect("P-256 key");
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let cert = params.self_signed(&key).expect("self-signed CA");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cert_path = dir.path().join("ca.crt");
+    let key_path = dir.path().join("ca.key");
+    std::fs::write(&cert_path, cert.pem()).expect("write cert");
+    std::fs::write(&key_path, key.serialize_pem()).expect("write key");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    let path = |path: std::path::PathBuf| path.to_str().expect("utf-8 path").to_owned();
+    (dir, path(cert_path), path(key_path), cert.der().to_vec())
+}
+
+#[test]
+#[cfg(feature = "tunnel-intercept")]
+fn a_minted_leaf_is_served_in_every_mode() {
+    use praxis_tls::intercept::{InterceptCa, LeafMinter, TunnelCertResolver, TunnelHost};
+
+    let approved = approved_mode();
+    let (_dir, cert_path, key_path, ca_der) = interception_ca();
+    let ca = InterceptCa::load(&cert_path, &key_path).expect("a P-256 CA loads in every mode");
+    let minter = LeafMinter::new(ca, std::time::Duration::from_secs(3_600)).expect("the leaf key generates");
+    let host = TunnelHost::parse("localhost").expect("host");
+    let leaf = minter
+        .mint(&host, std::time::SystemTime::now())
+        .expect("ECDSA P-256 with SHA-256 signs in every mode");
+
+    let provider = Arc::clone(CryptoProvider::get_default().expect("provider installed"));
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(TunnelCertResolver::new(host, leaf.certified)));
+    config.require_ems = true;
+    assert_eq!(
+        config.fips(),
+        approved,
+        "the tunnel config is FIPS exactly in approved mode"
+    );
+
+    let client = handshake(Arc::new(config), client_config(ca_der));
+    assert!(
+        client.negotiated_cipher_suite().is_some(),
+        "the client verified the minted leaf against the CA"
+    );
+}

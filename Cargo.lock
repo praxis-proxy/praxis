@@ -3700,6 +3700,7 @@ name = "praxis-proxy-tls"
 version = "0.8.0"
 dependencies = [
  "arc-swap",
+ "lru 0.18.5",
  "notify",
  "openssl",
  "proptest",

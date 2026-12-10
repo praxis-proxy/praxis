@@ -112,6 +112,9 @@ praxis-proxy-benchmarks = "0.2.2"
 # would unify into Policy's copy and pull aws-lc-rs or RustCrypto into a FIPS
 # graph. Policy selects the backend; tests only install a rival provider.
 jsonwebtoken = { version = "12.0.0", default-features = false }
+# The interception leaf cache (praxis-tls). Same version the Pingora fork's
+# pool and cache crates use, so it adds no copy to the graph.
+lru = "0.18.5"
 # System OpenSSL bindings, the same crate the rustls provider below uses; never
 # with the `vendored` feature, the platform library is the validated module.
 openssl = "0.10.82"
