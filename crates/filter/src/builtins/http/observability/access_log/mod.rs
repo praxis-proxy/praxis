@@ -882,7 +882,10 @@ fn format_rfc3164_record(
     message: &str,
 ) -> Result<(), logforth_syslog::FormatError> {
     buf.clear();
-    format_rfc3164(buf, context, Severity::Informational, time, offset, message.as_bytes())?;
+    let prefix = message
+        .get(..message.floor_char_boundary(RFC3164_MAX_BYTES))
+        .unwrap_or(message);
+    format_rfc3164(buf, context, Severity::Informational, time, offset, prefix.as_bytes())?;
     cap_rfc3164(buf);
     Ok(())
 }

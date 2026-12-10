@@ -1900,21 +1900,16 @@ fn syslog_unix_write_times_out_when_collector_stalls() {
 fn rfc3164_message_is_capped_at_1024_bytes() {
     // RFC 3164 §4.1 limits a complete message to 1024 bytes; an overlong rendered
     // line must be truncated on the wire rather than sent in full.
+    let long = "a".repeat(4096);
     let mut out = Vec::new();
-    format_rfc3164_record(
-        &mut out,
-        &test_context(),
-        SystemTime::now(),
-        UtcOffset::UTC,
-        &"a".repeat(4096),
-    )
-    .unwrap();
+    format_rfc3164_record(&mut out, &test_context(), SystemTime::now(), UtcOffset::UTC, &long).unwrap();
     assert!(
         out.len() <= RFC3164_MAX_BYTES,
         "RFC 3164 §4.1 caps the message at {RFC3164_MAX_BYTES} bytes, got {}",
         out.len()
     );
     assert!(std::str::from_utf8(&out).is_ok(), "truncation must keep valid UTF-8");
+    assert!(out.capacity() < long.len());
 }
 
 #[cfg(feature = "access-log-syslog")]
