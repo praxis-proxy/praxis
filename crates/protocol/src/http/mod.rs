@@ -23,6 +23,9 @@ pub mod hyper;
 /// Pingora-backed HTTP implementation, plus the backend-neutral health,
 /// metrics and admin modules it grew up around.
 pub mod pingora;
+/// Classified proxy errors and their downstream formatting.
+#[cfg(any(feature = "pingora", feature = "hyper"))]
+mod proxy_error;
 #[cfg(any(feature = "hyper", feature = "pingora"))]
 pub(crate) mod upgrade;
 

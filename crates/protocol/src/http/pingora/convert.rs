@@ -145,11 +145,14 @@ pub(crate) async fn send_rejection_for(
 /// Prefers the rejection's own body when present: filters set it to name the
 /// rule that fired (for example "rate limit exceeded"), giving clients a more
 /// specific diagnostic than the HTTP status's canonical reason phrase.
+/// A finalized error envelope is a complete HTTP error document, not a short
+/// diagnostic, so its body is skipped.
 /// Falls back through: body text → status reason phrase → "proxy error".
 pub(in crate::http) fn grpc_error_message(rejection: &Rejection) -> &str {
     rejection
         .body
         .as_deref()
+        .filter(|_| !rejection.finalized_error_envelope)
         .and_then(|body| str::from_utf8(body).ok())
         .filter(|text| !text.is_empty())
         .or_else(|| {
@@ -186,6 +189,14 @@ pub(crate) async fn send_rejection(session: &mut Session, rejection: Rejection) 
     if let Some(body) = &rejection.body {
         let _insert = header.insert_header("content-length", body.len().to_string());
     }
+    // The raw error writer closes the connection, so keep reusable responses
+    // on the normal path even when the envelope is finalized.
+    if !rejection.preserve_keepalive
+        && rejection.finalized_error_envelope
+        && let Some(body) = rejection.body
+    {
+        return send_error_response(session, header, body).await;
+    }
     if let Err(e) = session.write_response_header(Box::new(header), !has_body).await {
         debug!(error = %e, "failed to write rejection response header");
         return;
@@ -195,6 +206,28 @@ pub(crate) async fn send_rejection(session: &mut Session, rejection: Rejection) 
         && let Err(e) = session.write_response_body(Some(body), true).await
     {
         debug!(error = %e, "failed to write rejection response body");
+    }
+}
+
+/// Write the error response directly to the downstream session.
+///
+/// The raw downstream writer intentionally bypasses response modules. Synthetic
+/// proxy errors must not be transformed by filters such as compression after
+/// their content length and provider envelope have been finalized.
+#[cfg(feature = "pingora")]
+pub(super) async fn send_error_response(
+    session: &mut Session,
+    header: pingora_http::ResponseHeader,
+    body: bytes::Bytes,
+) {
+    let response_body = if session.req_header().method == http::Method::HEAD {
+        bytes::Bytes::new()
+    } else {
+        body
+    };
+    // Keep Pingora's write future out of the calling request filters' stack frames.
+    if let Err(e) = Box::pin(session.as_downstream_mut().write_error_response(header, response_body)).await {
+        debug!(error = %e, "failed to write error response");
     }
 }
 
@@ -315,6 +348,54 @@ mod tests {
                 body,
                 if method == "HEAD" { "" } else { "too big" },
                 "only HEAD must suppress rejection payload bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_error_flag_selects_writer_independently_of_cache_control() {
+        use pingora_core::modules::http::{HttpModules, compression::ResponseCompressionBuilder};
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut modules = HttpModules::new();
+        modules.add_module(ResponseCompressionBuilder::enable(6));
+        for (cache_control, finalized, encoding, method) in [
+            (Some("no-transform"), false, Some("gzip"), "GET"),
+            (None, true, None, "GET"),
+            (None, true, None, "HEAD"),
+        ] {
+            let mut rejection = Rejection::status(403)
+                .with_body("This rejection has a compressible response body.")
+                .with_header("content-type", "text/plain");
+            rejection.finalized_error_envelope = finalized;
+            if let Some(cache_control) = cache_control {
+                rejection = rejection.with_header("cache-control", cache_control);
+            }
+
+            let (mut client, server) = tokio::io::duplex(1024);
+            client
+                .write_all(
+                    format!("{method} / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut session = Session::new_h1_with_modules(Box::new(server), &modules);
+            assert!(session.read_request().await.unwrap(), "the request must parse");
+            let mut request_header = session.req_header().clone();
+            session
+                .downstream_modules_ctx
+                .request_header_filter(&mut request_header)
+                .await
+                .unwrap();
+            send_rejection(&mut session, rejection).await;
+
+            let headers = &session.response_written().unwrap().headers;
+            let actual = headers
+                .get(http::header::CONTENT_ENCODING)
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(
+                actual, encoding,
+                "only an explicitly finalized rejection bypasses compression"
             );
         }
     }
@@ -461,6 +542,7 @@ mod tests {
     fn invalid_rejection_status_falls_back_to_500() {
         let rejection = Rejection {
             body: None,
+            finalized_error_envelope: false,
             headers: Vec::new(),
             header_map: None,
             preserve_keepalive: false,

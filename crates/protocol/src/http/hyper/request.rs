@@ -157,6 +157,7 @@ async fn head_phase(flight: &mut Flight, request: &mut Request) -> Result<(), Re
             &request.headers,
             &flight.pipeline,
             flight.ctx.request_body_mode,
+            &flight.ctx.extensions,
         )
     });
     if let Some(rejection) = rejection {

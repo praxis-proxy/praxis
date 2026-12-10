@@ -59,9 +59,12 @@ pub(in crate::http) async fn prepare(
     if pipeline.has_request_head_phase() && execute(pipeline, session, request, ctx).await {
         return true;
     }
-    let Some(rejection) =
-        crate::http::body_limit::declared_body_rejection(&request.headers, pipeline, ctx.request_body_mode)
-    else {
+    let Some(rejection) = crate::http::body_limit::declared_body_rejection(
+        &request.headers,
+        pipeline,
+        ctx.request_body_mode,
+        &ctx.extensions,
+    ) else {
         return false;
     };
     ctx.stamp_error_type(metrics::ERROR_TYPE_FILTER_REJECT);
