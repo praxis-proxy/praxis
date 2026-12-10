@@ -59,7 +59,7 @@ pub struct ListenerPipelines {
     /// executes only filters of its own protocol. Swaps replace the
     /// pipeline in a slot but never this record, so a reload can tell
     /// whether a rebuilt pipeline still matches the handler it targets.
-    protocols: HashMap<String, ProtocolKind>,
+    protocols: HashMap<String, (ProtocolKind, bool)>,
 }
 
 impl ListenerPipelines {
@@ -102,6 +102,20 @@ impl ListenerPipelines {
         pipelines: HashMap<String, Arc<FilterPipeline>>,
         protocols: HashMap<String, ProtocolKind>,
     ) -> Self {
+        Self::with_bound_protocols(
+            pipelines,
+            protocols
+                .into_iter()
+                .map(|(name, kind)| (name, (kind, false)))
+                .collect(),
+        )
+    }
+
+    /// Keep the startup protocol and HTTP/1 restriction alongside each bound pipeline.
+    pub fn with_bound_protocols(
+        pipelines: HashMap<String, Arc<FilterPipeline>>,
+        protocols: HashMap<String, (ProtocolKind, bool)>,
+    ) -> Self {
         let swappable = pipelines
             .into_iter()
             .map(|(name, p)| (name, Arc::new(ArcSwap::from(p))))
@@ -117,7 +131,12 @@ impl ListenerPipelines {
     ///
     /// Fixed at construction: a swap never changes it.
     pub fn protocol(&self, listener_name: &str) -> Option<ProtocolKind> {
-        self.protocols.get(listener_name).copied()
+        self.protocols.get(listener_name).map(|(kind, _)| *kind)
+    }
+
+    /// Whether this bound listener accepts only HTTP/1.x, if its protocol was recorded.
+    pub fn http1_only(&self, listener_name: &str) -> Option<bool> {
+        self.protocols.get(listener_name).map(|(_, http1_only)| *http1_only)
     }
 
     /// Get the swappable pipeline for a listener by name.

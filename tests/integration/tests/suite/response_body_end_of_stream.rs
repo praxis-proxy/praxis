@@ -6,7 +6,7 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -30,7 +30,7 @@ const BACKEND_DEADLINE: Duration = Duration::from_secs(10);
 type BodyCall = (Vec<u8>, bool);
 
 /// Records every response body call.
-struct RecordBodyCalls(Arc<Mutex<Vec<BodyCall>>>);
+struct RecordBodyCalls(mpsc::Sender<Vec<BodyCall>>);
 
 #[async_trait::async_trait]
 impl HttpFilter for RecordBodyCalls {
@@ -38,7 +38,8 @@ impl HttpFilter for RecordBodyCalls {
         "test_record_body_calls"
     }
 
-    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        ctx.insert_filter_state(Vec::<BodyCall>::new());
         Ok(FilterAction::Continue)
     }
 
@@ -48,13 +49,24 @@ impl HttpFilter for RecordBodyCalls {
 
     fn on_response_body(
         &self,
-        _ctx: &mut HttpFilterContext<'_>,
+        ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
         let chunk = body.as_deref().unwrap_or_default().to_vec();
-        self.0.lock().expect("record lock").push((chunk, end_of_stream));
+        ctx.get_filter_state_mut::<Vec<BodyCall>>()
+            .expect("request recorder")
+            .push((chunk, end_of_stream));
         Ok(FilterAction::Continue)
+    }
+
+    fn observes_request_completion(&self) -> bool {
+        true
+    }
+
+    fn on_request_complete(&self, ctx: &mut HttpFilterContext<'_>, _status: u16) {
+        let calls = ctx.remove_filter_state::<Vec<BodyCall>>().expect("request recorder");
+        self.0.send(calls).expect("report completed request");
     }
 }
 
@@ -156,20 +168,20 @@ filter_chains:
 /// Send one request through a proxy with the recorder and return the
 /// status, body, and the body calls the recorder saw.
 fn observe(backend_port: u16, version: &str) -> (u16, String, Vec<BodyCall>) {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let recorder = Arc::clone(&calls);
+    let (recorder, completed) = mpsc::channel();
     let mut registry = FilterRegistry::with_builtins();
     registry
         .register(
             "test_record_body_calls",
-            FilterFactory::Http(Arc::new(move |_| Ok(Box::new(RecordBodyCalls(Arc::clone(&recorder)))))),
+            FilterFactory::Http(Arc::new(move |_| Ok(Box::new(RecordBodyCalls(recorder.clone()))))),
         )
         .expect("register recorder");
     let proxy_port = free_port();
     let proxy = start_full_proxy_with_registry(&config(proxy_port, backend_port, version), &registry);
     wait_for_tcp(proxy.addr());
     let (status, body) = http_get(proxy.addr(), "/", None);
-    let calls = calls.lock().expect("record lock").clone();
+    // The client can finish a zero-length response before the relay processes EOF.
+    let calls = completed.recv_timeout(BACKEND_DEADLINE).expect("request completion");
     (status, body, calls)
 }
 

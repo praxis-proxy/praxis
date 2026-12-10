@@ -171,7 +171,7 @@ check-features: ## check each optional feature on its own
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
-	@for f in policy-builtins config-reload admin-api otel basic-auth-filter \
+	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
 	          access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions; do \
@@ -872,6 +872,8 @@ test-hyper: ## unit tests resolved as the hyper build
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-proxy -p praxis-proxy-protocol -p praxis-proxy-core \
 		--features $(HYPER_FEATURES_QUALIFIED) $(_NOCAPTURE)
+	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
+		-p praxis-proxy-protocol --features hyper,bandwidth --lib $(_NOCAPTURE)
 
 # The suites on hyper. The proxy each suite starts in process is the hyper
 # build, and the tests that spawn the binary get the hyper binary through
