@@ -3,17 +3,18 @@
 
 //! The interception CA: loaded and checked once, then used to sign leaves.
 
-use std::{fmt, fs::File, io::Read as _, time::SystemTime};
+use std::{cmp::Ordering, fmt, fs::File, io::Read as _, time::SystemTime};
 
 use openssl::{
+    asn1::{Asn1Time, Asn1TimeRef},
     hash::MessageDigest,
     nid::Nid,
     pkey::{Id, PKey, Private},
-    x509::X509,
+    x509::{X509, X509VerifyResult},
 };
 use rustls::pki_types::CertificateDer;
 use tracing::{info, warn};
-use x509_parser::{certificate::X509Certificate, extensions::ParsedExtension, prelude::FromDer as _};
+use x509_parser::{certificate::X509Certificate, error::X509Error, extensions::ParsedExtension, prelude::FromDer as _};
 use zeroize::Zeroizing;
 
 use super::unix_secs;
@@ -75,29 +76,30 @@ impl InterceptCa {
     /// Load the CA from a PEM certificate file and a PEM private key file.
     ///
     /// The certificate file holds the signing CA, optionally followed by its
-    /// issuers. The key is unencrypted PKCS#8, PKCS#1 or SEC1: RSA of at
-    /// least 2048 bits, or EC P-256 or P-384. A CA that expires within 30
-    /// days, or has no `nameConstraints`, loads with a warning.
+    /// issuers in order, each valid now. The key is unencrypted PKCS#8,
+    /// PKCS#1 or SEC1: RSA of at least 2048 bits, or EC P-256 or P-384. A CA
+    /// that expires within 30 days, or has no `nameConstraints` or subject
+    /// key identifier, loads with a warning.
     ///
     /// # Errors
     ///
     /// - [`TlsError::FileLoadError`] when a file can't be read or parsed.
     /// - [`TlsError::WorldReadableKey`] when every user can read the key.
-    /// - [`TlsError::InterceptCaRefused`] when the certificate isn't a CA, its key usage lacks `keyCertSign`, it isn't
-    ///   valid yet or has expired, the key doesn't match it, or the key's type or size isn't accepted.
+    /// - [`TlsError::InterceptCaRefused`], naming the certificate file, when the signer isn't a CA, its key usage lacks
+    ///   `keyCertSign`, it isn't valid yet or has expired, or an issuer after it didn't issue the one before it or
+    ///   isn't valid now; naming the key file when the key doesn't match the signer or its type or size isn't accepted.
     pub fn load(cert_path: &str, key_path: &str) -> Result<Self, TlsError> {
-        let refused = |reason: String| TlsError::InterceptCaRefused {
-            path: cert_path.to_owned(),
-            reason,
-        };
+        let now = unix_secs(SystemTime::now());
         let (signer, chain) = read_certs(cert_path)?;
         let key = read_key(key_path)?;
-        let digest = signing_digest(&key).map_err(refused)?;
+        let digest = signing_digest(&key).map_err(|reason| refused(key_path, reason))?;
         if !signer.public_key().is_ok_and(|public| public.public_eq(&key)) {
-            return Err(refused("the private key does not match the certificate".to_owned()));
+            let reason = format!("the private key does not match the certificate in {cert_path}");
+            return Err(refused(key_path, reason));
         }
-        let info = inspect_signer(&signer, cert_path, unix_secs(SystemTime::now())).map_err(refused)?;
-        let fingerprint = fingerprint(&signer).map_err(|err| refused(err.to_string()))?;
+        let info = inspect_signer(&signer, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
+        check_issuers(&chain, now).map_err(|reason| refused(cert_path, reason))?;
+        let fingerprint = fingerprint(&signer).map_err(|err| refused(cert_path, err.to_string()))?;
         info!(path = cert_path, subject = %info.subject, %fingerprint, "loaded TLS interception CA");
         Ok(Self {
             signer,
@@ -132,6 +134,14 @@ impl fmt::Debug for InterceptCa {
             .field("fingerprint", &self.fingerprint)
             .field("key", &"<redacted>")
             .finish_non_exhaustive()
+    }
+}
+
+/// A refusal of the CA, naming the file at fault.
+fn refused(path: &str, reason: String) -> TlsError {
+    TlsError::InterceptCaRefused {
+        path: path.to_owned(),
+        reason,
     }
 }
 
@@ -247,27 +257,66 @@ fn inspect_signer(signer: &X509, path: &str, now: i64) -> Result<SignerInfo, Str
 /// Refuse a signer that can't issue server certificates: not a CA, a key
 /// usage without `keyCertSign`, or an extended key usage without
 /// `serverAuth`, which verifiers apply to every certificate in the chain.
+/// An extension that can't be read, such as one that appears twice, is
+/// refused rather than taken as absent.
 fn check_usage(cert: &X509Certificate<'_>) -> Result<(), String> {
-    if !cert.basic_constraints().ok().flatten().is_some_and(|ext| ext.value.ca) {
+    let unreadable = |name: &str, err: X509Error| format!("unreadable {name}: {err}");
+    let constraints = cert
+        .basic_constraints()
+        .map_err(|err| unreadable("basicConstraints", err))?;
+    if !constraints.is_some_and(|ext| ext.value.ca) {
         return Err("not a CA certificate (basicConstraints lacks CA:TRUE)".to_owned());
     }
-    if cert
-        .key_usage()
-        .ok()
-        .flatten()
-        .is_some_and(|ext| !ext.value.key_cert_sign())
-    {
+    let usage = cert.key_usage().map_err(|err| unreadable("keyUsage", err))?;
+    if usage.is_some_and(|ext| !ext.value.key_cert_sign()) {
         return Err("keyUsage lacks keyCertSign".to_owned());
     }
-    if cert
+    let extended = cert
         .extended_key_usage()
-        .ok()
-        .flatten()
-        .is_some_and(|ext| !ext.value.server_auth && !ext.value.any)
-    {
+        .map_err(|err| unreadable("extendedKeyUsage", err))?;
+    if extended.is_some_and(|ext| !ext.value.server_auth && !ext.value.any) {
         return Err("extendedKeyUsage lacks serverAuth".to_owned());
     }
     Ok(())
+}
+
+/// Refuse issuers after the signer that clients would reject: each must
+/// have issued the certificate before it and be valid at `now`.
+fn check_issuers(chain: &[CertificateDer<'_>], now: i64) -> Result<(), String> {
+    let certs = chain
+        .iter()
+        .map(|der| X509::from_der(der))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    let now = Asn1Time::from_unix(now).map_err(|err| err.to_string())?;
+    for (position, (child, issuer)) in certs.iter().zip(certs.iter().skip(1)).enumerate() {
+        let (child_number, issuer_number) = (position.saturating_add(1), position.saturating_add(2));
+        if !issued(issuer, child) {
+            return Err(format!(
+                "certificate {issuer_number} in the file did not issue certificate {child_number}; \
+                 list the signing CA first, then each issuer in order"
+            ));
+        }
+        if !valid_at(issuer, &now) {
+            return Err(format!(
+                "certificate {issuer_number} in the file has expired or is not yet valid"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `issuer`'s name, key identifier and key usage fit `child`'s
+/// issuer, and its key signed `child`.
+fn issued(issuer: &X509, child: &X509) -> bool {
+    issuer.issued(child) == X509VerifyResult::OK
+        && issuer.public_key().and_then(|key| child.verify(&key)).unwrap_or(false)
+}
+
+/// Whether `now` falls within `cert`'s validity.
+fn valid_at(cert: &X509, now: &Asn1TimeRef) -> bool {
+    cert.not_before().compare(now).is_ok_and(Ordering::is_le)
+        && cert.not_after().compare(now).is_ok_and(Ordering::is_gt)
 }
 
 /// Warn about a CA with less than 30 days left, without `nameConstraints`,
@@ -312,25 +361,34 @@ fn fingerprint(cert: &X509) -> Result<String, openssl::error::ErrorStack> {
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use std::{os::unix::fs::PermissionsExt as _, path::Path};
+    use std::path::Path;
 
     use openssl::symm::Cipher;
 
     use super::*;
-    use crate::test_utils::intercept::{TestCaFlaw, TestCaKey, TestInterceptCa, gen_intercept_ca, write_key};
+    use crate::test_utils::intercept::{
+        TestCaFlaw, TestCaKey, TestInterceptCa, gen_intercept_ca, gen_intermediate_ca, write_key,
+    };
 
     /// Load a generated CA.
     fn load(ca: &TestInterceptCa) -> Result<InterceptCa, TlsError> {
         InterceptCa::load(&ca.cert_path, &ca.key_path)
     }
 
-    /// Assert the CA is refused for a reason mentioning `needle`.
-    fn assert_refused(ca: &TestInterceptCa, needle: &str) {
+    /// Assert the CA is refused for a reason mentioning `needle`, and return
+    /// the file the refusal names.
+    fn assert_refused(ca: &TestInterceptCa, needle: &str) -> String {
         let err = load(ca).expect_err("the CA must be refused");
+        let path = if let TlsError::InterceptCaRefused { path, .. } = &err {
+            Some(path.clone())
+        } else {
+            None
+        };
         assert!(
-            matches!(err, TlsError::InterceptCaRefused { .. }) && err.to_string().contains(needle),
+            path.is_some() && err.to_string().contains(needle),
             "expected a refusal mentioning {needle:?}, got: {err}"
         );
+        path.unwrap_or_default()
     }
 
     #[test]
@@ -378,23 +436,45 @@ mod tests {
 
     #[test]
     fn issuers_after_the_signer_join_the_chain() {
-        let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
-        let issuer = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
-        let mut pem = ca.cert.to_pem().unwrap();
-        pem.extend(issuer.cert.to_pem().unwrap());
-        std::fs::write(&ca.cert_path, pem).unwrap();
-        let loaded = load(&ca).expect("signer first, issuer after");
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
+        let intermediate = gen_intermediate_ca(TestCaKey::P256, &root);
+        let loaded = load(&intermediate).expect("signer first, issuer after");
         assert_eq!(loaded.chain.len(), 2, "the issuer is served too");
         assert_eq!(
             loaded.chain.first().map(|der| der.to_vec()),
-            Some(ca.cert.to_der().unwrap()),
+            Some(intermediate.cert.to_der().unwrap()),
             "the signer comes first"
         );
     }
 
     #[test]
+    fn refuses_issuers_that_clients_would_reject() {
+        let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
+        let unrelated = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
+        let mut pem = ca.cert.to_pem().unwrap();
+        pem.extend(unrelated.cert.to_pem().unwrap());
+        std::fs::write(&ca.cert_path, pem).unwrap();
+        assert_eq!(
+            assert_refused(&ca, "certificate 2 in the file did not issue certificate 1"),
+            ca.cert_path
+        );
+
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
+        let intermediate = gen_intermediate_ca(TestCaKey::P256, &root);
+        let mut reversed = root.cert.to_pem().unwrap();
+        reversed.extend(intermediate.cert.to_pem().unwrap());
+        std::fs::write(&root.cert_path, reversed).unwrap();
+        assert_refused(&root, "did not issue");
+
+        let expired_root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::Expired);
+        let under_expired = gen_intermediate_ca(TestCaKey::P256, &expired_root);
+        assert_refused(&under_expired, "certificate 2 in the file has expired");
+    }
+
+    #[test]
     fn refuses_flawed_certificates() {
-        assert_refused(&gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NotCa), "not a CA");
+        let not_ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NotCa);
+        assert_eq!(assert_refused(&not_ca, "not a CA"), not_ca.cert_path, "names the cert");
         assert_refused(
             &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NoKeyCertSign),
             "keyCertSign",
@@ -407,6 +487,10 @@ mod tests {
         assert_refused(
             &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::ClientAuthOnly),
             "serverAuth",
+        );
+        assert_refused(
+            &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::DuplicateKeyUsage),
+            "unreadable keyUsage",
         );
     }
 
@@ -421,7 +505,11 @@ mod tests {
         let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
         let other = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
         let mismatched = InterceptCa::load(&ca.cert_path, &other.key_path).expect_err("mismatched key");
-        assert!(mismatched.to_string().contains("does not match"), "{mismatched}");
+        assert!(
+            matches!(&mismatched, TlsError::InterceptCaRefused { path, reason }
+                if *path == other.key_path && reason.contains(&ca.cert_path)),
+            "names the key and the certificate: {mismatched}"
+        );
     }
 
     #[test]
@@ -429,16 +517,18 @@ mod tests {
         crate::test_utils::ensure_crypto_provider();
         // FIPS OpenSSL refuses to generate an RSA key under 2048 bits.
         if !crate::provider::status().provider_fips {
-            assert_refused(
-                &gen_intercept_ca(TestCaKey::Rsa(1024), TestCaFlaw::None),
-                "at least 2048",
-            );
+            let weak = gen_intercept_ca(TestCaKey::Rsa(1024), TestCaFlaw::None);
+            assert_eq!(assert_refused(&weak, "at least 2048"), weak.key_path, "names the key");
         }
-        assert_refused(&gen_intercept_ca(TestCaKey::P521, TestCaFlaw::None), "P-256 or P-384");
+        let p521 = gen_intercept_ca(TestCaKey::P521, TestCaFlaw::None);
+        assert_eq!(assert_refused(&p521, "P-256 or P-384"), p521.key_path, "names the key");
     }
 
     #[test]
+    #[cfg(unix)]
     fn refuses_a_world_readable_key() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
         for mode in [0o644, 0o604, 0o444] {
             std::fs::set_permissions(&ca.key_path, std::fs::Permissions::from_mode(mode)).unwrap();

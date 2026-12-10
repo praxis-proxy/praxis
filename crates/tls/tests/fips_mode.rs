@@ -261,8 +261,6 @@ fn a_tls12_listener_still_requires_extended_master_secret_in_every_mode() {
 /// the directory, cert and key paths, and the cert's DER.
 #[cfg(feature = "tunnel-intercept")]
 fn interception_ca() -> (tempfile::TempDir, String, String, Vec<u8>) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let key = rcgen::KeyPair::generate().expect("P-256 key");
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA params");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -273,7 +271,11 @@ fn interception_ca() -> (tempfile::TempDir, String, String, Vec<u8>) {
     let key_path = dir.path().join("ca.key");
     std::fs::write(&cert_path, cert.pem()).expect("write cert");
     std::fs::write(&key_path, key.serialize_pem()).expect("write key");
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
     let path = |path: std::path::PathBuf| path.to_str().expect("utf-8 path").to_owned();
     (dir, path(cert_path), path(key_path), cert.der().to_vec())
 }

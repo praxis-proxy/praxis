@@ -83,6 +83,24 @@ pub struct MintedLeaf {
     /// When the leaf is due to be minted again: its validity after minting,
     /// or the CA's `notAfter` if that comes first.
     pub refresh_at: SystemTime,
+
+    /// The leaf's `notAfter`: until then it can be served while its
+    /// replacement mints.
+    pub not_after: SystemTime,
+}
+
+impl MintedLeaf {
+    /// Whether the leaf is valid at `now` and not yet due for refresh.
+    #[must_use]
+    pub fn fresh_at(&self, now: SystemTime) -> bool {
+        self.not_before <= now && now < self.refresh_at
+    }
+
+    /// Whether the leaf is valid at `now`.
+    #[must_use]
+    pub fn valid_at(&self, now: SystemTime) -> bool {
+        self.not_before <= now && now < self.not_after
+    }
 }
 
 /// A leaf's validity window and refresh time, in Unix seconds.
@@ -153,6 +171,7 @@ impl LeafMinter {
             certified: Arc::new(CertifiedKey::new(chain, Arc::clone(&self.leaf_key))),
             not_before: from_unix_secs(window.not_before),
             refresh_at: from_unix_secs(window.refresh_at),
+            not_after: from_unix_secs(window.not_after),
         })
     }
 
@@ -191,7 +210,9 @@ impl LeafMinter {
     }
 
     /// A server leaf's extensions. The SAN is critical when the subject is
-    /// empty, as RFC 5280 requires.
+    /// empty, as RFC 5280 requires. The authority key identifier is left out
+    /// when the CA has no subject key identifier to copy, rather than written
+    /// empty.
     fn add_extensions(
         &self,
         builder: &mut X509Builder,
@@ -204,7 +225,10 @@ impl LeafMinter {
         let issuer: &X509Ref = &self.ca.signer;
         let context = builder.x509v3_context(Some(issuer), None);
         let key_id = SubjectKeyIdentifier::new().build(&context)?;
-        let authority_key_id = AuthorityKeyIdentifier::new().keyid(false).build(&context)?;
+        let authority_key_id = issuer
+            .subject_key_id()
+            .map(|_| AuthorityKeyIdentifier::new().keyid(true).build(&context))
+            .transpose()?;
         let mut san = SubjectAlternativeName::new();
         if empty_subject {
             san.critical();
@@ -215,7 +239,9 @@ impl LeafMinter {
         };
         let san = san.build(&context)?;
         builder.append_extension(key_id)?;
-        builder.append_extension(authority_key_id)?;
+        if let Some(authority_key_id) = authority_key_id {
+            builder.append_extension(authority_key_id)?;
+        }
         builder.append_extension(san)
     }
 }
@@ -298,8 +324,13 @@ mod tests {
 
     /// A generated CA and a minter that signs with it.
     fn minter(key: TestCaKey) -> (TestInterceptCa, LeafMinter) {
+        minter_with(key, TestCaFlaw::None)
+    }
+
+    /// A generated CA with `flaw` and a minter that signs with it.
+    fn minter_with(key: TestCaKey, flaw: TestCaFlaw) -> (TestInterceptCa, LeafMinter) {
         crate::test_utils::ensure_crypto_provider();
-        let ca = gen_intercept_ca(key, TestCaFlaw::None);
+        let ca = gen_intercept_ca(key, flaw);
         let loaded = InterceptCa::load(&ca.cert_path, &ca.key_path).expect("valid CA");
         (ca, LeafMinter::new(loaded, DAY).expect("minter"))
     }
@@ -379,6 +410,20 @@ mod tests {
             !verifies_with_openssl(&ca, &leaf, "other.example.com"),
             "only for its host"
         );
+    }
+
+    #[test]
+    fn a_ca_without_a_key_id_gets_leaves_without_an_authority_key_id() {
+        let (_ca, minter) = minter_with(TestCaKey::P256, TestCaFlaw::NoKeyId);
+        let der = leaf_der(&mint(&minter, "api.example.com"));
+        let (_, cert) = X509Certificate::from_der(&der).expect("parse");
+        assert!(
+            cert.extensions()
+                .iter()
+                .all(|ext| ext.oid != x509_parser::oid_registry::OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER),
+            "no authority key identifier at all, not an empty one"
+        );
+        assert!(key_ids(&der).0.is_some(), "the leaf still has its own key identifier");
     }
 
     #[test]
@@ -462,9 +507,9 @@ mod tests {
         let (_, cert) = X509Certificate::from_der(&der).expect("parse");
         let validity = cert.validity();
         assert_eq!(
-            unix_secs(leaf.not_before),
-            validity.not_before.timestamp(),
-            "the cache sees the leaf's notBefore"
+            (unix_secs(leaf.not_before), unix_secs(leaf.not_after)),
+            (validity.not_before.timestamp(), validity.not_after.timestamp()),
+            "the cache sees the leaf's validity"
         );
         (
             validity.not_before.timestamp(),

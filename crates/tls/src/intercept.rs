@@ -26,7 +26,7 @@ mod host;
 mod mint;
 
 pub use ca::InterceptCa;
-pub use cache::LeafCache;
+pub use cache::{LeafCache, MAX_PENDING_MINTS};
 pub use handshake::{HandshakeFailure, TunnelCertResolver};
 pub use host::TunnelHost;
 pub use mint::{LeafMinter, MAX_LEAF_VALIDITY, MIN_LEAF_VALIDITY, MintedLeaf};

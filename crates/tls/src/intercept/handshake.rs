@@ -81,15 +81,19 @@ pub enum HandshakeFailure {
     /// client's malformed `ClientHello` is [`HandshakeFailed`](Self::HandshakeFailed).
     NotTls,
 
-    /// The client rejected the minted certificate: it doesn't trust the
-    /// interception CA. Clients send `bad_certificate` and
-    /// `certificate_unknown` for a name mismatch too, but the leaf always
-    /// names the host the client's SNI asked for, and Go clients send
-    /// `bad_certificate` for an unknown CA.
+    /// The client doesn't trust the interception CA: it sent `unknown_ca`.
     ClientRejectedCa,
 
-    /// The client found the leaf (or the CA) expired or not yet valid: its
-    /// clock and the proxy's disagree by more than the leaf's hour of margin.
+    /// The client rejected the minted certificate without saying why: it
+    /// sent `bad_certificate` or `certificate_unknown`. Go and Java clients
+    /// send these when they don't trust the CA; clients built on OpenSSL
+    /// (curl, Python) send `bad_certificate` when the leaf isn't valid yet,
+    /// which clock skew causes.
+    ClientRejectedCert,
+
+    /// The client sent `certificate_expired`: its clock and the proxy's
+    /// disagree by more than the leaf's hour of margin. rustls clients send
+    /// it for a leaf that isn't valid yet too.
     ClockSkew,
 
     /// The client closed the connection mid-handshake.
@@ -101,13 +105,15 @@ pub enum HandshakeFailure {
 
 impl HandshakeFailure {
     /// The reason as logged: `sni_mismatch`, `not_tls`, `client_rejected_ca`,
-    /// `clock_skew`, `client_hung_up` or `handshake_failed`.
+    /// `client_rejected_cert`, `clock_skew`, `client_hung_up` or
+    /// `handshake_failed`.
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
             Self::SniMismatch => "sni_mismatch",
             Self::NotTls => "not_tls",
             Self::ClientRejectedCa => "client_rejected_ca",
+            Self::ClientRejectedCert => "client_rejected_cert",
             Self::ClockSkew => "clock_skew",
             Self::ClientHungUp => "client_hung_up",
             Self::HandshakeFailed => "handshake_failed",
@@ -152,9 +158,10 @@ impl HandshakeFailure {
     )]
     const fn from_rustls(error: &rustls::Error) -> Self {
         match error {
-            rustls::Error::AlertReceived(
-                AlertDescription::UnknownCA | AlertDescription::BadCertificate | AlertDescription::CertificateUnknown,
-            ) => Self::ClientRejectedCa,
+            rustls::Error::AlertReceived(AlertDescription::UnknownCA) => Self::ClientRejectedCa,
+            rustls::Error::AlertReceived(AlertDescription::BadCertificate | AlertDescription::CertificateUnknown) => {
+                Self::ClientRejectedCert
+            },
             rustls::Error::AlertReceived(AlertDescription::CertificateExpired) => Self::ClockSkew,
             rustls::Error::InvalidMessage(
                 InvalidMessage::InvalidContentType
@@ -348,9 +355,20 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_alert_is_clock_skew() {
-        let expired = rustls::Error::AlertReceived(AlertDescription::CertificateExpired);
-        assert_eq!(HandshakeFailure::classify(&expired), HandshakeFailure::ClockSkew);
+    fn certificate_alerts_name_the_failure() {
+        for (alert, failure) in [
+            (AlertDescription::UnknownCA, HandshakeFailure::ClientRejectedCa),
+            (AlertDescription::BadCertificate, HandshakeFailure::ClientRejectedCert),
+            (
+                AlertDescription::CertificateUnknown,
+                HandshakeFailure::ClientRejectedCert,
+            ),
+            (AlertDescription::CertificateExpired, HandshakeFailure::ClockSkew),
+            (AlertDescription::HandshakeFailure, HandshakeFailure::HandshakeFailed),
+        ] {
+            let received = rustls::Error::AlertReceived(alert);
+            assert_eq!(HandshakeFailure::classify(&received), failure, "{alert:?}");
+        }
     }
 
     #[test]
@@ -397,6 +415,7 @@ mod tests {
             HandshakeFailure::SniMismatch,
             HandshakeFailure::NotTls,
             HandshakeFailure::ClientRejectedCa,
+            HandshakeFailure::ClientRejectedCert,
             HandshakeFailure::ClockSkew,
             HandshakeFailure::ClientHungUp,
             HandshakeFailure::HandshakeFailed,

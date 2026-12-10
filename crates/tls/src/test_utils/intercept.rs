@@ -4,7 +4,7 @@
 //! Interception CAs for tests and benchmarks, generated with OpenSSL so any
 //! key type, RSA included, can be chosen.
 
-use std::{os::unix::fs::PermissionsExt as _, path::Path, time::SystemTime};
+use std::{path::Path, time::SystemTime};
 
 use openssl::{
     asn1::Asn1Time,
@@ -15,8 +15,8 @@ use openssl::{
     pkey::{PKey, Private},
     rsa::Rsa,
     x509::{
-        X509, X509Builder, X509NameBuilder,
-        extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier},
+        X509, X509Builder, X509NameBuilder, X509Ref,
+        extension::{AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier},
     },
 };
 
@@ -53,6 +53,8 @@ pub enum TestCaFlaw {
     NoKeyId,
     /// An extended key usage of `clientAuth` only.
     ClientAuthOnly,
+    /// Two `keyUsage` extensions, which X.509 forbids.
+    DuplicateKeyUsage,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -77,11 +79,31 @@ pub struct TestInterceptCa {
 /// Panics if OpenSSL or the temp dir fails.
 pub fn gen_intercept_ca(key_type: TestCaKey, flaw: TestCaFlaw) -> TestInterceptCa {
     let key = gen_key(key_type);
-    let cert = build_ca(&key, flaw);
+    let cert = build_ca(&key, flaw, None);
+    let pem = cert.to_pem().expect("cert PEM");
+    write_ca(cert, key, &pem)
+}
+
+/// Generate an intermediate interception CA signed by `issuer`. Its PEM
+/// file holds the intermediate, then the issuer.
+///
+/// # Panics
+///
+/// Panics if OpenSSL or the temp dir fails.
+pub fn gen_intermediate_ca(key_type: TestCaKey, issuer: &TestInterceptCa) -> TestInterceptCa {
+    let key = gen_key(key_type);
+    let cert = build_ca(&key, TestCaFlaw::None, Some(issuer));
+    let mut pem = cert.to_pem().expect("cert PEM");
+    pem.extend(issuer.cert.to_pem().expect("issuer PEM"));
+    write_ca(cert, key, &pem)
+}
+
+/// Write the CA's certificate PEM and key to a new temp dir.
+fn write_ca(cert: X509, key: PKey<Private>, cert_pem: &[u8]) -> TestInterceptCa {
     let temp_dir = tempfile::TempDir::new().expect("tempdir");
     let cert_path = temp_dir.path().join("ca.crt");
     let key_path = temp_dir.path().join("ca.key");
-    std::fs::write(&cert_path, cert.to_pem().expect("cert PEM")).expect("write cert");
+    std::fs::write(&cert_path, cert_pem).expect("write cert");
     write_key(&key_path, &key.private_key_to_pem_pkcs8().expect("key PEM"));
     TestInterceptCa {
         cert_path: cert_path.to_str().expect("utf-8 path").to_owned(),
@@ -92,14 +114,18 @@ pub fn gen_intercept_ca(key_type: TestCaKey, flaw: TestCaFlaw) -> TestInterceptC
     }
 }
 
-/// Write a private key PEM readable by its owner only.
+/// Write a private key PEM, readable by its owner only on Unix.
 ///
 /// # Panics
 ///
 /// Panics if the file can't be written.
 pub fn write_key(path: &Path, pem: &[u8]) {
     std::fs::write(path, pem).expect("write key");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
 }
 
 /// Generate a private key of the given type.
@@ -113,22 +139,26 @@ fn gen_key(key_type: TestCaKey) -> PKey<Private> {
     }
 }
 
-/// Build a self-signed CA certificate for `key`.
-fn build_ca(key: &PKey<Private>, flaw: TestCaFlaw) -> X509 {
+/// Build a CA certificate for `key`, signed by `issuer` or self-signed.
+fn build_ca(key: &PKey<Private>, flaw: TestCaFlaw, issuer: Option<&TestInterceptCa>) -> X509 {
+    let common_name = issuer.map_or("Praxis Test Interception CA", |_| "Praxis Test Intermediate CA");
     let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "Praxis Test Interception CA")
-        .unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, common_name).unwrap();
     let name = name.build();
     let mut builder = X509Builder::new().unwrap();
     builder.set_version(2).unwrap();
     let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
     builder.set_serial_number(&serial).unwrap();
     builder.set_subject_name(&name).unwrap();
-    builder.set_issuer_name(&name).unwrap();
+    builder
+        .set_issuer_name(issuer.map_or(&*name, |issuer| issuer.cert.subject_name()))
+        .unwrap();
     builder.set_pubkey(key).unwrap();
     set_validity(&mut builder, flaw);
-    add_ca_extensions(&mut builder, flaw);
-    builder.sign(key, MessageDigest::sha256()).unwrap();
+    add_ca_extensions(&mut builder, flaw, issuer.map(|issuer| &*issuer.cert));
+    builder
+        .sign(issuer.map_or(key, |issuer| &issuer.key), MessageDigest::sha256())
+        .unwrap();
     builder.build()
 }
 
@@ -148,7 +178,8 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         | TestCaFlaw::NotCa
         | TestCaFlaw::NoKeyCertSign
         | TestCaFlaw::NoKeyId
-        | TestCaFlaw::ClientAuthOnly => (-1, 365),
+        | TestCaFlaw::ClientAuthOnly
+        | TestCaFlaw::DuplicateKeyUsage => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();
@@ -156,9 +187,15 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
     builder.set_not_after(&not_after).unwrap();
 }
 
-/// A CA's basic constraints, key usage and subject key identifier, with the
+/// A CA's basic constraints, key usage and key identifiers, with the
 /// requested flaw.
-fn add_ca_extensions(builder: &mut X509Builder, flaw: TestCaFlaw) {
+fn add_ca_extensions(builder: &mut X509Builder, flaw: TestCaFlaw, issuer: Option<&X509Ref>) {
+    add_usage(builder, flaw);
+    add_key_ids(builder, flaw, issuer);
+}
+
+/// A CA's basic constraints and key usages, with the requested flaw.
+fn add_usage(builder: &mut X509Builder, flaw: TestCaFlaw) {
     let mut constraints = BasicConstraints::new();
     constraints.critical();
     if flaw != TestCaFlaw::NotCa {
@@ -173,14 +210,29 @@ fn add_ca_extensions(builder: &mut X509Builder, flaw: TestCaFlaw) {
         usage.key_cert_sign().crl_sign();
     }
     builder.append_extension(usage.build().unwrap()).unwrap();
+    if flaw == TestCaFlaw::DuplicateKeyUsage {
+        builder.append_extension(usage.build().unwrap()).unwrap();
+    }
     if flaw == TestCaFlaw::ClientAuthOnly {
         let extended = ExtendedKeyUsage::new().client_auth().build().unwrap();
         builder.append_extension(extended).unwrap();
     }
+}
+
+/// A subject key identifier unless the flaw drops it, and an authority key
+/// identifier naming the issuer, if there is one.
+fn add_key_ids(builder: &mut X509Builder, flaw: TestCaFlaw, issuer: Option<&X509Ref>) {
     if flaw != TestCaFlaw::NoKeyId {
         let key_id = SubjectKeyIdentifier::new()
             .build(&builder.x509v3_context(None, None))
             .unwrap();
         builder.append_extension(key_id).unwrap();
+    }
+    if let Some(issuer) = issuer {
+        let authority_key_id = AuthorityKeyIdentifier::new()
+            .keyid(true)
+            .build(&builder.x509v3_context(Some(issuer), None))
+            .unwrap();
+        builder.append_extension(authority_key_id).unwrap();
     }
 }

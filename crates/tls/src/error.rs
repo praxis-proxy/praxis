@@ -105,7 +105,8 @@ pub enum TlsError {
     #[cfg(feature = "tunnel-intercept")]
     #[error("interception CA {path} refused: {reason}")]
     InterceptCaRefused {
-        /// The CA certificate path.
+        /// The file at fault: the CA certificate, or its key for a problem
+        /// with the key.
         path: String,
 
         /// Which check failed.
