@@ -76,6 +76,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Repeated `100-continue` list members and header fields are supported; HTTP/1.0
   expectations do not trigger a local interim response.
 
+- Response-body and response-trailer filters keep request state (#1777).
+  On the Pingora backend, `structured_metadata`, filter results, pre-read
+  header mutations and the rewritten path were dropped after each
+  response-body call. The trailer hook, on both backends, also dropped the
+  selected cluster and upstream and the filter results the final body hook
+  wrote. That state now returns to the request when each call ends, even if
+  a hook unwinds, and the trailers-pending marker is cleared then too. A
+  filtered sub-request's response-body hooks return their state to its
+  continuation the same way, so the continuation's completion still sees it.
+
 - Subrequest collectors on the Pingora HTTP/2 backend drain terminal
   trailers before treating the stream as complete, so a body followed by
   trailers (the usual unary gRPC shape) no longer fails with

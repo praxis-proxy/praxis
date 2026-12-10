@@ -7215,3 +7215,72 @@ fn dropping_a_scoped_context_does_not_double_release() {
         "a context whose response phase already released must not steal the other request's slot"
     );
 }
+
+#[test]
+fn response_continuation_restores_retained_state_when_a_hook_unwinds() {
+    use std::{panic::AssertUnwindSafe, sync::Arc, time::Instant};
+
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    #[cfg(feature = "chain-binding")]
+    {
+        context.extensions.outbound.depth = 3;
+    }
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        pipeline,
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::OK,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        continuation.with_response_context(|_, context, _| {
+            context.body_done_indices = vec![true];
+            context.executed_branch_filters = vec![false, true];
+            context.executed_filter_indices = vec![true, false];
+            context.extensions.insert(7_u32);
+            context.filter_metadata.insert("kept", "yes").unwrap();
+            context.filter_results.insert("probe", crate::FilterResultSet::new());
+            context.filter_state.insert(4, Box::new(11_i32));
+            context.response_body_bytes = 42;
+            context
+                .structured_metadata
+                .insert("ns".to_owned(), serde_json::json!(1));
+            #[cfg(feature = "chain-binding")]
+            {
+                context.extensions.outbound.depth = 9;
+            }
+            panic!("body hook unwinds mid-call");
+        });
+    }));
+
+    assert!(unwound.is_err(), "the hook must unwind through the continuation");
+    assert_eq!(continuation.body_done_indices, [true]);
+    assert_eq!(continuation.executed_branch_filters, [false, true]);
+    assert_eq!(continuation.executed_filter_indices, [true, false]);
+    assert_eq!(continuation.extensions.get::<u32>(), Some(&7));
+    assert_eq!(continuation.filter_metadata.get("kept"), Some("yes"));
+    assert!(continuation.filter_results.contains_key("probe"));
+    assert!(continuation.filter_state.contains_key(&4));
+    assert_eq!(continuation.response_body_bytes, 42);
+    assert_eq!(continuation.structured_metadata.get("ns"), Some(&serde_json::json!(1)));
+    #[cfg(feature = "chain-binding")]
+    assert_eq!(
+        continuation.extensions.outbound.depth, 3,
+        "the caller's outbound scope returns before the extensions do"
+    );
+    continuation.with_response_context(|_, context, _| {
+        assert_eq!(
+            context.extensions.get::<u32>(),
+            Some(&7),
+            "the next call sees the state"
+        );
+        assert_eq!(context.response_body_bytes, 42);
+    });
+}
