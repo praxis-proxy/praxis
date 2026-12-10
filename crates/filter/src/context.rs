@@ -185,11 +185,12 @@ impl TrustedHeaderMutation {
     }
 }
 
-/// Tri-state result from [`HttpFilterContext::pending_header_value`].
+/// Tri-state result from [`HttpFilterContext::pending_header_value`] and
+/// [`HttpFilterContext::request_header_change`].
 ///
 /// Distinguishes "not mentioned" from "explicitly removed" so that
-/// callers like `endpoint_selector` know whether to fall through to
-/// pre-read provenance.
+/// callers know whether to fall through to the original request (or, for
+/// `endpoint_selector`, to pre-read provenance).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PendingHeaderResult {
     /// The header was not mentioned in any pending mutation list.
@@ -1405,6 +1406,67 @@ impl HttpFilterContext<'_> {
         }
     }
 
+    /// What earlier filters did to request header `name`, with every change
+    /// they made so far applied in order.
+    ///
+    /// `ctx.request.headers` is the request as it arrived; a set, replace or
+    /// remove by an earlier filter is held as a pending change until the
+    /// request is forwarded. This reads those changes: first the ones queued
+    /// in the current phase ([`pending_header_value`]), then the ones earlier
+    /// body pre-read passes recorded. Use it whenever a filter copies a
+    /// request header somewhere, such as onto its own outbound call, and
+    /// must see what the upstream will receive.
+    ///
+    /// - [`Value`]: an earlier filter set or added it; this is the value.
+    /// - [`Removed`]: an earlier filter removed it.
+    /// - [`Absent`]: no earlier filter changed it; read `ctx.request.headers`.
+    ///
+    /// A header an earlier filter changes only in [`on_request`] is not
+    /// visible here from a body hook that runs during the body pre-read
+    /// (pipelines whose request body mode is `StreamBuffer`): the pre-read
+    /// runs every filter's body hook before any filter's [`on_request`].
+    ///
+    /// ```
+    /// # use http::header::HeaderName;
+    /// # use praxis_filter::{HttpFilterContext, PendingHeaderResult};
+    /// fn forwarded_value(
+    ///     ctx: &HttpFilterContext<'_>,
+    ///     name: &HeaderName,
+    /// ) -> Result<Option<String>, String> {
+    ///     Ok(match ctx.request_header_change(name)? {
+    ///         PendingHeaderResult::Value(value) => Some(value),
+    ///         PendingHeaderResult::Removed => None,
+    ///         PendingHeaderResult::Absent => ctx
+    ///             .request
+    ///             .headers
+    ///             .get(name)
+    ///             .and_then(|value| value.to_str().ok())
+    ///             .map(str::to_owned),
+    ///     })
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, rather than picking one, when the changes leave
+    /// several distinct values or a value that is not text.
+    ///
+    /// [`Absent`]: PendingHeaderResult::Absent
+    /// [`Removed`]: PendingHeaderResult::Removed
+    /// [`Value`]: PendingHeaderResult::Value
+    /// [`on_request`]: crate::HttpFilter::on_request
+    /// [`pending_header_value`]: Self::pending_header_value
+    pub fn request_header_change(&self, name: &HeaderName) -> Result<PendingHeaderResult, String> {
+        match self.pending_header_value(name)? {
+            PendingHeaderResult::Absent => Ok(match self.resolve_trusted_header_state(name)? {
+                TrustedHeaderState::Absent => PendingHeaderResult::Absent,
+                TrustedHeaderState::Removed => PendingHeaderResult::Removed,
+                TrustedHeaderState::Value(value) => PendingHeaderResult::Value(value),
+            }),
+            changed => Ok(changed),
+        }
+    }
+
     /// Set a structured metadata value under a namespace.
     ///
     /// Each namespace is stored as a JSON object; `key` becomes
@@ -1641,12 +1703,11 @@ impl EffectiveHeaders<'_, '_> {
     ///
     /// [`Absent`]: TrustedHeaderState::Absent
     fn overlay_state(&self, name: &HeaderName) -> Result<TrustedHeaderState, ConditionError> {
-        let ctx = self.0;
         // This pass's grouped queues are the last writer this pass.
-        match ctx.pending_header_value(name).map_err(|_e| ambiguous(name))? {
+        match self.0.request_header_change(name).map_err(|_e| ambiguous(name))? {
             PendingHeaderResult::Removed => Ok(TrustedHeaderState::Removed),
             PendingHeaderResult::Value(v) => Ok(TrustedHeaderState::Value(v)),
-            PendingHeaderResult::Absent => ctx.resolve_trusted_header_state(name).map_err(|_e| ambiguous(name)),
+            PendingHeaderResult::Absent => Ok(TrustedHeaderState::Absent),
         }
     }
 }
@@ -2822,6 +2883,116 @@ content-length: 0
     // -------------------------------------------------------------------------
     // pending_header_value Tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn request_header_change_original_only_is_absent() {
+        let mut req = crate::test_utils::make_request(Method::GET, "/");
+        req.headers.insert("x-user", "alice".parse().unwrap());
+        let ctx = crate::test_utils::make_filter_context(&req);
+        assert_eq!(
+            ctx.request_header_change(&"x-user".parse().unwrap()),
+            Ok(PendingHeaderResult::Absent),
+            "an untouched header leaves the caller to read the original request"
+        );
+    }
+
+    #[test]
+    fn request_header_change_reports_set_replace_and_remove() {
+        let mut req = crate::test_utils::make_request(Method::GET, "/");
+        req.headers.insert("x-replaced", "old".parse().unwrap());
+        req.headers.insert("x-removed", "old".parse().unwrap());
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.request_headers_to_set
+            .push(("x-set".parse().unwrap(), "new".parse().unwrap()));
+        ctx.request_headers_to_set
+            .push(("x-replaced".parse().unwrap(), "new".parse().unwrap()));
+        ctx.request_headers_to_remove.push("x-removed".parse().unwrap());
+        for (name, expected) in [
+            ("x-set", PendingHeaderResult::Value("new".to_owned())),
+            ("x-replaced", PendingHeaderResult::Value("new".to_owned())),
+            ("x-removed", PendingHeaderResult::Removed),
+        ] {
+            assert_eq!(
+                ctx.request_header_change(&name.parse().unwrap()),
+                Ok(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_header_change_reads_earlier_pre_read_passes() {
+        let mut req = crate::test_utils::make_request(Method::POST, "/");
+        req.headers.insert("authorization", "Bearer inbound".parse().unwrap());
+        req.headers.insert("x-user", "spoofed".parse().unwrap());
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.prior_pre_read_mutations
+            .push(TrustedHeaderMutation::Remove("authorization".parse().unwrap()));
+        ctx.prior_pre_read_mutations.push(TrustedHeaderMutation::Set(
+            "x-user".parse().unwrap(),
+            "alice".parse().unwrap(),
+        ));
+        assert_eq!(
+            ctx.request_header_change(&"authorization".parse().unwrap()),
+            Ok(PendingHeaderResult::Removed),
+            "a removal recorded by an earlier pass must not read as untouched"
+        );
+        assert_eq!(
+            ctx.request_header_change(&"x-user".parse().unwrap()),
+            Ok(PendingHeaderResult::Value("alice".to_owned()))
+        );
+        assert_eq!(
+            ctx.pending_header_value(&"authorization".parse().unwrap()),
+            Ok(PendingHeaderResult::Absent),
+            "the pending queues alone cannot see an earlier pass"
+        );
+    }
+
+    #[test]
+    fn request_header_change_reads_this_pass_ordered_log() {
+        let req = crate::test_utils::make_request(Method::POST, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.pre_read_mutations.push(TrustedHeaderMutation::Add(
+            "x-user".parse().unwrap(),
+            "alice".to_owned(),
+        ));
+        assert_eq!(
+            ctx.request_header_change(&"x-user".parse().unwrap()),
+            Ok(PendingHeaderResult::Value("alice".to_owned()))
+        );
+    }
+
+    #[test]
+    fn request_header_change_prefers_this_phase_over_earlier_passes() {
+        let req = crate::test_utils::make_request(Method::POST, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.prior_pre_read_mutations
+            .push(TrustedHeaderMutation::Remove("x-user".parse().unwrap()));
+        ctx.request_headers_to_set
+            .push(("x-user".parse().unwrap(), "bob".parse().unwrap()));
+        assert_eq!(
+            ctx.request_header_change(&"x-user".parse().unwrap()),
+            Ok(PendingHeaderResult::Value("bob".to_owned()))
+        );
+    }
+
+    #[test]
+    fn request_header_change_fails_closed_on_ambiguous_or_opaque_values() {
+        let req = crate::test_utils::make_request(Method::POST, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.prior_pre_read_mutations
+            .push(TrustedHeaderMutation::Add("x-many".parse().unwrap(), "a".to_owned()));
+        ctx.prior_pre_read_mutations
+            .push(TrustedHeaderMutation::Add("x-many".parse().unwrap(), "b".to_owned()));
+        ctx.prior_pre_read_mutations.push(TrustedHeaderMutation::Set(
+            "x-opaque".parse().unwrap(),
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        ));
+        let many = ctx.request_header_change(&"x-many".parse().unwrap()).unwrap_err();
+        assert!(many.contains("ambiguous"), "{many}");
+        let opaque = ctx.request_header_change(&"x-opaque".parse().unwrap()).unwrap_err();
+        assert!(opaque.contains("non-text"), "{opaque}");
+    }
 
     #[test]
     fn pending_header_value_empty() {
