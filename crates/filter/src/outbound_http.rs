@@ -77,6 +77,8 @@ pub struct OutboundHttpOutcome {
     pub outcome: CalloutOutcome,
     /// Transport failure behind a synthesized gateway response, when present.
     pub transport_failure: Option<crate::CalloutTransportFailure>,
+    /// Transport dials started for this callout (zero if rejected before dial).
+    pub dial_attempts: u32,
 }
 
 impl OutboundHttpClient {
@@ -149,10 +151,16 @@ impl OutboundHttpClient {
             deadline,
             extensions,
         );
-        let (outcome, transport_failure) = executor.classify_callout(executor.execute_boxed(input).await)?;
+        let opened = executor.execute_boxed(input).await;
+        let dial_attempts = match &opened {
+            Ok(opened) => opened.dial_attempts,
+            Err(_) => 0,
+        };
+        let (outcome, transport_failure) = executor.classify_callout(opened)?;
         Ok(OutboundHttpOutcome {
             outcome,
             transport_failure,
+            dial_attempts,
         })
     }
 }

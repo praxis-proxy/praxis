@@ -141,7 +141,8 @@ pub(crate) use self::{
 pub use self::{
     streaming::{CalloutResponseTooLarge, StreamBodySuppressed},
     types::{
-        CalloutOutcome, CalloutResponse, StagedResponseMode, StagedUpstream, StagedUpstreamFallback, SubrequestRuntime,
+        CalloutOutcome, CalloutResponse, ClassifiedCallout, StagedResponseMode, StagedUpstream, StagedUpstreamFallback,
+        SubrequestRuntime,
     },
 };
 #[cfg(feature = "chain-binding")]
@@ -804,9 +805,42 @@ impl FilteredSubrequestExecutor {
         extensions: RequestExtensions,
         deadline: Instant,
     ) -> Result<CalloutOutcome, FilterError> {
+        self.run_classified_detailed(pipeline, request, extensions, deadline)
+            .await
+            .map(|classified| classified.outcome)
+    }
+
+    /// Like [`run_classified`](Self::run_classified), but keeps the transport
+    /// failure cause and dial-attempt count from Core.
+    ///
+    /// `dial_attempts` is zero when outbound filters reject before any dial.
+    /// Each address-fallback dial increments the count once. Callers that
+    /// publish attempt metrics should use this count instead of wrapping the
+    /// whole executor future.
+    #[expect(clippy::large_futures, reason = "delegates to the full step future")]
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "delegates to execute, which reconstructs a full filter context"
+    )]
+    pub async fn run_classified_detailed(
+        &self,
+        pipeline: &Arc<FilterPipeline>,
+        request: &SubRequest,
+        extensions: RequestExtensions,
+        deadline: Instant,
+    ) -> Result<ClassifiedCallout, FilterError> {
         let input = FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
-        self.classify_callout(self.execute(input).await)
-            .map(|(outcome, _)| outcome)
+        let opened = self.execute(input).await;
+        let dial_attempts = match &opened {
+            Ok(opened) => opened.dial_attempts,
+            Err(_) => 0,
+        };
+        let (outcome, transport_failure) = self.classify_callout(opened)?;
+        Ok(ClassifiedCallout {
+            outcome,
+            transport_failure,
+            dial_attempts,
+        })
     }
 
     /// Keep the transport future off the calling filter's async frame.
@@ -859,7 +893,11 @@ impl FilteredSubrequestExecutor {
     /// Map an opened sub-request onto the buffered/streaming callout response,
     /// shared by [`run`](Self::run) and [`run_classified`](Self::run_classified).
     fn callout_response_from(&self, opened: OpenedSubrequest) -> CalloutResponse {
-        let OpenedSubrequest { mut continuation, kind } = opened;
+        let OpenedSubrequest {
+            mut continuation,
+            kind,
+            dial_attempts: _,
+        } = opened;
         if let Some(completion) = continuation.completion.as_mut() {
             completion.status = match &kind {
                 OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. } => {
@@ -983,6 +1021,9 @@ impl FilteredSubrequestExecutor {
         let transport_outcome = NestedTransportOutcome::new(&in_transport);
         filter_ctx.extensions.insert(transport_outcome.clone());
         filter_ctx.enable_stream_chunk_emission(self.max_state_bytes);
+        // Counts each peer dial, including address-fallback retries. Stays zero
+        // when outbound filters reject before the attempt loop.
+        let dial_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         // A callout may stage a pre-resolved upstream (for example a URL prepared
         // via `prepare_url_target`) so the executor dials a specific destination
         // without the outbound chain needing an upstream-selecting filter. Seed it
@@ -1390,6 +1431,7 @@ impl FilteredSubrequestExecutor {
                             response = Err(SubRequestError::DeadlineExceeded);
                             break;
                         }
+                        dial_attempts.fetch_add(1, Ordering::Relaxed);
                         let progress = RequestProgress::default();
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
@@ -1430,6 +1472,7 @@ impl FilteredSubrequestExecutor {
                             attempt = None;
                             break;
                         }
+                        dial_attempts.fetch_add(1, Ordering::Relaxed);
                         let progress = RequestProgress::default();
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
@@ -1722,7 +1765,20 @@ impl FilteredSubrequestExecutor {
                 origin: ResponseOrigin::Transport,
                 transport_error: Some(TransportFailure::DeadlineExceeded),
             }),
-            Err(_) => RawResponse::Rejected(Rejection::status(504)),
+            // Pre-dial / post-dial filter-phase outer deadline: keep a buffered
+            // 504 and expose DeadlineExceeded so callout metrics do not treat it
+            // as a genuine upstream HTTP status.
+            Err(_) => RawResponse::Complete(SubrequestOutcome {
+                response: SubResponse {
+                    version: http::Version::HTTP_11,
+                    status: 504,
+                    headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                    trailers: None,
+                },
+                origin: ResponseOrigin::Local,
+                transport_error: Some(TransportFailure::DeadlineExceeded),
+            }),
         };
 
         filter_ctx.response_header = None;
@@ -1912,7 +1968,11 @@ impl FilteredSubrequestExecutor {
             }
             continuation.lease = pinned_cluster.map(|pinned| pinned.lease);
         }
-        Ok(OpenedSubrequest { continuation, kind })
+        Ok(OpenedSubrequest {
+            continuation,
+            kind,
+            dial_attempts: dial_attempts.load(Ordering::Relaxed),
+        })
     }
 }
 

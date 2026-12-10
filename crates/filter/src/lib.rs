@@ -193,8 +193,8 @@ pub use factory::{
 };
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
 pub use filtered_subrequest::{
-    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedResponseMode,
-    StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, ClassifiedCallout, FilteredSubrequestExecutor,
+    StagedResponseMode, StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
 };
 #[cfg(feature = "chain-binding")]
 pub use filtered_subrequest::{DialedEndpoint, StagedCluster};

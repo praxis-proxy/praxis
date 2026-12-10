@@ -1935,6 +1935,64 @@ async fn run_falls_back_to_next_staged_address_on_connection_refusal() {
     );
 }
 
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_detailed_counts_each_address_fallback_dial() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+    let (live_addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("[]").unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let client = SubRequestClient::new(crate::test_support::connector(1, None));
+    let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+
+    let staged = super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(dead.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    let fallback = super::StagedUpstreamFallback(vec![dead, live_addr]);
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(staged);
+    extensions.insert(fallback);
+
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, extensions, deadline)
+        .await
+        .expect("fallback should succeed on the live address");
+    backend.abort();
+
+    assert_eq!(
+        classified.dial_attempts, 2,
+        "refused primary plus live fallback must each count as one dial"
+    );
+    assert!(
+        classified.transport_failure.is_none(),
+        "a successful fallback response is not a transport failure"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // StagedUpstream / StagedUpstreamFallback::from_prepared_target
 // -----------------------------------------------------------------------------
@@ -4834,7 +4892,11 @@ async fn outer_deadline_settles_nested_circuit() {
             Instant::now() + Duration::from_millis(150),
             extensions,
         );
-        let super::OpenedSubrequest { continuation, kind } = match executor.execute(input).await {
+        let super::OpenedSubrequest {
+            continuation,
+            kind,
+            dial_attempts: _,
+        } = match executor.execute(input).await {
             Ok(opened) => opened,
             Err(error) => panic!("nested circuit timeout failed: {}", error.into_parts().0),
         };
@@ -5168,13 +5230,18 @@ async fn run_classified_real_upstream_502_is_not_response_too_large() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let outcome = executor
-        .run_classified(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
         .await
         .expect("a real upstream 502 must not surface as an error");
     backend.abort();
 
-    match outcome {
+    assert_eq!(classified.dial_attempts, 1, "one live address must dial once");
+    assert!(
+        classified.transport_failure.is_none(),
+        "a genuine upstream 502 must not look like a Core-synthesized transport failure"
+    );
+    match classified.outcome {
         crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => {
             assert_eq!(response.status, 502, "a real upstream 502 must be delivered as-is");
             assert_eq!(
@@ -5391,7 +5458,11 @@ async fn outer_deadline_response_lifecycle_is_once() {
                     },
                 extensions,
             );
-            let super::OpenedSubrequest { continuation, kind } = match executor.execute(input).await {
+            let super::OpenedSubrequest {
+                continuation,
+                kind,
+                dial_attempts: _,
+            } = match executor.execute(input).await {
                 Ok(opened) => opened,
                 Err(error) => panic!("nested timeout lifecycle failed: {}", error.into_parts().0),
             };
@@ -5758,13 +5829,21 @@ async fn selected_upstream_reject_short_circuits_before_dialing() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let response = match executor
-        .run(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
         .await
-        .expect("run should return the local rejection")
-    {
-        crate::CalloutResponse::Buffered(response) => response,
-        crate::CalloutResponse::Streaming { .. } => panic!("a local rejection must be buffered"),
+        .expect("run should return the local rejection");
+
+    assert_eq!(
+        classified.dial_attempts, 0,
+        "outbound rejection before dial must leave dial_attempts at zero"
+    );
+    let response = match classified.outcome {
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => response,
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { .. }) => {
+            panic!("a local rejection must be buffered")
+        },
+        crate::CalloutOutcome::ResponseTooLarge { .. } => panic!("local rejection is not a body overflow"),
     };
 
     assert_eq!(
@@ -6388,7 +6467,11 @@ impl crate::HttpFilter for BranchCalloutFilter {
             std::mem::take(&mut ctx.extensions),
         );
         match Box::pin(self.executor.execute(input)).await {
-            Ok(super::OpenedSubrequest { continuation, kind }) => {
+            Ok(super::OpenedSubrequest {
+                continuation,
+                kind,
+                dial_attempts: _,
+            }) => {
                 if let super::OpenedResponse::Complete(outcome) = kind {
                     self.responses.lock().unwrap().push(outcome.response.headers);
                 }
@@ -6569,7 +6652,11 @@ async fn run_keeping_extensions(
 ) {
     let input = super::FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
     match Box::pin(executor.execute(input)).await {
-        Ok(super::OpenedSubrequest { continuation, kind }) => {
+        Ok(super::OpenedSubrequest {
+            continuation,
+            kind,
+            dial_attempts: _,
+        }) => {
             let super::OpenedResponse::Complete(outcome) = kind else {
                 panic!("the chain is buffered")
             };

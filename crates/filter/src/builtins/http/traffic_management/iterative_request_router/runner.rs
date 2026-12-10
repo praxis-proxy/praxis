@@ -122,7 +122,11 @@ fn step_outcome_from(outcome: SubrequestOutcome) -> StepOutcome {
 impl OpenedStep {
     /// Adapt the generic opened sub-request into the router's step vocabulary.
     fn from_executor(opened: OpenedSubrequest) -> Self {
-        let OpenedSubrequest { continuation, kind } = opened;
+        let OpenedSubrequest {
+            continuation,
+            kind,
+            dial_attempts: _,
+        } = opened;
         let kind = match kind {
             OpenedResponse::Complete(outcome) => OpenedStepKind::Complete(step_outcome_from(outcome)),
             OpenedResponse::Streaming { body, outcome } => OpenedStepKind::Streaming {
