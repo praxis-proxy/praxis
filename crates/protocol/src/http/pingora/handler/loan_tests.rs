@@ -20,7 +20,7 @@ use praxis_filter::{
 
 use super::{
     super::context::PingoraRequestCtx, request_filter::terminal_responses::run_parent_terminal_body_filters,
-    response_body_filter::run_response_body,
+    response_body_filter::run_response_body, response_trailer_filter::filter_trailers,
 };
 
 #[test]
@@ -54,6 +54,34 @@ fn terminal_body_returns_lent_state_on_return_and_unwind() {
     assert_restored(&ctx, 5);
 }
 
+#[test]
+fn trailers_keep_what_the_final_body_hook_wrote() {
+    let pipeline = probe_pipeline(false);
+    let mut ctx = lent_ctx(&pipeline);
+
+    filter_trailers(&pipeline, &mut http::HeaderMap::new(), &mut ctx).unwrap();
+
+    assert_restored(&ctx, 0);
+}
+
+#[test]
+fn trailers_unmark_pending_when_the_final_body_hook_unwinds() {
+    let pipeline = unwinding_pipeline();
+    let mut ctx = lent_ctx(&pipeline);
+
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        filter_trailers(&pipeline, &mut http::HeaderMap::new(), &mut ctx)
+    }));
+
+    assert!(unwound.is_err(), "the synthetic end-of-stream hook unwinds");
+    assert!(
+        ctx.extensions.get::<praxis_filter::ResponseTrailersPending>().is_none(),
+        "the trailers-pending marker does not outlive the final body call"
+    );
+    assert_restored(&ctx, 0);
+    drop(ctx);
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -61,11 +89,17 @@ fn terminal_body_returns_lent_state_on_return_and_unwind() {
 /// Router and load balancer (for a real endpoint lease), then a body hook
 /// that records its own state and unwinds at end of stream.
 pub(super) fn unwinding_pipeline() -> FilterPipeline {
+    probe_pipeline(true)
+}
+
+/// Router and load balancer, then a body hook that records its own state
+/// and, when `unwind` is set, unwinds at end of stream.
+fn probe_pipeline(unwind: bool) -> FilterPipeline {
     let mut registry = FilterRegistry::with_builtins();
     registry
         .register(
             "unwind_probe",
-            FilterFactory::Http(Arc::new(|_| Ok(Box::new(UnwindAtEndOfStream)))),
+            FilterFactory::Http(Arc::new(move |_| Ok(Box::new(UnwindAtEndOfStream { unwind })))),
         )
         .unwrap();
     let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
@@ -145,8 +179,11 @@ fn ok_response() -> Response {
     }
 }
 
-/// Response-body filter that records state, then unwinds at end of stream.
-struct UnwindAtEndOfStream;
+/// Response-body filter that records state, then may unwind at end of stream.
+struct UnwindAtEndOfStream {
+    /// Whether the end-of-stream call unwinds.
+    unwind: bool,
+}
 
 #[async_trait::async_trait]
 impl HttpFilter for UnwindAtEndOfStream {
@@ -171,7 +208,7 @@ impl HttpFilter for UnwindAtEndOfStream {
         ctx.structured_metadata
             .insert("hook".to_owned(), serde_json::json!(true));
         ctx.filter_results.insert("unwind_probe", FilterResultSet::new());
-        assert!(!end_of_stream, "body hook unwinds at end of stream");
+        assert!(!(self.unwind && end_of_stream), "body hook unwinds at end of stream");
         Ok(FilterAction::Continue)
     }
 }
