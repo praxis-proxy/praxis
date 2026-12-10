@@ -13,6 +13,8 @@ use praxis_test_utils::{
     start_header_echo_backend, start_slow_backend, wait_for_http2,
 };
 
+#[cfg(feature = "pingora")]
+use super::expect_continue::assert_local_expectations_rejected;
 use super::{
     expect_continue::{staged_upload, start_upload_backend},
     test_utils::{
@@ -1052,6 +1054,44 @@ fn rfc9110_100_continue_allows_body_upload() {
     );
     #[cfg(not(feature = "pingora"))]
     drop(interim);
+}
+
+// -----------------------------------------------------------------------------
+// RFC 9110 Section 10.1.1 - Local Unsupported Expectations
+// -----------------------------------------------------------------------------
+
+/// [RFC 9110 Section 10.1.1]: Praxis rejects unsupported expectations with 417
+/// before local body pre-reading, including mixed lists and repeated fields.
+///
+/// [RFC 9110 Section 10.1.1]: https://datatracker.ietf.org/doc/html/rfc9110#section-10.1.1
+#[cfg(feature = "pingora")]
+#[test]
+fn rfc9110_local_unsupported_expectations_rejected_before_upload() {
+    assert_local_expectations_rejected(&[
+        "Expect: extension\r\n",
+        "Expect: 100-continue, extension\r\n",
+        "Expect: extension, 100-continue\r\n",
+        "Expect: 100-continue\r\nExpect: extension\r\n",
+        "Expect: extension\r\nExpect: 100-continue\r\n",
+    ]);
+}
+
+// -----------------------------------------------------------------------------
+// RFC 9110 Section 10.1.1 - Local Parameterized Expectations
+// -----------------------------------------------------------------------------
+
+/// [RFC 9110 Section 10.1.1]: 100-continue has no defined parameters; Praxis
+/// rejects parameterized forms locally before waiting for request content.
+///
+/// [RFC 9110 Section 10.1.1]: https://datatracker.ietf.org/doc/html/rfc9110#section-10.1.1
+#[cfg(feature = "pingora")]
+#[test]
+fn rfc9110_local_parameterized_expectations_rejected_before_upload() {
+    assert_local_expectations_rejected(&[
+        "Expect: 100-continue; parameter=value\r\n",
+        "Expect: 100-continue=unsupported; parameter=value\r\n",
+        "Expect: 100-continue\r\nExpect: 100-continue=unsupported; parameter=value\r\n",
+    ]);
 }
 
 // -----------------------------------------------------------------------------

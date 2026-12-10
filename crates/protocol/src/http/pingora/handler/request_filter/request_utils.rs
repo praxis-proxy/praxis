@@ -24,7 +24,11 @@ pub(super) async fn continue_before_body_read(session: &mut Session) -> pingora_
     let request = session.req_header();
     let expected = expects_continue(request.version, &request.headers)?;
     if expected && !session.downstream_session.is_body_empty() {
+        // Pingora's early-response guard can disable H1 reuse during the upload.
+        // An interim response must retain the existing connection policy.
+        let keepalive = session.get_keepalive();
         session.write_continue_response().await?;
+        session.set_keepalive(keepalive);
         // This hop satisfied the expectation; do not ask the upstream to repeat it.
         let _removed = session.req_header_mut().remove_header(&http::header::EXPECT);
     }
@@ -231,15 +235,9 @@ mod tests {
 
     use super::*;
 
-    /// Build repeated expectation fields without joining away their boundaries.
-    #[cfg(feature = "pingora")]
-    fn expectation_headers(values: &[&str]) -> http::HeaderMap {
-        let mut headers = http::HeaderMap::new();
-        for value in values {
-            headers.append(http::header::EXPECT, value.parse().unwrap());
-        }
-        headers
-    }
+    // -----------------------------------------------------------------------------
+    // Tests
+    // -----------------------------------------------------------------------------
 
     #[test]
     #[cfg(feature = "pingora")]
@@ -308,15 +306,6 @@ mod tests {
         }
     }
 
-    fn empty_pipeline() -> FilterPipeline {
-        let registry = FilterRegistry::with_builtins();
-        FilterPipeline::build(&mut [], &registry).unwrap()
-    }
-
-    fn make_ctx() -> PingoraRequestCtx {
-        PingoraRequestCtx::default()
-    }
-
     #[test]
     fn record_exported_trace_id_without_an_otel_subscriber_inserts_nothing() {
         let span = tracing::info_span!("http_request");
@@ -347,5 +336,30 @@ mod tests {
         let result = templated_route(&pipeline, &ctx, None);
 
         assert!(result.is_none(), "no snapshot should return None");
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    /// Build repeated expectation fields without joining away their boundaries.
+    #[cfg(feature = "pingora")]
+    fn expectation_headers(values: &[&str]) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        for value in values {
+            headers.append(http::header::EXPECT, value.parse().unwrap());
+        }
+        headers
+    }
+
+    /// Build a pipeline without configured filters.
+    fn empty_pipeline() -> FilterPipeline {
+        let registry = FilterRegistry::with_builtins();
+        FilterPipeline::build(&mut [], &registry).unwrap()
+    }
+
+    /// Build an empty request context.
+    fn make_ctx() -> PingoraRequestCtx {
+        PingoraRequestCtx::default()
     }
 }

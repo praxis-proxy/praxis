@@ -71,6 +71,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   upload, after the interim response. Unsupported HTTP/1.1 expectations receive
   417 before either local body reader waits for content.
   Locally satisfied `Expect` headers are removed before forwarding upstream.
+  Sending the interim response preserves the existing HTTP/1.1 keep-alive policy,
+  allowing another request on the same connection after a successful upload.
   Repeated `100-continue` list members and header fields are supported; HTTP/1.0
   expectations do not trigger a local interim response.
 
