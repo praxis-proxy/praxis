@@ -336,14 +336,14 @@ impl PingoraTcpProxy {
             inner: upstream,
             idle: idle.as_ref(),
         };
-        let copy_fut = forward_with_limits(
+        let copy_fut = Box::pin(forward_with_limits(
             tokio::io::copy_bidirectional(&mut counted, &mut tracked_upstream),
             shutdown_rx,
             self.session_timeout,
             self.idle_timeout,
             idle.as_ref(),
             state.upstream_addr,
-        );
+        ));
         let reason = if let Some(deadline) = state.deadline {
             if let Ok(r) = tokio::time::timeout_at(deadline, copy_fut).await {
                 r
@@ -366,12 +366,12 @@ impl PingoraTcpProxy {
             let close_deadline = state
                 .deadline
                 .map_or(close_deadline, |deadline| deadline.min(close_deadline));
-            close_both_quietly(
+            Box::pin(close_both_quietly(
                 &mut *counted.inner,
                 &mut *tracked_upstream.inner,
                 state.upstream_addr,
                 close_deadline,
-            )
+            ))
             .await;
         }
         reason
@@ -567,18 +567,17 @@ impl PingoraTcpProxy {
 
             let mut shutdown_rx: watch::Receiver<bool> = shutdown.clone();
             let counters = ByteCounters::default();
-            let close_reason = self
-                .forward(
-                    &mut session,
-                    &mut upstream,
-                    &mut shutdown_rx,
-                    ForwardState {
-                        upstream_addr: &upstream_addr,
-                        counters: &counters,
-                        deadline: max_deadline,
-                    },
-                )
-                .await;
+            let close_reason = Box::pin(self.forward(
+                &mut session,
+                &mut upstream,
+                &mut shutdown_rx,
+                ForwardState {
+                    upstream_addr: &upstream_addr,
+                    counters: &counters,
+                    deadline: max_deadline,
+                },
+            ))
+            .await;
             let (copied_in, bytes_out) = counters.totals();
             // The peeked ClientHello bytes were read from the client and
             // written to the upstream before copy_bidirectional started, so
@@ -643,8 +642,7 @@ impl ServerApp for PingoraTcpProxy {
             warn!(remote = %remote_addr, "TLS admission handoff missing or TCP admission rejected");
             return None;
         };
-        self.serve_connection(session, (&remote_addr, &local_addr), shutdown, admission)
-            .await;
+        Box::pin(self.serve_connection(session, (&remote_addr, &local_addr), shutdown, admission)).await;
         None
     }
 }
@@ -1078,12 +1076,12 @@ where
     U: AsyncRead + AsyncWrite + Unpin,
 {
     tokio::join!(
-        shutdown_quietly(client, upstream_addr, deadline),
-        shutdown_quietly(upstream, upstream_addr, deadline)
+        Box::pin(shutdown_quietly(client, upstream_addr, deadline)),
+        Box::pin(shutdown_quietly(upstream, upstream_addr, deadline))
     );
     tokio::join!(
-        drain_quietly(client, upstream_addr, deadline),
-        drain_quietly(upstream, upstream_addr, deadline)
+        Box::pin(drain_quietly(client, upstream_addr, deadline)),
+        Box::pin(drain_quietly(upstream, upstream_addr, deadline))
     );
 }
 
@@ -2742,7 +2740,7 @@ mod tests {
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             tokio::time::timeout(
                 Duration::from_millis(300),
-                proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission),
+                Box::pin(proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission)),
             )
             .await
             .expect("absolute duration must interrupt SNI peek before its 5-second limit");
@@ -2784,7 +2782,7 @@ mod tests {
             });
             tokio::time::timeout(
                 Duration::from_millis(500),
-                proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission),
+                Box::pin(proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission)),
             )
             .await
             .expect("closed peer and backend should finish before max duration");
@@ -2803,9 +2801,7 @@ mod tests {
             let (session, mut peer) = tokio::io::duplex(64);
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             let serving = tokio::spawn(async move {
-                proxy
-                    .serve_connection(session, ("client", "listener"), &shutdown_rx, admission)
-                    .await;
+                Box::pin(proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission)).await;
             });
             let (backend_stream, _) = tokio::time::timeout(Duration::from_millis(150), backend.accept())
                 .await
@@ -2834,9 +2830,7 @@ mod tests {
             let (session, _peer) = tokio::io::duplex(64);
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             let serving = tokio::spawn(async move {
-                proxy
-                    .serve_connection(session, ("client", "listener"), &shutdown_rx, admission)
-                    .await;
+                Box::pin(proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission)).await;
             });
             let (_upstream_socket, _) = tokio::time::timeout(Duration::from_millis(120), backend.accept())
                 .await
@@ -2866,7 +2860,7 @@ mod tests {
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             tokio::time::timeout(
                 Duration::from_millis(350),
-                proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission),
+                Box::pin(proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission)),
             )
             .await
             .expect("connect filter must observe the same absolute deadline");
@@ -2893,9 +2887,7 @@ mod tests {
                 let (session, mut peer) = tokio::io::duplex(64);
                 let (_shutdown_tx, shutdown_rx) = watch::channel(false);
                 let serving = tokio::spawn(async move {
-                    proxy
-                        .serve_connection(session, ("client", "listener"), &shutdown_rx, admission)
-                        .await;
+                    Box::pin(proxy.serve_connection(session, ("client", "listener"), &shutdown_rx, admission)).await;
                 });
                 entered.notified().await;
                 assert_eq!(disconnects.load(Ordering::SeqCst), 1, "reverse counting hook completed");
