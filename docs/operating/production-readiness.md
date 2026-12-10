@@ -31,9 +31,12 @@ launch that are easy to miss, not every option in the configuration.
 - [ ] Rehearse a reload on a running instance. [Rehearse a reload](reload.md)
 - [ ] If the build omits the `config-reload` feature, rehearse a rolling
   restart with the validated config instead of a reload: replace instances one
-  at a time and wait for `/ready` before continuing.
+  at a time, wait for `/ready`, then send a real request through the listener
+  before continuing. The default `readiness: serving` returns `200` even when
+  a cluster has no healthy endpoints; set `admin.readiness: upstreams` or
+  check application traffic yourself.
   [Build features](build-features.md#feature-summary),
-  [Rehearse a reload](reload.md)
+  [Rehearse a reload](reload.md), [/ready](health-checking.md#ready-readiness)
 - [ ] Know which settings need a restart and which changes a reload rejects.
   [Dynamic configuration reload](configuration.md#dynamic-configuration-reload)
 
