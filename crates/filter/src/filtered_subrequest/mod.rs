@@ -1450,7 +1450,7 @@ impl FilteredSubrequestExecutor {
                                         let (status, kind) = classify_transport_failure(&error);
                                         warn!(step = label, %error, status, "filtered sub-request buffered transport failure");
                                         let response =
-                                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
+                                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None };
                                         if matches!(error, SubRequestError::Connect(_)) {
                                             // Connection refused/unreachable: remember
                                             // it and try the next validated address.
@@ -1467,7 +1467,7 @@ impl FilteredSubrequestExecutor {
                                 // no TLS name): remember it and try the next
                                 // validated address.
                                 attempt = Some((
-                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() },
+                                    SubResponse { version: http::Version::HTTP_11, status: 502, headers: HeaderMap::new(), body: Bytes::new() , trailers: None },
                                     ResponseOrigin::Transport,
                                     Some(TransportFailure::Connect),
                                 ));
@@ -1484,7 +1484,7 @@ impl FilteredSubrequestExecutor {
                             (502, TransportFailure::Connect)
                         };
                         (
-                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() },
+                            SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None },
                             ResponseOrigin::Transport,
                             Some(kind),
                         )
@@ -1592,7 +1592,7 @@ impl FilteredSubrequestExecutor {
                             Ok(RawResponse::Streaming {
                                 body: Box::new(response.body),
                                 outcome: SubrequestOutcome {
-                                    response: SubResponse { version: http::Version::HTTP_11, status: status.as_u16(), headers, body: Bytes::new() },
+                                    response: SubResponse { version: http::Version::HTTP_11, status: status.as_u16(), headers, body: Bytes::new() , trailers: None },
                                     origin: ResponseOrigin::Upstream,
                                     transport_error: None,
                                 },
@@ -1602,7 +1602,7 @@ impl FilteredSubrequestExecutor {
                             let (status, kind) = classify_transport_failure(&error);
                             transport_outcome_inner.response(status);
                             warn!(step = label, %error, status, "filtered sub-request streaming transport failure");
-                            let response = SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() };
+                            let response = SubResponse { version: http::Version::HTTP_11, status, headers: HeaderMap::new(), body: Bytes::new() , trailers: None };
                             response_header.status = http::StatusCode::from_u16(status)
                                 .map_err(|source| -> FilterError { source.into() })?;
                             filter_ctx.response_header = Some(&mut response_header);
@@ -1626,6 +1626,7 @@ impl FilteredSubrequestExecutor {
                                     status: metadata.status.as_u16(),
                                     headers,
                                     body: response.body,
+                                    trailers: None,
                                 },
                                 origin: ResponseOrigin::Transport,
                                 transport_error: Some(kind),
@@ -1716,6 +1717,7 @@ impl FilteredSubrequestExecutor {
                     status: 504,
                     headers: HeaderMap::new(),
                     body: Bytes::new(),
+                    trailers: None,
                 },
                 origin: ResponseOrigin::Transport,
                 transport_error: Some(TransportFailure::DeadlineExceeded),
@@ -1853,6 +1855,14 @@ impl FilteredSubrequestExecutor {
                 )
             },
             RawResponse::Streaming { body, outcome } => {
+                // A header filter can select buffering after a streaming transport has opened.
+                // Apply the same finite ceiling as a buffered exchange before handing off the body.
+                if let crate::BodyMode::StreamBuffer { max_bytes } = filter_ctx.response_body_mode {
+                    let ceiling = self.max_response_bytes.min(pipeline.response_buffer_limit());
+                    filter_ctx.response_body_mode = crate::BodyMode::StreamBuffer {
+                        max_bytes: Some(max_bytes.map_or(ceiling, |limit| limit.min(ceiling))),
+                    };
+                }
                 let snapshot = crate::Response {
                     status: http::StatusCode::from_u16(outcome.response.status)
                         .unwrap_or(http::StatusCode::BAD_GATEWAY),
@@ -1895,6 +1905,11 @@ impl FilteredSubrequestExecutor {
         {
             continuation.extensions.outbound = std::mem::take(&mut filter_ctx.parent_scope);
             continuation.stream_health = stream_health;
+            if matches!(kind, OpenedResponse::Streaming { .. })
+                && let (Some(report), Some(pinned)) = (&dialed, &pinned_cluster)
+            {
+                report.opened_stream(pinned);
+            }
             continuation.lease = pinned_cluster.map(|pinned| pinned.lease);
         }
         Ok(OpenedSubrequest { continuation, kind })

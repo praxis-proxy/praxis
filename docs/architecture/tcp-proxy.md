@@ -93,7 +93,7 @@ Static-upstream mode skips the peek and the `ClientHello` flows through
 | Timeout | Value | Covers |
 | ------- | ----- | ------ |
 | SNI peek | 5 seconds, fixed | The `ClientHello` read, filter-routed mode only. On expiry the connection closes without running filters. It stops a slow-drip client from holding a connection and semaphore permit. |
-| Session (`tcp_session_timeout_ms`) | per listener | The `copy_bidirectional` phase. Active connections end at the deadline even with data in flight. |
+| Session (`tcp_session_timeout_ms`) | per listener | The bidirectional forwarding phase. With bandwidth pacing, upstream replay runs inside this phase alongside downstream copying. Active connections end at the deadline even with data in flight. |
 | Max duration (`tcp_max_duration_secs`) | per listener | Everything from admission: shared setup, forwarding, and Hyper's TLS handshake. |
 | Upstream connect | 10 seconds, fixed | DNS resolution and TCP connect, wrapped in `tokio::time::timeout`. |
 

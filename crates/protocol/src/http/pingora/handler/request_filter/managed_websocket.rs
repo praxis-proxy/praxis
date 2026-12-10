@@ -31,20 +31,69 @@ use crate::http::pingora::{
 const SESSION_LIMIT: Duration = Duration::from_secs(3600);
 /// Maximum interval without a complete inbound message or outbound work.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
-/// Maximum time allotted to an application write or server-initiated close.
+/// Maximum time allotted to an application write or session teardown.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
+
+/// The original offer and its exclusive pipeline owner, if configured.
+pub(super) struct ManagedOffer {
+    /// Preserve preparation errors for an unreserved offer until an application claims it.
+    offer: pingora_core::Result<PreparedLocalWebSocket>,
+    /// Top-level filter index pinned before the request pipeline runs.
+    owner: Option<usize>,
+}
+
+/// Refuse malformed reserved requests before filters read or mutate the request.
+pub(super) fn prepare(
+    pipeline: &FilterPipeline,
+    request: &praxis_filter::Request,
+    session: &Session,
+    admitted: bool,
+) -> Result<Option<ManagedOffer>, Rejection> {
+    let owner = (request.method == http::Method::GET)
+        .then(|| pipeline.managed_websocket_owner(request.uri.path()))
+        .flatten();
+    if owner.is_some() && !has_routable_path(session.req_header()) {
+        return Err(Rejection::status(400));
+    }
+    let offer = (admitted && (owner.is_some() || pipeline.managed_websocket_candidates(None).next().is_some()))
+        .then(|| PreparedLocalWebSocket::prepare(session));
+    if owner.is_some() {
+        match offer.as_ref() {
+            None => return Err(Rejection::status(400)),
+            Some(Err(error)) => {
+                let status = match error.etype() {
+                    pingora_core::ErrorType::HTTPStatus(code) => *code,
+                    pingora_core::ErrorType::InvalidHTTPHeader => 400,
+                    _ => 500,
+                };
+                return Err(Rejection::status(status));
+            },
+            Some(Ok(_)) => {},
+        }
+    }
+    Ok(offer.map(|offer| ManagedOffer { offer, owner }))
+}
+
+/// Pingora assigns a synthetic root URI to opaque targets. Only an origin or
+/// absolute target has a path an application can reserve.
+fn has_routable_path(request: &pingora_http::RequestHeader) -> bool {
+    use pingora_http::authority::{RawTargetAuthority, raw_target_authority};
+    let raw = request.raw_path();
+    request.raw_path_is_utf8()
+        && (raw.starts_with(b"/") || matches!(raw_target_authority(raw), RawTargetAuthority::Absolute { .. }))
+}
 
 /// Offer the handshake to claim-capable filters that ran in the request phase.
 pub(super) async fn dispatch(
     pipeline: &FilterPipeline,
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
-    offer: pingora_core::Result<PreparedLocalWebSocket>,
+    ManagedOffer { offer, owner }: ManagedOffer,
 ) -> pingora_core::Result<bool> {
     if ctx.rewritten_path.is_some() {
-        return Ok(false);
+        return Box::pin(finish_unclaimed(session, ctx, owner)).await;
     }
-    for (index, filter) in pipeline.managed_websocket_claimants() {
+    for (index, filter) in pipeline.managed_websocket_candidates(owner.as_ref()) {
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
@@ -65,6 +114,18 @@ pub(super) async fn dispatch(
                 .await;
             },
         }
+    }
+    Box::pin(finish_unclaimed(session, ctx, owner)).await
+}
+
+/// Keep a reserved GET local when its owner cannot accept the upgrade.
+async fn finish_unclaimed(
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+    owner: Option<usize>,
+) -> pingora_core::Result<bool> {
+    if owner.is_some() {
+        return reject(session, ctx, Rejection::status(403)).await;
     }
     Ok(false)
 }
@@ -149,16 +210,42 @@ async fn drive(
     let (inbound, incoming) = mpsc::channel(1);
     let (outgoing, mut outbound) = mpsc::channel(1);
     let mut io = ApplicationIo { incoming, outgoing };
+    let mut application = application.run(context, &mut io);
     let result = tokio::select! {
-        () = shutdown(lifecycle) => CloseCode::Away,
-        () = tokio::time::sleep(SESSION_LIMIT) => CloseCode::Away,
-        result = application.run(context, &mut io) => {
-            if result.is_ok() { CloseCode::Normal } else { CloseCode::Error }
+        () = shutdown(lifecycle) => Some(CloseCode::Away),
+        () = tokio::time::sleep(SESSION_LIMIT) => Some(CloseCode::Away),
+        result = &mut application => {
+            Some(if result.is_ok() { CloseCode::Normal } else { CloseCode::Error })
         },
         result = relay(&mut wire, &inbound, &mut outbound) => result,
     };
+    drop(inbound);
+    drop(outbound);
+    let Some(result) = result else {
+        return finish_peer_close(wire.shutdown(), application).await;
+    };
+    drop(application);
     let _close = tokio::time::timeout(WRITE_LIMIT, wire.close(result)).await;
     result == CloseCode::Error
+}
+
+/// Shut down the transport before application cleanup, sharing one deadline.
+async fn finish_peer_close(
+    shutdown: impl Future<Output = ()>,
+    application: impl Future<Output = Result<(), FilterError>>,
+) -> bool {
+    let teardown = async move {
+        shutdown.await;
+        application.await
+    };
+    match tokio::time::timeout(WRITE_LIMIT, teardown).await {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => !is_session_closed(error.as_ref()),
+        Err(_elapsed) => {
+            tracing::warn!("managed WebSocket peer-close teardown exceeded deadline");
+            true
+        },
+    }
 }
 
 /// Move complete messages between the codec and the bounded application channels.
@@ -166,27 +253,63 @@ async fn relay(
     wire: &mut WebSocketSession<'_>,
     inbound: &mpsc::Sender<Message>,
     outbound: &mut mpsc::Receiver<WriteRequest>,
-) -> CloseCode {
+) -> Option<CloseCode> {
     loop {
         let Ok(event) = tokio::time::timeout(IDLE_LIMIT, wire.receive_or(outbound.recv())).await else {
-            return CloseCode::Away;
+            return Some(CloseCode::Away);
         };
         match event {
             Ok(ReadEvent::Outbound(Some((message, receipt)))) => {
                 let Ok(result) = tokio::time::timeout(WRITE_LIMIT, wire.send(message)).await else {
-                    return CloseCode::Error;
+                    return Some(CloseCode::Error);
                 };
                 let _sent = receipt.send(result);
+                if wire.is_terminal() {
+                    return Some(CloseCode::Error);
+                }
             },
             Ok(ReadEvent::Receive(Some(message))) => {
                 if inbound.try_send(message).is_err() {
-                    return CloseCode::Policy;
+                    return Some(CloseCode::Policy);
                 }
                 tokio::task::yield_now().await;
             },
-            Ok(ReadEvent::Receive(None) | ReadEvent::Outbound(None)) => return CloseCode::Normal,
-            Err(_) => return CloseCode::Error,
+            Ok(ReadEvent::Receive(None)) => return None,
+            Ok(ReadEvent::Outbound(None)) => return Some(CloseCode::Normal),
+            Err(_) => return Some(CloseCode::Error),
         }
+    }
+}
+
+/// A send raced with orderly session teardown.
+#[derive(Debug)]
+struct SessionClosed;
+
+impl std::fmt::Display for SessionClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebSocket session ended")
+    }
+}
+
+impl std::error::Error for SessionClosed {}
+
+/// Recognize closure even when the application wraps the send error.
+fn is_session_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error.is::<SessionClosed>() {
+            return true;
+        }
+        let inner_io_error = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref);
+        let Some(source) = inner_io_error
+            .map(|inner| {
+                let source: &dyn std::error::Error = inner;
+                source
+            })
+            .or_else(|| error.source())
+        else {
+            return false;
+        };
+        error = source;
     }
 }
 
@@ -223,7 +346,66 @@ impl ManagedWebSocketIo for ApplicationIo {
         self.outgoing
             .send((message, receipt))
             .await
-            .map_err(|_closed| "WebSocket session ended")?;
-        Ok(written.await??)
+            .map_err(|_closed| SessionClosed)?;
+        Ok(written.await.map_err(|_closed| SessionClosed)??)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+    use crate::http::pingora::local_upgrade::LocalWebSocket;
+
+    #[test]
+    fn reservations_require_an_actual_path() -> pingora_core::Result<()> {
+        for (target, routable) in [
+            ("/", true),
+            ("http://example.test/echo?lane=1", true),
+            ("opaque:without-authority", false),
+            ("relative", false),
+        ] {
+            let request = pingora_http::RequestHeader::build("GET", target.as_bytes(), None)?;
+            assert_eq!(has_routable_path(&request), routable, "{target}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_cleanup_timeout_reports_failure() {
+        let started = tokio::time::Instant::now();
+        assert!(finish_peer_close(tokio::time::sleep(Duration::from_secs(3)), pending()).await);
+        assert_eq!(started.elapsed(), WRITE_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_close_shutdown_drops_application_at_deadline() {
+        let (sender, receiver) = oneshot::channel::<()>();
+        let application = async move {
+            assert!(sender.send(()).is_ok());
+            Ok(())
+        };
+        let started = tokio::time::Instant::now();
+        assert!(finish_peer_close(pending(), application).await);
+        assert_eq!(started.elapsed(), WRITE_LIMIT);
+        assert!(receiver.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_wire_write_ends_relay_with_error() -> Result<(), FilterError> {
+        let (mut client, server) = tokio::io::duplex(2048);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let mut wire = WebSocketSession::new(LocalWebSocket::commit(&mut session).await?);
+        drop(client);
+        let (inbound, _incoming) = mpsc::channel(1);
+        let (outgoing, mut outbound) = mpsc::channel(1);
+        let (receipt, written) = oneshot::channel();
+        outgoing.send((Message::text("reply"), receipt)).await?;
+        assert_eq!(relay(&mut wire, &inbound, &mut outbound).await, Some(CloseCode::Error));
+        assert!(written.await?.is_err());
+        Ok(())
     }
 }

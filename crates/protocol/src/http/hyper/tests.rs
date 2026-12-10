@@ -553,6 +553,41 @@ async fn unmatched_route_is_rejected_with_404() {
     assert!(backend.requests().is_empty(), "nothing reaches the upstream");
 }
 
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+async fn locally_answered_pre_read_upload_leaves_the_shared_burst_for_the_next_post() {
+    let backend = Backend::start(Reply::Fixed(ok("forwarded"))).await;
+    let filters = "
+      - filter: bandwidth_limit
+        mode: per_ip
+        upload_bytes_per_sec: 1
+        burst_bytes: 7
+      - filter: json_body_field
+        field: k
+        header: X-Key
+      - filter: static_response
+        conditions:
+          - when:
+              path_prefix: /local
+        status: 200
+        body: local
+";
+    let proxy = Proxy::start(&routed_yaml(backend.addr, filters)).await;
+    let body = r#"{"k":1}"#;
+    let post = |path: &str| {
+        format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{body}")
+    };
+    assert_eq!(proxy.send(&post("/local")).await.body, "local");
+    assert!(backend.requests().is_empty());
+    let forwarded = tokio::time::timeout(Duration::from_secs(3), proxy.send(&post("/upstream")))
+        .await
+        .expect("the second POST fits the burst without waiting seven seconds for refill");
+    assert_eq!(forwarded.body, "forwarded");
+    let seen = backend.only_request();
+    assert_eq!(seen.header("x-key"), Some("1"));
+    assert_eq!(seen.body, body);
+}
+
 #[tokio::test]
 async fn static_response_is_answered_locally() {
     let backend = Backend::start(Reply::Fixed(ok("x"))).await;
@@ -581,6 +616,25 @@ async fn static_response_is_answered_locally() {
         "the length comes from the body"
     );
     assert!(backend.requests().is_empty(), "nothing reaches the upstream");
+}
+
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+async fn upload_admission_does_not_consume_the_upstream_read_timeout() {
+    let backend = Backend::start(Reply::Fixed(ok("received"))).await;
+    let yaml = routed_yaml(
+        backend.addr,
+        "\n      - filter: bandwidth_limit\n        mode: per_connection\n        upload_bytes_per_sec: 1\n        burst_bytes: 0\n",
+    );
+    let proxy = Proxy::start(&with_cluster(&yaml, "            read_timeout_ms: 300\n")).await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        proxy.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"),
+    )
+    .await
+    .expect("paced request should reach the backend");
+    assert_eq!(response.body, "received");
+    assert_eq!(backend.only_request().body, "x");
 }
 
 #[tokio::test]

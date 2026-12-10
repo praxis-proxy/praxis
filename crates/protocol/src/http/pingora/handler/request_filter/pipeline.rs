@@ -127,8 +127,17 @@ pub(in crate::http) async fn execute(
         return Ok(true);
     }
     #[cfg(feature = "managed-websocket")]
-    let managed_offer = (ctx.admitted_websocket.is_some() && pipeline.managed_websocket_claimants().next().is_some())
-        .then(|| crate::http::pingora::local_upgrade::PreparedLocalWebSocket::prepare(session));
+    let managed_offer =
+        match super::managed_websocket::prepare(pipeline, &request, session, ctx.admitted_websocket.is_some()) {
+            Ok(offer) => offer,
+            Err(rejection) => {
+                ctx.stamp_error_type("managed_websocket_admission");
+                ctx.request_snapshot.get_or_insert(request);
+                snapshot_for_early_exit(session, ctx);
+                send_rejection_for(session, rejection, ctx).await;
+                return Ok(true);
+            },
+        };
     record_session_addrs(session, ctx);
     let ssl_digest = session.digest().and_then(|d| d.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
@@ -180,6 +189,10 @@ pub(in crate::http) async fn execute(
                 // silently drop the request from praxis_errors_total.
                 stamp_body_rejection(ctx);
                 ctx.request_snapshot = Some(request);
+                if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                    ctx.pending_rejection = Some(rejection);
+                    return Err(super::super::bandwidth::close_error(reason));
+                }
                 send_rejection_for(session, rejection, ctx).await;
                 return Ok(true);
             },
@@ -198,7 +211,28 @@ pub(in crate::http) async fn execute(
     }
 
     let span = ctx.request_span.clone();
-    let pipeline_result = run_pipeline(pipeline, request, ctx).instrument(span).await;
+    let pipeline_result = match Box::pin(super::run_until_downstream_closes(
+        session,
+        run_pipeline(pipeline, request, ctx).instrument(span),
+    ))
+    .await
+    {
+        Ok(result) => result,
+        Err(closed) => {
+            let error = super::downstream_close_error(closed);
+            // `run_pipeline` owns the request while it is pending, so its
+            // write-back cannot populate the snapshot after cancellation.
+            // Preserve the ingress request for completion observers and
+            // fallback access logging before handing the error to Pingora.
+            snapshot_for_early_exit(session, ctx);
+            ctx.ended_by_client = true;
+            ctx.stamp_error_type(crate::http::pingora::metrics::error_type_for(
+                error.etype(),
+                error.esource(),
+            ));
+            return Err(error);
+        },
+    };
 
     match pipeline_result {
         Ok(PipelineResult {
@@ -251,6 +285,10 @@ pub(in crate::http) async fn execute(
             ..
         }) => {
             stamp_body_rejection(ctx);
+            if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                ctx.pending_rejection = Some(rejection);
+                return Err(super::super::bandwidth::close_error(reason));
+            }
             send_rejection_for(session, rejection, ctx).await;
             Ok(true)
         },
@@ -364,6 +402,39 @@ async fn admit_websocket_upgrade(
 }
 
 // -----------------------------------------------------------------------------
+// Connection Identity
+// -----------------------------------------------------------------------------
+
+/// Watch the socket digest so a per-connection budget ends with the connection.
+#[cfg(feature = "pingora")]
+pub(in crate::http::pingora::handler) fn remember_downstream_connection(
+    session: &Session,
+    ctx: &mut PingoraRequestCtx,
+) {
+    if let Some(id) = socket_connection_id(session) {
+        super::super::bandwidth::remember_connection(&mut ctx.extensions, id, connection_watch(session));
+    }
+}
+
+/// Watch the socket digest while the connection stays open.
+#[cfg(feature = "pingora")]
+fn connection_watch(session: &Session) -> Option<praxis_filter::ConnectionAlive> {
+    session
+        .digest()
+        .and_then(|digest| digest.socket_digest.as_ref())
+        .map(praxis_filter::ConnectionAlive::watch)
+}
+
+/// Pointer identity of the connection digest, shared by HTTP/2 streams.
+#[cfg(feature = "pingora")]
+fn socket_connection_id(session: &Session) -> Option<u64> {
+    session
+        .digest()
+        .and_then(|digest| digest.socket_digest.as_ref())
+        .map(|socket| super::super::bandwidth::pointer_key(Arc::as_ptr(socket).addr()))
+}
+
+// -----------------------------------------------------------------------------
 // Request-Phase Pipeline
 // -----------------------------------------------------------------------------
 
@@ -396,6 +467,7 @@ pub(in crate::http) async fn run_pipeline(
         route_retry_policy,
         hedge_policy,
         cluster_admission,
+        endpoint_lease,
         endpoint_reselector,
         extensions,
         filter_metadata,
@@ -515,6 +587,7 @@ pub(in crate::http) async fn run_pipeline(
             filter_ctx.route_retry_policy,
             filter_ctx.hedge_policy,
             filter_ctx.cluster_admission,
+            filter_ctx.endpoint_lease,
             filter_ctx.endpoint_reselector,
             filter_ctx.extensions,
             filter_ctx.filter_metadata,
@@ -574,6 +647,7 @@ pub(in crate::http) async fn run_pipeline(
     ctx.upstream = upstream;
     ctx.selected_endpoint_index = selected_endpoint_index;
     ctx.cluster_admission = cluster_admission;
+    ctx.endpoint_lease = endpoint_lease;
     ctx.endpoint_reselector = endpoint_reselector;
 
     match action {
@@ -1319,6 +1393,9 @@ mod tests {
 
         use super::*;
 
+        /// Peer-close fixture releases application cleanup only after observing transport EOF.
+        static CLIENT_SAW_EOF: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
         /// A filter which claims an upgrade after the HTTP request phase.
         struct Claim;
 
@@ -1348,6 +1425,15 @@ mod tests {
                 if ctx.request.uri.path() == "/response-reject" {
                     return Ok(FilterAction::Reject(Rejection::status(403)));
                 }
+                if let Some(response) = ctx.response_header.as_mut() {
+                    response.headers.insert(
+                        http::header::CONNECTION,
+                        http::HeaderValue::from_static("Upgrade, X-Hop"),
+                    );
+                    response
+                        .headers
+                        .insert("x-hop", http::HeaderValue::from_static("remove-me"));
+                }
                 Ok(FilterAction::Continue)
             }
         }
@@ -1362,9 +1448,155 @@ mod tests {
                 if context.target().path() == "/pending" {
                     return std::future::pending().await;
                 }
+                if context.target().path() == "/peer-close" {
+                    assert!(io.receive().await?.is_none());
+                    CLIENT_SAW_EOF.notified().await;
+                    return Ok(io
+                        .send(ManagedWebSocketMessage::Text("late reply".into()))
+                        .await
+                        .map_err(std::io::Error::other)?);
+                }
                 assert_eq!(context.target().path(), "/ws");
                 assert!(matches!(io.receive().await?, Some(ManagedWebSocketMessage::Text(text)) if text.is_empty()));
                 io.send(ManagedWebSocketMessage::Text("ok".into())).await
+            }
+        }
+
+        /// A configured application can claim or decline its reserved path.
+        struct Reserved;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for Reserved {
+            fn name(&self) -> &'static str {
+                "reserved"
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+
+            fn can_claim_managed_websocket(&self) -> bool {
+                true
+            }
+
+            fn managed_websocket_path(&self) -> Option<&str> {
+                Some("/ws")
+            }
+
+            async fn on_managed_websocket(&self, context: &ManagedWebSocketContext) -> ManagedWebSocketDecision {
+                assert_eq!(context.target().path(), "/ws");
+                if context.target().query() == Some("claim") {
+                    return ManagedWebSocketDecision::Claim(Box::new(Claim));
+                }
+                ManagedWebSocketDecision::Pass
+            }
+        }
+
+        /// Build a listener with a reserved and a legacy claimant from normal filter entries.
+        fn build_claimants(yaml: &str) -> Result<FilterPipeline, FilterError> {
+            let mut registry = FilterRegistry::with_builtins();
+            registry.register(
+                "reserved",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(Reserved)))),
+            )?;
+            registry.register(
+                "managed_claim",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(Claim)))),
+            )?;
+            let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(yaml)?;
+            FilterPipeline::build_with_chains(
+                &mut entries,
+                &registry,
+                &std::collections::HashMap::new(),
+                &praxis_core::config::InsecureOptions::default(),
+                &[],
+            )
+        }
+
+        #[test]
+        fn rejects_ambiguous_or_fail_open_reservations_at_build() {
+            for (yaml, message) in [
+                (
+                    "- filter: reserved\n- filter: reserved",
+                    "duplicate managed WebSocket reservation",
+                ),
+                (
+                    "- filter: reserved\n  failure_mode: open",
+                    "requires failure_mode: closed",
+                ),
+                (
+                    "- filter: managed_claim\n  branch_chains: [{name: nested, rejoin: next, chains: [{name: nested_chain, filters: [{filter: reserved}]}]}]",
+                    "must reserve paths at the top level",
+                ),
+            ] {
+                assert!(build_claimants(yaml).err().unwrap().to_string().contains(message));
+            }
+        }
+
+        #[test]
+        fn managed_reservation_swap_requires_a_known_http_listener() {
+            use praxis_core::config::ProtocolKind;
+            let reserved = Arc::new(build_claimants("- filter: reserved").unwrap());
+            for protocol in [None, Some(ProtocolKind::Tcp), Some(ProtocolKind::Http)] {
+                let old = Arc::new(build_claimants("[]").unwrap());
+                let pipelines = crate::ListenerPipelines::with_protocols(
+                    std::collections::HashMap::from([("web".into(), Arc::clone(&old))]),
+                    protocol.into_iter().map(|kind| ("web".into(), kind)).collect(),
+                );
+                pipelines.swap("web", Arc::clone(&reserved));
+                let installed = pipelines.get("web").unwrap().load_full();
+                let expected = if protocol == Some(ProtocolKind::Http) {
+                    &reserved
+                } else {
+                    &old
+                };
+                assert!(Arc::ptr_eq(&installed, expected));
+            }
+        }
+
+        #[tokio::test]
+        async fn skipped_or_rewritten_owner_refuses_the_reserved_get() {
+            for yaml in [
+                "- filter: managed_claim\n- filter: reserved\n  conditions: [{when: {methods: [POST]}}]",
+                "- filter: path_rewrite\n  strip_prefix: /ws\n- filter: reserved",
+            ] {
+                let pipeline = build_claimants(yaml).unwrap();
+                let (mut client, server) = tokio::io::duplex(2048);
+                client.write_all(b"GET /ws?claim HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                let mut ctx = make_ctx();
+                assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+                assert_eq!(session.response_written().unwrap().status, http::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    ctx.error_type,
+                    Some(crate::http::pingora::metrics::ERROR_TYPE_FILTER_REJECT)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn reserved_get_fails_locally_while_post_and_other_paths_continue() {
+            let pipeline = participant_pipeline("reserved", || Box::new(Reserved));
+            let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            for (method, path, headers, status) in [
+                ("GET", "/ws", "", Some(http::StatusCode::BAD_REQUEST)),
+                ("GET", "/ws?lane=1", upgrade, Some(http::StatusCode::FORBIDDEN)),
+                ("GET", "/another", upgrade, None),
+                ("POST", "/ws", "Content-Length: 0\r\n", None),
+            ] {
+                let (mut client, server) = tokio::io::duplex(2048);
+                let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                assert_eq!(
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                        .await
+                        .unwrap(),
+                    status.is_some()
+                );
+                assert_eq!(session.response_written().map(|response| response.status), status);
             }
         }
 
@@ -1439,20 +1671,74 @@ mod tests {
             let mut session = Session::new_h1(Box::new(server));
             assert!(session.read_request().await.unwrap());
             let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
-            assert!(
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
-                )
-                .await
-                .unwrap()
-                .unwrap()
-            );
+            let mut context = make_ctx();
+            let mut server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let peer = async {
+                    let mut wire = Vec::new();
+                    while !wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8") {
+                        wire.push(client.read_u8().await.unwrap());
+                    }
+                    assert!(wire.starts_with(b"HTTP/1.1 101 "));
+                    let head = String::from_utf8_lossy(&wire).to_ascii_lowercase();
+                    assert!(head.lines().any(|line| line == "connection: upgrade"));
+                    assert!(!head.contains("x-hop"));
+                };
+                tokio::select! {
+                    biased;
+                    result = &mut server => panic!("server finished before the peer replied: {result:?}"),
+                    () = peer => {},
+                }
+                client.write_all(b"\x88\x80abcd").await.unwrap();
+                assert!(server.await.unwrap());
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn server_close_times_out_when_peer_stays_silent() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x81\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let started = tokio::time::Instant::now();
+            let handled = tokio::time::timeout(
+                Duration::from_secs(6),
+                Box::pin(execute(&pipeline, &mut session, &mut make_ctx())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(handled);
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
             drop(session);
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).await.unwrap();
-            assert!(wire.starts_with(b"HTTP/1.1 101 "));
-            assert!(wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8"));
+            assert!(wire.ends_with(b"\x88\x02\x03\xe8"));
+        }
+
+        #[tokio::test]
+        async fn peer_close_notifies_managed_application() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /peer-close HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x88\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let mut context = make_ctx();
+            let peer = async {
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).await.unwrap();
+                assert!(wire.ends_with(b"\x88\x00"));
+                CLIENT_SAW_EOF.notify_one();
+            };
+            let server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let (handled, ()) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, peer) })
+                .await
+                .unwrap();
+            assert!(handled.unwrap());
+            assert!(context.error_type.is_none());
         }
     }
 

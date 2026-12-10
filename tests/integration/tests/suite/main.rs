@@ -49,6 +49,8 @@
 )]
 
 mod adversarial;
+#[cfg(feature = "bandwidth")]
+mod bandwidth_limit;
 mod body;
 mod body_filter_failures;
 mod body_pipeline;
@@ -104,6 +106,7 @@ mod query;
 mod rate_limit;
 #[cfg(feature = "pingora")]
 mod rejection_lifecycle;
+mod response_body_end_of_stream;
 mod response_framing;
 mod retry;
 mod route_templates;

@@ -28,8 +28,10 @@ where
     let mut shutdown_tx = None;
 
     if let Some(tls) = &listener.tls {
-        let (tls_settings, watcher_shutdown) =
-            crate::tls_setup::build_tls_settings(tls, &listener.address, "HTTP", true)?;
+        let (tls_settings, watcher_shutdown) = crate::tls_setup::build_tls_settings(
+            crate::tls_setup::build_http_listener_tls(tls, listener)?,
+            &listener.address,
+        )?;
         shutdown_tx = watcher_shutdown;
         service.add_tls_with_settings(&listener.address, None, tls_settings);
     } else {

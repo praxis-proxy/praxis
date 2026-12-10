@@ -116,6 +116,44 @@ steps:
     assert_eq!(body, "fallback-ok", "should get fallback response");
 }
 
+#[cfg(feature = "bandwidth")]
+#[test]
+fn bandwidth_limited_step_uses_its_own_http_writer() {
+    let body = "p".repeat(512);
+    let upstream = start_backend_with_shutdown(&body);
+    let config = Config::from_yaml(&irr_yaml(
+        free_port(),
+        &format!(
+            r#"
+initial_step: primary
+steps:
+  - name: primary
+    filters:
+      - filter: bandwidth_limit
+        mode: per_ip
+        download_bytes_per_sec: 1024
+        burst_bytes: 16
+      - filter: router
+        routes: [{{path_prefix: "/", cluster: backend}}]
+      - filter: load_balancer
+        clusters: [{{name: backend, endpoints: ["127.0.0.1:{}"]}}]
+    on_result: [{{default: true, done: true}}]
+"#,
+            upstream.port()
+        ),
+    ))
+    .unwrap();
+    let proxy = start_full_proxy(&config);
+    let start = Instant::now();
+    let (status, received) = http_get(proxy.addr(), "/", None);
+    assert_eq!(status, 200);
+    assert_eq!(received, body);
+    assert!(
+        start.elapsed() >= Duration::from_millis(350),
+        "the step must pace its result"
+    );
+}
+
 #[test]
 fn provider_failover_on_connection_refusal() {
     let unavailable_port = free_port();
@@ -2015,7 +2053,7 @@ fn http_get_raw(path: &str) -> String {
 
 #[test]
 fn streaming_sse_first_chunk_arrives_before_upstream_completion() {
-    let mut backend = PausedSseBackend::start();
+    let mut backend = PausedSseBackend::start(200);
     let proxy_port = free_port();
     let registry = streaming_registry();
     let config = Config::from_yaml(&irr_yaml(
@@ -2117,7 +2155,7 @@ struct PausedSseBackend {
 }
 
 impl PausedSseBackend {
-    fn start() -> Self {
+    fn start(status: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind SSE backend");
         let port = listener.local_addr().expect("SSE backend address").port();
         listener.set_nonblocking(true).expect("nonblocking SSE listener");
@@ -2128,7 +2166,7 @@ impl PausedSseBackend {
         let worker = std::thread::spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
                 match praxis_test_utils::accept_blocking(&listener) {
-                    Ok((stream, _)) => serve_paused_sse(stream, &first_tx, &release_rx),
+                    Ok((stream, _)) => serve_paused_sse(stream, status, &first_tx, &release_rx),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
                     },
@@ -2178,7 +2216,7 @@ impl Drop for PausedSseBackend {
     }
 }
 
-fn serve_paused_sse(stream: TcpStream, first: &Sender<()>, release: &Receiver<()>) {
+fn serve_paused_sse(stream: TcpStream, status: u16, first: &Sender<()>, release: &Receiver<()>) {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("SSE backend read timeout");
@@ -2204,17 +2242,14 @@ fn serve_paused_sse(stream: TcpStream, first: &Sender<()>, release: &Receiver<()
             .expect("SSE readiness response");
         return;
     }
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nE\r\ndata: chunk1\n\n\r\n")
-        .expect("first SSE chunk");
+    write!(stream, "HTTP/1.1 {status} fixture\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nE\r\ndata: chunk1\n\n\r\n").expect("first SSE chunk");
     stream.flush().expect("flush first SSE event");
     first.send(()).expect("signal first SSE event");
     release
         .recv_timeout(Duration::from_secs(10))
         .expect("SSE release before deadline");
-    stream
-        .write_all(b"E\r\ndata: chunk2\n\n\r\n0\r\n\r\n")
-        .expect("final SSE chunk");
+    // Header-based failover may already have cancelled this upstream exchange.
+    let _sent = stream.write_all(b"E\r\ndata: chunk2\n\n\r\n0\r\n\r\n");
 }
 
 #[test]
@@ -2521,7 +2556,7 @@ steps:
 
 #[test]
 fn streaming_header_failover_cancels_unread_body() {
-    let failing = Backend::status(503, "fail").start_with_shutdown();
+    let failing = PausedSseBackend::start(503);
     let fallback = Backend::fixed("fallback-ok").start_with_shutdown();
     let proxy_port = free_port();
     let registry = streaming_registry();
@@ -2534,6 +2569,7 @@ steps:
   - name: primary
     filters:
       - filter: test_streaming_selector
+      - filter: test_buffer_error_entity
       - filter: test_stream_completion
       - filter: router
         routes:
@@ -2578,6 +2614,41 @@ steps:
     assert_eq!(status, 200, "failover should reach fallback");
     let body = parse_body(&raw);
     assert_eq!(body, "fallback-ok", "should get fallback response");
+}
+
+#[test]
+fn streaming_selected_error_replaces_the_finite_entity() {
+    let upstream = Backend::status(404, "provider error").start_with_shutdown();
+    let config = Config::from_yaml(&irr_yaml(
+        free_port(),
+        &format!(
+            r#"
+initial_step: stream
+steps:
+  - name: stream
+    filters:
+      - filter: test_always_streaming
+      - filter: test_buffer_error_entity
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints: ["127.0.0.1:{}"]
+    on_result:
+      - default: true
+        done: true
+"#,
+            upstream.port()
+        ),
+    ))
+    .unwrap();
+    let proxy = start_full_proxy_with_registry(&config, &streaming_registry());
+    let (status, body) = http_get(proxy.addr(), "/", None);
+    assert_eq!(status, 404);
+    assert_eq!(body, "translated error");
 }
 
 #[test]
@@ -3705,8 +3776,55 @@ impl HttpFilter for IntegrationPreviousResponseAbsentFilter {
     }
 }
 
+struct BufferErrorEntity;
+
+#[async_trait::async_trait]
+impl HttpFilter for BufferErrorEntity {
+    fn name(&self) -> &'static str {
+        "test_buffer_error_entity"
+    }
+
+    async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        if ctx
+            .response_header
+            .as_deref()
+            .is_some_and(|response| !response.status.is_success())
+        {
+            ctx.set_response_body_mode(BodyMode::StreamBuffer { max_bytes: Some(64) });
+        }
+        Ok(FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    }
+
+    fn on_response_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        if end_of_stream && body.as_deref() == Some(b"provider error".as_slice()) {
+            ctx.emit_stream_chunk(Bytes::from_static(b"translated "))?;
+            *body = Some(Bytes::from_static(b"error"));
+        }
+        Ok(FilterAction::Continue)
+    }
+}
+
 fn streaming_registry() -> FilterRegistry {
     let mut registry = FilterRegistry::with_builtins();
+    registry
+        .register(
+            "test_buffer_error_entity",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(BufferErrorEntity)))),
+        )
+        .unwrap();
     registry
         .register(
             "test_completion_emission_and_body",

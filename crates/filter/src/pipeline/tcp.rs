@@ -528,6 +528,8 @@ mod tests {
             .map(|(i, f)| crate::pipeline::filter::PipelineFilter::new(i, AnyFilter::Tcp(f), vec![], vec![]))
             .collect();
         FilterPipeline {
+            #[cfg(feature = "managed-websocket")]
+            websocket_routes: crate::pipeline::websocket::Routes::default(),
             upgrade_policy: None,
             body_capabilities: BodyCapabilities::default(),
             has_request_completion_observer: false,

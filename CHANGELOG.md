@@ -19,6 +19,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Buffered sub-responses expose terminal HTTP/2 trailers as
+  `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
+  trailer block (or an adapter that cannot surface one); `Some` is the
+  received block, kept separate from initial headers. Building `SubResponse`
+  by hand needs the new field.
+- Experimental Pingora managed WebSocket filters can reserve GET on an exact
+  path. A missing handshake or unclaimed reservation receives a local error.
+  Ordinary POST requests on that path continue through the HTTP pipeline.
+
 - The `policy` filter registers Policy's Vault secret provider, so a
   `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
@@ -52,6 +61,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Each assertion reads the current value, so one request can see the old
   value in one assertion and the new in another when a refresh lands between
   them (praxis-proxy/policy#425).
+
+### Fixed
+
+- Subrequest collectors on the Pingora HTTP/2 backend drain terminal
+  trailers before treating the stream as complete, so a body followed by
+  trailers (the usual unary gRPC shape) no longer fails with
+  `upstream closed without clean EOF` (#1740). Streaming drains trailers for
+  clean completion too; a public streaming trailer accessor is deferred.
+  `iterative_request_router` still returns a gateway 502 when a final
+  buffered response carries `grpc-status` in trailers it cannot relay.
+
+### Added
 
 - The `policy` filter registers Policy's `file` secret provider (#1409). It
   requires `base_dir`: a reference is opened beneath that directory in one
@@ -131,6 +152,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Core policy-enforcement guide with PPE use cases, integration conditions,
   and links from onboarding, architecture, and security documentation.
+- Experimental `bandwidth` support paces HTTP/1 downloads on Pingora with `http1_only: true`,
+  HTTP uploads and downloads on Hyper, and both TCP payload directions. It also covers
+  local responses and the prefix inspected for SNI routing. Proxied downloads
+  spend allowance only when the response matches the filter. Requests answered
+  locally preserve the upload burst for the next upstream request. Pingora rejects
+  HTTP upload limits (#1598) and downloads on HTTP/2-capable listeners (#1764)
+  at configuration time.
+  Hyper and TCP keep the opposite direction moving during bandwidth admission.
+
 - Experimental `bandwidth` filter-library support for independent upload
   and download budgets, per downstream connection or source IP, with burst
   allowances, bounded tracking, and cancellable prefix reservations. Optional
@@ -376,6 +406,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   CORS/CSRF settings.
 
 ### Fixed
+
+- On the Pingora backend, response body filters now get their end-of-stream
+  call when the upstream ends the response at its head, as an HTTP/2 HEADERS
+  frame with `END_STREAM` or an HTTP/1.1 `Content-Length: 0` response does
+  (#1743). Filters that finish work at end of stream, such as access logging
+  and completion reporting, missed these responses; the hyper backend already
+  made the call. Bytes a filter adds in that call are dropped, because the
+  client already has the end of the stream.
+
+- A streaming filtered subrequest now honors bounded buffering selected from
+  upstream response headers. A filter can replace a complete response body
+  without sending the original bytes before its replacement (#1751).
+
+- Managed WebSocket upgrades strip response hop-by-hop fields. Managed
+  applications observe peer closure, and server-initiated closure waits
+  for the peer within a bounded deadline.
+
+- Replies staged with `DialedEndpoint::follow_up()` can complete when an
+  open cluster stream holds the last `max_connections` slot (#1747).
 
 - Streaming callouts release their admission slot within the stream deadline
   even when returning the connection to the pool stalls after EOF.

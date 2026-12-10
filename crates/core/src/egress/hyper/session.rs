@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -143,8 +143,11 @@ pub struct HyperSession {
     /// How far the request got.
     outbound: Outbound,
 
-    /// Accepted payload from completed controlled prefixes.
+    /// Payload submitted, used to recognize a fully supplied HTTP/1 Content-Length.
     body_sent: u64,
+
+    /// Submitted tracked bytes still awaiting Hyper's body consumer.
+    tracked_pending: Option<Arc<AtomicU64>>,
 
     /// Caller-owned evidence published only when the staged request dispatches.
     dispatch_observer: Option<Arc<AtomicBool>>,
@@ -186,6 +189,7 @@ impl HyperSession {
             key,
             outbound: Outbound::Unsent,
             body_sent: 0,
+            tracked_pending: None,
             dispatch_observer: None,
             expected_body: None,
             pending_body: None,
@@ -460,6 +464,49 @@ impl HyperSession {
         Ok(())
     }
 
+    /// Dispatch the staged head so an upstream may answer during upload admission.
+    ///
+    /// # Errors
+    /// Returns the transport error if the staged head cannot be dispatched.
+    pub fn start_streaming_upload(&mut self) -> Result<(), EgressError> {
+        if matches!(self.outbound, Outbound::Head(_)) {
+            self.dispatch_streaming()?;
+        }
+        Ok(())
+    }
+
+    /// Queue a prefix and transfer its charge only when hyper polls its body.
+    /// The factory moves the permit after a channel slot is available, so
+    /// cancelling a blocked send leaves ownership with the caller.
+    ///
+    /// # Errors
+    /// Returns an error if the upstream stops accepting the request body.
+    pub async fn send_tracked_prefix<F, G>(&mut self, chunk: Bytes, on_slot: G) -> Result<(), EgressError>
+    where
+        F: FnOnce() + Send + Sync + 'static,
+        G: FnOnce() -> F + Send,
+    {
+        let Outbound::Streaming(sender) = &self.outbound else {
+            return Err(no_request_head());
+        };
+        let slot = within(self.write_timeout, Phase::Write, sender.reserve())
+            .await?
+            .map_err(|_closed| EgressError::Io("upstream stopped accepting the request body".into()))?;
+        let bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        self.body_sent = self.body_sent.saturating_add(bytes);
+        let pending = Arc::clone(self.tracked_pending.get_or_insert_with(Arc::default));
+        pending.fetch_add(bytes, Ordering::Relaxed);
+        let accepted = on_slot();
+        slot.send(BodyFrame::Tracked(
+            chunk,
+            super::body::OnAccepted(Box::new(move || {
+                pending.fetch_sub(bytes, Ordering::Relaxed);
+                accepted();
+            })),
+        ));
+        Ok(())
+    }
+
     /// Whether the response body reported its end, cleanly. This is what
     /// [`Session::completion`] reports as [`Completion::Finished`].
     ///
@@ -590,6 +637,11 @@ impl Session for HyperSession {
     fn request_body_bytes_sent(&self) -> Option<u64> {
         Some(
             self.body_sent
+                .saturating_sub(
+                    self.tracked_pending
+                        .as_ref()
+                        .map_or(0, |count| count.load(Ordering::Relaxed)),
+                )
                 .saturating_add(self.pending_body.as_ref().map_or(0, |ticket| ticket.accepted_bytes())),
         )
     }
@@ -656,6 +708,10 @@ impl Session for HyperSession {
 
     async fn read_response_body(&mut self) -> Result<Option<Bytes>, EgressError> {
         within(self.read_timeout, Phase::Read, self.next_chunk()).await?
+    }
+
+    async fn read_response_trailers(&mut self) -> Result<Option<HeaderMap>, EgressError> {
+        Ok(self.take_trailers())
     }
 
     fn completion(&mut self) -> Result<Completion, EgressError> {

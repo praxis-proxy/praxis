@@ -143,6 +143,17 @@ pub struct SubResponse {
 
     /// Buffered response body.
     pub body: Bytes,
+
+    /// Terminal trailers when the upstream sent a trailer block.
+    ///
+    /// `None` means the response ended without trailers, or the transport
+    /// cannot surface them. `Some` is a received trailer block (possibly
+    /// empty), boxed so the common no-trailer case stays pointer-sized.
+    /// Never merged into [`Self::headers`]. Core does not interpret
+    /// `grpc-status`; callers that need gRPC completion use
+    /// [`crate::grpc::GrpcCompletion::from_headers`] on these trailers, and
+    /// fall back to [`Self::headers`] for a Trailers-Only response.
+    pub trailers: Option<Box<HeaderMap>>,
 }
 
 /// Reserved header for iterative-router loop prevention.

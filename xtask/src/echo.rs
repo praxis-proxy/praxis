@@ -86,6 +86,7 @@ fn echo_listener(address: &str) -> Listener {
         upgrade_policy: None,
         address: address.into(),
         cluster: None,
+        http1_only: false,
         downstream_keepalive_timeout_ms: None,
         downstream_read_timeout_ms: None,
         filter_chains: vec!["echo".into()],

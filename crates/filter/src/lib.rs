@@ -131,8 +131,8 @@ pub use bandwidth::{
 #[cfg(not(feature = "bandwidth"))]
 pub use bandwidth_absent::{
     ConnectionAlive, cancel_bandwidth, cancel_download_pace, cancel_upload_pace, commit_download_pace,
-    commit_upload_pace, connection_close_reason, download_pace_delay, reserve_generated_download, settle_bandwidth,
-    settle_download_write, upload_pace_delay,
+    commit_upload_pace, connection_close_reason, download_grants_pending, download_pace_delay,
+    reserve_generated_download, settle_bandwidth, settle_download_write, upload_pace_delay,
 };
 pub use binding::ChainBindingContext;
 #[cfg(feature = "chain-binding")]
@@ -143,9 +143,9 @@ pub use builtins::BasicAuthFilter;
 #[cfg(feature = "bandwidth")]
 pub use builtins::{BandwidthLimitFilter, BandwidthMode};
 pub use builtins::{
-    CircuitBreakerFilter, ContainsValue, CredentialInjectionFilter, DisallowedOriginMode, EndpointReselector,
-    EndpointSelectorFilter, GuardrailsAction, GuardrailsFilter, LoadBalancerFilter, PiiKind, RateLimitMode,
-    RateLimitScope, RedirectStatus, RouterFilter, RuleTargetKind, SessionStore, SessionStoreRegistry,
+    CircuitBreakerFilter, ContainsValue, CredentialInjectionFilter, DisallowedOriginMode, EndpointLease,
+    EndpointReselector, EndpointSelectorFilter, GuardrailsAction, GuardrailsFilter, LoadBalancerFilter, PiiKind,
+    RateLimitMode, RateLimitScope, RedirectStatus, RouterFilter, RuleTargetKind, SessionStore, SessionStoreRegistry,
     StickySessionsFilter, access_record_already_emitted, bodyless_response, emit_access_record, encode_trailer_frame,
     has_dot_dot_traversal, http::payload_processing::compression_config::CompressionConfig, mark_access_record_emitted,
     normalize_rewritten_path, shutdown_access_log_sinks,
@@ -311,6 +311,7 @@ pub(crate) mod test_utils {
             route_retry_policy: None,
             hedge_policy: None,
             cluster_admission: None,
+            endpoint_lease: None,
             endpoint_reselector: None,
             pinned_endpoint_address: None,
             time_source: &praxis_core::time::SystemTimeSource,

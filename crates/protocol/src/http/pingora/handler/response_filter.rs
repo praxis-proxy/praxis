@@ -321,6 +321,7 @@ pub(in crate::http) async fn run_response_filters(
         executed_indices,
         body_done,
         attempted_endpoints,
+        endpoint_lease,
     ) = {
         let mut fctx = ctx.filter_context_for(pipeline, Some(resp))?;
         let r = pipeline.execute_http_response(&mut fctx).await;
@@ -336,6 +337,7 @@ pub(in crate::http) async fn run_response_filters(
             fctx.executed_filter_indices,
             fctx.body_done_indices,
             fctx.attempted_endpoints,
+            fctx.endpoint_lease,
         )
     };
     let headers_modified = strip_no_content_framing(resp) || headers_modified;
@@ -349,6 +351,7 @@ pub(in crate::http) async fn run_response_filters(
     ctx.cached_executed_filter_indices = executed_indices;
     ctx.cached_body_done_indices = body_done;
     ctx.attempted_endpoints = attempted_endpoints;
+    ctx.endpoint_lease = endpoint_lease;
     Some((r, headers_modified))
 }
 
@@ -417,6 +420,9 @@ fn handle_response_result(
             Ok(())
         },
         Ok(FilterAction::Reject(rejection)) => {
+            if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                return Err(super::bandwidth::close_error(reason));
+            }
             warn!(status = rejection.status, "filter rejected response");
             let status = rejection.status;
             // Carry the full rejection across the error boundary so

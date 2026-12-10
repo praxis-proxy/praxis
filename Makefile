@@ -170,7 +170,8 @@ check-features: ## check each optional feature on its own
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
-	@for f in policy-builtins config-reload admin-api otel basic-auth-filter \
+	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
+	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
 	          access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions; do \
@@ -838,7 +839,7 @@ HYPER_CARGO_ARGS        := -p praxis-proxy --no-default-features --features $(HY
 # TLS health probes and the forward-proxy runtime select Pingora's transport
 # and cannot join a hyper build.
 hyper-suite-features = $(shell $(XTASK_FIPS) features --except pingora --except tls-health-check \
-	--except forward-proxy $(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
+	--except forward-proxy --except managed-websocket $(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
 HYPER_BIN               := PRAXIS_BIN=$(abspath $(HYPER_TARGET_DIR))/debug/praxis
 # The parity record: tests that do not pass on hyper yet, one per line with
 # its bucket in a comment, skipped by name so the suites stay untouched. A
@@ -871,6 +872,8 @@ test-hyper: ## unit tests resolved as the hyper build
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-proxy -p praxis-proxy-protocol -p praxis-proxy-core \
 		--features $(HYPER_FEATURES_QUALIFIED) $(_NOCAPTURE)
+	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
+		-p praxis-proxy-protocol --features hyper,bandwidth --lib $(_NOCAPTURE)
 
 # The suites on hyper. The proxy each suite starts in process is the hyper
 # build, and the tests that spawn the binary get the hyper binary through

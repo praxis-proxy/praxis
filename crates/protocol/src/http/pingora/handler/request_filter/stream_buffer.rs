@@ -136,6 +136,7 @@ pub(in crate::http) enum PreReadStop {
 /// The accumulated body is stored in `ctx.pre_read_body` for later
 /// forwarding by `request_body_filter`.
 #[cfg(feature = "pingora")]
+#[expect(clippy::large_stack_frames, reason = "Pingora session and filter state are large")]
 pub(super) async fn pre_read_body(
     pipeline: &FilterPipeline,
     session: &mut Session,
@@ -158,7 +159,18 @@ pub(super) async fn pre_read_body(
             .read_request_body()
             .await
             .map_err(PreReadError::Io)?;
-        if pass.feed(pipeline, ctx, request, chunk).await? {
+        let ended = if chunk.is_none() {
+            match super::run_until_downstream_closes(session, pass.feed(pipeline, ctx, request, chunk)).await {
+                Ok(Ok(ended)) => ended,
+                Ok(Err(stop)) => return Err(stop.into()),
+                Err(closed) => return Err(PreReadError::Io(super::downstream_close_error(closed))),
+            }
+        } else {
+            pass.feed(pipeline, ctx, request, chunk)
+                .await
+                .map_err(PreReadError::from)?
+        };
+        if ended {
             break;
         }
     }
@@ -307,6 +319,7 @@ impl PreReadPass {
         ctx.route_retry_policy = filter_ctx.route_retry_policy;
         ctx.hedge_policy = filter_ctx.hedge_policy;
         ctx.cluster_admission = filter_ctx.cluster_admission;
+        ctx.endpoint_lease = filter_ctx.endpoint_lease;
         ctx.endpoint_reselector = filter_ctx.endpoint_reselector;
         ctx.extensions = filter_ctx.extensions;
         ctx.filter_metadata = filter_ctx.filter_metadata;
@@ -331,9 +344,13 @@ impl PreReadPass {
                 }
             },
             Ok(FilterAction::Reject(rejection)) => {
+                praxis_filter::cancel_bandwidth(&mut ctx.extensions);
                 return Err(PreReadStop::Rejected(rejection));
             },
-            Err(e) => return Err(PreReadStop::Filter(e)),
+            Err(e) => {
+                praxis_filter::cancel_bandwidth(&mut ctx.extensions);
+                return Err(PreReadStop::Filter(e));
+            },
         }
 
         if end_of_stream {
