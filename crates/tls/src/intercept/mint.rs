@@ -81,7 +81,7 @@ pub struct MintedLeaf {
     pub not_before: SystemTime,
 
     /// When the leaf is due to be minted again: its validity after minting,
-    /// or the CA's `notAfter` if that comes first.
+    /// or the first `notAfter` in the CA's chain if that comes first.
     pub refresh_at: SystemTime,
 
     /// The leaf's `notAfter`: until then it can be served while its
@@ -118,7 +118,8 @@ struct LeafWindow {
 impl LeafMinter {
     /// Build a minter that signs with `ca` and serves each leaf for
     /// `validity`, from [`MIN_LEAF_VALIDITY`] to [`MAX_LEAF_VALIDITY`]. A
-    /// leaf's `notAfter` is an hour past that, and never past the CA's.
+    /// leaf's `notAfter` is an hour past that, and never past the first
+    /// `notAfter` in the CA's chain.
     ///
     /// # Errors
     ///
@@ -150,8 +151,8 @@ impl LeafMinter {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::MintFailed`] when the CA isn't valid at `now` or OpenSSL
-    /// fails to build or sign the certificate.
+    /// Returns [`TlsError::MintFailed`] when a certificate in the CA's chain
+    /// isn't valid at `now` or OpenSSL fails to build or sign the certificate.
     pub fn mint(&self, host: &TunnelHost, now: SystemTime) -> Result<MintedLeaf, TlsError> {
         let failed = |detail: String| TlsError::MintFailed {
             host: host.as_str().to_owned(),
@@ -159,7 +160,7 @@ impl LeafMinter {
         };
         let window = self
             .window(now)
-            .ok_or_else(|| failed("the interception CA is not valid at this time".to_owned()))?;
+            .ok_or_else(|| failed("the interception CA chain is not valid at this time".to_owned()))?;
         let leaf = self
             .build(host, &window)
             .and_then(|leaf| leaf.to_der())
@@ -175,9 +176,10 @@ impl LeafMinter {
         })
     }
 
-    /// The validity window of a leaf minted at `now`, clamped to the CA's;
-    /// `None` unless that window contains `now`, which it does only while
-    /// the CA is valid.
+    /// The validity window of a leaf minted at `now`, clamped to the span
+    /// the whole CA chain is valid for; `None` unless that window contains
+    /// `now`, which it does only while every certificate in the chain is
+    /// valid.
     fn window(&self, now: SystemTime) -> Option<LeafWindow> {
         let now_secs = unix_secs(now);
         let refresh_at = now_secs.saturating_add(i64::try_from(self.validity.as_secs()).unwrap_or(i64::MAX));
@@ -317,7 +319,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_utils::intercept::{TestCaFlaw, TestCaKey, TestInterceptCa, gen_intercept_ca};
+    use crate::test_utils::intercept::{TestCaFlaw, TestCaKey, TestInterceptCa, gen_intercept_ca, gen_intermediate_ca};
 
     /// A day, the validity the tests mint with.
     const DAY: Duration = Duration::from_secs(86_400);
@@ -539,6 +541,30 @@ mod tests {
                 .expect_err("outside the CA's validity");
             assert!(matches!(refused, TlsError::MintFailed { .. }), "{outside}: {refused}");
         }
+    }
+
+    #[test]
+    fn leaves_end_when_the_first_certificate_in_the_chain_does() {
+        crate::test_utils::ensure_crypto_provider();
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::ExpiresSoon);
+        let root_end = InterceptCa::load(&root.cert_path, &root.key_path)
+            .expect("valid root")
+            .not_after;
+        let intermediate = gen_intermediate_ca(TestCaKey::P256, &root);
+        let loaded = InterceptCa::load(&intermediate.cert_path, &intermediate.key_path).expect("valid chain");
+        let minter = LeafMinter::new(loaded, DAY).expect("minter");
+        let host = TunnelHost::parse("api.example.com").expect("valid host");
+        let (_, not_after, refresh_at) = leaf_window(&minter, &host, root_end - 600);
+        assert_eq!(
+            (not_after, refresh_at),
+            (root_end, root_end),
+            "the root's end, not the intermediate's"
+        );
+        let refused = minter.mint(&host, from_unix_secs(root_end));
+        assert!(
+            matches!(refused, Err(TlsError::MintFailed { .. })),
+            "nothing once the root expires"
+        );
     }
 
     #[test]

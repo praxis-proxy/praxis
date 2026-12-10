@@ -47,10 +47,12 @@ pub struct InterceptCa {
     /// Every certificate in the PEM file, signer first, served after the leaf.
     pub(super) chain: Vec<CertificateDer<'static>>,
 
-    /// The signer's `notBefore`, in Unix seconds.
+    /// The latest `notBefore` in the chain, in Unix seconds.
     pub(super) not_before: i64,
 
-    /// The signer's `notAfter`, in Unix seconds.
+    /// The earliest `notAfter` in the chain, in Unix seconds: no leaf is
+    /// valid past it, since clients reject a chain with an expired
+    /// certificate.
     pub(super) not_after: i64,
 
     /// SHA-256 fingerprint of the signer.
@@ -60,26 +62,15 @@ pub struct InterceptCa {
     cert_path: String,
 }
 
-/// What [`inspect_signer`] reads from the signing certificate.
-struct SignerInfo {
-    /// `notBefore`, in Unix seconds.
-    not_before: i64,
-
-    /// `notAfter`, in Unix seconds.
-    not_after: i64,
-
-    /// The subject, for the load log.
-    subject: String,
-}
-
 impl InterceptCa {
     /// Load the CA from a PEM certificate file and a PEM private key file.
     ///
     /// The certificate file holds the signing CA, optionally followed by its
     /// issuers in order, each valid now. The key is unencrypted PKCS#8,
     /// PKCS#1 or SEC1: RSA of at least 2048 bits, or EC P-256 or P-384. A CA
-    /// that expires within 30 days, or has no `nameConstraints` or subject
-    /// key identifier, loads with a warning.
+    /// with a certificate in its chain that expires within 30 days, or
+    /// without `nameConstraints` or a subject key identifier, loads with a
+    /// warning.
     ///
     /// # Errors
     ///
@@ -97,17 +88,19 @@ impl InterceptCa {
             let reason = format!("the private key does not match the certificate in {cert_path}");
             return Err(refused(key_path, reason));
         }
-        let info = inspect_signer(&signer, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
+        let subject = inspect_signer(&signer, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
         check_issuers(&chain, now).map_err(|reason| refused(cert_path, reason))?;
+        let (not_before, not_after) =
+            chain_window(&chain, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
         let fingerprint = fingerprint(&signer).map_err(|err| refused(cert_path, err.to_string()))?;
-        info!(path = cert_path, subject = %info.subject, %fingerprint, "loaded TLS interception CA");
+        info!(path = cert_path, %subject, %fingerprint, "loaded TLS interception CA");
         Ok(Self {
             signer,
             key,
             digest,
             chain,
-            not_before: info.not_before,
-            not_after: info.not_after,
+            not_before,
+            not_after,
             fingerprint,
             cert_path: cert_path.to_owned(),
         })
@@ -232,26 +225,21 @@ fn signing_digest(key: &PKey<Private>) -> Result<MessageDigest, String> {
     }
 }
 
-/// Check that the signer can sign certificates now.
-fn inspect_signer(signer: &X509, path: &str, now: i64) -> Result<SignerInfo, String> {
+/// Check that the signer can sign certificates now, and return its
+/// subject for the load log.
+fn inspect_signer(signer: &X509, path: &str, now: i64) -> Result<String, String> {
     let der = signer.to_der().map_err(|err| err.to_string())?;
     let (_, cert) = X509Certificate::from_der(&der).map_err(|err| format!("unparseable certificate: {err}"))?;
     check_usage(&cert)?;
     let validity = cert.validity();
-    let not_before = validity.not_before.timestamp();
-    if not_before > now {
+    if validity.not_before.timestamp() > now {
         return Err(format!("not valid until {}", validity.not_before));
     }
-    let not_after = validity.not_after.timestamp();
-    if not_after <= now {
+    if validity.not_after.timestamp() <= now {
         return Err(format!("expired at {}", validity.not_after));
     }
-    warn_weaknesses(&cert, path, not_after.saturating_sub(now));
-    Ok(SignerInfo {
-        not_before,
-        not_after,
-        subject: cert.subject().to_string(),
-    })
+    warn_weaknesses(&cert, path);
+    Ok(cert.subject().to_string())
 }
 
 /// Refuse a signer that can't issue server certificates: not a CA, a key
@@ -319,12 +307,31 @@ fn valid_at(cert: &X509, now: &Asn1TimeRef) -> bool {
         && cert.not_after().compare(now).is_ok_and(Ordering::is_gt)
 }
 
-/// Warn about a CA with less than 30 days left, without `nameConstraints`,
-/// or without a subject key identifier.
-fn warn_weaknesses(cert: &X509Certificate<'_>, path: &str, remaining_secs: i64) {
-    if remaining_secs < EXPIRY_WARNING_SECS {
-        warn!(path, not_after = %cert.validity().not_after, "TLS interception CA expires within 30 days");
+/// The span every certificate in the chain is valid for, in Unix seconds:
+/// the latest `notBefore` and the earliest `notAfter`. Warns when that end
+/// is less than 30 days away.
+fn chain_window(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<(i64, i64), String> {
+    let validities = chain
+        .iter()
+        .map(|der| {
+            X509Certificate::from_der(der).map(|(_, cert)| (cert.validity().not_before, cert.validity().not_after))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("unparseable certificate: {err}"))?;
+    let start = validities.iter().map(|&(not_before, _)| not_before).max();
+    let end = validities.iter().map(|&(_, not_after)| not_after).min();
+    let (Some(start), Some(end)) = (start, end) else {
+        return Err("no certificates".to_owned());
+    };
+    if end.timestamp().saturating_sub(now) < EXPIRY_WARNING_SECS {
+        warn!(path, not_after = %end, "a certificate in the TLS interception CA's chain expires within 30 days");
     }
+    Ok((start.timestamp(), end.timestamp()))
+}
+
+/// Warn about a signer without `nameConstraints` or a subject key
+/// identifier.
+fn warn_weaknesses(cert: &X509Certificate<'_>, path: &str) {
     if matches!(cert.name_constraints(), Ok(None)) {
         warn!(
             path,
@@ -445,6 +452,22 @@ mod tests {
             Some(intermediate.cert.to_der().unwrap()),
             "the signer comes first"
         );
+    }
+
+    #[test]
+    fn the_first_certificate_in_the_chain_to_expire_ends_it() {
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::ExpiresSoon);
+        let root_end = load(&root).expect("valid root").not_after;
+        let intermediate = gen_intermediate_ca(TestCaKey::P256, &root);
+        let intermediate_end = X509Certificate::from_der(&intermediate.cert.to_der().unwrap())
+            .expect("parse")
+            .1
+            .validity()
+            .not_after
+            .timestamp();
+        let loaded = load(&intermediate).expect("valid chain, with a warning");
+        assert!(root_end < intermediate_end, "the root expires first");
+        assert_eq!(loaded.not_after, root_end, "so the chain ends with it");
     }
 
     #[test]

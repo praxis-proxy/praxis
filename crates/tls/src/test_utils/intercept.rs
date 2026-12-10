@@ -55,6 +55,8 @@ pub enum TestCaFlaw {
     ClientAuthOnly,
     /// Two `keyUsage` extensions, which X.509 forbids.
     DuplicateKeyUsage,
+    /// Expires in ten days.
+    ExpiresSoon,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -174,6 +176,7 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
     let (from_days, to_days) = match flaw {
         TestCaFlaw::Expired => (-2, -1),
         TestCaFlaw::NotYetValid => (1, 365),
+        TestCaFlaw::ExpiresSoon => (-1, 10),
         TestCaFlaw::None
         | TestCaFlaw::NotCa
         | TestCaFlaw::NoKeyCertSign
