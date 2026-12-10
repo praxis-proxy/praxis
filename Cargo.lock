@@ -3739,6 +3739,7 @@ dependencies = [
 name = "praxis-tests-benches"
 version = "0.8.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "criterion",
  "dhat",
