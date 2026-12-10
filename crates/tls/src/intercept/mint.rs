@@ -272,10 +272,12 @@ fn serial() -> Result<Asn1Integer, ErrorStack> {
 }
 
 /// The host as the subject's common name, or an empty subject when the host
-/// is too long to be one.
+/// is too long to be one or is an IP address. OpenSSL 3.0 tests the common
+/// name of a leaf with no DNS SAN against the CA's DNS name constraints, so
+/// `CN=10.1.2.3` from a CA that permits only `example.com` is refused.
 fn subject_name(host: &TunnelHost) -> Result<X509Name, ErrorStack> {
     let mut name = X509NameBuilder::new()?;
-    if host.as_str().len() <= MAX_COMMON_NAME_LEN {
+    if host.ip().is_none() && host.as_str().len() <= MAX_COMMON_NAME_LEN {
         name.append_entry_by_nid(Nid::COMMONNAME, host.as_str())?;
     }
     Ok(name.build())
@@ -497,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn ip_hosts_get_an_ip_san() {
+    fn ip_hosts_get_an_ip_san_and_no_common_name() {
         let (ca, minter) = minter(TestCaKey::P256);
         for (host, octets) in [
             ("10.1.2.3", vec![10, 1, 2, 3]),
@@ -506,7 +508,13 @@ mod tests {
             let leaf = mint(&minter, host);
             let der = leaf_der(&leaf);
             let (_, cert) = X509Certificate::from_der(&der).expect("parse");
+            assert_eq!(
+                cert.subject().iter().count(),
+                0,
+                "{host}: empty subject, so OpenSSL 3.0 has no CN to test against DNS name constraints"
+            );
             let san = cert.subject_alternative_name().unwrap().expect("SAN");
+            assert!(san.critical, "{host}: critical SAN");
             assert_eq!(
                 san.value.general_names,
                 vec![GeneralName::IPAddress(octets.as_slice())],
