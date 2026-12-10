@@ -211,7 +211,7 @@ mod tests {
         let request = crate::SubRequest {
             method: http::Method::POST,
             uri: Uri::from_static("/"),
-            headers: Default::default(),
+            headers: http::HeaderMap::new(),
             body: Bytes::from_static(b"body"),
         };
         let future = Instant::now() + Duration::from_secs(30);
@@ -224,13 +224,17 @@ mod tests {
                 "managed WebSocket HTTP deadline elapsed",
             ),
         ] {
-            let error = context.send_http(&request, limit, 1024, deadline).await.err().unwrap();
+            let Err(error) = context.send_http(&request, limit, 1024, deadline).await else {
+                unreachable!("callout should have been rejected");
+            };
             assert_eq!(error.to_string(), expected);
         }
         let (sender, receiver) = tokio::sync::watch::channel(());
         context.attach_close_receiver(receiver);
         drop(sender);
-        let error = context.send_http(&request, 4, 1024, future).await.err().unwrap();
+        let Err(error) = context.send_http(&request, 4, 1024, future).await else {
+            unreachable!("closed session should reject the callout");
+        };
         assert!(error.is::<SessionClosed>());
     }
 }
