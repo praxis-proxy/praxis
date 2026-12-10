@@ -51,10 +51,16 @@ impl TunnelHost {
             });
         }
         let name = undotted.to_ascii_lowercase();
-        crate::dns::validate_resolvable_hostname(&name).map_err(|err| TlsError::MintFailed {
+        let invalid = |detail: String| TlsError::MintFailed {
             host: host.to_owned(),
-            detail: format!("not a DNS name or IP address: {err}"),
-        })?;
+            detail: format!("not a DNS name or IP address: {detail}"),
+        };
+        // The validator allows one trailing dot of its own; a second one here
+        // would survive into the name and never match an SNI.
+        if name.ends_with('.') {
+            return Err(invalid("empty label".to_owned()));
+        }
+        crate::dns::validate_resolvable_hostname(&name).map_err(|err| invalid(err.to_string()))?;
         Ok(Self { name, ip: None })
     }
 
@@ -115,7 +121,7 @@ mod tests {
 
     #[test]
     fn non_hosts_are_refused() {
-        for host in ["", "*.example.com", "bad host", "a..b", "[::1"] {
+        for host in ["", "*.example.com", "bad host", "a..b", "[::1", "example.com..", "."] {
             assert!(
                 matches!(TunnelHost::parse(host), Err(TlsError::MintFailed { .. })),
                 "{host:?} must be refused"

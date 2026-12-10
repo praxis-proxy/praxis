@@ -29,7 +29,7 @@ pub use ca::InterceptCa;
 pub use cache::LeafCache;
 pub use handshake::{HandshakeFailure, TunnelCertResolver};
 pub use host::TunnelHost;
-pub use mint::{LeafMinter, MintedLeaf};
+pub use mint::{LeafMinter, MAX_LEAF_VALIDITY, MIN_LEAF_VALIDITY, MintedLeaf};
 
 /// Seconds since the Unix epoch; a clock set before 1970 reads as 0.
 fn unix_secs(time: SystemTime) -> i64 {

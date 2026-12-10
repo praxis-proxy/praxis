@@ -41,6 +41,12 @@ const SERIAL_BITS: i32 = 128;
 /// Longest subject common name X.509 allows (RFC 5280 `ub-common-name`).
 const MAX_COMMON_NAME_LEN: usize = 64;
 
+/// Shortest leaf validity: shorter would re-mint on nearly every tunnel.
+pub const MIN_LEAF_VALIDITY: Duration = Duration::from_secs(3_600); // 1 hour
+
+/// Longest leaf validity, far inside the 825 days Apple clients accept.
+pub const MAX_LEAF_VALIDITY: Duration = Duration::from_secs(604_800); // 7 days
+
 /// Signs leaf certificates for tunnel hosts with the interception CA.
 ///
 /// Every leaf carries one P-256 key, generated when the minter is built and
@@ -70,6 +76,10 @@ pub struct MintedLeaf {
     /// The leaf, followed by the CA's chain, with the shared leaf key.
     pub certified: Arc<CertifiedKey>,
 
+    /// The leaf's `notBefore`: if the clock goes back past it, the leaf is
+    /// minted again.
+    pub not_before: SystemTime,
+
     /// When the leaf is due to be minted again: its validity after minting,
     /// or the CA's `notAfter` if that comes first.
     pub refresh_at: SystemTime,
@@ -89,15 +99,20 @@ struct LeafWindow {
 
 impl LeafMinter {
     /// Build a minter that signs with `ca` and serves each leaf for
-    /// `validity`. A leaf's `notAfter` is an hour past that, and never past
-    /// the CA's.
+    /// `validity`, from [`MIN_LEAF_VALIDITY`] to [`MAX_LEAF_VALIDITY`]. A
+    /// leaf's `notAfter` is an hour past that, and never past the CA's.
     ///
     /// # Errors
     ///
     /// Returns [`TlsError::NoCryptoProvider`] when no provider is installed,
-    /// and [`TlsError::ServerConfigError`] when the leaf key can't be
-    /// generated or loaded.
+    /// and [`TlsError::ServerConfigError`] when `validity` is out of range or
+    /// the leaf key can't be generated or loaded.
     pub fn new(ca: InterceptCa, validity: Duration) -> Result<Self, TlsError> {
+        if !(MIN_LEAF_VALIDITY..=MAX_LEAF_VALIDITY).contains(&validity) {
+            return Err(TlsError::ServerConfigError {
+                detail: format!("leaf validity of {}s is outside 1 hour to 7 days", validity.as_secs()),
+            });
+        }
         let (leaf_key, leaf_public) = leaf_key()?;
         Ok(Self {
             ca,
@@ -136,6 +151,7 @@ impl LeafMinter {
             .collect();
         Ok(MintedLeaf {
             certified: Arc::new(CertifiedKey::new(chain, Arc::clone(&self.leaf_key))),
+            not_before: from_unix_secs(window.not_before),
             refresh_at: from_unix_secs(window.refresh_at),
         })
     }
@@ -422,20 +438,46 @@ mod tests {
     }
 
     #[test]
+    fn validity_outside_an_hour_to_a_week_is_refused() {
+        crate::test_utils::ensure_crypto_provider();
+        let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
+        let build = |validity| LeafMinter::new(InterceptCa::load(&ca.cert_path, &ca.key_path).expect("CA"), validity);
+        let second = Duration::from_secs(1);
+        for validity in [Duration::ZERO, MIN_LEAF_VALIDITY - second, MAX_LEAF_VALIDITY + second] {
+            let refused = build(validity).err().expect("refused");
+            assert!(
+                matches!(refused, TlsError::ServerConfigError { .. }),
+                "{validity:?}: {refused}"
+            );
+        }
+        for validity in [MIN_LEAF_VALIDITY, MAX_LEAF_VALIDITY] {
+            assert!(build(validity).is_ok(), "{validity:?} is in range");
+        }
+    }
+
+    /// A leaf minted at `now`: its `notBefore`, `notAfter` and refresh time.
+    fn leaf_window(minter: &LeafMinter, host: &TunnelHost, now: i64) -> (i64, i64, i64) {
+        let leaf = minter.mint(host, from_unix_secs(now)).expect("mint");
+        let der = leaf_der(&leaf);
+        let (_, cert) = X509Certificate::from_der(&der).expect("parse");
+        let validity = cert.validity();
+        assert_eq!(
+            unix_secs(leaf.not_before),
+            validity.not_before.timestamp(),
+            "the cache sees the leaf's notBefore"
+        );
+        (
+            validity.not_before.timestamp(),
+            validity.not_after.timestamp(),
+            unix_secs(leaf.refresh_at),
+        )
+    }
+
+    #[test]
     fn validity_is_backdated_and_clamped_to_the_ca() {
         let (_ca, minter) = minter(TestCaKey::P256);
         let host = TunnelHost::parse("api.example.com").expect("valid host");
-        let window = |now: i64| {
-            let leaf = minter.mint(&host, from_unix_secs(now)).expect("mint");
-            let der = leaf_der(&leaf);
-            let (_, cert) = X509Certificate::from_der(&der).expect("parse");
-            let validity = cert.validity();
-            (
-                validity.not_before.timestamp(),
-                validity.not_after.timestamp(),
-                unix_secs(leaf.refresh_at),
-            )
-        };
+        let window = |now: i64| leaf_window(&minter, &host, now);
         let day = 86_400;
         let now = unix_secs(SystemTime::now());
         assert_eq!(window(now), (now - 3_600, now + day + 3_600, now + day), "mid-CA");

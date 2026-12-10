@@ -13,7 +13,7 @@ use openssl::{
 };
 use rustls::pki_types::CertificateDer;
 use tracing::{info, warn};
-use x509_parser::{certificate::X509Certificate, prelude::FromDer as _};
+use x509_parser::{certificate::X509Certificate, extensions::ParsedExtension, prelude::FromDer as _};
 use zeroize::Zeroizing;
 
 use super::unix_secs;
@@ -226,17 +226,7 @@ fn signing_digest(key: &PKey<Private>) -> Result<MessageDigest, String> {
 fn inspect_signer(signer: &X509, path: &str, now: i64) -> Result<SignerInfo, String> {
     let der = signer.to_der().map_err(|err| err.to_string())?;
     let (_, cert) = X509Certificate::from_der(&der).map_err(|err| format!("unparseable certificate: {err}"))?;
-    if !cert.basic_constraints().ok().flatten().is_some_and(|ext| ext.value.ca) {
-        return Err("not a CA certificate (basicConstraints lacks CA:TRUE)".to_owned());
-    }
-    if cert
-        .key_usage()
-        .ok()
-        .flatten()
-        .is_some_and(|ext| !ext.value.key_cert_sign())
-    {
-        return Err("keyUsage lacks keyCertSign".to_owned());
-    }
+    check_usage(&cert)?;
     let validity = cert.validity();
     let not_before = validity.not_before.timestamp();
     if not_before > now {
@@ -254,8 +244,34 @@ fn inspect_signer(signer: &X509, path: &str, now: i64) -> Result<SignerInfo, Str
     })
 }
 
-/// Warn about a CA with less than 30 days left, or without
-/// `nameConstraints`.
+/// Refuse a signer that can't issue server certificates: not a CA, a key
+/// usage without `keyCertSign`, or an extended key usage without
+/// `serverAuth`, which verifiers apply to every certificate in the chain.
+fn check_usage(cert: &X509Certificate<'_>) -> Result<(), String> {
+    if !cert.basic_constraints().ok().flatten().is_some_and(|ext| ext.value.ca) {
+        return Err("not a CA certificate (basicConstraints lacks CA:TRUE)".to_owned());
+    }
+    if cert
+        .key_usage()
+        .ok()
+        .flatten()
+        .is_some_and(|ext| !ext.value.key_cert_sign())
+    {
+        return Err("keyUsage lacks keyCertSign".to_owned());
+    }
+    if cert
+        .extended_key_usage()
+        .ok()
+        .flatten()
+        .is_some_and(|ext| !ext.value.server_auth && !ext.value.any)
+    {
+        return Err("extendedKeyUsage lacks serverAuth".to_owned());
+    }
+    Ok(())
+}
+
+/// Warn about a CA with less than 30 days left, without `nameConstraints`,
+/// or without a subject key identifier.
 fn warn_weaknesses(cert: &X509Certificate<'_>, path: &str, remaining_secs: i64) {
     if remaining_secs < EXPIRY_WARNING_SECS {
         warn!(path, not_after = %cert.validity().not_after, "TLS interception CA expires within 30 days");
@@ -264,6 +280,17 @@ fn warn_weaknesses(cert: &X509Certificate<'_>, path: &str, remaining_secs: i64) 
         warn!(
             path,
             "TLS interception CA has no nameConstraints; clients that trust it accept it for every host"
+        );
+    }
+    let has_key_id = cert
+        .extensions()
+        .iter()
+        .any(|ext| matches!(ext.parsed_extension(), ParsedExtension::SubjectKeyIdentifier(_)));
+    if !has_key_id {
+        warn!(
+            path,
+            "TLS interception CA has no subject key identifier, so its leaves have no authority key identifier; \
+             strict verifiers (OpenSSL's X509_STRICT, on by default in Python 3.13+) reject them"
         );
     }
 }
@@ -377,6 +404,16 @@ mod tests {
             &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NotYetValid),
             "not valid until",
         );
+        assert_refused(
+            &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::ClientAuthOnly),
+            "serverAuth",
+        );
+    }
+
+    #[test]
+    fn a_ca_without_a_subject_key_identifier_loads() {
+        let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NoKeyId);
+        assert!(load(&ca).is_ok(), "it loads, with a warning");
     }
 
     #[test]

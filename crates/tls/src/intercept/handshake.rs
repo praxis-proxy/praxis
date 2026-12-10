@@ -14,7 +14,7 @@ use std::{
 };
 
 use rustls::{
-    AlertDescription,
+    AlertDescription, InvalidMessage,
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
@@ -77,12 +77,20 @@ pub enum HandshakeFailure {
     /// The client's SNI named a host other than the CONNECT host.
     SniMismatch,
 
-    /// The client sent bytes that aren't TLS, such as plaintext HTTP.
+    /// The client's bytes aren't TLS records, such as plaintext HTTP. A TLS
+    /// client's malformed `ClientHello` is [`HandshakeFailed`](Self::HandshakeFailed).
     NotTls,
 
     /// The client rejected the minted certificate: it doesn't trust the
-    /// interception CA.
+    /// interception CA. Clients send `bad_certificate` and
+    /// `certificate_unknown` for a name mismatch too, but the leaf always
+    /// names the host the client's SNI asked for, and Go clients send
+    /// `bad_certificate` for an unknown CA.
     ClientRejectedCa,
+
+    /// The client found the leaf (or the CA) expired or not yet valid: its
+    /// clock and the proxy's disagree by more than the leaf's hour of margin.
+    ClockSkew,
 
     /// The client closed the connection mid-handshake.
     ClientHungUp,
@@ -93,13 +101,14 @@ pub enum HandshakeFailure {
 
 impl HandshakeFailure {
     /// The reason as logged: `sni_mismatch`, `not_tls`, `client_rejected_ca`,
-    /// `client_hung_up` or `handshake_failed`.
+    /// `clock_skew`, `client_hung_up` or `handshake_failed`.
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
             Self::SniMismatch => "sni_mismatch",
             Self::NotTls => "not_tls",
             Self::ClientRejectedCa => "client_rejected_ca",
+            Self::ClockSkew => "clock_skew",
             Self::ClientHungUp => "client_hung_up",
             Self::HandshakeFailed => "handshake_failed",
         }
@@ -116,7 +125,8 @@ impl HandshakeFailure {
     }
 
     /// The failure one error in the chain names, if it is a rustls or I/O
-    /// error.
+    /// error. An `io::Error`'s own `source()` skips the error it wraps, so
+    /// that one is checked here.
     fn from_error(error: &(dyn Error + 'static)) -> Option<Self> {
         if let Some(tls) = error.downcast_ref::<rustls::Error>() {
             return Some(Self::from_rustls(tls));
@@ -131,12 +141,11 @@ impl HandshakeFailure {
         ) {
             return Some(Self::ClientHungUp);
         }
-        io.get_ref()
-            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-            .map(Self::from_rustls)
+        io.get_ref().and_then(|inner| Self::from_error(inner))
     }
 
-    /// The failure a rustls error names.
+    /// The failure a rustls error names. Only the record layer's errors mean
+    /// the bytes aren't TLS; a malformed handshake message is a TLS client's.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "rustls::Error is non_exhaustive; only the named cases are classified"
@@ -146,7 +155,12 @@ impl HandshakeFailure {
             rustls::Error::AlertReceived(
                 AlertDescription::UnknownCA | AlertDescription::BadCertificate | AlertDescription::CertificateUnknown,
             ) => Self::ClientRejectedCa,
-            rustls::Error::InvalidMessage(_) => Self::NotTls,
+            rustls::Error::AlertReceived(AlertDescription::CertificateExpired) => Self::ClockSkew,
+            rustls::Error::InvalidMessage(
+                InvalidMessage::InvalidContentType
+                | InvalidMessage::UnknownProtocolVersion
+                | InvalidMessage::MessageTooLarge,
+            ) => Self::NotTls,
             _ => Self::HandshakeFailed,
         }
     }
@@ -325,6 +339,33 @@ mod tests {
             HandshakeFailure::classify(&io::Error::other("boom")),
             HandshakeFailure::HandshakeFailed
         );
+        let nested = io::Error::other(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(
+            HandshakeFailure::classify(&nested),
+            HandshakeFailure::ClientHungUp,
+            "an io::Error inside an io::Error is checked too"
+        );
+    }
+
+    #[test]
+    fn an_expired_alert_is_clock_skew() {
+        let expired = rustls::Error::AlertReceived(AlertDescription::CertificateExpired);
+        assert_eq!(HandshakeFailure::classify(&expired), HandshakeFailure::ClockSkew);
+    }
+
+    #[test]
+    fn a_malformed_client_hello_is_tls_that_failed() {
+        let (_ca, resolver) = resolver("api.example.com");
+        let mut server = ServerConnection::new(server_config(&resolver)).expect("server");
+        // A handshake record holding a ClientHello with an empty body.
+        let mut record = [0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00].as_slice();
+        server.read_tls(&mut record).expect("read");
+        let failed = server.process_new_packets().expect_err("malformed");
+        assert_eq!(
+            resolver.classify(&failed),
+            HandshakeFailure::HandshakeFailed,
+            "{failed}"
+        );
     }
 
     /// An error whose source is an `io::Error`, as a TLS acceptor wraps one.
@@ -345,7 +386,7 @@ mod tests {
 
     #[test]
     fn classification_follows_the_source_chain() {
-        let inner = rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType);
+        let inner = rustls::Error::InvalidMessage(InvalidMessage::InvalidContentType);
         let wrapped = Wrapped(io::Error::new(io::ErrorKind::InvalidData, inner));
         assert_eq!(HandshakeFailure::classify(&wrapped), HandshakeFailure::NotTls);
     }
@@ -356,6 +397,7 @@ mod tests {
             HandshakeFailure::SniMismatch,
             HandshakeFailure::NotTls,
             HandshakeFailure::ClientRejectedCa,
+            HandshakeFailure::ClockSkew,
             HandshakeFailure::ClientHungUp,
             HandshakeFailure::HandshakeFailed,
         ];

@@ -16,7 +16,7 @@ use openssl::{
     rsa::Rsa,
     x509::{
         X509, X509Builder, X509NameBuilder,
-        extension::{BasicConstraints, KeyUsage, SubjectKeyIdentifier},
+        extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier},
     },
 };
 
@@ -49,6 +49,10 @@ pub enum TestCaFlaw {
     Expired,
     /// Valid from tomorrow.
     NotYetValid,
+    /// No subject key identifier.
+    NoKeyId,
+    /// An extended key usage of `clientAuth` only.
+    ClientAuthOnly,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -122,6 +126,14 @@ fn build_ca(key: &PKey<Private>, flaw: TestCaFlaw) -> X509 {
     builder.set_subject_name(&name).unwrap();
     builder.set_issuer_name(&name).unwrap();
     builder.set_pubkey(key).unwrap();
+    set_validity(&mut builder, flaw);
+    add_ca_extensions(&mut builder, flaw);
+    builder.sign(key, MessageDigest::sha256()).unwrap();
+    builder.build()
+}
+
+/// A day ago for a year, or the window the flaw calls for.
+fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
     let now = i64::try_from(
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -132,15 +144,16 @@ fn build_ca(key: &PKey<Private>, flaw: TestCaFlaw) -> X509 {
     let (from_days, to_days) = match flaw {
         TestCaFlaw::Expired => (-2, -1),
         TestCaFlaw::NotYetValid => (1, 365),
-        TestCaFlaw::None | TestCaFlaw::NotCa | TestCaFlaw::NoKeyCertSign => (-1, 365),
+        TestCaFlaw::None
+        | TestCaFlaw::NotCa
+        | TestCaFlaw::NoKeyCertSign
+        | TestCaFlaw::NoKeyId
+        | TestCaFlaw::ClientAuthOnly => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();
     builder.set_not_before(&not_before).unwrap();
     builder.set_not_after(&not_after).unwrap();
-    add_ca_extensions(&mut builder, flaw);
-    builder.sign(key, MessageDigest::sha256()).unwrap();
-    builder.build()
 }
 
 /// A CA's basic constraints, key usage and subject key identifier, with the
@@ -160,8 +173,14 @@ fn add_ca_extensions(builder: &mut X509Builder, flaw: TestCaFlaw) {
         usage.key_cert_sign().crl_sign();
     }
     builder.append_extension(usage.build().unwrap()).unwrap();
-    let key_id = SubjectKeyIdentifier::new()
-        .build(&builder.x509v3_context(None, None))
-        .unwrap();
-    builder.append_extension(key_id).unwrap();
+    if flaw == TestCaFlaw::ClientAuthOnly {
+        let extended = ExtendedKeyUsage::new().client_auth().build().unwrap();
+        builder.append_extension(extended).unwrap();
+    }
+    if flaw != TestCaFlaw::NoKeyId {
+        let key_id = SubjectKeyIdentifier::new()
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(key_id).unwrap();
+    }
 }
