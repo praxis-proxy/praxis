@@ -12,7 +12,13 @@ use crate::TlsError;
 /// A trailing dot is dropped first, so `10.1.2.3.` is the address
 /// 10.1.2.3, never a DNS name that would share its cache entry. An IP
 /// literal, IPv6 with or without brackets, keeps its address, so its leaf
-/// gets an `iPAddress` SAN; a DNS name is lowercased.
+/// gets an `iPAddress` SAN. A DNS name is lowercased and held to the CONNECT
+/// handler's rules: letter-digit-hyphen labels, the last not starting with a
+/// digit, since a resolver reads `10.1` or `0x7f.1` as an IPv4 address.
+///
+/// An IPv4-mapped IPv6 address (`::ffff:192.0.2.1`) stays IPv6, though the
+/// CONNECT handler dials it as IPv4: the client checks the leaf against the
+/// address it asked for, and an IPv4 SAN doesn't match the IPv6 form.
 ///
 /// ```
 /// use praxis_tls::intercept::TunnelHost;
@@ -55,12 +61,12 @@ impl TunnelHost {
             host: host.to_owned(),
             detail: format!("not a DNS name or IP address: {detail}"),
         };
-        // The validator allows one trailing dot of its own; a second one here
-        // would survive into the name and never match an SNI.
-        if name.ends_with('.') {
-            return Err(invalid("empty label".to_owned()));
+        crate::dns::validate_dns_hostname(&name).map_err(|err| invalid(err.to_string()))?;
+        if crate::dns::ends_in_numeric_label(&name) {
+            return Err(invalid(
+                "the last label starts with a digit, which resolvers read as an IPv4 address".to_owned(),
+            ));
         }
-        crate::dns::validate_resolvable_hostname(&name).map_err(|err| invalid(err.to_string()))?;
         Ok(Self { name, ip: None })
     }
 
@@ -121,12 +127,35 @@ mod tests {
 
     #[test]
     fn non_hosts_are_refused() {
-        for host in ["", "*.example.com", "bad host", "a..b", "[::1", "example.com..", "."] {
+        for host in [
+            "",
+            "*.example.com",
+            "bad host",
+            "a..b",
+            "[::1",
+            "example.com..",
+            ".",
+            "my_host",
+            "10.1",
+            "0x7f.1",
+            "10.0x1",
+            "host.123",
+        ] {
             assert!(
                 matches!(TunnelHost::parse(host), Err(TlsError::MintFailed { .. })),
                 "{host:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn an_ipv4_mapped_address_stays_ipv6() {
+        let mapped = TunnelHost::parse("[::ffff:192.0.2.1]").expect("valid host");
+        assert!(
+            mapped.ip().is_some_and(|ip| ip.is_ipv6()),
+            "the leaf names what the client asked for"
+        );
+        assert_ne!(mapped, TunnelHost::parse("192.0.2.1").expect("valid host"));
     }
 
     #[test]

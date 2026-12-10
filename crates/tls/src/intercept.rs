@@ -14,13 +14,14 @@
 //! - [`TunnelCertResolver`] serves the leaf only when the client's SNI names the CONNECT host, and [`HandshakeFailure`]
 //!   says why a handshake failed.
 //!
-//! Signing goes through the `openssl` crate and the installed rustls
-//! provider, so a FIPS build mints with the system's validated module.
+//! Signing goes through the `openssl` crate, so a FIPS build mints and signs
+//! handshakes with the system's validated module.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod ca;
 mod cache;
+mod constraints;
 mod handshake;
 mod host;
 mod mint;

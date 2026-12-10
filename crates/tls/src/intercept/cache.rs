@@ -43,6 +43,7 @@ type Slot = Arc<OnceCell<MintedLeaf>>;
 ///   retried by the next request. Only a host without a valid leaf waits for a mint.
 /// - A leaf not yet valid, because the clock went back, is minted again.
 /// - Past [`MAX_PENDING_MINTS`], a host that needs a mint fails at once, and a new host doesn't displace a cached one.
+/// - A host outside the CA chain's name constraints fails at once, taking no entry.
 ///
 /// Refresh times are wall-clock (`SystemTime`), because a monotonic clock
 /// stops while the host is suspended and would keep serving an expired leaf.
@@ -151,6 +152,7 @@ impl LeafCache {
         let lookup = if let Some(entry) = entries.get_mut(host.as_str()) {
             entry.lookup(now)
         } else {
+            self.queue.minter.check_host(host)?;
             let reserved = Arc::clone(&self.queue.pending)
                 .try_acquire_owned()
                 .map_err(|err| queue_full(host, &err))?;
@@ -162,14 +164,16 @@ impl LeafCache {
     }
 
     /// Mint `host`'s next leaf into `slot` in the background, then clear
-    /// `refreshing` so the next request retries a failed refresh.
+    /// `refreshing` so the next request retries a failed refresh. The flag
+    /// clears however the task ends, a panic or a shutdown included.
     fn refresh(&self, slot: Slot, host: &TunnelHost, refreshing: Arc<AtomicBool>) {
         let fill = self.queue.clone().fill(slot, host.clone(), None);
+        let done = RefreshDone(refreshing);
         drop(tokio::spawn(async move {
             if let Err(err) = fill.await {
                 debug!(%err, "refreshing a tunnel leaf failed; serving the previous one until it expires");
             }
-            refreshing.store(false, Ordering::Release);
+            drop(done);
         }));
     }
 }
@@ -245,6 +249,15 @@ impl MintQueue {
         .map_err(|err| failed(err.to_string()));
         drop(pending);
         leaf?
+    }
+}
+
+/// Clears a host's refresh flag when its refresh task ends or is dropped.
+struct RefreshDone(Arc<AtomicBool>);
+
+impl Drop for RefreshDone {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -527,6 +540,33 @@ mod tests {
         let survivors = hot.iter().filter(|name| current(&cache, name).is_some()).count();
         assert_eq!(survivors, 7, "only the admitted host displaced a cached one");
         drop(held);
+    }
+
+    #[test]
+    fn a_refresh_task_dropped_before_it_ends_clears_its_flag() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let done = RefreshDone(Arc::clone(&flag));
+        let task = async move {
+            std::future::pending::<()>().await;
+            drop(done);
+        };
+        drop(task);
+        assert!(!flag.load(Ordering::Acquire), "the next request can refresh again");
+    }
+
+    #[tokio::test]
+    async fn a_host_outside_the_name_constraints_fails_without_an_entry() {
+        crate::test_utils::ensure_crypto_provider();
+        let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NameConstrained);
+        let loaded = InterceptCa::load(&ca.cert_path, &ca.key_path).expect("valid CA");
+        let cache = LeafCache::new(LeafMinter::new(loaded, HOUR).expect("minter"), NonZeroUsize::MIN);
+        let cached = leaf(&cache, "api.example.com").await;
+        let refused = cache.get(&host("example.org")).await;
+        assert!(matches!(refused, Err(TlsError::MintFailed { .. })), "{refused:?}");
+        assert!(
+            Arc::ptr_eq(&cached, &leaf(&cache, "api.example.com").await),
+            "nothing was evicted"
+        );
     }
 
     #[tokio::test]

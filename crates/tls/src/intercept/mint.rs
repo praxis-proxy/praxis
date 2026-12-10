@@ -13,8 +13,9 @@ use openssl::{
     bn::{BigNum, MsbOption},
     ec::{EcGroup, EcKey},
     error::ErrorStack,
+    hash::MessageDigest,
     nid::Nid,
-    pkey::{PKey, Public},
+    pkey::{PKey, Private, Public},
     x509::{
         X509, X509Builder, X509Name, X509NameBuilder, X509Ref,
         extension::{
@@ -24,8 +25,9 @@ use openssl::{
     },
 };
 use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-    sign::{CertifiedKey, SigningKey},
+    SignatureAlgorithm, SignatureScheme,
+    pki_types::{CertificateDer, SubjectPublicKeyInfoDer},
+    sign::{CertifiedKey, Signer, SigningKey},
 };
 
 use super::{InterceptCa, TunnelHost, from_unix_secs, unix_secs};
@@ -50,7 +52,7 @@ pub const MAX_LEAF_VALIDITY: Duration = Duration::from_secs(604_800); // 7 days
 /// Signs leaf certificates for tunnel hosts with the interception CA.
 ///
 /// Every leaf carries one P-256 key, generated when the minter is built and
-/// held by the installed rustls provider; a restart gets a new one. A key
+/// never exported from OpenSSL; a restart gets a new one. A key
 /// per leaf would protect nothing more, since the CA key lives in the same
 /// process, and generating a key costs more than signing a certificate.
 ///
@@ -123,9 +125,8 @@ impl LeafMinter {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::NoCryptoProvider`] when no provider is installed,
-    /// and [`TlsError::ServerConfigError`] when `validity` is out of range or
-    /// the leaf key can't be generated or loaded.
+    /// Returns [`TlsError::ServerConfigError`] when `validity` is out of range
+    /// or the leaf key can't be generated.
     pub fn new(ca: InterceptCa, validity: Duration) -> Result<Self, TlsError> {
         if !(MIN_LEAF_VALIDITY..=MAX_LEAF_VALIDITY).contains(&validity) {
             return Err(TlsError::ServerConfigError {
@@ -151,9 +152,11 @@ impl LeafMinter {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::MintFailed`] when a certificate in the CA's chain
-    /// isn't valid at `now` or OpenSSL fails to build or sign the certificate.
+    /// Returns [`TlsError::MintFailed`] when the CA chain's name constraints
+    /// don't allow `host`, a certificate in the chain isn't valid at `now`, or
+    /// OpenSSL fails to build or sign the certificate.
     pub fn mint(&self, host: &TunnelHost, now: SystemTime) -> Result<MintedLeaf, TlsError> {
+        self.check_host(host)?;
         let failed = |detail: String| TlsError::MintFailed {
             host: host.as_str().to_owned(),
             detail,
@@ -173,6 +176,19 @@ impl LeafMinter {
             not_before: from_unix_secs(window.not_before),
             refresh_at: from_unix_secs(window.refresh_at),
             not_after: from_unix_secs(window.not_after),
+        })
+    }
+
+    /// Refuse a host outside the CA chain's name constraints: clients would
+    /// reject its leaf.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError::MintFailed`] for such a host.
+    pub fn check_host(&self, host: &TunnelHost) -> Result<(), TlsError> {
+        self.ca.permits(host).then_some(()).ok_or_else(|| TlsError::MintFailed {
+            host: host.as_str().to_owned(),
+            detail: "outside the interception CA's nameConstraints".to_owned(),
         })
     }
 
@@ -268,8 +284,7 @@ fn subject_name(host: &TunnelHost) -> Result<X509Name, ErrorStack> {
 /// The shared leaf key as rustls signs with it, and its public half.
 type LeafKeyPair = (Arc<dyn SigningKey>, PKey<Public>);
 
-/// Generate the shared leaf key and hand its private half to the installed
-/// provider.
+/// Generate the shared leaf key.
 fn leaf_key() -> Result<LeafKeyPair, TlsError> {
     let failed = |err: ErrorStack| TlsError::ServerConfigError {
         detail: format!("generating the interception leaf key failed: {err}"),
@@ -280,14 +295,47 @@ fn leaf_key() -> Result<LeafKeyPair, TlsError> {
         .public_key_to_der()
         .and_then(|der| PKey::public_key_from_der(&der))
         .map_err(failed)?;
-    let pkcs8 = PrivatePkcs8KeyDer::from(private.private_key_to_pkcs8().map_err(failed)?);
-    let signing = crate::provider::installed_provider()?
-        .key_provider
-        .load_private_key(PrivateKeyDer::Pkcs8(pkcs8))
-        .map_err(|err| TlsError::ServerConfigError {
-            detail: format!("loading the interception leaf key failed: {err}"),
-        })?;
-    Ok((signing, public))
+    Ok((Arc::new(LeafKey(Arc::new(private))), public))
+}
+
+/// The shared P-256 leaf key, signing in OpenSSL. Unlike a key loaded
+/// through the rustls provider, which takes it as DER, it is never encoded,
+/// so no copy outlives OpenSSL's, which is cleared when freed.
+#[derive(Debug)]
+struct LeafKey(Arc<PKey<Private>>);
+
+impl SigningKey for LeafKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        if !offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
+            return None;
+        }
+        let signer: Box<dyn Signer> = Box::new(LeafSigner(Arc::clone(&self.0)));
+        Some(signer)
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        self.0.public_key_to_der().ok().map(Into::into)
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::ECDSA
+    }
+}
+
+/// Signs a handshake with the shared leaf key: ECDSA P-256 with SHA-256.
+#[derive(Debug)]
+struct LeafSigner(Arc<PKey<Private>>);
+
+impl Signer for LeafSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        openssl::sign::Signer::new(MessageDigest::sha256(), &self.0)
+            .and_then(|mut signer| signer.sign_oneshot_to_vec(message))
+            .map_err(|err| rustls::Error::General(format!("signing with the interception leaf key failed: {err}")))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -564,6 +612,39 @@ mod tests {
         assert!(
             matches!(refused, Err(TlsError::MintFailed { .. })),
             "nothing once the root expires"
+        );
+    }
+
+    #[test]
+    fn hosts_outside_the_name_constraints_get_no_leaf() {
+        let (ca, minter) = minter_with(TestCaKey::P256, TestCaFlaw::NameConstrained);
+        for inside in ["api.example.com", "10.1.2.3"] {
+            assert!(
+                verifies_with_openssl(&ca, &mint(&minter, inside), inside),
+                "{inside} verifies"
+            );
+        }
+        for outside in ["example.org", "blocked.example.com", "192.168.1.1"] {
+            let refused = minter
+                .mint(&TunnelHost::parse(outside).expect("valid host"), SystemTime::now())
+                .expect_err("outside the constraints");
+            assert!(refused.to_string().contains("nameConstraints"), "{outside}: {refused}");
+        }
+    }
+
+    #[test]
+    fn the_leaf_key_signs_only_ecdsa_p256_sha256() {
+        let (_ca, minter) = minter(TestCaKey::P256);
+        let key = &mint(&minter, "api.example.com").certified.key;
+        assert!(key.choose_scheme(&[SignatureScheme::RSA_PSS_SHA256]).is_none());
+        let signer = key
+            .choose_scheme(&[SignatureScheme::RSA_PSS_SHA256, SignatureScheme::ECDSA_NISTP256_SHA256])
+            .expect("P-256 with SHA-256 is offered");
+        let signature = signer.sign(b"handshake transcript").expect("signs");
+        let mut verifier = openssl::sign::Verifier::new(MessageDigest::sha256(), &minter.leaf_public).unwrap();
+        assert!(
+            verifier.verify_oneshot(&signature, b"handshake transcript").unwrap(),
+            "verifies"
         );
     }
 

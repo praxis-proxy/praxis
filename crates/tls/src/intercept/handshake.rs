@@ -27,6 +27,10 @@ use super::TunnelHost;
 /// IP address. Any other name aborts the handshake without minting a
 /// certificate for it, and [`classify`](Self::classify) then reports
 /// [`HandshakeFailure::SniMismatch`].
+///
+/// Build one per tunnel. Each `ClientHello` resets what `classify` reports,
+/// so handshakes in turn can share a resolver, but concurrent ones can't be
+/// told apart.
 #[derive(Debug)]
 pub struct TunnelCertResolver {
     /// The CONNECT host.
@@ -35,7 +39,7 @@ pub struct TunnelCertResolver {
     /// Its leaf.
     cert: Arc<CertifiedKey>,
 
-    /// Set when a `ClientHello` named another host.
+    /// Set when the last `ClientHello` named another host.
     refused_sni: AtomicBool,
 }
 
@@ -64,9 +68,7 @@ impl TunnelCertResolver {
 impl ResolvesServerCert for TunnelCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let named = client_hello.server_name().is_none_or(|sni| self.host.matches_sni(sni));
-        if !named {
-            self.refused_sni.store(true, Ordering::Release);
-        }
+        self.refused_sni.store(!named, Ordering::Release);
         named.then(|| Arc::clone(&self.cert))
     }
 }
@@ -299,6 +301,19 @@ mod tests {
             HandshakeFailure::classify(&failed),
             HandshakeFailure::HandshakeFailed,
             "only the resolver can tell an SNI refusal apart"
+        );
+    }
+
+    #[test]
+    fn a_later_handshake_is_not_blamed_on_an_earlier_mismatch() {
+        let (_ca, resolver) = resolver("api.example.com");
+        let mismatched = handshake(&resolver, client_config(None), "other.example.com").expect("refused");
+        assert_eq!(resolver.classify(&mismatched), HandshakeFailure::SniMismatch);
+        let untrusted = handshake(&resolver, client_config(None), "api.example.com").expect("rejected");
+        assert_eq!(
+            resolver.classify(&untrusted),
+            HandshakeFailure::ClientRejectedCa,
+            "the second client named the host: {untrusted}"
         );
     }
 

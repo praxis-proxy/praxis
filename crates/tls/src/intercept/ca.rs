@@ -14,10 +14,12 @@ use openssl::{
 };
 use rustls::pki_types::CertificateDer;
 use tracing::{info, warn};
-use x509_parser::{certificate::X509Certificate, error::X509Error, extensions::ParsedExtension, prelude::FromDer as _};
+use x509_parser::{
+    certificate::X509Certificate, error::X509Error, extensions::ParsedExtension, prelude::FromDer as _, time::ASN1Time,
+};
 use zeroize::Zeroizing;
 
-use super::unix_secs;
+use super::{TunnelHost, constraints::HostConstraints, unix_secs};
 use crate::TlsError;
 
 /// Smallest accepted RSA CA key, in bits.
@@ -55,6 +57,9 @@ pub struct InterceptCa {
     /// certificate.
     pub(super) not_after: i64,
 
+    /// The name constraints of every certificate in the chain that has them.
+    constraints: Vec<HostConstraints>,
+
     /// SHA-256 fingerprint of the signer.
     fingerprint: String,
 
@@ -77,8 +82,9 @@ impl InterceptCa {
     /// - [`TlsError::FileLoadError`] when a file can't be read or parsed.
     /// - [`TlsError::WorldReadableKey`] when every user can read the key.
     /// - [`TlsError::InterceptCaRefused`], naming the certificate file, when the signer isn't a CA, its key usage lacks
-    ///   `keyCertSign`, it isn't valid yet or has expired, or an issuer after it didn't issue the one before it or
-    ///   isn't valid now; naming the key file when the key doesn't match the signer or its type or size isn't accepted.
+    ///   `keyCertSign`, it isn't valid yet or has expired, or an issuer after it didn't issue the one before it, isn't
+    ///   valid now, or isn't a CA that may issue server certificates; when a path length is exceeded; naming the key
+    ///   file when the key doesn't match the signer or its type or size isn't accepted.
     pub fn load(cert_path: &str, key_path: &str) -> Result<Self, TlsError> {
         let now = unix_secs(SystemTime::now());
         let (signer, chain) = read_certs(cert_path)?;
@@ -90,8 +96,7 @@ impl InterceptCa {
         }
         let subject = inspect_signer(&signer, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
         check_issuers(&chain, now).map_err(|reason| refused(cert_path, reason))?;
-        let (not_before, not_after) =
-            chain_window(&chain, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
+        let limits = chain_limits(&chain, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
         let fingerprint = fingerprint(&signer).map_err(|err| refused(cert_path, err.to_string()))?;
         info!(path = cert_path, %subject, %fingerprint, "loaded TLS interception CA");
         Ok(Self {
@@ -99,8 +104,9 @@ impl InterceptCa {
             key,
             digest,
             chain,
-            not_before,
-            not_after,
+            not_before: limits.not_before,
+            not_after: limits.not_after,
+            constraints: limits.constraints,
             fingerprint,
             cert_path: cert_path.to_owned(),
         })
@@ -117,6 +123,13 @@ impl InterceptCa {
     #[must_use]
     pub fn cert_path(&self) -> &str {
         &self.cert_path
+    }
+
+    /// Whether the name constraints of every certificate in the chain allow
+    /// a leaf for `host`. Clients reject a leaf they don't.
+    #[must_use]
+    pub fn permits(&self, host: &TunnelHost) -> bool {
+        self.constraints.iter().all(|constraints| constraints.permit(host))
     }
 }
 
@@ -307,26 +320,75 @@ fn valid_at(cert: &X509, now: &Asn1TimeRef) -> bool {
         && cert.not_after().compare(now).is_ok_and(Ordering::is_gt)
 }
 
-/// The span every certificate in the chain is valid for, in Unix seconds:
-/// the latest `notBefore` and the earliest `notAfter`. Warns when that end
-/// is less than 30 days away.
-fn chain_window(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<(i64, i64), String> {
-    let validities = chain
-        .iter()
-        .map(|der| {
-            X509Certificate::from_der(der).map(|(_, cert)| (cert.validity().not_before, cert.validity().not_after))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("unparseable certificate: {err}"))?;
-    let start = validities.iter().map(|&(not_before, _)| not_before).max();
-    let end = validities.iter().map(|&(_, not_after)| not_after).min();
-    let (Some(start), Some(end)) = (start, end) else {
-        return Err("no certificates".to_owned());
-    };
-    if end.timestamp().saturating_sub(now) < EXPIRY_WARNING_SECS {
-        warn!(path, not_after = %end, "a certificate in the TLS interception CA's chain expires within 30 days");
+/// What the whole chain allows a leaf: the span every certificate in it is
+/// valid for, in Unix seconds, and their name constraints.
+struct ChainLimits {
+    /// The latest `notBefore`.
+    not_before: i64,
+
+    /// The earliest `notAfter`.
+    not_after: i64,
+
+    /// The name constraints of each certificate that has them.
+    constraints: Vec<HostConstraints>,
+}
+
+impl ChainLimits {
+    /// Fold in one certificate. An issuer must be a CA that may issue server
+    /// certificates, and a path length must allow the `cas_below` CA
+    /// certificates between this one and the leaf.
+    fn add(&mut self, cert: &X509Certificate<'_>, issuer: bool, cas_below: u32) -> Result<(), String> {
+        if issuer {
+            check_usage(cert)?;
+        }
+        let path_len = cert
+            .basic_constraints()
+            .map_err(|err| format!("unreadable basicConstraints: {err}"))?
+            .and_then(|ext| ext.value.path_len_constraint);
+        if let Some(limit) = path_len.filter(|limit| *limit < cas_below) {
+            return Err(format!(
+                "its path length allows {limit} CA certificates below it, but {cas_below} are"
+            ));
+        }
+        let validity = cert.validity();
+        self.not_before = self.not_before.max(validity.not_before.timestamp());
+        self.not_after = self.not_after.min(validity.not_after.timestamp());
+        self.constraints.extend(HostConstraints::read(cert)?);
+        Ok(())
     }
-    Ok((start.timestamp(), end.timestamp()))
+}
+
+/// Check each issuer's CA extensions and every path length, and read what
+/// the chain allows a leaf. Warns when a certificate in it expires within
+/// 30 days.
+fn chain_limits(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<ChainLimits, String> {
+    let mut limits = ChainLimits {
+        not_before: i64::MIN,
+        not_after: i64::MAX,
+        constraints: Vec::new(),
+    };
+    let mut cas_below = 0_u32;
+    for (position, der) in chain.iter().enumerate() {
+        let number = position.saturating_add(1);
+        let (_, cert) = X509Certificate::from_der(der)
+            .map_err(|err| format!("certificate {number} in the file is unparseable: {err}"))?;
+        limits
+            .add(&cert, position > 0, cas_below)
+            .map_err(|reason| format!("certificate {number} in the file: {reason}"))?;
+        // A self-issued certificate, such as the root, doesn't count toward a path length.
+        if cert.subject() != cert.issuer() {
+            cas_below = cas_below.saturating_add(1);
+        }
+    }
+    if limits.not_after.saturating_sub(now) < EXPIRY_WARNING_SECS {
+        let not_after = ASN1Time::from_timestamp(limits.not_after).map(|time| time.to_string());
+        warn!(
+            path,
+            not_after = not_after.unwrap_or_default(),
+            "a certificate in the TLS interception CA's chain expires within 30 days"
+        );
+    }
+    Ok(limits)
 }
 
 /// Warn about a signer without `nameConstraints` or a subject key
@@ -468,6 +530,42 @@ mod tests {
         let loaded = load(&intermediate).expect("valid chain, with a warning");
         assert!(root_end < intermediate_end, "the root expires first");
         assert_eq!(loaded.not_after, root_end, "so the chain ends with it");
+    }
+
+    #[test]
+    fn refuses_issuers_that_may_not_issue_server_certificates() {
+        for (flaw, reason) in [
+            (TestCaFlaw::NotCa, "certificate 2 in the file: not a CA"),
+            (
+                TestCaFlaw::ClientAuthOnly,
+                "certificate 2 in the file: extendedKeyUsage lacks serverAuth",
+            ),
+            (
+                TestCaFlaw::PathLenZero,
+                "certificate 2 in the file: its path length allows 0",
+            ),
+        ] {
+            let root = gen_intercept_ca(TestCaKey::P256, flaw);
+            assert_refused(&gen_intermediate_ca(TestCaKey::P256, &root), reason);
+        }
+        let alone = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::PathLenZero);
+        assert!(load(&alone).is_ok(), "a path length of 0 still allows leaves");
+    }
+
+    #[test]
+    fn name_constraints_anywhere_in_the_chain_decide_which_hosts_get_leaves() {
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NameConstrained);
+        let loaded = load(&gen_intermediate_ca(TestCaKey::P256, &root)).expect("valid chain");
+        let permits = |name: &str| loaded.permits(&TunnelHost::parse(name).expect("valid host"));
+        assert!(
+            permits("api.example.com") && permits("10.1.2.3"),
+            "inside the root's constraints"
+        );
+        for outside in ["example.org", "blocked.example.com", "192.168.1.1", "[::1]"] {
+            assert!(!permits(outside), "{outside} is outside them");
+        }
+        let unconstrained = load(&gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None)).expect("valid CA");
+        assert!(unconstrained.permits(&TunnelHost::parse("example.org").expect("valid host")));
     }
 
     #[test]

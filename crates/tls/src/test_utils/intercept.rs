@@ -7,7 +7,7 @@
 use std::{path::Path, time::SystemTime};
 
 use openssl::{
-    asn1::Asn1Time,
+    asn1::{Asn1Object, Asn1OctetString, Asn1Time},
     bn::BigNum,
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
@@ -15,7 +15,7 @@ use openssl::{
     pkey::{PKey, Private},
     rsa::Rsa,
     x509::{
-        X509, X509Builder, X509NameBuilder, X509Ref,
+        X509, X509Builder, X509Extension, X509NameBuilder, X509Ref,
         extension::{AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier},
     },
 };
@@ -57,6 +57,11 @@ pub enum TestCaFlaw {
     DuplicateKeyUsage,
     /// Expires in ten days.
     ExpiresSoon,
+    /// A path length of 0: no CA may sit below it.
+    PathLenZero,
+    /// Not a defect: name constraints permitting `example.com` and
+    /// 10.0.0.0/8, and excluding `blocked.example.com`.
+    NameConstrained,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -182,7 +187,9 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         | TestCaFlaw::NoKeyCertSign
         | TestCaFlaw::NoKeyId
         | TestCaFlaw::ClientAuthOnly
-        | TestCaFlaw::DuplicateKeyUsage => (-1, 365),
+        | TestCaFlaw::DuplicateKeyUsage
+        | TestCaFlaw::PathLenZero
+        | TestCaFlaw::NameConstrained => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();
@@ -204,7 +211,13 @@ fn add_usage(builder: &mut X509Builder, flaw: TestCaFlaw) {
     if flaw != TestCaFlaw::NotCa {
         constraints.ca();
     }
+    if flaw == TestCaFlaw::PathLenZero {
+        constraints.pathlen(0);
+    }
     builder.append_extension(constraints.build().unwrap()).unwrap();
+    if flaw == TestCaFlaw::NameConstrained {
+        builder.append_extension(name_constraints()).unwrap();
+    }
     let mut usage = KeyUsage::new();
     usage.critical();
     if flaw == TestCaFlaw::NoKeyCertSign {
@@ -238,4 +251,26 @@ fn add_key_ids(builder: &mut X509Builder, flaw: TestCaFlaw, issuer: Option<&X509
             .unwrap();
         builder.append_extension(authority_key_id).unwrap();
     }
+}
+
+/// Critical name constraints permitting `example.com` and 10.0.0.0/8 and
+/// excluding `blocked.example.com`, encoded by hand: the openssl crate has
+/// no builder for them.
+fn name_constraints() -> X509Extension {
+    let subtree = |tag: u8, base: &[u8]| der(0x30, &der(tag, base));
+    let permitted = [
+        subtree(0x82, b"example.com"),
+        subtree(0x87, &[10, 0, 0, 0, 255, 0, 0, 0]),
+    ]
+    .concat();
+    let excluded = subtree(0x82, b"blocked.example.com");
+    let value = der(0x30, &[der(0xA0, &permitted), der(0xA1, &excluded)].concat());
+    let oid = Asn1Object::from_str("2.5.29.30").unwrap();
+    X509Extension::new_from_der(&oid, true, &Asn1OctetString::new_from_bytes(&value).unwrap()).unwrap()
+}
+
+/// A DER element with a short-form length.
+fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(body.len()).ok().filter(|length| *length < 0x80).unwrap();
+    [&[tag, length], body].concat()
 }
