@@ -185,7 +185,7 @@ mod managed {
         };
 
         use praxis_filter::{CalloutOutcome, CalloutResponse, OutboundHttpRequirements, SubRequest};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
         use super::*;
 
@@ -263,7 +263,7 @@ mod managed {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn managed_callout_streams_and_cancels() {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
                 let (backend, backend_port) = praxis_test_utils::bind_unique_port();
                 backend.set_nonblocking(true).unwrap();
                 let backend = tokio::net::TcpListener::from_std(backend).unwrap();
@@ -330,7 +330,7 @@ mod managed {
                 socket.close(None).await.unwrap();
                 closed.notified().await;
                 upstream.await.unwrap();
-            }).await.unwrap();
+            })).await.unwrap();
         }
     }
 }

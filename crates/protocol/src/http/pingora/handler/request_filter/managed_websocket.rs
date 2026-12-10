@@ -97,40 +97,15 @@ pub(super) async fn dispatch(
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
-        let mut context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned());
+        let context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned());
         match filter.on_managed_websocket(&context).await {
             ManagedWebSocketDecision::Pass => (),
             ManagedWebSocketDecision::Reject(rejection) => {
                 return Box::pin(reject(session, ctx, rejection)).await;
             },
             ManagedWebSocketDecision::Claim(application) => {
-                #[cfg(feature = "chain-binding")]
-                context.attach_outbound_http(praxis_filter::OutboundHttpClient::for_managed_websocket(
-                    pipeline,
-                    index,
-                    praxis_filter::SubrequestRuntime::new(
-                        ctx.client_addr,
-                        ctx.downstream_tls,
-                        ctx.peer_identity.clone(),
-                        ctx.request_start,
-                    )
-                    .with_socket_addresses(ctx.client_socket_addr, ctx.local_socket_addr),
-                    context.identity().cloned(),
-                ));
-                let (closing, closed) = tokio::sync::watch::channel(());
-                context.attach_close_receiver(closed);
-                return Box::pin(run_claim(
-                    pipeline,
-                    session,
-                    ctx,
-                    offer?,
-                    ClaimedApplication {
-                        application,
-                        context,
-                        closing,
-                    },
-                ))
-                .await;
+                let claim = ClaimedApplication::new(pipeline, index, ctx, application, context);
+                return Box::pin(run_claim(pipeline, session, ctx, offer?, claim)).await;
             },
         }
     }
@@ -168,6 +143,40 @@ struct ClaimedApplication {
     context: ManagedWebSocketContext,
     /// Notifies the application that the transport is closing.
     closing: tokio::sync::watch::Sender<()>,
+}
+
+impl ClaimedApplication {
+    /// Attach capabilities owned by the application that accepted the handshake.
+    fn new(
+        pipeline: &FilterPipeline,
+        index: usize,
+        ctx: &PingoraRequestCtx,
+        application: Box<dyn ManagedWebSocketApplication>,
+        mut context: ManagedWebSocketContext,
+    ) -> Self {
+        #[cfg(not(feature = "chain-binding"))]
+        let _ = (pipeline, index, ctx);
+        #[cfg(feature = "chain-binding")]
+        context.attach_outbound_http(praxis_filter::OutboundHttpClient::for_managed_websocket(
+            pipeline,
+            index,
+            praxis_filter::SubrequestRuntime::new(
+                ctx.client_addr,
+                ctx.downstream_tls,
+                ctx.peer_identity.clone(),
+                ctx.request_start,
+            )
+            .with_socket_addresses(ctx.client_socket_addr, ctx.local_socket_addr),
+            context.identity().cloned(),
+        ));
+        let (closing, closed) = tokio::sync::watch::channel(());
+        context.attach_close_receiver(closed);
+        Self {
+            application,
+            context,
+            closing,
+        }
+    }
 }
 
 /// Run response policy and release upstream reservations before taking over.
