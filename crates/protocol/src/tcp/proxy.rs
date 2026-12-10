@@ -1466,9 +1466,11 @@ fn ports_by_listener(names: &HashMap<String, ::metrics::SharedString>) -> HashMa
     reason = "tests"
 )]
 mod tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
-    use std::sync::{Mutex, atomic::AtomicUsize};
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{Mutex, atomic::AtomicUsize},
+    };
 
     use tracing_subscriber::layer::SubscriberExt as _;
 
