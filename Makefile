@@ -538,13 +538,16 @@ lint-fips: ## clippy (all targets) + rustfmt for the FIPS feature set
 # need one: the host's in FIPS mode, or FIPS_PROVIDER_CONF, an OpenSSL config
 # that activates the FIPS module for the test processes only.
 # Startup scenarios require an explicit mode and run in test-fips-policy-startup.
+# FIPS_TEST_FEATURES adds praxis-tls's tunnel-intercept, which the binary can't
+# enable yet, so its certificate minting is tested under the FIPS module too.
 FIPS_PROVIDER_CONF      ?=
+FIPS_TEST_FEATURES      := $(FIPS_FEATURES_QUALIFIED),praxis-proxy-tls/tunnel-intercept
 _FIPS_TEST_ENV           = $(if $(FIPS_PROVIDER_CONF),OPENSSL_CONF=$(abspath $(FIPS_PROVIDER_CONF)))
 test-fips: ## unit tests resolved as the FIPS build
 	$(_FIPS_TEST_ENV) cargo test --target-dir "$(FIPS_TARGET_DIR)" --no-default-features \
 		-p praxis-proxy -p praxis-proxy-protocol -p praxis-proxy-filter \
 		-p praxis-proxy-core -p praxis-proxy-tls \
-		--features $(FIPS_FEATURES_QUALIFIED) $(FIPS_CARGO_EXTRA) -- \
+		--features $(FIPS_TEST_FEATURES) $(FIPS_CARGO_EXTRA) -- \
 		--skip policy::fips_startup_tests $(if $(V),--nocapture)
 
 # Every startup scenario runs in both modes. The configurable-provider mode

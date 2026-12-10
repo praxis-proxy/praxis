@@ -117,7 +117,7 @@ impl LeafMinter {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::MintFailed`] when the CA has expired or OpenSSL
+    /// Returns [`TlsError::MintFailed`] when the CA isn't valid at `now` or OpenSSL
     /// fails to build or sign the certificate.
     pub fn mint(&self, host: &TunnelHost, now: SystemTime) -> Result<MintedLeaf, TlsError> {
         let failed = |detail: String| TlsError::MintFailed {
@@ -126,7 +126,7 @@ impl LeafMinter {
         };
         let window = self
             .window(now)
-            .ok_or_else(|| failed("the interception CA has expired".to_owned()))?;
+            .ok_or_else(|| failed("the interception CA is not valid at this time".to_owned()))?;
         let leaf = self
             .build(host, &window)
             .and_then(|leaf| leaf.to_der())
@@ -141,13 +141,15 @@ impl LeafMinter {
     }
 
     /// The validity window of a leaf minted at `now`, clamped to the CA's;
-    /// `None` once the CA has expired.
+    /// `None` unless that window contains `now`, which it does only while
+    /// the CA is valid.
     fn window(&self, now: SystemTime) -> Option<LeafWindow> {
         let now_secs = unix_secs(now);
         let refresh_at = now_secs.saturating_add(i64::try_from(self.validity.as_secs()).unwrap_or(i64::MAX));
+        let not_before = now_secs.saturating_sub(VALIDITY_MARGIN_SECS).max(self.ca.not_before);
         let not_after = refresh_at.saturating_add(VALIDITY_MARGIN_SECS).min(self.ca.not_after);
-        (not_after > now_secs).then(|| LeafWindow {
-            not_before: now_secs.saturating_sub(VALIDITY_MARGIN_SECS).max(self.ca.not_before),
+        (not_before <= now_secs && now_secs < not_after).then(|| LeafWindow {
+            not_before,
             not_after,
             refresh_at: refresh_at.min(not_after),
         })
@@ -444,8 +446,12 @@ mod tests {
             "near the CA's end"
         );
         assert_eq!(window(ca_start + 600).0, ca_start, "near the CA's start");
-        let expired = minter.mint(&host, from_unix_secs(ca_end)).expect_err("CA expired");
-        assert!(matches!(expired, TlsError::MintFailed { .. }), "{expired}");
+        for outside in [ca_end, ca_start - 1] {
+            let refused = minter
+                .mint(&host, from_unix_secs(outside))
+                .expect_err("outside the CA's validity");
+            assert!(matches!(refused, TlsError::MintFailed { .. }), "{outside}: {refused}");
+        }
     }
 
     #[test]

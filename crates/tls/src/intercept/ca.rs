@@ -83,8 +83,8 @@ impl InterceptCa {
     ///
     /// - [`TlsError::FileLoadError`] when a file can't be read or parsed.
     /// - [`TlsError::WorldReadableKey`] when every user can read the key.
-    /// - [`TlsError::InterceptCaRefused`] when the certificate isn't a CA, its key usage lacks `keyCertSign`, it has
-    ///   expired, the key doesn't match it, or the key's type or size isn't accepted.
+    /// - [`TlsError::InterceptCaRefused`] when the certificate isn't a CA, its key usage lacks `keyCertSign`, it isn't
+    ///   valid yet or has expired, the key doesn't match it, or the key's type or size isn't accepted.
     pub fn load(cert_path: &str, key_path: &str) -> Result<Self, TlsError> {
         let refused = |reason: String| TlsError::InterceptCaRefused {
             path: cert_path.to_owned(),
@@ -238,13 +238,17 @@ fn inspect_signer(signer: &X509, path: &str, now: i64) -> Result<SignerInfo, Str
         return Err("keyUsage lacks keyCertSign".to_owned());
     }
     let validity = cert.validity();
+    let not_before = validity.not_before.timestamp();
+    if not_before > now {
+        return Err(format!("not valid until {}", validity.not_before));
+    }
     let not_after = validity.not_after.timestamp();
     if not_after <= now {
         return Err(format!("expired at {}", validity.not_after));
     }
     warn_weaknesses(&cert, path, not_after.saturating_sub(now));
     Ok(SignerInfo {
-        not_before: validity.not_before.timestamp(),
+        not_before,
         not_after,
         subject: cert.subject().to_string(),
     })
@@ -369,6 +373,10 @@ mod tests {
             "keyCertSign",
         );
         assert_refused(&gen_intercept_ca(TestCaKey::P256, TestCaFlaw::Expired), "expired");
+        assert_refused(
+            &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NotYetValid),
+            "not valid until",
+        );
     }
 
     #[test]
@@ -381,10 +389,14 @@ mod tests {
 
     #[test]
     fn refuses_weak_and_unsupported_keys() {
-        assert_refused(
-            &gen_intercept_ca(TestCaKey::Rsa(1024), TestCaFlaw::None),
-            "at least 2048",
-        );
+        crate::test_utils::ensure_crypto_provider();
+        // FIPS OpenSSL refuses to generate an RSA key under 2048 bits.
+        if !crate::provider::status().provider_fips {
+            assert_refused(
+                &gen_intercept_ca(TestCaKey::Rsa(1024), TestCaFlaw::None),
+                "at least 2048",
+            );
+        }
         assert_refused(&gen_intercept_ca(TestCaKey::P521, TestCaFlaw::None), "P-256 or P-384");
     }
 
@@ -410,7 +422,7 @@ mod tests {
         let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
         let encrypted = ca
             .key
-            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"secret")
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"a passphrase FIPS PBKDF2 accepts")
             .unwrap();
         write_key(Path::new(&ca.key_path), &encrypted);
         let err = load(&ca).expect_err("encrypted key");

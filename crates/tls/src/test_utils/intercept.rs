@@ -47,6 +47,8 @@ pub enum TestCaFlaw {
     NoKeyCertSign,
     /// Expired yesterday.
     Expired,
+    /// Valid from tomorrow.
+    NotYetValid,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -127,10 +129,10 @@ fn build_ca(key: &PKey<Private>, flaw: TestCaFlaw) -> X509 {
             .as_secs(),
     )
     .unwrap();
-    let (from_days, to_days) = if flaw == TestCaFlaw::Expired {
-        (-2, -1)
-    } else {
-        (-1, 365)
+    let (from_days, to_days) = match flaw {
+        TestCaFlaw::Expired => (-2, -1),
+        TestCaFlaw::NotYetValid => (1, 365),
+        TestCaFlaw::None | TestCaFlaw::NotCa | TestCaFlaw::NoKeyCertSign => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();

@@ -9,9 +9,10 @@ use crate::TlsError;
 
 /// The CONNECT host a leaf is minted for, normalized.
 ///
-/// A DNS name is lowercased, without a trailing dot. An IP literal, IPv6
-/// with or without brackets, keeps its address, so its leaf gets an
-/// `iPAddress` SAN.
+/// A trailing dot is dropped first, so `10.1.2.3.` is the address
+/// 10.1.2.3, never a DNS name that would share its cache entry. An IP
+/// literal, IPv6 with or without brackets, keeps its address, so its leaf
+/// gets an `iPAddress` SAN; a DNS name is lowercased.
 ///
 /// ```
 /// use praxis_tls::intercept::TunnelHost;
@@ -38,17 +39,18 @@ impl TunnelHost {
     /// Returns [`TlsError::MintFailed`] when `host` is neither an IP literal
     /// nor a DNS name.
     pub fn parse(host: &str) -> Result<Self, TlsError> {
-        let bare = host
+        let undotted = host.strip_suffix('.').unwrap_or(host);
+        let bare = undotted
             .strip_prefix('[')
             .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(host);
+            .unwrap_or(undotted);
         if let Ok(ip) = bare.parse::<IpAddr>() {
             return Ok(Self {
                 name: ip.to_string(),
                 ip: Some(ip),
             });
         }
-        let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        let name = undotted.to_ascii_lowercase();
         crate::dns::validate_resolvable_hostname(&name).map_err(|err| TlsError::MintFailed {
             host: host.to_owned(),
             detail: format!("not a DNS name or IP address: {err}"),
@@ -100,6 +102,15 @@ mod tests {
         let bare = TunnelHost::parse("2001:db8::1").expect("bare IPv6");
         assert_eq!(bracketed, bare, "brackets and case don't change the host");
         assert_eq!(bare.as_str(), "2001:db8::1");
+    }
+
+    #[test]
+    fn a_trailing_dot_does_not_turn_an_address_into_a_name() {
+        for (dotted, plain) in [("10.1.2.3.", "10.1.2.3"), ("[::1].", "::1")] {
+            let host = TunnelHost::parse(dotted).expect("valid host");
+            assert!(host.ip().is_some(), "{dotted:?} is an address");
+            assert_eq!(host, TunnelHost::parse(plain).expect("valid host"), "{dotted:?}");
+        }
     }
 
     #[test]
