@@ -35,18 +35,17 @@ impl ManagedWebSocketContext {
         }
     }
 
-    /// Attach the accepted application's outbound capability and close notification.
+    /// Attach the close notification supplied by the session driver.
     #[doc(hidden)]
-    pub fn attach_runtime(
-        &mut self,
-        #[cfg(feature = "chain-binding")] outbound_http: Option<crate::OutboundHttpClient>,
-        closing: tokio::sync::watch::Receiver<()>,
-    ) {
-        #[cfg(feature = "chain-binding")]
-        {
-            self.outbound_http = outbound_http;
-        }
+    pub fn attach_close_receiver(&mut self, closing: tokio::sync::watch::Receiver<()>) {
         self.closing = Some(closing);
+    }
+
+    /// Attach the winning claimant's outbound capability.
+    #[doc(hidden)]
+    #[cfg(feature = "chain-binding")]
+    pub fn attach_outbound_http(&mut self, client: Option<crate::OutboundHttpClient>) {
+        self.outbound_http = client;
     }
 
     /// Borrow the HTTP client for the claimant's configured outbound chain.
@@ -75,20 +74,20 @@ impl ManagedWebSocketContext {
         if request.body.len() > max_request_bytes {
             return Err("managed WebSocket HTTP request exceeds its body limit".into());
         }
-        let client = self
-            .outbound_http()
-            .ok_or("managed WebSocket has no outbound HTTP chain")?;
         tokio::select! {
             biased;
-            () = self.closed() => Err("managed WebSocket session closed".into()),
+            () = self.closed() => Err(SessionClosed.into()),
             () = tokio::time::sleep_until(deadline.into()) => Err("managed WebSocket HTTP deadline elapsed".into()),
-            result = client.send(
+            result = async {
+                let client = self.outbound_http().ok_or("managed WebSocket has no outbound HTTP chain")?;
+                client.send(
                 request,
                 crate::RequestExtensions::default(),
                 Some(crate::SubRequestResponseMode::Streaming),
                 max_response_bytes,
                 deadline,
-            ) => result,
+                ).await
+            } => result,
         }
     }
 
@@ -114,6 +113,18 @@ impl ManagedWebSocketContext {
         self.identity.as_ref()
     }
 }
+
+/// An operation raced with orderly session teardown.
+#[derive(Debug)]
+pub struct SessionClosed;
+
+impl std::fmt::Display for SessionClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebSocket session ended")
+    }
+}
+
+impl std::error::Error for SessionClosed {}
 
 /// Decision from a filter participating in managed WebSocket admission.
 #[must_use]
@@ -191,5 +202,35 @@ mod tests {
             HttpOnly.on_managed_websocket(&context).await,
             ManagedWebSocketDecision::Pass
         ));
+    }
+    #[cfg(feature = "chain-binding")]
+    #[tokio::test]
+    async fn http_callout_rejects_before_dispatch() {
+        use std::time::{Duration, Instant};
+        let mut context = ManagedWebSocketContext::new(Uri::from_static("/"), None);
+        let request = crate::SubRequest {
+            method: http::Method::POST,
+            uri: Uri::from_static("/"),
+            headers: Default::default(),
+            body: Bytes::from_static(b"body"),
+        };
+        let future = Instant::now() + Duration::from_secs(30);
+        for (limit, deadline, expected) in [
+            (3, future, "managed WebSocket HTTP request exceeds its body limit"),
+            (4, future, "managed WebSocket has no outbound HTTP chain"),
+            (
+                4,
+                Instant::now() - Duration::from_secs(1),
+                "managed WebSocket HTTP deadline elapsed",
+            ),
+        ] {
+            let error = context.send_http(&request, limit, 1024, deadline).await.err().unwrap();
+            assert_eq!(error.to_string(), expected);
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(());
+        context.attach_close_receiver(receiver);
+        drop(sender);
+        let error = context.send_http(&request, 4, 1024, future).await.err().unwrap();
+        assert!(error.is::<SessionClosed>());
     }
 }

@@ -11,7 +11,7 @@ use praxis_filter::{
     FilterError, FilterPipeline, Rejection,
     managed_websocket::{
         ManagedWebSocketApplication, ManagedWebSocketContext, ManagedWebSocketDecision, ManagedWebSocketIo,
-        ManagedWebSocketMessage,
+        ManagedWebSocketMessage, SessionClosed,
     },
 };
 use tokio::sync::{mpsc, oneshot};
@@ -105,17 +105,20 @@ pub(super) async fn dispatch(
             },
             ManagedWebSocketDecision::Claim(application) => {
                 #[cfg(feature = "chain-binding")]
-                let client = {
-                    let request = crate::http::pingora::convert::request_header_from_session(session);
-                    let filter_ctx = ctx.build_filter_context(pipeline, &request, None);
-                    praxis_filter::OutboundHttpClient::for_managed_websocket(pipeline, index, &filter_ctx)
-                };
+                context.attach_outbound_http(praxis_filter::OutboundHttpClient::for_managed_websocket(
+                    pipeline,
+                    index,
+                    praxis_filter::SubrequestRuntime::new(
+                        ctx.client_addr,
+                        ctx.downstream_tls,
+                        ctx.peer_identity.clone(),
+                        ctx.request_start,
+                    )
+                    .with_socket_addresses(ctx.client_socket_addr, ctx.local_socket_addr),
+                    context.identity().cloned(),
+                ));
                 let (closing, closed) = tokio::sync::watch::channel(());
-                context.attach_runtime(
-                    #[cfg(feature = "chain-binding")]
-                    client,
-                    closed,
-                );
+                context.attach_close_receiver(closed);
                 return Box::pin(run_claim(
                     pipeline,
                     session,
@@ -301,18 +304,6 @@ async fn relay(
         }
     }
 }
-
-/// A send raced with orderly session teardown.
-#[derive(Debug)]
-struct SessionClosed;
-
-impl std::fmt::Display for SessionClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WebSocket session ended")
-    }
-}
-
-impl std::error::Error for SessionClosed {}
 
 /// Recognize closure even when the application wraps the send error.
 fn is_session_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {

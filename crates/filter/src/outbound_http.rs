@@ -99,13 +99,18 @@ impl OutboundHttpClient {
     /// Build a session client for the accepted top-level claimant.
     #[cfg(feature = "managed-websocket")]
     #[doc(hidden)]
-    pub fn for_managed_websocket(pipeline: &FilterPipeline, index: usize, ctx: &HttpFilterContext<'_>) -> Option<Self> {
+    pub fn for_managed_websocket(
+        pipeline: &FilterPipeline,
+        index: usize,
+        runtime: SubrequestRuntime,
+        identity: Option<crate::AuthenticatedIdentity>,
+    ) -> Option<Self> {
         Some(Self {
             binding: pipeline.filters.get(index)?.outbound_http.clone()?,
             client: pipeline.subrequest_client()?.clone(),
-            runtime: SubrequestRuntime::from_context(ctx),
-            depth: ctx.extensions.outbound.depth,
-            session_identity: Some(ctx.extensions.get().cloned()),
+            runtime,
+            depth: 0,
+            session_identity: Some(identity),
         })
     }
 

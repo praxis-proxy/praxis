@@ -125,15 +125,71 @@ mod managed {
         assert_eq!(requests.load(Ordering::SeqCst), initial_requests + 2);
     }
     #[cfg(feature = "chain-binding")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn required_response_body_policy_rejects_managed_upgrade() {
+        use std::sync::Arc;
+
+        use praxis_filter::{BodyAccess, BodyRequirement, FilterFactory};
+
+        struct RequiredBody;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for RequiredBody {
+            fn name(&self) -> &'static str {
+                "required_body"
+            }
+
+            fn response_body_access(&self) -> BodyAccess {
+                BodyAccess::ReadOnly(BodyRequirement::Required)
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+        }
+
+        let (backend, _) = start_request_counting_backend("origin");
+        let mut config = super::super::load_example_config(
+            "protocols/websocket.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3000", backend.port())]),
+        );
+        let filters = &mut config.filter_chains[0].filters;
+        filters.insert(0, serde_yaml::from_str("filter: managed_echo").unwrap());
+        filters.insert(
+            0,
+            serde_yaml::from_str("filter: required_body\nresponse_conditions:\n  - when:\n      status: [101]")
+                .unwrap(),
+        );
+        let mut registry = registry_with("managed_echo", || Box::new(Echo));
+        registry
+            .register(
+                "required_body",
+                FilterFactory::Http(Arc::new(|_| Ok(Box::new(RequiredBody)))),
+            )
+            .unwrap();
+        let proxy = start_proxy_with_registry(&config, &registry);
+
+        let error = connect_async(format!("ws://{}/echo", proxy.addr())).await.unwrap_err();
+        match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => assert_eq!(response.status(), 403),
+            other => panic!("expected rejection before upgrade, got {other}"),
+        }
+    }
+
+    #[cfg(feature = "chain-binding")]
     mod callout {
-        use std::time::{Duration, Instant};
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
 
         use praxis_filter::{CalloutOutcome, CalloutResponse, OutboundHttpRequirements, SubRequest};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         use super::*;
 
-        struct Bridge;
+        struct Bridge(Arc<tokio::sync::Notify>);
 
         #[async_trait::async_trait]
         impl HttpFilter for Bridge {
@@ -161,7 +217,7 @@ mod managed {
             }
 
             async fn on_managed_websocket(&self, _: &ManagedWebSocketContext) -> ManagedWebSocketDecision {
-                ManagedWebSocketDecision::Claim(Box::new(Self))
+                ManagedWebSocketDecision::Claim(Box::new(Self(Arc::clone(&self.0))))
             }
         }
 
@@ -184,7 +240,7 @@ mod managed {
                 };
                 let deadline = Instant::now() + Duration::from_secs(30);
                 let operation = async {
-                    let result = context.send_http(&request, 1024, 1024, deadline).await?;
+                    let result = context.send_http(&request, 5, 1024, deadline).await?;
                     let CalloutOutcome::Response(CalloutResponse::Streaming { mut body, .. }) = result.outcome else {
                         return Err("expected streaming response".into());
                     };
@@ -199,7 +255,7 @@ mod managed {
                     Ok(())
                 };
                 tokio::select! {
-                    () = context.closed() => Ok(()),
+                    () = context.closed() => { self.0.notify_one(); Ok(()) },
                     result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap().inspect_err(|error| eprintln!("{error}")),
                 }
             }
@@ -208,8 +264,9 @@ mod managed {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn managed_callout_streams_and_cancels() {
             tokio::time::timeout(Duration::from_secs(10), async {
-                let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let backend_port = backend.local_addr().unwrap().port();
+                let (backend, backend_port) = praxis_test_utils::bind_unique_port();
+                backend.set_nonblocking(true).unwrap();
+                let backend = tokio::net::TcpListener::from_std(backend).unwrap();
                 let upstream = tokio::spawn(async move {
                     let (mut stream, headers) = loop {
                         let (stream, _) = backend.accept().await.unwrap();
@@ -250,7 +307,12 @@ mod managed {
                 entry["outbound_chain"] = serde_yaml::from_str("name: bridge_backend").unwrap();
                 entry["outbound_chain"]["filters"] = serde_yaml::to_value(outbound).unwrap();
                 config.filter_chains[0].filters.insert(0, serde_yaml::from_value(entry).unwrap());
-                let registry = registry_with("managed_bridge", || Box::new(Bridge));
+                let closed = Arc::new(tokio::sync::Notify::new());
+                let observed = Arc::clone(&closed);
+                let mut registry = praxis_filter::FilterRegistry::with_builtins();
+                registry.register("managed_bridge", praxis_filter::FilterFactory::Http(Arc::new(move |_| {
+                    Ok(Box::new(Bridge(Arc::clone(&observed))))
+                }))).unwrap();
                 let proxy = praxis_test_utils::start_full_proxy_with_registry(&config, &registry);
                 let (mut socket, _) = loop {
                     match connect_async(format!("ws://{}/bridge", proxy.addr())).await {
@@ -266,6 +328,7 @@ mod managed {
                 socket.send(Message::text("hello")).await.unwrap();
                 assert_eq!(socket.next().await.unwrap().unwrap(), Message::text("data: first\n\n"));
                 socket.close(None).await.unwrap();
+                closed.notified().await;
                 upstream.await.unwrap();
             }).await.unwrap();
         }
