@@ -8,7 +8,8 @@ launch that are easy to miss, not every option in the configuration.
 
 - [ ] Deploy a supported release tag, not a development build. The
   [release process](../developing/release.md#versioning) explains the
-  versioning scheme.
+  versioning scheme. [SECURITY.md](../../SECURITY.md#supported-versions) lists
+  `0.x` as unsupported, so a `0.x` tag carries no supported-version guarantee.
 - [ ] Record the binary and container image version with `praxis --version`,
   and keep the two in step.
   [Diagnostics](diagnostics.md#version-and-configuration)
@@ -28,6 +29,11 @@ launch that are easy to miss, not every option in the configuration.
   `praxis --dump --config "$candidate"`.
   [Dumping config](configuration.md#dumping-effective-configuration)
 - [ ] Rehearse a reload on a running instance. [Rehearse a reload](reload.md)
+- [ ] If the build omits the `config-reload` feature, rehearse a rolling
+  restart with the validated config instead of a reload: replace instances one
+  at a time and wait for `/ready` before continuing.
+  [Build features](build-features.md#feature-summary),
+  [Rehearse a reload](reload.md)
 - [ ] Know which settings need a restart and which changes a reload rejects.
   [Dynamic configuration reload](configuration.md#dynamic-configuration-reload)
 
@@ -74,8 +80,10 @@ launch that are easy to miss, not every option in the configuration.
   fails before shutdown.
   [Admin health endpoints](health-checking.md#admin-health-endpoints),
   [/ready](health-checking.md#ready-readiness)
-- [ ] Set `shutdown_timeout_secs` to fit the orchestrator's grace period, and
-  set `terminationGracePeriodSeconds` to cover it.
+- [ ] Set `shutdown_timeout_secs` to fit the orchestrator's grace period, then
+  size `terminationGracePeriodSeconds` as that budget (which already includes
+  `shutdown_drain_delay_secs`) plus any `preStop` hook plus a cleanup margin
+  for log and span flushing.
   [Graceful shutdown](configuration.md#graceful-shutdown)
 - [ ] Drain traffic before SIGTERM when requests or streams need longer than
   the post-SIGTERM window. After `shutdown_drain_delay_secs` ends, in-flight
