@@ -364,7 +364,6 @@ pub(crate) mod test_utils {
     }
 }
 
-#[cfg(feature = "chain-binding")]
 pub use filtered_subrequest::TransportFailure as CalloutTransportFailure;
 #[cfg(feature = "chain-binding")]
 pub use outbound_http::{OutboundHttpClient, OutboundHttpOutcome, OutboundHttpRequirements};

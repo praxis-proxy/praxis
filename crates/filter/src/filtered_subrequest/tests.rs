@@ -4892,11 +4892,7 @@ async fn outer_deadline_settles_nested_circuit() {
             Instant::now() + Duration::from_millis(150),
             extensions,
         );
-        let super::OpenedSubrequest {
-            continuation,
-            kind,
-            dial_attempts: _,
-        } = match executor.execute(input).await {
+        let super::OpenedSubrequest { continuation, kind, .. } = match executor.execute(input).await {
             Ok(opened) => opened,
             Err(error) => panic!("nested circuit timeout failed: {}", error.into_parts().0),
         };
@@ -5458,11 +5454,7 @@ async fn outer_deadline_response_lifecycle_is_once() {
                     },
                 extensions,
             );
-            let super::OpenedSubrequest {
-                continuation,
-                kind,
-                dial_attempts: _,
-            } = match executor.execute(input).await {
+            let super::OpenedSubrequest { continuation, kind, .. } = match executor.execute(input).await {
                 Ok(opened) => opened,
                 Err(error) => panic!("nested timeout lifecycle failed: {}", error.into_parts().0),
             };
@@ -6467,11 +6459,7 @@ impl crate::HttpFilter for BranchCalloutFilter {
             std::mem::take(&mut ctx.extensions),
         );
         match Box::pin(self.executor.execute(input)).await {
-            Ok(super::OpenedSubrequest {
-                continuation,
-                kind,
-                dial_attempts: _,
-            }) => {
+            Ok(super::OpenedSubrequest { continuation, kind, .. }) => {
                 if let super::OpenedResponse::Complete(outcome) = kind {
                     self.responses.lock().unwrap().push(outcome.response.headers);
                 }
@@ -6652,11 +6640,7 @@ async fn run_keeping_extensions(
 ) {
     let input = super::FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
     match Box::pin(executor.execute(input)).await {
-        Ok(super::OpenedSubrequest {
-            continuation,
-            kind,
-            dial_attempts: _,
-        }) => {
+        Ok(super::OpenedSubrequest { continuation, kind, .. }) => {
             let super::OpenedResponse::Complete(outcome) = kind else {
                 panic!("the chain is buffered")
             };

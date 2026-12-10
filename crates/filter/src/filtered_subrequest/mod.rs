@@ -111,10 +111,6 @@ use praxis_core::{
 use tracing::{Instrument as _, warn};
 
 #[cfg(feature = "chain-binding")]
-pub use self::types::TransportFailure;
-#[cfg(not(feature = "chain-binding"))]
-pub(crate) use self::types::TransportFailure;
-#[cfg(feature = "chain-binding")]
 pub use self::types::{DialedEndpoint, StagedCluster};
 use self::{
     attempt::AttemptResult,
@@ -142,7 +138,7 @@ pub use self::{
     streaming::{CalloutResponseTooLarge, StreamBodySuppressed},
     types::{
         CalloutOutcome, CalloutResponse, ClassifiedCallout, StagedResponseMode, StagedUpstream, StagedUpstreamFallback,
-        SubrequestRuntime,
+        SubrequestRuntime, TransportFailure,
     },
 };
 #[cfg(feature = "chain-binding")]
@@ -396,6 +392,7 @@ impl FilteredSubrequestError {
             error,
             extensions,
             too_large: None,
+            dial_attempts: 0,
         }
     }
 
@@ -423,6 +420,13 @@ impl FilteredSubrequestError {
     #[must_use]
     fn with_too_large(mut self, info: ResponseTooLargeInfo) -> Self {
         self.too_large = Some(info);
+        self
+    }
+
+    /// Record how many transport dials ran before this error.
+    #[must_use]
+    fn with_dial_attempts(mut self, dial_attempts: u32) -> Self {
+        self.dial_attempts = dial_attempts;
         self
     }
 
@@ -814,9 +818,14 @@ impl FilteredSubrequestExecutor {
     /// failure cause and dial-attempt count from Core.
     ///
     /// `dial_attempts` is zero when outbound filters reject before any dial.
-    /// Each address-fallback dial increments the count once. Callers that
-    /// publish attempt metrics should use this count instead of wrapping the
-    /// whole executor future.
+    /// Each address-fallback transport dial increments the count once; peer
+    /// prep failures do not. Callers that publish attempt metrics should use
+    /// this count instead of wrapping the whole executor future.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] under the same conditions as
+    /// [`run_classified`](Self::run_classified).
     #[expect(clippy::large_futures, reason = "delegates to the full step future")]
     #[expect(
         clippy::large_stack_frames,
@@ -830,12 +839,7 @@ impl FilteredSubrequestExecutor {
         deadline: Instant,
     ) -> Result<ClassifiedCallout, FilterError> {
         let input = FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
-        let opened = self.execute(input).await;
-        let dial_attempts = match &opened {
-            Ok(opened) => opened.dial_attempts,
-            Err(_) => 0,
-        };
-        let (outcome, transport_failure) = self.classify_callout(opened)?;
+        let (outcome, transport_failure, dial_attempts) = self.classify_callout(self.execute(input).await)?;
         Ok(ClassifiedCallout {
             outcome,
             transport_failure,
@@ -852,51 +856,62 @@ impl FilteredSubrequestExecutor {
         Box::pin(self.execute(input))
     }
 
-    /// Retain the transport cause alongside the response seen by the caller.
+    /// Retain the transport cause and dial count alongside the response.
     pub(crate) fn classify_callout(
         &self,
         opened: Result<OpenedSubrequest, FilteredSubrequestError>,
-    ) -> Result<(CalloutOutcome, Option<TransportFailure>), FilterError> {
+    ) -> Result<(CalloutOutcome, Option<TransportFailure>, u32), FilterError> {
         match opened {
-            Ok(opened) => {
-                // A transport-level overflow rides in the completed outcome's
-                // transport classification; surface it as the typed outcome
-                // rather than the synthesized gateway response `run` returns.
-                let (OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. }) = &opened.kind;
-                let failure = outcome.transport_error;
-                if let Some(TransportFailure::ResponseTooLarge { actual, limit }) = failure {
-                    return Ok((
-                        CalloutOutcome::ResponseTooLarge {
-                            actual: Some(actual),
-                            limit,
-                        },
-                        failure,
-                    ));
-                }
-                Ok((CalloutOutcome::Response(self.callout_response_from(opened)), failure))
-            },
+            Ok(opened) => Ok(self.classify_opened_callout(opened)),
             // An executor-side body-limit breach carries the typed detail on the
             // error; every other error stays a plain `FilterError`.
-            Err(error) => match error.too_large() {
-                Some(info) => Ok((
-                    CalloutOutcome::ResponseTooLarge {
-                        actual: info.actual,
-                        limit: info.limit,
-                    },
-                    None,
-                )),
-                None => Err(error.into_parts().0),
+            Err(error) => {
+                let dial_attempts = error.dial_attempts;
+                match error.too_large() {
+                    Some(info) => Ok((
+                        CalloutOutcome::ResponseTooLarge {
+                            actual: info.actual,
+                            limit: info.limit,
+                        },
+                        None,
+                        dial_attempts,
+                    )),
+                    None => Err(error.into_parts().0),
+                }
             },
         }
+    }
+
+    /// Classify a successfully opened callout, including dial count.
+    fn classify_opened_callout(&self, opened: OpenedSubrequest) -> (CalloutOutcome, Option<TransportFailure>, u32) {
+        let dial_attempts = opened.dial_attempts;
+        // A transport-level overflow rides in the completed outcome's transport
+        // classification; surface it as the typed outcome rather than the
+        // synthesized gateway response `run` returns.
+        let (OpenedResponse::Complete(outcome) | OpenedResponse::Streaming { outcome, .. }) = &opened.kind;
+        let failure = outcome.transport_error;
+        if let Some(TransportFailure::ResponseTooLarge { actual, limit }) = failure {
+            return (
+                CalloutOutcome::ResponseTooLarge {
+                    actual: Some(actual),
+                    limit,
+                },
+                failure,
+                dial_attempts,
+            );
+        }
+        (
+            CalloutOutcome::Response(self.callout_response_from(opened)),
+            failure,
+            dial_attempts,
+        )
     }
 
     /// Map an opened sub-request onto the buffered/streaming callout response,
     /// shared by [`run`](Self::run) and [`run_classified`](Self::run_classified).
     fn callout_response_from(&self, opened: OpenedSubrequest) -> CalloutResponse {
         let OpenedSubrequest {
-            mut continuation,
-            kind,
-            dial_attempts: _,
+            mut continuation, kind, ..
         } = opened;
         if let Some(completion) = continuation.completion.as_mut() {
             completion.status = match &kind {
@@ -1431,7 +1446,6 @@ impl FilteredSubrequestExecutor {
                             response = Err(SubRequestError::DeadlineExceeded);
                             break;
                         }
-                        dial_attempts.fetch_add(1, Ordering::Relaxed);
                         let progress = RequestProgress::default();
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
@@ -1443,6 +1457,9 @@ impl FilteredSubrequestExecutor {
                         }
                         response = match peer {
                             Ok(peer) => {
+                                // Count only when a transport dial can start; peer
+                                // prep failures never reach the wire.
+                                dial_attempts.fetch_add(1, Ordering::Relaxed);
                                 request_client
                                     .send_streaming_with_progress(peer, &request, attempt_budget, limits.clone(), Some(&framework_headers), Some(&progress))
                                     .await
@@ -1472,7 +1489,6 @@ impl FilteredSubrequestExecutor {
                             attempt = None;
                             break;
                         }
-                        dial_attempts.fetch_add(1, Ordering::Relaxed);
                         let progress = RequestProgress::default();
                         forwarding = Some((Arc::clone(address), progress.clone()));
                         if let Some(selected) = filter_ctx.upstream.as_mut() {
@@ -1484,6 +1500,9 @@ impl FilteredSubrequestExecutor {
                         }
                         let outcome = match peer {
                             Ok(peer) => {
+                                // Count only when a transport dial can start; peer
+                                // prep failures never reach the wire.
+                                dial_attempts.fetch_add(1, Ordering::Relaxed);
                                 match request_client
                                     .execute_with_progress(peer, &request, self.max_response_bytes.min(pipeline.response_buffer_limit()), attempt_budget, Some(&framework_headers), &progress)
                                     .await
@@ -1844,7 +1863,8 @@ impl FilteredSubrequestExecutor {
                 .with_too_large(ResponseTooLargeInfo {
                     actual: Some(completion_body.as_ref().map_or(0, Bytes::len)),
                     limit,
-                });
+                })
+                .with_dial_attempts(dial_attempts.load(Ordering::Relaxed));
                 return Err(error);
             }
             #[cfg(feature = "bandwidth")]
@@ -1883,7 +1903,8 @@ impl FilteredSubrequestExecutor {
                     .with_too_large(ResponseTooLargeInfo {
                         actual: Some(response.body.len()),
                         limit,
-                    }));
+                    })
+                    .with_dial_attempts(dial_attempts.load(Ordering::Relaxed)));
                 }
                 #[cfg(feature = "bandwidth")]
                 {
@@ -1934,7 +1955,8 @@ impl FilteredSubrequestExecutor {
                     .with_too_large(ResponseTooLargeInfo {
                         actual: Some(actual),
                         limit,
-                    });
+                    })
+                    .with_dial_attempts(dial_attempts.load(Ordering::Relaxed));
                 return Err(error);
             },
         };

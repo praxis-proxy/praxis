@@ -151,12 +151,8 @@ impl OutboundHttpClient {
             deadline,
             extensions,
         );
-        let opened = executor.execute_boxed(input).await;
-        let dial_attempts = match &opened {
-            Ok(opened) => opened.dial_attempts,
-            Err(_) => 0,
-        };
-        let (outcome, transport_failure) = executor.classify_callout(opened)?;
+        let (outcome, transport_failure, dial_attempts) =
+            executor.classify_callout(executor.execute_boxed(input).await)?;
         Ok(OutboundHttpOutcome {
             outcome,
             transport_failure,
