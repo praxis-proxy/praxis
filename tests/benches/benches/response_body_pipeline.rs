@@ -19,51 +19,38 @@
     clippy::too_many_lines,
     reason = "the shared context fixture enumerates all filter context fields"
 )]
-#[expect(dead_code, reason = "the response-body pipeline is synchronous and needs no runtime")]
 mod common;
 mod response_body_workload;
 
 use std::hint::black_box;
 
-use common::{make_ctx, make_request};
+use common::make_request;
 use criterion::{
     BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main, measurement::WallTime,
 };
 use praxis_filter::{FilterPipeline, HttpFilterContext};
 use response_body_workload::{
-    CHUNK_COUNTS, NO_CONDITIONS, READ_ONLY, SHAPES, STATUS_CONDITION, build_pipeline, ok_response, run_eos_only,
-    run_stream,
+    CHUNK_COUNTS, NO_CONDITIONS, READ_ONLY, SHAPES, STATUS_CONDITION, build_pipeline, ok_response, response_ctx,
+    run_eos_only, run_stream,
 };
 
-criterion_group!(
-    benches,
-    bench_stream,
-    bench_response_conditions,
-    bench_eos_only,
-    bench_needs_response_body_gate
-);
+criterion_group!(benches, bench_stream, bench_eos_only, bench_needs_response_body_gate);
 criterion_main!(benches);
 
-/// Stream chunks through each pipeline shape.
+/// Stream chunks through each pipeline shape and through one probe gated by
+/// a matching response condition, all in one group so the summary covers every case.
 fn bench_stream(c: &mut Criterion) {
     let request = make_request("/");
+    let mut response = ok_response();
     let mut group = c.benchmark_group("response_body_stream");
     for (label, probes) in SHAPES {
         let pipeline = build_pipeline(probes, NO_CONDITIONS);
-        let mut ctx = make_ctx(&request);
+        let mut ctx = response_ctx(&pipeline, &request);
         bench_chunk_counts(&mut group, label, &pipeline, &mut ctx);
     }
-    group.finish();
-}
-
-/// Stream chunks through one probe gated by a matching response condition.
-fn bench_response_conditions(c: &mut Criterion) {
-    let request = make_request("/");
-    let mut response = ok_response();
     let pipeline = build_pipeline(&[READ_ONLY], STATUS_CONDITION);
-    let mut ctx = make_ctx(&request);
+    let mut ctx = response_ctx(&pipeline, &request);
     ctx.response_header = Some(&mut response);
-    let mut group = c.benchmark_group("response_body_stream");
     bench_chunk_counts(&mut group, "read_only_1_status_condition", &pipeline, &mut ctx);
     group.finish();
 }
@@ -74,7 +61,7 @@ fn bench_eos_only(c: &mut Criterion) {
     let mut group = c.benchmark_group("response_body_eos_only");
     for (label, probes) in SHAPES {
         let pipeline = build_pipeline(probes, NO_CONDITIONS);
-        let mut ctx = make_ctx(&request);
+        let mut ctx = response_ctx(&pipeline, &request);
         group.bench_function(label, |b| b.iter(|| run_eos_only(&pipeline, &mut ctx)));
     }
     group.finish();

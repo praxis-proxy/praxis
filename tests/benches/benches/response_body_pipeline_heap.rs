@@ -19,14 +19,13 @@
     clippy::too_many_lines,
     reason = "the shared context fixture enumerates all filter context fields"
 )]
-#[expect(dead_code, reason = "the response-body pipeline is synchronous and needs no runtime")]
 mod common;
 mod response_body_workload;
 
-use common::{make_ctx, make_request};
+use common::make_request;
 use response_body_workload::{
-    CHUNK_COUNTS, NO_CONDITIONS, READ_ONLY, SHAPES, STATUS_CONDITION, build_pipeline, ok_response, run_eos_only,
-    run_stream,
+    CHUNK_COUNTS, NO_CONDITIONS, READ_ONLY, SHAPES, STATUS_CONDITION, build_pipeline, ok_response, response_ctx,
+    run_eos_only, run_stream,
 };
 
 /// Counts every allocation so the profiler can report heap totals.
@@ -41,7 +40,7 @@ fn main() {
     let request = make_request("/");
     for (label, probes) in SHAPES {
         let pipeline = build_pipeline(probes, NO_CONDITIONS);
-        let mut ctx = make_ctx(&request);
+        let mut ctx = response_ctx(&pipeline, &request);
         for chunks in CHUNK_COUNTS {
             profile(label, &chunks.to_string(), || run_stream(&pipeline, &mut ctx, chunks));
         }
@@ -49,7 +48,7 @@ fn main() {
     }
     let mut response = ok_response();
     let pipeline = build_pipeline(&[READ_ONLY], STATUS_CONDITION);
-    let mut ctx = make_ctx(&request);
+    let mut ctx = response_ctx(&pipeline, &request);
     ctx.response_header = Some(&mut response);
     for chunks in CHUNK_COUNTS {
         profile("read_only_1_status_condition", &chunks.to_string(), || {

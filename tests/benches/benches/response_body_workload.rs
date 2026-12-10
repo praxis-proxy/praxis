@@ -13,8 +13,10 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use praxis_filter::{
     BodyAccess, BodyRequirement, FailureMode, FilterAction, FilterEntry, FilterError, FilterFactory, FilterPipeline,
-    FilterRegistry, HttpFilter, HttpFilterContext, HttpFilterFactory, Response,
+    FilterRegistry, HttpFilter, HttpFilterContext, HttpFilterFactory, Request, Response,
 };
+
+use crate::common::{bench_runtime, make_ctx};
 
 /// Registered name of the read-only probe.
 pub(crate) const READ_ONLY: &str = "bench_read_only_probe";
@@ -113,6 +115,23 @@ pub(crate) fn ok_response() -> Response {
         headers: HeaderMap::new(),
         status: StatusCode::OK,
     }
+}
+
+/// A context for `request` after the request phase has run through `pipeline`.
+///
+/// Response-body dispatch checks each filter's request-phase flag on proxied
+/// responses, so the baseline must include that check.
+pub(crate) fn response_ctx<'req>(pipeline: &FilterPipeline, request: &'req Request) -> HttpFilterContext<'req> {
+    let mut ctx = make_ctx(request);
+    let action = bench_runtime()
+        .block_on(pipeline.execute_http_request(&mut ctx))
+        .expect("probes never fail");
+    assert!(matches!(action, FilterAction::Continue), "probes always continue");
+    assert!(
+        ctx.executed_filter_indices.iter().all(|ran| *ran),
+        "every probe runs in the request phase"
+    );
+    ctx
 }
 
 /// Send `chunks` body chunks through the pipeline, ending the stream on the last.
