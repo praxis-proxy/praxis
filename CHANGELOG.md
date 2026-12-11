@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Callers can bind a deferred header credential to the resolved cluster
+  staged for a filtered subrequest. The executor delivers it after outbound
+  filters finish, including on retries within that cluster.
+
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
   (`outcome`, optional `transport_failure`, `dial_attempts`) and the same

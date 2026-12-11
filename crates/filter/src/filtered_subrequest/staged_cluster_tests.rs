@@ -14,7 +14,7 @@ use praxis_core::{config::Cluster, subrequest::SubRequestClient};
 
 use super::{
     StagedCluster, StagedUpstream,
-    tests::{callout_registry, drain, register_completion_observer, spawn_raw_backend},
+    tests::{callout_registry, drain, register_completion_observer, spawn_capturing_backend, spawn_raw_backend},
 };
 use crate::{
     CalloutResponse, ClusterRef, FilterAction, FilterError, FilterFactory, FilterPipeline, FilterRegistry,
@@ -284,6 +284,30 @@ pub(super) fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
 // -----------------------------------------------------------------------------
 // Staging
 // -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn staged_cluster_private_hostname_policy_reaches_peer_resolution() {
+    use praxis_core::connectivity::peer::{resolve_upstream_checked, seed_dns};
+
+    let host = "staged-cluster-private.invalid";
+    let private = "10.0.0.1:8080".parse::<SocketAddr>().unwrap();
+    seed_dns(host, &[private.ip()]);
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+
+    for trusted in [false, true] {
+        let mut config: Cluster = serde_yaml::from_str(&format!("name: private\nendpoints: ['{host}:8080']")).unwrap();
+        if trusted {
+            config.trusted_private_endpoints = vec![host.to_owned()];
+        }
+        let cluster = ClusterRef::resolve(&config).unwrap();
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        ctx.extensions = staged(&cluster);
+        let (upstream, _pinned) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
+
+        let result = resolve_upstream_checked(&upstream, false).await;
+        assert_eq!(result.ok(), trusted.then_some(private));
+    }
+}
 
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
@@ -845,6 +869,80 @@ async fn cluster_callout_stops_at_step_deadline() {
         "the callout ends with a retry, the failed attempt, or the deadline: {}",
         response.status
     );
+}
+
+#[tokio::test]
+async fn cluster_credential_rejects_missing_or_different_staged_cluster_before_dial() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let other = ClusterRef::resolve(&declared).unwrap();
+    let seen = Arc::default();
+    let outbound = pipeline(
+        "- filter: test_cluster_retarget\n",
+        &registry(&seen, address),
+        &[declared],
+    );
+    let executor = executor(Duration::from_secs(5));
+
+    for mut extensions in [RequestExtensions::default(), staged(&other)] {
+        let mut pending = crate::PendingCredentials::new();
+        pending.push(
+            crate::DeferredCredential::for_cluster(&target, http::header::AUTHORIZATION, "Bearer cluster-secret")
+                .unwrap(),
+        );
+        extensions.insert(pending);
+
+        let error = run_buffered(&executor, &outbound, &get(), extensions)
+            .await
+            .expect_err("the credential requires the exact staged cluster");
+        assert!(
+            error
+                .to_string()
+                .contains("credential requires staged cluster 'weather-mcp'")
+        );
+        assert_eq!(hits(&requests), 0);
+    }
+
+    let response = run_buffered(&executor, &outbound, &get(), RequestExtensions::default())
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(response.status, 200);
+    assert_eq!(hits(&requests), 1);
+}
+
+#[tokio::test]
+async fn cluster_credential_is_injected_on_each_endpoint_retry() {
+    let first_request = Arc::default();
+    let retry_request = Arc::default();
+    let (failing, failing_backend) = spawn_capturing_backend(UNAVAILABLE, Arc::clone(&first_request)).await;
+    let (live, live_backend) = spawn_capturing_backend(OK, Arc::clone(&retry_request)).await;
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let mut extensions = staged(&target);
+    let mut pending = crate::PendingCredentials::new();
+    pending.push(
+        crate::DeferredCredential::for_cluster(&target, http::header::AUTHORIZATION, "Bearer cluster-secret").unwrap(),
+    );
+    extensions.insert(pending);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), extensions)
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 200);
+    for captured in [first_request, retry_request] {
+        let request = captured.lock().unwrap();
+        assert!(
+            String::from_utf8_lossy(&request)
+                .to_ascii_lowercase()
+                .contains("authorization: bearer cluster-secret\r\n")
+        );
+    }
 }
 
 #[tokio::test]

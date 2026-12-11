@@ -326,7 +326,7 @@ fn alternate(
         .ok()
         .filter(|(candidate, _)| !target.attempted.contains(&candidate.address))?;
     if let Some((pending, first)) = target.credentials
-        && matched_credentials(pending, &candidate) != *first
+        && matched_credentials(pending, &candidate, &pinned.cluster) != *first
     {
         tracing::debug!(
             cluster = %pinned.cluster.name(),
@@ -370,13 +370,14 @@ fn admit_retry(cluster: &ClusterRef) -> Option<RetryReservation> {
 
 /// The credentials `pending` would inject for a request to `upstream`.
 #[cfg(feature = "chain-binding")]
-fn matched_credentials(pending: &PendingCredentials, upstream: &Upstream) -> InjectedSet {
+fn matched_credentials(pending: &PendingCredentials, upstream: &Upstream, cluster: &ClusterRef) -> InjectedSet {
     let (logical, transport) = destination(upstream);
     let destination = ResolvedDestination {
         authority: &logical,
         transport: &transport,
+        staged_cluster: Some(cluster),
     };
-    pending.inject_matching(&destination, &mut http::HeaderMap::new())
+    pending.matching_set(&destination)
 }
 
 /// The logical authority (the `authority` override, else the transport
