@@ -597,7 +597,7 @@ impl crate::HttpFilter for OutputLimitObserver {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -3206,7 +3206,7 @@ impl crate::HttpFilter for SessionStoreRecorderFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -3764,7 +3764,7 @@ impl crate::HttpFilter for ResponseBufferFilter {
         crate::BodyMode::StreamBuffer { max_bytes: Some(1024) }
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -3820,7 +3820,7 @@ impl crate::HttpFilter for TerminalEventFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -3856,7 +3856,7 @@ impl crate::HttpFilter for BoundedCompletionFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -3894,7 +3894,7 @@ impl crate::HttpFilter for SuppressionProbeFilter {
         crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -3927,7 +3927,7 @@ impl crate::HttpFilter for RejectOnCompletionFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -4932,7 +4932,7 @@ impl crate::HttpFilter for BodyExpandingFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -5537,7 +5537,7 @@ impl crate::HttpFilter for DeadlineLifecycleFilter {
         Ok(crate::FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -7575,4 +7575,59 @@ fn response_continuation_restores_retained_state_when_a_hook_unwinds() {
         );
         assert_eq!(context.response_body_bytes, 42);
     });
+}
+
+#[test]
+fn response_continuation_restores_retained_state_when_a_hook_is_cancelled() {
+    use std::{
+        future::Future as _,
+        sync::Arc,
+        task::{Context, Waker},
+        time::Instant,
+    };
+
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    #[cfg(feature = "chain-binding")]
+    {
+        context.extensions.outbound.depth = 3;
+    }
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        pipeline,
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::OK,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    {
+        let mut hook = std::pin::pin!(async {
+            let mut loan = continuation.lend_response_context();
+            loan.context.extensions.insert(7_u32);
+            loan.context.response_body_bytes = 42;
+            #[cfg(feature = "chain-binding")]
+            {
+                loan.context.extensions.outbound.depth = 9;
+            }
+            std::future::pending::<()>().await;
+            drop(loan);
+        });
+        assert!(
+            hook.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(),
+            "the hook suspends while it holds the loan"
+        );
+    }
+
+    assert_eq!(continuation.extensions.get::<u32>(), Some(&7));
+    assert_eq!(continuation.response_body_bytes, 42);
+    #[cfg(feature = "chain-binding")]
+    assert_eq!(
+        continuation.extensions.outbound.depth, 3,
+        "the caller's outbound scope returns when the suspended hook is dropped"
+    );
 }

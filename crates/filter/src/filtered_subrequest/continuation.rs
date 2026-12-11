@@ -167,6 +167,7 @@ impl FilteredSubrequestContinuation {
     ///
     /// Keep the response snapshot separate from the context so callbacks can
     /// use response evidence without exposing headers to completion observers.
+    #[cfg(test)]
     pub(super) fn with_response_context<T>(
         &mut self,
         run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
@@ -174,16 +175,33 @@ impl FilteredSubrequestContinuation {
         self.with_retained_context(None, run)
     }
 
-    /// Rebuild the context with optional resources retained for completion.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the response context borrows snapshots and moves the retained state in and out"
-    )]
+    /// Lend the retained child context, with the pipeline and response
+    /// snapshot beside it, until the loan drops.
+    ///
+    /// The loan may be held across an `.await`: dropping it on return,
+    /// unwind, or cancellation returns every field to the continuation.
+    pub(super) fn lend_response_context(&mut self) -> RetainedLoan<'_> {
+        self.lend_retained_context(None)
+    }
+
+    /// Run `run` with the retained context and optional completion resources.
     fn with_retained_context<T>(
         &mut self,
         completion: Option<&CompletionContext>,
         run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
     ) -> T {
+        let mut loan = self.lend_retained_context(completion);
+        run(loan.pipeline, &mut loan.context, loan.response)
+    }
+
+    /// Rebuild the context with optional resources retained for completion.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the response context borrows snapshots and moves the retained state in and out"
+    )]
+    fn lend_retained_context<'a>(&'a mut self, completion: Option<&'a CompletionContext>) -> RetainedLoan<'a> {
+        #[cfg(feature = "chain-binding")]
+        let caller_scope = self.extensions.outbound.enter(self.outbound_depth);
         let context = crate::filter::HttpFilterContext {
             grpc_completion: None,
             buffered_request_body: None,
@@ -244,10 +262,12 @@ impl FilteredSubrequestContinuation {
             upstream: completion.and_then(|snapshot| snapshot.upstream.clone()),
         };
 
-        let mut loan = RetainedLoan {
+        RetainedLoan {
+            pipeline: &self.pipeline,
+            response: &self.response_snapshot,
             context,
             #[cfg(feature = "chain-binding")]
-            caller_scope: crate::extensions::OutboundScope::default(),
+            caller_scope,
             body_done_indices: &mut self.body_done_indices,
             executed_branch_filters: &mut self.executed_branch_filters,
             executed_filter_indices: &mut self.executed_filter_indices,
@@ -257,12 +277,7 @@ impl FilteredSubrequestContinuation {
             filter_state: &mut self.filter_state,
             response_body_bytes: &mut self.response_body_bytes,
             structured_metadata: &mut self.structured_metadata,
-        };
-        #[cfg(feature = "chain-binding")]
-        {
-            loan.caller_scope = loan.context.extensions.outbound.enter(self.outbound_depth);
         }
-        run(&self.pipeline, &mut loan.context, &self.response_snapshot)
     }
 
     /// Settle the logical callout while the continuation still owns its state.
@@ -355,12 +370,16 @@ impl Drop for FilteredSubrequestContinuation {
 ///
 /// The context borrows the continuation's request snapshot, so the
 /// retained fields are borrowed one by one beside it. `Drop` is the only
-/// write-back: a callback that unwinds (or, once body hooks await, a
-/// cancelled call) still returns every field to the continuation, so the
-/// completion that `Drop for FilteredSubrequestContinuation` runs sees it.
-struct RetainedLoan<'a> {
+/// write-back: a callback that unwinds or a cancelled body hook still
+/// returns every field to the continuation, so the completion that
+/// `Drop for FilteredSubrequestContinuation` runs sees it.
+pub(super) struct RetainedLoan<'a> {
+    /// The step pipeline whose hooks run against `context`.
+    pub(super) pipeline: &'a FilterPipeline,
+    /// The response snapshot, kept out of `context` for completion observers.
+    pub(super) response: &'a crate::Response,
     /// The rebuilt context holding the retained state while hooks run.
-    context: crate::HttpFilterContext<'a>,
+    pub(super) context: crate::HttpFilterContext<'a>,
     /// The caller's outbound scope, reinstated before `extensions` return.
     #[cfg(feature = "chain-binding")]
     caller_scope: crate::extensions::OutboundScope,
