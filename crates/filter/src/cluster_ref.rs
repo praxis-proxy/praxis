@@ -10,6 +10,10 @@
 //! misspelled or removed cluster fails config load (and hot reload) instead of
 //! failing a request.
 //!
+//! Code outside a pipeline build, such as a background task that holds a
+//! [`Cluster`], calls [`ClusterRef::resolve`]
+//! directly.
+//!
 //! [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
 
 use std::sync::Arc;
@@ -58,13 +62,22 @@ struct ClusterRefInner {
 }
 
 impl ClusterRef {
-    /// Resolve `cluster` into a handle.
+    /// Resolve a cluster from a validated configuration for use outside a pipeline build.
+    ///
+    /// This method assumes configuration validation has already checked endpoint
+    /// addresses and weights.
+    ///
+    /// A chain-binding factory should call [`ChainBindingContext::cluster`]
+    /// instead: it checks the name against the top-level `clusters:` and hands
+    /// out one shared handle per name for the whole pipeline build.
     ///
     /// # Errors
     ///
     /// Returns [`FilterError`] when the cluster's TLS material or authority
     /// override cannot be prepared.
-    pub(crate) fn resolve(cluster: &Cluster) -> Result<Self, FilterError> {
+    ///
+    /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
+    pub fn resolve(cluster: &Cluster) -> Result<Self, FilterError> {
         Ok(Self {
             inner: Arc::new(ClusterRefInner {
                 name: Arc::clone(&cluster.name),
