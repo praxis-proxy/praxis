@@ -89,8 +89,8 @@
 //! default), a request that reaches `policy` without `mcp.method` is
 //! rejected — catching a chain that is missing the protocol classifier filter or has
 //! it ordered after `policy`. A request with a zero-byte body has nothing to
-//! classify: it skips entity routing and runs HTTP admission, including global
-//! authorization and request assertions.
+//! classify: on a policy without inference routes it skips entity routing and
+//! runs HTTP admission, including global authorization and request assertions.
 //!
 //! # Inference calls
 //!

@@ -415,6 +415,28 @@ async fn a_bodyless_request_on_a_tool_policy_runs_the_global_http_rules() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_empty_delete_beside_inference_routes_still_needs_a_model() {
+    let (_dir, path, _count) = policy(
+        "test/bodyless-tool-and-llm",
+        &format!("{TOOL_ALICE_ONLY}  - llm: \"*\"\n    authorization:\n      pre_invocation:\n        - \"allow\"\n"),
+    );
+    let filter = filter(path);
+    let req = request(Method::DELETE, "/mcp", "alice");
+    let action = body_phase(&filter, &mut context(&req)).await;
+    let FilterAction::Reject(rejection) = action else {
+        panic!("expected a rejection, got {action:?}");
+    };
+    assert!(
+        rejection
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-policy-violation") && value == "llm.model_missing"),
+        "{:?}",
+        rejection.headers
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_body_without_classification_on_a_tool_policy_is_still_rejected() {
     let (_dir, path, _count) = policy("test/bodyless-tool-body", TOOL_ALICE_ONLY);
     let filter = filter(path);

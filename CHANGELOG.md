@@ -98,8 +98,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   filtered sub-request's response-body hooks return their state to its
   continuation the same way, so the continuation's completion still sees it.
 
-- A `policy` with entity routes (tool, prompt, resource) no longer rejects a
-  request with a zero-byte body, of any method, as
+- A `policy` with entity routes (tool, prompt, resource) and no inference
+  routes no longer rejects a request with a zero-byte body, of any method, as
   `config.missing_protocol_metadata` (#1752). Such a request skips entity
   routing and runs HTTP admission: identity, then the `global` HTTP rules,
   delegation and request assertions when the policy declares any. A request

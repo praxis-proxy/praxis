@@ -160,9 +160,11 @@ pub(crate) struct PolicyFilterConfig {
     ///
     /// A request whose body is zero bytes, whatever its method (such as
     /// a `GET` or `DELETE` to the same endpoint), carries nothing to
-    /// classify, so the gate does not apply to it. It skips entity routing
-    /// and runs HTTP admission: identity, then the `global` HTTP rules,
-    /// delegation and request assertions when the policy declares any.
+    /// classify, so the gate does not apply to it. On a policy without
+    /// inference routes it skips entity routing and runs HTTP admission:
+    /// identity, then the `global` HTTP rules, delegation and request
+    /// assertions when the policy declares any. Inference routes keep their
+    /// own model requirement (`llm.require_model`).
     /// A body of any length, even `{}`, still needs the metadata.
     #[serde(default = "default_true")]
     pub require_protocol_metadata: bool,

@@ -604,7 +604,7 @@ pub(super) enum ResponseCustomState {
 /// `global.defaults.llm`. A policy with neither HTTP rules nor request
 /// assertions admits it on identity. A body with no usable `model` under
 /// `llm.require_model: false` runs the same HTTP admission after parsing and
-/// classification checks. On a policy with entity routes and
+/// classification checks. On a policy with MCP entity routes, no inference routes and
 /// `require_protocol_metadata: true`, a request of any method whose body is
 /// zero bytes, such as a `GET` or `DELETE`, runs the same HTTP admission
 /// instead of being rejected for missing classification. MCP-only policies
