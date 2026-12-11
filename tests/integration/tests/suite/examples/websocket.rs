@@ -297,16 +297,11 @@ mod managed {
                     // disposed of the incomplete upstream connection.
                     assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
                 });
-                let mut config = super::super::super::load_example_config(
-                    "protocols/websocket.yaml",
+                let config = super::super::super::load_example_config(
+                    "protocols/managed-websocket-callout.yaml",
                     free_port(),
                     HashMap::from([("127.0.0.1:3000", backend_port)]),
                 );
-                let outbound = config.filter_chains[0].filters.clone();
-                let mut entry = serde_yaml::from_str::<serde_yaml::Value>("filter: managed_bridge").unwrap();
-                entry["outbound_chain"] = serde_yaml::from_str("name: bridge_backend").unwrap();
-                entry["outbound_chain"]["filters"] = serde_yaml::to_value(outbound).unwrap();
-                config.filter_chains[0].filters.insert(0, serde_yaml::from_value(entry).unwrap());
                 let closed = Arc::new(tokio::sync::Notify::new());
                 let observed = Arc::clone(&closed);
                 let mut registry = praxis_filter::FilterRegistry::with_builtins();

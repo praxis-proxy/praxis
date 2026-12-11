@@ -127,7 +127,8 @@ impl OutboundHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns a filter or transport setup error.
+    /// Returns a filter or transport setup error. Managed WebSocket clients
+    /// require the outbound chain to select the destination.
     #[expect(
         clippy::too_many_arguments,
         reason = "the validated target is additional to the standard call arguments"
@@ -141,6 +142,10 @@ impl OutboundHttpClient {
         max_response_bytes: usize,
         deadline: Instant,
     ) -> Result<OutboundHttpOutcome, FilterError> {
+        #[cfg(feature = "managed-websocket")]
+        if matches!(self.origin, CalloutOrigin::Session(_)) {
+            return Err("managed WebSocket HTTP callouts require a chain-selected destination".into());
+        }
         extensions.insert(StagedUpstream::from_prepared_target(&target)?);
         extensions.insert(StagedUpstreamFallback::from_prepared_target(&target));
         let prepared = target.bind(request);
