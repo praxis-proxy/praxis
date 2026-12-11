@@ -189,6 +189,10 @@ pub(in crate::http) async fn execute(
                 // silently drop the request from praxis_errors_total.
                 stamp_body_rejection(ctx);
                 ctx.request_snapshot = Some(request);
+                if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                    ctx.pending_rejection = Some(rejection);
+                    return Err(super::super::bandwidth::close_error(reason));
+                }
                 send_rejection_for(session, rejection, ctx).await;
                 return Ok(true);
             },
@@ -271,6 +275,10 @@ pub(in crate::http) async fn execute(
             ..
         }) => {
             stamp_body_rejection(ctx);
+            if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                ctx.pending_rejection = Some(rejection);
+                return Err(super::super::bandwidth::close_error(reason));
+            }
             send_rejection_for(session, rejection, ctx).await;
             Ok(true)
         },
@@ -381,6 +389,39 @@ async fn admit_websocket_upgrade(
             Ok(true)
         },
     }
+}
+
+// -----------------------------------------------------------------------------
+// Connection Identity
+// -----------------------------------------------------------------------------
+
+/// Watch the socket digest so a per-connection budget ends with the connection.
+#[cfg(feature = "pingora")]
+pub(in crate::http::pingora::handler) fn remember_downstream_connection(
+    session: &Session,
+    ctx: &mut PingoraRequestCtx,
+) {
+    if let Some(id) = socket_connection_id(session) {
+        super::super::bandwidth::remember_connection(&mut ctx.extensions, id, connection_watch(session));
+    }
+}
+
+/// Watch the socket digest while the connection stays open.
+#[cfg(feature = "pingora")]
+fn connection_watch(session: &Session) -> Option<praxis_filter::ConnectionAlive> {
+    session
+        .digest()
+        .and_then(|digest| digest.socket_digest.as_ref())
+        .map(praxis_filter::ConnectionAlive::watch)
+}
+
+/// Pointer identity of the connection digest, shared by HTTP/2 streams.
+#[cfg(feature = "pingora")]
+fn socket_connection_id(session: &Session) -> Option<u64> {
+    session
+        .digest()
+        .and_then(|digest| digest.socket_digest.as_ref())
+        .map(|socket| super::super::bandwidth::pointer_key(Arc::as_ptr(socket).addr()))
 }
 
 // -----------------------------------------------------------------------------
@@ -647,11 +688,8 @@ pub(in crate::http) async fn run_pipeline(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Tests
-// -----------------------------------------------------------------------------
-
 /// Insert promoted request headers using byte validation for UTF-8 values.
+#[cfg(feature = "pingora")]
 fn apply_promoted_headers(
     req_headers: &mut pingora_http::RequestHeader,
     extra_headers: Vec<(Cow<'static, str>, String)>,
@@ -671,6 +709,10 @@ fn apply_promoted_headers(
         };
     }
 }
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]

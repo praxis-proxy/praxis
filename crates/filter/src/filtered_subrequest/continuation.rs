@@ -184,7 +184,7 @@ impl FilteredSubrequestContinuation {
         completion: Option<&CompletionContext>,
         run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
     ) -> T {
-        let mut ctx = crate::filter::HttpFilterContext {
+        let context = crate::filter::HttpFilterContext {
             grpc_completion: None,
             buffered_request_body: None,
             body_done_indices: std::mem::take(&mut self.body_done_indices),
@@ -244,23 +244,25 @@ impl FilteredSubrequestContinuation {
             upstream: completion.and_then(|snapshot| snapshot.upstream.clone()),
         };
 
-        #[cfg(feature = "chain-binding")]
-        let caller_scope = ctx.extensions.outbound.enter(self.outbound_depth);
-        let result = run(&self.pipeline, &mut ctx, &self.response_snapshot);
+        let mut loan = RetainedLoan {
+            context,
+            #[cfg(feature = "chain-binding")]
+            caller_scope: crate::extensions::OutboundScope::default(),
+            body_done_indices: &mut self.body_done_indices,
+            executed_branch_filters: &mut self.executed_branch_filters,
+            executed_filter_indices: &mut self.executed_filter_indices,
+            extensions: &mut self.extensions,
+            filter_metadata: &mut self.filter_metadata,
+            filter_results: &mut self.filter_results,
+            filter_state: &mut self.filter_state,
+            response_body_bytes: &mut self.response_body_bytes,
+            structured_metadata: &mut self.structured_metadata,
+        };
         #[cfg(feature = "chain-binding")]
         {
-            ctx.extensions.outbound = caller_scope;
+            loan.caller_scope = loan.context.extensions.outbound.enter(self.outbound_depth);
         }
-        self.body_done_indices = ctx.body_done_indices;
-        self.executed_branch_filters = ctx.executed_branch_filters;
-        self.executed_filter_indices = ctx.executed_filter_indices;
-        self.extensions = ctx.extensions;
-        self.filter_metadata = ctx.filter_metadata;
-        self.filter_results = ctx.filter_results;
-        self.filter_state = ctx.filter_state;
-        self.response_body_bytes = ctx.response_body_bytes;
-        self.structured_metadata = ctx.structured_metadata;
-        result
+        run(&self.pipeline, &mut loan.context, &self.response_snapshot)
     }
 
     /// Settle the logical callout while the continuation still owns its state.
@@ -346,5 +348,57 @@ impl FilteredSubrequestContinuation {
 impl Drop for FilteredSubrequestContinuation {
     fn drop(&mut self) {
         self.finish_request_completion();
+    }
+}
+
+/// Retained continuation state lent to one rebuilt filter context.
+///
+/// The context borrows the continuation's request snapshot, so the
+/// retained fields are borrowed one by one beside it. `Drop` is the only
+/// write-back: a callback that unwinds (or, once body hooks await, a
+/// cancelled call) still returns every field to the continuation, so the
+/// completion that `Drop for FilteredSubrequestContinuation` runs sees it.
+struct RetainedLoan<'a> {
+    /// The rebuilt context holding the retained state while hooks run.
+    context: crate::HttpFilterContext<'a>,
+    /// The caller's outbound scope, reinstated before `extensions` return.
+    #[cfg(feature = "chain-binding")]
+    caller_scope: crate::extensions::OutboundScope,
+    /// Home of the filters whose body hooks are done.
+    body_done_indices: &'a mut Vec<bool>,
+    /// Home of the branch filters that ran during the request phase.
+    executed_branch_filters: &'a mut Vec<bool>,
+    /// Home of the filters that ran during the request phase.
+    executed_filter_indices: &'a mut Vec<bool>,
+    /// Home of the request extensions.
+    extensions: &'a mut RequestExtensions,
+    /// Home of the filter metadata.
+    filter_metadata: &'a mut crate::FilterMetadata,
+    /// Home of the filter results.
+    filter_results: &'a mut HashMap<&'static str, FilterResultSet>,
+    /// Home of the per-filter state.
+    filter_state: &'a mut HashMap<usize, Box<dyn Any + Send + Sync>>,
+    /// Home of the response body byte count.
+    response_body_bytes: &'a mut u64,
+    /// Home of the structured metadata.
+    structured_metadata: &'a mut HashMap<String, serde_json::Value>,
+}
+
+impl Drop for RetainedLoan<'_> {
+    fn drop(&mut self) {
+        let context = &mut self.context;
+        #[cfg(feature = "chain-binding")]
+        {
+            context.extensions.outbound = std::mem::take(&mut self.caller_scope);
+        }
+        *self.body_done_indices = std::mem::take(&mut context.body_done_indices);
+        *self.executed_branch_filters = std::mem::take(&mut context.executed_branch_filters);
+        *self.executed_filter_indices = std::mem::take(&mut context.executed_filter_indices);
+        *self.extensions = std::mem::take(&mut context.extensions);
+        *self.filter_metadata = std::mem::take(&mut context.filter_metadata);
+        *self.filter_results = std::mem::take(&mut context.filter_results);
+        *self.filter_state = std::mem::take(&mut context.filter_state);
+        *self.response_body_bytes = context.response_body_bytes;
+        *self.structured_metadata = std::mem::take(&mut context.structured_metadata);
     }
 }
