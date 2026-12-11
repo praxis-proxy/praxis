@@ -275,10 +275,7 @@ fn is_dns_name(name: &str) -> bool {
     };
     name.len() <= MAX_DNS_NAME_BYTES
         && name.split('.').all(valid_label)
-        && !name
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| last.starts_with(|first: char| first.is_ascii_digit()))
+        && !praxis_tls::dns::ends_in_numeric_label(name)
 }
 
 /// Format the dial address, bracketing IPv6 literals.

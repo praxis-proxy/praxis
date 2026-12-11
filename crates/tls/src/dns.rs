@@ -170,6 +170,26 @@ pub fn validate_resolvable_hostname(hostname: &str) -> Result<(), DnsHostnameErr
     Ok(())
 }
 
+/// Whether a name's last label starts with a digit, as every IPv4 literal's
+/// does, including the short and hex forms the system resolver reads as
+/// addresses (`10.1`, `0x7f.1`, by `inet_aton`). No top-level domain starts
+/// with a digit (RFC 3696 Section 2), so such a name is an address in
+/// another spelling. `name` has no trailing dot.
+///
+/// ```
+/// use praxis_tls::dns::ends_in_numeric_label;
+///
+/// assert!(ends_in_numeric_label("10.1"));
+/// assert!(ends_in_numeric_label("0x7f.1"));
+/// assert!(!ends_in_numeric_label("api.example.com"));
+/// ```
+#[must_use]
+pub fn ends_in_numeric_label(name: &str) -> bool {
+    name.rsplit('.')
+        .next()
+        .is_some_and(|last| last.starts_with(|first: char| first.is_ascii_digit()))
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------

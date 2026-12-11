@@ -99,6 +99,45 @@ pub enum TlsError {
         detail: String,
     },
 
+    /// The interception CA failed a check at load: not a CA, no
+    /// `keyCertSign`, expired, a key that doesn't match, or a key type or
+    /// size that isn't accepted.
+    #[cfg(feature = "tunnel-intercept")]
+    #[error("interception CA {path} refused: {reason}")]
+    InterceptCaRefused {
+        /// The file at fault: the CA certificate, or its key for a problem
+        /// with the key.
+        path: String,
+
+        /// Which check failed.
+        reason: String,
+    },
+
+    /// Minting a leaf certificate for an intercepted tunnel failed.
+    #[cfg(feature = "tunnel-intercept")]
+    #[error("minting a certificate for {host} failed: {detail}")]
+    MintFailed {
+        /// The tunnel host the leaf was for.
+        host: String,
+
+        /// Underlying error description.
+        detail: String,
+    },
+
+    /// A private key file that other users can read.
+    #[cfg(feature = "tunnel-intercept")]
+    #[error(
+        "private key {path} is world-readable (mode {mode:o}); remove read access for other users (0600 or 0440), or \
+         mount a Kubernetes Secret volume with defaultMode 0400 or 0440"
+    )]
+    WorldReadableKey {
+        /// The key path.
+        path: String,
+
+        /// The file's permission bits.
+        mode: u32,
+    },
+
     /// Cannot enable hot-reload with multiple certificates (SNI).
     #[error("hot_reload requires exactly one certificate; multi-cert SNI configs are not supported")]
     HotReloadMultipleCerts,

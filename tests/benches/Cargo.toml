@@ -25,10 +25,10 @@ parking_lot = { workspace = true }
 portable-atomic = { workspace = true }
 praxis-core = { workspace = true, features = ["pingora"] }
 praxis-filter = { workspace = true }
-praxis-tls = { workspace = true, features = ["bench-utils"] }
+praxis-tls = { workspace = true, features = ["bench-utils", "tunnel-intercept"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
 
 [[bench]]
 name = "subrequest_headers"
@@ -100,6 +100,11 @@ harness = false
 [[bench]]
 name = "tls_cert_resolution"
 path = "benches/tls_cert_resolution.rs"
+harness = false
+
+[[bench]]
+name = "tls_intercept"
+path = "benches/tls_intercept.rs"
 harness = false
 
 [[bench]]
