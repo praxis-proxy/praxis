@@ -36,12 +36,7 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
-        // This config needs the embedded managed_bridge filter registered by
-        // managed_callout_streams_and_cancels, which validates and runs it.
-        if path
-            .file_name()
-            .is_some_and(|name| name == "managed-websocket-callout.yaml")
-        {
+        if requires_managed_websocket_embedder(&path, &root) {
             continue;
         }
         // The Hyper adapter rejects this Pingora-only passthrough config.
@@ -92,6 +87,12 @@ fn every_example_resolves_its_pipelines() {
         "examples must pass the same pipeline validation as startup:\n{}",
         failures.join("\n")
     );
+}
+
+/// The managed callout example requires the embedded bridge registered by
+/// the functional test `managed_callout_streams_and_cancels`.
+fn requires_managed_websocket_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
+    path == root.join("protocols/managed-websocket-callout.yaml")
 }
 
 #[test]
