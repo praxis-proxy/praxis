@@ -3609,7 +3609,7 @@ impl HttpFilter for IntegrationCompletionEmissionAndBodyFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -3639,7 +3639,7 @@ impl HttpFilter for IntegrationHandledTerminationOrderFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -3671,7 +3671,7 @@ impl HttpFilter for IntegrationPerChunkEmissionFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -3698,7 +3698,7 @@ impl HttpFilter for IntegrationStreamCompletionFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -3731,7 +3731,7 @@ impl HttpFilter for IntegrationStreamTerminationFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -3803,7 +3803,7 @@ impl HttpFilter for BufferErrorEntity {
         BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -3966,7 +3966,7 @@ impl HttpFilter for ResponseProbeFilter {
         }
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -4241,7 +4241,7 @@ impl HttpFilter for AgenticLifecycleProbe {
         }
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

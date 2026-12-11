@@ -47,7 +47,7 @@ impl HttpFilter for RecordBodyCalls {
         BodyAccess::ReadOnly(BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
