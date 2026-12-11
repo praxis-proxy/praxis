@@ -36,6 +36,14 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
+        // This config needs the embedded managed_bridge filter registered by
+        // managed_callout_streams_and_cancels, which validates and runs it.
+        if path
+            .file_name()
+            .is_some_and(|name| name == "managed-websocket-callout.yaml")
+        {
+            continue;
+        }
         // The Hyper adapter rejects this Pingora-only passthrough config.
         #[cfg(feature = "hyper")]
         if path.file_name().is_some_and(|name| name == "websocket.yaml") {
