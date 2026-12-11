@@ -2196,7 +2196,7 @@ impl HttpFilter for FailingResponseBody {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,

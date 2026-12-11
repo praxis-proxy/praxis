@@ -1350,14 +1350,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn aborted_response_body_at_eos_is_not_marked_delivered() {
+    #[tokio::test]
+    async fn aborted_response_body_at_eos_is_not_marked_delivered() {
         let pipeline = access_log_pipeline();
         let mut ctx = make_fallback_ctx();
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 4 };
         let mut body = Some(Bytes::from_static(b"exceeds the limit"));
 
-        let result = response_body_filter::execute(&pipeline, &mut body, true, &mut ctx);
+        let result = response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).await;
         assert!(result.is_err(), "over-limit body must abort");
         assert!(
             !ctx.response_delivery_complete,
@@ -1365,20 +1365,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn response_body_eos_marks_delivery_complete() {
+    #[tokio::test]
+    async fn response_body_eos_marks_delivery_complete() {
         let registry = praxis_filter::FilterRegistry::with_builtins();
         let pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
         let mut ctx = PingoraRequestCtx::default();
         let mut body: Option<Bytes> = None;
 
-        response_body_filter::execute(&pipeline, &mut body, false, &mut ctx).unwrap();
+        response_body_filter::execute(&pipeline, &mut body, false, &mut ctx)
+            .await
+            .unwrap();
         assert!(
             !ctx.response_delivery_complete,
             "mid-stream chunks must not mark delivery complete"
         );
 
-        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).unwrap();
+        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx)
+            .await
+            .unwrap();
         assert!(ctx.response_delivery_complete, "end-of-stream marks delivery complete");
     }
 

@@ -189,7 +189,7 @@ impl HttpFilter for Scripted {
         hook(self.script.request_body.as_ref(), body, end_of_stream)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
