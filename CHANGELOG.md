@@ -257,6 +257,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   when a `result.content` rule needs or produces text for it, because binary
   data cannot be inspected.
 
+- Fuzz testing (`tests/fuzz`, `make fuzz`/`fuzz-build`): a differential
+  fuzz target checks the SIMD-accelerated JSON string-delimiter scanner
+  (`json_ops::simd_scan`, the workspace's only `unsafe` code) against its
+  scalar fallback on arbitrary input. Runs nightly on a bounded schedule
+  (`.github/workflows/fuzz.yaml`).
+
 - Experimental `runtime.overload_actions` (requires
   `runtime.overload_gauges` and the `overload-actions` Cargo feature)
   requests allocator purging under memory pressure when a callback is registered,
