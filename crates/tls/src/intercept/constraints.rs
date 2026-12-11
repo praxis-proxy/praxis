@@ -45,24 +45,26 @@ impl HostConstraints {
     ///
     /// # Errors
     ///
-    /// Returns the reason when the extension can't be read.
+    /// Returns the reason when the extension can't be read, or an IP
+    /// subtree isn't an IPv4 or IPv6 address and mask.
     pub(super) fn read(cert: &X509Certificate<'_>) -> Result<Option<Self>, String> {
         let constraints = cert
             .name_constraints()
             .map_err(|err| format!("unreadable nameConstraints: {err}"))?;
-        Ok(constraints.map(|ext| {
-            let (permitted, excluded) = (
-                ext.value.permitted_subtrees.as_deref(),
-                ext.value.excluded_subtrees.as_deref(),
-            );
-            Self {
-                permitted: subtrees(permitted),
-                excluded: subtrees(excluded),
-                subjects: [permitted, excluded]
-                    .into_iter()
-                    .flat_map(Option::unwrap_or_default)
-                    .any(|subtree| matches!(subtree.base, GeneralName::DirectoryName(_))),
-            }
+        let Some(ext) = constraints else {
+            return Ok(None);
+        };
+        let (permitted, excluded) = (
+            ext.value.permitted_subtrees.as_deref(),
+            ext.value.excluded_subtrees.as_deref(),
+        );
+        Ok(Some(Self {
+            permitted: subtrees(permitted)?,
+            excluded: subtrees(excluded)?,
+            subjects: [permitted, excluded]
+                .into_iter()
+                .flat_map(Option::unwrap_or_default)
+                .any(|subtree| matches!(subtree.base, GeneralName::DirectoryName(_))),
         }))
     }
 
@@ -86,16 +88,21 @@ impl HostConstraints {
 }
 
 impl Subtree {
-    /// The subtree a constraint's base names, when it is DNS or IP.
+    /// The subtree a constraint's base names, when it is DNS or IP. An IP
+    /// subtree of another length is refused, as clients refuse it.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only the DNS and IP name types apply to a leaf's names"
     )]
-    fn from_name(name: &GeneralName<'_>) -> Option<Self> {
+    fn from_name(name: &GeneralName<'_>) -> Result<Option<Self>, String> {
         match name {
-            GeneralName::DNSName(base) => Some(Self::Dns(base.to_ascii_lowercase())),
-            GeneralName::IPAddress(range) => Some(Self::Ip(range.to_vec())),
-            _ => None,
+            GeneralName::DNSName(base) => Ok(Some(Self::Dns(base.to_ascii_lowercase()))),
+            GeneralName::IPAddress(range) if matches!(range.len(), 8 | 32) => Ok(Some(Self::Ip(range.to_vec()))),
+            GeneralName::IPAddress(range) => Err(format!(
+                "nameConstraints has an IP subtree of {} bytes; an IPv4 one is 8 and an IPv6 one 32",
+                range.len()
+            )),
+            _ => Ok(None),
         }
     }
 
@@ -115,10 +122,10 @@ impl Subtree {
 }
 
 /// The DNS and IP subtrees in a list.
-fn subtrees(list: Option<&[GeneralSubtree<'_>]>) -> Vec<Subtree> {
+fn subtrees(list: Option<&[GeneralSubtree<'_>]>) -> Result<Vec<Subtree>, String> {
     list.unwrap_or_default()
         .iter()
-        .filter_map(|subtree| Subtree::from_name(&subtree.base))
+        .filter_map(|subtree| Subtree::from_name(&subtree.base).transpose())
         .collect()
 }
 
@@ -203,6 +210,25 @@ mod tests {
         documentation.resize(32, 0);
         assert!(ip_within("2001:db8::1".parse().expect("ip"), &documentation));
         assert!(!ip_within("2001:db9::1".parse().expect("ip"), &documentation));
+    }
+
+    #[test]
+    fn an_ip_subtree_must_be_an_address_and_mask() {
+        for length in [8, 32] {
+            let range = vec![0; length];
+            assert!(
+                matches!(Subtree::from_name(&GeneralName::IPAddress(&range)), Ok(Some(_))),
+                "{length} bytes"
+            );
+        }
+        for length in [0, 4, 5, 16, 33] {
+            let range = vec![0; length];
+            let refused = Subtree::from_name(&GeneralName::IPAddress(&range));
+            assert!(
+                refused.is_err_and(|reason| reason.contains(&format!("{length} bytes"))),
+                "{length} bytes must be refused"
+            );
+        }
     }
 
     #[test]

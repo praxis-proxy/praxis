@@ -509,11 +509,16 @@ mod tests {
             wait_until(|| !refreshing(&cache, "api.example.com")).await,
             "the refresh fails"
         );
-        assert!(
-            matches!(cache.lookup(&api, due), Ok(Lookup::Stale(..))),
-            "the next request starts another"
-        );
+        assert!(current(&cache, "api.example.com").is_none(), "and publishes nothing");
         drop(held);
+        let retried = cache.get_at(&api, due).await.expect("served");
+        assert!(Arc::ptr_eq(&first, &retried), "the next request gets the old leaf too");
+        let replaced = wait_until(|| {
+            current(&cache, "api.example.com").is_some_and(|cert| !Arc::ptr_eq(&cert, &first))
+                && !refreshing(&cache, "api.example.com")
+        })
+        .await;
+        assert!(replaced, "and its refresh publishes the replacement");
     }
 
     #[tokio::test]
@@ -566,9 +571,9 @@ mod tests {
         let now = SystemTime::now();
         let (first, permit) = reserved(cache.lookup(&api, now).expect("the last permit")).expect("a new host's miss");
         let second = missed(cache.lookup(&api, now).expect("the same host")).expect("a miss");
-        // The second request's task reaches the slot first.
         let minted = cache.queue.clone().fill(second, api.clone(), None).await;
-        let minted = minted.expect("the second request mints under the first one's permit");
+        let minted =
+            minted.expect("the second request's task, reaching the slot first, mints under the first's permit");
         let first_fill = cache.queue.clone().fill(first, api, Some(permit));
         let shared = first_fill.await.expect("the same leaf");
         assert!(Arc::ptr_eq(&minted, &shared), "one mint");
@@ -658,7 +663,6 @@ mod tests {
             leaf(&cache, name).await;
         }
         let held = hold(&cache, MAX_PENDING_MINTS.saturating_sub(1));
-        // Every lookup lands before any mint task runs, as in a burst.
         let now = SystemTime::now();
         let burst: Vec<_> = (0..5)
             .map(|index| cache.lookup(&host(&format!("new-{index}.example.com")), now))
@@ -666,7 +670,7 @@ mod tests {
         assert_eq!(
             burst.iter().filter(|lookup| lookup.is_ok()).count(),
             1,
-            "one permit was free"
+            "every lookup lands before any mint task runs, as in a burst, and one permit was free"
         );
         let survivors = hot.iter().filter(|name| current(&cache, name).is_some()).count();
         assert_eq!(survivors, 7, "only the admitted host displaced a cached one");

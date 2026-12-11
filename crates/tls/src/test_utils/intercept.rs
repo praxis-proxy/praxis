@@ -65,6 +65,8 @@ pub enum TestCaFlaw {
     /// Not a defect: name constraints permitting only subjects under
     /// `O=Praxis Test`, a `directoryName` subtree.
     DirectoryConstrained,
+    /// A critical extension that no verifier recognizes.
+    UnknownCriticalExtension,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -193,7 +195,8 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         | TestCaFlaw::DuplicateKeyUsage
         | TestCaFlaw::PathLenZero
         | TestCaFlaw::NameConstrained
-        | TestCaFlaw::DirectoryConstrained => (-1, 365),
+        | TestCaFlaw::DirectoryConstrained
+        | TestCaFlaw::UnknownCriticalExtension => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();
@@ -206,6 +209,13 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
 fn add_ca_extensions(builder: &mut X509Builder, flaw: TestCaFlaw, issuer: Option<&X509Ref>) {
     add_usage(builder, flaw);
     add_key_ids(builder, flaw, issuer);
+    if flaw == TestCaFlaw::UnknownCriticalExtension {
+        let oid = Asn1Object::from_str("1.3.6.1.4.1.55555.1").unwrap();
+        let null = Asn1OctetString::new_from_bytes(&[0x05, 0x00]).unwrap();
+        builder
+            .append_extension(X509Extension::new_from_der(&oid, true, &null).unwrap())
+            .unwrap();
+    }
 }
 
 /// A CA's basic constraints and key usages, with the requested flaw.

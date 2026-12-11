@@ -21,7 +21,10 @@
 use std::{
     hint::black_box,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -30,7 +33,7 @@ use praxis_tls::{
     intercept::{InterceptCa, LeafCache, LeafMinter, TunnelHost},
     test_utils::intercept::{TestCaFlaw, TestCaKey, gen_intercept_ca},
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, task::JoinHandle};
 
 // -----------------------------------------------------------------------------
 // Benchmarks
@@ -63,21 +66,49 @@ fn bench_cache(c: &mut Criterion) {
         minter(TestCaKey::Rsa(2048)),
         NonZeroUsize::new(1_024).unwrap(),
     ));
-    let hot = TunnelHost::parse("hot.example.com").unwrap();
-    runtime.block_on(cache.get(&hot)).unwrap();
-    measure(c, "intercept/idle", &runtime, &cache, &hot);
-    let load = runtime.spawn(keep_minting(Arc::clone(&cache)));
-    measure(c, "intercept/under_mint_load", &runtime, &cache, &hot);
+    let host = TunnelHost::parse("hot.example.com").unwrap();
+    let warmed = runtime.block_on(cache.get(&host)).unwrap();
+    let still_cached = || {
+        runtime
+            .block_on(cache.get(&host))
+            .is_ok_and(|cert| Arc::ptr_eq(&warmed, &cert))
+    };
+    let hot = Hot {
+        cache: &cache,
+        host: &host,
+        still_cached: &still_cached,
+    };
+    measure(c, "intercept/idle", &runtime, &hot);
+    let load = start_load(&runtime, &cache);
+    measure(c, "intercept/under_mint_load", &runtime, &hot);
+    assert!(!load.is_finished(), "a background mint failed, so the load stopped");
     load.abort();
 }
 
-/// Time a hit for `hot`, and an unrelated task's spawn and join.
-fn measure(c: &mut Criterion, name: &str, runtime: &Runtime, cache: &LeafCache, hot: &TunnelHost) {
+/// The host every timed lookup hits.
+struct Hot<'bench> {
+    /// The cache holding its leaf.
+    cache: &'bench LeafCache,
+
+    /// The host.
+    host: &'bench TunnelHost,
+
+    /// Whether its first leaf is still cached, so every lookup was a hit.
+    still_cached: &'bench dyn Fn() -> bool,
+}
+
+/// Time a hit for the hot host, checking it stayed cached, and an
+/// unrelated task's spawn and join.
+fn measure(c: &mut Criterion, name: &str, runtime: &Runtime, hot: &Hot<'_>) {
     let mut group = c.benchmark_group(name);
     group.bench_function("cache_hit", |b| {
         b.to_async(runtime)
-            .iter(|| async { black_box(cache.get(black_box(hot)).await.unwrap()) });
+            .iter(|| async { black_box(hot.cache.get(black_box(hot.host)).await.unwrap()) });
     });
+    assert!(
+        (hot.still_cached)(),
+        "{name}: the hot host was evicted, so a timed lookup minted"
+    );
     group.bench_function("unrelated_task", |b| {
         b.to_async(runtime)
             .iter(|| async { tokio::spawn(async { black_box(1_u8) }).await.unwrap() });
@@ -107,8 +138,22 @@ fn minter(key: TestCaKey) -> LeafMinter {
     LeafMinter::new(loaded, Duration::from_secs(86_400)).unwrap()
 }
 
-/// Miss for [`BURST`] new hosts at a time, round after round.
-async fn keep_minting(cache: Arc<LeafCache>) {
+/// Start [`keep_minting`], returning once its first round has minted.
+fn start_load(runtime: &Runtime, cache: &Arc<LeafCache>) -> JoinHandle<()> {
+    let minted = Arc::new(AtomicUsize::new(0));
+    let load = runtime.spawn(keep_minting(Arc::clone(cache), Arc::clone(&minted)));
+    runtime.block_on(async {
+        while minted.load(Ordering::Relaxed) == 0 && !load.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    assert!(!load.is_finished(), "the background load's first mints failed");
+    load
+}
+
+/// Miss for [`BURST`] new hosts at a time, round after round, counting the
+/// leaves minted. A failed mint stops the load.
+async fn keep_minting(cache: Arc<LeafCache>, minted: Arc<AtomicUsize>) {
     for round in 0_u64.. {
         let mut misses = tokio::task::JoinSet::new();
         for index in 0..BURST {
@@ -116,6 +161,9 @@ async fn keep_minting(cache: Arc<LeafCache>) {
             let host = TunnelHost::parse(&format!("host-{round}-{index}.example.com")).expect("host");
             misses.spawn(async move { cache.get(&host).await.map(drop) });
         }
-        misses.join_all().await;
+        for result in misses.join_all().await {
+            result.expect("a background mint");
+        }
+        minted.fetch_add(BURST, Ordering::Relaxed);
     }
 }

@@ -7,10 +7,16 @@ use std::{cmp::Ordering, fmt, fs::File, io::Read as _, time::SystemTime};
 
 use openssl::{
     asn1::{Asn1Time, Asn1TimeRef},
+    error::ErrorStack,
     hash::MessageDigest,
     nid::Nid,
     pkey::{Id, PKey, Private},
-    x509::{X509, X509VerifyResult},
+    stack::Stack,
+    x509::{
+        X509, X509StoreContext, X509VerifyResult,
+        store::X509StoreBuilder,
+        verify::{X509CheckFlags, X509VerifyFlags, X509VerifyParam},
+    },
 };
 use rustls::pki_types::CertificateDer;
 use tracing::{info, warn};
@@ -83,8 +89,9 @@ impl InterceptCa {
     /// - [`TlsError::WorldReadableKey`] when every user can read the key.
     /// - [`TlsError::InterceptCaRefused`], naming the certificate file, when the signer isn't a CA, its key usage lacks
     ///   `keyCertSign`, it isn't valid yet or has expired, or an issuer after it didn't issue the one before it, isn't
-    ///   valid now, or isn't a CA that may issue server certificates; when a path length is exceeded; naming the key
-    ///   file when the key doesn't match the signer or its type or size isn't accepted.
+    ///   valid now, or isn't a CA that may issue server certificates; when a path length is exceeded; when OpenSSL
+    ///   rejects the chain, such as for an unrecognized critical extension or a CA certificate outside an issuer's name
+    ///   constraints; naming the key file when the key doesn't match the signer or its type or size isn't accepted.
     pub fn load(cert_path: &str, key_path: &str) -> Result<Self, TlsError> {
         let now = unix_secs(SystemTime::now());
         let (signer, chain) = read_certs(cert_path)?;
@@ -97,6 +104,7 @@ impl InterceptCa {
         let subject = inspect_signer(&signer, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
         check_issuers(&chain, now).map_err(|reason| refused(cert_path, reason))?;
         let limits = chain_limits(&chain, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
+        verify_chain(&chain).map_err(|reason| refused(cert_path, reason))?;
         let fingerprint = fingerprint(&signer).map_err(|err| refused(cert_path, err.to_string()))?;
         info!(path = cert_path, %subject, %fingerprint, "loaded TLS interception CA");
         Ok(Self {
@@ -290,11 +298,7 @@ fn check_usage(cert: &X509Certificate<'_>) -> Result<(), String> {
 /// Refuse issuers after the signer that clients would reject: each must
 /// have issued the certificate before it and be valid at `now`.
 fn check_issuers(chain: &[CertificateDer<'_>], now: i64) -> Result<(), String> {
-    let certs = chain
-        .iter()
-        .map(|der| X509::from_der(der))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| err.to_string())?;
+    let certs = parse_chain(chain)?;
     let now = Asn1Time::from_unix(now).map_err(|err| err.to_string())?;
     for (position, (child, issuer)) in certs.iter().zip(certs.iter().skip(1)).enumerate() {
         let (child_number, issuer_number) = (position.saturating_add(1), position.saturating_add(2));
@@ -324,6 +328,54 @@ fn issued(issuer: &X509, child: &X509) -> bool {
 fn valid_at(cert: &X509, now: &Asn1TimeRef) -> bool {
     cert.not_before().compare(now).is_ok_and(Ordering::is_le)
         && cert.not_after().compare(now).is_ok_and(Ordering::is_gt)
+}
+
+/// The chain's certificates, signer first.
+fn parse_chain(chain: &[CertificateDer<'_>]) -> Result<Vec<X509>, String> {
+    chain
+        .iter()
+        .map(|der| X509::from_der(der))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())
+}
+
+/// Refuse a chain that OpenSSL rejects for what the checks above don't
+/// cover, such as an unrecognized critical extension or a CA certificate
+/// outside an issuer's name constraints, as clients would.
+fn verify_chain(chain: &[CertificateDer<'_>]) -> Result<(), String> {
+    let certs = parse_chain(chain)?;
+    let (Some(signer), Some(anchor)) = (certs.first(), certs.last()) else {
+        return Ok(());
+    };
+    match openssl_verdict(signer, anchor, &certs).map_err(|err| err.to_string())? {
+        Some((depth, error)) => Err(format!("certificate {} in the file: {error}", depth.saturating_add(1))),
+        None => Ok(()),
+    }
+}
+
+/// OpenSSL's verdict on `signer`, chained through `certs` to `anchor`,
+/// which it trusts: the depth and error of a failure. A CA's common name is
+/// no host name, so it isn't checked against name constraints.
+fn openssl_verdict(
+    signer: &X509,
+    anchor: &X509,
+    certs: &[X509],
+) -> Result<Option<(u32, X509VerifyResult)>, ErrorStack> {
+    let mut param = X509VerifyParam::new()?;
+    param.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
+    param.set_hostflags(X509CheckFlags::NEVER_CHECK_SUBJECT);
+    let mut store = X509StoreBuilder::new()?;
+    store.add_cert(anchor.clone())?;
+    store.set_param(&param)?;
+    let store = store.build();
+    let mut issuers = Stack::new()?;
+    for issuer in certs.iter().skip(1) {
+        issuers.push(issuer.clone())?;
+    }
+    let mut context = X509StoreContext::new()?;
+    context.init(&store, signer, &issuers, |verifying| {
+        Ok((!verifying.verify_cert()?).then(|| (verifying.error_depth(), verifying.error())))
+    })
 }
 
 /// What the whole chain allows a leaf: the span every certificate in it is
@@ -420,7 +472,7 @@ fn warn_weaknesses(cert: &X509Certificate<'_>, path: &str) {
 }
 
 /// SHA-256 fingerprint as colon-separated uppercase hex.
-fn fingerprint(cert: &X509) -> Result<String, openssl::error::ErrorStack> {
+fn fingerprint(cert: &X509) -> Result<String, ErrorStack> {
     let digest = cert.digest(MessageDigest::sha256())?;
     Ok(digest
         .iter()
@@ -599,6 +651,21 @@ mod tests {
     }
 
     #[test]
+    fn refuses_chains_that_openssl_rejects() {
+        let unknown = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::UnknownCriticalExtension);
+        assert_refused(&unknown, "certificate 1 in the file: unhandled critical extension");
+        assert_refused(
+            &gen_intermediate_ca(TestCaKey::P256, &unknown),
+            "certificate 2 in the file: unhandled critical extension",
+        );
+        let subjects_under_o = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::DirectoryConstrained);
+        assert_refused(
+            &gen_intermediate_ca(TestCaKey::P256, &subjects_under_o),
+            "certificate 1 in the file: permitted subtree violation",
+        );
+    }
+
+    #[test]
     fn refuses_flawed_certificates() {
         let not_ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NotCa);
         assert_eq!(assert_refused(&not_ca, "not a CA"), not_ca.cert_path, "names the cert");
@@ -642,8 +709,9 @@ mod tests {
     #[test]
     fn refuses_weak_and_unsupported_keys() {
         crate::test_utils::ensure_crypto_provider();
-        // FIPS OpenSSL refuses to generate an RSA key under 2048 bits.
-        if !crate::provider::status().provider_fips {
+        if crate::provider::status().provider_fips {
+            info!("skipping RSA-1024: FIPS OpenSSL refuses to generate an RSA key under 2048 bits");
+        } else {
             let weak = gen_intercept_ca(TestCaKey::Rsa(1024), TestCaFlaw::None);
             assert_eq!(assert_refused(&weak, "at least 2048"), weak.key_path, "names the key");
         }

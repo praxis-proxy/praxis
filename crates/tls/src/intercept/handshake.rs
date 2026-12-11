@@ -29,8 +29,8 @@ use super::TunnelHost;
 /// [`HandshakeFailure::SniMismatch`].
 ///
 /// Build one per tunnel. Each `ClientHello` resets what `classify` reports,
-/// so handshakes in turn can share a resolver, but concurrent ones can't be
-/// told apart.
+/// and `classify` reports an SNI refusal once, so handshakes in turn can
+/// share a resolver, but concurrent ones can't be told apart.
 #[derive(Debug)]
 pub struct TunnelCertResolver {
     /// The CONNECT host.
@@ -39,7 +39,8 @@ pub struct TunnelCertResolver {
     /// Its leaf.
     cert: Arc<CertifiedKey>,
 
-    /// Set when the last `ClientHello` named another host.
+    /// Set when the last `ClientHello` named another host, until `classify`
+    /// reports it.
     refused_sni: AtomicBool,
 }
 
@@ -55,10 +56,12 @@ impl TunnelCertResolver {
     }
 
     /// Why a handshake through this resolver failed; `error` is what the
-    /// handshake returned, searched along its source chain.
+    /// handshake returned, searched along its source chain. Reporting an SNI
+    /// refusal clears it, so a later handshake that fails before its
+    /// `ClientHello` isn't blamed on it.
     #[must_use]
     pub fn classify(&self, error: &(dyn Error + 'static)) -> HandshakeFailure {
-        if self.refused_sni.load(Ordering::Acquire) {
+        if self.refused_sni.swap(false, Ordering::AcqRel) {
             return HandshakeFailure::SniMismatch;
         }
         HandshakeFailure::classify(error)
@@ -93,10 +96,12 @@ pub enum HandshakeFailure {
     /// which clock skew causes.
     ClientRejectedCert,
 
-    /// The client sent `certificate_expired`: its clock and the proxy's
-    /// disagree by more than the leaf's hour of margin. rustls clients send
-    /// it for a leaf that isn't valid yet too.
-    ClockSkew,
+    /// The client sent `certificate_expired`: by its clock, the leaf or a CA
+    /// certificate it chains to isn't valid. Usually its clock and the
+    /// proxy's disagree by more than the leaf's hour of margin, or it trusts
+    /// an expired copy of the CA. rustls clients send it for a leaf that
+    /// isn't valid yet too.
+    CertExpired,
 
     /// The client closed the connection mid-handshake.
     ClientHungUp,
@@ -107,7 +112,7 @@ pub enum HandshakeFailure {
 
 impl HandshakeFailure {
     /// The reason as logged: `sni_mismatch`, `not_tls`, `client_rejected_ca`,
-    /// `client_rejected_cert`, `clock_skew`, `client_hung_up` or
+    /// `client_rejected_cert`, `cert_expired`, `client_hung_up` or
     /// `handshake_failed`.
     #[must_use]
     pub const fn reason(self) -> &'static str {
@@ -116,7 +121,7 @@ impl HandshakeFailure {
             Self::NotTls => "not_tls",
             Self::ClientRejectedCa => "client_rejected_ca",
             Self::ClientRejectedCert => "client_rejected_cert",
-            Self::ClockSkew => "clock_skew",
+            Self::CertExpired => "cert_expired",
             Self::ClientHungUp => "client_hung_up",
             Self::HandshakeFailed => "handshake_failed",
         }
@@ -164,7 +169,7 @@ impl HandshakeFailure {
             rustls::Error::AlertReceived(AlertDescription::BadCertificate | AlertDescription::CertificateUnknown) => {
                 Self::ClientRejectedCert
             },
-            rustls::Error::AlertReceived(AlertDescription::CertificateExpired) => Self::ClockSkew,
+            rustls::Error::AlertReceived(AlertDescription::CertificateExpired) => Self::CertExpired,
             rustls::Error::InvalidMessage(
                 InvalidMessage::InvalidContentType
                 | InvalidMessage::UnknownProtocolVersion
@@ -309,6 +314,13 @@ mod tests {
         let (_ca, resolver) = resolver("api.example.com");
         let mismatched = handshake(&resolver, client_config(None), "other.example.com").expect("refused");
         assert_eq!(resolver.classify(&mismatched), HandshakeFailure::SniMismatch);
+        assert_eq!(
+            resolver.classify(&io::Error::from(io::ErrorKind::UnexpectedEof)),
+            HandshakeFailure::ClientHungUp,
+            "a later client that hangs up before its ClientHello"
+        );
+        let refused_again = handshake(&resolver, client_config(None), "other.example.com").expect("refused");
+        assert_eq!(resolver.classify(&refused_again), HandshakeFailure::SniMismatch);
         let untrusted = handshake(&resolver, client_config(None), "api.example.com").expect("rejected");
         assert_eq!(
             resolver.classify(&untrusted),
@@ -378,7 +390,7 @@ mod tests {
                 AlertDescription::CertificateUnknown,
                 HandshakeFailure::ClientRejectedCert,
             ),
-            (AlertDescription::CertificateExpired, HandshakeFailure::ClockSkew),
+            (AlertDescription::CertificateExpired, HandshakeFailure::CertExpired),
             (AlertDescription::HandshakeFailure, HandshakeFailure::HandshakeFailed),
         ] {
             let received = rustls::Error::AlertReceived(alert);
@@ -386,12 +398,14 @@ mod tests {
         }
     }
 
+    /// A handshake record holding a `ClientHello` with an empty body.
+    const EMPTY_CLIENT_HELLO: [u8; 9] = [0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00];
+
     #[test]
     fn a_malformed_client_hello_is_tls_that_failed() {
         let (_ca, resolver) = resolver("api.example.com");
         let mut server = ServerConnection::new(server_config(&resolver)).expect("server");
-        // A handshake record holding a ClientHello with an empty body.
-        let mut record = [0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00].as_slice();
+        let mut record = EMPTY_CLIENT_HELLO.as_slice();
         server.read_tls(&mut record).expect("read");
         let failed = server.process_new_packets().expect_err("malformed");
         assert_eq!(
@@ -431,7 +445,7 @@ mod tests {
             HandshakeFailure::NotTls,
             HandshakeFailure::ClientRejectedCa,
             HandshakeFailure::ClientRejectedCert,
-            HandshakeFailure::ClockSkew,
+            HandshakeFailure::CertExpired,
             HandshakeFailure::ClientHungUp,
             HandshakeFailure::HandshakeFailed,
         ];
