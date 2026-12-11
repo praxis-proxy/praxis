@@ -401,8 +401,10 @@ impl RetryPolicy {
 
     /// Effective max retries (falls back to the legacy default of 3).
     ///
-    /// Clamped to [`MAX_EFFECTIVE_RETRIES`]: Pingora's proxy loop stops
-    /// re-attempting past its own per-request cap regardless of policy.
+    /// Clamped to [`MAX_EFFECTIVE_RETRIES`]: a request starts at most
+    /// [`MAX_ATTEMPTS_PER_REQUEST`] attempts regardless of policy.
+    ///
+    /// [`MAX_ATTEMPTS_PER_REQUEST`]: crate::connectivity::dial::MAX_ATTEMPTS_PER_REQUEST
     #[must_use]
     pub fn effective_max_retries(&self) -> u32 {
         self.max_retries

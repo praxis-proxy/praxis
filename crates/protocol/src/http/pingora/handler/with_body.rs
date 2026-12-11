@@ -39,7 +39,7 @@ use super::{
     request_body_filter, request_filter, response_body_filter, response_filter, response_trailer_filter,
     response_trailers,
     retry::is_dial_failure,
-    retry_util::{fall_back_to_next_address, handle_connect_failure, release_retry_state},
+    retry_util::{fall_back_to_next_address, handle_connect_failure, limit_attempts, release_retry_state},
     span_util::record_response_span_attributes,
     upstream_peer, upstream_request, via,
 };
@@ -561,13 +561,13 @@ impl ProxyHttp for PingoraHttpHandler {
                 e.set_retry(false);
                 return e;
             }
-            return e;
+            return limit_attempts(ctx, e);
         }
         // Stale-connection (ReusedOnly) errors skip the retry budget but still
         // require replay safety; see resolve_reused_only_retry.
         // See docs/architecture/http-correctness.md.
         if matches!(e.retry, pingora_core::RetryType::ReusedOnly) {
-            return resolve_reused_only_retry(session, client_reused, e);
+            return limit_attempts(ctx, resolve_reused_only_retry(session, client_reused, e));
         }
         let e = e.more_context(format!("Peer: {peer}"));
         if truncated {

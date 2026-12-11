@@ -18,12 +18,18 @@ use std::{
 /// Most addresses one attempt dials before the retry policy decides.
 pub const MAX_DIALS_PER_ATTEMPT: usize = 4; // addresses
 
-/// Most dials one request makes, the size of Pingora's proxy loop: every
-/// attempt the retry policy allows ([`MAX_EFFECTIVE_RETRIES`] retries plus
-/// the first), each dialing up to [`MAX_DIALS_PER_ATTEMPT`] addresses.
+/// Most attempts one request starts, whatever retries them: the first and
+/// the [`MAX_EFFECTIVE_RETRIES`] retries the policy allows. Pingora's proxy
+/// loop ran this many turns before address fallback, and replays on a stale
+/// pooled connection, which skip the policy, still stop here.
 ///
 /// [`MAX_EFFECTIVE_RETRIES`]: crate::config::MAX_EFFECTIVE_RETRIES
-pub const MAX_UPSTREAM_ATTEMPTS: u32 = 64; // (15 retries + 1) × 4 dials
+pub const MAX_ATTEMPTS_PER_REQUEST: u32 = 16; // 15 retries + 1
+
+/// Most dials one request makes, the size of Pingora's proxy loop:
+/// [`MAX_ATTEMPTS_PER_REQUEST`] attempts, each dialing up to
+/// [`MAX_DIALS_PER_ATTEMPT`] addresses.
+pub const MAX_UPSTREAM_ATTEMPTS: u32 = 64; // 16 attempts × 4 dials
 
 // -----------------------------------------------------------------------------
 // Ordering
@@ -185,19 +191,22 @@ impl DialPlan {
     }
 
     /// Move to the next address after the current dial failed to connect at
-    /// `now`.
+    /// `now`, for a request that must be done by `request_deadline`.
     ///
-    /// `false`, leaving the plan as it is, when no dial is in progress, the
-    /// attempt already dialed every address or [`MAX_DIALS_PER_ATTEMPT`] of
-    /// them, or its connect budget is spent.
-    pub fn fall_back(&mut self, now: Instant) -> bool {
+    /// The next dial ends by whichever comes first, the attempt's connect
+    /// budget or `request_deadline`. `false`, leaving the plan as it is, when
+    /// no dial is in progress, the attempt already dialed every address or
+    /// [`MAX_DIALS_PER_ATTEMPT`] of them, or either deadline has passed.
+    pub fn fall_back(&mut self, now: Instant, request_deadline: Option<Instant>) -> bool {
         let limit = self.rest.len().saturating_add(1).min(MAX_DIALS_PER_ATTEMPT);
         let next = self.cursor.saturating_add(1);
-        let spent = self.deadline.is_some_and(|deadline| now >= deadline);
+        let deadline = self.deadline.into_iter().chain(request_deadline).min();
+        let spent = deadline.is_some_and(|deadline| now >= deadline);
         if self.progress != Progress::Dialing || next >= limit || spent {
             return false;
         }
         self.cursor = next;
+        self.deadline = deadline;
         self.progress = Progress::FallingBack;
         true
     }
@@ -216,7 +225,12 @@ mod tests {
 
     #[test]
     fn the_proxy_loop_fits_every_dial_the_policy_allows() {
-        let attempts = u64::from(MAX_EFFECTIVE_RETRIES) + 1;
+        let attempts = u64::from(MAX_ATTEMPTS_PER_REQUEST);
+        assert_eq!(
+            attempts,
+            u64::from(MAX_EFFECTIVE_RETRIES) + 1,
+            "the policy's retries fit"
+        );
         let dials = u64::try_from(MAX_DIALS_PER_ATTEMPT).unwrap();
         assert_eq!(
             u64::from(MAX_UPSTREAM_ATTEMPTS),
@@ -315,7 +329,7 @@ mod tests {
             plan.next_dial(now, Duration::from_secs(10)).address.to_string(),
             "10.0.0.1:80"
         );
-        assert!(!plan.fall_back(now), "there is no other address");
+        assert!(!plan.fall_back(now, None), "there is no other address");
     }
 
     #[test]
@@ -370,12 +384,12 @@ mod tests {
             budget,
             "the first dial is bounded by the whole budget"
         );
-        assert!(plan.fall_back(start + Duration::from_secs(3)));
+        assert!(plan.fall_back(start + Duration::from_secs(3), None));
         assert_eq!(
             plan.next_dial(start + Duration::from_secs(3), budget).remaining,
             Duration::from_secs(7)
         );
-        assert!(plan.fall_back(start + Duration::from_secs(8)));
+        assert!(plan.fall_back(start + Duration::from_secs(8), None));
         assert_eq!(
             plan.next_dial(start + Duration::from_secs(8), budget).remaining,
             Duration::from_secs(2),
@@ -391,7 +405,7 @@ mod tests {
         plan.next_dial(start, budget);
 
         assert!(
-            !plan.fall_back(start + budget),
+            !plan.fall_back(start + budget, None),
             "a first address that stalled through the budget leaves nothing for the next"
         );
         assert_eq!(
@@ -405,10 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_ends_by_the_request_deadline() {
+        let mut plan = plan(&["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"]);
+        let start = Instant::now();
+        let budget = Duration::from_secs(10);
+        plan.next_dial(start, budget);
+
+        let request_deadline = Some(start + Duration::from_secs(4));
+        assert!(plan.fall_back(start + Duration::from_secs(1), request_deadline));
+        assert_eq!(
+            plan.next_dial(start + Duration::from_secs(1), budget).remaining,
+            Duration::from_secs(3),
+            "the request has less time left than the attempt's budget"
+        );
+        assert!(
+            !plan.fall_back(start + Duration::from_secs(4), request_deadline),
+            "no address is dialed once the request's time is up, though the budget lasts"
+        );
+    }
+
+    #[test]
     fn falling_back_before_any_dial_is_refused() {
         let mut plan = plan(&["10.0.0.1:80", "10.0.0.2:80"]);
 
-        assert!(!plan.fall_back(Instant::now()), "nothing has been dialed");
+        assert!(!plan.fall_back(Instant::now(), None), "nothing has been dialed");
         assert_eq!(plan.current().to_string(), "10.0.0.1:80");
     }
 
@@ -450,7 +484,7 @@ mod tests {
     fn dial_attempt(plan: &mut DialPlan, now: Instant) -> Vec<String> {
         let budget = Duration::from_secs(10);
         let mut dialed = vec![plan.next_dial(now, budget).address.to_string()];
-        while plan.fall_back(now) {
+        while plan.fall_back(now, None) {
             dialed.push(plan.next_dial(now, budget).address.to_string());
         }
         dialed

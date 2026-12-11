@@ -1040,6 +1040,72 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn no_fallback_after_the_request_timeout() {
+        let mut ctx = ctx_dialing(
+            "late.fallback.test:80",
+            &["10.0.0.18", "10.0.0.19"],
+            ConnectionOptions::default(),
+        );
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            max_retries: Some(0),
+            request_timeout_ms: Some(50),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.request_start = Instant::now() - std::time::Duration::from_millis(100);
+        execute(&mut ctx).await.unwrap();
+
+        assert!(
+            !super::super::retry_util::fall_back_to_next_address(&mut ctx),
+            "the connect budget lasts, but the request's time is up"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fallback_dial_ends_by_the_request_timeout() {
+        let mut ctx = ctx_dialing(
+            "timed.fallback.test:80",
+            &["10.0.0.20", "10.0.0.21"],
+            ConnectionOptions::default(),
+        );
+        let timeout = std::time::Duration::from_millis(500);
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(500),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        execute(&mut ctx).await.unwrap();
+        assert!(super::super::retry_util::fall_back_to_next_address(&mut ctx));
+        let second = execute(&mut ctx).await.unwrap();
+
+        for limit in [
+            second.options.connection_timeout,
+            second.options.total_connection_timeout,
+        ] {
+            assert!(
+                limit.is_some_and(|limit| limit <= timeout),
+                "the fallback gets what is left of the request, not the 10 s budget: {limit:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_fallback_after_the_grpc_deadline() {
+        let mut ctx = ctx_dialing(
+            "grpc.fallback.test:80",
+            &["10.0.0.22", "10.0.0.23"],
+            ConnectionOptions::default(),
+        );
+        execute(&mut ctx).await.unwrap();
+        let expired = Instant::now() - std::time::Duration::from_millis(1);
+        ctx.extensions
+            .insert(praxis_core::grpc::GrpcDeadline::new(expired, false, false));
+
+        assert!(
+            !super::super::retry_util::fall_back_to_next_address(&mut ctx),
+            "the connect budget lasts, but the client's deadline has passed"
+        );
+    }
+
     #[test]
     fn no_dial_plan_means_no_fallback() {
         let mut ctx = PingoraRequestCtx::default();

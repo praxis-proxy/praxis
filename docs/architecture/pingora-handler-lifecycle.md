@@ -242,6 +242,8 @@ address before the retry policy decides, within the attempt's connect budget:
 is longer, scaled down under overload like the timeouts it comes from. Every
 dial's TCP connect and total connection timeouts are capped at what is left of
 the budget, the first dial's included, so a stalled address never extends it.
+No fallback starts after the retry policy's `request_timeout_ms` or the gRPC
+deadline, and a fallback dial's timeouts are capped at what is left of them.
 A fallback is not a retry: it counts no retry, spends no retry budget, waits no
 backoff, keeps the endpoint, and is allowed for any method, because nothing
 reached the upstream. Only a dial whose TCP connect did not complete falls
@@ -251,7 +253,10 @@ including a handshake stall that Pingora reports as `ConnectTimedout`. A retry t
 policy allows starts again at the first address. A forward-proxy
 destination gets its plan from the addresses checked when it was selected.
 Pingora's proxy loop (`ServerConf::max_retries`) is sized for every dial the
-policy allows: 16 attempts of four addresses.
+policy allows: 16 attempts of four addresses. The handler still starts at most
+16 attempts (`MAX_ATTEMPTS_PER_REQUEST`), as many turns as the loop had before
+fallback, whatever retries them, so replays on stale pooled connections never
+use the turns meant for fallback dials.
 
 **Runtime SSRF check**: a hostname whose first address in dial order is in a
 private or reserved range is refused with a 502 unless

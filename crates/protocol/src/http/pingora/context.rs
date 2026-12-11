@@ -398,6 +398,11 @@ pub struct PingoraRequestCtx {
     /// Number of upstream connection retries attempted.
     pub retries: u32,
 
+    /// Attempts started after the first, whatever retried them: the policy,
+    /// a stale pooled connection, or Pingora. Address fallbacks don't count.
+    #[cfg(feature = "pingora")]
+    pub(in crate::http) retried_attempts: u32,
+
     /// Index of the selected endpoint in the cluster's
     /// endpoint list. Set during load balancing; used
     /// for passive health recording in the logging hook.
@@ -766,6 +771,8 @@ impl Default for PingoraRequestCtx {
             #[cfg(feature = "pingora")]
             rejection_cleanup_pending: false,
             retries: 0,
+            #[cfg(feature = "pingora")]
+            retried_attempts: 0,
             rewritten_path: None,
             selected_endpoint_index: None,
             attempted_endpoints: Vec::new(),

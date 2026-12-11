@@ -383,7 +383,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   applies to configured endpoints and to forward-proxy destinations. A
   fallback is not a retry: it works with `max_retries: 0`, takes no retry
   budget, and is allowed for non-idempotent methods, since nothing reached
-  the upstream. A fallback never dials an answer the private-address check
+  the upstream. No fallback starts after the retry policy's
+  `request_timeout_ms` or the gRPC deadline, and a fallback dial ends by
+  them. A fallback never dials an answer the private-address check
   would refuse. A TLS handshake that fails or stalls does not fall back. Host
   and SNI are unchanged. Not yet on the hyper backend. (#1599)
 
