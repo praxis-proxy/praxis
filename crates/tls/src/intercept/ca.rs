@@ -131,6 +131,12 @@ impl InterceptCa {
     pub fn permits(&self, host: &TunnelHost) -> bool {
         self.constraints.iter().all(|constraints| constraints.permit(host))
     }
+
+    /// Whether a certificate in the chain has a `directoryName` name
+    /// constraint, which a leaf meets only with an empty subject.
+    pub(super) fn constrains_subjects(&self) -> bool {
+        self.constraints.iter().any(HostConstraints::constrain_subjects)
+    }
 }
 
 impl fmt::Debug for InterceptCa {

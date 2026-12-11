@@ -62,6 +62,9 @@ pub enum TestCaFlaw {
     /// Not a defect: name constraints permitting `example.com` and
     /// 10.0.0.0/8, and excluding `blocked.example.com`.
     NameConstrained,
+    /// Not a defect: name constraints permitting only subjects under
+    /// `O=Praxis Test`, a `directoryName` subtree.
+    DirectoryConstrained,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -189,7 +192,8 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         | TestCaFlaw::ClientAuthOnly
         | TestCaFlaw::DuplicateKeyUsage
         | TestCaFlaw::PathLenZero
-        | TestCaFlaw::NameConstrained => (-1, 365),
+        | TestCaFlaw::NameConstrained
+        | TestCaFlaw::DirectoryConstrained => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();
@@ -215,8 +219,8 @@ fn add_usage(builder: &mut X509Builder, flaw: TestCaFlaw) {
         constraints.pathlen(0);
     }
     builder.append_extension(constraints.build().unwrap()).unwrap();
-    if flaw == TestCaFlaw::NameConstrained {
-        builder.append_extension(name_constraints()).unwrap();
+    if let Some(names) = name_constraints(flaw) {
+        builder.append_extension(names).unwrap();
     }
     let mut usage = KeyUsage::new();
     usage.critical();
@@ -253,20 +257,29 @@ fn add_key_ids(builder: &mut X509Builder, flaw: TestCaFlaw, issuer: Option<&X509
     }
 }
 
-/// Critical name constraints permitting `example.com` and 10.0.0.0/8 and
-/// excluding `blocked.example.com`, encoded by hand: the openssl crate has
-/// no builder for them.
-fn name_constraints() -> X509Extension {
+/// The critical name constraints of a flaw that has them, encoded by hand:
+/// the openssl crate has no builder for them.
+fn name_constraints(flaw: TestCaFlaw) -> Option<X509Extension> {
     let subtree = |tag: u8, base: &[u8]| der(0x30, &der(tag, base));
-    let permitted = [
-        subtree(0x82, b"example.com"),
-        subtree(0x87, &[10, 0, 0, 0, 255, 0, 0, 0]),
-    ]
-    .concat();
-    let excluded = subtree(0x82, b"blocked.example.com");
-    let value = der(0x30, &[der(0xA0, &permitted), der(0xA1, &excluded)].concat());
+    let trees = if flaw == TestCaFlaw::NameConstrained {
+        let permitted = [
+            subtree(0x82, b"example.com"),
+            subtree(0x87, &[10, 0, 0, 0, 255, 0, 0, 0]),
+        ]
+        .concat();
+        [der(0xA0, &permitted), der(0xA1, &subtree(0x82, b"blocked.example.com"))].concat()
+    } else if flaw == TestCaFlaw::DirectoryConstrained {
+        let mut organization = X509NameBuilder::new().unwrap();
+        organization
+            .append_entry_by_nid(Nid::ORGANIZATIONNAME, "Praxis Test")
+            .unwrap();
+        der(0xA0, &subtree(0xA4, &organization.build().to_der().unwrap()))
+    } else {
+        return None;
+    };
     let oid = Asn1Object::from_str("2.5.29.30").unwrap();
-    X509Extension::new_from_der(&oid, true, &Asn1OctetString::new_from_bytes(&value).unwrap()).unwrap()
+    let value = Asn1OctetString::new_from_bytes(&der(0x30, &trees)).unwrap();
+    Some(X509Extension::new_from_der(&oid, true, &value).unwrap())
 }
 
 /// A DER element with a short-form length.

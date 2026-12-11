@@ -13,8 +13,8 @@ use x509_parser::{
 
 use super::TunnelHost;
 
-/// One certificate's `nameConstraints`, the DNS and IP subtrees only: the
-/// name types a leaf carries.
+/// One certificate's `nameConstraints`: the DNS and IP subtrees, the name
+/// types a leaf's SAN carries, and whether any subtree constrains subjects.
 #[derive(Debug)]
 pub(super) struct HostConstraints {
     /// Subtrees a host must fall within, when any of its type are listed.
@@ -22,6 +22,11 @@ pub(super) struct HostConstraints {
 
     /// Subtrees a host must not fall within.
     excluded: Vec<Subtree>,
+
+    /// Whether a permitted or excluded subtree is a `directoryName`, which
+    /// applies to a leaf's subject when it isn't empty (RFC 5280 Section
+    /// 4.2.1.10).
+    subjects: bool,
 }
 
 /// A DNS or IP subtree.
@@ -45,10 +50,26 @@ impl HostConstraints {
         let constraints = cert
             .name_constraints()
             .map_err(|err| format!("unreadable nameConstraints: {err}"))?;
-        Ok(constraints.map(|ext| Self {
-            permitted: subtrees(ext.value.permitted_subtrees.as_deref()),
-            excluded: subtrees(ext.value.excluded_subtrees.as_deref()),
+        Ok(constraints.map(|ext| {
+            let (permitted, excluded) = (
+                ext.value.permitted_subtrees.as_deref(),
+                ext.value.excluded_subtrees.as_deref(),
+            );
+            Self {
+                permitted: subtrees(permitted),
+                excluded: subtrees(excluded),
+                subjects: [permitted, excluded]
+                    .into_iter()
+                    .flat_map(Option::unwrap_or_default)
+                    .any(|subtree| matches!(subtree.base, GeneralName::DirectoryName(_))),
+            }
         }))
+    }
+
+    /// Whether a subtree constrains a leaf's subject, so a leaf must have an
+    /// empty one.
+    pub(super) const fn constrain_subjects(&self) -> bool {
+        self.subjects
     }
 
     /// Whether `host` is within a permitted subtree of its type, when any
@@ -143,7 +164,11 @@ mod tests {
 
     /// Constraints from DNS and IP subtrees.
     fn constraints(permitted: Vec<Subtree>, excluded: Vec<Subtree>) -> HostConstraints {
-        HostConstraints { permitted, excluded }
+        HostConstraints {
+            permitted,
+            excluded,
+            subjects: false,
+        }
     }
 
     #[test]

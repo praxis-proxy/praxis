@@ -214,7 +214,7 @@ impl LeafMinter {
         builder.set_version(2)?; // X.509 v3
         let serial = serial()?;
         builder.set_serial_number(&serial)?;
-        let subject = subject_name(host)?;
+        let subject = subject_name(host, self.ca.constrains_subjects())?;
         builder.set_subject_name(&subject)?;
         builder.set_issuer_name(self.ca.signer.subject_name())?;
         builder.set_pubkey(&self.leaf_public)?;
@@ -272,12 +272,15 @@ fn serial() -> Result<Asn1Integer, ErrorStack> {
 }
 
 /// The host as the subject's common name, or an empty subject when the host
-/// is too long to be one or is an IP address. OpenSSL 3.0 tests the common
-/// name of a leaf with no DNS SAN against the CA's DNS name constraints, so
-/// `CN=10.1.2.3` from a CA that permits only `example.com` is refused.
-fn subject_name(host: &TunnelHost) -> Result<X509Name, ErrorStack> {
+/// is too long to be one, is an IP address, or the CA chain `constrains
+/// subjects`. OpenSSL 3.0 tests the common name of a leaf with no DNS SAN
+/// against the CA's DNS name constraints, so `CN=10.1.2.3` from a CA that
+/// permits only `example.com` is refused. A `directoryName` constraint
+/// applies to any subject that isn't empty, and `CN=<host>` is outside a
+/// permitted one.
+fn subject_name(host: &TunnelHost, constrains_subjects: bool) -> Result<X509Name, ErrorStack> {
     let mut name = X509NameBuilder::new()?;
-    if host.ip().is_none() && host.as_str().len() <= MAX_COMMON_NAME_LEN {
+    if !constrains_subjects && host.ip().is_none() && host.as_str().len() <= MAX_COMMON_NAME_LEN {
         name.append_entry_by_nid(Nid::COMMONNAME, host.as_str())?;
     }
     Ok(name.build())
@@ -638,6 +641,35 @@ mod tests {
                 .expect_err("outside the constraints");
             assert!(refused.to_string().contains("nameConstraints"), "{outside}: {refused}");
         }
+    }
+
+    #[test]
+    fn a_ca_constraining_subjects_gets_leaves_with_an_empty_subject() {
+        let (ca, minter) = minter_with(TestCaKey::P256, TestCaFlaw::DirectoryConstrained);
+        let leaf = mint(&minter, "api.example.com");
+        let der = leaf_der(&leaf);
+        let (_, cert) = X509Certificate::from_der(&der).expect("parse");
+        assert_eq!(
+            cert.subject().iter().count(),
+            0,
+            "CN=api.example.com is outside O=Praxis Test, and an empty subject isn't checked"
+        );
+        assert!(
+            cert.subject_alternative_name().unwrap().expect("SAN").critical,
+            "critical SAN"
+        );
+        assert!(
+            verifies_with_openssl(&ca, &leaf, "api.example.com"),
+            "the leaf verifies"
+        );
+        let (_, dns_only) = minter_with(TestCaKey::P256, TestCaFlaw::NameConstrained);
+        let dns_only_der = leaf_der(&mint(&dns_only, "api.example.com"));
+        let (_, dns_only_cert) = X509Certificate::from_der(&dns_only_der).expect("parse");
+        assert_eq!(
+            dns_only_cert.subject().to_string(),
+            "CN=api.example.com",
+            "DNS and IP constraints leave the subject alone"
+        );
     }
 
     #[test]
