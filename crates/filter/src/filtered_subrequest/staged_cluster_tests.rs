@@ -872,6 +872,47 @@ async fn cluster_callout_stops_at_step_deadline() {
 }
 
 #[tokio::test]
+async fn cluster_credential_rejects_missing_or_different_staged_cluster_before_dial() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let other = ClusterRef::resolve(&declared).unwrap();
+    let seen = Arc::default();
+    let outbound = pipeline(
+        "- filter: test_cluster_retarget\n",
+        &registry(&seen, address),
+        &[declared],
+    );
+    let executor = executor(Duration::from_secs(5));
+
+    for mut extensions in [RequestExtensions::default(), staged(&other)] {
+        let mut pending = crate::PendingCredentials::new();
+        pending.push(
+            crate::DeferredCredential::for_cluster(&target, http::header::AUTHORIZATION, "Bearer cluster-secret")
+                .unwrap(),
+        );
+        extensions.insert(pending);
+
+        let error = run_buffered(&executor, &outbound, &get(), extensions)
+            .await
+            .expect_err("the credential requires the exact staged cluster");
+        assert!(
+            error
+                .to_string()
+                .contains("credential requires staged cluster 'weather-mcp'")
+        );
+        assert_eq!(hits(&requests), 0);
+    }
+
+    let response = run_buffered(&executor, &outbound, &get(), RequestExtensions::default())
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(response.status, 200);
+    assert_eq!(hits(&requests), 1);
+}
+
+#[tokio::test]
 async fn cluster_credential_is_injected_on_each_endpoint_retry() {
     let first_request = Arc::default();
     let retry_request = Arc::default();
