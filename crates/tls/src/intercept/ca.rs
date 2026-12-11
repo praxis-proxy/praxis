@@ -13,9 +13,8 @@ use openssl::{
     pkey::{Id, PKey, Private},
     stack::Stack,
     x509::{
-        X509, X509StoreContext, X509VerifyResult,
-        store::X509StoreBuilder,
-        verify::{X509CheckFlags, X509VerifyFlags, X509VerifyParam},
+        X509, X509Builder, X509NameBuilder, X509StoreContext, X509VerifyResult, extension::AuthorityKeyIdentifier,
+        store::X509StoreBuilder, verify::X509VerifyFlags,
     },
 };
 use rustls::pki_types::CertificateDer;
@@ -25,7 +24,7 @@ use x509_parser::{
 };
 use zeroize::Zeroizing;
 
-use super::{TunnelHost, constraints::HostConstraints, unix_secs};
+use super::{TunnelHost, constraints::HostConstraints, mint, unix_secs};
 use crate::TlsError;
 
 /// Smallest accepted RSA CA key, in bits.
@@ -104,7 +103,7 @@ impl InterceptCa {
         let subject = inspect_signer(&signer, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
         check_issuers(&chain, now).map_err(|reason| refused(cert_path, reason))?;
         let limits = chain_limits(&chain, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
-        verify_chain(&chain).map_err(|reason| refused(cert_path, reason))?;
+        verify_chain(&chain, &key, digest).map_err(|reason| refused(cert_path, reason))?;
         let fingerprint = fingerprint(&signer).map_err(|err| refused(cert_path, err.to_string()))?;
         info!(path = cert_path, %subject, %fingerprint, "loaded TLS interception CA");
         Ok(Self {
@@ -341,39 +340,62 @@ fn parse_chain(chain: &[CertificateDer<'_>]) -> Result<Vec<X509>, String> {
 
 /// Refuse a chain that OpenSSL rejects for what the checks above don't
 /// cover, such as an unrecognized critical extension or a CA certificate
-/// outside an issuer's name constraints, as clients would.
-fn verify_chain(chain: &[CertificateDer<'_>]) -> Result<(), String> {
+/// outside an issuer's name constraints, as clients would. It verifies a
+/// leaf without names that `key` signs, so each CA is checked as an issuer,
+/// as clients check it: a self-issued CA, such as a key rollover, is exempt
+/// from name constraints only there.
+fn verify_chain(chain: &[CertificateDer<'_>], key: &PKey<Private>, digest: MessageDigest) -> Result<(), String> {
     let certs = parse_chain(chain)?;
     let (Some(signer), Some(anchor)) = (certs.first(), certs.last()) else {
         return Ok(());
     };
-    match openssl_verdict(signer, anchor, &certs).map_err(|err| err.to_string())? {
-        Some((depth, error)) => Err(format!("certificate {} in the file: {error}", depth.saturating_add(1))),
+    let leaf = probe_leaf(signer, key, digest).map_err(|err| err.to_string())?;
+    match openssl_verdict(&leaf, anchor, &certs).map_err(|err| err.to_string())? {
+        Some((0, error)) => Err(format!("a leaf it signs fails verification: {error}")),
+        Some((depth, error)) => Err(format!("certificate {depth} in the file: {error}")),
         None => Ok(()),
     }
 }
 
-/// OpenSSL's verdict on `signer`, chained through `certs` to `anchor`,
-/// which it trusts: the depth and error of a failure. A CA's common name is
-/// no host name, so it isn't checked against name constraints.
-fn openssl_verdict(
-    signer: &X509,
-    anchor: &X509,
-    certs: &[X509],
-) -> Result<Option<(u32, X509VerifyResult)>, ErrorStack> {
-    let mut param = X509VerifyParam::new()?;
-    param.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
-    param.set_hostflags(X509CheckFlags::NEVER_CHECK_SUBJECT);
+/// A leaf without names, valid for a day, that `key` signs as `signer`.
+/// Like a minted leaf, it has a random serial, which no CA in the chain
+/// shares, and names the signer's key identifier when there is one.
+fn probe_leaf(signer: &X509, key: &PKey<Private>, digest: MessageDigest) -> Result<X509, ErrorStack> {
+    let (serial, not_before, not_after) = (
+        mint::serial()?,
+        Asn1Time::days_from_now(0)?,
+        Asn1Time::days_from_now(1)?,
+    );
+    let mut builder = X509Builder::new()?;
+    builder.set_version(2)?;
+    builder.set_serial_number(&serial)?;
+    builder.set_subject_name(&X509NameBuilder::new()?.build())?;
+    builder.set_issuer_name(signer.subject_name())?;
+    builder.set_pubkey(key)?;
+    builder.set_not_before(&not_before)?;
+    builder.set_not_after(&not_after)?;
+    if signer.subject_key_id().is_some() {
+        let context = builder.x509v3_context(Some(signer), None);
+        let authority_key_id = AuthorityKeyIdentifier::new().keyid(true).build(&context)?;
+        builder.append_extension(authority_key_id)?;
+    }
+    builder.sign(key, digest)?;
+    Ok(builder.build())
+}
+
+/// OpenSSL's verdict on `leaf`, chained through `certs` to `anchor`, which
+/// it trusts: the depth and error of a failure.
+fn openssl_verdict(leaf: &X509, anchor: &X509, certs: &[X509]) -> Result<Option<(u32, X509VerifyResult)>, ErrorStack> {
     let mut store = X509StoreBuilder::new()?;
     store.add_cert(anchor.clone())?;
-    store.set_param(&param)?;
+    store.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
     let store = store.build();
     let mut issuers = Stack::new()?;
-    for issuer in certs.iter().skip(1) {
+    for issuer in certs {
         issuers.push(issuer.clone())?;
     }
     let mut context = X509StoreContext::new()?;
-    context.init(&store, signer, &issuers, |verifying| {
+    context.init(&store, leaf, &issuers, |verifying| {
         Ok((!verifying.verify_cert()?).then(|| (verifying.error_depth(), verifying.error())))
     })
 }
@@ -494,7 +516,7 @@ mod tests {
 
     use super::*;
     use crate::test_utils::intercept::{
-        TestCaFlaw, TestCaKey, TestInterceptCa, gen_intercept_ca, gen_intermediate_ca, write_key,
+        TestCaFlaw, TestCaKey, TestInterceptCa, gen_intercept_ca, gen_intermediate_ca, gen_rollover_ca, write_key,
     };
 
     /// Load a generated CA.
@@ -662,6 +684,22 @@ mod tests {
         assert_refused(
             &gen_intermediate_ca(TestCaKey::P256, &subjects_under_o),
             "certificate 1 in the file: permitted subtree violation",
+        );
+    }
+
+    #[test]
+    fn a_rollover_ca_is_checked_as_an_issuer() {
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::DirectoryConstrained);
+        let rollover = gen_rollover_ca(TestCaKey::P256, TestCaFlaw::None, &root);
+        let loaded = load(&rollover);
+        assert!(
+            loaded.is_ok(),
+            "a self-issued CA is exempt from its issuer's name constraints: {loaded:?}"
+        );
+        let without_key_id = gen_rollover_ca(TestCaKey::P256, TestCaFlaw::NoKeyId, &root);
+        assert_refused(
+            &without_key_id,
+            "a leaf it signs fails verification: certificate signature failure",
         );
     }
 

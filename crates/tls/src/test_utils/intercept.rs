@@ -15,7 +15,7 @@ use openssl::{
     pkey::{PKey, Private},
     rsa::Rsa,
     x509::{
-        X509, X509Builder, X509Extension, X509NameBuilder, X509Ref,
+        X509, X509Builder, X509Extension, X509NameBuilder, X509NameRef, X509Ref,
         extension::{AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier},
     },
 };
@@ -110,6 +110,21 @@ pub fn gen_intermediate_ca(key_type: TestCaKey, issuer: &TestInterceptCa) -> Tes
     write_ca(cert, key, &pem)
 }
 
+/// Generate a key-rollover CA: a new key under `issuer`'s own name, signed
+/// by `issuer`, with the given flaw. Its PEM file holds the rollover CA,
+/// then the issuer.
+///
+/// # Panics
+///
+/// Panics if OpenSSL or the temp dir fails.
+pub fn gen_rollover_ca(key_type: TestCaKey, flaw: TestCaFlaw, issuer: &TestInterceptCa) -> TestInterceptCa {
+    let key = gen_key(key_type);
+    let cert = build_named_ca(&key, issuer.cert.subject_name(), flaw, Some(issuer));
+    let mut pem = cert.to_pem().expect("cert PEM");
+    pem.extend(issuer.cert.to_pem().expect("issuer PEM"));
+    write_ca(cert, key, &pem)
+}
+
 /// Write the CA's certificate PEM and key to a new temp dir.
 fn write_ca(cert: X509, key: PKey<Private>, cert_pem: &[u8]) -> TestInterceptCa {
     let temp_dir = tempfile::TempDir::new().expect("tempdir");
@@ -156,14 +171,22 @@ fn build_ca(key: &PKey<Private>, flaw: TestCaFlaw, issuer: Option<&TestIntercept
     let common_name = issuer.map_or("Praxis Test Interception CA", |_| "Praxis Test Intermediate CA");
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_nid(Nid::COMMONNAME, common_name).unwrap();
-    let name = name.build();
+    build_named_ca(key, &name.build(), flaw, issuer)
+}
+
+/// Build a CA certificate named `name` for `key`, signed by `issuer` or
+/// self-signed.
+fn build_named_ca(key: &PKey<Private>, name: &X509NameRef, flaw: TestCaFlaw, issuer: Option<&TestInterceptCa>) -> X509 {
     let mut builder = X509Builder::new().unwrap();
     builder.set_version(2).unwrap();
-    let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+    let serial = BigNum::from_u32(issuer.map_or(1, |_| 2))
+        .unwrap()
+        .to_asn1_integer()
+        .unwrap();
     builder.set_serial_number(&serial).unwrap();
-    builder.set_subject_name(&name).unwrap();
+    builder.set_subject_name(name).unwrap();
     builder
-        .set_issuer_name(issuer.map_or(&*name, |issuer| issuer.cert.subject_name()))
+        .set_issuer_name(issuer.map_or(name, |issuer| issuer.cert.subject_name()))
         .unwrap();
     builder.set_pubkey(key).unwrap();
     set_validity(&mut builder, flaw);

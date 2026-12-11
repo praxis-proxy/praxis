@@ -264,8 +264,9 @@ impl LeafMinter {
     }
 }
 
-/// A positive serial of [`SERIAL_BITS`] random bits.
-fn serial() -> Result<Asn1Integer, ErrorStack> {
+/// A positive serial of [`SERIAL_BITS`] random bits, so no two leaves share
+/// one with each other or with the CA.
+pub(super) fn serial() -> Result<Asn1Integer, ErrorStack> {
     let mut serial = BigNum::new()?;
     serial.rand(SERIAL_BITS, MsbOption::MAYBE_ZERO, false)?;
     serial.to_asn1_integer()
