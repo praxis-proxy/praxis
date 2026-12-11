@@ -728,37 +728,16 @@ mod tests {
     fn credential_uses_transport_port_when_authority_omits_it() {
         let mut pending = PendingCredentials::new();
         pending.push(credential("api.example.com:443", "Bearer sk-secret"));
-        let mut headers = HeaderMap::new();
-        let injected = pending.inject_matching(
-            &ResolvedDestination {
+        for (transport, matches) in [("10.0.0.5:443", true), ("10.0.0.5:8443", false)] {
+            let mut headers = HeaderMap::new();
+            let destination = ResolvedDestination {
                 authority: "api.example.com",
-                transport: "10.0.0.5:443",
+                transport,
                 staged_cluster: None,
-            },
-            &mut headers,
-        );
-        assert_eq!(
-            injected.len(),
-            1,
-            "a bare logical authority must inherit the transport port to match a :443 credential"
-        );
-
-        let mut pending = PendingCredentials::new();
-        pending.push(credential("api.example.com:443", "Bearer sk-secret"));
-        let mut headers = HeaderMap::new();
-        let injected = pending.inject_matching(
-            &ResolvedDestination {
-                authority: "api.example.com",
-                transport: "10.0.0.5:8443",
-                staged_cluster: None,
-            },
-            &mut headers,
-        );
-        assert_eq!(
-            injected.len(),
-            0,
-            "the transport port (8443) must not match a credential bound to :443"
-        );
+            };
+            let injected = pending.inject_matching(&destination, &mut headers);
+            assert_eq!(injected.len(), usize::from(matches), "transport {transport}");
+        }
     }
 
     #[test]
