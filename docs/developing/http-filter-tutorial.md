@@ -28,7 +28,7 @@ publish = false
 [dependencies]
 async-trait = "0.1"
 http = "1"
-praxis-filter = { package = "praxis-proxy-filter", path = "../../filter" }
+praxis-filter = { package = "praxis-proxy-filter", path = "../../crates/filter" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 ```
@@ -158,7 +158,7 @@ dependencies. Add this entry under `[dependencies]` in
 `crates/server/Cargo.toml`:
 
 ```toml
-require-header-filter = { path = "../extensions/require-header-filter" }
+require-header-filter = { path = "../../extensions/require-header-filter" }
 ```
 
 No server Rust changes are needed: on the next build, the server's build
@@ -192,10 +192,15 @@ filter_chains:
           - name: backend
             endpoints:
               - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # tutorial proxies to a local backend
 ```
 
 `require_header` runs before routing, so a rejected request never reaches the
-backend.
+backend. Praxis refuses loopback (and link-local and cloud metadata) cluster
+endpoints by default as SSRF protection, so the `insecure_options` block is
+needed for the local Python backend on `127.0.0.1`.
 
 ## 6. Run it end to end
 
