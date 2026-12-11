@@ -526,6 +526,7 @@ macro_rules! filter_context {
             kv_stores: $pipeline.kv_stores(),
             session_stores: $pipeline.session_stores(),
             subrequest_client: $pipeline.subrequest_client(),
+            job_handle: $pipeline.job_handle(),
             subrequest_response_mode: praxis_filter::SubRequestResponseMode::Buffered,
             request: $request,
             request_body_bytes: $ctx.request_body_bytes,

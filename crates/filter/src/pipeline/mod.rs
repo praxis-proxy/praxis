@@ -164,6 +164,9 @@ pub struct FilterPipeline {
     /// Shared sub-request client for iterative sub-requests.
     subrequest_client: Option<praxis_core::subrequest::SubRequestClient>,
 
+    /// Background job submission handle, shared across reloads.
+    job_handle: Option<crate::jobs::JobHandle>,
+
     /// Whether any filter, including branch filters, may select a streaming
     /// sub-request response.
     may_select_streaming_subrequest_response: bool,
@@ -927,6 +930,19 @@ impl FilterPipeline {
     pub fn set_subrequest_client(&mut self, client: praxis_core::subrequest::SubRequestClient) {
         self.visit_nested_pipelines(&mut |pipeline| pipeline.set_subrequest_client(client.clone()));
         self.subrequest_client = Some(client);
+    }
+
+    /// The shared job submission handle, if set.
+    pub fn job_handle(&self) -> Option<&crate::jobs::JobHandle> {
+        self.job_handle.as_ref()
+    }
+
+    /// Set the shared [`JobHandle`] for this pipeline.
+    ///
+    /// [`JobHandle`]: crate::jobs::JobHandle
+    pub fn set_job_handle(&mut self, handle: crate::jobs::JobHandle) {
+        self.visit_nested_pipelines(&mut |pipeline| pipeline.set_job_handle(handle.clone()));
+        self.job_handle = Some(handle);
     }
 
     /// Register an external pipeline extension.

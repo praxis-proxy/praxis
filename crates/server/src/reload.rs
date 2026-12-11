@@ -166,6 +166,7 @@ pub(crate) fn reload_pipelines(
     subrequest_client: &praxis_core::subrequest::SubRequestClient,
     log_level: Option<&Arc<praxis_core::logging::LogLevelState>>,
     composition: &PipelineComposition,
+    job_handle: Option<&praxis_filter::jobs::JobHandle>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("building new pipelines from reloaded config");
 
@@ -199,6 +200,7 @@ pub(crate) fn reload_pipelines(
         slow_start_registry,
         &updated_client,
         composition,
+        job_handle,
     ) {
         Ok(pipelines) => pipelines,
         Err(err) => {
@@ -803,6 +805,7 @@ mod tests {
                 &empty_subrequest_client(),
                 None,
                 &PipelineComposition::default(),
+                None,
             )
             .unwrap();
         });
@@ -945,6 +948,7 @@ mod tests {
                 &empty_subrequest_client(),
                 None,
                 &PipelineComposition::default(),
+                None,
             )
         });
         assert!(
@@ -1008,6 +1012,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap_err();
         let message = error.to_string();
@@ -1067,6 +1072,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap_err();
         assert!(error.to_string().contains("unknown chain 'missing'"), "{error}");
@@ -1112,6 +1118,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         assert!(result.is_ok(), "valid reload should succeed");
@@ -1173,6 +1180,7 @@ filter_chains:
             &client,
             None,
             &PipelineComposition::default(),
+            None,
         )
         .expect("limit-only reload must succeed");
         let applied = live.get("web").unwrap().load_full();
@@ -1208,6 +1216,7 @@ filter_chains:
             &client,
             None,
             &PipelineComposition::default(),
+            None,
         )
         .expect("changed CA path remains startup-only");
         let second_applied = live.get("web").unwrap().load_full();
@@ -1275,6 +1284,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         let err = result.expect_err("a protocol change cannot be applied to a bound handler");
@@ -1325,6 +1335,7 @@ filter_chains:
                 &empty_subrequest_client(),
                 None,
                 &PipelineComposition::default(),
+                None,
             );
             assert!(result.is_err(), "every reload carrying the protocol change is rejected");
         }
@@ -1356,6 +1367,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         assert!(
@@ -1812,6 +1824,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .expect("removing a listener from the config is accepted");
         assert!(
@@ -1837,6 +1850,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         assert!(result.is_err(), "the re-added listener still targets the HTTP handler");
@@ -1924,6 +1938,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         assert!(
@@ -2006,6 +2021,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
 
         assert!(
@@ -2209,6 +2225,7 @@ filter_chains:
             &subrequest_client,
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
 
@@ -2277,6 +2294,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
         assert!(result.is_err(), "invalid filter should return Err");
 
@@ -2338,6 +2356,7 @@ insecure_options:
             &empty_subrequest_client(),
             None,
             &failing,
+            None,
         );
         assert!(result.is_err(), "the late validator must reject the candidate");
         assert!(stores.is_empty(), "a failed build cannot publish a new sticky store");
@@ -2362,6 +2381,7 @@ insecure_options:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
         assert!(
@@ -2433,6 +2453,7 @@ insecure_options:
                 &client,
                 None,
                 &PipelineComposition::default(),
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -2474,6 +2495,7 @@ insecure_options:
             &client,
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
         let current = live.get("retained").unwrap().load_full();
@@ -2595,6 +2617,7 @@ insecure_options:
                 &empty_subrequest_client(),
                 None,
                 &PipelineComposition::default(),
+                None,
             )
         };
         let error = reload(&policy_config(&bad)).expect_err("a refused policy must fail the reload");
@@ -2638,6 +2661,7 @@ insecure_options:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
 
@@ -2668,6 +2692,7 @@ insecure_options:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
 
@@ -2713,6 +2738,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
         assert!(
             !old_token.is_cancelled(),
@@ -2757,6 +2783,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         );
         assert!(result.is_ok(), "reload with new listener should succeed");
         assert!(
@@ -3371,6 +3398,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
 
@@ -3428,6 +3456,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
 
@@ -3448,6 +3477,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
 
@@ -3502,6 +3532,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .unwrap();
 
@@ -3584,6 +3615,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
         .expect("reload must reuse the custom registry and resolve the custom filter");
     }
@@ -3618,6 +3650,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &composition,
+            None,
         )
         .unwrap();
 
@@ -3930,6 +3963,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &PipelineComposition::default(),
+            None,
         )
     }
 

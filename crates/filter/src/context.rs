@@ -508,6 +508,9 @@ pub struct HttpFilterContext<'a> {
     /// Shared sub-request client for iterative sub-requests.
     pub subrequest_client: Option<&'a praxis_core::subrequest::SubRequestClient>,
 
+    /// Background job submission handle, if a job runtime is configured.
+    pub job_handle: Option<&'a crate::jobs::JobHandle>,
+
     /// Filter-selected transport mode for the next sub-request response.
     ///
     /// Every newly constructed context starts in [`Buffered`] mode. A caller

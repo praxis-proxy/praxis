@@ -46,6 +46,8 @@ compile_error!(
 pub mod allocator;
 mod composition;
 mod fd_limit;
+#[cfg(feature = "jobs-config")]
+pub(crate) mod jobs;
 pub(crate) mod pipelines;
 #[cfg(feature = "config-reload")]
 pub(crate) mod reload;
