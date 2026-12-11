@@ -292,6 +292,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking:** `HttpFilter::on_response_body` is now `async fn`, like
+  `on_request_body` (#1778). Custom filters change `fn on_response_body` to
+  `async fn on_response_body`; hooks that do not await behave as before.
+
 - **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
   `local_socket_addr`; custom constructors must initialize them, to `None`
   when the connection's addresses are unknown.

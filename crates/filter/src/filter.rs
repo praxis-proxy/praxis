@@ -718,7 +718,7 @@ pub trait HttpFilter: Send + Sync {
     ///
     /// [`FilterAction::BodyDone`]: crate::FilterAction::BodyDone
     /// [`FilterAction::Reject`]: crate::FilterAction::Reject
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -944,7 +944,7 @@ mod tests {
             "default on_request_body should return Continue"
         );
 
-        let response_action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let response_action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         assert!(
             matches!(response_action, FilterAction::Continue),
             "default on_response_body should return Continue"

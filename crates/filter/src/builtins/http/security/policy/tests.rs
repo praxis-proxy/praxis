@@ -4104,8 +4104,8 @@ async fn entity_on_request_body_continues_on_partial_chunks() {
 // on_response_body — early returns
 // -----------------------------------------------------------------------------
 
-#[test]
-fn on_response_body_in_read_only_is_a_no_op() {
+#[tokio::test]
+async fn on_response_body_in_read_only_is_a_no_op() {
     let (_dir, path) = write_single_plugin_config();
     let filter = build_filter(path);
     let req = make_request(Method::POST, "/");
@@ -4113,6 +4113,7 @@ fn on_response_body_in_read_only_is_a_no_op() {
     let mut body = Some(bytes::Bytes::from_static(b"some upstream body"));
     let action = filter
         .on_response_body(&mut ctx, &mut body, /* end_of_stream= */ true)
+        .await
         .expect("hook ran");
     assert!(
         matches!(action, FilterAction::Continue),
@@ -4125,8 +4126,8 @@ fn on_response_body_in_read_only_is_a_no_op() {
     );
 }
 
-#[test]
-fn on_response_body_continues_on_partial_chunks() {
+#[tokio::test]
+async fn on_response_body_continues_on_partial_chunks() {
     let (_dir, path) = write_single_plugin_config();
     let filter = build_filter(path);
     let req = make_request(Method::POST, "/");
@@ -4134,6 +4135,7 @@ fn on_response_body_continues_on_partial_chunks() {
     let mut chunk = Some(bytes::Bytes::from_static(b"partial"));
     let action = filter
         .on_response_body(&mut ctx, &mut chunk, /* end_of_stream= */ false)
+        .await
         .expect("hook ran");
     assert!(matches!(action, FilterAction::Continue));
 }
@@ -4180,6 +4182,7 @@ async fn response_phase_without_request_identity_fails_closed() {
 
     let action = filter
         .on_response_body(&mut ctx, &mut body, /* end_of_stream= */ true)
+        .await
         .expect("hook ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -6606,9 +6609,11 @@ async fn evaluate_inference_response(
     ctx.response_header = Some(&mut response);
     let head = filter.on_response(&mut ctx).await.expect("response head policy");
     ctx.response_header = None;
-    let body = (!matches!(head, FilterAction::Reject(_)))
-        .then(|| apply_inference_response_body(filter, &mut ctx, upstream))
-        .flatten();
+    let body = if matches!(head, FilterAction::Reject(_)) {
+        None
+    } else {
+        apply_inference_response_body(filter, &mut ctx, upstream).await
+    };
     InferenceResponseResult {
         head,
         body,
@@ -6617,7 +6622,7 @@ async fn evaluate_inference_response(
 }
 
 /// Evaluate a buffered body after the final head has left the filter context.
-fn apply_inference_response_body(
+async fn apply_inference_response_body(
     filter: &PolicyFilter,
     ctx: &mut crate::HttpFilterContext<'_>,
     upstream: &[u8],
@@ -6625,6 +6630,7 @@ fn apply_inference_response_body(
     let mut body = Some(bytes::Bytes::copy_from_slice(upstream));
     let action = filter
         .on_response_body(ctx, &mut body, true)
+        .await
         .expect("response body policy");
     assert!(matches!(action, FilterAction::Continue), "body action: {action:?}");
     body
@@ -7451,7 +7457,7 @@ async fn request_context_reaches_llm_and_mcp_body_hooks() {
         let mut padded = response_body.as_bytes().to_vec();
         padded.resize(4096, b' ');
         let mut body = Some(bytes::Bytes::from(padded));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let parsed: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
         assert!(
             parsed.to_string().contains("correlation_seen"),
@@ -7487,6 +7493,7 @@ async fn inference_round_trip(
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
     body.expect("response body")
@@ -8171,11 +8178,11 @@ async fn assert_early_hints_json_case(filter: &PolicyFilter, with_host: bool, fo
     ctx.response_header = Some(&mut final_head);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     ctx.response_header = None;
-    assert_json_body_after_hints(filter, &mut ctx, forbidden, with_host);
+    assert_json_body_after_hints(filter, &mut ctx, forbidden, with_host).await;
 }
 
 /// Require a split JSON response to stay buffered and receive its final decision.
-fn assert_json_body_after_hints(
+async fn assert_json_body_after_hints(
     filter: &PolicyFilter,
     ctx: &mut crate::HttpFilterContext<'_>,
     forbidden: bool,
@@ -8184,13 +8191,19 @@ fn assert_json_body_after_hints(
     let answer = if forbidden { "SENTINEL" } else { "clean" };
     let upstream = json!({"choices":[{"message":{"content":answer}}]}).to_string();
     let mut first = Some(bytes::Bytes::copy_from_slice(&upstream.as_bytes()[..12]));
-    let first_action = filter.on_response_body(ctx, &mut first, false).expect("first chunk");
+    let first_action = filter
+        .on_response_body(ctx, &mut first, false)
+        .await
+        .expect("first chunk");
     assert!(
         matches!(first_action, FilterAction::Continue),
         "JSON first chunk stays buffered"
     );
     let mut complete = Some(bytes::Bytes::copy_from_slice(upstream.as_bytes()));
-    let eof_action = filter.on_response_body(ctx, &mut complete, true).expect("JSON EOF");
+    let eof_action = filter
+        .on_response_body(ctx, &mut complete, true)
+        .await
+        .expect("JSON EOF");
     assert!(matches!(eof_action, FilterAction::Continue));
     let served = complete.expect("served body");
     assert_json_after_hints_content(&served, &upstream, forbidden);
@@ -8248,20 +8261,23 @@ async fn assert_final_sse_after_hints(filter: &PolicyFilter) {
     ctx.response_header = Some(&mut final_head);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     ctx.response_header = None;
-    assert_sse_stream_body(filter, &mut ctx);
+    assert_sse_stream_body(filter, &mut ctx).await;
 }
 
 /// A genuine final SSE response releases chunks and publishes host output at EOF.
-fn assert_sse_stream_body(filter: &PolicyFilter, ctx: &mut crate::HttpFilterContext<'_>) {
+async fn assert_sse_stream_body(filter: &PolicyFilter, ctx: &mut crate::HttpFilterContext<'_>) {
     let mut first = Some(bytes::Bytes::from_static(b"data: hello\n\n"));
-    let first_action = filter.on_response_body(ctx, &mut first, false).expect("SSE chunk");
+    let first_action = filter
+        .on_response_body(ctx, &mut first, false)
+        .await
+        .expect("SSE chunk");
     assert!(
         matches!(first_action, FilterAction::Release),
         "final SSE must release its chunks"
     );
     assert!(ctx.extensions.get::<PolicyResponseOutput>().is_none());
     let mut eof = Some(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
-    let eof_action = filter.on_response_body(ctx, &mut eof, true).expect("SSE EOF");
+    let eof_action = filter.on_response_body(ctx, &mut eof, true).await.expect("SSE EOF");
     assert!(matches!(eof_action, FilterAction::Continue));
     assert!(
         ctx.extensions.get::<PolicyResponseOutput>().is_some(),
@@ -8349,6 +8365,7 @@ async fn a_streamed_response_releases_the_buffer_on_the_first_chunk() {
     let mut first = Some(bytes::Bytes::from_static(b"data: {\"delta\":\"hi\"}\n\n"));
     let action = filter
         .on_response_body(&mut ctx, &mut first, false)
+        .await
         .expect("response phase ran");
     assert!(
         matches!(action, FilterAction::Release),
@@ -8388,6 +8405,7 @@ async fn metadata_only_response_context_runs_through_ppe_without_buffering_sse()
     let mut body = Some(bytes::Bytes::from_static(b"data: {\"delta\":\"hi\"}\n\n"));
     let action = filter
         .on_response_body(&mut ctx, &mut body, false)
+        .await
         .expect("streaming response phase ran");
     assert!(matches!(action, FilterAction::Release));
     assert!(ctx.extensions.get::<PolicyResponseOutput>().is_none());
@@ -8395,6 +8413,7 @@ async fn metadata_only_response_context_runs_through_ppe_without_buffering_sse()
     let mut body = Some(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("metadata-only response policy ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8446,6 +8465,7 @@ async fn pingora_zero_length_response_dispatches_metadata_policy_on_headers_once
     let mut body = None;
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("defensive EOF callback ran");
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -8515,6 +8535,7 @@ async fn metadata_only_rules_read_response_status_and_headers() {
         let mut body = Some(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
         let body_action = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("metadata response rules ran");
         assert!(matches!(body_action, FilterAction::Continue));
 
@@ -8558,6 +8579,7 @@ async fn buffered_response_policy_reads_http_request_attributes() {
         let mut body = Some(original.clone());
         let action = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("buffered response policy ran");
         assert!(matches!(action, FilterAction::Continue));
 
@@ -8600,6 +8622,7 @@ async fn metadata_only_response_denial_is_published_without_rewriting_the_body()
     let mut body = Some(original.clone());
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("metadata-only denial ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8655,6 +8678,7 @@ async fn read_only_non_streamed_response_publishes_metadata_policy_output() {
     let mut body = Some(original.clone());
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("read-only metadata policy ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8690,6 +8714,7 @@ async fn content_only_response_policy_preserves_host_context_without_dispatch() 
     let mut body = Some(original.clone());
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("host context publication ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8823,6 +8848,7 @@ async fn the_inference_response_half_does_not_claim_mcp_responses() {
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
 
@@ -9371,6 +9397,7 @@ async fn scan_tool_response(filter: &PolicyFilter, upstream: &[u8]) -> bytes::By
     let mut body = Some(bytes::Bytes::copy_from_slice(upstream));
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("tool response policy");
     assert!(
         matches!(action, FilterAction::Continue),
@@ -9616,6 +9643,7 @@ async fn a_post_only_tool_route_dispatches_its_hook() {
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
 
@@ -9655,6 +9683,7 @@ async fn a_tools_call_error_response_skips_post_hook() {
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
     assert_eq!(body.expect("response body"), original);
@@ -9751,7 +9780,7 @@ async fn post_only_exchange(
         "the request must be admitted before a response is simulated; got {action:?}",
     );
     let mut body = Some(bytes::Bytes::from_static(response.as_bytes()));
-    drop(filter.on_response_body(&mut ctx, &mut body, true)?);
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await?);
     Ok(body.expect("response body"))
 }
 
@@ -10152,11 +10181,8 @@ async fn a_result_pipeline_alone_redacts_the_response() {
     );
 
     let mut body = Some(bytes::Bytes::from_static(STRUCTURED_MCP_RESPONSE.as_bytes()));
-    drop(
-        filter
-            .on_response_body(&mut ctx, &mut body, true)
-            .expect("response phase ran"),
-    );
+    let response_phase = filter.on_response_body(&mut ctx, &mut body, true).await;
+    drop(response_phase.expect("response phase ran"));
 
     let served = String::from_utf8_lossy(&body.expect("response body")).into_owned();
     assert!(
@@ -10201,7 +10227,7 @@ async fn large_policy_mutations_preserve_unrelated_request_and_response_content(
     let original_response = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"padding":padding,"ssn":"123-45-6789"}}}).to_string();
     let original_len = original_response.len();
     let mut response = Some(bytes::Bytes::from(original_response));
-    let action = filter.on_response_body(&mut ctx, &mut response, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut response, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     let transformed = response.unwrap();
     assert_eq!(transformed.len(), original_len);
@@ -10252,7 +10278,7 @@ async fn large_policy_response_growth_fails_closed_with_fitted_error() {
     let original_len = original.len();
     let mut response = Some(bytes::Bytes::from(original));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut response, true).await.unwrap(),
         FilterAction::Continue
     ));
     let served = response.unwrap();
@@ -10282,7 +10308,7 @@ async fn large_policy_response_without_identity_emits_a_fitted_error() {
     let original_len = original.len();
     let mut response = Some(bytes::Bytes::from(original));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut response, true).await.unwrap(),
         FilterAction::Continue
     ));
     let served = response.unwrap();
@@ -10333,6 +10359,7 @@ async fn malformed_classified_tool_response_returns_filter_error_without_partial
         let mut body = Some(original.clone());
         let error = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect_err("invalid JSON must surface an inspection error");
         assert!(!error.to_string().contains("123-45-6789"));
         assert_eq!(body, Some(original), "error must not partially rewrite the response");
@@ -10341,7 +10368,7 @@ async fn malformed_classified_tool_response_returns_filter_error_without_partial
         bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"unavailable"}}"#);
     let mut body = Some(upstream_error.clone());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(body, Some(upstream_error));
@@ -10394,6 +10421,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
         let mut body = Some(original.clone());
         let error = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect_err("no result or genuine error cannot be inspected");
         assert!(!error.to_string().contains("confidential-marker"));
         assert_eq!(body, Some(original));
@@ -10417,7 +10445,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
             let original = bytes::Bytes::from(original);
             let mut body = Some(original.clone());
             assert!(matches!(
-                filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+                filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
                 FilterAction::Continue
             ));
             assert_eq!(body, Some(original));
@@ -10425,7 +10453,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
     }
     let mut empty = Some(bytes::Bytes::new());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut empty, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut empty, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(empty, Some(bytes::Bytes::new()));
@@ -10444,7 +10472,7 @@ async fn malformed_unclassified_and_request_only_policy_responses_are_not_newly_
     let original = bytes::Bytes::from_static(b"not a JSON-RPC response");
     let mut body = Some(original.clone());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(body, Some(original.clone()));
@@ -10466,7 +10494,7 @@ async fn malformed_unclassified_and_request_only_policy_responses_are_not_newly_
     ));
     let mut body = Some(original.clone());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(body, Some(original));
@@ -10552,7 +10580,10 @@ async fn hold_tool_response_at_io_boundary(
         drops: Arc::clone(&drops.input),
     }));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, after_callback).unwrap(),
+        filter
+            .on_response_body(&mut ctx, &mut body, after_callback)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     if after_callback {
@@ -10634,7 +10665,7 @@ async fn cancelled_response_io_releases_policy_state_and_owned_body_on_both_side
     ));
     let mut response = Some(bytes::Bytes::from_static(STRUCTURED_MCP_RESPONSE.as_bytes()));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut response, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert!(!response.unwrap().windows(11).any(|part| part == b"123-45-6789"));

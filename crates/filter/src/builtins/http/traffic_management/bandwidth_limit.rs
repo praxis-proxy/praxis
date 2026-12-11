@@ -497,7 +497,7 @@ impl HttpFilter for BandwidthLimitFilter {
         Ok(self.pace(ctx, upload_chunk(body.as_ref(), end_of_stream, ctx.request_body_mode)))
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -980,7 +980,7 @@ mod tests {
             BodyAccess::ReadWrite(BodyRequirement::Optional)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             _ctx: &mut HttpFilterContext<'_>,
             body: &mut Option<Bytes>,
@@ -1023,7 +1023,12 @@ mod tests {
         ctx.response_body_mode = BodyMode::Stream;
         expect_continue(&pipeline.execute_http_request(&mut ctx).await.unwrap());
         let mut body = Some(Bytes::from(vec![b'x'; 1000]));
-        expect_continue(&pipeline.execute_http_response_body(&mut ctx, &mut body, false).unwrap());
+        expect_continue(
+            &pipeline
+                .execute_http_response_body(&mut ctx, &mut body, false)
+                .await
+                .unwrap(),
+        );
         let output = body.unwrap();
         assert_eq!(output.len(), 100);
         let mut plan = crate::bandwidth::take_download(&mut ctx.extensions).unwrap();

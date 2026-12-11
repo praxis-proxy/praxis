@@ -421,8 +421,8 @@ async fn depth_exceeded_error() {
     );
 }
 
-#[test]
-fn response_shrink_is_padded() {
+#[tokio::test]
+async fn response_shrink_is_padded() {
     let filter = parse_filter(
         r#"
         response_remove:
@@ -434,7 +434,7 @@ fn response_shrink_is_padded() {
     let original = Bytes::from_static(br#"{"keep":1,"secret":"x"}"#);
     let orig_len = original.len();
     let mut body = Some(original);
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::BodyDone));
     let out = body.unwrap();
     assert_eq!(out.len(), orig_len, "padded to original Content-Length");
@@ -445,8 +445,8 @@ fn response_shrink_is_padded() {
     );
 }
 
-#[test]
-fn large_response_removal_is_valid_and_fits_committed_length() {
+#[tokio::test]
+async fn large_response_removal_is_valid_and_fits_committed_length() {
     let req = crate::test_utils::make_request(http::Method::GET, "/");
     let secret = "s".repeat(1_048_576);
     for (input, expected) in [
@@ -459,7 +459,7 @@ fn large_response_removal_is_valid_and_fits_committed_length() {
         let original_len = input.len();
         let mut body = Some(Bytes::from(input));
         assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             FilterAction::BodyDone
         ));
         let output = body.unwrap();
@@ -1373,7 +1373,7 @@ async fn content_types_matching_response_processes_body() {
 
     let original = br#"{"keep":1,"secret":"x"}"#;
     let mut body = Some(Bytes::from_static(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::BodyDone));
     let out = body.unwrap();
     assert!(out.starts_with(br#"{"keep":1}"#), "secret should be removed");
@@ -1401,7 +1401,7 @@ async fn content_types_nonmatching_response_passes_through() {
 
     let original = br#"{"keep":1,"secret":"x"}"#;
     let mut body = Some(Bytes::from_static(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "non-matching content type must pass through"
@@ -1431,7 +1431,7 @@ async fn content_types_set_but_response_ops_empty_passes_through() {
 
     let original = br#"{"keep":1,"secret":"x"}"#;
     let mut body = Some(Bytes::from_static(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "empty response ops should not process body"
@@ -1470,7 +1470,7 @@ async fn invalid_utf8_obeys_request_and_response_failure_policies() {
         assert_eq!(ctx.filter_metadata.get("trusted"), Some("keep"));
 
         let mut response = Some(original.clone());
-        let action = filter.on_response_body(&mut ctx, &mut response, true);
+        let action = filter.on_response_body(&mut ctx, &mut response, true).await;
         assert_invalid_utf8_policy(mode, action);
         assert_eq!(response.as_ref(), Some(&original));
         assert_eq!(ctx.filter_metadata.get("trusted"), Some("keep"));
