@@ -604,9 +604,12 @@ pub(super) enum ResponseCustomState {
 /// `global.defaults.llm`. A policy with neither HTTP rules nor request
 /// assertions admits it on identity. A body with no usable `model` under
 /// `llm.require_model: false` runs the same HTTP admission after parsing and
-/// classification checks. MCP-only policies with `require_protocol_metadata:
-/// false` still admit unclassified requests on identity alone and warn when
-/// HTTP rules or request assertions exist. Classified non-entity MCP methods
+/// classification checks. On a policy with MCP entity routes, no inference routes and
+/// `require_protocol_metadata: true`, a request of any method whose body is
+/// zero bytes, such as a `GET` or `DELETE`, runs the same HTTP admission
+/// instead of being rejected for missing classification. MCP-only policies
+/// with `require_protocol_metadata: false` still admit unclassified requests
+/// on identity alone and warn when HTTP rules or request assertions exist. Classified non-entity MCP methods
 /// also retain their identity-only admission.
 ///
 /// On a policy with `llm:` routes, any request body without `mcp.method`
@@ -2733,7 +2736,8 @@ impl PolicyFilter {
         None
     }
 
-    /// Admit an unclassified HTTP fallback on an inference policy: the gate's identity,
+    /// Admit an unclassified HTTP fallback (a bodyless request, or an inference
+    /// body without a model): the gate's identity,
     /// then HTTP authorization, delegation and assertions when the policy
     /// installs any; identity alone otherwise.
     ///
@@ -3376,6 +3380,11 @@ impl HttpFilter for PolicyFilter {
             return Ok(action);
         }
 
+        // A streamed body arrives in chunks, so remember whether any carried bytes.
+        if body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+            state_mut(ctx).request_body_seen = true;
+        }
+
         // Entity CMF dispatch waits for the full body so the protocol
         // classifier has finished writing route metadata.
         if !end_of_stream {
@@ -3437,6 +3446,11 @@ impl HttpFilter for PolicyFilter {
 
             // Report missing classification before a missing inference model.
             if self.mcp_routes && (!self.llm_routes || carries_envelope) && self.cfg.require_protocol_metadata {
+                // No body bytes means nothing a classifier could have read.
+                if !state(ctx).is_some_and(|request| request.request_body_seen) {
+                    tracing::trace!(target: "policy.filter", "request carries no body; no entity dispatch");
+                    return Box::pin(self.admit_http_fallback(ctx)).await;
+                }
                 tracing::error!(
                     target: "policy.filter",
                     "policy declares entity routes (tool/prompt/resource) which require a protocol \

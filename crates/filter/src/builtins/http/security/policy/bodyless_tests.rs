@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use bytes::Bytes;
 use http::{HeaderValue, Method};
 use ppe::{
     praxis_policy_core::{
@@ -54,6 +55,17 @@ const ALICE_ONLY: &str = "  authorization:
       - \"require(subject.id == 'alice')\"
 routes:
   - llm: \"*\"
+    authorization:
+      pre_invocation:
+        - \"allow\"
+";
+
+/// Global rule admitting only `alice`, beside a tool route.
+const TOOL_ALICE_ONLY: &str = "  authorization:
+    pre_invocation:
+      - \"require(subject.id == 'alice')\"
+routes:
+  - tool: echo
     authorization:
       pre_invocation:
         - \"allow\"
@@ -366,7 +378,7 @@ async fn a_fallback_without_a_model_enforces_http_admission() {
                             FilterAction::Continue
                         ));
                     }
-                    let mut body = Some(bytes::Bytes::from(input));
+                    let mut body = Some(Bytes::from(input));
                     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
                     assert_eq!(
                         status(&action),
@@ -382,6 +394,90 @@ async fn a_fallback_without_a_model_enforces_http_admission() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bodyless_request_on_a_tool_policy_runs_the_global_http_rules() {
+    let (_dir, path, _count) = policy("test/bodyless-tool-methods", TOOL_ALICE_ONLY);
+    let filter = filter(path);
+    assert_eq!(filter.derived_shape(), (true, true));
+    for method in [Method::GET, Method::DELETE, Method::POST] {
+        for body in [None, Some(Bytes::new())] {
+            let req = request(method.clone(), "/mcp", "bob");
+            let action = body_phase_with(&filter, &mut context(&req), body.clone()).await;
+            assert_eq!(status(&action), Some(403), "{method} {body:?}");
+            let req = request(method.clone(), "/mcp", "alice");
+            let action = body_phase_with(&filter, &mut context(&req), body.clone()).await;
+            assert_eq!(status(&action), None, "{method} {body:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_delete_beside_inference_routes_still_needs_a_model() {
+    let (_dir, path, _count) = policy(
+        "test/bodyless-tool-and-llm",
+        &format!("{TOOL_ALICE_ONLY}  - llm: \"*\"\n    authorization:\n      pre_invocation:\n        - \"allow\"\n"),
+    );
+    let filter = filter(path);
+    let req = request(Method::DELETE, "/mcp", "alice");
+    let action = body_phase(&filter, &mut context(&req)).await;
+    let FilterAction::Reject(rejection) = action else {
+        panic!("expected a rejection, got {action:?}");
+    };
+    assert!(
+        rejection
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-policy-violation") && value == "llm.model_missing"),
+        "{:?}",
+        rejection.headers
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_without_classification_on_a_tool_policy_is_still_rejected() {
+    let (_dir, path, _count) = policy("test/bodyless-tool-body", TOOL_ALICE_ONLY);
+    let filter = filter(path);
+    for body in [
+        "{}",
+        " ",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#,
+    ] {
+        let req = request(Method::POST, "/mcp", "alice");
+        let action = body_phase_with(&filter, &mut context(&req), Some(Bytes::from(body))).await;
+        let FilterAction::Reject(rejection) = action else {
+            panic!("{body}: expected a rejection, got {action:?}");
+        };
+        assert_eq!(rejection.status, 500, "{body}");
+        assert!(
+            rejection
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("x-policy-violation")
+                    && value == "config.missing_protocol_metadata"),
+            "{body}: {:?}",
+            rejection.headers
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_body_ending_in_an_empty_chunk_is_not_bodyless() {
+    let (_dir, path, _count) = policy("test/bodyless-tool-streamed", TOOL_ALICE_ONLY);
+    let filter = filter(path);
+    for last in [None, Some(Bytes::new())] {
+        let req = request(Method::POST, "/mcp", "alice");
+        let mut ctx = context(&req);
+        let mut chunk = Some(Bytes::from_static(b"{\"jsonrpc\":\"2.0\"}"));
+        let first = filter.on_request_body(&mut ctx, &mut chunk, false).await.unwrap();
+        assert!(matches!(first, FilterAction::Continue), "{last:?}: {first:?}");
+        let action = body_phase_with(&filter, &mut ctx, last.clone()).await;
+        assert!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
+            "{last:?}: the earlier chunk carried bytes, got {action:?}"
+        );
     }
 }
 
@@ -541,7 +637,16 @@ fn context(req: &crate::Request) -> HttpFilterContext<'_> {
 
 /// Run the bodyless body phase.
 async fn body_phase(filter: &PolicyFilter, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
-    filter.on_request_body(ctx, &mut None, true).await.unwrap()
+    body_phase_with(filter, ctx, None).await
+}
+
+/// Run the final body phase over `body`.
+async fn body_phase_with(
+    filter: &PolicyFilter,
+    ctx: &mut HttpFilterContext<'_>,
+    mut body: Option<Bytes>,
+) -> FilterAction {
+    filter.on_request_body(ctx, &mut body, true).await.unwrap()
 }
 
 /// The status of a rejection, or `None` when admitted.
