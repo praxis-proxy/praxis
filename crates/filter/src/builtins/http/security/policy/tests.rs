@@ -8017,6 +8017,26 @@ async fn responses_output_text_reaches_completion_policy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn web_search_result_titles_stay_out_of_completion_policy() {
+    let (_dir, path) = write_llm_output_rule(
+        "result == 'SENTINEL' | result == 'SENTINELclean' | result == 'cleanSENTINEL': deny('withheld', 'output_withheld')",
+    );
+    let filter = build_read_write_filter(path);
+    // The rule fires on the assistant's own text.
+    let own_text = json!({"content":[{"type":"text","text":"SENTINEL"}]}).to_string();
+    assert_json_completion_withheld(&filter, own_text.as_bytes()).await;
+    // An unrelated web search result's page title is not assistant output.
+    let upstream = json!({"type":"message","role":"assistant","content":[
+        {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[
+            {"type":"web_search_result","url":"https://example.com/page","title":"SENTINEL","encrypted_content":"opaque"}
+        ]},
+        {"type":"text","text":"clean"}
+    ]})
+    .to_string();
+    assert_json_completion_unchanged(&filter, upstream.as_bytes()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chat_tool_arguments_reach_completion_policy() {
     let (_dir, path) =
         write_llm_output_rule("result == 'cleanSENTINEL' | result == 'SENTINEL': deny('withheld', 'output_withheld')");
