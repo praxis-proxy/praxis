@@ -3728,6 +3728,30 @@ fn transport_error_keeps_the_http2_class_on_the_attempt() {
     }
 }
 
+#[test]
+fn request_progress_dial_counter_increments_only_when_dial_starts() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    let counter = Arc::new(AtomicU32::new(0));
+    let progress = RequestProgress::with_dial_counter(Arc::clone(&counter));
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    assert!(!progress.dial_started());
+
+    progress.mark_dial_started();
+    assert!(progress.dial_started());
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+    progress.mark_dial_started();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "a second mark_dial_started on the same attempt must not double-count"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // HTTP/2 response trailers (#1740)
 // -----------------------------------------------------------------------------

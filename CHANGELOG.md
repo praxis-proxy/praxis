@@ -19,6 +19,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Filtered callouts expose dial accounting through
+  `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
+  (`outcome`, optional `transport_failure`, `dial_attempts`) and the same
+  fields on `OutboundHttpOutcome`. `dial_attempts` increments when
+  `RequestProgress` marks dial start (after circuit/admission), so open-circuit
+  and admission timeouts stay at zero and cancellation after dial start still
+  keeps the count. Upload pacing timeouts surface `DeadlineExceeded`; a genuine
+  upstream 504 leaves `transport_failure` unset (#1753).
+
 - Buffered sub-responses expose terminal HTTP/2 trailers as
   `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
   trailer block (or an adapter that cannot surface one); `Some` is the

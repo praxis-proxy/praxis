@@ -1274,6 +1274,7 @@ mod tests {
                     },
                 )),
                 transport_failure: Some(failure),
+                dial_attempts: 1,
             };
             assert_eq!(super::delivery_status(result).await, Err(expected));
         }
@@ -1304,6 +1305,7 @@ mod tests {
                     body: Box::new(FailingDeliveryBody(Some(error), true)),
                 }),
                 transport_failure: None,
+                dial_attempts: 1,
             };
             assert_eq!(super::delivery_status(outcome).await, Err(expected));
         }

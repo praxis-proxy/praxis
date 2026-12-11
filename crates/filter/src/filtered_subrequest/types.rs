@@ -107,10 +107,6 @@ pub(crate) enum ResponseOrigin {
 
 /// Transport failure classification used to synthesize a gateway response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(feature = "chain-binding"),
-    expect(unreachable_pub, reason = "the chain-binding API exposes this classification")
-)]
 #[non_exhaustive]
 pub enum TransportFailure {
     /// Admission control timed out before dispatch.
@@ -222,6 +218,11 @@ pub(crate) struct OpenedSubrequest {
     pub(crate) continuation: FilteredSubrequestContinuation,
     /// Buffered or pull-based response source.
     pub(crate) kind: OpenedResponse,
+    /// How many transport dials this callout started.
+    ///
+    /// Zero when outbound filters rejected the exchange before any dial. Address
+    /// fallback increments once per dialed peer.
+    pub(crate) dial_attempts: u32,
 }
 
 /// Internal result before owned continuation state is captured.
@@ -264,6 +265,8 @@ pub(crate) struct FilteredSubrequestError {
     pub(crate) extensions: RequestExtensions,
     /// Typed response-size-overflow detail, when this error is an overflow.
     pub(crate) too_large: Option<ResponseTooLargeInfo>,
+    /// Transport dials started before this error, when known.
+    pub(crate) dial_attempts: u32,
 }
 
 // -----------------------------------------------------------------------------
@@ -331,6 +334,24 @@ pub enum CalloutOutcome {
         /// The effective limit that was exceeded.
         limit: usize,
     },
+}
+
+/// Classified callout result with Core transport facts for attempt metrics.
+///
+/// Returned by
+/// [`run_classified_detailed`](super::FilteredSubrequestExecutor::run_classified_detailed).
+/// `dial_attempts` is the number of transport dials Core started (peer-prep
+/// failures do not count); it is zero when outbound filters reject before any
+/// dial. `transport_failure` is set only when Core synthesized the gateway
+/// response from a transport error.
+#[non_exhaustive]
+pub struct ClassifiedCallout {
+    /// Response or size-limit outcome seen by the caller.
+    pub outcome: CalloutOutcome,
+    /// Transport failure behind a synthesized gateway response, when present.
+    pub transport_failure: Option<TransportFailure>,
+    /// Transport dials started for this callout.
+    pub dial_attempts: u32,
 }
 
 // -----------------------------------------------------------------------------

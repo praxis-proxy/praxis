@@ -910,6 +910,18 @@ fn classify_admission_timeout_returns_503() {
 }
 
 #[test]
+fn classify_admission_unavailable_returns_503() {
+    let error = praxis_core::subrequest::SubRequestError::AdmissionUnavailable { max_connections: 0 };
+    let (status, kind) = super::transport::classify_transport_failure(&error);
+    assert_eq!(status, 503, "AdmissionUnavailable should return 503");
+    assert_eq!(
+        kind,
+        super::TransportFailure::AdmissionTimeout,
+        "non-waiting admission refusal classifies like AdmissionTimeout"
+    );
+}
+
+#[test]
 fn classify_connect_returns_502() {
     let error = praxis_core::subrequest::SubRequestError::Connect("refused".to_owned());
     let (status, kind) = super::transport::classify_transport_failure(&error);
@@ -1932,6 +1944,175 @@ async fn run_falls_back_to_next_staged_address_on_connection_refusal() {
         response.body,
         bytes::Bytes::from_static(b"ok"),
         "the response must come from the live fallback backend"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_detailed_counts_each_address_fallback_dial() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+    let (live_addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("[]").unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let client = SubRequestClient::new(crate::test_support::connector(1, None));
+    let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+
+    let staged = super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(dead.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    let fallback = super::StagedUpstreamFallback(vec![dead, live_addr]);
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(staged);
+    extensions.insert(fallback);
+
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, extensions, deadline)
+        .await
+        .expect("fallback should succeed on the live address");
+    backend.abort();
+
+    assert_eq!(
+        classified.dial_attempts, 2,
+        "refused primary plus live fallback must each count as one dial"
+    );
+    assert!(
+        classified.transport_failure.is_none(),
+        "a successful fallback response is not a transport failure"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_detailed_admission_timeout_reports_zero_dials_buffered() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("[]").unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let client = SubRequestClient::new(crate::test_support::connector(1, Some(0)).without_admission_wait());
+    let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+
+    let staged = super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(dead.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(staged);
+
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, extensions, deadline)
+        .await
+        .expect("admission refusal still returns a classified callout");
+
+    assert_eq!(
+        classified.dial_attempts, 0,
+        "zero-slot without_admission_wait refuses before mark_dial_started, so dial_attempts stays 0"
+    );
+    assert_eq!(
+        classified.transport_failure,
+        Some(super::TransportFailure::AdmissionTimeout),
+        "non-waiting admission refusal classifies as AdmissionTimeout, not DeadlineExceeded"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_detailed_admission_timeout_reports_zero_dials_streaming() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("[]").unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let client = SubRequestClient::new(crate::test_support::connector(1, Some(0)).without_admission_wait());
+    let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+
+    let staged = super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(dead.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(staged);
+    extensions.insert(crate::StagedResponseMode(crate::SubRequestResponseMode::Streaming));
+
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, extensions, deadline)
+        .await
+        .expect("streaming admission refusal still returns a classified callout");
+
+    assert_eq!(
+        classified.dial_attempts, 0,
+        "streaming zero-slot without_admission_wait refuses before mark_dial_started, so dial_attempts stays 0"
+    );
+    assert_eq!(
+        classified.transport_failure,
+        Some(super::TransportFailure::AdmissionTimeout),
+        "streaming non-waiting admission refusal classifies as AdmissionTimeout, not DeadlineExceeded"
     );
 }
 
@@ -4834,7 +5015,7 @@ async fn outer_deadline_settles_nested_circuit() {
             Instant::now() + Duration::from_millis(150),
             extensions,
         );
-        let super::OpenedSubrequest { continuation, kind } = match executor.execute(input).await {
+        let super::OpenedSubrequest { continuation, kind, .. } = match executor.execute(input).await {
             Ok(opened) => opened,
             Err(error) => panic!("nested circuit timeout failed: {}", error.into_parts().0),
         };
@@ -5168,13 +5349,18 @@ async fn run_classified_real_upstream_502_is_not_response_too_large() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let outcome = executor
-        .run_classified(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
         .await
         .expect("a real upstream 502 must not surface as an error");
     backend.abort();
 
-    match outcome {
+    assert_eq!(classified.dial_attempts, 1, "one live address must dial once");
+    assert!(
+        classified.transport_failure.is_none(),
+        "a genuine upstream 502 must not look like a Core-synthesized transport failure"
+    );
+    match classified.outcome {
         crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => {
             assert_eq!(response.status, 502, "a real upstream 502 must be delivered as-is");
             assert_eq!(
@@ -5188,6 +5374,57 @@ async fn run_classified_real_upstream_502_is_not_response_too_large() {
         },
         crate::CalloutOutcome::ResponseTooLarge { .. } => {
             panic!("a genuine upstream 502 must not be classified as ResponseTooLarge")
+        },
+    }
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_real_upstream_504_leaves_transport_failure_unset() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\n\r\ntimeout").await;
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&buffered_chain_yaml(addr, "")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let executor = buffered_executor(1_048_576);
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+        .await
+        .expect("a real upstream 504 must not surface as an error");
+    backend.abort();
+
+    assert_eq!(classified.dial_attempts, 1, "one live address must dial once");
+    assert!(
+        classified.transport_failure.is_none(),
+        "a genuine upstream 504 must leave transport_failure unset"
+    );
+    match classified.outcome {
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => {
+            assert_eq!(response.status, 504, "a real upstream 504 must be delivered as-is");
+            assert_eq!(
+                response.body,
+                bytes::Bytes::from_static(b"timeout"),
+                "its body must survive"
+            );
+        },
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { .. }) => {
+            panic!("a small buffered backend must not stream")
+        },
+        crate::CalloutOutcome::ResponseTooLarge { .. } => {
+            panic!("a genuine upstream 504 must not be classified as ResponseTooLarge")
         },
     }
 }
@@ -5391,7 +5628,7 @@ async fn outer_deadline_response_lifecycle_is_once() {
                     },
                 extensions,
             );
-            let super::OpenedSubrequest { continuation, kind } = match executor.execute(input).await {
+            let super::OpenedSubrequest { continuation, kind, .. } = match executor.execute(input).await {
                 Ok(opened) => opened,
                 Err(error) => panic!("nested timeout lifecycle failed: {}", error.into_parts().0),
             };
@@ -5758,13 +5995,21 @@ async fn selected_upstream_reject_short_circuits_before_dialing() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let response = match executor
-        .run(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
         .await
-        .expect("run should return the local rejection")
-    {
-        crate::CalloutResponse::Buffered(response) => response,
-        crate::CalloutResponse::Streaming { .. } => panic!("a local rejection must be buffered"),
+        .expect("run should return the local rejection");
+
+    assert_eq!(
+        classified.dial_attempts, 0,
+        "outbound rejection before dial must leave dial_attempts at zero"
+    );
+    let response = match classified.outcome {
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => response,
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { .. }) => {
+            panic!("a local rejection must be buffered")
+        },
+        crate::CalloutOutcome::ResponseTooLarge { .. } => panic!("local rejection is not a body overflow"),
     };
 
     assert_eq!(
@@ -6388,7 +6633,7 @@ impl crate::HttpFilter for BranchCalloutFilter {
             std::mem::take(&mut ctx.extensions),
         );
         match Box::pin(self.executor.execute(input)).await {
-            Ok(super::OpenedSubrequest { continuation, kind }) => {
+            Ok(super::OpenedSubrequest { continuation, kind, .. }) => {
                 if let super::OpenedResponse::Complete(outcome) = kind {
                     self.responses.lock().unwrap().push(outcome.response.headers);
                 }
@@ -6569,7 +6814,7 @@ async fn run_keeping_extensions(
 ) {
     let input = super::FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
     match Box::pin(executor.execute(input)).await {
-        Ok(super::OpenedSubrequest { continuation, kind }) => {
+        Ok(super::OpenedSubrequest { continuation, kind, .. }) => {
             let super::OpenedResponse::Complete(outcome) = kind else {
                 panic!("the chain is buffered")
             };
@@ -6735,6 +6980,53 @@ async fn sibling_local_response_does_not_inherit_the_previous_chains_bandwidth()
         "an unlimited sibling must not wait on the spent budget"
     );
     assert_eq!(sibling.body, bytes::Bytes::from_static(b"ok"));
+}
+
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_upload_pacing_timeout_is_deadline_exceeded() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    const RATE: u64 = 1_024;
+    const DEADLINE: Duration = Duration::from_millis(200);
+
+    let (addr, _recorded) = spawn_recording_backend(http_ok(b"ok")).await;
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, RATE, RATE, false)).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let executor = buffered_executor(1_048_576);
+    let request = crate::SubRequest {
+        method: http::Method::POST,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::from(vec![b'u'; 8192]),
+    };
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, paced_extensions(), Instant::now() + DEADLINE)
+        .await
+        .expect("upload pacing timeout is a classified local response");
+
+    assert_eq!(
+        classified.transport_failure,
+        Some(super::TransportFailure::DeadlineExceeded),
+        "upload pacing timeout must surface DeadlineExceeded, not a bare upstream 504"
+    );
+    match classified.outcome {
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => {
+            assert_eq!(response.status, 504, "pacing timeout still returns HTTP 504");
+        },
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { .. }) => {
+            panic!("pacing timeout must be buffered, not streaming")
+        },
+        crate::CalloutOutcome::ResponseTooLarge { .. } => {
+            panic!("pacing timeout must not classify as ResponseTooLarge")
+        },
+    }
 }
 
 #[cfg(feature = "bandwidth")]
