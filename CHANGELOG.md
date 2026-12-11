@@ -31,6 +31,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Experimental managed WebSocket applications can stream filtered HTTP
   callouts through the claiming filter's configured outbound chain.
 
+- `HttpFilterContext::request_header_change` reports what earlier filters
+  did to a request header (`Value`, `Removed`, or `Absent` for unchanged),
+  including changes made on earlier body pre-read passes, which
+  `pending_header_value` does not see. A filter that copies request headers
+  onto its own outbound calls reads it to forward what the upstream will
+  receive (praxis-proxy/ai#2385).
+
 - Buffered sub-responses expose terminal HTTP/2 trailers as
   `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
   trailer block (or an adapter that cannot surface one); `Some` is the
