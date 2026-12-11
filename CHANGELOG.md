@@ -28,6 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keeps the count. Upload pacing timeouts surface `DeadlineExceeded`; a genuine
   upstream 504 leaves `transport_failure` unset (#1753).
 
+- Experimental managed WebSocket applications can stream filtered HTTP
+  callouts through the claiming filter's configured outbound chain.
+
 - Buffered sub-responses expose terminal HTTP/2 trailers as
   `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
   trailer block (or an adapter that cannot surface one); `Some` is the

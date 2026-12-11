@@ -1,0 +1,39 @@
+# Managed WebSocket HTTP Callout
+#
+# An embedded application accepts a WebSocket and streams an HTTP callout response.
+#
+# Usage:
+#   cargo test -p praxis-tests-integration --features managed-websocket,chain-binding --test suite managed_callout_streams_and_cancels
+#
+# Register managed_bridge before building the pipeline, as the integration
+# test does. The filter claims GET /bridge and declares streaming support.
+
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    upgrade_policy:
+      default: deny
+      protocols:
+        websocket: passthrough
+    filter_chains: [ main ]
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: managed_bridge
+        outbound_chain:
+          name: bridge_backend
+          filters:
+            - filter: request_id
+            - filter: router
+              routes:
+                - path_prefix: "/"
+                  cluster: backend
+            - filter: load_balancer
+              clusters:
+                - name: backend
+                  endpoints:
+                    - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true

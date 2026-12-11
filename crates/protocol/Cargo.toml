@@ -13,6 +13,7 @@ readme.workspace = true
 name = "praxis_protocol"
 
 [features]
+chain-binding = ["praxis-filter/chain-binding"]
 # Shared byte-budget types used by protocol adapters. Off by default.
 bandwidth = ["praxis-filter/bandwidth"]
 # TLS and HTTPS active probes. Off by default.

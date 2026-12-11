@@ -105,3 +105,17 @@ pipeline continues, Praxis returns 403 when filters rewrite the target, skip
 the owner, or the owner declines. Exclude the reserved GET from path rewrites.
 Pipeline construction rejects duplicate paths, branch-local reservations,
 and owners configured with `failure_mode: open`.
+
+
+### Filtered HTTP callouts
+
+With chain binding enabled, a managed WebSocket application can use
+`ManagedWebSocketContext::send_http` to dispatch an operation through the
+claiming filter's configured outbound HTTP chain. Declare streaming support
+on that filter and configure the chain to select the destination. Supply
+finite body budgets and an absolute deadline for each operation.
+
+Consume the filtered response incrementally. Race body reads and WebSocket
+sends against both the operation deadline and
+`ManagedWebSocketContext::closed`. Dropping an in-flight call or the response
+body ends its ownership of the upstream exchange.

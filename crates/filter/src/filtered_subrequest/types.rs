@@ -75,6 +75,14 @@ impl SubrequestRuntime {
         }
     }
 
+    /// Set the downstream connection's client and local socket addresses.
+    #[must_use]
+    pub const fn with_socket_addresses(mut self, client: Option<SocketAddr>, local: Option<SocketAddr>) -> Self {
+        self.client_socket_addr = client;
+        self.local_socket_addr = local;
+        self
+    }
+
     /// Capture every downstream attribute of `ctx`, including the
     /// connection's client and local socket addresses.
     #[must_use]
