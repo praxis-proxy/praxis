@@ -103,7 +103,8 @@ pub enum HandshakeFailure {
     /// isn't valid yet too.
     CertExpired,
 
-    /// The client closed the connection mid-handshake.
+    /// The client closed the connection mid-handshake, or sent
+    /// `close_notify` or `user_canceled` before it ended.
     ClientHungUp,
 
     /// Any other failure.
@@ -170,6 +171,9 @@ impl HandshakeFailure {
                 Self::ClientRejectedCert
             },
             rustls::Error::AlertReceived(AlertDescription::CertificateExpired) => Self::CertExpired,
+            rustls::Error::AlertReceived(AlertDescription::CloseNotify | AlertDescription::UserCanceled) => {
+                Self::ClientHungUp
+            },
             rustls::Error::InvalidMessage(
                 InvalidMessage::InvalidContentType
                 | InvalidMessage::UnknownProtocolVersion
@@ -357,6 +361,20 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_closes_mid_handshake_hung_up() {
+        let (ca, resolver) = resolver("api.example.com");
+        let mut server = ServerConnection::new(server_config(&resolver)).expect("server");
+        let name = ServerName::try_from("api.example.com".to_owned()).expect("server name");
+        let mut client = ClientConnection::new(client_config(Some(&ca)), name).expect("client");
+        client_to_server(&mut client, &mut server);
+        server.process_new_packets().expect("the ClientHello");
+        client.send_close_notify();
+        client_to_server(&mut client, &mut server);
+        let failed = server.process_new_packets().expect_err("closed mid-handshake");
+        assert_eq!(resolver.classify(&failed), HandshakeFailure::ClientHungUp, "{failed}");
+    }
+
+    #[test]
     fn closed_connections_are_hang_ups() {
         for kind in [
             io::ErrorKind::UnexpectedEof,
@@ -373,6 +391,13 @@ mod tests {
             HandshakeFailure::classify(&io::Error::other("boom")),
             HandshakeFailure::HandshakeFailed
         );
+        for alert in [AlertDescription::CloseNotify, AlertDescription::UserCanceled] {
+            assert_eq!(
+                HandshakeFailure::classify(&rustls::Error::AlertReceived(alert)),
+                HandshakeFailure::ClientHungUp,
+                "{alert:?}"
+            );
+        }
         let nested = io::Error::other(io::Error::from(io::ErrorKind::ConnectionReset));
         assert_eq!(
             HandshakeFailure::classify(&nested),

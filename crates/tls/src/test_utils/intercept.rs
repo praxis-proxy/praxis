@@ -7,7 +7,7 @@
 use std::{path::Path, time::SystemTime};
 
 use openssl::{
-    asn1::{Asn1Object, Asn1OctetString, Asn1Time},
+    asn1::{Asn1Object, Asn1OctetString, Asn1Time, Asn1Type},
     bn::BigNum,
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
@@ -67,6 +67,10 @@ pub enum TestCaFlaw {
     DirectoryConstrained,
     /// A critical extension that no verifier recognizes.
     UnknownCriticalExtension,
+    /// Not a defect: for a rollover CA, its issuer's common name as a
+    /// `PrintableString` rather than a `UTF8String`, which still names the
+    /// same CA (RFC 5280 Section 7.1).
+    PrintableSubject,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -119,7 +123,26 @@ pub fn gen_intermediate_ca(key_type: TestCaKey, issuer: &TestInterceptCa) -> Tes
 /// Panics if OpenSSL or the temp dir fails.
 pub fn gen_rollover_ca(key_type: TestCaKey, flaw: TestCaFlaw, issuer: &TestInterceptCa) -> TestInterceptCa {
     let key = gen_key(key_type);
-    let cert = build_named_ca(&key, issuer.cert.subject_name(), flaw, Some(issuer));
+    let name = if flaw == TestCaFlaw::PrintableSubject {
+        let common_name = issuer
+            .cert
+            .subject_name()
+            .entries_by_nid(Nid::COMMONNAME)
+            .next()
+            .unwrap();
+        let mut printable = X509NameBuilder::new().unwrap();
+        printable
+            .append_entry_by_nid_with_type(
+                Nid::COMMONNAME,
+                &common_name.data().to_string().unwrap(),
+                Asn1Type::PRINTABLESTRING,
+            )
+            .unwrap();
+        printable.build()
+    } else {
+        issuer.cert.subject_name().to_owned().unwrap()
+    };
+    let cert = build_named_ca(&key, &name, flaw, Some(issuer));
     let mut pem = cert.to_pem().expect("cert PEM");
     pem.extend(issuer.cert.to_pem().expect("issuer PEM"));
     write_ca(cert, key, &pem)
@@ -219,7 +242,8 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         | TestCaFlaw::PathLenZero
         | TestCaFlaw::NameConstrained
         | TestCaFlaw::DirectoryConstrained
-        | TestCaFlaw::UnknownCriticalExtension => (-1, 365),
+        | TestCaFlaw::UnknownCriticalExtension
+        | TestCaFlaw::PrintableSubject => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();

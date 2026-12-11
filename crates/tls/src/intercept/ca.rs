@@ -77,15 +77,16 @@ impl InterceptCa {
     ///
     /// The certificate file holds the signing CA, optionally followed by its
     /// issuers in order, each valid now. The key is unencrypted PKCS#8,
-    /// PKCS#1 or SEC1: RSA of at least 2048 bits, or EC P-256 or P-384. A CA
-    /// with a certificate in its chain that expires within 30 days, or
-    /// without `nameConstraints` or a subject key identifier, loads with a
-    /// warning.
+    /// PKCS#1 or SEC1: RSA of at least 2048 bits, or EC P-256 or P-384, in a
+    /// file other users can't read. A CA loads with a warning when a
+    /// certificate in its chain expires within 30 days, when none has
+    /// `nameConstraints`, or when the signer has no subject key identifier.
     ///
     /// # Errors
     ///
     /// - [`TlsError::FileLoadError`] when a file can't be read or parsed.
-    /// - [`TlsError::WorldReadableKey`] when every user can read the key.
+    /// - [`TlsError::WorldReadableKey`] when every user can read the key, as they can a Kubernetes Secret volume's
+    ///   files at its default mode, 0644.
     /// - [`TlsError::InterceptCaRefused`], naming the certificate file, when the signer isn't a CA, its key usage lacks
     ///   `keyCertSign`, it isn't valid yet or has expired, or an issuer after it didn't issue the one before it, isn't
     ///   valid now, or isn't a CA that may issue server certificates; when a path length is exceeded; when OpenSSL
@@ -415,20 +416,11 @@ struct ChainLimits {
 
 impl ChainLimits {
     /// Fold in one certificate. An issuer must be a CA that may issue server
-    /// certificates, and a path length must allow the `cas_below` CA
-    /// certificates between this one and the leaf.
-    fn add(&mut self, cert: &X509Certificate<'_>, issuer: bool, cas_below: u32) -> Result<(), String> {
+    /// certificates. Path lengths are left to [`verify_chain`], which tells
+    /// a self-issued CA by comparing names as RFC 5280 does.
+    fn add(&mut self, cert: &X509Certificate<'_>, issuer: bool) -> Result<(), String> {
         if issuer {
             check_usage(cert)?;
-        }
-        let path_len = cert
-            .basic_constraints()
-            .map_err(|err| format!("unreadable basicConstraints: {err}"))?
-            .and_then(|ext| ext.value.path_len_constraint);
-        if let Some(limit) = path_len.filter(|limit| *limit < cas_below) {
-            return Err(format!(
-                "its path length allows {limit} CA certificates below it, but {cas_below} are"
-            ));
         }
         let validity = cert.validity();
         self.not_before = self.not_before.max(validity.not_before.timestamp());
@@ -438,27 +430,29 @@ impl ChainLimits {
     }
 }
 
-/// Check each issuer's CA extensions and every path length, and read what
-/// the chain allows a leaf. Warns when a certificate in it expires within
-/// 30 days.
+/// Check each issuer's CA extensions, and read what the chain allows a leaf.
+/// Warns when no certificate in it has `nameConstraints`, or one expires
+/// within 30 days.
 fn chain_limits(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<ChainLimits, String> {
     let mut limits = ChainLimits {
         not_before: i64::MIN,
         not_after: i64::MAX,
         constraints: Vec::new(),
     };
-    let mut cas_below = 0_u32;
     for (position, der) in chain.iter().enumerate() {
         let number = position.saturating_add(1);
         let (_, cert) = X509Certificate::from_der(der)
             .map_err(|err| format!("certificate {number} in the file is unparseable: {err}"))?;
         limits
-            .add(&cert, position > 0, cas_below)
+            .add(&cert, position > 0)
             .map_err(|reason| format!("certificate {number} in the file: {reason}"))?;
-        // A self-issued certificate, such as the root, doesn't count toward a path length.
-        if cert.subject() != cert.issuer() {
-            cas_below = cas_below.saturating_add(1);
-        }
+    }
+    if limits.constraints.is_empty() {
+        warn!(
+            path,
+            "no certificate in the TLS interception CA's chain has nameConstraints; clients that trust it accept its \
+             leaves for every host"
+        );
     }
     if limits.not_after.saturating_sub(now) < EXPIRY_WARNING_SECS {
         let not_after = ASN1Time::from_timestamp(limits.not_after).map(|time| time.to_string());
@@ -471,15 +465,8 @@ fn chain_limits(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<Ch
     Ok(limits)
 }
 
-/// Warn about a signer without `nameConstraints` or a subject key
-/// identifier.
+/// Warn about a signer without a subject key identifier.
 fn warn_weaknesses(cert: &X509Certificate<'_>, path: &str) {
-    if matches!(cert.name_constraints(), Ok(None)) {
-        warn!(
-            path,
-            "TLS interception CA has no nameConstraints; clients that trust it accept it for every host"
-        );
-    }
     let has_key_id = cert
         .extensions()
         .iter()
@@ -622,7 +609,7 @@ mod tests {
             ),
             (
                 TestCaFlaw::PathLenZero,
-                "certificate 2 in the file: its path length allows 0",
+                "certificate 2 in the file: path length constraint exceeded",
             ),
         ] {
             let root = gen_intercept_ca(TestCaKey::P256, flaw);
@@ -700,6 +687,17 @@ mod tests {
         assert_refused(
             &without_key_id,
             "a leaf it signs fails verification: certificate signature failure",
+        );
+    }
+
+    #[test]
+    fn a_rollover_ca_does_not_count_toward_a_path_length() {
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::PathLenZero);
+        let rollover = gen_rollover_ca(TestCaKey::P256, TestCaFlaw::PrintableSubject, &root);
+        let loaded = load(&rollover);
+        assert!(
+            loaded.is_ok(),
+            "a self-issued CA, its name encoded differently, is not one more CA below the root: {loaded:?}"
         );
     }
 

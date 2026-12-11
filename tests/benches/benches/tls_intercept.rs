@@ -79,7 +79,7 @@ fn bench_cache(c: &mut Criterion) {
         still_cached: &still_cached,
     };
     measure(c, "intercept/idle", &runtime, &hot);
-    let load = start_load(&runtime, &cache);
+    let load = start_load(&runtime, &cache, &host);
     measure(c, "intercept/under_mint_load", &runtime, &hot);
     assert!(!load.is_finished(), "a background mint failed, so the load stopped");
     load.abort();
@@ -139,9 +139,9 @@ fn minter(key: TestCaKey) -> LeafMinter {
 }
 
 /// Start [`keep_minting`], returning once its first round has minted.
-fn start_load(runtime: &Runtime, cache: &Arc<LeafCache>) -> JoinHandle<()> {
+fn start_load(runtime: &Runtime, cache: &Arc<LeafCache>, hot: &TunnelHost) -> JoinHandle<()> {
     let minted = Arc::new(AtomicUsize::new(0));
-    let load = runtime.spawn(keep_minting(Arc::clone(cache), Arc::clone(&minted)));
+    let load = runtime.spawn(keep_minting(Arc::clone(cache), hot.clone(), Arc::clone(&minted)));
     runtime.block_on(async {
         while minted.load(Ordering::Relaxed) == 0 && !load.is_finished() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -152,9 +152,12 @@ fn start_load(runtime: &Runtime, cache: &Arc<LeafCache>) -> JoinHandle<()> {
 }
 
 /// Miss for [`BURST`] new hosts at a time, round after round, counting the
-/// leaves minted. A failed mint stops the load.
-async fn keep_minting(cache: Arc<LeafCache>, minted: Arc<AtomicUsize>) {
+/// leaves minted. Each round also looks up `hot`, so its leaf stays cached
+/// however long the load runs between timed lookups, as while Criterion
+/// analyses a measurement. A failed mint stops the load.
+async fn keep_minting(cache: Arc<LeafCache>, hot: TunnelHost, minted: Arc<AtomicUsize>) {
     for round in 0_u64.. {
+        cache.get(&hot).await.expect("the hot host's leaf");
         let mut misses = tokio::task::JoinSet::new();
         for index in 0..BURST {
             let cache = Arc::clone(&cache);

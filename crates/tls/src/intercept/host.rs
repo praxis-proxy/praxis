@@ -3,7 +3,7 @@
 
 //! The host an intercepted tunnel's leaf certificate names.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use crate::TlsError;
 
@@ -11,8 +11,8 @@ use crate::TlsError;
 ///
 /// A trailing dot is dropped first, so `10.1.2.3.` is the address
 /// 10.1.2.3, never a DNS name that would share its cache entry. An IP
-/// literal, IPv6 with or without brackets, keeps its address, so its leaf
-/// gets an `iPAddress` SAN. A DNS name is lowercased and held to the CONNECT
+/// literal keeps its address, so its leaf gets an `iPAddress` SAN; only an
+/// IPv6 address may be in brackets. A DNS name is lowercased and held to the CONNECT
 /// handler's rules: letter-digit-hyphen labels, the last not starting with a
 /// digit, since a resolver reads `10.1` or `0x7f.1` as an IPv4 address.
 ///
@@ -43,24 +43,30 @@ impl TunnelHost {
     /// # Errors
     ///
     /// Returns [`TlsError::MintFailed`] when `host` is neither an IP literal
-    /// nor a DNS name.
+    /// nor a DNS name, or brackets enclose anything but an IPv6 address.
     pub fn parse(host: &str) -> Result<Self, TlsError> {
         let undotted = host.strip_suffix('.').unwrap_or(host);
-        let bare = undotted
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(undotted);
-        if let Ok(ip) = bare.parse::<IpAddr>() {
+        let invalid = |detail: String| TlsError::MintFailed {
+            host: host.to_owned(),
+            detail: format!("not a DNS name or IP address: {detail}"),
+        };
+        let ip = match undotted.strip_prefix('[') {
+            Some(literal) => Some(
+                literal
+                    .strip_suffix(']')
+                    .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+                    .map(IpAddr::V6)
+                    .ok_or_else(|| invalid("brackets enclose only an IPv6 address".to_owned()))?,
+            ),
+            None => undotted.parse::<IpAddr>().ok(),
+        };
+        if let Some(ip) = ip {
             return Ok(Self {
                 name: ip.to_string(),
                 ip: Some(ip),
             });
         }
         let name = undotted.to_ascii_lowercase();
-        let invalid = |detail: String| TlsError::MintFailed {
-            host: host.to_owned(),
-            detail: format!("not a DNS name or IP address: {detail}"),
-        };
         crate::dns::validate_dns_hostname(&name).map_err(|err| invalid(err.to_string()))?;
         if crate::dns::ends_in_numeric_label(&name) {
             return Err(invalid(
@@ -133,6 +139,8 @@ mod tests {
             "bad host",
             "a..b",
             "[::1",
+            "[10.1.2.3]",
+            "[example.com]",
             "example.com..",
             ".",
             "my_host",

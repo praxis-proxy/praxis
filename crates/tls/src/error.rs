@@ -126,7 +126,10 @@ pub enum TlsError {
 
     /// A private key file that other users can read.
     #[cfg(feature = "tunnel-intercept")]
-    #[error("private key {path} is world-readable (mode {mode:o}); remove read access for other users (0600 or 0440)")]
+    #[error(
+        "private key {path} is world-readable (mode {mode:o}); remove read access for other users (0600 or 0440), or \
+         mount a Kubernetes Secret volume with defaultMode 0400 or 0440"
+    )]
     WorldReadableKey {
         /// The key path.
         path: String,
