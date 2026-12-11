@@ -1268,6 +1268,10 @@ impl FilteredSubrequestExecutor {
             #[cfg(feature = "chain-binding")]
             let pending_credentials = filter_ctx.extensions.remove::<PendingCredentials>();
             #[cfg(feature = "chain-binding")]
+            if let Some(pending) = &pending_credentials {
+                pending.validate_staged_cluster(pinned_cluster.as_ref().map(|pinned| &pinned.cluster))?;
+            }
+            #[cfg(feature = "chain-binding")]
             let mut first_injected: Option<InjectedSet> = None;
             #[cfg(feature = "chain-binding")]
             let mut retries: u32 = 0;
@@ -1390,6 +1394,7 @@ impl FilteredSubrequestExecutor {
                     let destination = ResolvedDestination {
                         authority: &logical_authority,
                         transport: &destination_authority,
+                        staged_cluster: pinned_cluster.as_ref().map(|pinned| &pinned.cluster),
                     };
                     let injected = pending.inject_matching(&destination, &mut sub_headers);
                     if injected.len() > 0 {

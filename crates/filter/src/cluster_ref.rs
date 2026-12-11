@@ -86,6 +86,11 @@ impl ClusterRef {
         &self.inner.name
     }
 
+    /// Whether both handles identify the same resolved cluster.
+    pub(crate) fn same_cluster(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// The interned cluster name.
     pub(crate) fn name_arc(&self) -> &Arc<str> {
         &self.inner.name

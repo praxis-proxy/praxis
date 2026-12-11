@@ -4080,7 +4080,7 @@ pub(super) async fn spawn_raw_backend(response: &'static str) -> (std::net::Sock
 
 // Spawn a raw TCP backend that captures the first request it receives into
 // `captured`, then replies with a fixed response for each accept.
-async fn spawn_capturing_backend(
+pub(super) async fn spawn_capturing_backend(
     response: &'static str,
     captured: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

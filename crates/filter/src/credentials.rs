@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Authority-bound deferred credentials for outbound sub-requests.
+//! Destination-bound deferred credentials for outbound sub-requests.
 //!
 //! A chain-binding filter (for example an AI callout) frequently must attach a
 //! secret — an API key, a bearer token — to the outbound sub-request it drives.
@@ -9,13 +9,11 @@
 //! resolved would leak it to whatever authority the outbound chain happens to
 //! select, turning a routing mistake or SSRF into credential exfiltration.
 //!
-//! [`DeferredCredential`] closes that gap: the caller binds each secret to the
-//! authority (`host` or `host:port`) permitted to receive it and stages the set
-//! as [`PendingCredentials`] in the request extensions projected into the child
-//! context. The sub-request executor materializes a credential *only after* it
-//! has resolved and validated the destination, and *only* into a request bound
-//! for the matching authority. Credentials whose authority does not match the
-//! resolved destination are dropped, their secrets zeroized, and never sent.
+//! [`DeferredCredential`] binds each secret to a logical authority or a staged
+//! cluster. The caller adds the credential to [`PendingCredentials`] in the
+//! child request extensions. After the outbound filters finish, the executor
+//! injects it only on attempts to the bound destination. The staged secret is
+//! zeroized on drop.
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use zeroize::Zeroizing;
@@ -149,6 +147,8 @@ fn forbidden_credential_header(header: &HeaderName) -> Option<&'static str> {
 enum CredentialScope {
     /// Exactly this canonical `host:port`.
     Authority(CanonicalAuthority),
+    /// Any endpoint of this exact staged cluster.
+    Cluster(crate::ClusterRef),
     /// Any port on this lowercased host. An explicitly opted-in wildcard, so a
     /// host-only scope is a deliberate choice rather than a silent ambiguity.
     HostWildcard {
@@ -158,22 +158,21 @@ enum CredentialScope {
 }
 
 impl CredentialScope {
-    /// Whether a destination resolved to `resolved` is in scope.
-    fn matches(&self, resolved: &CanonicalAuthority) -> bool {
+    /// Whether the resolved destination is in scope.
+    fn matches(&self, authority: Option<&CanonicalAuthority>, staged_cluster: Option<&crate::ClusterRef>) -> bool {
         match self {
-            Self::Authority(authority) => *authority == *resolved,
-            Self::HostWildcard { host } => host.as_ref() == resolved.host.as_ref(),
+            Self::Authority(expected) => authority == Some(expected),
+            Self::Cluster(expected) => staged_cluster.is_some_and(|actual| expected.same_cluster(actual)),
+            Self::HostWildcard { host } => authority.is_some_and(|actual| *host == actual.host),
         }
     }
 }
 
 /// The resolved destination of a sub-request.
 ///
-/// Separates the *logical* HTTP authority — what the upstream is addressed as,
-/// and the key credentials are matched against — from the *transport* endpoint
-/// where bytes actually travel. A logical authority that omits a port inherits
-/// the transport's, so a credential bound to `host:port` still matches an
-/// upstream whose authority override is a bare host.
+/// Authority-scoped credentials match the logical HTTP authority. A logical
+/// authority that omits a port inherits the transport endpoint's port.
+/// Cluster-scoped credentials match the cluster pinned by the executor.
 pub(crate) struct ResolvedDestination<'a> {
     /// Logical HTTP authority (`upstream.authority` override, else the transport
     /// address). Credentials are matched against this, never the transport.
@@ -181,6 +180,8 @@ pub(crate) struct ResolvedDestination<'a> {
     /// Transport endpoint (`host:port`); supplies the default port when the
     /// logical authority omits one.
     pub(crate) transport: &'a str,
+    /// Executor-pinned cluster identity, when the caller staged a cluster.
+    pub(crate) staged_cluster: Option<&'a crate::ClusterRef>,
 }
 
 impl ResolvedDestination<'_> {
@@ -195,13 +196,12 @@ impl ResolvedDestination<'_> {
     }
 }
 
-/// A secret header value bound to the logical HTTP authority permitted to
-/// receive it.
+/// A secret header value bound to a logical HTTP authority or staged cluster.
 ///
 /// The secret is held in [`Zeroizing`] so it is wiped from memory on drop.
 /// `DeferredCredential` deliberately implements no `Debug`/`Display` and
 /// exposes no accessor for the secret; the only way the value leaves the type
-/// is a successful, authority-matched injection during sub-request execution.
+/// is a successful, destination-matched injection during sub-request execution.
 pub struct DeferredCredential {
     /// Destinations permitted to receive this secret.
     scope: CredentialScope,
@@ -229,6 +229,22 @@ impl DeferredCredential {
         let authority = parse_canonical(authority, None)
             .map_err(|error| -> FilterError { format!("deferred credential {error}").into() })?;
         Self::build(CredentialScope::Authority(authority), header, value)
+    }
+
+    /// Bind `value` under `header` to the exact resolved cluster staged by the caller.
+    ///
+    /// The executor injects it after the outbound filters finish and only on
+    /// attempts to endpoints selected for that cluster.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if the header is reserved or the value is invalid.
+    pub fn for_cluster(
+        cluster: &crate::ClusterRef,
+        header: HeaderName,
+        value: impl Into<String>,
+    ) -> Result<Self, FilterError> {
+        Self::build(CredentialScope::Cluster(cluster.clone()), header, value)
     }
 
     /// Bind `value` under `header`, deliverable to any port on `host`.
@@ -269,17 +285,9 @@ impl DeferredCredential {
         Ok(Self { scope, header, value })
     }
 
-    /// Inject the secret into `headers` iff `resolved` is within the
-    /// credential's scope, returning whether it was injected.
-    ///
-    /// On a match the header is set, replacing any existing value so a
-    /// client-supplied credential cannot shadow the gateway-managed one. On a
-    /// mismatch nothing is written and the secret stays sealed until drop.
-    fn inject_canonical(&self, resolved: &CanonicalAuthority, headers: &mut HeaderMap) -> bool {
-        if !self.scope.matches(resolved) {
-            return false;
-        }
-        // The value was validated in `new`, so this cannot fail; narrate the
+    /// Write a matched credential into the outgoing headers.
+    fn inject(&self, headers: &mut HeaderMap) -> bool {
+        // The value was validated at construction, so this cannot fail; narrate the
         // broken invariant and degrade to a no-op rather than panic (or silently
         // drop) if it ever regresses. Building the `HeaderValue` only on a match
         // keeps an unzeroized copy of the secret off the heap for every
@@ -313,12 +321,12 @@ impl DeferredCredential {
 ///
 /// Insert this into the [`RequestExtensions`] projected into the child context.
 /// The executor drains it at the destination-bound injection point and injects
-/// only the credentials authorized for the resolved authority.
+/// only the credentials authorized for the resolved destination.
 ///
 /// [`RequestExtensions`]: crate::extensions::RequestExtensions
 #[derive(Default)]
 pub struct PendingCredentials {
-    /// Staged authority-bound credentials.
+    /// Staged destination-bound credentials.
     credentials: Vec<DeferredCredential>,
 }
 
@@ -329,7 +337,7 @@ impl PendingCredentials {
         Self::default()
     }
 
-    /// Stage another authority-bound credential.
+    /// Stage another destination-bound credential.
     pub fn push(&mut self, credential: DeferredCredential) -> &mut Self {
         self.credentials.push(credential);
         self
@@ -341,33 +349,57 @@ impl PendingCredentials {
         self.credentials.is_empty()
     }
 
-    /// Inject every credential authorized for `destination` into `headers`,
-    /// keeping the set for another attempt, and report which ones matched.
-    ///
-    /// Credentials whose scope does not match the resolved logical authority
-    /// are never written; every secret is zeroized when the set is dropped.
-    /// The destination is canonicalized once for the whole set.
-    ///
-    /// A retry to a different endpoint calls this again with that endpoint's
-    /// destination and compares the result with the first attempt's, so a
-    /// credential is never sent to an authority it was not issued for and a
-    /// retry never goes out with a different set of credentials.
+    /// Reject cluster credentials when the executor has no matching pinned cluster.
+    pub(crate) fn validate_staged_cluster(&self, cluster: Option<&crate::ClusterRef>) -> Result<(), FilterError> {
+        for credential in &self.credentials {
+            if let CredentialScope::Cluster(expected) = &credential.scope
+                && !cluster.is_some_and(|actual| expected.same_cluster(actual))
+            {
+                return Err(format!(
+                    "filtered_subrequest: credential requires staged cluster '{}'",
+                    expected.name()
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Inject each matching credential and report which values were written.
     pub(crate) fn inject_matching(
         &self,
         destination: &ResolvedDestination<'_>,
         headers: &mut HeaderMap,
     ) -> InjectedSet {
-        let Some(resolved) = destination.canonicalize() else {
-            return InjectedSet(Vec::new());
-        };
         InjectedSet(
-            self.credentials
-                .iter()
-                .enumerate()
-                .filter(|(_, credential)| credential.inject_canonical(&resolved, headers))
+            self.matching(destination)
+                .filter(|(_, credential)| credential.inject(headers))
                 .map(|(index, _)| index)
                 .collect(),
         )
+    }
+
+    /// Check a retry candidate without materializing any secret headers.
+    pub(crate) fn matching_set(&self, destination: &ResolvedDestination<'_>) -> InjectedSet {
+        InjectedSet(self.matching(destination).map(|(index, _)| index).collect())
+    }
+
+    /// Match staged credentials, resolving authority only for scopes that use it.
+    fn matching<'a>(
+        &'a self,
+        destination: &ResolvedDestination<'a>,
+    ) -> impl Iterator<Item = (usize, &'a DeferredCredential)> + use<'a> {
+        let cluster = destination.staged_cluster;
+        let authority = self
+            .credentials
+            .iter()
+            .any(|credential| !matches!(credential.scope, CredentialScope::Cluster(_)))
+            .then(|| destination.canonicalize())
+            .flatten();
+        self.credentials
+            .iter()
+            .enumerate()
+            .filter(move |(_, credential)| credential.scope.matches(authority.as_ref(), cluster))
     }
 }
 
@@ -431,6 +463,7 @@ mod tests {
         ResolvedDestination {
             authority,
             transport: authority,
+            staged_cluster: None,
         }
     }
 
@@ -440,7 +473,7 @@ mod tests {
     fn inject_if_authorized(cred: &DeferredCredential, authority: &str, headers: &mut HeaderMap) -> bool {
         resolved(authority)
             .canonicalize()
-            .is_some_and(|resolved| cred.inject_canonical(&resolved, headers))
+            .is_some_and(|resolved| cred.scope.matches(Some(&resolved), None) && cred.inject(headers))
     }
 
     // Run `f` under a capturing tracing subscriber, returning its value paired
@@ -662,6 +695,36 @@ mod tests {
     }
 
     #[test]
+    fn cluster_credential_requires_the_exact_staged_handle() -> Result<(), FilterError> {
+        let config = serde_yaml::from_str("name: backend\nendpoints: ['127.0.0.1:9']")?;
+        let cluster = crate::ClusterRef::resolve(&config)?;
+        let other = crate::ClusterRef::resolve(&config)?;
+        let mut pending = PendingCredentials::new();
+        pending.push(DeferredCredential::for_cluster(
+            &cluster,
+            http::header::AUTHORIZATION,
+            "Bearer secret",
+        )?);
+        for (staged_cluster, authority, expected) in [
+            (None, "127.0.0.1:9", false),
+            (Some(&other), "127.0.0.1:9", false),
+            (Some(&cluster), "127.0.0.1:9", true),
+            (Some(&cluster), "127.0.0.1:10", true),
+        ] {
+            let mut headers = HeaderMap::new();
+            let mut destination = resolved(authority);
+            destination.staged_cluster = staged_cluster;
+            assert_eq!(pending.validate_staged_cluster(staged_cluster).is_ok(), expected);
+            assert_eq!(
+                pending.inject_matching(&destination, &mut headers).len(),
+                usize::from(expected)
+            );
+            assert_eq!(headers.contains_key(http::header::AUTHORIZATION), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn credential_uses_transport_port_when_authority_omits_it() {
         let mut pending = PendingCredentials::new();
         pending.push(credential("api.example.com:443", "Bearer sk-secret"));
@@ -670,6 +733,7 @@ mod tests {
             &ResolvedDestination {
                 authority: "api.example.com",
                 transport: "10.0.0.5:443",
+                staged_cluster: None,
             },
             &mut headers,
         );
@@ -686,6 +750,7 @@ mod tests {
             &ResolvedDestination {
                 authority: "api.example.com",
                 transport: "10.0.0.5:8443",
+                staged_cluster: None,
             },
             &mut headers,
         );
@@ -842,12 +907,9 @@ mod tests {
             header: HeaderName::from_static("authorization"),
             value: Zeroizing::new("SENTINELSECRET\nx".to_owned()),
         };
-        let resolved = resolved("api.example.com:443")
-            .canonicalize()
-            .expect("resolvable destination");
         let mut headers = HeaderMap::new();
 
-        let (injected, logs) = capture_logs(|| cred.inject_canonical(&resolved, &mut headers));
+        let (injected, logs) = capture_logs(|| cred.inject(&mut headers));
 
         assert!(!injected, "a regressed invariant must degrade to a no-op, not inject");
         assert!(
