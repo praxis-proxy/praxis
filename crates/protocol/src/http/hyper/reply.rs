@@ -332,7 +332,7 @@ pub(super) async fn terminal(flight: &mut Flight, terminal: TerminalResponse) ->
     if is_bodyless {
         flight.ctx.response_delivery_complete = true;
     } else if let Err(refusal) =
-        run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, &response, &mut body, true)
+        run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, &response, &mut body, true).await
     {
         return rejection(refusal, &flight.ctx, flight.version);
     }

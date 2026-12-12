@@ -51,7 +51,7 @@ impl HttpFilter for RejectResponseBodyFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -109,7 +109,7 @@ impl HttpFilter for ErrorResponseBodyFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -145,7 +145,7 @@ impl HttpFilter for ErrorAtResponseEofFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,

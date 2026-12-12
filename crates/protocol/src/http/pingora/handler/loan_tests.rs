@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Response-body hooks return every lent request field, on return and on unwind.
+//! Response-body hooks return every lent request field, on return, on
+//! unwind, and on cancellation.
 //!
-//! An unwinding hook leaves its call the way a cancelled `.await` will once
-//! body hooks are async: without running the code after the call. These
-//! tests drive the real boundaries and check the request context afterwards.
+//! An unwinding hook leaves its call the way a cancelled `.await` does:
+//! without running the code after the call. These tests drive the real
+//! boundaries and check the request context afterwards.
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 use std::{panic::AssertUnwindSafe, sync::Arc};
 
 use bytes::Bytes;
+use futures::FutureExt as _;
 use http::{HeaderName, HeaderValue};
 use praxis_filter::{
     BodyAccess, FilterAction, FilterEntry, FilterError, FilterFactory, FilterPipeline, FilterRegistry, FilterResultSet,
@@ -23,55 +25,93 @@ use super::{
     response_body_filter::run_response_body, response_trailer_filter::filter_trailers,
 };
 
-#[test]
-fn response_body_returns_lent_state_on_return_and_unwind() {
+#[tokio::test]
+async fn response_body_returns_lent_state_on_return_and_unwind() {
     let pipeline = unwinding_pipeline();
-    let mut ctx = lent_ctx(&pipeline);
+    let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
 
-    run_response_body(&pipeline, &mut Some(Bytes::from_static(b"abc")), false, &mut ctx).unwrap();
+    run_response_body(&pipeline, &mut Some(Bytes::from_static(b"abc")), false, &mut ctx)
+        .await
+        .unwrap();
     assert_restored(&ctx, 3);
 
-    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        run_response_body(&pipeline, &mut Some(Bytes::from_static(b"de")), true, &mut ctx)
-    }));
+    let unwound = AssertUnwindSafe(run_response_body(
+        &pipeline,
+        &mut Some(Bytes::from_static(b"de")),
+        true,
+        &mut ctx,
+    ))
+    .catch_unwind()
+    .await;
     assert!(unwound.is_err(), "the end-of-stream hook unwinds");
     assert_restored(&ctx, 5);
+    drop(ctx);
 }
 
-#[test]
-fn terminal_body_returns_lent_state_on_return_and_unwind() {
+#[tokio::test]
+async fn response_body_returns_lent_state_when_cancelled() {
+    let pipeline = probe_pipeline(AtEndOfStream::Pend);
+    let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
+    let mut body = Some(Bytes::from_static(b"de"));
+
+    {
+        let mut call = std::pin::pin!(run_response_body(&pipeline, &mut body, true, &mut ctx));
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "the end-of-stream hook awaits"
+        );
+    }
+
+    assert_restored(&ctx, 2);
+    drop(ctx);
+}
+
+#[tokio::test]
+async fn terminal_body_returns_lent_state_on_return_and_unwind() {
     let pipeline = unwinding_pipeline();
-    let mut ctx = lent_ctx(&pipeline);
+    let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
     let resp = ok_response();
 
-    run_parent_terminal_body_filters(&pipeline, &mut ctx, &resp, &mut Some(Bytes::from_static(b"abc")), false).unwrap();
+    run_parent_terminal_body_filters(&pipeline, &mut ctx, &resp, &mut Some(Bytes::from_static(b"abc")), false)
+        .await
+        .unwrap();
     assert_restored(&ctx, 3);
 
-    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        run_parent_terminal_body_filters(&pipeline, &mut ctx, &resp, &mut Some(Bytes::from_static(b"de")), true)
-    }));
+    let unwound = AssertUnwindSafe(run_parent_terminal_body_filters(
+        &pipeline,
+        &mut ctx,
+        &resp,
+        &mut Some(Bytes::from_static(b"de")),
+        true,
+    ))
+    .catch_unwind()
+    .await;
     assert!(unwound.is_err(), "the end-of-stream hook unwinds");
     assert_restored(&ctx, 5);
+    drop(ctx);
 }
 
-#[test]
-fn trailers_keep_what_the_final_body_hook_wrote() {
-    let pipeline = probe_pipeline(false);
-    let mut ctx = lent_ctx(&pipeline);
+#[tokio::test]
+async fn trailers_keep_what_the_final_body_hook_wrote() {
+    let pipeline = probe_pipeline(AtEndOfStream::Return);
+    let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
 
-    filter_trailers(&pipeline, &mut http::HeaderMap::new(), &mut ctx).unwrap();
+    filter_trailers(&pipeline, &mut http::HeaderMap::new(), &mut ctx)
+        .await
+        .unwrap();
 
     assert_restored(&ctx, 0);
+    drop(ctx);
 }
 
-#[test]
-fn trailers_unmark_pending_when_the_final_body_hook_unwinds() {
+#[tokio::test]
+async fn trailers_unmark_pending_when_the_final_body_hook_unwinds() {
     let pipeline = unwinding_pipeline();
-    let mut ctx = lent_ctx(&pipeline);
+    let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
 
-    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        filter_trailers(&pipeline, &mut http::HeaderMap::new(), &mut ctx)
-    }));
+    let unwound = AssertUnwindSafe(filter_trailers(&pipeline, &mut http::HeaderMap::new(), &mut ctx))
+        .catch_unwind()
+        .await;
 
     assert!(unwound.is_err(), "the synthetic end-of-stream hook unwinds");
     assert!(
@@ -89,17 +129,17 @@ fn trailers_unmark_pending_when_the_final_body_hook_unwinds() {
 /// Router and load balancer (for a real endpoint lease), then a body hook
 /// that records its own state and unwinds at end of stream.
 pub(super) fn unwinding_pipeline() -> FilterPipeline {
-    probe_pipeline(true)
+    probe_pipeline(AtEndOfStream::Unwind)
 }
 
 /// Router and load balancer, then a body hook that records its own state
-/// and, when `unwind` is set, unwinds at end of stream.
-fn probe_pipeline(unwind: bool) -> FilterPipeline {
+/// and then does `at_end_of_stream` on the final call.
+fn probe_pipeline(at_end_of_stream: AtEndOfStream) -> FilterPipeline {
     let mut registry = FilterRegistry::with_builtins();
     registry
         .register(
             "unwind_probe",
-            FilterFactory::Http(Arc::new(move |_| Ok(Box::new(UnwindAtEndOfStream { unwind })))),
+            FilterFactory::Http(Arc::new(move |_| Ok(Box::new(EndOfStreamProbe { at_end_of_stream })))),
         )
         .unwrap();
     let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
@@ -117,7 +157,7 @@ fn probe_pipeline(unwind: bool) -> FilterPipeline {
 
 /// A request context after the request phase, holding every field a
 /// response-body filter context takes.
-pub(super) fn lent_ctx(pipeline: &FilterPipeline) -> PingoraRequestCtx {
+pub(super) async fn lent_ctx(pipeline: &FilterPipeline) -> PingoraRequestCtx {
     let mut ctx = PingoraRequestCtx {
         request_snapshot: Some(Request {
             method: http::Method::GET,
@@ -127,12 +167,9 @@ pub(super) fn lent_ctx(pipeline: &FilterPipeline) -> PingoraRequestCtx {
         response_header_snapshot: Some(ok_response()),
         ..PingoraRequestCtx::default()
     };
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     {
         let mut loan = ctx.lend_response_body_context(pipeline).unwrap();
-        let action = runtime
-            .block_on(pipeline.execute_http_request(&mut loan.context))
-            .unwrap();
+        let action = pipeline.execute_http_request(&mut loan.context).await.unwrap();
         assert!(matches!(action, FilterAction::Continue), "the request phase continues");
     }
     assert!(ctx.endpoint_lease.is_some(), "the load balancer reserves an endpoint");
@@ -179,14 +216,25 @@ fn ok_response() -> Response {
     }
 }
 
-/// Response-body filter that records state, then may unwind at end of stream.
-struct UnwindAtEndOfStream {
-    /// Whether the end-of-stream call unwinds.
-    unwind: bool,
+/// What the probe's end-of-stream call does after recording its state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtEndOfStream {
+    /// Return `Continue`.
+    Return,
+    /// Unwind.
+    Unwind,
+    /// Await forever, so only cancellation ends the call.
+    Pend,
+}
+
+/// Response-body filter that records state, then acts per [`AtEndOfStream`].
+struct EndOfStreamProbe {
+    /// What the end-of-stream call does.
+    at_end_of_stream: AtEndOfStream,
 }
 
 #[async_trait::async_trait]
-impl HttpFilter for UnwindAtEndOfStream {
+impl HttpFilter for EndOfStreamProbe {
     fn name(&self) -> &'static str {
         "unwind_probe"
     }
@@ -199,7 +247,7 @@ impl HttpFilter for UnwindAtEndOfStream {
         BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -208,7 +256,11 @@ impl HttpFilter for UnwindAtEndOfStream {
         ctx.structured_metadata
             .insert("hook".to_owned(), serde_json::json!(true));
         ctx.filter_results.insert("unwind_probe", FilterResultSet::new());
-        assert!(!(self.unwind && end_of_stream), "body hook unwinds at end of stream");
+        let unwind = end_of_stream && self.at_end_of_stream == AtEndOfStream::Unwind;
+        assert!(!unwind, "body hook unwinds at end of stream");
+        if end_of_stream && self.at_end_of_stream == AtEndOfStream::Pend {
+            std::future::pending::<()>().await;
+        }
         Ok(FilterAction::Continue)
     }
 }

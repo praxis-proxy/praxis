@@ -47,7 +47,7 @@ async fn exercise_interim_and_final(filter: &AccessLogFilter) {
         Some(200)
     );
     ctx.response_body_bytes = 3;
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert!(access_record_already_emitted(&ctx));
 }
 
@@ -115,7 +115,7 @@ async fn bodyless_access_record_uses_written_status() {
     ctx.current_filter_id = Some(1);
     ctx.response_header = Some(&mut response);
     drop(filter.on_response(&mut ctx).await.unwrap());
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert!(!access_record_already_emitted(&ctx));
     ctx.response_delivery_complete = Some(true);
     filter.finish_bodyless_access_record(&mut ctx, 202);
@@ -1135,14 +1135,14 @@ async fn on_response_stores_status_for_bodyless() {
     );
 }
 
-#[test]
-fn on_response_body_continues_before_end_of_stream() {
+#[tokio::test]
+async fn on_response_body_continues_before_end_of_stream() {
     let filter = default_filter();
     let req = crate::test_utils::make_request(http::Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.current_filter_id = Some(42);
     let mut body = Some(Bytes::from_static(b"partial"));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue before end_of_stream"
@@ -1166,7 +1166,7 @@ async fn on_response_body_uses_status_from_on_response() {
 
     ctx.response_body_bytes = 1234;
     let mut body = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue at end_of_stream"

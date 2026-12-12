@@ -3,10 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-//! Criterion baseline for the synchronous response-body filter pipeline.
+//! Criterion benchmark for the response-body filter pipeline.
 //!
-//! Throughput is reported per chunk. Each benchmark reuses one context, so
-//! results cover steady-state per-chunk dispatch, not per-request setup.
+//! Throughput is reported per chunk. Each benchmark reuses one context and
+//! one runtime, so results cover steady-state per-chunk dispatch, not
+//! per-request or runtime setup.
 //!
 //! Run:
 //! ```console
@@ -24,7 +25,7 @@ mod response_body_workload;
 
 use std::hint::black_box;
 
-use common::make_request;
+use common::{bench_runtime, make_request};
 use criterion::{
     BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main, measurement::WallTime,
 };
@@ -33,6 +34,7 @@ use response_body_workload::{
     CHUNK_COUNTS, NO_CONDITIONS, READ_ONLY, SHAPES, STATUS_CONDITION, build_pipeline, ok_response, response_ctx,
     run_eos_only, run_stream,
 };
+use tokio::runtime::Runtime;
 
 criterion_group!(benches, bench_stream, bench_eos_only, bench_needs_response_body_gate);
 criterion_main!(benches);
@@ -40,29 +42,37 @@ criterion_main!(benches);
 /// Stream chunks through each pipeline shape and through one probe gated by
 /// a matching response condition, all in one group so the summary covers every case.
 fn bench_stream(c: &mut Criterion) {
+    let runtime = bench_runtime();
     let request = make_request("/");
     let mut response = ok_response();
     let mut group = c.benchmark_group("response_body_stream");
     for (label, probes) in SHAPES {
         let pipeline = build_pipeline(probes, NO_CONDITIONS);
         let mut ctx = response_ctx(&pipeline, &request);
-        bench_chunk_counts(&mut group, label, &pipeline, &mut ctx);
+        bench_chunk_counts(&mut group, &runtime, label, &pipeline, &mut ctx);
     }
     let pipeline = build_pipeline(&[READ_ONLY], STATUS_CONDITION);
     let mut ctx = response_ctx(&pipeline, &request);
     ctx.response_header = Some(&mut response);
-    bench_chunk_counts(&mut group, "read_only_1_status_condition", &pipeline, &mut ctx);
+    bench_chunk_counts(
+        &mut group,
+        &runtime,
+        "read_only_1_status_condition",
+        &pipeline,
+        &mut ctx,
+    );
     group.finish();
 }
 
 /// Deliver a bodiless end of stream through each pipeline shape.
 fn bench_eos_only(c: &mut Criterion) {
+    let runtime = bench_runtime();
     let request = make_request("/");
     let mut group = c.benchmark_group("response_body_eos_only");
     for (label, probes) in SHAPES {
         let pipeline = build_pipeline(probes, NO_CONDITIONS);
         let mut ctx = response_ctx(&pipeline, &request);
-        group.bench_function(label, |b| b.iter(|| run_eos_only(&pipeline, &mut ctx)));
+        group.bench_function(label, |b| b.iter(|| run_eos_only(&runtime, &pipeline, &mut ctx)));
     }
     group.finish();
 }
@@ -88,6 +98,7 @@ fn bench_needs_response_body_gate(c: &mut Criterion) {
 /// Register one benchmark per chunk count for `pipeline`.
 fn bench_chunk_counts(
     group: &mut BenchmarkGroup<'_, WallTime>,
+    runtime: &Runtime,
     label: &str,
     pipeline: &FilterPipeline,
     ctx: &mut HttpFilterContext<'_>,
@@ -95,7 +106,7 @@ fn bench_chunk_counts(
     for chunks in CHUNK_COUNTS {
         group.throughput(Throughput::Elements(chunks));
         group.bench_function(BenchmarkId::new(label, chunks), |b| {
-            b.iter(|| run_stream(pipeline, ctx, chunks));
+            b.iter(|| run_stream(runtime, pipeline, ctx, chunks));
         });
     }
 }

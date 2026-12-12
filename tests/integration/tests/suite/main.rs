@@ -49,6 +49,7 @@
 )]
 
 mod adversarial;
+mod async_response_body;
 #[cfg(feature = "bandwidth")]
 mod bandwidth_limit;
 mod body;

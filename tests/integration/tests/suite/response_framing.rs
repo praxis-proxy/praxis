@@ -51,7 +51,7 @@ impl HttpFilter for RewriteResponse {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -109,7 +109,7 @@ impl HttpFilter for FailResponseBody {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -147,7 +147,7 @@ impl HttpFilter for FailAfterFirstChunk {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

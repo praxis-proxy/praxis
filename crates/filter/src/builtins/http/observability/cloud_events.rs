@@ -788,7 +788,7 @@ impl HttpFilter for CloudEventsFilter {
         BodyAccess::None
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -1740,7 +1740,7 @@ mod tests {
         assert!(!ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
 
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert!(ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
     }
 
@@ -1781,7 +1781,7 @@ mod tests {
         assert!(!ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
 
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert!(ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
     }
 

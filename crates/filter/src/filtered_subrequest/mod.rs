@@ -1731,7 +1731,7 @@ impl FilteredSubrequestExecutor {
                             message: "filtered_subrequest: step response exceeds configured body limit",
                         });
                     }
-                    let body_action = pipeline.execute_http_response_body(&mut filter_ctx, &mut body, true)?;
+                    let body_action = Box::pin(pipeline.execute_http_response_body(&mut filter_ctx, &mut body, true)).await?;
                     if let FilterAction::Reject(rejection) = body_action {
                         return Ok(RawResponse::Rejected(rejection));
                     }
@@ -1817,19 +1817,38 @@ impl FilteredSubrequestExecutor {
                 .transport_error
                 .map_or(StreamTerminationCause::Io, stream_termination_cause);
             filter_ctx.extensions.insert(StreamTermination::new(cause));
-            let response_snapshot = crate::Response {
-                status: http::StatusCode::from_u16(outcome.response.status).unwrap_or(http::StatusCode::BAD_GATEWAY),
-                headers: outcome.response.headers.clone(),
-            };
             let mut completion_body = None;
-            let completion_action = pipeline
-                .execute_http_response_body_with_response_header(
-                    &mut filter_ctx,
-                    &mut completion_body,
-                    true,
-                    Some(&response_snapshot),
-                )
-                .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
+            // Boxed with its snapshot so the hooks' state stays off this frame.
+            // An early transport failure leaves step budget, which the hooks
+            // must not outlive. Once the deadline has fired, the recovery pass
+            // runs unbounded so terminal emitters can still format the error.
+            let completion = Box::pin(async {
+                let response_snapshot = crate::Response {
+                    status: http::StatusCode::from_u16(outcome.response.status)
+                        .unwrap_or(http::StatusCode::BAD_GATEWAY),
+                    headers: outcome.response.headers.clone(),
+                };
+                pipeline
+                    .execute_http_response_body_with_response_header(
+                        &mut filter_ctx,
+                        &mut completion_body,
+                        true,
+                        Some(&response_snapshot),
+                    )
+                    .await
+            });
+            let completion_action = if outer_deadline {
+                completion.await
+            } else {
+                tokio::time::timeout_at(step_deadline.into(), completion)
+                    .await
+                    .unwrap_or_else(|_elapsed| {
+                        Err("filtered_subrequest: step deadline exceeded during stream completion"
+                            .to_owned()
+                            .into())
+                    })
+            }
+            .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
             if let FilterAction::Reject(_) = completion_action {
                 let error = "filtered_subrequest: step completion filter rejected an abnormal stream"
                     .to_owned()

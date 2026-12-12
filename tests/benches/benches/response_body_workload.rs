@@ -15,6 +15,7 @@ use praxis_filter::{
     BodyAccess, BodyRequirement, FailureMode, FilterAction, FilterEntry, FilterError, FilterFactory, FilterPipeline,
     FilterRegistry, HttpFilter, HttpFilterContext, HttpFilterFactory, Request, Response,
 };
+use tokio::runtime::Runtime;
 
 use crate::common::{bench_runtime, make_ctx};
 
@@ -66,7 +67,7 @@ impl HttpFilter for Probe {
         self.access
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -135,22 +136,28 @@ pub(crate) fn response_ctx<'req>(pipeline: &FilterPipeline, request: &'req Reque
 }
 
 /// Send `chunks` body chunks through the pipeline, ending the stream on the last.
-pub(crate) fn run_stream(pipeline: &FilterPipeline, ctx: &mut HttpFilterContext<'_>, chunks: u64) {
-    for remaining in (0..chunks).rev() {
-        let mut body = Some(Bytes::from_static(&CHUNK));
-        let action = pipeline
-            .execute_http_response_body(ctx, &mut body, remaining == 0)
-            .expect("probes never fail");
-        assert!(matches!(action, FilterAction::Continue), "probes always continue");
-        black_box(body);
-    }
+///
+/// One `block_on` drives the whole stream, so per-chunk results carry the
+/// awaited hook dispatch and only a share of the runtime entry.
+pub(crate) fn run_stream(runtime: &Runtime, pipeline: &FilterPipeline, ctx: &mut HttpFilterContext<'_>, chunks: u64) {
+    runtime.block_on(async {
+        for remaining in (0..chunks).rev() {
+            let mut body = Some(Bytes::from_static(&CHUNK));
+            let action = pipeline
+                .execute_http_response_body(ctx, &mut body, remaining == 0)
+                .await
+                .expect("probes never fail");
+            assert!(matches!(action, FilterAction::Continue), "probes always continue");
+            black_box(body);
+        }
+    });
 }
 
 /// Deliver end of stream with no body, as for an empty response.
-pub(crate) fn run_eos_only(pipeline: &FilterPipeline, ctx: &mut HttpFilterContext<'_>) {
+pub(crate) fn run_eos_only(runtime: &Runtime, pipeline: &FilterPipeline, ctx: &mut HttpFilterContext<'_>) {
     let mut body = None;
-    let action = pipeline
-        .execute_http_response_body(ctx, &mut body, true)
+    let action = runtime
+        .block_on(pipeline.execute_http_response_body(ctx, &mut body, true))
         .expect("probes never fail");
     assert!(matches!(action, FilterAction::Continue), "probes always continue");
 }

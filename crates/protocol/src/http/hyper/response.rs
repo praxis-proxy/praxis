@@ -144,7 +144,7 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
     };
     let ends = answer.session.response_done();
     let mut body = Some(chunk);
-    if let Err(reason) = run_response_body(&flight.pipeline, &mut body, ends, &mut flight.ctx) {
+    if let Err(reason) = run_response_body(&flight.pipeline, &mut body, ends, &mut flight.ctx).await {
         release(&listener.connector, answer.session, false);
         return first_body_filter_failure(flight, reason);
     }
@@ -1472,7 +1472,7 @@ mod tests {
             BodyAccess::ReadWrite(BodyRequirement::Optional)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             _ctx: &mut HttpFilterContext<'_>,
             body: &mut Option<Bytes>,
