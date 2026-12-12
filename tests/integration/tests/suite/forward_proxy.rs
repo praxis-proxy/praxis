@@ -195,11 +195,6 @@ fn absolute_form_request_reaches_a_named_destination() {
 
 #[test]
 fn a_destination_listening_only_on_ipv6_is_reached_through_its_next_address() {
-    // `localhost` answers with 127.0.0.1 and ::1; the origin listens on [::1]
-    // only. IPv4 is dialed first and refuses, so the request is served only
-    // if the proxy falls back to the name's next checked address, as a
-    // CONNECT to the same name does. A GET could also get there on a retry;
-    // a POST is never retried, so only the fallback reaches the origin.
     if !localhost_is_dual_stack() {
         eprintln!("skipping: localhost does not resolve to both 127.0.0.1 and ::1 here");
         return;
@@ -210,7 +205,8 @@ fn a_destination_listening_only_on_ipv6_is_reached_through_its_next_address() {
     let (status, body) = forward_get(proxy.addr(), &format!("http://localhost:{origin_port}/"));
     assert_eq!(
         status, 200,
-        "the IPv6 address must be dialed after IPv4 refuses: {body:?}"
+        "localhost's IPv4 address refuses, so the origin on [::1] is reached only by falling back to the name's next \
+         address, as a CONNECT to the same name does: {body:?}"
     );
     assert!(body.ends_with("from-ipv6-origin"), "{body:?}");
 
@@ -221,7 +217,10 @@ fn a_destination_listening_only_on_ipv6_is_reached_through_its_next_address() {
              Content-Length: 5\r\nConnection: close\r\n\r\nhello"
         ),
     );
-    assert_eq!(status, 200, "a POST falls back without a retry: {response:?}");
+    assert_eq!(
+        status, 200,
+        "a POST is never retried, so only the fallback reaches the origin: {response:?}"
+    );
 }
 
 #[test]

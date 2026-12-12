@@ -289,15 +289,20 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "pingora")]
     async fn a_tls_handshake_outlasting_the_connect_timeout_does_not_fall_back() {
-        // The connect timeout also times the handshake, and Pingora gives
-        // that error a cause, so only the probe tells it from a TCP timeout.
         let (error, connected) = Box::pin(dial_stalled_tls(Duration::from_millis(100), Duration::from_secs(5))).await;
-        assert_eq!(error.etype(), &pingora_core::ErrorType::ConnectTimedout, "{error}");
-        assert!(error.cause.is_some(), "Pingora attaches the local address: {error}");
+        assert_eq!(
+            error.etype(),
+            &pingora_core::ErrorType::ConnectTimedout,
+            "the connect timeout also times the handshake: {error}"
+        );
+        assert!(
+            error.cause.is_some(),
+            "Pingora attaches the local address, as it does to a TCP connect timeout: {error}"
+        );
         assert!(connected, "TCP connected before the handshake stalled");
         assert!(
             !is_dial_failure(&error, connected),
-            "a stalled TLS handshake is not a dial failure: {error}"
+            "only the probe tells a stalled TLS handshake from a TCP timeout, and it is not a dial failure: {error}"
         );
     }
 
@@ -331,8 +336,6 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "pingora")]
     async fn a_tcp_connect_timeout_falls_back() {
-        // TEST-NET-1 (RFC 5737) is never routed: the SYN is dropped, or the
-        // host answers that there is no route.
         let mut peer = pingora_core::upstreams::peer::HttpPeer::new("192.0.2.1:80", false, String::new());
         peer.options.connection_timeout = Some(Duration::from_millis(100));
         peer.options.total_connection_timeout = Some(Duration::from_secs(5));
@@ -342,13 +345,16 @@ mod tests {
             error.etype(),
             pingora_core::ErrorType::ConnectTimedout | pingora_core::ErrorType::ConnectNoRoute
         ) {
-            eprintln!("skipping: dialing TEST-NET-1 failed with {error} in this environment");
+            eprintln!(
+                "skipping: TEST-NET-1 (RFC 5737) is never routed, so its SYN should time out or have no route, but \
+                 dialing it failed with {error} in this environment"
+            );
             return;
         }
         assert!(!connected, "{error}");
         assert!(
             is_dial_failure(&error, connected),
-            "a TCP connect timeout is a dial failure: {error}"
+            "a TCP connect timeout or no route to TEST-NET-1 is a dial failure: {error}"
         );
     }
 
