@@ -3940,6 +3940,40 @@ impl crate::HttpFilter for RejectOnCompletionFilter {
     }
 }
 
+/// Suspends forever in the suppression completion hook, after signalling it got there.
+struct PendOnSuppressionFilter(std::sync::Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for PendOnSuppressionFilter {
+    fn name(&self) -> &'static str {
+        "test_pend_on_suppression"
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    async fn on_response_body(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        if end_of_stream && ctx.extensions.get::<crate::StreamBodySuppressed>().is_some() {
+            self.0.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
 // A caller-injected extension type, used to prove the parent's extensions survive
 // the streaming body's inner->held transition even when completion fails.
 #[derive(Debug, Eq, PartialEq)]
@@ -4718,6 +4752,70 @@ async fn run_streaming_suppress_error_preserves_parent_extensions() {
     assert!(
         body.next_chunk().await.unwrap().is_none(),
         "a suppressed body must terminate cleanly, not surface a spurious source error"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn cancelled_suppression_keeps_parent_extensions() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) =
+        spawn_raw_backend("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&reached);
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_pend_on_suppression",
+            crate::FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(PendOnSuppressionFilter(Arc::clone(&signal))))
+            })),
+        )
+        .unwrap();
+    let mut entries: Vec<crate::FilterEntry> =
+        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_pend_on_suppression")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(CalloutParentMarker("preserved"));
+    let mut body = match streaming_executor(1_048_576)
+        .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("streaming callout should open")
+    {
+        crate::CalloutResponse::Streaming { body, .. } => body,
+        crate::CalloutResponse::Buffered(_) => panic!("the chain selected streaming mode"),
+    };
+
+    {
+        let suppression = body.suppress();
+        tokio::select! {
+            _ = suppression => panic!("the suppression hook never returns"),
+            () = reached.notified() => {},
+        }
+    }
+    body.cancel().await;
+    let mut parent = crate::RequestExtensions::default();
+    body.swap_extensions(&mut parent);
+    backend.abort();
+
+    assert_eq!(
+        parent.get::<CalloutParentMarker>(),
+        Some(&CalloutParentMarker("preserved")),
+        "dropping suppression mid-hook must not lose the parent's extensions"
+    );
+    assert!(
+        parent.get::<crate::StreamBodySuppressed>().is_none(),
+        "the suppression marker must not leak to the parent when suppression is dropped"
     );
 }
 

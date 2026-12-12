@@ -966,14 +966,16 @@ impl StreamingResponseBody for CalloutStreamingBody {
         // Recover the parent extensions before propagating any completion error:
         // the completion lifecycle writes them back into the continuation even
         // when a body filter rejects, so `held_extensions` must be populated on
-        // every path out (matching `cancel` and `drain_completion`).
-        let outcome = if let Some(mut inner) = self.inner.take() {
-            let result = inner.suppress().await;
-            self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
-            result
-        } else {
-            Ok(())
+        // every path out (matching `cancel` and `drain_completion`). `inner`
+        // stays in `self` across the await, so a dropped suppression leaves it
+        // for `cancel` to recover.
+        let outcome = match self.inner.as_mut() {
+            Some(inner) => inner.suppress().await,
+            None => Ok(()),
         };
+        if let Some(inner) = self.inner.take() {
+            self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
+        }
         self.finished = true;
         outcome
     }

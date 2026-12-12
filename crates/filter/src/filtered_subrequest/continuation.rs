@@ -305,6 +305,7 @@ impl FilteredSubrequestContinuation {
         self.extensions.remove::<PendingStreamChunks>();
         self.extensions.remove::<RetainedFilterResults>();
         self.extensions.remove::<StreamTermination>();
+        self.extensions.remove::<super::StreamBodySuppressed>();
         self.extensions.remove::<StreamReadTimeoutCap>();
         self.extensions.remove::<StreamDeadlineCap>();
         std::mem::take(&mut self.extensions)
@@ -323,6 +324,7 @@ impl FilteredSubrequestContinuation {
             .remove::<PendingStreamChunks>()
             .map_or_else(VecDeque::new, PendingStreamChunks::into_chunks);
         let termination = self.extensions.remove::<StreamTermination>();
+        self.extensions.remove::<super::StreamBodySuppressed>();
         self.extensions.remove::<StreamReadTimeoutCap>();
         self.extensions.remove::<StreamDeadlineCap>();
         let mut filter_results = self.extensions.remove::<RetainedFilterResults>().unwrap_or_default().0;
