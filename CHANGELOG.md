@@ -76,6 +76,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Preserve UTF-8 bytes when promoting JSON body fields to request headers.
 - Send HTTP/1.1 `100 Continue` before Pingora body pre-reading so clients waiting for
   permission to upload do not deadlock with body-inspecting filters. Declared
   lengths above `max_request_bytes` are rejected before inviting the upload.
