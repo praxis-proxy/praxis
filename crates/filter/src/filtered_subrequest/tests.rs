@@ -3974,6 +3974,39 @@ impl crate::HttpFilter for PendOnSuppressionFilter {
     }
 }
 
+/// Suspends forever in any end-of-stream hook.
+struct PendAtEndOfStreamFilter;
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for PendAtEndOfStreamFilter {
+    fn name(&self) -> &'static str {
+        "test_pend_at_end_of_stream"
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    async fn on_response_body(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        if end_of_stream {
+            std::future::pending::<()>().await;
+        }
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
 // A caller-injected extension type, used to prove the parent's extensions survive
 // the streaming body's inner->held transition even when completion fails.
 #[derive(Debug, Eq, PartialEq)]
@@ -5968,6 +6001,52 @@ async fn run_classified_executor_side_body_overflow_returns_typed_response_too_l
             panic!("a filter-grown oversized body must be classified too large")
         },
     }
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn abnormal_completion_hook_is_bounded_by_the_step_deadline() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) = spawn_request_dropping_backend().await;
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_pend_at_end_of_stream",
+            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(PendAtEndOfStreamFilter)))),
+        )
+        .unwrap();
+    let mut entries: Vec<crate::FilterEntry> =
+        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_pend_at_end_of_stream\n")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(150);
+    let executor = streaming_executor(1_048_576);
+    let run = executor.run(&pipeline, &request, crate::RequestExtensions::default(), deadline);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("a pending completion hook must not outlive the step deadline");
+    backend.abort();
+
+    assert!(
+        outcome.is_err(),
+        "a completion hook cut off by the deadline must fail the callout"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the callout must end near its 150 ms deadline, took {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

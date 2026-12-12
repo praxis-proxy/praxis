@@ -1819,7 +1819,10 @@ impl FilteredSubrequestExecutor {
             filter_ctx.extensions.insert(StreamTermination::new(cause));
             let mut completion_body = None;
             // Boxed with its snapshot so the hooks' state stays off this frame.
-            let completion_action = Box::pin(async {
+            // An early transport failure leaves step budget, which the hooks
+            // must not outlive. Once the deadline has fired, the recovery pass
+            // runs unbounded so terminal emitters can still format the error.
+            let completion = Box::pin(async {
                 let response_snapshot = crate::Response {
                     status: http::StatusCode::from_u16(outcome.response.status)
                         .unwrap_or(http::StatusCode::BAD_GATEWAY),
@@ -1833,8 +1836,18 @@ impl FilteredSubrequestExecutor {
                         Some(&response_snapshot),
                     )
                     .await
-            })
-            .await
+            });
+            let completion_action = if outer_deadline {
+                completion.await
+            } else {
+                tokio::time::timeout_at(step_deadline.into(), completion)
+                    .await
+                    .unwrap_or_else(|_elapsed| {
+                        Err("filtered_subrequest: step deadline exceeded during stream completion"
+                            .to_owned()
+                            .into())
+                    })
+            }
             .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
             if let FilterAction::Reject(_) = completion_action {
                 let error = "filtered_subrequest: step completion filter rejected an abnormal stream"
