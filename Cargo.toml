@@ -144,7 +144,7 @@ spiffe = { version = "0.19.0", default-features = false }
 # NOTE: serde_yaml is deprecated; using yaml_serde (yaml.org maintained fork) as drop-in.
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 syn = { version = "3.0.10", features = ["full", "extra-traits", "visit"] }
-syslog = "7.0.0"
+logforth-syslog = "0.2.0"
 tempfile = "3.27.0"
 # The hyper backend's TLS acceptor and connector, and the test suites' TLS
 # clients. Its default features turn on rustls' `aws_lc_rs`, which would put

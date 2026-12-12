@@ -7,7 +7,7 @@
 #![allow(clippy::missing_docs_in_private_items, reason = "internal emit plan types")]
 
 #[cfg(feature = "access-log-syslog")]
-use std::net::{SocketAddr, ToSocketAddrs as _};
+use std::net::{SocketAddr, ToSocketAddrs as _, UdpSocket};
 #[cfg(feature = "access-log-syslog")]
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::{
@@ -22,7 +22,7 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -31,9 +31,12 @@ use bytes::Bytes;
 use chrono::Local;
 use chrono::{DateTime, SecondsFormat, Utc};
 use http::header::HeaderName;
-use serde::Deserialize;
 #[cfg(feature = "access-log-syslog")]
-use syslog::{Formatter3164, LogFormat, Logger, LoggerBackend, Severity};
+use logforth_syslog::{
+    Facility, Framing, Sender, Severity, SyslogContext, TcpSender, UdpSender, UnixDatagramSender, UnixStreamSender,
+    UtcOffset, format_rfc3164,
+};
+use serde::Deserialize;
 use tracing::info;
 
 use crate::{
@@ -409,29 +412,29 @@ enum SyslogFacility {
 
 #[cfg(feature = "access-log-syslog")]
 impl SyslogFacility {
-    /// Facility contribution to PRI (`facility * 8`); literals avoid an `as` cast.
-    fn priority_base(self) -> u8 {
+    /// Map the configured facility to its wire identifier.
+    fn to_facility(self) -> Facility {
         match self {
-            SyslogFacility::Kern => 0,      //     0 * 8
-            SyslogFacility::User => 8,      //     1 * 8
-            SyslogFacility::Mail => 16,     //     2 * 8
-            SyslogFacility::Daemon => 24,   //     3 * 8
-            SyslogFacility::Auth => 32,     //     4 * 8
-            SyslogFacility::Syslog => 40,   //     5 * 8
-            SyslogFacility::Lpr => 48,      //     6 * 8
-            SyslogFacility::News => 56,     //     7 * 8
-            SyslogFacility::Uucp => 64,     //     8 * 8
-            SyslogFacility::Cron => 72,     //     9 * 8
-            SyslogFacility::Authpriv => 80, //    10 * 8
-            SyslogFacility::Ftp => 88,      //    11 * 8
-            SyslogFacility::Local0 => 128,  //    16 * 8
-            SyslogFacility::Local1 => 136,  //    17 * 8
-            SyslogFacility::Local2 => 144,  //    18 * 8
-            SyslogFacility::Local3 => 152,  //    19 * 8
-            SyslogFacility::Local4 => 160,  //    20 * 8
-            SyslogFacility::Local5 => 168,  //    21 * 8
-            SyslogFacility::Local6 => 176,  //    22 * 8
-            SyslogFacility::Local7 => 184,  //    23 * 8
+            Self::Kern => Facility::Kern,
+            Self::User => Facility::User,
+            Self::Mail => Facility::Mail,
+            Self::Daemon => Facility::Daemon,
+            Self::Auth => Facility::Auth,
+            Self::Syslog => Facility::Syslog,
+            Self::Lpr => Facility::Lpr,
+            Self::News => Facility::News,
+            Self::Uucp => Facility::Uucp,
+            Self::Cron => Facility::Cron,
+            Self::Authpriv => Facility::AuthPriv,
+            Self::Ftp => Facility::Ftp,
+            Self::Local0 => Facility::Local0,
+            Self::Local1 => Facility::Local1,
+            Self::Local2 => Facility::Local2,
+            Self::Local3 => Facility::Local3,
+            Self::Local4 => Facility::Local4,
+            Self::Local5 => Facility::Local5,
+            Self::Local6 => Facility::Local6,
+            Self::Local7 => Facility::Local7,
         }
     }
 }
@@ -669,8 +672,7 @@ impl WriteWarnThrottle {
         }
     }
 
-    /// Warn about a sink failure carrying a non-`io::Error` cause (e.g. a syslog
-    /// connect error), throttled identically to [`WriteWarnThrottle::warn`].
+    /// Warn about a syslog formatting failure, throttled identically to [`WriteWarnThrottle::warn`].
     #[cfg(feature = "access-log-syslog")]
     fn warn_display(&mut self, dest: &str, err: &dyn std::fmt::Display) {
         let now = unix_secs();
@@ -683,7 +685,7 @@ impl WriteWarnThrottle {
 
 /// Seconds since the Unix epoch, saturating to 0 before 1970.
 fn unix_secs() -> u64 {
-    std::time::SystemTime::now()
+    SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
@@ -851,31 +853,6 @@ fn file_sink(path: &str) -> Result<Arc<DirectSink>, FilterError> {
 // Syslog sink
 // -----------------------------------------------------------------------------
 
-/// RFC 3164 formatter for the `syslog` `Logger`, replacing `Formatter3164`: unlike
-/// the crate it renders the header in local time (via `chrono::Local`, which reads
-/// the zone soundly where the crate forces UTC) and wraps each TCP record in RFC
-/// 6587 octet-counted framing (`LEN SP MSG`) so a collector can split records.
-#[cfg(feature = "access-log-syslog")]
-#[derive(Clone, Debug)]
-struct Rfc3164Formatter {
-    /// Facility contribution to PRI (`facility * 8`); see [`SyslogFacility`].
-    priority_base: u8,
-    /// Local host name for remote (`udp`/`tcp`) targets; `None` on `unix`.
-    hostname: Option<String>,
-    /// Syslog TAG process name (always `praxis`).
-    process: String,
-    /// Process id recorded in the TAG.
-    pid: u32,
-    /// Wrap each record in RFC 6587 octet-counted framing (TCP only).
-    octet_framed: bool,
-}
-
-/// Render the RFC 3164 timestamp (`Mmm _d HH:MM:SS`) for `now` in its own zone.
-#[cfg(feature = "access-log-syslog")]
-fn rfc3164_timestamp<Tz: chrono::TimeZone<Offset: std::fmt::Display>>(now: &DateTime<Tz>) -> String {
-    now.format("%b %e %H:%M:%S").to_string()
-}
-
 /// RFC 3164 §4.1 caps a complete syslog message (header included) at 1024 bytes;
 /// a receiver may truncate or discard anything longer.
 #[cfg(feature = "access-log-syslog")]
@@ -884,73 +861,68 @@ const RFC3164_MAX_BYTES: usize = 1024;
 /// Truncate `record` in place to at most [`RFC3164_MAX_BYTES`], on a UTF-8 char
 /// boundary so the emitted message stays valid and within the RFC 3164 §4.1 limit.
 #[cfg(feature = "access-log-syslog")]
-fn cap_rfc3164(record: &mut String) {
+fn cap_rfc3164(record: &mut Vec<u8>) {
     if record.len() <= RFC3164_MAX_BYTES {
         return;
     }
     let mut end = RFC3164_MAX_BYTES;
-    while end > 0 && !record.is_char_boundary(end) {
+    while record.get(end).is_some_and(|byte| (byte & 0xC0) == 0x80) {
         end = end.saturating_sub(1);
     }
     record.truncate(end);
 }
 
+/// Format one informational record before transport framing.
 #[cfg(feature = "access-log-syslog")]
-impl<T: std::fmt::Display> LogFormat<T> for Rfc3164Formatter {
-    fn format<W: std::io::Write>(&self, w: &mut W, _severity: Severity, message: T) -> syslog::Result<()> {
-        // The access_log sink emits every record at info, so PRI is facility | 6.
-        let pri = self.priority_base.saturating_add(6); // 6 = info
-        let timestamp = rfc3164_timestamp(&Local::now());
-        let host = self
-            .hostname
-            .as_deref()
-            .map_or_else(String::new, |name| format!("{name} "));
-        let mut record = format!("<{pri}>{timestamp} {host}{}[{}]: {message}", self.process, self.pid);
-        cap_rfc3164(&mut record);
-        if self.octet_framed {
-            write!(w, "{} {record}", record.len())?;
-        } else {
-            write!(w, "{record}")?;
-        }
-        Ok(())
-    }
+fn format_rfc3164_record(
+    buf: &mut Vec<u8>,
+    context: &SyslogContext,
+    time: SystemTime,
+    offset: UtcOffset,
+    message: &str,
+) -> Result<(), logforth_syslog::FormatError> {
+    buf.clear();
+    let prefix = message
+        .get(..message.floor_char_boundary(RFC3164_MAX_BYTES))
+        .unwrap_or(message);
+    format_rfc3164(buf, context, Severity::Informational, time, offset, prefix.as_bytes())?;
+    cap_rfc3164(buf);
+    Ok(())
 }
 
-/// Everything the writer needs to (re)build its `Logger`: the crate's `Logger` has
-/// no reconnect method, so the writer rebuilds it from this after a write error.
+/// Return the local UTC offset in effect at the record timestamp.
+#[cfg(feature = "access-log-syslog")]
+fn local_utc_offset(time: SystemTime) -> UtcOffset {
+    let seconds = DateTime::<Local>::from(time).offset().local_minus_utc();
+    UtcOffset::from_seconds(seconds).unwrap_or(UtcOffset::UTC)
+}
+
+/// Destination and header fields shared across reconnects.
 #[cfg(feature = "access-log-syslog")]
 struct SyslogTarget {
     /// Resolved transport destination for the connection.
     destination: SyslogDestination,
-    /// Message formatter carrying the facility and process identity.
-    formatter: Rfc3164Formatter,
+    /// RFC 3164 header context carrying the facility and process identity.
+    context: SyslogContext,
     /// Destination label for diagnostics.
     dest: Arc<str>,
 }
 
-/// Build a syslog [`DirectSink`]: assemble the formatter, then spawn the writer
+/// Build a syslog [`DirectSink`]: assemble the header context, then spawn the writer
 /// thread and keep its bounded-queue sender. A remote (`udp`/`tcp`) target fills in
 /// the local host name for the RFC 3164 HEADER; `unix` leaves the daemon to stamp it.
 #[cfg(feature = "access-log-syslog")]
 fn syslog_sink(facility: SyslogFacility, destination: SyslogDestination) -> Result<Arc<DirectSink>, FilterError> {
     let dest: Arc<str> = Arc::from(syslog_dest(&destination));
-    let hostname = match destination {
-        SyslogDestination::Unix { .. } => None,
-        // Borrow the crate's host-name detection for the remote HEADER.
-        SyslogDestination::Udp { .. } | SyslogDestination::Tcp { .. } => Formatter3164::default().hostname,
-    };
-    let formatter = Rfc3164Formatter {
-        priority_base: facility.priority_base(),
-        hostname,
-        process: "praxis".to_owned(),
-        pid: std::process::id(),
-        // RFC 6587 octet framing delimits records on a TCP stream; datagram
-        // transports (udp, unix) carry one record per message already.
-        octet_framed: matches!(destination, SyslogDestination::Tcp { .. }),
-    };
+    let mut context = SyslogContext::from_system()
+        .with_facility(facility.to_facility())
+        .with_app_name("praxis");
+    if matches!(destination, SyslogDestination::Unix { .. }) {
+        context = context.without_hostname();
+    }
     let target = SyslogTarget {
         destination,
-        formatter,
+        context,
         dest: Arc::clone(&dest),
     };
     let (tx, rx) = sync_channel(SINK_QUEUE_CAPACITY);
@@ -978,7 +950,7 @@ fn spawn_syslog_writer(rx: Receiver<String>, target: SyslogTarget) -> std::io::R
     Ok(())
 }
 
-/// Drain the queue into the syslog `Logger`, owning its connection lifecycle and
+/// Drain the queue into the syslog sender, owning its connection lifecycle and
 /// honouring [`SINK_SHUTDOWN`] so an idle writer still exits at shutdown.
 #[cfg(feature = "access-log-syslog")]
 fn run_syslog_writer(rx: &Receiver<String>, target: &SyslogTarget, shutdown: &AtomicBool) {
@@ -1004,13 +976,14 @@ fn run_syslog_writer(rx: &Receiver<String>, target: &SyslogTarget, shutdown: &At
 #[cfg(feature = "access-log-syslog")]
 const SYSLOG_RECONNECT_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// State the syslog writer carries across records: the lazily-built `Logger`, the
-/// failure-warning throttle, and the post-failure reconnect-cooldown deadline.
+/// State the syslog writer carries across access-log records.
 #[cfg(feature = "access-log-syslog")]
 #[derive(Default)]
 struct SyslogWriterState {
-    /// Active logger, or `None` before the first record and after a failure.
-    logger: Option<Logger<LoggerBackend, Rfc3164Formatter>>,
+    /// Formatting buffer reused for each RFC 3164 record.
+    buf: Vec<u8>,
+    /// Active sender, or `None` before the first record and after a failure.
+    sender: Option<Sender>,
     /// Rate-limits connect/write failure warnings.
     throttle: WriteWarnThrottle,
     /// When set, reconnect attempts are suppressed until this instant.
@@ -1019,35 +992,36 @@ struct SyslogWriterState {
 
 #[cfg(feature = "access-log-syslog")]
 impl SyslogWriterState {
-    /// Emit one line, lazily (re)connecting the `Logger`. A failed connect *or* send
+    /// Emit one line, lazily (re)connecting the sender. A failed connect *or* send
     /// starts a cooldown during which records are dropped, so a stalled peer or
     /// resolver cannot make every queued record block for the I/O timeout or spawn
     /// another blocked helper thread.
     fn emit(&mut self, target: &SyslogTarget, line: &str) {
-        if self.logger.is_none() {
-            if self.in_cooldown() {
-                return;
-            }
-            match connect_logger(target) {
+        if self.in_cooldown() {
+            return;
+        }
+        let sender = match &mut self.sender {
+            Some(active) => active,
+            slot @ None => match connect_sender(target) {
                 Ok(active) => {
-                    self.logger = Some(active);
                     self.cooldown_until = None;
+                    slot.insert(active)
                 },
                 Err(e) => {
-                    self.throttle.warn_display(&target.dest, &e);
+                    self.throttle.warn(&target.dest, &e);
                     self.start_cooldown();
                     return;
                 },
-            }
-        }
-        if let Some(active) = self.logger.as_mut()
-            && let Err(e) = active.info(line)
-        {
+            },
+        };
+        let now = SystemTime::now();
+        if let Err(e) = format_rfc3164_record(&mut self.buf, &target.context, now, local_utc_offset(now), line) {
             self.throttle.warn_display(&target.dest, &e);
-            // A send failure forces a reconnect on the next record; cool down too so a
-            // collector that stalls after connecting cannot loop one timed-out write
-            // (and reconnect) per record.
-            self.logger = None;
+            return;
+        }
+        if let Err(e) = sender.send(&self.buf) {
+            self.throttle.warn(&target.dest, &e);
+            self.sender = None;
             self.start_cooldown();
         }
     }
@@ -1063,14 +1037,13 @@ impl SyslogWriterState {
     }
 }
 
-/// (Re)connect the `syslog` crate `Logger` for the target's destination.
+/// (Re)connect the syslog sender for the target's destination.
 #[cfg(feature = "access-log-syslog")]
-fn connect_logger(target: &SyslogTarget) -> syslog::Result<Logger<LoggerBackend, Rfc3164Formatter>> {
-    let formatter = target.formatter.clone();
+fn connect_sender(target: &SyslogTarget) -> std::io::Result<Sender> {
     match &target.destination {
-        SyslogDestination::Unix { path } => connect_unix(formatter, path.as_deref(), SYSLOG_IO_TIMEOUT),
-        SyslogDestination::Udp { address } => connect_udp(formatter, address, SYSLOG_IO_TIMEOUT),
-        SyslogDestination::Tcp { address } => connect_tcp(formatter, address, SYSLOG_IO_TIMEOUT),
+        SyslogDestination::Unix { path } => connect_unix(path.as_deref(), SYSLOG_IO_TIMEOUT),
+        SyslogDestination::Udp { address } => connect_udp(address, SYSLOG_IO_TIMEOUT),
+        SyslogDestination::Tcp { address } => connect_tcp(address, SYSLOG_IO_TIMEOUT),
     }
 }
 
@@ -1104,39 +1077,28 @@ fn resolve_addrs(address: &str, timeout: Duration) -> std::io::Result<Vec<Socket
     with_timeout(timeout, move || Ok(owned.to_socket_addrs()?.collect()))
 }
 
-/// Connect a Unix syslog logger with bounded connect and write timeouts (the crate's
+/// Connect a Unix syslog sender with bounded connect and write timeouts (the crate's
 /// helpers set none), trying a datagram socket first (the usual `/dev/log` shape) and
 /// falling through to a `SOCK_STREAM` collector only when the datagram connect fails
 /// with the socket-type mismatch, so a missing socket or denied permission surfaces as
 /// itself rather than a masked stream-connect error.
 #[cfg(feature = "access-log-syslog")]
-fn connect_unix(
-    formatter: Rfc3164Formatter,
-    path: Option<&str>,
-    timeout: Duration,
-) -> syslog::Result<Logger<LoggerBackend, Rfc3164Formatter>> {
+fn connect_unix(path: Option<&str>, timeout: Duration) -> std::io::Result<Sender> {
     let path = path.unwrap_or("/dev/log");
     match unix_datagram(path, timeout) {
-        Ok(socket) => Ok(Logger::new(LoggerBackend::Unix(socket), formatter)),
-        Err(e) if is_wrong_socket_type(&e) => connect_unix_stream_logger(formatter, path, timeout),
-        Err(e) => Err(e.into()),
+        Ok(socket) => Ok(Sender::from(UnixDatagramSender::from_socket(socket))),
+        Err(e) if is_wrong_socket_type(&e) => connect_unix_stream_sender(path, timeout),
+        Err(e) => Err(e),
     }
 }
 
-/// Build a stream-backed Unix syslog logger for a `SOCK_STREAM` collector, bounding
+/// Build a stream-backed Unix syslog sender for a `SOCK_STREAM` collector, bounding
 /// both the connect and subsequent writes by `timeout`.
 #[cfg(feature = "access-log-syslog")]
-fn connect_unix_stream_logger(
-    formatter: Rfc3164Formatter,
-    path: &str,
-    timeout: Duration,
-) -> syslog::Result<Logger<LoggerBackend, Rfc3164Formatter>> {
+fn connect_unix_stream_sender(path: &str, timeout: Duration) -> std::io::Result<Sender> {
     let stream = connect_unix_stream(path, timeout)?;
     stream.set_write_timeout(Some(timeout))?;
-    Ok(Logger::new(
-        LoggerBackend::UnixStream(BufWriter::new(stream)),
-        formatter,
-    ))
+    Ok(Sender::from(UnixStreamSender::from_stream(stream, Framing::Nul)))
 }
 
 /// Raw `EPROTOTYPE` errno: a datagram connect to a `SOCK_STREAM` endpoint reports it
@@ -1174,38 +1136,33 @@ fn unix_datagram(path: &str, write_timeout: Duration) -> std::io::Result<UnixDat
     Ok(socket)
 }
 
-/// Connect a UDP syslog logger, resolving the collector within `timeout` and binding
+/// Connect a UDP syslog sender, resolving the collector within `timeout` and binding
 /// the local socket in its address family so an IPv6 target (e.g. `[::1]:514`) works.
 #[cfg(feature = "access-log-syslog")]
-fn connect_udp(
-    formatter: Rfc3164Formatter,
-    address: &str,
-    timeout: Duration,
-) -> syslog::Result<Logger<LoggerBackend, Rfc3164Formatter>> {
+fn connect_udp(address: &str, timeout: Duration) -> std::io::Result<Sender> {
     let server = resolve_addrs(address, timeout)?
         .into_iter()
         .next()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "syslog udp address did not resolve"))?;
-    // Resolved SocketAddr for both local and server keeps the crate's bind DNS-free.
+    // Resolved SocketAddr for both local and server keeps the bind DNS-free.
     let local: SocketAddr = if server.is_ipv6() {
         ([0_u8; 16], 0).into()
     } else {
         ([0_u8; 4], 0).into()
     };
-    syslog::udp(formatter, local, server)
+    let socket = UdpSocket::bind(local)?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.connect(server)?;
+    Ok(Sender::from(UdpSender::from_socket(socket)))
 }
 
-/// Connect a TCP syslog logger with bounded connect and write timeouts so a stalled
-/// collector cannot block the writer. `Logger::info` flushes the backend per message.
+/// Connect a TCP syslog sender with bounded connect and write timeouts so a stalled
+/// collector cannot block the writer.
 #[cfg(feature = "access-log-syslog")]
-fn connect_tcp(
-    formatter: Rfc3164Formatter,
-    address: &str,
-    timeout: Duration,
-) -> syslog::Result<Logger<LoggerBackend, Rfc3164Formatter>> {
+fn connect_tcp(address: &str, timeout: Duration) -> std::io::Result<Sender> {
     let stream = dial_tcp(address, timeout)?;
     stream.set_write_timeout(Some(timeout))?;
-    Ok(Logger::new(LoggerBackend::Tcp(BufWriter::new(stream)), formatter))
+    Ok(Sender::from(TcpSender::from_stream(stream, Framing::OctetCounting)))
 }
 
 /// Dial the first reachable address `address` resolves to, bounding both resolution
