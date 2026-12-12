@@ -84,6 +84,10 @@ impl Session for UnavailableSession {
         match *self {}
     }
 
+    async fn read_response_trailers(&mut self) -> Result<Option<http::HeaderMap>, EgressError> {
+        match *self {}
+    }
+
     fn completion(&mut self) -> Result<Completion, EgressError> {
         match *self {}
     }

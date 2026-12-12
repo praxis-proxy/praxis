@@ -95,6 +95,7 @@ watch exists) is applied on the watcher's first pass.
 
 **Rejected (reload fails, nothing changes):**
 
+- A change to `http1_only` on a bound listener.
 - A protocol change (HTTP to TCP or back) on an existing listener. Its
   handler runs only filters of the protocol it started with, so the reload is
   refused until the change is reverted or the process restarts.
@@ -282,6 +283,8 @@ listeners:
 ```
 
 ### Downstream Keep-Alive Timeout
+
+Set `http1_only: true` on an HTTP listener to accept only downstream HTTP/1.x, on cleartext and TLS connections. The default also accepts HTTP/2. Upstream HTTP versions are configured per cluster.
 
 `downstream_keepalive_timeout_ms` closes an idle HTTP/1.x keep-alive client
 connection once it has waited that long for its next request. Without it,

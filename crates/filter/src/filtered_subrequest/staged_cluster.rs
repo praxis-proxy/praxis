@@ -36,7 +36,12 @@ pub(super) fn stage_cluster(
     ctx: &mut HttpFilterContext<'_>,
     conflicting: bool,
 ) -> Result<Option<(Upstream, PinnedCluster)>, FilterError> {
-    let Some(StagedCluster { cluster, endpoint }) = ctx.extensions.remove::<StagedCluster>() else {
+    let Some(StagedCluster {
+        cluster,
+        endpoint,
+        admission,
+    }) = ctx.extensions.remove::<StagedCluster>()
+    else {
         return Ok(None);
     };
     if conflicting {
@@ -46,7 +51,7 @@ pub(super) fn stage_cluster(
         .as_deref()
         .map(|address| cluster.endpoint(address))
         .transpose()?;
-    let admission = cluster.admit()?;
+    let admission = admission.upgrade().map_or_else(|| cluster.admit(), Ok)?;
     let (upstream, lease) = match pin {
         Some(address) => cluster.select_endpoint(ctx, address, &admission),
         None => cluster.select(ctx, &[], &admission)?,

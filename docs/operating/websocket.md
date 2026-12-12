@@ -90,3 +90,32 @@ preserve the negotiated subprotocol and extensions.
 General `CONNECT`, HTTP/2 extended CONNECT, multiple Upgrade protocols, and
 non-WebSocket upgrade passthrough are not supported. Ordinary HTTP/1.1 and
 HTTP/2 requests go through the normal filter pipeline.
+
+## Reserving a path in an embedded Pingora application
+
+With the protocol crate's experimental `managed-websocket` feature, a
+claim-capable top-level HTTP filter may return a configured exact path from
+`HttpFilter::managed_websocket_path`. For example, reserving `/v1/responses`
+makes Praxis check the GET handshake before request filters run. A malformed
+handshake receives a local error before authentication or rate-limit filters see
+it. A valid handshake runs through request policy before Praxis offers it to
+the owner. The query string does not affect the match. POST on the same path
+follows the ordinary HTTP pipeline. A terminal HTTP filter response keeps its original status. If the
+pipeline continues, Praxis returns 403 when filters rewrite the target, skip
+the owner, or the owner declines. Exclude the reserved GET from path rewrites.
+Pipeline construction rejects duplicate paths, branch-local reservations,
+and owners configured with `failure_mode: open`.
+
+
+### Filtered HTTP callouts
+
+With chain binding enabled, a managed WebSocket application can use
+`ManagedWebSocketContext::send_http` to dispatch an operation through the
+claiming filter's configured outbound HTTP chain. Declare streaming support
+on that filter and configure the chain to select the destination. Supply
+finite body budgets and an absolute deadline for each operation.
+
+Consume the filtered response incrementally. Race body reads and WebSocket
+sends against both the operation deadline and
+`ManagedWebSocketContext::closed`. Dropping an in-flight call or the response
+body ends its ownership of the upstream exchange.

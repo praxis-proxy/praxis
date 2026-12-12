@@ -241,10 +241,8 @@
 //!   On allow, delegated tokens are attached upstream and (under `read_write`) mutated arguments are written back into
 //!   the body.
 //! - Response phase: with `body_access: read_write`, the filter dispatches post hooks for `tool:`, `prompt:`, and
-//!   `resource:` routes. Attribute-only `post_invocation` rules run for all three entity types; `result.<field>`
-//!   redactions currently work only for tools. A deny replaces the body with a JSON-RPC error envelope fitted to the
-//!   committed Content-Length. Prompt and resource results are not projected into field pipelines. `result:` field
-//!   pipelines on prompt/resource routes are rejected at load, including inherited pipelines.
+//!   `resource:` routes. See the [Policy filter documentation] for result fields, supported response shapes, and
+//!   failure behavior.
 //!
 //! `read_only` skips MCP entity response rules and content-based inference
 //! response rules. Metadata-only inference response rules can still run when a
@@ -291,6 +289,7 @@
 //! [`PolicyResponseContext`]: PolicyResponseContext
 //! [`PolicyResponseOutput`]: PolicyResponseOutput
 //! [`register_secret_provider_factory`]: register_secret_provider_factory
+//! [Policy filter documentation]: https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md
 
 mod assertions;
 mod common_message_format;

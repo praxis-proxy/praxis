@@ -12,7 +12,7 @@
 /// Body-derived values that are promoted to metadata or filter results use
 /// the same rule as headers so every promotion sink has one safety policy.
 pub(crate) fn is_safe_promoted_value(s: &str) -> bool {
-    // Byte-scan equivalent of `HeaderValue::from_str(s).is_ok()` without
+    // Byte-scan equivalent of `HeaderValue::from_bytes(s.as_bytes()).is_ok()` without
     // allocating a value just to learn Ok/Err: the http crate accepts
     // HTAB, SP, visible ASCII, and obs-text (0x80-0xFF), rejecting other
     // control bytes and DEL. Parity is pinned by a test over every byte.
@@ -36,15 +36,15 @@ mod tests {
             };
             assert_eq!(
                 is_safe_promoted_value(s),
-                http::HeaderValue::from_str(s).is_ok(),
-                "byte 0x{byte:02x} must classify exactly like HeaderValue::from_str"
+                http::HeaderValue::from_bytes(s.as_bytes()).is_ok(),
+                "byte 0x{byte:02x} must classify exactly like HeaderValue::from_bytes"
             );
         }
         for s in ["caf\u{e9}", "\u{1F600}", "mixed caf\u{e9}\ttab", "nul\u{0}"] {
             assert_eq!(
                 is_safe_promoted_value(s),
-                http::HeaderValue::from_str(s).is_ok(),
-                "multi-byte sample {s:?} must classify exactly like HeaderValue::from_str"
+                http::HeaderValue::from_bytes(s.as_bytes()).is_ok(),
+                "multi-byte sample {s:?} must classify exactly like HeaderValue::from_bytes"
             );
         }
     }

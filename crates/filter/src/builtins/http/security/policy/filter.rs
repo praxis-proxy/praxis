@@ -55,13 +55,13 @@ use super::{
     host_plugins::PolicyPluginFactoryFn,
     json_rpc::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
-        reserialize_json_rpc_response_body,
+        reserialize_json_rpc_response_body, uninspectable_reason,
     },
     llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message},
     request_facts::{RequestFacts, RequestView},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
-    response_rules::{ensure_supported_entity_results, metadata_only_policy},
+    response_rules::metadata_only_policy,
     secret_providers::secret_provider_registry,
     secret_refresh::SecretRefresher,
     transport::PolicyHttpTransport,
@@ -650,19 +650,40 @@ pub(super) enum ResponseCustomState {
 /// filters execute in reverse order.
 ///
 /// `body_access: read_write` also enables response-phase `tool:`, `prompt:`,
-/// and `resource:` rules, including attribute-only `post_invocation` rules. Under `read_only`, these
-/// rules are skipped and a warning is emitted. A response-only route adds no
-/// request-phase route rule; identity checks and `global` policy still apply.
-/// When tool response hooks are configured, a nonempty classified `tools/call`
-/// response that is malformed or contains neither a result nor a valid
-/// JSON-RPC error produces a filter error instead of silently skipping
-/// inspection. The pipeline's `failure_mode` controls that error; valid
-/// JSON-RPC error responses continue unchanged.
+/// and `resource:` rules, including attribute-only `post_invocation` rules.
+/// Under `read_only`, these rules are skipped and a warning is emitted. A
+/// response-only route adds no request-phase route rule; identity checks and
+/// `global` policy still apply.
 ///
-/// `result.<field>` projection is supported only for `tool:` routes;
-/// prompt and resource results are not projected into field pipelines.
-/// A `result:` field pipeline on either entity, including an inherited one,
-/// is rejected at load so its controls cannot be silently skipped.
+/// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
+/// On a `resource:` route, `result.content` (the entry's `text`) and
+/// `result.mime_type` (`mimeType`) can be changed or removed; `uri` and `blob`
+/// are never changed. An empty read and a prompt with no messages project
+/// empty text. A `blob` entry projects no text, so a `result.content` rule that
+/// needs text, or produces text for it, denies the read: binary data cannot be
+/// inspected or redacted. On a `prompt:`
+/// route, `result.content` is the first
+/// message's text, and `result.description` is the prompt description; roles
+/// and message order are kept. Removed text is sent as empty text, never as
+/// the original. For host plugins on a `prompt:` route,
+/// `PromptResult.content` is the authoritative text of the first message; an
+/// edit to `messages[0]` that conflicts with it rejects the response.
+///
+/// A `resources/read` result supports zero or one `contents` entry. The entry
+/// must be an object with a string `uri`, exactly one of a string `text` or
+/// `blob`, and, if present, a string `mimeType`. A `prompts/get` result supports
+/// zero or one message, with role `user` or `assistant` and one `text` content
+/// block containing a string `text`; `description` must be a string when
+/// present. Other prompt content types are uninspectable.
+///
+/// When a method has a response hook, a nonempty response that is malformed
+/// or contains neither an inspectable result nor a valid JSON-RPC error
+/// produces a filter error naming the cause. This applies to every response of
+/// that method, including entities no route names: one `prompt:` response rule
+/// makes every uninspectable `prompts/get` response fail. The pipeline's `failure_mode` controls that error:
+/// `closed` fails the response; `open` passes the body through unfiltered.
+/// Valid JSON-RPC errors reach prompt and resource hooks without result
+/// content; tool errors continue unchanged.
 ///
 /// Policies with MCP entity routes cannot declare `authorization:` on an
 /// `http:` route. Use `global` for shared authorization; route-scoped
@@ -747,6 +768,10 @@ pub struct PolicyFilter {
     mcp_routes: bool,
     /// Whether a tool response hook can inspect classified tool responses.
     mcp_post_tool: bool,
+    /// Whether a prompt response hook can inspect `prompts/get` responses.
+    mcp_post_prompt: bool,
+    /// Whether a resource response hook can inspect `resources/read` responses.
+    mcp_post_resource: bool,
     /// Whether the policy declares inference routes.
     llm_routes: bool,
     /// Whether the policy declares inference response hooks.
@@ -993,15 +1018,13 @@ impl PolicyFilter {
         let mcp_pre = mgr.has_hooks_for(HOOK_CMF_TOOL_PRE_INVOKE)
             || mgr.has_hooks_for(HOOK_CMF_PROMPT_PRE_INVOKE)
             || mgr.has_hooks_for(HOOK_CMF_RESOURCE_PRE_FETCH);
-        // Split by entity: tool post hooks evaluate with projected content,
-        // while prompt and resource post hooks dispatch with an empty payload
-        // (content projection is tools/call only). Attribute-only rules
-        // (identity and subject/meta predicates) work for all three;
-        // `result.<field>` projection for prompts and resources is still
-        // blocked on policy work.
+        // Split by entity: each post hook evaluates with the content
+        // projected from its response (`ToolResult`, `PromptResult`,
+        // `Resource`), and an uninspectable response fails closed.
         let mcp_post_tool = mgr.has_hooks_for(HOOK_CMF_TOOL_POST_INVOKE);
-        let mcp_post_prompt_resource =
-            mgr.has_hooks_for(HOOK_CMF_PROMPT_POST_INVOKE) || mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
+        let mcp_post_prompt = mgr.has_hooks_for(HOOK_CMF_PROMPT_POST_INVOKE);
+        let mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
+        let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
         let mcp_post = mcp_post_tool || mcp_post_prompt_resource;
         let mcp_routes = mcp_pre || mcp_post;
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
@@ -1020,7 +1043,6 @@ impl PolicyFilter {
             .into()
         })?);
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
-        ensure_supported_entity_results(&yaml, &policy_config)?;
         let response_context_mgr = if llm_post {
             metadata_only_policy(&yaml)?
                 .map(|filtered| {
@@ -1111,6 +1133,8 @@ impl PolicyFilter {
             entity_routes,
             mcp_routes,
             mcp_post_tool,
+            mcp_post_prompt,
+            mcp_post_resource,
             llm_routes,
             llm_post,
             limit_pre,
@@ -1389,16 +1413,10 @@ impl PolicyFilter {
         if post_prompt_resource && !matches!(cfg.body_access, BodyAccessMode::ReadWrite) {
             tracing::warn!(
                 target: "policy.filter",
-                "policy declares response-phase `prompt:` or `resource:` rules, but \
-                 `body_access` is `read_only`, which does not buffer the response: those \
-                 rules will never run. Set `body_access: read_write` to enable them.",
-            );
-        } else if post_prompt_resource {
-            tracing::info!(
-                target: "policy.filter",
-                "policy declares response-phase `prompt:` or `resource:` rules: \
-                 `post_invocation` predicates over identity and attributes are dispatched, but \
-                 `result.<field>` projection is unsupported for these routes.",
+                "policy declares response-phase `prompt:` or `resource:` rules (`result.<field>` \
+                 or `post_invocation`), but `body_access` is `read_only`, which does not buffer \
+                 the response: those rules will never run. Set `body_access: read_write` to \
+                 enable them.",
             );
         }
     }
@@ -2016,6 +2034,16 @@ impl PolicyFilter {
         let state = state_mut(ctx);
         drop(state.take_held_identity());
         state.identity = Some(identity);
+    }
+
+    /// Whether the policy requires response inspection for this MCP method.
+    fn inspects_mcp_response(&self, method: &str) -> bool {
+        match method {
+            "tools/call" => self.mcp_post_tool,
+            "prompts/get" => self.mcp_post_prompt,
+            "resources/read" => self.mcp_post_resource,
+            _ => false,
+        }
     }
 
     /// The full identity this instance admitted, if any.
@@ -3667,7 +3695,7 @@ impl HttpFilter for PolicyFilter {
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
         // Parse once for this phase; the id string, the deny-path id
         // echoes, and the typed content all read the same DOM.
-        let parsed = if self.mcp_post_tool && method == "tools/call" && !body_bytes.is_empty() {
+        let parsed = if self.inspects_mcp_response(&method) && !body_bytes.is_empty() {
             ParsedEnvelope::try_parse(&body_bytes)
                 .map_err(|_error| -> FilterError { "policy: malformed JSON-RPC response cannot be inspected".into() })?
         } else {
@@ -3710,17 +3738,25 @@ impl HttpFilter for PolicyFilter {
         let extensions = Self::extensions_from_identity(&view, identity, entity_type, &entity_name, &self.cfg);
 
         let content = build_response_content_for_method(&method, &entity_name, &id_str, &parsed);
-        // A valid tools/call error has no result to inspect. Unknown shapes
-        // are not equivalent: treating them as errors would skip an active
-        // tool response policy without checking the upstream data. For prompts and
-        // resources, content projection is not yet implemented (tools/call
-        // only), so content is always empty, but attribute-only post rules
-        // (identity, CEL predicates over subject/meta) are still valid.
-        if content.is_empty() && method == "tools/call" {
-            if self.mcp_post_tool && !body_bytes.is_empty() && !parsed.is_json_rpc_error() {
-                return Err("policy: JSON-RPC tool response has no inspectable result or valid error".into());
+        // A valid JSON-RPC error has no result to inspect. Unknown shapes are
+        // not equivalent: treating them as errors would skip an active
+        // response policy without checking the upstream data, and send it on
+        // unchanged. So an uninspectable tool, prompt or resource response
+        // fails closed when that entity has a response hook.
+        if content.is_empty() {
+            if self.inspects_mcp_response(&method) && !body_bytes.is_empty() && !parsed.is_json_rpc_error() {
+                let reason = uninspectable_reason(&method, &parsed);
+                return Err(format!(
+                    "policy: JSON-RPC {entity_type} response has no inspectable result or valid error: {reason}"
+                )
+                .into());
             }
-            return Ok(FilterAction::Continue);
+            // A tool error has nothing for a tool hook to read. Prompt and
+            // resource hooks still run, with an empty payload, so their
+            // attribute-only rules (identity, subject/meta) apply to errors.
+            if method == "tools/call" {
+                return Ok(FilterAction::Continue);
+            }
         }
         let payload = MessagePayload {
             message: Message::with_content(Role::Assistant, content),
@@ -3766,7 +3802,7 @@ impl HttpFilter for PolicyFilter {
         {
             // Capture the id before the rewrite consumes the parsed DOM
             // (handing the DOM over avoids a second O(body) parse); only
-            // the overflow arm below still needs it.
+            // the overflow and unmappable arms below still need it.
             let request_id = parsed.id_value();
             if let Some(new_bytes) = reserialize_json_rpc_response_body(parsed.into_value(), &method, &updated.message)
             {
@@ -3803,6 +3839,27 @@ impl HttpFilter for PolicyFilter {
                     "rewriting downstream response body from mutated MessagePayload",
                 );
                 *body = Some(final_bytes);
+            } else {
+                // Policy changed the payload, but the change cannot be
+                // written back (a part was removed, added or no longer maps
+                // to its entry). Sending the original body would undo the
+                // policy's decision, so fail closed with a deny envelope.
+                tracing::warn!(
+                    target: "policy.filter",
+                    method = %method,
+                    "vetted response cannot be written back; failing closed with deny envelope",
+                );
+                let violation = PluginViolation::new(
+                    "gateway.response_rewrite_unmappable",
+                    "the vetted response could not be written back",
+                );
+                let envelope = json_rpc_error_envelope_bytes(Some(&violation), &request_id);
+                *body = Some(fit_to_original_length(
+                    envelope,
+                    body_bytes.len(),
+                    method.as_str(),
+                    "response rewrite unmappable",
+                ));
             }
         }
         Ok(FilterAction::Continue)

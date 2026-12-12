@@ -540,7 +540,7 @@ impl<C: Connector> SubRequestClient<C> {
         // not interim.
         let read_timeout = peer.connection.read_timeout;
         let mut interim_count = 0_u32;
-        let (status, version, resp_headers) = loop {
+        let (status, version, resp_headers, connection_nominated) = loop {
             let read_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
             if read_budget.is_zero() {
                 session.shutdown().await;
@@ -572,10 +572,15 @@ impl<C: Connector> SubRequestClient<C> {
                 }
                 continue;
             }
+            let connection_nominated = connection_nominated_tokens(candidate.headers)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             break (
                 candidate.status,
                 candidate.version,
                 sanitize_response_headers(candidate.headers),
+                connection_nominated,
             );
         };
         record_http_client_status(client_span, status);
@@ -600,6 +605,7 @@ impl<C: Connector> SubRequestClient<C> {
             status,
             version,
             headers: resp_headers,
+            connection_nominated,
             circuit_guard,
             permit,
             deadline,
@@ -950,6 +956,7 @@ impl<C: Connector> SubRequestClient<C> {
             status,
             version,
             headers: resp_headers,
+            connection_nominated,
             circuit_guard,
             permit: _permit,
             deadline,
@@ -985,75 +992,85 @@ impl<C: Connector> SubRequestClient<C> {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<usize>().ok())
             .map_or(0, |len| len.min(effective_limit).min(EAGER_BODY_CAPACITY));
-        let body_result: Result<Bytes, SubRequestError> = tokio::time::timeout(remaining, async {
-            let mut body_buf = Vec::with_capacity(advertised);
-            while !session.response_done() {
-                let read_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if read_budget.is_zero() {
-                    session.shutdown().await;
-                    return Err(SubRequestError::DeadlineExceeded);
-                }
-                let read_wait = min_timeout(configured_read, read_budget);
-                match tokio::time::timeout(read_wait, session.read_response_body()).await {
-                    Ok(Ok(Some(chunk))) => {
-                        if body_buf.len().saturating_add(chunk.len()) > effective_limit {
-                            warn!(
-                                current = body_buf.len(),
-                                chunk = chunk.len(),
-                                limit = effective_limit,
-                                "sub-request response body exceeded limit"
-                            );
+        let body_result: Result<(Bytes, Option<Box<HeaderMap>>), SubRequestError> =
+            tokio::time::timeout(remaining, async {
+                let mut body_buf = Vec::with_capacity(advertised);
+                while !session.response_done() {
+                    let read_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if read_budget.is_zero() {
+                        session.shutdown().await;
+                        return Err(SubRequestError::DeadlineExceeded);
+                    }
+                    let read_wait = min_timeout(configured_read, read_budget);
+                    match tokio::time::timeout(read_wait, session.read_response_body()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            if body_buf.len().saturating_add(chunk.len()) > effective_limit {
+                                warn!(
+                                    current = body_buf.len(),
+                                    chunk = chunk.len(),
+                                    limit = effective_limit,
+                                    "sub-request response body exceeded limit"
+                                );
+                                session.shutdown().await;
+                                return Err(SubRequestError::ResponseTooLarge {
+                                    actual: body_buf.len().saturating_add(chunk.len()),
+                                    limit: effective_limit,
+                                });
+                            }
+                            body_buf.extend_from_slice(&chunk);
+                        },
+                        Ok(Ok(None)) => break,
+                        Ok(Err(err)) => {
                             session.shutdown().await;
-                            return Err(SubRequestError::ResponseTooLarge {
-                                actual: body_buf.len().saturating_add(chunk.len()),
-                                limit: effective_limit,
-                            });
-                        }
-                        body_buf.extend_from_slice(&chunk);
+                            return Err(transport_error(err, progress));
+                        },
+                        Err(_elapsed) => {
+                            session.shutdown().await;
+                            return Err(classify_timeout(read_budget, configured_read, "read"));
+                        },
+                    }
+                }
+
+                let trailers = match read_sanitized_trailers(&mut session, progress, &connection_nominated).await {
+                    Ok(trailers) => trailers,
+                    Err(err) => {
+                        session.shutdown().await;
+                        return Err(err);
                     },
-                    Ok(Ok(None)) => break,
-                    Ok(Err(err)) => {
+                };
+
+                match session.completion() {
+                    Ok(Completion::Finished) => {},
+                    Ok(Completion::Incomplete) => {
+                        session.shutdown().await;
+                        return Err(SubRequestError::Io("upstream closed without clean EOF".to_owned()));
+                    },
+                    Err(err) => {
                         session.shutdown().await;
                         return Err(transport_error(err, progress));
                     },
-                    Err(_elapsed) => {
-                        session.shutdown().await;
-                        return Err(classify_timeout(read_budget, configured_read, "read"));
-                    },
                 }
-            }
 
-            match session.completion() {
-                Ok(Completion::Finished) => {},
-                Ok(Completion::Incomplete) => {
-                    session.shutdown().await;
-                    return Err(SubRequestError::Io("upstream closed without clean EOF".to_owned()));
-                },
-                Err(err) => {
-                    session.shutdown().await;
-                    return Err(transport_error(err, progress));
-                },
-            }
+                debug!(status, body_bytes = body_buf.len(), "sub-request: response received");
 
-            debug!(status, body_bytes = body_buf.len(), "sub-request: response received");
+                connector.inner.release(session, true).await;
 
-            connector.inner.release(session, true).await;
-
-            Ok(Bytes::from(body_buf))
-        })
-        .instrument(client_span.clone())
-        .await
-        .unwrap_or_else(|_elapsed| Err(SubRequestError::DeadlineExceeded));
+                Ok((Bytes::from(body_buf), trailers))
+            })
+            .instrument(client_span.clone())
+            .await
+            .unwrap_or_else(|_elapsed| Err(SubRequestError::DeadlineExceeded));
 
         // Finalize circuit guard with full-exchange outcome.
         if body_result.is_err() {
             record_subrequest_client_error(&client_span, "subrequest_body");
         }
-        let result = body_result.map(|body| SubResponse {
+        let result = body_result.map(|(body, trailers)| SubResponse {
             status,
             version,
             headers: resp_headers,
             body,
+            trailers,
         });
         if let Some(guard) = circuit_guard {
             guard.finalize(&result);
@@ -1139,7 +1156,19 @@ fn build_request_head(
 
 /// Copy the response headers that may cross the sub-request boundary.
 fn sanitize_response_headers(received: &HeaderMap) -> HeaderMap {
-    let nominated = connection_nominated_tokens(received);
+    sanitize_response_headers_with_nominations(received, &[])
+}
+
+/// Like [`sanitize_response_headers`], also stripping names nominated by
+/// `extra_nominated` (for example `Connection` tokens from the response head
+/// when sanitising terminal trailers after that header was already removed).
+pub(super) fn sanitize_response_headers_with_nominations(
+    received: &HeaderMap,
+    extra_nominated: &[String],
+) -> HeaderMap {
+    let from_map = connection_nominated_tokens(received);
+    let mut nominated: Vec<&str> = from_map;
+    nominated.extend(extra_nominated.iter().map(String::as_str));
     let mut headers = HeaderMap::with_capacity(received.len());
     for (name, value) in received {
         if is_boundary_stripped(name, &nominated) {
@@ -1148,6 +1177,23 @@ fn sanitize_response_headers(received: &HeaderMap) -> HeaderMap {
         headers.append(name.clone(), value.clone());
     }
     headers
+}
+
+/// Drain terminal trailers after the body ends, applying the same boundary
+/// sanitisation as response headers, including head `Connection` nominations.
+async fn read_sanitized_trailers(
+    session: &mut impl crate::egress::Session,
+    progress: Option<&RequestProgress>,
+    head_nominated: &[String],
+) -> Result<Option<Box<HeaderMap>>, SubRequestError> {
+    match session.read_response_trailers().await {
+        Ok(None) => Ok(None),
+        Ok(Some(raw)) => Ok(Some(Box::new(sanitize_response_headers_with_nominations(
+            &raw,
+            head_nominated,
+        )))),
+        Err(err) => Err(transport_error(err, progress)),
+    }
 }
 
 /// Replace propagated request headers with the active exported client span context.

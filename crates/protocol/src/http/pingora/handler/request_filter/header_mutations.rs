@@ -59,7 +59,7 @@ pub(super) fn apply_pending_header_mutations(
     for (name, value) in extra {
         match (
             http::header::HeaderName::from_bytes(name.as_bytes()),
-            http::header::HeaderValue::from_str(value),
+            http::header::HeaderValue::from_bytes(value.as_bytes()),
         ) {
             (Ok(header_name), Ok(header_value)) => {
                 let _replaced = headers.insert(header_name, header_value);
@@ -106,7 +106,7 @@ fn apply_pre_read_mutations_to_session(session: &mut Session, mutations: &[Trust
             TrustedHeaderMutation::Set(name, value) => {
                 let _insert = req_headers.insert_header(name.clone(), value.clone());
             },
-            TrustedHeaderMutation::Add(name, value) => match http::header::HeaderValue::from_str(value) {
+            TrustedHeaderMutation::Add(name, value) => match http::header::HeaderValue::from_bytes(value.as_bytes()) {
                 Ok(hval) => {
                     let _append = req_headers.append_header(name.clone(), hval);
                 },

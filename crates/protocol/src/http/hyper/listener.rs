@@ -190,11 +190,12 @@ pub(super) fn register(
     shared: ListenerShared,
     cert_watcher_shutdowns: &mut Vec<watch::Sender<bool>>,
 ) -> Result<(), ProxyError> {
+    crate::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &shared.pipeline.load())?;
     validate_upgrade_support(listener)?;
     let socket = bind_http_listener(&listener.address)?;
     let acceptor = match &listener.tls {
         Some(tls) => {
-            let (config, watcher) = crate::tls_setup::build_listener_tls(tls, &listener.address, "HTTP", true)?;
+            let (config, watcher) = crate::tls_setup::build_http_listener_tls(tls, listener)?;
             cert_watcher_shutdowns.extend(watcher);
             Some(TlsAcceptor::from(config))
         },
@@ -209,7 +210,7 @@ pub(super) fn register(
     );
     let accept = AcceptLoop {
         acceptor,
-        builder: Arc::new(connection_builder(&shared)),
+        builder: Arc::new(connection_builder(&shared, listener.http1_only)),
         drain_bound: runtime
             .shutdown_timeout()
             .saturating_sub(runtime.shutdown_drain_delay())
@@ -243,7 +244,7 @@ fn validate_upgrade_support(listener: &Listener) -> Result<(), ProxyError> {
 }
 
 /// The hyper connection builder, configured like Pingora's HTTP server.
-fn connection_builder(shared: &ListenerShared) -> auto::Builder<TokioExecutor> {
+fn connection_builder(shared: &ListenerShared, http1_only: bool) -> auto::Builder<TokioExecutor> {
     let mut builder = auto::Builder::new(TokioExecutor::new());
     let mut http1 = builder.http1();
     // A client may shut its write side down and still read the response,
@@ -259,7 +260,7 @@ fn connection_builder(shared: &ListenerShared) -> auto::Builder<TokioExecutor> {
         .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .timer(TokioTimer::new());
-    builder
+    if http1_only { builder.http1_only() } else { builder }
 }
 
 // -----------------------------------------------------------------------------
@@ -475,19 +476,26 @@ impl Connection {
             }),
             shared: Arc::clone(&self.shared),
         };
-        let connection = Box::pin(
-            self.builder
-                .serve_connection_with_upgrades(TokioIo::new(io), service)
-                .into_owned(),
-        );
         let phases = self.shared.lifecycle.subscribe();
         let shutdown = self.shutdown;
         let peer = self.peer;
         Box::pin(async move {
-            drain_connection(connection, phases, shutdown, peer, |connection| {
-                connection.graceful_shutdown();
-            })
-            .await;
+            let io = TokioIo::new(io);
+            if self.builder.is_http2_available() {
+                let conn = Box::pin(self.builder.serve_connection_with_upgrades(io, service));
+                drain_connection(
+                    conn,
+                    phases,
+                    shutdown,
+                    peer,
+                    auto::UpgradeableConnection::graceful_shutdown,
+                )
+                .await;
+            } else {
+                // The upgradeable auto builder always sniffs the preface, even in HTTP/1-only mode.
+                let conn = Box::pin(self.builder.serve_connection(io, service));
+                drain_connection(conn, phases, shutdown, peer, auto::Connection::graceful_shutdown).await;
+            }
         })
     }
 }
@@ -1034,7 +1042,7 @@ upgrade_policy:
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, shutdown) = watch::channel(false);
-        let builder = Arc::new(connection_builder(&shared));
+        let builder = Arc::new(connection_builder(&shared, false));
         drop(tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
             let connection = Connection {
@@ -1109,7 +1117,7 @@ upgrade_policy:
         let service = service_fn(|_request: Request<Incoming>| async {
             Ok::<_, Infallible>(Response::new(ProxyBody::full(Bytes::from_static(b"ok"))))
         });
-        let builder = connection_builder(shared);
+        let builder = connection_builder(shared, false);
         drop(tokio::spawn(INITIAL_HEADER_DEADLINE.scope(
             std::cell::Cell::new(initial),
             async move {

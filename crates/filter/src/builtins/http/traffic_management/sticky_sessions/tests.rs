@@ -980,7 +980,7 @@ async fn nested_header_affinity_preserves_success_and_ambiguous_read_bindings() 
                     std::time::Instant::now() + Duration::from_secs(2),
                     extensions,
                 );
-                let crate::filtered_subrequest::OpenedSubrequest { continuation, kind } =
+                let crate::filtered_subrequest::OpenedSubrequest { continuation, kind, .. } =
                     match executor.execute(input).await {
                         Ok(opened) => opened,
                         Err(error) => return Err(error.into_parts().0),
