@@ -519,6 +519,51 @@ mod tests {
     }
 
     #[test]
+    fn the_last_attempt_spends_no_retry_token() {
+        use praxis_core::{
+            config::{BudgetPercent, RetryBudgetConfig},
+            retry::{AdmissionLease, ClusterRetryState},
+        };
+
+        let cfg = RetryBudgetConfig {
+            percent: BudgetPercent::try_from(0.0).unwrap(),
+            min_retries_per_second: 1,
+        };
+        let state = Arc::new(ClusterRetryState::new(Some(&cfg)));
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.request_is_idempotent = true;
+        ctx.cluster_admission = AdmissionLease::claim(&state);
+        ctx.retried_attempts = MAX_ATTEMPTS_PER_REQUEST - 1;
+
+        let e = retry_util::handle_connect_failure(&mut ctx, make_error());
+        assert!(!e.retry(), "no attempt follows the last");
+        assert_eq!(ctx.retries, 0, "the refused retry is not counted");
+        assert!(
+            state.budget().try_acquire(),
+            "the cluster's token is left for another request"
+        );
+    }
+
+    #[test]
+    fn the_last_attempt_forwards_a_retriable_response() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.request_is_idempotent = true;
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            configured: true,
+            retriable_conditions: vec![praxis_core::config::RetriableCondition::Status5xx],
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.retried_attempts = MAX_ATTEMPTS_PER_REQUEST - 1;
+
+        assert!(
+            retry_util::maybe_retry_response(&mut ctx, 503).is_none(),
+            "the upstream's own 503 reaches the client, not a generated error"
+        );
+        assert_eq!(ctx.retries, 0);
+        assert!(ctx.pending_backoff.is_none());
+    }
+
+    #[test]
     fn first_failure_idempotent_sets_retry() {
         let mut ctx = PingoraRequestCtx::default();
         ctx.request_is_idempotent = true;

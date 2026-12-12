@@ -73,15 +73,26 @@ pub(super) fn limit_attempts(ctx: &mut PingoraRequestCtx, e: Box<pingora_core::E
     if !matches!(e.retry, pingora_core::RetryType::Decided(true)) {
         return e;
     }
-    let started = ctx.retried_attempts.saturating_add(1);
-    if started >= MAX_ATTEMPTS_PER_REQUEST {
-        debug!(attempts = started, "not retrying: the request started its last attempt");
+    if started_last_attempt(ctx) {
+        debug!(
+            attempts = MAX_ATTEMPTS_PER_REQUEST,
+            "not retrying: the request started its last attempt"
+        );
         let mut e = e;
         e.set_retry(false);
         return e;
     }
-    ctx.retried_attempts = started;
+    ctx.retried_attempts = ctx.retried_attempts.saturating_add(1);
     e
+}
+
+/// Whether the request has started its [`MAX_ATTEMPTS_PER_REQUEST`]th
+/// attempt, so nothing may retry it. The retry policy asks before it takes
+/// a budget token or holds back a response; [`limit_attempts`] asks for
+/// retries that skip the policy.
+#[cfg(feature = "pingora")]
+pub(super) fn started_last_attempt(ctx: &PingoraRequestCtx) -> bool {
+    ctx.retried_attempts.saturating_add(1) >= MAX_ATTEMPTS_PER_REQUEST
 }
 
 /// When the request must be done by: the earlier of the retry policy's

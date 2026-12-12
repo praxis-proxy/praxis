@@ -1100,6 +1100,9 @@ async fn checked_dial_addresses(
     if private_answer_refused(forward_proxy, &address, &destination.host, destination.port, &addrs) {
         return None;
     }
+    // `private_answer_refused` already refused the destination if any answer
+    // is private and not allowed, so ordering admits every answer. Narrowing
+    // that check would let a private answer through here.
     Some(order_candidates(&addrs, |_| true)).filter(|ordered| !ordered.is_empty())
 }
 

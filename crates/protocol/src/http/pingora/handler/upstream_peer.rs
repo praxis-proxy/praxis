@@ -131,6 +131,16 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
         budget = signal.scale_timeout(budget);
     }
     let dial = resolve_upstream(&mut target, budget).await?;
+    if dial.remaining.is_zero() {
+        // A fallback approved just before its time ran out: a connect
+        // started now would start after the deadline, so end the request.
+        return Err(pingora_core::Error::create(
+            pingora_core::ErrorType::ConnectTimedout,
+            pingora_core::ErrorSource::Upstream,
+            Some("no connect time left to dial the next address".into()),
+            None,
+        ));
+    }
     Arc::make_mut(&mut connection).limit_connect_to(dial.remaining);
     let mut peer = peer_at(target.upstream, &connection, dial.address)?;
     // Mark when this dial's TCP connect completes, so a failure after it (in
@@ -1087,6 +1097,31 @@ mod tests {
                 "the fallback gets what is left of the request, not the 10 s budget: {limit:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_whose_time_runs_out_before_it_dials_ends_the_request() {
+        let mut ctx = ctx_dialing(
+            "spent.fallback.test:80",
+            &["10.0.0.24", "10.0.0.25"],
+            ConnectionOptions::default(),
+        );
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(50),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        execute(&mut ctx).await.unwrap();
+        assert!(
+            super::super::retry_util::fall_back_to_next_address(&mut ctx),
+            "the request still has time when the fallback is approved"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let err = execute(&mut ctx)
+            .await
+            .expect_err("a dial with no time left must not start");
+        assert_eq!(err.etype(), &pingora_core::ErrorType::ConnectTimedout, "{err}");
+        assert!(!err.retry(), "the request ends: no other address, no other attempt");
     }
 
     #[tokio::test]

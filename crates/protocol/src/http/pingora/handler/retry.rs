@@ -174,6 +174,8 @@ pub(super) fn replay_body_size(ctx: &PingoraRequestCtx) -> u64 {
 ///
 /// Gathers the attempt facts from `ctx` and delegates to
 /// [`praxis_core::retry::should_retry`], which owns the guard sequence.
+/// A request that started its last attempt is refused first, so the refusal
+/// spends no token and a retriable response is forwarded, not held back.
 #[must_use]
 pub(super) fn should_retry(
     ctx: &PingoraRequestCtx,
@@ -181,6 +183,11 @@ pub(super) fn should_retry(
     outcome: RetryOutcome,
     budget: Option<&ClusterRetryState>,
 ) -> RetryDecision {
+    #[cfg(feature = "pingora")]
+    if super::retry_util::started_last_attempt(ctx) {
+        tracing::debug!(?outcome, "not retrying: the request started its last attempt");
+        return RetryDecision::DoNotRetry;
+    }
     let attempt = RetryAttempt {
         retries: ctx.retries,
         idempotent: ctx.request_is_idempotent,

@@ -74,7 +74,8 @@ pub struct Dial {
     pub address: SocketAddr,
 
     /// What is left of the attempt's connect budget, which caps the dial's
-    /// connect timeouts: all of it for an attempt's first dial.
+    /// connect timeouts: all of it for an attempt's first dial. Zero when a
+    /// fallback starts after its time ran out; such a dial must not be made.
     pub remaining: Duration,
 }
 
@@ -435,6 +436,25 @@ mod tests {
         assert!(
             !plan.fall_back(start + Duration::from_secs(4), request_deadline),
             "no address is dialed once the request's time is up, though the budget lasts"
+        );
+    }
+
+    #[test]
+    fn a_fallback_started_after_its_deadline_has_no_time_left() {
+        let mut plan = plan(&["10.0.0.1:80", "10.0.0.2:80"]);
+        let start = Instant::now();
+        let budget = Duration::from_secs(10);
+        plan.next_dial(start, budget);
+
+        let request_deadline = Some(start + Duration::from_secs(2));
+        assert!(plan.fall_back(start + Duration::from_secs(1), request_deadline));
+        assert_eq!(
+            plan.next_dial(start + Duration::from_secs(3), budget),
+            Dial {
+                address: "10.0.0.2:80".parse().unwrap(),
+                remaining: Duration::ZERO,
+            },
+            "the deadline passed between approving the fallback and starting it"
         );
     }
 
