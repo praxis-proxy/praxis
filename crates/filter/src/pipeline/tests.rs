@@ -36,6 +36,8 @@ use crate::{
     body::{BodyAccess, BodyCapabilities, BodyMode},
     filter::HttpFilter,
 };
+#[cfg(feature = "candidate-constraints")]
+use crate::{builtins::http::LoadBalancerFilter, extensions::PolicyCandidateConstraint};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -10722,6 +10724,46 @@ async fn a_held_rejection_past_the_end_of_the_walk_keeps_its_response_hook() {
         ctx.executed_filter_indices,
         vec![true, true],
         "the holder must stay paired with its on_response"
+    );
+}
+
+#[cfg(feature = "candidate-constraints")]
+#[tokio::test]
+async fn candidate_publisher_deny_precedes_a_later_body_admitter() {
+    let config: serde_yaml::Value = serde_yaml::from_str(
+        "cluster_source: policy_candidates\nclusters:\n  - name: us\n    endpoints: [127.0.0.1:8080]",
+    )
+    .expect("candidate publisher config should parse");
+    let publisher = PipelineFilter::new(
+        0,
+        AnyFilter::Http(LoadBalancerFilter::from_config(&config).expect("publisher should build")),
+        vec![],
+        vec![],
+    );
+    let pipeline = held_pipeline(publisher);
+    let request = crate::test_utils::make_request(Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let constraint = ppe::praxis_policy_core::extensions::CandidateConstraintExtension {
+        allow_regions: Some(vec!["eu".to_owned()]),
+        on_empty: ppe::praxis_policy_core::extensions::OnEmpty::Deny,
+        ..Default::default()
+    };
+    let restriction = PolicyCandidateConstraint::new(Arc::new(constraint)).expect("region restriction is non-empty");
+    ctx.extensions.insert(restriction);
+
+    let pre_read_action = pre_read(&pipeline, &mut ctx).await;
+    let request_action = pipeline
+        .execute_http_request(&mut ctx)
+        .await
+        .expect("publisher should run");
+
+    assert!(
+        matches!(pre_read_action, FilterAction::Continue),
+        "the later denial must be held: {pre_read_action:?}"
+    );
+    assert!(
+        matches!(&request_action, FilterAction::Reject(rejection) if rejection.status == 403),
+        "on_empty: deny must take precedence over the later body admitter: {request_action:?}"
     );
 }
 
