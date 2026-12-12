@@ -493,18 +493,8 @@ impl ProxyHttp for PingoraHttpHandler {
         }
         let span = ctx.request_span.clone();
         let pipeline = ctx.pipeline(&self.pipeline);
-        async {
-            #[cfg(feature = "bandwidth")]
-            super::body_prefix::restore_compression(session, &mut ctx.extensions);
-            response_body_filter::execute(&pipeline, body, end_of_stream, ctx).await?;
-            #[cfg(feature = "bandwidth")]
-            super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
-            #[cfg(not(feature = "bandwidth"))]
-            let _ = session;
-            Ok(None)
-        }
-        .instrument(span)
-        .await
+        // Boxed so the fast path above, taken per chunk, keeps a small future.
+        Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span)).await
     }
 
     fn fail_to_connect(
@@ -785,6 +775,28 @@ pub(super) fn close_keepalive_under_overload(session: &mut Session, signal: Opti
     if !session.is_http2() && signal.is_some_and(praxis_core::overload::Signal::should_disable_keepalive) {
         session.set_keepalive(None);
     }
+}
+
+/// Run the response-body hooks and the body prefixes for one chunk.
+#[cfg_attr(
+    not(feature = "bandwidth"),
+    expect(clippy::needless_pass_by_ref_mut, reason = "only body prefixes write to the session")
+)]
+async fn filter_response_body(
+    session: &mut Session,
+    pipeline: &FilterPipeline,
+    body: &mut Option<Bytes>,
+    end_of_stream: bool,
+    ctx: &mut PingoraRequestCtx,
+) -> Result<Option<Duration>> {
+    #[cfg(feature = "bandwidth")]
+    super::body_prefix::restore_compression(session, &mut ctx.extensions);
+    response_body_filter::execute(pipeline, body, end_of_stream, ctx).await?;
+    #[cfg(feature = "bandwidth")]
+    super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
+    #[cfg(not(feature = "bandwidth"))]
+    let _ = session;
+    Ok(None)
 }
 
 /// Inject the active exported HTTP client span into the finalized request.

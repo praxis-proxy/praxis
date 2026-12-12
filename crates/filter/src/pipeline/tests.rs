@@ -10848,3 +10848,38 @@ async fn pre_read(pipeline: &FilterPipeline, ctx: &mut crate::HttpFilterContext<
     let mut body = Some(Bytes::from_static(b"{}"));
     pipeline.execute_http_request_body(ctx, &mut body, true).await.unwrap()
 }
+
+#[tokio::test]
+async fn hookless_response_body_pass_matches_the_async_pass() {
+    let registry = FilterRegistry::with_builtins();
+    let pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
+    assert!(!pipeline.has_response_body_hooks(), "an empty chain has no body hooks");
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let chunk = Bytes::from_static(b"hello");
+
+    let mut awaited = crate::test_utils::make_filter_context(&req);
+    let mut body = Some(chunk.clone());
+    let awaited_action = pipeline
+        .execute_http_response_body_with_response_header(&mut awaited, &mut body, false, None)
+        .await
+        .unwrap();
+    let mut recorded = crate::test_utils::make_filter_context(&req);
+    let recorded_action = pipeline.record_response_body(&mut recorded, Some(&chunk));
+
+    assert!(
+        matches!(awaited_action, FilterAction::Continue),
+        "no hook releases or rejects"
+    );
+    assert!(
+        matches!(recorded_action, FilterAction::Continue),
+        "the sync pass agrees"
+    );
+    assert_eq!(
+        recorded.response_body_bytes, awaited.response_body_bytes,
+        "both count the chunk"
+    );
+    assert_eq!(
+        recorded.body_done_indices, awaited.body_done_indices,
+        "both size the done flags"
+    );
+}

@@ -303,19 +303,14 @@ impl FilteredStreamingBody {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<bool, FilterError> {
-        let mut loan = self.continuation.lend_response_context();
-        let result = loan
-            .pipeline
-            .execute_http_response_body_with_response_header(
-                &mut loan.context,
-                body,
-                end_of_stream,
-                Some(loan.response),
-            )
-            .await;
-        let remaining_read_timeout = leftover_stream_read_timeout(&mut loan.context);
-        let stream_deadline = leftover_stream_deadline(&mut loan.context);
-        drop(loan);
+        // A header-only chain finishes the pass without a hook future, so
+        // only chains with body hooks pay for boxing one per chunk.
+        let (result, remaining_read_timeout, stream_deadline) = if self.continuation.pipeline.has_response_body_hooks()
+        {
+            Box::pin(self.run_step_body_hooks(body, end_of_stream)).await
+        } else {
+            self.record_step_body(body.as_ref())
+        };
 
         let action = result?;
         if let crate::actions::FilterAction::Reject(_) = action {
@@ -326,6 +321,36 @@ impl FilteredStreamingBody {
         apply_leftover_read_timeout(&mut self.upstream, remaining_read_timeout);
         apply_leftover_stream_deadline(&mut self.upstream, stream_deadline);
         Ok(matches!(action, crate::FilterAction::Release))
+    }
+
+    /// Lend the response context to the body hooks for one pass.
+    async fn run_step_body_hooks(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> StepBodyPass {
+        let mut loan = self.continuation.lend_response_context();
+        let result = loan
+            .pipeline
+            .execute_http_response_body_with_response_header(
+                &mut loan.context,
+                body,
+                end_of_stream,
+                Some(loan.response),
+            )
+            .await;
+        (
+            result,
+            leftover_stream_read_timeout(&mut loan.context),
+            leftover_stream_deadline(&mut loan.context),
+        )
+    }
+
+    /// The same pass for a chain without body hooks, which never suspends.
+    fn record_step_body(&mut self, body: Option<&Bytes>) -> StepBodyPass {
+        let mut loan = self.continuation.lend_response_context();
+        let result = Ok(loan.pipeline.record_response_body(&mut loan.context, body));
+        (
+            result,
+            leftover_stream_read_timeout(&mut loan.context),
+            leftover_stream_deadline(&mut loan.context),
+        )
     }
 
     /// Run the sub-request's completion lifecycle exactly once.
@@ -352,7 +377,7 @@ impl FilteredStreamingBody {
                 None
             }
         });
-        Box::pin(self.run_step_body_filters(&mut body, true)).await?;
+        self.run_step_body_filters(&mut body, true).await?;
         Ok(body)
     }
 
@@ -606,7 +631,7 @@ impl FilteredStreamingBody {
                 .and_then(|chunk| self.retain_upstream_chunk(chunk));
 
             let body = match next {
-                Ok(Some(chunk)) => match Box::pin(self.filter_upstream_chunk(chunk)).await {
+                Ok(Some(chunk)) => match self.filter_upstream_chunk(chunk).await {
                     Ok(bytes) => bytes,
                     Err(error) => return Box::pin(self.handle_filter_error(error)).await,
                 },
@@ -671,6 +696,13 @@ impl StreamingResponseBody for FilteredStreamingBody {
         self.exchange_extensions(extensions);
     }
 }
+
+/// One body-filter pass: its outcome and the read limits its hooks left.
+type StepBodyPass = (
+    Result<crate::FilterAction, FilterError>,
+    Option<Duration>,
+    Option<Instant>,
+);
 
 /// Leftover per-read timeout from this body-filter pass.
 ///

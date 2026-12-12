@@ -924,8 +924,7 @@ impl FilterPipeline {
         end_of_stream: bool,
         response_header: Option<&crate::context::Response>,
     ) -> Result<FilterAction, FilterError> {
-        ensure_body_done_indices(ctx, self.filters.len());
-        accumulate_body_bytes(&mut ctx.response_body_bytes, body.as_ref());
+        self.begin_response_body(ctx, body.as_ref());
         let request_phase_tracked = request_phase_tracked(ctx, self.filters.len());
         let mut released = false;
         // Walk only filters that declared response-body access (in
@@ -972,6 +971,29 @@ impl FilterPipeline {
             }
         }
         Ok(released_or_continue(released))
+    }
+
+    /// Whether any filter declared response-body access.
+    ///
+    /// Without one, [`Self::record_response_body`] does the whole pass
+    /// synchronously, so a caller can skip building the hook future.
+    pub(crate) fn has_response_body_hooks(&self) -> bool {
+        !self.response_body_filter_indices.is_empty()
+    }
+
+    /// The response-body pass of a pipeline with no body hooks.
+    ///
+    /// Equivalent to [`Self::execute_http_response_body_with_response_header`]
+    /// when [`Self::has_response_body_hooks`] is false.
+    pub(crate) fn record_response_body(&self, ctx: &mut HttpFilterContext<'_>, body: Option<&Bytes>) -> FilterAction {
+        self.begin_response_body(ctx, body);
+        released_or_continue(false)
+    }
+
+    /// Bookkeeping every response-body pass does before any hook runs.
+    fn begin_response_body(&self, ctx: &mut HttpFilterContext<'_>, body: Option<&Bytes>) {
+        ensure_body_done_indices(ctx, self.filters.len());
+        accumulate_body_bytes(&mut ctx.response_body_bytes, body);
     }
 
     /// Run response-trailer filters over the upstream trailers.
