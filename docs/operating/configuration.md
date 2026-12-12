@@ -113,6 +113,9 @@ watch exists) is applied on the watcher's first pass.
   rules, tunnel timeouts, and the private-address setting when the handler
   starts. Applying only the new pipeline could leave CONNECT open with the
   egress filters removed.
+- A change that breaks the `fallback_cluster` health contract, such as a
+  missing top-level health declaration for a fallback pair or diverging
+  endpoint sets.
 
 Stateful filters reset on reload: expect a brief burst window for rate
 limiters and a closed circuit for circuit breakers right after.
@@ -837,6 +840,11 @@ the routing truth, and validation warns when it diverges from the
 declaration: a diverged endpoint is routed but never health-gated, or probed
 but never routed. An inline `health_check` is rejected; probes are configured
 only at top level.
+
+`fallback_cluster` is set only on an inline cluster and names another cluster
+in the same inline list; fallback chains are not supported. Both clusters need
+a same-named top-level declaration with a `health_check` and the same endpoint
+set. See [Health Checking](health-checking.md#health-based-failover).
 
 Filled endpoints are copied per reference, so the copies are capped at 16 MiB
 of endpoint string data (addresses, zones, and metadata). Config validation

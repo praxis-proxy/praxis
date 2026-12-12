@@ -97,6 +97,9 @@ router-json-aliases = []
 # strategies do not.
 slow-start = ["praxis-core/slow-start"]
 
+# Health-based failover (`fallback_cluster`). Off by default; experimental.
+fallback-cluster = ["praxis-core/fallback-cluster"]
+
 # The once-per-request bound-upstream request-body hook
 # (`HttpFilter::on_bound_upstream_request_body`), run at the logical-binding
 # barrier. Off by default; experimental. No in-tree filter uses it yet.

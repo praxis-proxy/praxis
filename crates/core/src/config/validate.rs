@@ -10,6 +10,8 @@ pub use branch_chain::{
     MAX_BRANCH_DEPTH, MAX_ITERATIONS_CEILING, count_build_branches, validate_chain_entries_branch_chains,
 };
 pub(in crate::config) mod cluster;
+#[cfg(feature = "fallback-cluster")]
+mod fallback;
 mod filter_chain;
 mod forward_proxy;
 mod inline_clusters;
@@ -21,6 +23,7 @@ pub use cluster::is_ssrf_sensitive;
 pub use filter_chain::{TERMINAL_FILTERS, validate_chain_entries_cardinality, validate_chain_entries_conditions};
 pub use inline_clusters::{
     ClusterDeclarations, resolve_chain_entries_references, validate_chain_entries_inline_clusters,
+    validate_chain_entries_inline_clusters_with_declarations,
 };
 
 /// Maximum allowed `max_connections` value across listeners, clusters,

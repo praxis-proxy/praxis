@@ -11,6 +11,8 @@ Reads `ctx.cluster` to find the target cluster, selects an endpoint via the conf
 
 If all endpoints are unhealthy, the filter enters panic mode and routes to all endpoints.
 
+An inline cluster may set `fallback_cluster` to another cluster in this filter's `clusters:` list. When every routed endpoint is unhealthy, the connection goes to the fallback (in panic mode if it is down too). Requires the experimental `fallback-cluster` Cargo feature. See `docs/operating/health-checking.md#health-based-failover`.
+
 **Note:** `retry_policy` is an HTTP-only feature and is ignored for TCP listeners. The field appears in the cluster schema because the same `Cluster` type is shared across protocols.
 
 ## Configuration
@@ -81,6 +83,7 @@ If all endpoints are unhealthy, the filter enters panic mode and routes to all e
 | `clusters[].slow_start` | SlowStartConfig | no | Ramp newly added and newly recovered endpoints up to their configured weight. Requires the `slow-start` Cargo feature, which is off by default. Weighted strategies apply the ramp while choosing an endpoint. Hash strategies keep the configured weight. Omit it to give every eligible endpoint its configured weight immediately. See [`SlowStartConfig`]. |
 | `clusters[].slow_start.window_ms` | integer | yes | Duration of the ramp, in milliseconds. Must be at least 1 and at most one hour. Over this span the endpoint's effective weight grows from 0 to its configured weight. |
 | `clusters[].slow_start.aggression` | number | no | Curve of the ramp. `1.0` (the default) is linear. Must be finite and in `(0, 100]`. |
+| `clusters[].fallback_cluster` | string | no | Name of the cluster to route to when all of this cluster's endpoints are unhealthy. Valid only on an inline routing cluster (a `load_balancer` or `tcp_load_balancer`'s `clusters:` entry); rejected on a top-level health declaration. Failover is single-hop: the named target must be declared in the same inline list, must not declare a `fallback_cluster` of its own, and both clusters need a same-named top-level `health_check` declaration with the same endpoint set. Requires the experimental `fallback-cluster` Cargo feature; without it the key is rejected. See `docs/operating/health-checking.md`. |
 
 ## Example
 

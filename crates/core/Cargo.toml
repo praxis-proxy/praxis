@@ -51,6 +51,9 @@ upstream-binding = []
 # weighted strategies apply the ramp. Hash strategies do not. Without this
 # feature the field is an unknown key.
 slow-start = []
+# Health-based failover (`fallback_cluster` on inline routing clusters). Off
+# by default; experimental. Without this feature the field is an unknown key.
+fallback-cluster = []
 # The listener `forward_proxy` block. Off by default; experimental. The
 # protocol crate's `forward-proxy` (the CONNECT runtime) turns it on. Without this feature the block is an
 # unknown key; `ForwardProxyConfig` itself is always compiled.

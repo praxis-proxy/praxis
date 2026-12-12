@@ -100,8 +100,10 @@ impl FilterPipeline {
     /// `top_level_clusters` is the configuration's top-level `clusters:`
     /// declarations. It supports endpoint filling for name-only inline
     /// clusters declared in inline outbound chains, which never pass through
-    /// whole-config validation and so cannot be filled there. It may be an
-    /// empty slice when the configuration declares no top-level clusters.
+    /// whole-config validation and so cannot be filled there, and it is what
+    /// `fallback_cluster` health declarations in bound chains resolve
+    /// against. It may be an empty slice when the configuration declares no
+    /// top-level clusters.
     ///
     /// # Errors
     ///
@@ -378,6 +380,11 @@ impl FilterPipeline {
         super::checks::check_branch_body_filters(&self.filters, &mut errors);
         super::checks::check_branch_selected_upstream_body_filters(&self.filters, &mut errors);
         super::checks::check_selected_upstream_body_mode(&self.filters, &mut errors);
+        #[cfg(feature = "fallback-cluster")]
+        {
+            super::checks::check_credentials_before_failover(&self.filters, &mut errors);
+            super::checks::check_breaker_before_failover(&self.filters, &mut errors);
+        }
         #[cfg(feature = "upstream-binding")]
         self.binding_errors(in_irr_step, &names, &mut errors);
         #[cfg(not(feature = "upstream-binding"))]
@@ -451,6 +458,8 @@ impl FilterPipeline {
         super::checks::check_all_routers_conditional(&names, &self.filters, &mut warnings);
         super::checks::check_security_filter_in_conditional_branch(&self.filters, &mut warnings);
         super::checks::check_head_admission_ordering(&self.filters, &mut warnings);
+        #[cfg(feature = "fallback-cluster")]
+        super::checks::check_breaker_before_failover_target(&self.filters, &mut warnings);
 
         warnings
     }

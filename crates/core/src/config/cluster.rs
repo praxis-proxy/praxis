@@ -410,6 +410,26 @@ pub struct Cluster {
     #[cfg(feature = "slow-start")]
     #[serde(default)]
     pub slow_start: Option<SlowStartConfig>,
+
+    /// Name of the cluster to route to when all of this cluster's
+    /// endpoints are unhealthy.
+    ///
+    /// Valid only on an inline routing cluster (a `load_balancer` or
+    /// `tcp_load_balancer`'s `clusters:` entry); rejected on a
+    /// top-level health declaration. Failover is single-hop: the named
+    /// target must be declared in the same inline list, must not
+    /// declare a `fallback_cluster` of its own, and both clusters need
+    /// a same-named top-level `health_check` declaration with the same
+    /// endpoint set. Requires the experimental `fallback-cluster` Cargo
+    /// feature; without it the key is rejected. See
+    /// `docs/operating/health-checking.md`.
+    #[cfg(feature = "fallback-cluster")]
+    #[expect(
+        clippy::struct_field_names,
+        reason = "`fallback_cluster` is the documented config key; renaming it would break the schema"
+    )]
+    #[serde(default)]
+    pub fallback_cluster: Option<Arc<str>>,
 }
 
 impl ClusterHttpOptions {
@@ -493,6 +513,8 @@ impl Cluster {
             retry_policy: None,
             #[cfg(feature = "slow-start")]
             slow_start: None,
+            #[cfg(feature = "fallback-cluster")]
+            fallback_cluster: None,
         }
     }
 }
@@ -738,6 +760,31 @@ http:
         assert!(
             cluster.http.application_provider.is_none(),
             "application_provider should default to None"
+        );
+    }
+
+    #[cfg(feature = "fallback-cluster")]
+    #[test]
+    fn fallback_cluster_parses_and_serializes() {
+        let yaml = r#"
+name: "backend"
+endpoints: ["10.0.0.1:8080"]
+fallback_cluster: "backup"
+"#;
+        let cluster: Cluster = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cluster.fallback_cluster.as_deref(), Some("backup"));
+        let round_tripped = serde_yaml::to_string(&cluster).unwrap();
+        let reparsed: Cluster = serde_yaml::from_str(&round_tripped).unwrap();
+        assert_eq!(reparsed.fallback_cluster.as_deref(), Some("backup"));
+    }
+
+    #[cfg(feature = "fallback-cluster")]
+    #[test]
+    fn fallback_cluster_defaults_to_none() {
+        let cluster = Cluster::with_defaults("web", vec!["10.0.0.1:80".into()]);
+        assert!(
+            cluster.fallback_cluster.is_none(),
+            "fallback_cluster should default to None"
         );
     }
 }

@@ -789,6 +789,660 @@ async fn on_request_errors_when_cluster_has_no_endpoints() {
 }
 
 // -----------------------------------------------------------------------------
+// Health-based failover tests
+// -----------------------------------------------------------------------------
+
+#[cfg(feature = "fallback-cluster")]
+mod failover_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::test_utils::{cluster_with_fallback, metric_value, multi_health_registry};
+
+    #[tokio::test]
+    async fn all_unhealthy_primary_fails_over_to_healthy_fallback() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        let registry = multi_health_registry(&[
+            ("primary", &["127.0.0.1:8080"], &[0]),
+            ("backup", &["127.0.0.1:9090"], &[]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+
+        let action = lb.on_request(&mut ctx).await.unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+
+        assert_eq!(
+            ctx.cluster.as_deref(),
+            Some("backup"),
+            "ctx.cluster should be the effective (fallback) cluster"
+        );
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), Some("primary"));
+        let upstream = ctx.upstream.expect("upstream should be set from the fallback cluster");
+        assert_eq!(&*upstream.address, "127.0.0.1:9090");
+        assert_eq!(
+            ctx.selected_endpoint_index,
+            Some(0),
+            "selected_endpoint_index should resolve against the fallback cluster's own endpoints"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthy_primary_stays_routed() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        // Primary has at least one healthy endpoint, so no failover occurs.
+        let registry = multi_health_registry(&[("primary", &["127.0.0.1:8080"], &[])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(ctx.cluster.as_deref(), Some("primary"));
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), None);
+        let upstream = ctx.upstream.expect("upstream should be set");
+        assert_eq!(&*upstream.address, "127.0.0.1:8080");
+    }
+
+    #[tokio::test]
+    async fn all_down_fallback_serves_in_panic_mode() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("panic-a", &["127.0.0.1:8080"], "panic-b"),
+            test_cluster("panic-b", &["127.0.0.1:8081", "127.0.0.1:8082"]),
+        ]);
+        // Both clusters are fully unhealthy, so the fallback is still selected
+        // and panic mode picks among its endpoints.
+        let registry = multi_health_registry(&[
+            ("panic-a", &["127.0.0.1:8080"], &[0]),
+            ("panic-b", &["127.0.0.1:8081", "127.0.0.1:8082"], &[0, 1]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("panic-a"));
+        ctx.health_registry = Some(&registry);
+
+        crate::test_utils::install_metrics_recorder();
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            ctx.cluster.as_deref(),
+            Some("panic-b"),
+            "panic mode selects from the fallback cluster, not the original primary"
+        );
+        assert!(ctx.upstream.is_some(), "panic mode should still select an upstream");
+        assert_eq!(
+            metric_value(r#"praxis_lb_panic_mode_total{cluster="panic-b"}"#).as_deref(),
+            Some("1"),
+            "panic-mode attribution should name the effective cluster"
+        );
+        assert_eq!(
+            metric_value(r#"praxis_lb_panic_mode_total{cluster="panic-a"}"#),
+            None,
+            "the routed cluster is not attributed with panic mode"
+        );
+        assert_eq!(
+            metric_value(r#"praxis_lb_fallback_total{cluster="panic-a",fallback="panic-b"}"#).as_deref(),
+            Some("1"),
+            "the failover into the panicking fallback is still counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_fallback_cluster_configured_behaves_like_before() {
+        let lb = LoadBalancerFilter::new(&[test_cluster("solo", &["127.0.0.1:8080"])]);
+        let registry = multi_health_registry(&[("solo", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("solo"));
+        ctx.health_registry = Some(&registry);
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(ctx.cluster.as_deref(), Some("solo"));
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), None);
+    }
+
+    #[tokio::test]
+    async fn explicit_upstream_selection_is_not_substituted_when_its_cluster_is_all_down() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("explicit_primary", &["127.0.0.1:8080"], "explicit_backup"),
+            test_cluster("explicit_backup", &["127.0.0.1:9090"]),
+        ]);
+        let registry = multi_health_registry(&[("explicit_primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("explicit_primary"));
+        ctx.health_registry = Some(&registry);
+        // An explicit endpoint_selector already set ctx.upstream before this
+        // filter runs.
+        ctx.upstream = Some(praxis_core::connectivity::Upstream {
+            address: Arc::from("127.0.0.1:8080"),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+            tls: None,
+        });
+
+        crate::test_utils::install_metrics_recorder();
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            &*ctx.upstream.expect("preset upstream should be preserved").address,
+            "127.0.0.1:8080",
+            "an explicit upstream selection must not be substituted by the fallback"
+        );
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), None);
+        assert_eq!(
+            metric_value(r#"praxis_lb_fallback_total{cluster="explicit_primary",fallback="explicit_backup"}"#),
+            None,
+            "no fallback metric should be emitted for an explicit upstream selection"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_state_and_release_follow_the_fallback_cluster() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            cluster_with_strategy(
+                "backup",
+                &["127.0.0.1:9090"],
+                LoadBalancerStrategy::Simple(SimpleStrategy::LeastConnections),
+            ),
+        ]);
+        let registry = multi_health_registry(&[("primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+        let (primary, backup) = (&lb.clusters["primary"], &lb.clusters["backup"]);
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            least_connections_load(&lb, "backup", "127.0.0.1:9090"),
+            Some(1),
+            "the fallback endpoint is counted in flight"
+        );
+        assert!(
+            ctx.cluster_admission
+                .as_ref()
+                .is_some_and(|lease| std::ptr::eq(lease.state(), backup.retry_state.as_ref())),
+            "the retry budget is tracked against the fallback cluster"
+        );
+        assert!(
+            ctx.retry_policy.as_ref().is_some_and(
+                |policy| Arc::ptr_eq(policy, &backup.retry_policy) && !Arc::ptr_eq(policy, &primary.retry_policy)
+            ),
+            "the fallback cluster's retry policy applies"
+        );
+        assert_eq!(backup.retry_state.active_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            primary.retry_state.active_requests.load(Ordering::Relaxed),
+            0,
+            "the unhealthy routed cluster carries no in-flight request"
+        );
+
+        drop(lb.on_response(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            least_connections_load(&lb, "backup", "127.0.0.1:9090"),
+            Some(0),
+            "on_response releases the endpoint on the fallback cluster"
+        );
+        assert_eq!(
+            backup.retry_state.active_requests.load(Ordering::Relaxed),
+            0,
+            "on_response leaves the fallback cluster's retry state"
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_drops_an_endpoint_pinned_against_the_routed_cluster() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        // The fallback has no health entry, so a kept pin would be honored
+        // verbatim and send the request back to the down primary endpoint.
+        let registry = multi_health_registry(&[("primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+        ctx.pinned_endpoint_address = Some(Arc::from("127.0.0.1:8080"));
+
+        drop(lb.on_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            &*ctx.upstream.as_ref().expect("an upstream is selected").address,
+            "127.0.0.1:9090",
+            "the endpoint comes from the fallback cluster, not the stale pin"
+        );
+        assert!(ctx.pinned_endpoint_address.is_none(), "the stale pin is consumed");
+    }
+
+    #[tokio::test]
+    async fn failover_refuses_a_credential_queued_for_the_routed_cluster() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        let registry = multi_health_registry(&[
+            ("primary", &["127.0.0.1:8080"], &[0]),
+            ("backup", &["127.0.0.1:9090"], &[]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+        ctx.extensions
+            .get_or_insert_with(crate::extensions::QueuedCredentialClusters::default)
+            .record(&Arc::from("primary"));
+
+        let action = lb.on_request(&mut ctx).await.unwrap();
+
+        let FilterAction::Reject(rejection) = action else {
+            panic!("a failover carrying the routed cluster's credential must be refused");
+        };
+        assert_eq!(rejection.status, 503);
+        assert!(ctx.upstream.is_none(), "no upstream is selected");
+    }
+
+    #[tokio::test]
+    async fn failover_keeps_a_credential_queued_for_another_cluster() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+        let registry = multi_health_registry(&[
+            ("primary", &["127.0.0.1:8080"], &[0]),
+            ("backup", &["127.0.0.1:9090"], &[]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("primary"));
+        ctx.health_registry = Some(&registry);
+        ctx.extensions
+            .get_or_insert_with(crate::extensions::QueuedCredentialClusters::default)
+            .record(&Arc::from("backup"));
+
+        let action = lb.on_request(&mut ctx).await.unwrap();
+
+        assert!(matches!(action, FilterAction::Continue));
+        assert_eq!(&*ctx.upstream.expect("fallback upstream").address, "127.0.0.1:9090");
+    }
+
+    /// `router` → `load_balancer` (with `primary` falling back to `backup`)
+    /// and `credential_injection` for both clusters, in `order`.
+    fn credential_failover_entries(credentials_first: bool) -> Vec<crate::FilterEntry> {
+        let lb = r#"
+- filter: load_balancer
+  clusters:
+    - { name: primary, endpoints: ["127.0.0.1:8080"], fallback_cluster: backup }
+    - { name: backup, endpoints: ["127.0.0.1:9090"] }
+"#;
+        let creds = "
+- filter: credential_injection
+  clusters:
+    - { name: primary, header: x-primary-key, value: primary-secret }
+    - { name: backup, header: x-backup-key, value: backup-secret }
+";
+        let router = r#"
+- filter: router
+  routes:
+    - { path_prefix: "/", cluster: primary }
+"#;
+        let yaml = if credentials_first {
+            format!("{router}{creds}{lb}")
+        } else {
+            format!("{router}{lb}{creds}")
+        };
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[tokio::test]
+    async fn credential_injection_after_the_load_balancer_injects_the_fallback_credential() {
+        let mut entries = credential_failover_entries(false);
+        let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+        let skip = praxis_core::config::SkipPipelineChecks::default();
+        assert!(
+            !pipeline
+                .ordering_errors(&entries, false, &skip)
+                .iter()
+                .any(|err| err.contains("credential_injection")),
+            "credential_injection after the load balancer is accepted"
+        );
+        let registry = multi_health_registry(&[
+            ("primary", &["127.0.0.1:8080"], &[0]),
+            ("backup", &["127.0.0.1:9090"], &[]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.health_registry = Some(&registry);
+
+        drop(pipeline.execute_http_request(&mut ctx).await.unwrap());
+
+        assert_eq!(
+            &*ctx.upstream.as_ref().expect("fallback upstream").address,
+            "127.0.0.1:9090"
+        );
+        let headers: Vec<&str> = ctx
+            .extra_request_headers
+            .iter()
+            .map(|(name, _)| name.as_ref())
+            .collect();
+        assert_eq!(
+            headers,
+            ["x-backup-key"],
+            "only the fallback cluster's credential is queued"
+        );
+    }
+
+    #[test]
+    fn credential_injection_before_a_failover_load_balancer_is_rejected() {
+        let mut entries = credential_failover_entries(true);
+        let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+        let skip = praxis_core::config::SkipPipelineChecks::default();
+
+        let errors = pipeline.ordering_errors(&entries, false, &skip);
+
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("credential_injection runs before a load_balancer with a fallback_cluster")),
+            "the routed cluster's credential would reach the fallback: {errors:?}"
+        );
+    }
+
+    /// `router`, then `credential_injection` inside an unconditional branch
+    /// that rejoins the main path, with the failover `load_balancer` before
+    /// or after the branch host.
+    fn branch_credential_failover_entries(lb_first: bool) -> Vec<crate::FilterEntry> {
+        let router = r#"
+- filter: router
+  routes:
+    - { path_prefix: "/", cluster: primary }
+"#;
+        let host = "
+- filter: request_id
+  branch_chains:
+    - name: inject_creds
+      chains:
+        - name: creds_chain
+          filters:
+            - filter: credential_injection
+              clusters:
+                - { name: primary, header: x-primary-key, value: primary-secret }
+                - { name: backup, header: x-backup-key, value: backup-secret }
+";
+        let lb = r#"
+- filter: load_balancer
+  clusters:
+    - { name: primary, endpoints: ["127.0.0.1:8080"], fallback_cluster: backup }
+    - { name: backup, endpoints: ["127.0.0.1:9090"] }
+"#;
+        let yaml = if lb_first {
+            format!("{router}{lb}{host}")
+        } else {
+            format!("{router}{host}{lb}")
+        };
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn credential_injection_in_a_branch_before_a_failover_load_balancer_is_rejected() {
+        let mut entries = branch_credential_failover_entries(false);
+        let pipeline = crate::FilterPipeline::build_with_chains(
+            &mut entries,
+            &crate::FilterRegistry::with_builtins(),
+            &HashMap::new(),
+            &praxis_core::config::InsecureOptions::default(),
+            &[],
+        )
+        .unwrap();
+        let skip = praxis_core::config::SkipPipelineChecks::default();
+
+        let errors = pipeline.ordering_errors(&entries, false, &skip);
+
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("credential_injection runs before a load_balancer with a fallback_cluster")),
+            "a branch credential rejoining ahead of the load balancer must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn credential_injection_in_a_branch_after_a_failover_load_balancer_is_accepted() {
+        let mut entries = branch_credential_failover_entries(true);
+        let pipeline = crate::FilterPipeline::build_with_chains(
+            &mut entries,
+            &crate::FilterRegistry::with_builtins(),
+            &HashMap::new(),
+            &praxis_core::config::InsecureOptions::default(),
+            &[],
+        )
+        .unwrap();
+        let skip = praxis_core::config::SkipPipelineChecks::default();
+
+        let errors = pipeline.ordering_errors(&entries, false, &skip);
+
+        assert!(
+            !errors.iter().any(|err| err.contains("credential_injection")),
+            "a branch credential after the load balancer is accepted: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn credential_injection_before_a_skipped_terminal_host_is_rejected() {
+        let yaml = r#"
+- filter: router
+  routes:
+    - { path_prefix: "/", cluster: primary }
+- filter: credential_injection
+  clusters:
+    - { name: primary, header: x-primary-key, value: primary-secret }
+    - { name: backup, header: x-backup-key, value: backup-secret }
+- filter: request_id
+  conditions:
+    - when: { path_prefix: "/local" }
+  branch_chains:
+    - name: local_only
+      rejoin: terminal
+      chains:
+        - name: local_chain
+          filters:
+            - filter: static_response
+              status: 200
+- filter: load_balancer
+  clusters:
+    - { name: primary, endpoints: ["127.0.0.1:8080"], fallback_cluster: backup }
+    - { name: backup, endpoints: ["127.0.0.1:9090"] }
+"#;
+        let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(yaml).unwrap();
+        let pipeline = crate::FilterPipeline::build_with_chains(
+            &mut entries,
+            &crate::FilterRegistry::with_builtins(),
+            &HashMap::new(),
+            &praxis_core::config::InsecureOptions::default(),
+            &[],
+        )
+        .unwrap();
+        let skip = praxis_core::config::SkipPipelineChecks::default();
+
+        let errors = pipeline.ordering_errors(&entries, false, &skip);
+
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("credential_injection runs before a load_balancer with a fallback_cluster")),
+            "a skipped host must carry the credential to the load balancer: {errors:?}"
+        );
+    }
+
+    /// `router`, a `circuit_breaker` for `breaker_cluster`, and a failover
+    /// `load_balancer`, with the breaker before or after the load balancer.
+    fn breaker_failover_pipeline(breaker_cluster: &str, breaker_first: bool) -> (crate::FilterPipeline, Vec<String>) {
+        let router = r#"
+- filter: router
+  routes:
+    - { path_prefix: "/", cluster: primary }
+"#;
+        let breaker = format!(
+            "
+- filter: circuit_breaker
+  clusters:
+    - {{ name: {breaker_cluster}, consecutive_failures: 5, recovery_window_secs: 30 }}
+"
+        );
+        let lb = r#"
+- filter: load_balancer
+  clusters:
+    - { name: primary, endpoints: ["127.0.0.1:8080"], fallback_cluster: backup }
+    - { name: backup, endpoints: ["127.0.0.1:9090"] }
+"#;
+        let yaml = if breaker_first {
+            format!("{router}{breaker}{lb}")
+        } else {
+            format!("{router}{lb}{breaker}")
+        };
+        let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&yaml).unwrap();
+        let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+        let errors = pipeline.ordering_errors(&entries, false, &praxis_core::config::SkipPipelineChecks::default());
+        (pipeline, errors)
+    }
+
+    #[test]
+    fn circuit_breaker_for_the_primary_before_a_failover_load_balancer_is_rejected() {
+        let (_, errors) = breaker_failover_pipeline("primary", true);
+
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("circuit_breaker for cluster 'primary' runs before a load_balancer")),
+            "the fallback's outcomes would trip the primary's breaker: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_for_the_fallback_before_a_failover_load_balancer_warns() {
+        let (pipeline, errors) = breaker_failover_pipeline("backup", true);
+
+        assert!(
+            !errors.iter().any(|err| err.contains("circuit_breaker")),
+            "a fallback-only breaker is not an error: {errors:?}"
+        );
+        let warnings = pipeline.ordering_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("circuit_breaker for fallback cluster 'backup' runs before the load_balancer")),
+            "failed-over requests skip the breaker: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_after_a_failover_load_balancer_is_accepted() {
+        for cluster in ["primary", "backup"] {
+            let (pipeline, errors) = breaker_failover_pipeline(cluster, false);
+
+            assert!(
+                !errors.iter().any(|err| err.contains("circuit_breaker")),
+                "{cluster}: {errors:?}"
+            );
+            assert!(
+                !pipeline
+                    .ordering_warnings()
+                    .iter()
+                    .any(|w| w.contains("circuit_breaker")),
+                "{cluster}: breaker after the load balancer sees the effective cluster"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_clusters_lists_declared_targets() {
+        let lb = LoadBalancerFilter::new(&[
+            cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
+            test_cluster("backup", &["127.0.0.1:9090"]),
+        ]);
+
+        assert_eq!(lb.fallback_clusters(), vec!["backup".to_owned()]);
+    }
+
+    #[cfg(feature = "upstream-binding")]
+    #[tokio::test]
+    async fn bound_upstream_failover_keeps_the_frozen_binding_and_is_not_rerun() {
+        crate::test_utils::install_metrics_recorder();
+        let lb = LoadBalancerFilter::try_new_with_source(
+            &[
+                cluster_with_fallback("bound-primary", &["127.0.0.1:8080"], "bound-backup"),
+                test_cluster("bound-backup", &["127.0.0.1:9090"]),
+            ],
+            super::super::ClusterSource::BoundUpstream,
+        )
+        .expect("a valid bound-source load balancer builds");
+        let registry = multi_health_registry(&[("bound-primary", &["127.0.0.1:8080"], &[0])]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.publish_bound_upstream(Arc::from("bound-primary"), None, None)
+            .expect("publish before freeze succeeds");
+        ctx.health_registry = Some(&registry);
+        let failovers = r#"praxis_lb_fallback_total{cluster="bound-primary",fallback="bound-backup"}"#;
+
+        drop(
+            lb.on_request(&mut ctx)
+                .await
+                .expect("bound failover selects an endpoint"),
+        );
+
+        assert_eq!(
+            ctx.bound_cluster(),
+            Some("bound-primary"),
+            "the frozen logical binding keeps the routed cluster"
+        );
+        assert_eq!(
+            ctx.cluster.as_deref(),
+            Some("bound-backup"),
+            "selection, logs, and release key off the effective cluster"
+        );
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), Some("bound-primary"));
+        assert_eq!(
+            metric_value(failovers).as_deref(),
+            Some("1"),
+            "the failover is counted once"
+        );
+
+        drop(
+            lb.on_request(&mut ctx)
+                .await
+                .expect("re-running after selection is a no-op, not a bound-cluster conflict"),
+        );
+
+        assert_eq!(
+            &*ctx.upstream.as_ref().expect("the upstream is kept").address,
+            "127.0.0.1:9090"
+        );
+        assert_eq!(ctx.cluster.as_deref(), Some("bound-backup"));
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), Some("bound-primary"));
+        assert_eq!(
+            metric_value(failovers).as_deref(),
+            Some("1"),
+            "the failover is not counted twice"
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Selected Cluster Application Tests
 // -----------------------------------------------------------------------------
 
