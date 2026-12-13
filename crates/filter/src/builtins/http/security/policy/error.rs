@@ -425,8 +425,25 @@ fn header_is_safe(s: &str) -> bool {
 /// Statuses a limiter denial may carry; anything else falls back.
 const RATE_LIMIT_STATUSES: [u16; 4] = [400, 401, 429, 503];
 
-/// `details` keys a limiter denial may show the client.
-const RATE_LIMIT_DETAILS: [&str; 4] = ["limit", "remaining", "retry_after_seconds", "window_seconds"];
+/// `details` keys a limiter denial may show the client. The counter's
+/// `limit`, `remaining` and `window_seconds` stay out of the body: a 429
+/// reports the budget through [`RATE_LIMIT_HEADERS`] instead.
+const RATE_LIMIT_DETAILS: [&str; 1] = ["retry_after_seconds"];
+
+/// A check a forwarded header value must pass.
+type ValueCheck = fn(&str) -> bool;
+
+/// The draft-03 headers a 429 forwards from `details["http.headers"]`, each
+/// with the check its value must pass. Only the engine knows the counter's
+/// expiry, so a missing `X-RateLimit-Reset` stays missing.
+const RATE_LIMIT_HEADERS: [(&str, ValueCheck); 3] = [
+    ("X-RateLimit-Limit", is_quota_policy),
+    ("X-RateLimit-Remaining", is_count),
+    ("X-RateLimit-Reset", is_count),
+];
+
+/// Longest `X-RateLimit-Limit` value forwarded, in bytes.
+const MAX_QUOTA_POLICY_LEN: usize = 256;
 
 /// Code, status and client text for a limiter code this filter does not know.
 const UNKNOWN_LIMIT: (&str, u16, &str) = ("ratelimit.denied", 503, "request denied by rate limiting");
@@ -443,6 +460,8 @@ struct LimitDenial {
     message: &'static str,
     /// Allowlisted, validated detail fields.
     fields: serde_json::Map<String, serde_json::Value>,
+    /// Validated rate-limit headers, on a 429 only.
+    headers: Vec<(&'static str, String)>,
 }
 
 impl LimitDenial {
@@ -476,6 +495,7 @@ impl LimitDenial {
             status,
             message,
             fields,
+            headers: rate_limit_headers(details, status),
         }
     }
 
@@ -488,7 +508,7 @@ impl LimitDenial {
     }
 
     /// A rejection with this denial's status and headers and `body`.
-    fn rejection(&self, body: &serde_json::Value) -> Rejection {
+    fn rejection(self, body: &serde_json::Value) -> Rejection {
         let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
         let mut rejection = Rejection::status(self.status)
             .with_header("Content-Type", "application/json")
@@ -497,11 +517,64 @@ impl LimitDenial {
         if let Some(secs) = self.retry_after() {
             rejection = rejection.with_header("Retry-After", secs.to_string());
         }
+        for (name, value) in self.headers {
+            rejection = rejection.with_header(name, value);
+        }
         if self.status == 401 {
             rejection = rejection.with_header("WWW-Authenticate", "Bearer");
         }
         rejection
     }
+}
+
+/// The [`RATE_LIMIT_HEADERS`] a denial with `status` forwards from
+/// `details["http.headers"]`, in their canonical spelling.
+///
+/// Only a 429 carries them. A name is matched without regard to case; one
+/// that appears more than once, or whose value fails its check, is dropped.
+fn rate_limit_headers(
+    details: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    status: u16,
+) -> Vec<(&'static str, String)> {
+    let Some(supplied) = details
+        .filter(|_| status == 429)
+        .and_then(|d| d.get("http.headers"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    RATE_LIMIT_HEADERS
+        .iter()
+        .filter_map(|(name, is_valid)| {
+            let mut found = supplied.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+            let (_, value) = found.next()?;
+            let value = value.as_str().filter(|v| found.next().is_none() && is_valid(v));
+            if value.is_none() {
+                tracing::warn!(target: "policy.filter", header = %name, "dropping invalid rate-limit header");
+            }
+            Some((*name, value?.to_owned()))
+        })
+        .collect()
+}
+
+/// True for a non-negative integer of plain ASCII digits that fits `u64`.
+fn is_count(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok()
+}
+
+/// True for a bounded value of visible ASCII and spaces that starts and
+/// ends with a visible character.
+///
+/// Spaces are allowed only inside, as in `2, 2;w=60`: HTTP/2 treats a value
+/// with leading or trailing whitespace as malformed (RFC 9113, section 8.2.1).
+/// Not parsed against the draft-03 grammar: the value is forwarded as the
+/// engine wrote it, and a parameter it adds later must not drop it.
+fn is_quota_policy(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_QUOTA_POLICY_LEN
+        && !value.starts_with(' ')
+        && !value.ends_with(' ')
+        && value.bytes().all(|b| matches!(b, b' '..=b'~'))
 }
 
 /// `(code, declared status, client text)` for a limiter code Policy documents.
@@ -523,9 +596,9 @@ fn known_limit_code(code: &str) -> Option<(&'static str, u16, &'static str)> {
 /// The status comes from `proto_error_code`, then `details["http.status"]`,
 /// restricted to 400, 401, 429 and 503; otherwise the code's declared status,
 /// or 503 for an unknown code. The JSON body carries the normalized code,
-/// fixed text and only `limit`, `remaining`, `retry_after_seconds` and
-/// `window_seconds` as non-negative integers. A positive
-/// `retry_after_seconds` also sets `Retry-After`.
+/// fixed text and only `retry_after_seconds`, as a non-negative integer. A
+/// positive `retry_after_seconds` also sets `Retry-After`, and a 429 carries
+/// the valid [`RATE_LIMIT_HEADERS`] the engine supplies.
 pub(super) fn rate_limit_rejection(violation: Option<&PluginViolation>) -> Rejection {
     let denial = LimitDenial::from_violation(violation);
     let mut body = denial.fields.clone();
@@ -796,17 +869,7 @@ mod tests {
         let body = body_json(&rejection);
         let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(
-            keys,
-            [
-                "code",
-                "limit",
-                "message",
-                "remaining",
-                "retry_after_seconds",
-                "window_seconds"
-            ]
-        );
+        assert_eq!(keys, ["code", "message", "retry_after_seconds"]);
         let wire = format!("{:?} {}", rejection.headers, body);
         assert!(!wire.contains("SENTINEL"), "plugin text leaked: {wire}");
     }
@@ -875,5 +938,179 @@ mod tests {
         assert_eq!(body["id"], "req-9");
         assert_eq!(body["error"]["data"]["violation"], "ratelimit.exceeded");
         assert!(!body.to_string().contains("SENTINEL"));
+    }
+
+    /// A 429 `ratelimit.exceeded` violation carrying `headers` as
+    /// `details["http.headers"]` next to the counter details.
+    fn exceeded_with_headers(headers: serde_json::Value) -> PluginViolation {
+        let mut details = serde_json::json!({
+            "http.status": 429, "limit": 2, "remaining": 0, "retry_after_seconds": 7, "window_seconds": 60
+        });
+        details["http.headers"] = headers;
+        limit_violation("ratelimit.exceeded", Some(429), details)
+    }
+
+    /// Every `X-RateLimit-*` header on `rejection`, as `(name, value)`.
+    fn rate_limit_headers(rejection: &Rejection) -> Vec<(&str, &str)> {
+        rejection
+            .headers
+            .iter()
+            .filter(|(name, _)| name.to_ascii_lowercase().starts_with("x-ratelimit-"))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn exceeded_limit_forwards_the_rate_limit_headers_ppe_supplies() {
+        let v = exceeded_with_headers(serde_json::json!({
+            "X-RateLimit-Limit": "2, 2;w=60",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "42"
+        }));
+        let rejection = rate_limit_rejection(Some(&v));
+        assert_eq!(
+            rate_limit_headers(&rejection),
+            [
+                ("X-RateLimit-Limit", "2, 2;w=60"),
+                ("X-RateLimit-Remaining", "0"),
+                ("X-RateLimit-Reset", "42"),
+            ]
+        );
+        assert_eq!(header(&rejection, "Retry-After"), Some("7"), "Retry-After is unchanged");
+    }
+
+    #[test]
+    fn a_missing_reset_is_not_invented() {
+        let v = exceeded_with_headers(serde_json::json!({
+            "X-RateLimit-Limit": "2, 2;w=60",
+            "X-RateLimit-Remaining": "0"
+        }));
+        let rejection = rate_limit_rejection(Some(&v));
+        assert_eq!(
+            rate_limit_headers(&rejection),
+            [("X-RateLimit-Limit", "2, 2;w=60"), ("X-RateLimit-Remaining", "0")],
+            "window_seconds is never turned into a reset"
+        );
+    }
+
+    #[test]
+    fn a_multi_counter_limit_is_forwarded_unchanged() {
+        let v = exceeded_with_headers(serde_json::json!({"X-RateLimit-Limit": "1, 1;w=60, 2;w=60"}));
+        let rejection = rate_limit_rejection(Some(&v));
+        assert_eq!(header(&rejection, "X-RateLimit-Limit"), Some("1, 1;w=60, 2;w=60"));
+    }
+
+    #[test]
+    fn malformed_rate_limit_values_are_dropped() {
+        for (name, value) in [
+            ("X-RateLimit-Remaining", serde_json::json!(0)),
+            ("X-RateLimit-Remaining", serde_json::json!("-1")),
+            ("X-RateLimit-Remaining", serde_json::json!("1.5")),
+            ("X-RateLimit-Remaining", serde_json::json!("")),
+            ("X-RateLimit-Reset", serde_json::json!(" 5")),
+            ("X-RateLimit-Reset", serde_json::json!("99999999999999999999999")),
+            ("X-RateLimit-Limit", serde_json::json!("")),
+            ("X-RateLimit-Limit", serde_json::json!(" 2, 2;w=60")),
+            ("X-RateLimit-Limit", serde_json::json!("2, 2;w=60 ")),
+            ("X-RateLimit-Limit", serde_json::json!(" ")),
+            ("X-RateLimit-Limit", serde_json::json!("2\r\nSet-Cookie: a=b")),
+            ("X-RateLimit-Limit", serde_json::json!("2;w=60\u{7f}")),
+            ("X-RateLimit-Limit", serde_json::json!("ünïcode")),
+            ("X-RateLimit-Limit", serde_json::json!("1".repeat(257))),
+            ("X-RateLimit-Limit", serde_json::json!(["2"])),
+        ] {
+            let v = exceeded_with_headers(serde_json::json!({ name: value.clone() }));
+            let rejection = rate_limit_rejection(Some(&v));
+            assert!(
+                rate_limit_headers(&rejection).is_empty(),
+                "{name}: {value} was forwarded"
+            );
+        }
+        let longest = "1".repeat(256);
+        let v = exceeded_with_headers(serde_json::json!({"X-RateLimit-Limit": longest}));
+        assert_eq!(
+            header(&rate_limit_rejection(Some(&v)), "X-RateLimit-Limit"),
+            Some(longest.as_str())
+        );
+    }
+
+    #[test]
+    fn only_the_three_rate_limit_names_are_forwarded_in_canonical_case() {
+        let v = exceeded_with_headers(serde_json::json!({
+            "x-ratelimit-remaining": "0",
+            "Set-Cookie": "SENTINEL=1",
+            "Location": "https://SENTINEL.example",
+            "X-RateLimit-Foo": "SENTINEL",
+            "WWW-Authenticate": "SENTINEL"
+        }));
+        let rejection = rate_limit_rejection(Some(&v));
+        assert_eq!(rate_limit_headers(&rejection), [("X-RateLimit-Remaining", "0")]);
+        let wire = format!("{:?}", rejection.headers);
+        assert!(!wire.contains("SENTINEL"), "an unlisted header leaked: {wire}");
+    }
+
+    #[test]
+    fn a_name_sent_twice_in_different_case_is_dropped() {
+        let v = exceeded_with_headers(serde_json::json!({
+            "X-RateLimit-Remaining": "0",
+            "x-ratelimit-remaining": "5",
+            "X-RateLimit-Reset": "42"
+        }));
+        let rejection = rate_limit_rejection(Some(&v));
+        assert_eq!(rate_limit_headers(&rejection), [("X-RateLimit-Reset", "42")]);
+    }
+
+    #[test]
+    fn only_a_429_carries_rate_limit_headers() {
+        let headers = serde_json::json!({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "42"});
+        for (code, status) in [
+            ("ratelimit.check_failed", 503),
+            ("ratelimit.no_identity", 401),
+            ("ratelimit.missing_attribute", 400),
+            ("ratelimit.exceeded", 503),
+        ] {
+            let v = limit_violation(
+                code,
+                Some(status),
+                serde_json::json!({ "http.headers": headers.clone() }),
+            );
+            let rejection = rate_limit_rejection(Some(&v));
+            assert_eq!(rejection.status, u16::try_from(status).unwrap(), "{code}");
+            assert!(rate_limit_headers(&rejection).is_empty(), "{code} {status}");
+        }
+    }
+
+    #[test]
+    fn denial_bodies_never_carry_the_counter_details() {
+        let without_headers = limit_violation(
+            "ratelimit.exceeded",
+            Some(429),
+            serde_json::json!({"limit": 2, "remaining": 0, "retry_after_seconds": 7, "window_seconds": 60}),
+        );
+        let with_headers = exceeded_with_headers(serde_json::json!({"X-RateLimit-Remaining": "0"}));
+        for v in [without_headers, with_headers] {
+            let http = body_json(&rate_limit_rejection(Some(&v)));
+            let data =
+                body_json(&rate_limit_json_rpc_rejection(Some(&v), &serde_json::json!(1)))["error"]["data"].clone();
+            for body in [&http, &data] {
+                for key in ["limit", "remaining", "window_seconds"] {
+                    assert!(body.get(key).is_none(), "{key} leaked: {body}");
+                }
+                assert_eq!(body["retry_after_seconds"], 7, "retry metadata stays: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_rpc_limit_denial_carries_the_rate_limit_headers() {
+        let v = exceeded_with_headers(serde_json::json!({
+            "X-RateLimit-Limit": "2, 2;w=60",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "42"
+        }));
+        let rejection = rate_limit_json_rpc_rejection(Some(&v), &serde_json::json!("req-1"));
+        assert_eq!(rejection.status, 429);
+        assert_eq!(rate_limit_headers(&rejection).len(), 3);
+        assert_eq!(body_json(&rejection)["id"], "req-1");
     }
 }

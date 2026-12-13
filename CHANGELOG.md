@@ -17,6 +17,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A `policy` filter rate-limit 429 forwards the engine's draft-03
+  `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
+  headers, with Reset in seconds and only when the engine supplies it
+  (#1758). Header names outside these three and invalid values are dropped.
+  The headers appear once Praxis uses a `praxis-policy` release with
+  praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
+
 ### Changed
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
@@ -27,6 +36,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (often over a minute), and one with only `connection_timeout_ms` set had
   no limit on the TLS handshake. The hyper backend already applied this
   budget. (#1599)
+
+- **Breaking:** a `policy` filter rate-limit denial no longer includes
+  `limit`, `remaining` or `window_seconds` in the HTTP body or in the JSON-RPC
+  `error.data` (#1758). `code`, `message`, `retry_after_seconds` and
+  `Retry-After` are unchanged. With `praxis-policy` 0.8.0 nothing replaces
+  them: the `X-RateLimit-*` headers under Added appear only once Praxis
+  uses a `praxis-policy` release with praxis-proxy/policy#424, and clients
+  can move to them then.
 
 ### Fixed
 
