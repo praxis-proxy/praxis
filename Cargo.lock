@@ -3796,6 +3796,7 @@ dependencies = [
  "openssl",
  "opentelemetry",
  "opentelemetry-proto",
+ "praxis-policy",
  "praxis-proxy",
  "praxis-proxy-core",
  "praxis-proxy-filter",
