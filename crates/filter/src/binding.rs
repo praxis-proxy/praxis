@@ -2080,6 +2080,55 @@ mod tests {
     }
 
     #[test]
+    fn cluster_reports_unset_http_options_and_plaintext() -> Result<(), FilterError> {
+        let clusters = [declared_cluster("upstream")];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), None);
+        assert_eq!(cluster.base_path(), None);
+        assert!(!cluster.uses_tls());
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_reports_fixed_authority_normalized_path_and_tls() -> Result<(), FilterError> {
+        let clusters = [serde_yaml::from_str(
+            r#"
+name: upstream
+endpoints: ["127.0.0.1:8443"]
+http:
+  authority: Storage.Example:443
+  base_path: /storage/
+tls: {}
+"#,
+        )?];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), Some("Storage.Example:443"));
+        assert_eq!(cluster.base_path(), Some("/storage"));
+        assert!(cluster.uses_tls());
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_reports_no_fixed_authority_or_prefix_for_endpoint_authority_and_root_path() -> Result<(), FilterError> {
+        let clusters = [serde_yaml::from_str(
+            r#"
+name: upstream
+endpoints: ["127.0.0.1:80", "127.0.0.1:8080"]
+http:
+  authority: { from: endpoint }
+  base_path: /
+"#,
+        )?];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), None);
+        assert_eq!(cluster.base_path(), None);
+        Ok(())
+    }
+
+    #[test]
     fn cluster_rejects_an_unknown_name() {
         let clusters = [declared_cluster("weather-mcp")];
         let Err(error) = with_cluster_ctx(&clusters, |ctx| ctx.cluster("nope")) else {

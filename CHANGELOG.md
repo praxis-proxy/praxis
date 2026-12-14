@@ -37,6 +37,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   after the first carry no caller headers, so authenticate the caller ahead of
   the router.
 
+- `ClusterRef::resolve` is public, so code outside a pipeline build, such as a
+  background task, can stage a callout at a top-level cluster. Each call returns
+  an independent handle; chain-binding factories keep using
+  `ChainBindingContext::cluster`.
+
+- Chain-binding filters can read a resolved cluster's fixed HTTP authority,
+  normalized base path, and TLS status from `ClusterRef` during pipeline builds.
+
+- Callers can bind a deferred header credential to the resolved cluster
+  staged for a filtered subrequest. The executor delivers it after outbound
+  filters finish, including on retries within that cluster.
+
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
   (`outcome`, optional `transport_failure`, `dial_attempts`) and the same
@@ -310,6 +322,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Both metrics are independent of overload protection.
 
 ### Changed
+
+- **Breaking:** `HttpFilter::on_response_body` is now `async fn`, like
+  `on_request_body` (#1778). Custom filters change `fn on_response_body` to
+  `async fn on_response_body`; hooks that do not await behave as before.
 
 - **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
   `local_socket_addr`; custom constructors must initialize them, to `None`

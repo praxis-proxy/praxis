@@ -317,7 +317,7 @@ async fn text_stream_carries_partial_groups_into_the_final_trailer_frame() {
     let mut wire = Vec::new();
     for chunk in input.chunks(4093) {
         let mut body = Some(Bytes::copy_from_slice(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         wire.extend_from_slice(body.as_deref().unwrap_or_default());
     }
     let mut trailers = http::HeaderMap::new();
@@ -338,7 +338,7 @@ async fn a_stream_without_trailers_gets_a_synthesized_status() {
     let _action = f.on_request(&mut ctx).await.unwrap();
 
     let mut body = Some(Bytes::from_static(b"\x00\x00\x00\x00\x02hi"));
-    let _action = f.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let _action = f.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let out = body.expect("the body should still be delivered");
     assert!(
@@ -356,7 +356,7 @@ async fn passthrough_leaves_a_status_less_stream_alone() {
 
     let raw = Bytes::from_static(b"\x00\x00\x00\x00\x02hi");
     let mut body = Some(raw.clone());
-    let _action = f.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let _action = f.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert_eq!(
         body.as_ref(),
@@ -373,9 +373,9 @@ async fn a_text_response_body_is_base64_encoded() {
     let _action = f.on_request(&mut ctx).await.unwrap();
 
     let mut first = Some(Bytes::from_static(b"\x00\x00\x00\x00\x02hi"));
-    let _action = f.on_response_body(&mut ctx, &mut first, false).unwrap();
+    let _action = f.on_response_body(&mut ctx, &mut first, false).await.unwrap();
     let mut last = Some(Bytes::from_static(b"!"));
-    let _action = f.on_response_body(&mut ctx, &mut last, true).unwrap();
+    let _action = f.on_response_body(&mut ctx, &mut last, true).await.unwrap();
 
     let mut encoded = first.unwrap_or_default().to_vec();
     encoded.extend_from_slice(&last.unwrap_or_default());
@@ -430,6 +430,7 @@ async fn a_non_grpc_response_is_not_translated() -> Result<(), Box<dyn std::erro
     let mut body = Some(Bytes::from_static(b"<h1>502</h1>"));
     drop(
         f.on_response_body(&mut ctx, &mut body, true)
+            .await
             .map_err(|e| e.to_string())?,
     );
     assert_eq!(
@@ -476,7 +477,7 @@ async fn grpc_web_non_native_grpc_prefix_responses_pass_through() {
             drop(filter.on_response(&mut ctx).await.unwrap());
             ctx.response_header = None;
             let mut body = Some(Bytes::from_static(b"raw"));
-            drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
             assert_eq!(
                 body.as_deref(),
                 Some(b"raw".as_slice()),
@@ -507,7 +508,7 @@ async fn grpc_web_non_native_grpc_prefix_responses_pass_through() {
             drop(filter.on_response(&mut ctx).await.unwrap());
             ctx.response_header = None;
             let mut body = Some(Bytes::from_static(b"\0\0\0\0\0"));
-            drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
             let wire = body.unwrap();
             let decoded = if request_type.ends_with("-text") {
                 base64::engine::general_purpose::STANDARD.decode(wire).unwrap()
@@ -541,7 +542,7 @@ async fn grpc_web_non_native_grpc_prefix_responses_pass_through() {
     drop(filter.on_response(&mut ctx).await.unwrap());
     ctx.response_header = None;
     let mut body = Some(Bytes::from_static(b"abc"));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
     assert_eq!(body.as_deref(), Some(b"YWJj".as_slice()));
     drop(ctx);
     assert_eq!(
@@ -568,13 +569,13 @@ async fn grpc_web_nonfinal_body_preserves_encoding_and_finalization() {
                 }
                 let chunk = b"hello".get(..chunk_len).unwrap();
                 let mut body = Some(Bytes::copy_from_slice(chunk));
-                drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+                drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
                 if chunk_len == 0 || request_type.ends_with("-text") && chunk_len < 3 {
                     assert!(body.is_none(), "empty nonfinal output should be None");
                 }
                 let mut wire = body.unwrap_or_default().to_vec();
                 let mut final_body = None;
-                drop(filter.on_response_body(&mut ctx, &mut final_body, true).unwrap());
+                drop(filter.on_response_body(&mut ctx, &mut final_body, true).await.unwrap());
                 wire.extend_from_slice(final_body.as_deref().unwrap_or_default());
                 let mut trailers = http::HeaderMap::new();
                 if real_trailers {

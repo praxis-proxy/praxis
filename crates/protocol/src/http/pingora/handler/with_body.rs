@@ -441,27 +441,31 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
-        let _entered = span.enter();
-        let produced = if pipeline.needs_response_trailers() {
-            response_trailer_filter::execute(&pipeline, upstream_trailers, ctx)
-        } else {
-            response_trailer_filter::dispatch_synthetic_eof(&pipeline, ctx)
-                .map(response_trailer_filter::TrailerOutcome::Forward)
-        };
-        let produced = match produced {
-            Ok(produced) => produced,
-            Err(error) => {
-                debug!(%error, "synthetic response EOF failed; aborting downstream");
+        async {
+            let produced = if pipeline.needs_response_trailers() {
+                Box::pin(response_trailer_filter::execute(&pipeline, upstream_trailers, ctx)).await
+            } else {
+                Box::pin(response_trailer_filter::dispatch_synthetic_eof(&pipeline, ctx))
+                    .await
+                    .map(response_trailer_filter::TrailerOutcome::Forward)
+            };
+            let produced = match produced {
+                Ok(produced) => produced,
+                Err(error) => {
+                    debug!(%error, "synthetic response EOF failed; aborting downstream");
+                    abort_trailer_delivery(session, ctx).await;
+                    return Ok(None);
+                },
+            };
+            hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
+            let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
+            if delivery.is_err() {
                 abort_trailer_delivery(session, ctx).await;
-                return Ok(None);
-            },
-        };
-        hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
-        let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
-        if delivery.is_err() {
-            abort_trailer_delivery(session, ctx).await;
+            }
+            delivery
         }
-        delivery
+        .instrument(span)
+        .await
     }
 
     async fn response_body_filter(
@@ -488,16 +492,9 @@ impl ProxyHttp for PingoraHttpHandler {
             return Ok(None);
         }
         let span = ctx.request_span.clone();
-        let _entered = span.enter();
         let pipeline = ctx.pipeline(&self.pipeline);
-        #[cfg(feature = "bandwidth")]
-        super::body_prefix::restore_compression(session, &mut ctx.extensions);
-        response_body_filter::execute(&pipeline, body, end_of_stream, ctx)?;
-        #[cfg(feature = "bandwidth")]
-        super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
-        #[cfg(not(feature = "bandwidth"))]
-        let _ = session;
-        Ok(None)
+        // Boxed so the fast path above, taken per chunk, keeps a small future.
+        Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span)).await
     }
 
     fn fail_to_connect(
@@ -695,7 +692,7 @@ impl ProxyHttp for PingoraHttpHandler {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
             }
             if ended_at_head {
-                response_body_filter::end_at_head(&pipeline, upstream_response.status, ctx)?;
+                response_body_filter::end_at_head(&pipeline, upstream_response.status, ctx).await?;
             }
             Ok(())
         }
@@ -778,6 +775,28 @@ pub(super) fn close_keepalive_under_overload(session: &mut Session, signal: Opti
     if !session.is_http2() && signal.is_some_and(praxis_core::overload::Signal::should_disable_keepalive) {
         session.set_keepalive(None);
     }
+}
+
+/// Run the response-body hooks and the body prefixes for one chunk.
+#[cfg_attr(
+    not(feature = "bandwidth"),
+    expect(clippy::needless_pass_by_ref_mut, reason = "only body prefixes write to the session")
+)]
+async fn filter_response_body(
+    session: &mut Session,
+    pipeline: &FilterPipeline,
+    body: &mut Option<Bytes>,
+    end_of_stream: bool,
+    ctx: &mut PingoraRequestCtx,
+) -> Result<Option<Duration>> {
+    #[cfg(feature = "bandwidth")]
+    super::body_prefix::restore_compression(session, &mut ctx.extensions);
+    response_body_filter::execute(pipeline, body, end_of_stream, ctx).await?;
+    #[cfg(feature = "bandwidth")]
+    super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
+    #[cfg(not(feature = "bandwidth"))]
+    let _ = session;
+    Ok(None)
 }
 
 /// Inject the active exported HTTP client span into the finalized request.
@@ -1180,7 +1199,9 @@ mod tests {
         let (mut session, client) = http1_session().await;
         let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
         let mut body = Some(Bytes::from_static(b"tail"));
-        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).unwrap();
+        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx)
+            .await
+            .unwrap();
         bandwidth::prepare_response_head(&session, &mut head, &mut ctx);
         let outcome = response_trailer_filter::TrailerOutcome::Convert(Bytes::from_static(b"tailconverted"));
         let returned = complete_trailer_task(&mut session, &http::HeaderMap::new(), &mut ctx, outcome)
@@ -1200,7 +1221,9 @@ mod tests {
         let mut buffer = praxis_filter::BodyBuffer::new(16);
         buffer.push(Bytes::from_static(b"tail")).unwrap();
         ctx.response_body_buffer = Some(buffer);
-        let body = response_trailer_filter::dispatch_synthetic_eof(&pipeline, &mut ctx).unwrap();
+        let body = response_trailer_filter::dispatch_synthetic_eof(&pipeline, &mut ctx)
+            .await
+            .unwrap();
         assert_eq!(body.as_deref(), Some(b"tail".as_slice()));
         assert!(praxis_filter::download_grants_pending(&ctx.extensions));
 
@@ -1233,7 +1256,9 @@ mod tests {
         session.write_response_header(Box::new(head), false).await.unwrap();
         for (data, end) in [("abcdefghijkl", false), ("mnop", true)] {
             let mut body = Some(Bytes::from_static(data.as_bytes()));
-            response_body_filter::execute(&pipeline, &mut body, end, &mut ctx).unwrap();
+            response_body_filter::execute(&pipeline, &mut body, end, &mut ctx)
+                .await
+                .unwrap();
             assert_eq!(body.is_some(), end);
             super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, end)
                 .await

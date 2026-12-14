@@ -3,10 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-//! Heap allocation baseline for the synchronous response-body filter pipeline.
+//! Heap allocation benchmark for the response-body filter pipeline.
 //!
 //! Each case runs once to warm the context, then profiles repeated streams,
 //! so totals cover steady-state dispatch rather than one-time context growth.
+//! The runtime is built before any profiler starts, so its setup is excluded.
 //!
 //! Run:
 //! ```console
@@ -22,7 +23,7 @@
 mod common;
 mod response_body_workload;
 
-use common::make_request;
+use common::{bench_runtime, make_request};
 use response_body_workload::{
     CHUNK_COUNTS, NO_CONDITIONS, READ_ONLY, SHAPES, STATUS_CONDITION, build_pipeline, ok_response, response_ctx,
     run_eos_only, run_stream,
@@ -37,14 +38,17 @@ const STREAMS: u64 = 20;
 
 fn main() {
     println!("shape\tchunks\tstreams\ttotal_blocks\ttotal_bytes\tmax_bytes");
+    let runtime = bench_runtime();
     let request = make_request("/");
     for (label, probes) in SHAPES {
         let pipeline = build_pipeline(probes, NO_CONDITIONS);
         let mut ctx = response_ctx(&pipeline, &request);
         for chunks in CHUNK_COUNTS {
-            profile(label, &chunks.to_string(), || run_stream(&pipeline, &mut ctx, chunks));
+            profile(label, &chunks.to_string(), || {
+                run_stream(&runtime, &pipeline, &mut ctx, chunks);
+            });
         }
-        profile(label, "eos_only", || run_eos_only(&pipeline, &mut ctx));
+        profile(label, "eos_only", || run_eos_only(&runtime, &pipeline, &mut ctx));
     }
     let mut response = ok_response();
     let pipeline = build_pipeline(&[READ_ONLY], STATUS_CONDITION);
@@ -52,7 +56,7 @@ fn main() {
     ctx.response_header = Some(&mut response);
     for chunks in CHUNK_COUNTS {
         profile("read_only_1_status_condition", &chunks.to_string(), || {
-            run_stream(&pipeline, &mut ctx, chunks);
+            run_stream(&runtime, &pipeline, &mut ctx, chunks);
         });
     }
 }

@@ -1329,8 +1329,8 @@ async fn upgrade_admission_rejects_unconditional_required_response_before_dispat
     assert_eq!(evidence.phase(), "response_body", "identify the required phase");
 }
 
-#[test]
-fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
+#[tokio::test]
+async fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline_with_response_conditions(vec![(
         Box::new(ResponseBodyInspectorFilter {
@@ -1347,7 +1347,10 @@ fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
     ctx.response_header = Some(&mut resp);
 
     let mut body = Some(Bytes::from_static(b"response data"));
-    let _result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap();
+    let _result = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
 
     assert_eq!(
         chunks.lock().unwrap().len(),
@@ -1356,8 +1359,8 @@ fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
     );
 }
 
-#[test]
-fn response_body_condition_when_match_executes_filter_with_ctx_header() {
+#[tokio::test]
+async fn response_body_condition_when_match_executes_filter_with_ctx_header() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline_with_response_conditions(vec![(
         Box::new(ResponseBodyInspectorFilter {
@@ -1374,7 +1377,10 @@ fn response_body_condition_when_match_executes_filter_with_ctx_header() {
     ctx.response_header = Some(&mut resp);
 
     let mut body = Some(Bytes::from_static(b"response data"));
-    let _result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap();
+    let _result = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
 
     assert_eq!(
         chunks.lock().unwrap().len(),
@@ -1383,8 +1389,8 @@ fn response_body_condition_when_match_executes_filter_with_ctx_header() {
     );
 }
 
-#[test]
-fn response_body_returns_the_lent_header_on_return_and_unwind() {
+#[tokio::test]
+async fn response_body_returns_the_lent_header_on_return_and_unwind() {
     let pipeline =
         make_pipeline_with_response_conditions(vec![(Box::new(PanicAtEndOfStream), vec![when_status(&[200])])]);
     let req = crate::test_utils::make_request(Method::GET, "/");
@@ -1396,12 +1402,20 @@ fn response_body_returns_the_lent_header_on_return_and_unwind() {
     ctx.response_header = Some(&mut resp);
 
     let mut body = Some(Bytes::from_static(b"chunk"));
-    let _action = pipeline.execute_http_response_body(&mut ctx, &mut body, false).unwrap();
+    let _action = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, false)
+        .await
+        .unwrap();
     assert!(ctx.response_header.is_some(), "a normal return puts the header back");
 
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pipeline.execute_http_response_body(&mut ctx, &mut None, true)
-    }));
+    let mut end_of_stream_body = None;
+    let unwound = {
+        let mut call = std::pin::pin!(pipeline.execute_http_response_body(&mut ctx, &mut end_of_stream_body, true));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        }))
+    };
 
     assert!(unwound.is_err(), "the matching body hook must run and unwind");
     let header = ctx
@@ -1429,7 +1443,7 @@ impl HttpFilter for PanicAtEndOfStream {
         BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -1929,8 +1943,8 @@ async fn execute_selected_upstream_request_body_skips_filters_not_executed_in_re
     );
 }
 
-#[test]
-fn execute_response_body_read_only() {
+#[tokio::test]
+async fn execute_response_body_read_only() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline(vec![Box::new(ResponseBodyInspectorFilter {
         chunks: Arc::clone(&chunks),
@@ -1939,7 +1953,10 @@ fn execute_response_body_read_only() {
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
     let mut body = Some(Bytes::from_static(b"response data"));
-    let _result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap();
+    let _result = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
 
     assert_eq!(
         chunks.lock().unwrap().len(),
@@ -3944,7 +3961,12 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
 
     log.lock().unwrap().clear();
     let mut body = Some(Bytes::from_static(b"payload"));
-    drop(pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(
+        pipeline
+            .execute_http_response_body(&mut ctx, &mut body, true)
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         log.lock().unwrap().clone(),
         vec!["C", "A"],
@@ -4788,8 +4810,8 @@ async fn multiple_filters_independently_signal_body_done() {
     );
 }
 
-#[test]
-fn body_done_response_body_skips_filter_on_subsequent_chunks() {
+#[tokio::test]
+async fn body_done_response_body_skips_filter_on_subsequent_chunks() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline(vec![Box::new(ResponseBodyDoneAfterFirstFilter {
         chunks: Arc::clone(&chunks),
@@ -4801,11 +4823,17 @@ fn body_done_response_body_skips_filter_on_subsequent_chunks() {
     drop(
         pipeline
             .execute_http_response_body(&mut ctx, &mut body1, false)
+            .await
             .unwrap(),
     );
 
     let mut body2 = Some(Bytes::from_static(b"resp2"));
-    drop(pipeline.execute_http_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(
+        pipeline
+            .execute_http_response_body(&mut ctx, &mut body2, true)
+            .await
+            .unwrap(),
+    );
 
     let seen = chunks.lock().unwrap();
     assert_eq!(
@@ -4839,6 +4867,7 @@ async fn request_body_done_does_not_suppress_response_body() {
     drop(
         pipeline
             .execute_http_response_body(&mut ctx, &mut resp_body, true)
+            .await
             .unwrap(),
     );
 
@@ -5257,7 +5286,7 @@ impl HttpFilter for BodyLoggingFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -5320,7 +5349,7 @@ impl HttpFilter for RequestBodyDoneWithResponseFilter {
         Ok(FilterAction::BodyDone)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -5606,7 +5635,7 @@ impl HttpFilter for ResponseBodyInspectorFilter {
         BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -5858,7 +5887,7 @@ impl HttpFilter for ResponseBodyDoneAfterFirstFilter {
         BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -6669,7 +6698,7 @@ impl HttpFilter for StatefulFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -6895,7 +6924,7 @@ impl HttpFilter for AllPhaseErrorFilter {
         Err("request body error".into())
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -7007,14 +7036,14 @@ async fn identity_none_after_request_body_error_closed() {
     );
 }
 
-#[test]
-fn identity_none_after_response_body_error_closed() {
+#[tokio::test]
+async fn identity_none_after_response_body_error_closed() {
     let pipeline = make_pipeline(vec![Box::new(AllPhaseErrorFilter)]);
     let req = crate::test_utils::make_request(Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.executed_filter_indices = vec![true];
     let mut body = Some(Bytes::from_static(b"data"));
-    let result = pipeline.execute_http_response_body(&mut ctx, &mut body, true);
+    let result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).await;
     assert!(result.is_err(), "should propagate error");
     assert!(
         ctx.current_filter_id.is_none(),
@@ -7469,7 +7498,7 @@ mod filter_duration_metrics_tests {
             Ok(FilterAction::Continue)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             _ctx: &mut crate::HttpFilterContext<'_>,
             _body: &mut Option<Bytes>,
@@ -7564,7 +7593,12 @@ mod filter_duration_metrics_tests {
         ctx.response_header = Some(&mut resp);
 
         let mut body = Some(Bytes::from_static(b"resp"));
-        drop(pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(
+            pipeline
+                .execute_http_response_body(&mut ctx, &mut body, true)
+                .await
+                .unwrap(),
+        );
 
         assert_filter_metric(&crate::test_utils::render_metrics(), "all_streams", "response", "body");
     }
@@ -10976,4 +11010,39 @@ fn named_noop_pf(filter_id: usize, name: &'static str) -> PipelineFilter {
 async fn pre_read(pipeline: &FilterPipeline, ctx: &mut crate::HttpFilterContext<'_>) -> FilterAction {
     let mut body = Some(Bytes::from_static(b"{}"));
     pipeline.execute_http_request_body(ctx, &mut body, true).await.unwrap()
+}
+
+#[tokio::test]
+async fn hookless_response_body_pass_matches_the_async_pass() {
+    let registry = FilterRegistry::with_builtins();
+    let pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
+    assert!(!pipeline.has_response_body_hooks(), "an empty chain has no body hooks");
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let chunk = Bytes::from_static(b"hello");
+
+    let mut awaited = crate::test_utils::make_filter_context(&req);
+    let mut body = Some(chunk.clone());
+    let awaited_action = pipeline
+        .execute_http_response_body_with_response_header(&mut awaited, &mut body, false, None)
+        .await
+        .unwrap();
+    let mut recorded = crate::test_utils::make_filter_context(&req);
+    let recorded_action = pipeline.record_response_body(&mut recorded, Some(&chunk));
+
+    assert!(
+        matches!(awaited_action, FilterAction::Continue),
+        "no hook releases or rejects"
+    );
+    assert!(
+        matches!(recorded_action, FilterAction::Continue),
+        "the sync pass agrees"
+    );
+    assert_eq!(
+        recorded.response_body_bytes, awaited.response_body_bytes,
+        "both count the chunk"
+    );
+    assert_eq!(
+        recorded.body_done_indices, awaited.body_done_indices,
+        "both size the done flags"
+    );
 }
