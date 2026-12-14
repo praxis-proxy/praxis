@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Background job runtime: filters can submit fire-and-forget async work
+  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
+  bounded channel and fixed worker pool with per-job timeouts, runs on a
+  dedicated thread, and drains on shutdown. Submission is opt-in per listener
+  via `job_queue` (#807).
+
 - The `policy` filter registers Policy's Vault secret provider, so a
   `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
