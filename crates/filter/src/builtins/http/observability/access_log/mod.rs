@@ -33,7 +33,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use http::header::HeaderName;
 #[cfg(feature = "access-log-syslog")]
 use logforth_syslog::{
-    Facility, Framing, Sender, Severity, SyslogContext, TcpSender, UdpSender, UnixDatagramSender, UnixStreamSender,
+    Facility, Framing, Sender, Severity, SyslogHeader, TcpSender, UdpSender, UnixDatagramSender, UnixStreamSender,
     UtcOffset, format_rfc3164,
 };
 use serde::Deserialize;
@@ -876,7 +876,7 @@ fn cap_rfc3164(record: &mut Vec<u8>) {
 #[cfg(feature = "access-log-syslog")]
 fn format_rfc3164_record(
     buf: &mut Vec<u8>,
-    context: &SyslogContext,
+    header: &SyslogHeader,
     time: SystemTime,
     offset: UtcOffset,
     message: &str,
@@ -885,7 +885,7 @@ fn format_rfc3164_record(
     let prefix = message
         .get(..message.floor_char_boundary(RFC3164_MAX_BYTES))
         .unwrap_or(message);
-    format_rfc3164(buf, context, Severity::Informational, time, offset, prefix.as_bytes())?;
+    format_rfc3164(buf, header, Severity::Informational, time, offset, prefix.as_bytes())?;
     cap_rfc3164(buf);
     Ok(())
 }
@@ -902,27 +902,27 @@ fn local_utc_offset(time: SystemTime) -> UtcOffset {
 struct SyslogTarget {
     /// Resolved transport destination for the connection.
     destination: SyslogDestination,
-    /// RFC 3164 header context carrying the facility and process identity.
-    context: SyslogContext,
+    /// RFC 3164 header carrying the facility and process identity.
+    header: SyslogHeader,
     /// Destination label for diagnostics.
     dest: Arc<str>,
 }
 
-/// Build a syslog [`DirectSink`]: assemble the header context, then spawn the writer
+/// Build a syslog [`DirectSink`]: assemble the header, then spawn the writer
 /// thread and keep its bounded-queue sender. A remote (`udp`/`tcp`) target fills in
 /// the local host name for the RFC 3164 HEADER; `unix` leaves the daemon to stamp it.
 #[cfg(feature = "access-log-syslog")]
 fn syslog_sink(facility: SyslogFacility, destination: SyslogDestination) -> Result<Arc<DirectSink>, FilterError> {
     let dest: Arc<str> = Arc::from(syslog_dest(&destination));
-    let mut context = SyslogContext::from_system()
+    let mut header = SyslogHeader::from_system()
         .with_facility(facility.to_facility())
         .with_app_name("praxis");
     if matches!(destination, SyslogDestination::Unix { .. }) {
-        context = context.without_hostname();
+        header = header.without_hostname();
     }
     let target = SyslogTarget {
         destination,
-        context,
+        header,
         dest: Arc::clone(&dest),
     };
     let (tx, rx) = sync_channel(SINK_QUEUE_CAPACITY);
@@ -1015,7 +1015,7 @@ impl SyslogWriterState {
             },
         };
         let now = SystemTime::now();
-        if let Err(e) = format_rfc3164_record(&mut self.buf, &target.context, now, local_utc_offset(now), line) {
+        if let Err(e) = format_rfc3164_record(&mut self.buf, &target.header, now, local_utc_offset(now), line) {
             self.throttle.warn_display(&target.dest, &e);
             return;
         }

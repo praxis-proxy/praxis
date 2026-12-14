@@ -1837,10 +1837,10 @@ fn remote_address_rejects_malformed_host_port() {
     }
 }
 
-/// RFC 3164 header context for a local collector.
+/// RFC 3164 header for a local collector.
 #[cfg(feature = "access-log-syslog")]
-fn test_context() -> SyslogContext {
-    SyslogContext::empty()
+fn test_header() -> SyslogHeader {
+    SyslogHeader::empty()
         .with_facility(SyslogFacility::Local0.to_facility())
         .with_app_name("praxis")
         .with_proc_id(std::process::id().to_string())
@@ -1853,7 +1853,7 @@ fn rfc3164_timestamp_renders_wall_clock_in_its_own_offset() {
     let mut record = Vec::new();
     for (hours, header) in [(-4, "<134>Jan  2 08:00:00 "), (2, "<134>Jan  2 14:00:00 ")] {
         let offset = UtcOffset::from_seconds(hours * 3600).unwrap();
-        format_rfc3164_record(&mut record, &test_context(), instant, offset, "test").unwrap();
+        format_rfc3164_record(&mut record, &test_header(), instant, offset, "test").unwrap();
         assert!(record.starts_with(header.as_bytes()));
     }
 }
@@ -1873,14 +1873,7 @@ fn syslog_unix_write_times_out_when_collector_stalls() {
     let mut sender = connect_unix(path.to_str(), Duration::from_millis(200)).expect("connect to collector");
     let payload = "x".repeat(8192);
     let mut record = Vec::new();
-    format_rfc3164_record(
-        &mut record,
-        &test_context(),
-        SystemTime::now(),
-        UtcOffset::UTC,
-        &payload,
-    )
-    .unwrap();
+    format_rfc3164_record(&mut record, &test_header(), SystemTime::now(), UtcOffset::UTC, &payload).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut timed_out = false;
     while Instant::now() < deadline {
@@ -1902,7 +1895,7 @@ fn rfc3164_message_is_capped_at_1024_bytes() {
     // line must be truncated on the wire rather than sent in full.
     let long = "a".repeat(4096);
     let mut out = Vec::new();
-    format_rfc3164_record(&mut out, &test_context(), SystemTime::now(), UtcOffset::UTC, &long).unwrap();
+    format_rfc3164_record(&mut out, &test_header(), SystemTime::now(), UtcOffset::UTC, &long).unwrap();
     assert!(
         out.len() <= RFC3164_MAX_BYTES,
         "RFC 3164 §4.1 caps the message at {RFC3164_MAX_BYTES} bytes, got {}",
@@ -1938,7 +1931,7 @@ fn syslog_writer_backs_off_after_a_failed_connect() {
         destination: SyslogDestination::Unix {
             path: Some("/nonexistent/praxis-syslog-test.sock".to_owned()),
         },
-        context: test_context(),
+        header: test_header(),
         dest: Arc::from("syslog:unix:/nonexistent/praxis-syslog-test.sock"),
     };
     let mut state = SyslogWriterState::default();
