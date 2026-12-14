@@ -36,7 +36,7 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
-        if requires_managed_websocket_embedder(&path, &root) {
+        if requires_embedder(&path, &root) {
             continue;
         }
         // The Hyper adapter rejects this Pingora-only passthrough config.
@@ -89,10 +89,15 @@ fn every_example_resolves_its_pipelines() {
     );
 }
 
-/// The managed callout example requires the embedded bridge registered by
-/// the functional test `managed_callout_streams_and_cancels`.
-fn requires_managed_websocket_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
-    path == root.join("protocols/managed-websocket-callout.yaml")
+/// Examples that need a filter only their functional test registers: the
+/// managed callout bridge and the provider router.
+fn requires_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
+    [
+        "protocols/managed-websocket-callout.yaml",
+        "security/policy-routed-credential.yaml",
+    ]
+    .iter()
+    .any(|example| path == root.join(example))
 }
 
 #[test]

@@ -772,6 +772,7 @@ impl ParsedLlmResponse {
             input_tokens: input.unwrap_or(0),
             output_tokens: output.unwrap_or(0),
             total_tokens: total.unwrap_or(0),
+            ..TokenUsage::default()
         })
     }
 

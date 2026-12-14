@@ -13,24 +13,28 @@ use std::sync::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use ppe::praxis_policy_core::{
-    assertions::Direction,
-    cmf::{
-        CmfHook, Message, MessagePayload, Role,
-        constants::{
-            ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL, HOOK_CMF_LLM_INPUT, HOOK_CMF_LLM_OUTPUT,
-            HOOK_CMF_PROMPT_POST_INVOKE, HOOK_CMF_PROMPT_PRE_INVOKE, HOOK_CMF_RESOURCE_POST_FETCH,
-            HOOK_CMF_RESOURCE_PRE_FETCH, HOOK_CMF_TOOL_POST_INVOKE, HOOK_CMF_TOOL_PRE_INVOKE,
+use ppe::{
+    CredentialPlan,
+    praxis_policy_core::{
+        assertions::Direction,
+        cmf::{
+            CmfHook, Message, MessagePayload, Role,
+            constants::{
+                ENTITY_HTTP, ENTITY_LLM, ENTITY_NAME_GLOBAL, HOOK_CMF_LLM_INPUT, HOOK_CMF_LLM_OUTPUT,
+                HOOK_CMF_PROMPT_POST_INVOKE, HOOK_CMF_PROMPT_PRE_INVOKE, HOOK_CMF_RESOURCE_POST_FETCH,
+                HOOK_CMF_RESOURCE_PRE_FETCH, HOOK_CMF_TOOL_POST_INVOKE, HOOK_CMF_TOOL_PRE_INVOKE,
+            },
         },
+        config::{PolicyConfig, RouteEntry},
+        engine::PolicyEngine,
+        error::{PluginError, PluginViolation},
+        executor::PipelineResult,
+        extensions::{Credential, LLMExtension, LlmRequestDocument, MetaExtension, http::SecretHeaderProvenance},
+        hooks::{Extensions, HookTypeDef},
+        http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
+        identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
+        ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
     },
-    engine::PolicyEngine,
-    error::{PluginError, PluginViolation},
-    executor::PipelineResult,
-    extensions::{Credential, LLMExtension, LlmRequestDocument, MetaExtension, http::SecretHeaderProvenance},
-    hooks::{Extensions, HookTypeDef},
-    http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
-    identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
-    ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 
@@ -62,6 +66,7 @@ use super::{
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
     response_rules::metadata_only_policy,
+    routed_credential::{self, CredentialContract, Refusal, ReplyFormat},
     secret_providers::secret_provider_registry,
     secret_refresh::SecretRefresher,
     transport::PolicyHttpTransport,
@@ -590,6 +595,18 @@ pub(super) enum ResponseCustomState {
 /// new attempts for that policy are refused; they resume once those threads
 /// exit, or right away for changed contents.
 ///
+/// A `request.credential` block binds the credential of the provider a router
+/// chose; see [Provider credentials]. Such a policy needs a filter ahead of it
+/// that publishes a route decision, or the configuration is refused. After
+/// routing, the filter removes the caller's credentials and sets the one header
+/// the decision allows. A route that does not opt in is unaffected until the
+/// router requires a credential for it: the request is then refused with
+/// `credential.route_not_enabled`. A decision that no longer matches the
+/// request's cluster is refused with `credential.cluster_mismatch`. Entity
+/// routes that opt in buffer the request body, so they are decided before the
+/// credential is bound. Each bind logs the reference, the secret's name and
+/// the outcome under the `policy.filter` target, never the value.
+///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
 /// outbound call can disclose fields it reads. Review policy authorship and
@@ -737,6 +754,7 @@ pub(super) enum ResponseCustomState {
 /// [OIDC claim mapping]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#reading-claims-the-way-your-idp-writes-them
 /// [Header assertions]: https://github.com/praxis-proxy/policy/blob/main/docs/content/reference/assertions.md
 /// [Fetched metadata]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/metadata.md
+/// [Provider credentials]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md
 /// [Policy secret metrics]: https://github.com/praxis-proxy/praxis/blob/main/docs/operating/observability.md#policy-secret-metrics
 /// [Vault delegation recipes]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential
 /// [Structured request input]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/pdp.md#structured-request-input
@@ -789,6 +807,8 @@ pub struct PolicyFilter {
     /// `on_request`; unclassified inference fallbacks use the same rules in
     /// the body phase.
     http_request_policy: bool,
+    /// The policy's routed provider credentials, when it declares any.
+    credential: Option<CredentialContract>,
     /// Header names governed by request assertions.
     request_assertions: GovernedNames,
     /// Header names governed by response assertions.
@@ -796,7 +816,7 @@ pub struct PolicyFilter {
     /// Response hook to dispatch when the policy has response work.
     response_hook: Option<&'static str>,
     /// Route table used to match inference models.
-    llm_route_table: Option<Arc<ppe::praxis_policy_core::config::PolicyConfig>>,
+    llm_route_table: Option<Arc<PolicyConfig>>,
     /// Whether the inference request-mutator warning was emitted.
     llm_request_mutator_warned: AtomicBool,
     /// Whether the inference response-mutator warning was emitted.
@@ -1006,6 +1026,11 @@ impl PolicyFilter {
             Self::initialize_policy(&mgr, &cfg.config_path, key, cfg.init_timeout_secs)?;
         }
 
+        // Shared once here so moving it into the route table does not copy
+        // the whole config through this frame.
+        let policy_config = share_config(parsed, &cfg.config_path)?;
+        let credential = CredentialContract::from_config(&policy_config)?;
+
         // Derive the evaluation shape from the loaded policy so the filter
         // needs no operator-set mode. `has_hooks_for` reports whether a hook
         // was wired by the policy (registered handler or route annotation).
@@ -1026,22 +1051,17 @@ impl PolicyFilter {
         let mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
         let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
         let mcp_post = mcp_post_tool || mcp_post_prompt_resource;
-        let mcp_routes = mcp_pre || mcp_post;
+        // A route whose only declaration is a credential registers no hook, but
+        // its entity still has to be evaluated.
+        let opted_in = credential.as_ref().is_some_and(CredentialContract::opted_in);
+        let mcp_routes = mcp_pre || mcp_post || (opted_in && policy_config.routes.iter().any(selects_mcp_entity));
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         // A post-only route still needs request state for response dispatch.
-        let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT) || llm_post;
+        let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
+            || llm_post
+            || (opted_in && policy_config.routes.iter().any(|route| route.llm.is_some()));
         let entity_routes = mcp_routes || llm_routes;
 
-        // Shared once here so moving it into the route table does not copy
-        // the whole config through this frame.
-        let policy_config = Arc::new(parsed.map_err(|e: Box<PluginError>| -> FilterError {
-            format!(
-                "policy: the engine accepted {} but praxis could not re-read it for the \
-                     assertions contract: {e}",
-                cfg.config_path
-            )
-            .into()
-        })?);
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         let response_context_mgr = if llm_post {
             metadata_only_policy(&yaml)?
@@ -1142,6 +1162,7 @@ impl PolicyFilter {
             head,
             route_judges_identity: blocker.is_some(),
             http_request_policy,
+            credential,
             request_assertions,
             response_assertions,
             response_hook,
@@ -1353,11 +1374,7 @@ impl PolicyFilter {
     }
 
     /// Warn about inference configurations that can skip policy evaluation.
-    fn warn_on_inference_gaps(
-        policy_config: &ppe::praxis_policy_core::config::PolicyConfig,
-        cfg: &PolicyFilterConfig,
-        llm_post: bool,
-    ) {
+    fn warn_on_inference_gaps(policy_config: &PolicyConfig, cfg: &PolicyFilterConfig, llm_post: bool) {
         let has_catch_all = policy_config
             .routes
             .iter()
@@ -1456,10 +1473,7 @@ impl PolicyFilter {
     }
 
     /// Warn when inference defaults have no route to apply them.
-    fn warn_on_inert_inference_defaults(
-        policy_config: &ppe::praxis_policy_core::config::PolicyConfig,
-        llm_routes: bool,
-    ) {
+    fn warn_on_inert_inference_defaults(policy_config: &PolicyConfig, llm_routes: bool) {
         if llm_routes || !policy_config.global.defaults.contains_key(ENTITY_LLM) {
             return;
         }
@@ -1472,7 +1486,7 @@ impl PolicyFilter {
     }
 
     /// Warn when a list containing `"*"` is mistaken for a catch-all.
-    fn warn_on_list_form_catch_all(policy_config: &ppe::praxis_policy_core::config::PolicyConfig) {
+    fn warn_on_list_form_catch_all(policy_config: &PolicyConfig) {
         let has_list_form = policy_config
             .routes
             .iter()
@@ -2181,6 +2195,7 @@ impl PolicyFilter {
         model: String,
     ) -> Result<FilterAction, FilterError> {
         let (entity_type, hook_name) = (ENTITY_LLM, HOOK_CMF_LLM_INPUT);
+        Self::expect_reply(ctx, ReplyFormat::Inference);
 
         // Reject before identity because an unmatched model has no policy to run.
         if self.cfg.llm.require_route && !self.llm_route_selects(&model) {
@@ -2216,7 +2231,7 @@ impl PolicyFilter {
         Self::store_identity(ctx, identity);
         state_mut(ctx).inference_model = Some(model.clone());
 
-        let cmf_result = self.invoke::<CmfHook>(ctx, hook_name, payload, extensions).await?;
+        let mut cmf_result = self.invoke::<CmfHook>(ctx, hook_name, payload, extensions).await?;
 
         if !cmf_result.continue_processing {
             tracing::debug!(target: "policy.filter", model = %model, "inference deny");
@@ -2276,6 +2291,7 @@ impl PolicyFilter {
                 .insert("llm.stream", "true")
                 .unwrap_or_else(FilterMetadata::log_loss);
         }
+        Self::hold_plan(ctx, &mut cmf_result);
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
     }
@@ -2693,12 +2709,13 @@ impl PolicyFilter {
         view: &RequestView,
         identity: IdentityPayload,
     ) -> Result<FilterAction, FilterError> {
+        Self::expect_reply(ctx, ReplyFormat::Http);
         Self::publish_authenticated_identity(ctx, &identity);
         let extensions = Self::extensions_from_identity(view, &identity, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
             return Ok(FilterAction::Reject(denied.http()));
         }
-        let result = self
+        let mut result = self
             .invoke::<HttpHook>(ctx, HOOK_HTTP_REQUEST, HttpPayload, extensions)
             .await?;
         if !result.continue_processing {
@@ -2712,6 +2729,7 @@ impl PolicyFilter {
         }
         // Reuse the admitted identity so mid-exchange token expiry cannot cause a late deny.
         Self::store_identity(ctx, identity);
+        Self::hold_plan(ctx, &mut result);
         tracing::trace!(target: "policy.filter", "http authz allow");
         Ok(FilterAction::Continue)
     }
@@ -2759,6 +2777,103 @@ impl PolicyFilter {
         }
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
+    }
+
+    /// Admit the request in the header phase, unless the body phase already did.
+    async fn admit_on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        self.capture_request_facts(ctx);
+        // A StreamBuffer filter can force the body phase to run before this
+        // header phase. In that case admission already ran in on_request_body,
+        // and re-running it could fail after credential-stripping mutations.
+        if Self::admission_complete(ctx) {
+            tracing::trace!(target: "policy.filter", "admission already completed in body phase; skipping header phase");
+            return Ok(FilterAction::Continue);
+        }
+        // Only the route judges a deferred identity, and its buffered body
+        // hook runs first. Getting here unadmitted means that hook was skipped
+        // or failed open, so nothing has authenticated the request.
+        if self.route_judges_identity {
+            tracing::warn!(target: "policy.filter", "deferred identity was never judged by the route; rejecting");
+            return Ok(FilterAction::Reject(undecided_identity_rejection()));
+        }
+
+        // Pure L7 policy (`global` HTTP rules or assertions, no entity routes): authorize
+        // here over `http.*` + identity. Authorization is an admission check
+        // with no body, and no classifier is involved, so this is the
+        // efficient path for Praxis as an L7 HTTP proxy.
+        if self.http_request_policy && !self.entity_routes {
+            // Box the (large CMF-typed) future so it lives on the heap
+            // rather than inflating this method's stack frame.
+            let action = Box::pin(self.on_request_http_authz(ctx)).await?;
+            if matches!(action, FilterAction::Continue) {
+                Self::mark_admission_complete(ctx);
+            }
+            return Ok(action);
+        }
+
+        // Otherwise (entity-aware policy, or identity-only) the early gate, a
+        // no-op when the head phase already ran it. Boxing keeps the identity
+        // payload out of this method's stack frame.
+        let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
+        let action = Box::pin(self.identity_gate(ctx, &view)).await?;
+        if !self.entity_routes && matches!(action, FilterAction::Continue) {
+            Self::mark_admission_complete(ctx);
+        }
+        Ok(action)
+    }
+
+    /// Whether an entity's decision must be made before `on_request` runs.
+    fn binds_after_body(&self) -> bool {
+        self.entity_routes && self.credential.as_ref().is_some_and(CredentialContract::opted_in)
+    }
+
+    /// Record how a denial raised after evaluation must be rendered.
+    fn expect_reply(ctx: &mut HttpFilterContext<'_>, reply: ReplyFormat) {
+        state_mut(ctx).credential.reply = reply;
+    }
+
+    /// Keep the plan of an allow until the router has chosen an upstream.
+    fn hold_plan(ctx: &mut HttpFilterContext<'_>, result: &mut PipelineResult) {
+        state_mut(ctx).credential.plan = result.credential_plan.take();
+    }
+
+    /// Set the credential of the provider the router chose, or return the
+    /// rejection of a request that may not have it.
+    async fn bind_credential(&self, ctx: &mut HttpFilterContext<'_>) -> Option<Rejection> {
+        let contract = self.credential.as_ref()?;
+        let state = state_mut(ctx);
+        let plan = state.credential.plan.take();
+        let reply = std::mem::take(&mut state.credential.reply);
+        let bound = match plan {
+            Some(plan) => Box::pin(self.bind_plan(ctx, plan)).await,
+            None if routed_credential::requires_credential(ctx.route_decision()) => {
+                contract.strip(ctx);
+                tracing::warn!(
+                    target: "policy.filter",
+                    "the router requires a credential on a route that does not opt in; rejecting"
+                );
+                Err(routed_credential::route_not_enabled())
+            },
+            None => Ok(()),
+        };
+        bound.err().map(|violation| reply.reject(&violation))
+    }
+
+    /// Bind `plan` to the router's choice and write the result to the request.
+    async fn bind_plan(&self, ctx: &mut HttpFilterContext<'_>, plan: CredentialPlan) -> Result<(), Refusal> {
+        routed_credential::check_cluster(ctx)?;
+        let selector = routed_credential::selector(ctx.route_decision())?;
+        let table = state_mut(ctx).take_table().map_err(|error| {
+            tracing::error!(target: "policy.filter", %error, "cannot bind the provider credential");
+            routed_credential::bind_unavailable()
+        })?;
+        let result = Box::pin(self.mgr.bind_credential(plan, selector, table)).await;
+        state_mut(ctx).restore_table(result.context_table);
+        routed_credential::log_audit(ctx.route_decision(), &result.audit);
+        match result.outcome {
+            Ok(binding) => routed_credential::apply(ctx, &binding),
+            Err(violation) => Err(Box::new(violation)),
+        }
     }
 
     /// The extensions a response-phase invocation carries: the identity admitted
@@ -3064,6 +3179,25 @@ fn init_panic_error(panic: &(dyn std::any::Any + Send)) -> FilterError {
     format!("policy: PolicyEngine::initialize panicked in init thread: {msg}").into()
 }
 
+/// The document the engine accepted, as this filter read it.
+fn share_config(
+    parsed: Result<PolicyConfig, Box<PluginError>>,
+    config_path: &str,
+) -> Result<Arc<PolicyConfig>, FilterError> {
+    parsed.map(Arc::new).map_err(|error| {
+        format!(
+            "policy: the engine accepted {config_path} but praxis could not re-read it for the \
+             assertions contract: {error}"
+        )
+        .into()
+    })
+}
+
+/// Whether a route selects a tool, prompt or resource.
+fn selects_mcp_entity(route: &RouteEntry) -> bool {
+    route.tool.is_some() || route.prompt.is_some() || route.resource.is_some()
+}
+
 /// Whether an inference selector is the bare `*` catch-all.
 fn selector_matches_any_model(selector: &ppe::praxis_policy_core::config::StringOrList) -> bool {
     matches!(
@@ -3234,13 +3368,16 @@ impl HttpFilter for PolicyFilter {
         //
         // Inference needs its own buffer because it has no classifier. A
         // deferred identity is decided by the route at end of stream, so no
-        // byte may reach the upstream before then.
+        // byte may reach the upstream before then. A routed credential needs the
+        // entity's decision before `on_request` binds it.
         match self.cfg.body_access {
             BodyAccessMode::ReadOnly if self.llm_routes => BodyMode::StreamBuffer {
                 max_bytes: Some(self.cfg.llm.max_request_bytes),
             },
-            BodyAccessMode::ReadOnly if self.route_judges_identity => BodyMode::StreamBuffer {
-                max_bytes: Some(self.cfg.max_buffer_bytes),
+            BodyAccessMode::ReadOnly if self.route_judges_identity || self.binds_after_body() => {
+                BodyMode::StreamBuffer {
+                    max_bytes: Some(self.cfg.max_buffer_bytes),
+                }
             },
             BodyAccessMode::ReadOnly => BodyMode::Stream,
             // Both halves apply, so take whichever ceiling is lower.
@@ -3277,6 +3414,10 @@ impl HttpFilter for PolicyFilter {
         true
     }
 
+    fn binds_route_credential(&self) -> bool {
+        self.credential.is_some()
+    }
+
     async fn on_request_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         // No facts are captured here: the head phase applies earlier head
         // filters' mutations only after it ends, and later phases must see them.
@@ -3301,45 +3442,14 @@ impl HttpFilter for PolicyFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        self.capture_request_facts(ctx);
-        // A StreamBuffer filter can force the body phase to run before this
-        // header phase. In that case admission already ran in on_request_body,
-        // and re-running it could fail after credential-stripping mutations.
-        if Self::admission_complete(ctx) {
-            tracing::trace!(target: "policy.filter", "admission already completed in body phase; skipping header phase");
-            return Ok(FilterAction::Continue);
-        }
-        // Only the route judges a deferred identity, and its buffered body
-        // hook runs first. Getting here unadmitted means that hook was skipped
-        // or failed open, so nothing has authenticated the request.
-        if self.route_judges_identity {
-            tracing::warn!(target: "policy.filter", "deferred identity was never judged by the route; rejecting");
-            return Ok(FilterAction::Reject(undecided_identity_rejection()));
-        }
-
-        // Pure L7 policy (`global` HTTP rules or assertions, no entity routes): authorize
-        // here over `http.*` + identity. Authorization is an admission check
-        // with no body, and no classifier is involved, so this is the
-        // efficient path for Praxis as an L7 HTTP proxy.
-        if self.http_request_policy && !self.entity_routes {
-            // Box the (large CMF-typed) future so it lives on the heap
-            // rather than inflating this method's stack frame.
-            let action = Box::pin(self.on_request_http_authz(ctx)).await?;
-            if matches!(action, FilterAction::Continue) {
-                Self::mark_admission_complete(ctx);
-            }
+        let action = Box::pin(self.admit_on_request(ctx)).await?;
+        if !matches!(action, FilterAction::Continue) {
             return Ok(action);
         }
-
-        // Otherwise (entity-aware policy, or identity-only) the early gate, a
-        // no-op when the head phase already ran it. Boxing keeps the identity
-        // payload out of this method's stack frame.
-        let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
-        let action = Box::pin(self.identity_gate(ctx, &view)).await?;
-        if !self.entity_routes && matches!(action, FilterAction::Continue) {
-            Self::mark_admission_complete(ctx);
-        }
-        Ok(action)
+        // Last, so the credential follows every header policy wrote.
+        Ok(Box::pin(self.bind_credential(ctx))
+            .await
+            .map_or(FilterAction::Continue, FilterAction::Reject))
     }
 
     #[expect(
@@ -3464,6 +3574,11 @@ impl HttpFilter for PolicyFilter {
             return self.complete_gated_admission(ctx).await;
         };
 
+        if self.credential.is_some() {
+            let request_id = ParsedEnvelope::parse(body.as_ref().unwrap_or(&EMPTY_BODY)).id_value();
+            Self::expect_reply(ctx, ReplyFormat::JsonRpc(request_id));
+        }
+
         // Refuse conflicting coordinates rather than choose the wrong policy.
         if self.llm_routes
             && ParsedLlmRequest::parse_last_wins(body.as_ref().unwrap_or(&EMPTY_BODY))
@@ -3537,7 +3652,7 @@ impl HttpFilter for PolicyFilter {
         let payload = MessagePayload {
             message: Message::with_content(Role::User, content),
         };
-        let cmf_result = self.invoke::<CmfHook>(ctx, hook_name, payload, extensions).await?;
+        let mut cmf_result = self.invoke::<CmfHook>(ctx, hook_name, payload, extensions).await?;
 
         if !cmf_result.continue_processing {
             let request_id = parsed.id_value();
@@ -3616,6 +3731,7 @@ impl HttpFilter for PolicyFilter {
             entity = %entity_name,
             "CMF allow",
         );
+        Self::hold_plan(ctx, &mut cmf_result);
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
     }
@@ -4139,7 +4255,7 @@ pub(super) fn identity_only_fallback_warnings(
 
 /// Warn when the loaded policy declares `rate_limits:`, which runs the
 /// request limiter. Runs on every construction, so on every reload too.
-fn warn_on_rate_limits(policy_config: &ppe::praxis_policy_core::config::PolicyConfig, config_path: &str) {
+fn warn_on_rate_limits(policy_config: &PolicyConfig, config_path: &str) {
     if declares_rate_limits(policy_config) {
         tracing::warn!(
             target: "policy.filter",
@@ -4151,7 +4267,7 @@ fn warn_on_rate_limits(policy_config: &ppe::praxis_policy_core::config::PolicyCo
 }
 
 /// Whether any layer of `policy_config` declares a `rate_limits:` block.
-pub(super) fn declares_rate_limits(policy_config: &ppe::praxis_policy_core::config::PolicyConfig) -> bool {
+pub(super) fn declares_rate_limits(policy_config: &PolicyConfig) -> bool {
     let global = &policy_config.global;
     // Parsing moves top-level `groups:` into `global.bundles`; read both.
     global.rate_limits.is_some()

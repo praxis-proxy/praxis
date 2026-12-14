@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ppe::praxis_policy_core::{
-    assertions::{Direction, StripPattern},
+    assertions::{AssertionsConfig, Direction, StripPattern},
     config::PolicyConfig,
     hooks::Extensions,
 };
@@ -19,6 +19,25 @@ use super::{
     request_headers,
 };
 use crate::filter::HttpFilterContext;
+
+// -----------------------------------------------------------------------------
+// Assertion levels
+// -----------------------------------------------------------------------------
+
+/// Every `assertions:` block in a policy.
+///
+/// `groups:` folds into `global.bundles` at parse; both are read so this does
+/// not depend on that fold.
+pub(super) fn assertion_levels(config: &PolicyConfig) -> impl Iterator<Item = &AssertionsConfig> {
+    config
+        .global
+        .assertions
+        .iter()
+        .chain(config.global.defaults.values().filter_map(|s| s.assertions.as_ref()))
+        .chain(config.global.bundles.values().filter_map(|s| s.assertions.as_ref()))
+        .chain(config.groups.values().filter_map(|s| s.assertions.as_ref()))
+        .chain(config.routes.iter().filter_map(|r| r.assertions.as_ref()))
+}
 
 // -----------------------------------------------------------------------------
 // GovernedNames
@@ -42,24 +61,15 @@ impl GovernedNames {
         let mut names = HashSet::new();
         let mut strip = Vec::new();
 
-        // Every level that can carry a block. `groups:` folds into
-        // `global.bundles` at parse; both are read so this does not depend on
-        // that fold.
-        let levels = config
-            .global
-            .assertions
-            .iter()
-            .chain(config.global.defaults.values().filter_map(|s| s.assertions.as_ref()))
-            .chain(config.global.bundles.values().filter_map(|s| s.assertions.as_ref()))
-            .chain(config.groups.values().filter_map(|s| s.assertions.as_ref()))
-            .chain(config.routes.iter().filter_map(|r| r.assertions.as_ref()));
-
-        for block in levels.filter_map(|level| direction.block_of(level)) {
+        for block in assertion_levels(config).filter_map(|level| direction.block_of(level)) {
             for entry in &block.headers {
                 names.insert(entry.name.to_ascii_lowercase());
             }
             for pattern in &block.strip {
                 strip.push(pattern.clone());
+            }
+            if let Some(credential) = &block.credential {
+                names.extend(credential.caller_headers());
             }
         }
 

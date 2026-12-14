@@ -27,6 +27,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   exactly one publisher ahead of it, and nothing after it may change the
   cluster.
 
+- The `policy` filter binds routed provider credentials. After a router
+  publishes its decision, the filter removes the caller's credentials and sets
+  the chosen provider's key, or refuses the request with a `credential.*` code.
+  A policy with a `request.credential` block needs a filter ahead of it that
+  publishes a route decision. See `policy-routed-credential.yaml`.
+
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
   (`outcome`, optional `transport_failure`, `dial_attempts`) and the same

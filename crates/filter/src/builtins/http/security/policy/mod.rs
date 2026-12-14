@@ -311,6 +311,7 @@ mod request_facts;
 mod request_headers;
 mod request_state;
 mod response_rules;
+mod routed_credential;
 mod secret_providers;
 mod secret_refresh;
 mod transport;
@@ -466,6 +467,11 @@ mod bodyless_tests;
 #[cfg(feature = "policy-builtins")]
 #[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod head_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::expect_used, clippy::panic, reason = "tests")]
+mod routed_credential_tests;
 
 #[cfg(test)]
 #[cfg(feature = "policy-builtins")]

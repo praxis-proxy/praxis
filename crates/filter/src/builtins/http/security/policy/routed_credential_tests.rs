@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! Tests for binding a routed provider credential after policy evaluation.
+
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Method};
+use ppe::{
+    praxis_policy_core::{
+        credential_plan::{CredentialBindHook, CredentialBindRequest, HOOK_CREDENTIAL_BIND},
+        error::PluginViolation,
+    },
+    prelude::{
+        AnyHookHandler, Extensions, HookHandler, Plugin, PluginConfig, PluginContext, PluginError, PluginFactory,
+        PluginInstance, PluginResult, TypedHandlerAdapter,
+    },
+};
+use tempfile::TempDir;
+
+use super::{filter::PolicyFilter, rate_limit_tests::filter_config, register_policy_plugin_factory};
+use crate::{
+    BodyMode, CredentialReference, CredentialRequirement, CredentialStrategy, FilterAction, Rejection, RouteDecision,
+    RouteDecisionPublisher,
+    filter::{HttpFilter as _, HttpFilterContext},
+    test_utils::{make_filter_context, make_request, make_response},
+};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// The table every policy below shares, without any opt-in.
+const TABLE: &str = "secrets:
+  providers:
+    mounts: { kind: file, base_dir: {dir} }
+  values:
+    openai_secret: { provider: mounts, ref: openai-provider/token }
+    anthropic_secret: { provider: mounts, ref: anthropic-provider/api-key }
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: openai-provider, namespace: grid, key: token } }
+            secret: openai_secret
+            clusters: [openai]
+            present: bearer
+          - ref: { kubernetes_secret: { name: anthropic-provider, namespace: grid, key: api-key } }
+            secret: anthropic_secret
+            clusters: [anthropic]
+            present: { api_key: x-goog-api-key }
+";
+
+/// An inference catch-all that may bind only the `OpenAI` credential.
+const LLM_ROUTE: &str =
+    "routes:\n  - llm: \"*\"\n    assertions: { request: { credential: { allow: [openai_secret] } } }\n";
+
+/// A plain HTTP route that may bind only the `OpenAI` credential.
+const HTTP_ROUTE: &str =
+    "routes:\n  - http: { path_prefix: / }\n    assertions: { request: { credential: { allow: [openai_secret] } } }\n";
+
+/// A tool route that may bind only the `OpenAI` credential.
+const TOOL_ROUTE: &str =
+    "routes:\n  - tool: echo\n    assertions: { request: { credential: { allow: [openai_secret] } } }\n";
+
+/// One chat completion.
+const COMPLETION: &str = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+
+// -----------------------------------------------------------------------------
+// Binding
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_chosen_provider_gets_only_its_own_credential() {
+    let policy = policy(
+        "routes:\n  - llm: \"*\"\n    assertions: { request: { credential: { allow: [openai_secret, anthropic_secret] } } }\n",
+    );
+    for (decision, header, value) in [
+        (openai("openai"), "authorization", "Bearer sk-openai"),
+        (anthropic("anthropic"), "x-goog-api-key", "sk-anthropic"),
+    ] {
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&policy, &mut ctx, COMPLETION).await;
+        publish(&mut ctx, decision);
+
+        let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+        assert!(matches!(action, FilterAction::Continue), "{header}: {action:?}");
+        assert_eq!(
+            credentials_sent(&ctx),
+            [(header.to_owned(), value.to_owned())],
+            "{header}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_route_binds_in_the_phase_that_evaluates_it() {
+    let policy = policy(HTTP_ROUTE);
+    let req = caller_request(Method::GET);
+    let mut ctx = context(&req);
+    publish(&mut ctx, openai("openai"));
+
+    let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert_eq!(credentials_sent(&ctx), [bearer()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_route_evaluated_before_routing_binds_after_it() {
+    let policy = policy(HTTP_ROUTE);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    evaluate(&policy, &mut ctx, "payload").await;
+    publish(&mut ctx, openai("openai"));
+
+    let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert_eq!(credentials_sent(&ctx), [bearer()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bound_value_is_marked_sensitive() {
+    let policy = policy(HTTP_ROUTE);
+    let req = caller_request(Method::GET);
+    let mut ctx = context(&req);
+    publish(&mut ctx, openai("openai"));
+
+    let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+
+    let (_, value) = ctx.request_headers_to_set.last().expect("the credential must be set");
+    assert!(value.is_sensitive(), "a debug rendering must not show the credential");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyless_candidate_gets_no_credential_at_all() {
+    let policy = policy(
+        "routes:\n  - llm: \"*\"\n    assertions: { request: { credential: { allow: [openai_secret], allow_uncredentialed: true } } }\n",
+    );
+    for (decision, sent) in [(keyless("vllm"), vec![]), (openai("openai"), vec![bearer()])] {
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&policy, &mut ctx, COMPLETION).await;
+        publish(&mut ctx, decision);
+
+        let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        assert_eq!(credentials_sent(&ctx), sent);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_written_from_a_body_does_not_change_the_credential() {
+    let policy = policy(LLM_ROUTE);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    ctx.filter_metadata
+        .insert("intelligent_route.credential.name", "anthropic-provider")
+        .expect("the entry must fit");
+    evaluate(&policy, &mut ctx, COMPLETION).await;
+    publish(&mut ctx, openai("openai"));
+
+    let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+
+    assert_eq!(credentials_sent(&ctx), [bearer()], "only the typed decision counts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_hook_runs_after_the_bind() {
+    let response = "    assertions:\n      request: { credential: { allow: [openai_secret] } }\n      response: { strip: [server] }\n";
+    let policy = policy(&format!("routes:\n  - http: {{ path_prefix: / }}\n{response}"));
+    let req = caller_request(Method::GET);
+    let mut ctx = context(&req);
+    publish(&mut ctx, openai("openai"));
+    let bound = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+    assert!(matches!(bound, FilterAction::Continue), "{bound:?}");
+    let mut upstream = make_response();
+    upstream.headers.insert("server", HeaderValue::from_static("upstream"));
+    ctx.response_header = Some(&mut upstream);
+
+    let action = policy
+        .filter
+        .on_response(&mut ctx)
+        .await
+        .expect("the context table must survive");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert!(!upstream.headers.contains_key("server"), "the response rule must run");
+}
+
+// -----------------------------------------------------------------------------
+// Denials
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_refusal_has_its_code_and_status() {
+    let policy = policy(LLM_ROUTE);
+    for (decision, code, status) in [
+        (None, "credential.decision_missing", 503),
+        (Some(keyless("vllm")), "credential.decision_missing", 503),
+        (Some(openai("anthropic")), "credential.destination_not_allowed", 503),
+        (Some(anthropic("anthropic")), "credential.reference_not_allowed", 403),
+        (Some(undeclared()), "credential.reference_undeclared", 503),
+    ] {
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&policy, &mut ctx, COMPLETION).await;
+        if let Some(decision) = decision {
+            publish(&mut ctx, decision);
+        }
+
+        let rejection = refused(&policy, &mut ctx).await;
+
+        assert_refusal(&rejection, code, status);
+        let body = parsed_body(&rejection);
+        let error = body.get("error").expect("an inference denial has an error object");
+        assert_eq!(error.get("code"), Some(&serde_json::json!(code)));
+        assert_eq!(
+            error.get("type"),
+            Some(&serde_json::json!("policy_violation")),
+            "{code}: a final denial must not read as pending"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_refusal_is_plain_text_with_its_status() {
+    let policy = policy(HTTP_ROUTE);
+    for (decision, code, status) in [
+        (openai("anthropic"), "credential.destination_not_allowed", 503),
+        (anthropic("anthropic"), "credential.reference_not_allowed", 403),
+    ] {
+        let req = caller_request(Method::GET);
+        let mut ctx = context(&req);
+        publish(&mut ctx, decision);
+
+        let rejection = refused(&policy, &mut ctx).await;
+
+        assert_refusal(&rejection, code, status);
+        assert!(body_text(&rejection).starts_with(code), "{}", body_text(&rejection));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_rpc_refusal_echoes_the_request_id() {
+    let policy = policy(TOOL_ROUTE);
+    for id in [serde_json::json!("call-7"), serde_json::json!(42)] {
+        for (decision, code) in [
+            (openai("anthropic"), "credential.destination_not_allowed"),
+            (anthropic("anthropic"), "credential.reference_not_allowed"),
+        ] {
+            let req = caller_request(Method::POST);
+            let mut ctx = context(&req);
+            call_tool(&policy, &mut ctx, &id, "echo").await;
+            publish(&mut ctx, decision);
+
+            let rejection = refused(&policy, &mut ctx).await;
+
+            assert_refusal(&rejection, code, 200);
+            let body = parsed_body(&rejection);
+            assert_eq!(body.get("id"), Some(&id), "{code}");
+            assert_eq!(body.pointer("/error/data/violation"), Some(&serde_json::json!(code)));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_binds_before_it_is_forwarded() {
+    let policy = policy(TOOL_ROUTE);
+    assert!(
+        matches!(policy.filter.request_body_mode(), BodyMode::StreamBuffer { .. }),
+        "the decision must exist before the header phase binds"
+    );
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    call_tool(&policy, &mut ctx, &serde_json::json!(1), "echo").await;
+    publish(&mut ctx, openai("openai"));
+
+    let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert_eq!(credentials_sent(&ctx), [bearer()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_for_another_cluster_binds_nothing() {
+    let policy = policy(LLM_ROUTE);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    evaluate(&policy, &mut ctx, COMPLETION).await;
+    publish(&mut ctx, openai("openai"));
+    ctx.cluster = Some(Arc::from("anthropic"));
+
+    let rejection = refused(&policy, &mut ctx).await;
+
+    assert_refusal(&rejection, "credential.cluster_mismatch", 503);
+    assert_no_provider_key(&ctx);
+}
+
+#[cfg(feature = "upstream-binding")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logical_binding_to_another_cluster_binds_nothing() {
+    let policy = policy(LLM_ROUTE);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    evaluate(&policy, &mut ctx, COMPLETION).await;
+    publish(&mut ctx, openai("openai"));
+    ctx.extensions.insert(crate::extensions::BoundUpstream::new(
+        Arc::from("anthropic"),
+        None,
+        None,
+    ));
+
+    let rejection = refused(&policy, &mut ctx).await;
+
+    assert_refusal(&rejection, "credential.cluster_mismatch", 503);
+    assert_no_provider_key(&ctx);
+}
+
+// -----------------------------------------------------------------------------
+// Routes that do not opt in
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_credential_needs_a_route_that_opts_in() {
+    let opted_elsewhere = format!("{LLM_ROUTE}  - llm: \"gpt-*\"\n");
+    for routes in [opted_elsewhere.as_str(), "routes:\n  - llm: \"*\"\n"] {
+        let policy = policy(routes);
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&policy, &mut ctx, COMPLETION).await;
+        publish(&mut ctx, openai("openai"));
+
+        let rejection = refused(&policy, &mut ctx).await;
+
+        assert_refusal(&rejection, "credential.route_not_enabled", 503);
+        assert_eq!(credentials_sent(&ctx), [], "{routes}: every caller credential goes");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_without_an_opt_in_keeps_the_callers_headers() {
+    let policy = policy(&format!("{LLM_ROUTE}  - llm: \"gpt-*\"\n"));
+    for decision in [None, Some(keyless("vllm"))] {
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&policy, &mut ctx, COMPLETION).await;
+        if let Some(decision) = decision {
+            publish(&mut ctx, decision);
+        }
+
+        let action = policy.filter.on_request(&mut ctx).await.expect("no bind");
+
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        assert_eq!(
+            credentials_sent(&ctx),
+            [
+                ("authorization".to_owned(), "Bearer caller".to_owned()),
+                ("x-api-key".to_owned(), "caller-key".to_owned()),
+                ("x-goog-api-key".to_owned(), "caller-goog".to_owned()),
+            ]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_denial_leaves_nothing_to_bind() {
+    let policy = policy(
+        "routes:\n  - llm: \"*\"\n    authorization: { pre_invocation: [deny] }\n    assertions: { request: { credential: { allow: [openai_secret] } } }\n",
+    );
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    let mut body = Some(Bytes::from_static(COMPLETION.as_bytes()));
+    let action = policy
+        .filter
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .expect("policy must decide");
+    assert!(matches!(action, FilterAction::Reject(_)), "{action:?}");
+    publish(&mut ctx, openai("openai"));
+
+    let rejection = refused(&policy, &mut ctx).await;
+
+    assert_refusal(&rejection, "credential.route_not_enabled", 503);
+    assert_eq!(credentials_sent(&ctx), []);
+}
+
+// -----------------------------------------------------------------------------
+// Construction
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_policy_with_a_credential_block_binds() {
+    assert!(policy(LLM_ROUTE).filter.binds_route_credential(), "a route opts in");
+    assert!(
+        policy("").filter.binds_route_credential(),
+        "a table alone must still refuse"
+    );
+    let dir = TempDir::new().expect("temporary directory");
+    let path = write(&dir, "policy.yaml", "global: {}\n");
+    let plain = PolicyFilter::new(filter_config(path), None).expect("the policy must load");
+    assert!(!plain.binds_route_credential(), "no credential block");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_may_not_use_a_reserved_header() {
+    for header in ["x-praxis-key", "X-Mcp-Key", "x-ext-agent-key"] {
+        let dir = secrets_dir();
+        let yaml = TABLE
+            .replace("{dir}", &dir.path().display().to_string())
+            .replace("x-goog-api-key", header);
+        let path = write(&dir, "policy.yaml", &yaml);
+
+        let error = PolicyFilter::new(filter_config(path), None)
+            .err()
+            .unwrap_or_else(|| panic!("{header} must be refused"));
+
+        assert!(error.to_string().contains(header), "{error}");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Bind steps
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bind_step_sees_names_and_its_denial_hides_them() {
+    let seen = register_bind_step("test/bind-deny", true);
+    let policy = policy(&format!(
+        "{}{LLM_ROUTE}    credential_bind: [quota]\n",
+        bind_step("test/bind-deny")
+    ));
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    evaluate(&policy, &mut ctx, COMPLETION).await;
+    publish(&mut ctx, openai("openai"));
+
+    let rejection = refused(&policy, &mut ctx).await;
+
+    assert_refusal(&rejection, "quota.exceeded", 429);
+    assert_no_provider_key(&ctx);
+    assert_eq!(*seen.lock().expect("calls"), ["openai_secret -> openai"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bind_step_loads_beside_metadata_only_response_rules() {
+    let _seen = register_bind_step("test/bind-allow", false);
+    let policy = policy(&format!(
+        "{}routes:\n  - llm: \"*\"\n    assertions: {{ request: {{ credential: {{ allow: [openai_secret] }} }} }}\n    credential_bind: [quota]\n    authorization: {{ post_invocation: [\"require(authenticated)\"] }}\n",
+        bind_step("test/bind-allow")
+    ));
+    assert!(
+        policy.filter.response_context_engine().is_some(),
+        "the response rule must load on its own engine"
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+/// A loaded policy and the files it reads.
+struct Policy {
+    /// Holds the policy document and its secrets.
+    _dir: TempDir,
+
+    /// The filter under test.
+    filter: PolicyFilter,
+}
+
+/// Build a filter over [`TABLE`] and `rest`.
+fn policy(rest: &str) -> Policy {
+    let dir = secrets_dir();
+    let yaml = format!("{}{rest}", TABLE.replace("{dir}", &dir.path().display().to_string()));
+    let path = write(&dir, "policy.yaml", &yaml);
+    let filter = PolicyFilter::new(filter_config(path), None).expect("the policy must load");
+    Policy { _dir: dir, filter }
+}
+
+/// A directory holding both providers' keys.
+fn secrets_dir() -> TempDir {
+    let dir = TempDir::new().expect("temporary directory");
+    write(&dir, "openai-provider/token", "sk-openai");
+    write(&dir, "anthropic-provider/api-key", "sk-anthropic");
+    dir
+}
+
+/// Write `contents` at `name` under `dir` and return the path.
+fn write(dir: &TempDir, name: &str, contents: &str) -> String {
+    let path = dir.path().join(name);
+    let parent = path.parent().expect("a file has a parent");
+    std::fs::create_dir_all(parent).expect("create the parent directory");
+    std::fs::write(&path, contents).expect("write the file");
+    path.display().to_string()
+}
+
+/// A request that carries one caller credential in every governed header.
+fn caller_request(method: Method) -> crate::Request {
+    let mut req = make_request(method, "/v1/chat/completions");
+    for (name, value) in [
+        ("authorization", "Bearer caller"),
+        ("x-api-key", "caller-key"),
+        ("x-goog-api-key", "caller-goog"),
+    ] {
+        req.headers
+            .insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+    req
+}
+
+/// A context whose state belongs to one policy instance.
+fn context(req: &crate::Request) -> HttpFilterContext<'_> {
+    let mut ctx = make_filter_context(req);
+    ctx.current_filter_id = Some(0);
+    ctx
+}
+
+/// Evaluate the policy on a buffered body, as the pre-read does.
+async fn evaluate(policy: &Policy, ctx: &mut HttpFilterContext<'_>, body: &str) {
+    let mut body = Some(Bytes::copy_from_slice(body.as_bytes()));
+    let action = policy
+        .filter
+        .on_request_body(ctx, &mut body, true)
+        .await
+        .expect("policy must decide");
+    assert!(
+        matches!(action, FilterAction::BodyDone),
+        "policy must allow: {action:?}"
+    );
+}
+
+/// Evaluate one classified `tools/call`.
+async fn call_tool(policy: &Policy, ctx: &mut HttpFilterContext<'_>, id: &serde_json::Value, tool: &str) {
+    for (key, value) in [("mcp.method", "tools/call"), ("mcp.name", tool)] {
+        ctx.filter_metadata.insert(key, value).expect("the entry must fit");
+    }
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": {} },
+    });
+    evaluate(policy, ctx, &call.to_string()).await;
+}
+
+/// The rejection `on_request` must return.
+async fn refused(policy: &Policy, ctx: &mut HttpFilterContext<'_>) -> Rejection {
+    match policy.filter.on_request(ctx).await.expect("a denial is not an error") {
+        FilterAction::Reject(rejection) => rejection,
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+/// Publish `decision` as a router ahead of the policy would.
+fn publish(ctx: &mut HttpFilterContext<'_>, decision: RouteDecision) {
+    RouteDecisionPublisher::new()
+        .publish(ctx, decision)
+        .expect("one publication per request");
+}
+
+/// A decision for `cluster` that needs the `OpenAI` credential.
+fn openai(cluster: &str) -> RouteDecision {
+    keyed(cluster, ("openai-provider", "token"), CredentialStrategy::Bearer)
+}
+
+/// A decision for `cluster` that needs the `Anthropic` credential.
+fn anthropic(cluster: &str) -> RouteDecision {
+    keyed(cluster, ("anthropic-provider", "api-key"), CredentialStrategy::ApiKey)
+}
+
+/// A decision that names a Secret no mapping row declares.
+fn undeclared() -> RouteDecision {
+    keyed("openai", ("other-provider", "token"), CredentialStrategy::Bearer)
+}
+
+/// A decision for `cluster` that needs the Secret `(name, key)`.
+fn keyed(cluster: &str, (name, key): (&str, &str), strategy: CredentialStrategy) -> RouteDecision {
+    let reference = CredentialReference::kubernetes_secret(name, "grid", key).expect("a valid reference");
+    let credential = CredentialRequirement::Required { reference, strategy };
+    RouteDecision::new("test_router", cluster, "candidate", credential).expect("a valid decision")
+}
+
+/// A decision for `cluster` that needs no credential.
+fn keyless(cluster: &str) -> RouteDecision {
+    RouteDecision::new("test_router", cluster, "candidate", CredentialRequirement::NotRequired)
+        .expect("a valid decision")
+}
+
+/// The header the `OpenAI` credential is sent in.
+fn bearer() -> (String, String) {
+    ("authorization".to_owned(), "Bearer sk-openai".to_owned())
+}
+
+/// Every governed header the upstream would receive, sorted by name.
+fn credentials_sent(ctx: &HttpFilterContext<'_>) -> Vec<(String, String)> {
+    let mut headers = ctx.request.headers.clone();
+    for name in &ctx.request_headers_to_remove {
+        headers.remove(name);
+    }
+    for (name, value) in &ctx.request_headers_to_set {
+        headers.insert(name.clone(), value.clone());
+    }
+    ["authorization", "x-api-key", "x-goog-api-key"]
+        .into_iter()
+        .filter_map(|name| {
+            let value = headers.get(name)?.to_str().expect("visible ASCII");
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// Assert no provider credential was queued.
+fn assert_no_provider_key(ctx: &HttpFilterContext<'_>) {
+    let sent = credentials_sent(ctx);
+    assert!(
+        sent.iter().all(|(_, value)| !value.contains("sk-")),
+        "no provider credential may be set: {sent:?}"
+    );
+}
+
+/// Assert a denial's code and status, and that it names no credential.
+fn assert_refusal(rejection: &Rejection, code: &str, status: u16) {
+    assert_eq!(rejection.status, status, "{code}");
+    let header = rejection
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-policy-violation"))
+        .map(|(_, value)| value.as_str());
+    assert_eq!(header, Some(code));
+    let body = body_text(rejection);
+    for private in [
+        "provider/",
+        "openai-provider",
+        "anthropic-provider",
+        "other-provider",
+        "_secret",
+        "grid",
+        "sk-",
+    ] {
+        assert!(!body.contains(private), "{code} reveals {private}: {body}");
+    }
+}
+
+/// A rejection's body as text.
+fn body_text(rejection: &Rejection) -> String {
+    String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default()).into_owned()
+}
+
+/// A rejection's body as JSON.
+fn parsed_body(rejection: &Rejection) -> serde_json::Value {
+    serde_json::from_str(&body_text(rejection)).expect("a JSON body")
+}
+
+/// The plugin block that declares the `quota` bind step under `kind`.
+fn bind_step(kind: &str) -> String {
+    format!(
+        "plugins:\n  - {{ name: quota, kind: {kind}, hooks: [credential.bind], mode: concurrent, on_error: fail }}\n"
+    )
+}
+
+/// Register a bind step under `kind`, returning what its calls see.
+fn register_bind_step(kind: &'static str, deny: bool) -> Arc<Mutex<Vec<String>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::clone(&seen);
+    register_policy_plugin_factory(
+        kind,
+        Arc::new(move || {
+            Box::new(QuotaFactory {
+                calls: Arc::clone(&calls),
+                deny,
+            })
+        }),
+    );
+    seen
+}
+
+/// Builds [`Quota`] steps that share one record.
+struct QuotaFactory {
+    /// Shared call record.
+    calls: Arc<Mutex<Vec<String>>>,
+
+    /// Whether the steps deny.
+    deny: bool,
+}
+
+impl PluginFactory for QuotaFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(Quota {
+            calls: Arc::clone(&self.calls),
+            cfg: config.clone(),
+            deny: self.deny,
+        });
+        let handler: Arc<dyn AnyHookHandler> =
+            Arc::new(TypedHandlerAdapter::<CredentialBindHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![(HOOK_CREDENTIAL_BIND, handler)],
+        })
+    }
+}
+
+/// A bind step that records each question.
+struct Quota {
+    /// Shared call record.
+    calls: Arc<Mutex<Vec<String>>>,
+
+    /// Plugin config.
+    cfg: PluginConfig,
+
+    /// Whether to deny.
+    deny: bool,
+}
+
+impl Plugin for Quota {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CredentialBindHook> for Quota {
+    async fn handle(
+        &self,
+        payload: &CredentialBindRequest,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<CredentialBindRequest> {
+        let call = format!("{} -> {}", payload.secret(), payload.destination());
+        self.calls.lock().expect("calls").push(call);
+        if !self.deny {
+            return PluginResult::allow();
+        }
+        let details = [("http.status".to_owned(), serde_json::json!(429))].into();
+        PluginResult::deny(PluginViolation::new("quota.exceeded", "openai_secret is used up").with_details(details))
+    }
+}
