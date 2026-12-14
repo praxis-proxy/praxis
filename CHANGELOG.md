@@ -33,6 +33,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   A policy with a `request.credential` block needs a filter ahead of it that
   publishes a route decision. See `policy-routed-credential.yaml`.
 
+- The `policy` filter can run in an `iterative_request_router` step. Steps
+  after the first carry no caller headers, so authenticate the caller ahead of
+  the router.
+
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
   (`outcome`, optional `transport_failure`, `dial_attempts`) and the same

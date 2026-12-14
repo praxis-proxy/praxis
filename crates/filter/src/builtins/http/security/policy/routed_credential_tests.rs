@@ -19,7 +19,11 @@ use ppe::{
 };
 use tempfile::TempDir;
 
-use super::{filter::PolicyFilter, rate_limit_tests::filter_config, register_policy_plugin_factory};
+use super::{
+    filter::PolicyFilter,
+    rate_limit_tests::{HOST_LIMITERS, filter_config, plugins, recorded_policy, request},
+    register_policy_plugin_factory,
+};
 use crate::{
     BodyMode, CredentialReference, CredentialRequirement, CredentialStrategy, FilterAction, Rejection, RouteDecision,
     RouteDecisionPublisher,
@@ -424,6 +428,30 @@ async fn a_credential_may_not_use_a_reserved_header() {
             .unwrap_or_else(|| panic!("{header} must be refused"));
 
         assert!(error.to_string().contains(header), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_head_mode_admits_once_without_a_head_phase() {
+    let limiters = HOST_LIMITERS.replace("{deny}", "{}");
+    let route = "routes:\n  - llm: \"*\"\n    authorization: { pre_invocation: [allow] }\n";
+    let own_identity = "    authentication: { replace_inherited: true, steps: [who] }\n";
+    let gated = format!("{limiters}{route}");
+    let deferred = format!("{limiters}{route}{own_identity}");
+    for (kind, yaml) in [("test/step-gate", gated), ("test/step-defer", deferred)] {
+        let (_dir, path, calls) = recorded_policy(kind, &yaml);
+        let filter = PolicyFilter::new(filter_config(path), None).expect("the policy must load");
+        assert!(filter.runs_request_head() && filter.repeats_request_head(), "{kind}");
+        let req = request(Some("alice"));
+        let mut ctx = context(&req);
+        let mut body = Some(Bytes::from_static(COMPLETION.as_bytes()));
+
+        let admitted = filter.on_request_body(&mut ctx, &mut body, true).await;
+        let forwarded = filter.on_request(&mut ctx).await;
+
+        assert!(matches!(admitted, Ok(FilterAction::BodyDone)), "{kind}: {admitted:?}");
+        assert!(matches!(forwarded, Ok(FilterAction::Continue)), "{kind}: {forwarded:?}");
+        assert_eq!(plugins(&calls), ["pre", "who", "post"], "{kind}: each stage runs once");
     }
 }
 

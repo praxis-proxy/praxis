@@ -20,8 +20,38 @@ use praxis_test_utils::{
 };
 use serde::Deserialize;
 
-/// The fixture the example loads.
+/// The fixture both the example and the fallback tests load.
 const FIXTURE: &str = include_str!("../../../fixtures/routed-credential-policy.yaml");
+
+/// A policy for one `iterative_request_router` step. It authenticates nobody:
+/// a step after the first starts without the caller's headers.
+#[cfg(feature = "iterative-request-router")]
+const STEP_POLICY: &str = "
+secrets:
+  providers:
+    mounts: { kind: file, base_dir: /run/secrets/grid }
+  values:
+    openai_key: { provider: mounts, ref: openai-provider/token }
+    anthropic_key: { provider: mounts, ref: anthropic-provider/api-key }
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: openai-provider, namespace: grid, key: token } }
+            secret: openai_key
+            clusters: [openai]
+            present: bearer
+          - ref: { kubernetes_secret: { name: anthropic-provider, namespace: grid, key: api-key } }
+            secret: anthropic_key
+            clusters: [anthropic]
+            present: { api_key: x-api-key }
+routes:
+  - llm: gpt-4o
+    assertions:
+      request:
+        credential: { allow: [openai_key, anthropic_key] }
+";
 
 /// Shared secret of the fixture's identity provider.
 const FIXTURE_SECRET: &str = "REPLACE-WITH-A-PROPERLY-RANDOM-SHARED-SECRET-DO-NOT-COMMIT";
@@ -115,6 +145,47 @@ fn a_chain_without_a_router_decision_does_not_load() {
             .contains("no filter in this pipeline publishes a route decision"),
         "{error}"
     );
+}
+
+#[cfg(feature = "iterative-request-router")]
+#[test]
+fn a_fallback_to_another_provider_gets_that_providers_key() {
+    let (_, after_plugins) = FIXTURE.split_once("plugins:").expect("the fixture declares plugins");
+    let (jwt_user, _) = after_plugins
+        .split_once("global:")
+        .expect("plugins precede the global block");
+    let judged_by_route = STEP_POLICY
+        .replace(
+            "global:",
+            &format!("plugins:{jwt_user}global:\n  authentication: [jwt-user]"),
+        )
+        .replace(
+            "    assertions:",
+            "    authentication: { replace_inherited: true, steps: [] }\n    assertions:",
+        );
+    for (head_mode, policy) in [("gate", STEP_POLICY.to_owned()), ("defer", judged_by_route)] {
+        let (openai, openai_log) = recording_backend(503);
+        let (anthropic, anthropic_log) = recording_backend(200);
+        let secrets = provider_secrets();
+        let proxy_port = free_port();
+        let yaml = fallback_yaml(proxy_port, &secrets.policy(&policy), openai.port(), anthropic.port());
+        let config = Config::from_yaml(&yaml).expect("the fallback chain must parse");
+        let proxy = start_full_proxy_with_registry(&config, &registry());
+
+        let raw = post_completion(proxy.addr(), "gpt-4o", &[]);
+
+        assert_eq!(parse_status(&raw), 200, "{head_mode}: the fallback must answer: {raw}");
+        assert_eq!(
+            credentials(&openai_log),
+            [[header("authorization", "Bearer sk-openai")]],
+            "{head_mode}: the caller's token must not reach the first provider"
+        );
+        assert_eq!(
+            credentials(&anthropic_log),
+            [[header("x-api-key", "sk-anthropic")]],
+            "{head_mode}: the first provider's key must not follow the request"
+        );
+    }
 }
 
 #[test]
@@ -220,6 +291,53 @@ fn example_yaml(policy_path: String, proxy_port: u16, ports: &HashMap<&str, u16>
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
     let with_policy = raw.replace("/etc/praxis/routed-credential-policy.yaml", &policy_path);
     patch_yaml(&with_policy, proxy_port, ports)
+}
+
+/// A chain that tries `OpenAI`, then `Anthropic`.
+#[cfg(feature = "iterative-request-router")]
+fn fallback_yaml(proxy_port: u16, policy_path: &str, openai: u16, anthropic: u16) -> String {
+    let step = |name: &str, credential: &str, port: u16, on_result: &str| {
+        format!(
+            r#"
+          - name: {name}
+            filters:
+              - filter: provider_router
+                candidates: [{{ model: gpt-4o, cluster: {name}, credential: {credential} }}]
+              - filter: policy
+                config_path: {policy_path}
+              - filter: load_balancer
+                clusters: [{{ name: {name}, endpoints: ["127.0.0.1:{port}"] }}]
+            on_result: {on_result}"#
+        )
+    };
+    let first = step(
+        "openai",
+        "{ name: openai-provider, namespace: grid, key: token, strategy: bearer }",
+        openai,
+        "[{ status: [503], next: anthropic }, { default: true, done: true }]",
+    );
+    let second = step(
+        "anthropic",
+        "{ name: anthropic-provider, namespace: grid, key: api-key, strategy: api_key }",
+        anthropic,
+        "[{ default: true, done: true }]",
+    );
+    format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: iterative_request_router
+        initial_step: openai
+        steps:{first}{second}
+insecure_options:
+  allow_private_endpoints: true
+"#
+    )
 }
 
 /// A backend that answers `status` and records its requests.

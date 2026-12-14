@@ -607,6 +607,11 @@ pub(super) enum ResponseCustomState {
 /// credential is bound. Each bind logs the reference, the secret's name and
 /// the outcome under the `policy.filter` target, never the value.
 ///
+/// In an `iterative_request_router` step, `policy` runs again each time the
+/// step does. Steps after the first start without the caller's headers, so
+/// authenticate the caller in a `policy` ahead of the router and keep each
+/// step's policy to the provider credential.
+///
 /// The configured policy receives the full parsed inference request. Treat
 /// policy documents and custom plugins as trusted: a rule or an explicit
 /// outbound call can disclose fields it reads. Review policy authorship and
@@ -3416,6 +3421,12 @@ impl HttpFilter for PolicyFilter {
 
     fn binds_route_credential(&self) -> bool {
         self.credential.is_some()
+    }
+
+    /// Every head mode's work is guarded by request state that `on_request`
+    /// and the body phase check, so they run it when no head phase did.
+    fn repeats_request_head(&self) -> bool {
+        true
     }
 
     async fn on_request_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
