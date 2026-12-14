@@ -87,6 +87,10 @@ pub struct Listener {
     #[serde(default)]
     pub downstream_read_timeout_ms: Option<u64>,
 
+    /// Accept only HTTP/1.x on this listener, including over TLS. Changing this requires a restart.
+    #[serde(default)]
+    pub http1_only: bool,
+
     /// Named filter chains to apply to this listener.
     #[serde(default)]
     pub filter_chains: Vec<String>,

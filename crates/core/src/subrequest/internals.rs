@@ -339,6 +339,11 @@ pub(super) struct RawExchange<'conn, 'reg, C: Connector> {
     pub(super) version: http::Version,
     /// Sanitized response headers.
     pub(super) headers: HeaderMap,
+    /// `Connection` tokens from the unsanitized response head.
+    ///
+    /// Kept so terminal trailers can strip fields those tokens nominate
+    /// after `Connection` itself has been removed from [`Self::headers`].
+    pub(super) connection_nominated: Vec<String>,
     /// Optional circuit breaker guard.
     pub(super) circuit_guard: Option<CircuitGuard<'reg>>,
     /// Admission permit.

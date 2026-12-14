@@ -3641,7 +3641,7 @@ impl HttpFilter for PolicyFilter {
         clippy::too_many_lines,
         reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite); splitting obscures it"
     )]
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

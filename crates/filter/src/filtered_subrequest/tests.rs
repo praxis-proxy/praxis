@@ -9,6 +9,8 @@
 
 use http::HeaderMap;
 
+mod runtime_buffer;
+
 /// Counts request-mode evaluation while remaining a non-buffering body reader.
 struct RequestModeProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
@@ -595,7 +597,7 @@ impl crate::HttpFilter for OutputLimitObserver {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -905,6 +907,18 @@ fn classify_admission_timeout_returns_503() {
     let (status, kind) = super::transport::classify_transport_failure(&error);
     assert_eq!(status, 503, "AdmissionTimeout should return 503");
     assert_eq!(kind, super::TransportFailure::AdmissionTimeout);
+}
+
+#[test]
+fn classify_admission_unavailable_returns_503() {
+    let error = praxis_core::subrequest::SubRequestError::AdmissionUnavailable { max_connections: 0 };
+    let (status, kind) = super::transport::classify_transport_failure(&error);
+    assert_eq!(status, 503, "AdmissionUnavailable should return 503");
+    assert_eq!(
+        kind,
+        super::TransportFailure::AdmissionTimeout,
+        "non-waiting admission refusal classifies like AdmissionTimeout"
+    );
 }
 
 #[test]
@@ -1932,6 +1946,175 @@ async fn run_falls_back_to_next_staged_address_on_connection_refusal() {
         response.body,
         bytes::Bytes::from_static(b"ok"),
         "the response must come from the live fallback backend"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_detailed_counts_each_address_fallback_dial() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+    let (live_addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("[]").unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let client = SubRequestClient::new(crate::test_support::connector(1, None));
+    let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+
+    let staged = super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(dead.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    let fallback = super::StagedUpstreamFallback(vec![dead, live_addr]);
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(staged);
+    extensions.insert(fallback);
+
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, extensions, deadline)
+        .await
+        .expect("fallback should succeed on the live address");
+    backend.abort();
+
+    assert_eq!(
+        classified.dial_attempts, 2,
+        "refused primary plus live fallback must each count as one dial"
+    );
+    assert!(
+        classified.transport_failure.is_none(),
+        "a successful fallback response is not a transport failure"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_detailed_admission_timeout_reports_zero_dials_buffered() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("[]").unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let client = SubRequestClient::new(crate::test_support::connector(1, Some(0)).without_admission_wait());
+    let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+
+    let staged = super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(dead.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(staged);
+
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, extensions, deadline)
+        .await
+        .expect("admission refusal still returns a classified callout");
+
+    assert_eq!(
+        classified.dial_attempts, 0,
+        "zero-slot without_admission_wait refuses before mark_dial_started, so dial_attempts stays 0"
+    );
+    assert_eq!(
+        classified.transport_failure,
+        Some(super::TransportFailure::AdmissionTimeout),
+        "non-waiting admission refusal classifies as AdmissionTimeout, not DeadlineExceeded"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_detailed_admission_timeout_reports_zero_dials_streaming() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (_reserved, dead) = crate::test_support::refusing_addr();
+
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("[]").unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let client = SubRequestClient::new(crate::test_support::connector(1, Some(0)).without_admission_wait());
+    let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor =
+        crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+
+    let staged = super::StagedUpstream(praxis_core::connectivity::Upstream {
+        address: Arc::from(dead.to_string().as_str()),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(staged);
+    extensions.insert(crate::StagedResponseMode(crate::SubRequestResponseMode::Streaming));
+
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, extensions, deadline)
+        .await
+        .expect("streaming admission refusal still returns a classified callout");
+
+    assert_eq!(
+        classified.dial_attempts, 0,
+        "streaming zero-slot without_admission_wait refuses before mark_dial_started, so dial_attempts stays 0"
+    );
+    assert_eq!(
+        classified.transport_failure,
+        Some(super::TransportFailure::AdmissionTimeout),
+        "streaming non-waiting admission refusal classifies as AdmissionTimeout, not DeadlineExceeded"
     );
 }
 
@@ -3025,7 +3208,7 @@ impl crate::HttpFilter for SessionStoreRecorderFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -3583,7 +3766,7 @@ impl crate::HttpFilter for ResponseBufferFilter {
         crate::BodyMode::StreamBuffer { max_bytes: Some(1024) }
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -3639,7 +3822,7 @@ impl crate::HttpFilter for TerminalEventFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -3675,7 +3858,7 @@ impl crate::HttpFilter for BoundedCompletionFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -3713,7 +3896,7 @@ impl crate::HttpFilter for SuppressionProbeFilter {
         crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -3746,7 +3929,7 @@ impl crate::HttpFilter for RejectOnCompletionFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -3754,6 +3937,73 @@ impl crate::HttpFilter for RejectOnCompletionFilter {
     ) -> Result<crate::FilterAction, crate::FilterError> {
         if end_of_stream {
             return Ok(crate::FilterAction::Reject(crate::Rejection::status(503)));
+        }
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
+/// Suspends forever in the suppression completion hook, after signalling it got there.
+struct PendOnSuppressionFilter(std::sync::Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for PendOnSuppressionFilter {
+    fn name(&self) -> &'static str {
+        "test_pend_on_suppression"
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    async fn on_response_body(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        if end_of_stream && ctx.extensions.get::<crate::StreamBodySuppressed>().is_some() {
+            self.0.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
+/// Suspends forever in any end-of-stream hook.
+struct PendAtEndOfStreamFilter;
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for PendAtEndOfStreamFilter {
+    fn name(&self) -> &'static str {
+        "test_pend_at_end_of_stream"
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    async fn on_response_body(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        if end_of_stream {
+            std::future::pending::<()>().await;
         }
         Ok(crate::FilterAction::Continue)
     }
@@ -3899,7 +4149,7 @@ pub(super) async fn spawn_raw_backend(response: &'static str) -> (std::net::Sock
 
 // Spawn a raw TCP backend that captures the first request it receives into
 // `captured`, then replies with a fixed response for each accept.
-async fn spawn_capturing_backend(
+pub(super) async fn spawn_capturing_backend(
     response: &'static str,
     captured: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -4542,6 +4792,70 @@ async fn run_streaming_suppress_error_preserves_parent_extensions() {
 
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn cancelled_suppression_keeps_parent_extensions() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) =
+        spawn_raw_backend("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&reached);
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_pend_on_suppression",
+            crate::FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(PendOnSuppressionFilter(Arc::clone(&signal))))
+            })),
+        )
+        .unwrap();
+    let mut entries: Vec<crate::FilterEntry> =
+        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_pend_on_suppression")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let mut extensions = crate::RequestExtensions::default();
+    extensions.insert(CalloutParentMarker("preserved"));
+    let mut body = match streaming_executor(1_048_576)
+        .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("streaming callout should open")
+    {
+        crate::CalloutResponse::Streaming { body, .. } => body,
+        crate::CalloutResponse::Buffered(_) => panic!("the chain selected streaming mode"),
+    };
+
+    {
+        let suppression = body.suppress();
+        tokio::select! {
+            _ = suppression => panic!("the suppression hook never returns"),
+            () = reached.notified() => {},
+        }
+    }
+    body.cancel().await;
+    let mut parent = crate::RequestExtensions::default();
+    body.swap_extensions(&mut parent);
+    backend.abort();
+
+    assert_eq!(
+        parent.get::<CalloutParentMarker>(),
+        Some(&CalloutParentMarker("preserved")),
+        "dropping suppression mid-hook must not lose the parent's extensions"
+    );
+    assert!(
+        parent.get::<crate::StreamBodySuppressed>().is_none(),
+        "the suppression marker must not leak to the parent when suppression is dropped"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn suppressed_eos_is_visible_only_during_completion_hooks() {
     use std::{
         sync::{
@@ -4751,7 +5065,7 @@ impl crate::HttpFilter for BodyExpandingFilter {
         crate::BodyAccess::ReadWrite(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<bytes::Bytes>,
@@ -4834,7 +5148,7 @@ async fn outer_deadline_settles_nested_circuit() {
             Instant::now() + Duration::from_millis(150),
             extensions,
         );
-        let super::OpenedSubrequest { continuation, kind } = match executor.execute(input).await {
+        let super::OpenedSubrequest { continuation, kind, .. } = match executor.execute(input).await {
             Ok(opened) => opened,
             Err(error) => panic!("nested circuit timeout failed: {}", error.into_parts().0),
         };
@@ -5168,13 +5482,18 @@ async fn run_classified_real_upstream_502_is_not_response_too_large() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let outcome = executor
-        .run_classified(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
         .await
         .expect("a real upstream 502 must not surface as an error");
     backend.abort();
 
-    match outcome {
+    assert_eq!(classified.dial_attempts, 1, "one live address must dial once");
+    assert!(
+        classified.transport_failure.is_none(),
+        "a genuine upstream 502 must not look like a Core-synthesized transport failure"
+    );
+    match classified.outcome {
         crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => {
             assert_eq!(response.status, 502, "a real upstream 502 must be delivered as-is");
             assert_eq!(
@@ -5188,6 +5507,57 @@ async fn run_classified_real_upstream_502_is_not_response_too_large() {
         },
         crate::CalloutOutcome::ResponseTooLarge { .. } => {
             panic!("a genuine upstream 502 must not be classified as ResponseTooLarge")
+        },
+    }
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_real_upstream_504_leaves_transport_failure_unset() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\n\r\ntimeout").await;
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&buffered_chain_yaml(addr, "")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+
+    let executor = buffered_executor(1_048_576);
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+        .await
+        .expect("a real upstream 504 must not surface as an error");
+    backend.abort();
+
+    assert_eq!(classified.dial_attempts, 1, "one live address must dial once");
+    assert!(
+        classified.transport_failure.is_none(),
+        "a genuine upstream 504 must leave transport_failure unset"
+    );
+    match classified.outcome {
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => {
+            assert_eq!(response.status, 504, "a real upstream 504 must be delivered as-is");
+            assert_eq!(
+                response.body,
+                bytes::Bytes::from_static(b"timeout"),
+                "its body must survive"
+            );
+        },
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { .. }) => {
+            panic!("a small buffered backend must not stream")
+        },
+        crate::CalloutOutcome::ResponseTooLarge { .. } => {
+            panic!("a genuine upstream 504 must not be classified as ResponseTooLarge")
         },
     }
 }
@@ -5300,7 +5670,7 @@ impl crate::HttpFilter for DeadlineLifecycleFilter {
         Ok(crate::FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -5391,7 +5761,7 @@ async fn outer_deadline_response_lifecycle_is_once() {
                     },
                 extensions,
             );
-            let super::OpenedSubrequest { continuation, kind } = match executor.execute(input).await {
+            let super::OpenedSubrequest { continuation, kind, .. } = match executor.execute(input).await {
                 Ok(opened) => opened,
                 Err(error) => panic!("nested timeout lifecycle failed: {}", error.into_parts().0),
             };
@@ -5637,6 +6007,52 @@ async fn run_classified_executor_side_body_overflow_returns_typed_response_too_l
 
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn abnormal_completion_hook_is_bounded_by_the_step_deadline() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) = spawn_request_dropping_backend().await;
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_pend_at_end_of_stream",
+            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(PendAtEndOfStreamFilter)))),
+        )
+        .unwrap();
+    let mut entries: Vec<crate::FilterEntry> =
+        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_pend_at_end_of_stream\n")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(150);
+    let executor = streaming_executor(1_048_576);
+    let run = executor.run(&pipeline, &request, crate::RequestExtensions::default(), deadline);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("a pending completion hook must not outlive the step deadline");
+    backend.abort();
+
+    assert!(
+        outcome.is_err(),
+        "a completion hook cut off by the deadline must fail the callout"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the callout must end near its 150 ms deadline, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn abnormal_completion_body_is_bounded_by_max_response_bytes() {
     use std::{
         sync::Arc,
@@ -5758,13 +6174,21 @@ async fn selected_upstream_reject_short_circuits_before_dialing() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let response = match executor
-        .run(&pipeline, &request, crate::RequestExtensions::default(), deadline)
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline)
         .await
-        .expect("run should return the local rejection")
-    {
-        crate::CalloutResponse::Buffered(response) => response,
-        crate::CalloutResponse::Streaming { .. } => panic!("a local rejection must be buffered"),
+        .expect("run should return the local rejection");
+
+    assert_eq!(
+        classified.dial_attempts, 0,
+        "outbound rejection before dial must leave dial_attempts at zero"
+    );
+    let response = match classified.outcome {
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => response,
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { .. }) => {
+            panic!("a local rejection must be buffered")
+        },
+        crate::CalloutOutcome::ResponseTooLarge { .. } => panic!("local rejection is not a body overflow"),
     };
 
     assert_eq!(
@@ -6388,7 +6812,7 @@ impl crate::HttpFilter for BranchCalloutFilter {
             std::mem::take(&mut ctx.extensions),
         );
         match Box::pin(self.executor.execute(input)).await {
-            Ok(super::OpenedSubrequest { continuation, kind }) => {
+            Ok(super::OpenedSubrequest { continuation, kind, .. }) => {
                 if let super::OpenedResponse::Complete(outcome) = kind {
                     self.responses.lock().unwrap().push(outcome.response.headers);
                 }
@@ -6569,7 +6993,7 @@ async fn run_keeping_extensions(
 ) {
     let input = super::FilteredSubrequestInput::callout(pipeline, request, deadline, extensions);
     match Box::pin(executor.execute(input)).await {
-        Ok(super::OpenedSubrequest { continuation, kind }) => {
+        Ok(super::OpenedSubrequest { continuation, kind, .. }) => {
             let super::OpenedResponse::Complete(outcome) = kind else {
                 panic!("the chain is buffered")
             };
@@ -6735,6 +7159,53 @@ async fn sibling_local_response_does_not_inherit_the_previous_chains_bandwidth()
         "an unlimited sibling must not wait on the spent budget"
     );
     assert_eq!(sibling.body, bytes::Bytes::from_static(b"ok"));
+}
+
+#[cfg(feature = "bandwidth")]
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn run_classified_upload_pacing_timeout_is_deadline_exceeded() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    const RATE: u64 = 1_024;
+    const DEADLINE: Duration = Duration::from_millis(200);
+
+    let (addr, _recorded) = spawn_recording_backend(http_ok(b"ok")).await;
+    let registry = crate::FilterRegistry::with_builtins();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(&paced_chain(addr, RATE, RATE, false)).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let executor = buffered_executor(1_048_576);
+    let request = crate::SubRequest {
+        method: http::Method::POST,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::from(vec![b'u'; 8192]),
+    };
+
+    let classified = executor
+        .run_classified_detailed(&pipeline, &request, paced_extensions(), Instant::now() + DEADLINE)
+        .await
+        .expect("upload pacing timeout is a classified local response");
+
+    assert_eq!(
+        classified.transport_failure,
+        Some(super::TransportFailure::DeadlineExceeded),
+        "upload pacing timeout must surface DeadlineExceeded, not a bare upstream 504"
+    );
+    match classified.outcome {
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) => {
+            assert_eq!(response.status, 504, "pacing timeout still returns HTTP 504");
+        },
+        crate::CalloutOutcome::Response(crate::CalloutResponse::Streaming { .. }) => {
+            panic!("pacing timeout must be buffered, not streaming")
+        },
+        crate::CalloutOutcome::ResponseTooLarge { .. } => {
+            panic!("pacing timeout must not classify as ResponseTooLarge")
+        },
+    }
 }
 
 #[cfg(feature = "bandwidth")]
@@ -7213,5 +7684,129 @@ fn dropping_a_scoped_context_does_not_double_release() {
         state.active_requests.load(std::sync::atomic::Ordering::Relaxed),
         1,
         "a context whose response phase already released must not steal the other request's slot"
+    );
+}
+
+#[test]
+fn response_continuation_restores_retained_state_when_a_hook_unwinds() {
+    use std::{panic::AssertUnwindSafe, sync::Arc, time::Instant};
+
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    #[cfg(feature = "chain-binding")]
+    {
+        context.extensions.outbound.depth = 3;
+    }
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        pipeline,
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::OK,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        continuation.with_response_context(|_, context, _| {
+            context.body_done_indices = vec![true];
+            context.executed_branch_filters = vec![false, true];
+            context.executed_filter_indices = vec![true, false];
+            context.extensions.insert(7_u32);
+            context.filter_metadata.insert("kept", "yes").unwrap();
+            context.filter_results.insert("probe", crate::FilterResultSet::new());
+            context.filter_state.insert(4, Box::new(11_i32));
+            context.response_body_bytes = 42;
+            context
+                .structured_metadata
+                .insert("ns".to_owned(), serde_json::json!(1));
+            #[cfg(feature = "chain-binding")]
+            {
+                context.extensions.outbound.depth = 9;
+            }
+            panic!("body hook unwinds mid-call");
+        });
+    }));
+
+    assert!(unwound.is_err(), "the hook must unwind through the continuation");
+    assert_eq!(continuation.body_done_indices, [true]);
+    assert_eq!(continuation.executed_branch_filters, [false, true]);
+    assert_eq!(continuation.executed_filter_indices, [true, false]);
+    assert_eq!(continuation.extensions.get::<u32>(), Some(&7));
+    assert_eq!(continuation.filter_metadata.get("kept"), Some("yes"));
+    assert!(continuation.filter_results.contains_key("probe"));
+    assert!(continuation.filter_state.contains_key(&4));
+    assert_eq!(continuation.response_body_bytes, 42);
+    assert_eq!(continuation.structured_metadata.get("ns"), Some(&serde_json::json!(1)));
+    #[cfg(feature = "chain-binding")]
+    assert_eq!(
+        continuation.extensions.outbound.depth, 3,
+        "the caller's outbound scope returns before the extensions do"
+    );
+    continuation.with_response_context(|_, context, _| {
+        assert_eq!(
+            context.extensions.get::<u32>(),
+            Some(&7),
+            "the next call sees the state"
+        );
+        assert_eq!(context.response_body_bytes, 42);
+    });
+}
+
+#[test]
+fn response_continuation_restores_retained_state_when_a_hook_is_cancelled() {
+    use std::{
+        future::Future as _,
+        sync::Arc,
+        task::{Context, Waker},
+        time::Instant,
+    };
+
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut [], &crate::FilterRegistry::with_builtins()).unwrap());
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    #[cfg(feature = "chain-binding")]
+    {
+        context.extensions.outbound.depth = 3;
+    }
+    let mut continuation = super::continuation::FilteredSubrequestContinuation::capture(
+        pipeline,
+        request.clone(),
+        crate::Response {
+            headers: HeaderMap::new(),
+            status: http::StatusCode::OK,
+        },
+        &mut context,
+        false,
+        Instant::now(),
+    );
+
+    {
+        let mut hook = std::pin::pin!(async {
+            let mut loan = continuation.lend_response_context();
+            loan.context.extensions.insert(7_u32);
+            loan.context.response_body_bytes = 42;
+            #[cfg(feature = "chain-binding")]
+            {
+                loan.context.extensions.outbound.depth = 9;
+            }
+            std::future::pending::<()>().await;
+            drop(loan);
+        });
+        assert!(
+            hook.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(),
+            "the hook suspends while it holds the loan"
+        );
+    }
+
+    assert_eq!(continuation.extensions.get::<u32>(), Some(&7));
+    assert_eq!(continuation.response_body_bytes, 42);
+    #[cfg(feature = "chain-binding")]
+    assert_eq!(
+        continuation.extensions.outbound.depth, 3,
+        "the caller's outbound scope returns when the suspended hook is dropped"
     );
 }

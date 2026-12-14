@@ -78,3 +78,9 @@ pub fn connection_close_reason(_extensions: &RequestExtensions) -> Option<&'stat
 
 /// Nothing to reserve without the `bandwidth` feature.
 pub fn reserve_generated_download(_extensions: &mut RequestExtensions, _bytes: u64) {}
+
+/// No pending download reservations without bandwidth support.
+#[must_use]
+pub const fn download_grants_pending(_extensions: &RequestExtensions) -> bool {
+    false
+}

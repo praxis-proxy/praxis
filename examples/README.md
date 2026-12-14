@@ -132,6 +132,7 @@ Options are in
 | File | Description |
 | ------ | ------------- |
 | [grpc-http2-upstream.yaml](configs/protocols/grpc-http2-upstream.yaml) | Praxis proxies to upstreams over HTTP/1.1 by default. gRPC backends speak HTTP/2 only, and a call's outcome (`grpc-status`) arrives in response trailers, which no HTTP/1.1 leg can carry |
+| [managed-websocket-callout.yaml](configs/protocols/managed-websocket-callout.yaml) | An embedded application accepts a WebSocket and streams an HTTP callout response |
 | [mixed-protocol.yaml](configs/protocols/mixed-protocol.yaml) | HTTP and TCP listeners run on a single server instance |
 | [tcp-consistent-hash.yaml](configs/protocols/tcp-consistent-hash.yaml) | TCP consistent-hash load balancing (client IP affinity) |
 | [tcp-least-connections.yaml](configs/protocols/tcp-least-connections.yaml) | TCP least-connections load balancing |
@@ -197,6 +198,7 @@ Options are in
 | ------ | ------------- |
 | [authority-from-endpoint.yaml](configs/traffic-management/authority-from-endpoint.yaml) | Sends each upstream request's Host header as the address of the endpoint the load balancer picked, so one cluster can front endpoints that answer to different hostnames |
 | [authority-override.yaml](configs/traffic-management/authority-override.yaml) | Demonstrates overriding the HTTP Host header sent to a specific upstream cluster, including requests received over HTTP/2 |
+| [bandwidth-limiting.yaml](configs/traffic-management/bandwidth-limiting.yaml) | Limits HTTP/1 downloads and both TCP directions |
 | [basic-reverse-proxy.yaml](configs/traffic-management/basic-reverse-proxy.yaml) | Minimal config: one listener, one upstream, default filter chain |
 | [bound-upstream-condition.yaml](configs/traffic-management/bound-upstream-condition.yaml) | Gates a filter on the logical upstream the router bound for the request |
 | [bound-upstream-dispatch.yaml](configs/traffic-management/bound-upstream-dispatch.yaml) | Selects an upstream endpoint straight from the logical binding, with no second router |

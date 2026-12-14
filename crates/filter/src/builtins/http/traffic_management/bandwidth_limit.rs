@@ -118,6 +118,12 @@ impl TryFrom<u8> for Ipv6PrefixLength {
 
 /// Paces request and response bodies, or TCP payload bytes.
 ///
+/// On Pingora, set `http1_only: true` on the listener to use `download_bytes_per_sec`.
+/// Validation rejects downloads on HTTP/2-capable Pingora listeners until the writer can
+/// account for partial writes ([#1764](https://github.com/praxis-proxy/praxis/issues/1764)).
+/// HTTP uploads require Hyper ([#1598](https://github.com/praxis-proxy/praxis/issues/1598)).
+/// Hyper supports HTTP/1 and HTTP/2 downloads. Both backends support both TCP directions.
+///
 /// Configure `mode: per_connection` to share budgets across requests and HTTP/2
 /// streams on one downstream connection, or `mode: per_ip` to share them across
 /// source addresses. At least one of `upload_bytes_per_sec` and
@@ -237,6 +243,21 @@ impl BandwidthLimitFilter {
         Ok(Box::new(Self::parse(config)?))
     }
 
+    /// Validate the directions the published Pingora writer can account for on this listener.
+    pub(crate) fn from_pingora_config(
+        config: &serde_yaml::Value,
+        http1_only: bool,
+    ) -> Result<Box<dyn HttpFilter>, FilterError> {
+        let cfg = Self::validated_config(config)?;
+        if cfg.upload_bytes_per_sec.is_some() {
+            return Err("bandwidth_limit: HTTP upload_bytes_per_sec requires the Hyper backend; Pingora 0.11.4 lacks upload writer hooks (Praxis #1598)".into());
+        }
+        if !http1_only {
+            return Err("bandwidth_limit: Pingora HTTP/2 cannot account for partial downstream writes; set http1_only: true on the listener or use Hyper for download_bytes_per_sec (Praxis #1764)".into());
+        }
+        Ok(Box::new(Self::from_validated(&cfg)))
+    }
+
     /// Build the TCP form of this filter from the same YAML.
     ///
     /// # Errors
@@ -248,12 +269,22 @@ impl BandwidthLimitFilter {
 
     /// Parse and validate YAML into an unboxed filter.
     fn parse(config: &serde_yaml::Value) -> Result<Self, FilterError> {
-        let cfg: BandwidthLimitConfig = parse_filter_config("bandwidth_limit", config)?;
+        Ok(Self::from_validated(&Self::validated_config(config)?))
+    }
+
+    /// Validate the YAML before allocating a table for this filter.
+    fn validated_config(config: &serde_yaml::Value) -> Result<BandwidthLimitConfig, FilterError> {
+        let cfg = parse_filter_config("bandwidth_limit", config)?;
         validate_rates(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Build the shared budgets for a supported configuration.
+    fn from_validated(cfg: &BandwidthLimitConfig) -> Self {
         let table = BandwidthTable::new(cfg.upload_bytes_per_sec, cfg.download_bytes_per_sec, cfg.burst_bytes);
         let mut filter = Self::from_table(cfg.mode, Arc::new(table));
         filter.ipv6_prefix_len = cfg.ipv6_prefix_len;
-        Ok(filter)
+        filter
     }
 
     /// Wrap a table that this instance owns.
@@ -297,6 +328,16 @@ impl BandwidthLimitFilter {
                 }
             }
             scope.generated.restore(extensions);
+        }
+    }
+
+    /// Discard a withheld response before its body hooks can charge a recovery body.
+    pub(crate) fn discard_buffered_download(extensions: &mut RequestExtensions) {
+        crate::cancel_download_pace(extensions);
+        if let Some(attachments) = extensions.get_mut::<BandwidthAttachments>() {
+            for item in attachments.items.iter_mut().filter(|item| item.active) {
+                item.paced_download = 0;
+            }
         }
     }
 
@@ -456,7 +497,7 @@ impl HttpFilter for BandwidthLimitFilter {
         Ok(self.pace(ctx, upload_chunk(body.as_ref(), end_of_stream, ctx.request_body_mode)))
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -939,7 +980,7 @@ mod tests {
             BodyAccess::ReadWrite(BodyRequirement::Optional)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             _ctx: &mut HttpFilterContext<'_>,
             body: &mut Option<Bytes>,
@@ -982,7 +1023,12 @@ mod tests {
         ctx.response_body_mode = BodyMode::Stream;
         expect_continue(&pipeline.execute_http_request(&mut ctx).await.unwrap());
         let mut body = Some(Bytes::from(vec![b'x'; 1000]));
-        expect_continue(&pipeline.execute_http_response_body(&mut ctx, &mut body, false).unwrap());
+        expect_continue(
+            &pipeline
+                .execute_http_response_body(&mut ctx, &mut body, false)
+                .await
+                .unwrap(),
+        );
         let output = body.unwrap();
         assert_eq!(output.len(), 100);
         let mut plan = crate::bandwidth::take_download(&mut ctx.extensions).unwrap();

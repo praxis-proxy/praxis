@@ -239,6 +239,10 @@ impl Session for FakeSession {
         Ok((previous == 0).then(|| Bytes::from_static(b"partial")))
     }
 
+    async fn read_response_trailers(&mut self) -> Result<Option<HeaderMap>, EgressError> {
+        Ok(None)
+    }
+
     fn completion(&mut self) -> Result<Completion, EgressError> {
         match self.connector.end_state {
             EndState::Finished => Ok(Completion::Finished),
@@ -604,6 +608,10 @@ impl Session for ChunkSession {
         let chunk = self.connector.chunks.get(self.position).cloned();
         self.position = self.position.saturating_add(1);
         Ok(chunk)
+    }
+
+    async fn read_response_trailers(&mut self) -> Result<Option<HeaderMap>, EgressError> {
+        Ok(None)
     }
 
     fn completion(&mut self) -> Result<Completion, EgressError> {

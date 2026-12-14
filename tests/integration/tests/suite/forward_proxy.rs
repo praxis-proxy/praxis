@@ -69,6 +69,37 @@ fn connect_does_not_close_a_half_open_circuit() {
     );
 }
 
+#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+#[test]
+fn connect_with_per_connection_bandwidth_opens_the_allowed_tunnel() {
+    let echo_port = start_tcp_echo_backend();
+    let proxy_port = free_port();
+    let config = Config::from_yaml(&format!(
+        r#"
+listeners:
+  - name: egress
+    address: "127.0.0.1:{proxy_port}"
+    http1_only: true
+    filter_chains: [egress]
+    forward_proxy:
+      enabled: true
+      allow_destinations: [{{host: localhost, port: {echo_port}}}]
+filter_chains:
+  - name: egress
+    filters:
+      - filter: bandwidth_limit
+        mode: per_connection
+        download_bytes_per_sec: 1024
+insecure_options:
+  allow_private_upstreams: true
+"#
+    ))
+    .unwrap();
+    let proxy = start_full_proxy(&config);
+    wait_for_tcp(proxy.addr());
+    tunnel_round_trip(proxy.addr(), echo_port);
+}
+
 #[test]
 fn refused_connect_does_not_use_up_the_half_open_probe() {
     // A refused CONNECT never reaches the cluster either. Had it taken the

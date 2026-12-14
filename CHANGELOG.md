@@ -25,6 +25,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   dedicated thread, and drains on shutdown. Submission is opt-in per listener
   via `job_queue` (#807).
 
+- `ClusterRef::resolve` is public, so code outside a pipeline build, such as a
+  background task, can stage a callout at a top-level cluster. Each call returns
+  an independent handle; chain-binding factories keep using
+  `ChainBindingContext::cluster`.
+
+- Chain-binding filters can read a resolved cluster's fixed HTTP authority,
+  normalized base path, and TLS status from `ClusterRef` during pipeline builds.
+
+- Callers can bind a deferred header credential to the resolved cluster
+  staged for a filtered subrequest. The executor delivers it after outbound
+  filters finish, including on retries within that cluster.
+
+- Filtered callouts expose dial accounting through
+  `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
+  (`outcome`, optional `transport_failure`, `dial_attempts`) and the same
+  fields on `OutboundHttpOutcome`. `dial_attempts` increments when
+  `RequestProgress` marks dial start (after circuit/admission), so open-circuit
+  and admission timeouts stay at zero and cancellation after dial start still
+  keeps the count. Upload pacing timeouts surface `DeadlineExceeded`; a genuine
+  upstream 504 leaves `transport_failure` unset (#1753).
+
+- Experimental managed WebSocket applications can stream filtered HTTP
+  callouts through the claiming filter's configured outbound chain.
+
+- Buffered sub-responses expose terminal HTTP/2 trailers as
+  `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
+  trailer block (or an adapter that cannot surface one); `Some` is the
+  received block, kept separate from initial headers. Building `SubResponse`
+  by hand needs the new field.
+- Experimental Pingora managed WebSocket filters can reserve GET on an exact
+  path. A missing handshake or unclaimed reservation receives a local error.
+  Ordinary POST requests on that path continue through the HTTP pipeline.
+
 - The `policy` filter registers Policy's Vault secret provider, so a
   `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
@@ -58,6 +91,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Each assertion reads the current value, so one request can see the old
   value in one assertion and the new in another when a refresh lands between
   them (praxis-proxy/policy#425).
+
+### Fixed
+
+- Preserve UTF-8 bytes when promoting JSON body fields to request headers.
+- Send HTTP/1.1 `100 Continue` before Pingora body pre-reading so clients waiting for
+  permission to upload do not deadlock with body-inspecting filters. Declared
+  lengths above `max_request_bytes` are rejected before inviting the upload.
+  A tighter `max_buffer_bytes` cap in hedge capture can still return 413 during
+  upload, after the interim response. Unsupported HTTP/1.1 expectations receive
+  417 before either local body reader waits for content.
+  Locally satisfied `Expect` headers are removed before forwarding upstream.
+  Sending the interim response preserves the existing HTTP/1.1 keep-alive policy,
+  allowing another request on the same connection after a successful upload.
+  Repeated `100-continue` list members and header fields are supported; HTTP/1.0
+  expectations do not trigger a local interim response.
+
+- Response-body and response-trailer filters keep request state (#1777).
+  On the Pingora backend, `structured_metadata`, filter results, pre-read
+  header mutations and the rewritten path were dropped after each
+  response-body call. The trailer hook, on both backends, also dropped the
+  selected cluster and upstream and the filter results the final body hook
+  wrote. That state now returns to the request when each call ends, even if
+  a hook unwinds, and the trailers-pending marker is cleared then too. A
+  filtered sub-request's response-body hooks return their state to its
+  continuation the same way, so the continuation's completion still sees it.
+
+- Subrequest collectors on the Pingora HTTP/2 backend drain terminal
+  trailers before treating the stream as complete, so a body followed by
+  trailers (the usual unary gRPC shape) no longer fails with
+  `upstream closed without clean EOF` (#1740). Streaming drains trailers for
+  clean completion too; a public streaming trailer accessor is deferred.
+  `iterative_request_router` still returns a gateway 502 when a final
+  buffered response carries `grpc-status` in trailers it cannot relay.
+
+### Added
 
 - The `policy` filter registers Policy's `file` secret provider (#1409). It
   requires `base_dir`: a reference is opened beneath that directory in one
@@ -137,6 +205,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Core policy-enforcement guide with PPE use cases, integration conditions,
   and links from onboarding, architecture, and security documentation.
+- Experimental `bandwidth` support paces HTTP/1 downloads on Pingora with `http1_only: true`,
+  HTTP uploads and downloads on Hyper, and both TCP payload directions. It also covers
+  local responses and the prefix inspected for SNI routing. Proxied downloads
+  spend allowance only when the response matches the filter. Requests answered
+  locally preserve the upload burst for the next upstream request. Pingora rejects
+  HTTP upload limits (#1598) and downloads on HTTP/2-capable listeners (#1764)
+  at configuration time.
+  Hyper and TCP keep the opposite direction moving during bandwidth admission.
+
 - Experimental `bandwidth` filter-library support for independent upload
   and download budgets, per downstream connection or source IP, with burst
   allowances, bounded tracking, and cancellable prefix reservations. Optional
@@ -202,6 +279,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   when a `result.content` rule needs or produces text for it, because binary
   data cannot be inspected.
 
+- Fuzz testing (`tests/fuzz`, `make fuzz`/`fuzz-build`): a differential
+  fuzz target checks the SIMD-accelerated JSON string-delimiter scanner
+  (`json_ops::simd_scan`, the workspace's only `unsafe` code) against its
+  scalar fallback on arbitrary input. Runs nightly on a bounded schedule
+  (`.github/workflows/fuzz.yaml`).
+
 - Experimental `runtime.overload_actions` (requires
   `runtime.overload_gauges` and the `overload-actions` Cargo feature)
   requests allocator purging under memory pressure when a callback is registered,
@@ -216,12 +299,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `runtime.overload_purge: false` disables explicit allocator purging while
   retaining the other overload actions; changing it requires a restart.
 
+- Add a [production-readiness checklist](docs/operating/production-readiness.md)
+  linked from the documentation index, covering build and version,
+  configuration, network exposure, TLS, access control, traffic lifecycle,
+  observability, and capacity.
+
 - `praxis_filter_active{filter}` reports running or awaiting HTTP and TCP filter
   hooks, including branch request hooks. `praxis_body_buffer_bytes` reports
   retained body payload through buffer freezing and shared body ownership.
   Both metrics are independent of overload protection.
 
 ### Changed
+
+- **Breaking:** `HttpFilter::on_response_body` is now `async fn`, like
+  `on_request_body` (#1778). Custom filters change `fn on_response_body` to
+  `async fn on_response_body`; hooks that do not await behave as before.
 
 - **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
   `local_socket_addr`; custom constructors must initialize them, to `None`
@@ -382,6 +474,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   CORS/CSRF settings.
 
 ### Fixed
+
+- On the Pingora backend, response body filters now get their end-of-stream
+  call when the upstream ends the response at its head, as an HTTP/2 HEADERS
+  frame with `END_STREAM` or an HTTP/1.1 `Content-Length: 0` response does
+  (#1743). Filters that finish work at end of stream, such as access logging
+  and completion reporting, missed these responses; the hyper backend already
+  made the call. Bytes a filter adds in that call are dropped, because the
+  client already has the end of the stream.
+
+- A streaming filtered subrequest now honors bounded buffering selected from
+  upstream response headers. A filter can replace a complete response body
+  without sending the original bytes before its replacement (#1751).
 
 - Managed WebSocket upgrades strip response hop-by-hop fields. Managed
   applications observe peer closure, and server-initiated closure waits

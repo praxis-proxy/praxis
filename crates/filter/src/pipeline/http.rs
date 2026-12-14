@@ -889,23 +889,24 @@ impl FilterPipeline {
     /// Returns [`FilterError`] if any body filter fails.
     ///
     /// [`BodyDone`]: FilterAction::BodyDone
-    pub fn execute_http_response_body(
+    pub async fn execute_http_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
         if !self.body_capabilities.any_response_body_condition {
-            return self.execute_http_response_body_with_response_header(ctx, body, end_of_stream, None);
+            return self
+                .execute_http_response_body_with_response_header(ctx, body, end_of_stream, None)
+                .await;
         }
-        // Temporarily move the exclusive header borrow out of the context
-        // so a shared view can be passed alongside `&mut ctx` — no header
-        // map clone per body chunk.
-        let response_header = ctx.response_header.take();
-        let result =
-            self.execute_http_response_body_with_response_header(ctx, body, end_of_stream, response_header.as_deref());
-        ctx.response_header = response_header;
-        result
+        // Lend the exclusive header borrow out of the context so a shared
+        // view can be passed alongside `&mut ctx` — no header map clone per
+        // body chunk. The loan puts it back when dropped, even mid-hook.
+        let loan = ResponseHeaderLoan::new(ctx);
+        let response_header = loan.header.as_deref();
+        self.execute_http_response_body_with_response_header(loan.context, body, end_of_stream, response_header)
+            .await
     }
 
     /// Run all HTTP response body filters in reverse order, using `response_header`
@@ -916,15 +917,14 @@ impl FilterPipeline {
     ///
     /// Returns [`FilterError`] if any body filter fails.
     #[expect(clippy::too_many_lines, reason = "body hook loop with per-filter skip checks")]
-    pub fn execute_http_response_body_with_response_header(
+    pub async fn execute_http_response_body_with_response_header(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         response_header: Option<&crate::context::Response>,
     ) -> Result<FilterAction, FilterError> {
-        ensure_body_done_indices(ctx, self.filters.len());
-        accumulate_body_bytes(&mut ctx.response_body_bytes, body.as_ref());
+        self.begin_response_body(ctx, body.as_ref());
         let request_phase_tracked = request_phase_tracked(ctx, self.filters.len());
         let mut released = false;
         // Walk only filters that declared response-body access (in
@@ -956,7 +956,8 @@ impl FilterPipeline {
                 end_of_stream,
                 pf.failure_mode,
                 self.record_filter_duration_metrics,
-            );
+            )
+            .await;
             drop(invocation);
             match outcome? {
                 BodyFilterOutcome::Continue => {},
@@ -970,6 +971,29 @@ impl FilterPipeline {
             }
         }
         Ok(released_or_continue(released))
+    }
+
+    /// Whether any filter declared response-body access.
+    ///
+    /// Without one, [`Self::record_response_body`] does the whole pass
+    /// synchronously, so a caller can skip building the hook future.
+    pub(crate) fn has_response_body_hooks(&self) -> bool {
+        !self.response_body_filter_indices.is_empty()
+    }
+
+    /// The response-body pass of a pipeline with no body hooks.
+    ///
+    /// Equivalent to [`Self::execute_http_response_body_with_response_header`]
+    /// when [`Self::has_response_body_hooks`] is false.
+    pub(crate) fn record_response_body(&self, ctx: &mut HttpFilterContext<'_>, body: Option<&Bytes>) -> FilterAction {
+        self.begin_response_body(ctx, body);
+        released_or_continue(false)
+    }
+
+    /// Bookkeeping every response-body pass does before any hook runs.
+    fn begin_response_body(&self, ctx: &mut HttpFilterContext<'_>, body: Option<&Bytes>) {
+        ensure_body_done_indices(ctx, self.filters.len());
+        accumulate_body_bytes(&mut ctx.response_body_bytes, body);
     }
 
     /// Run response-trailer filters over the upstream trailers.
@@ -1085,6 +1109,38 @@ fn request_phase_tracked(ctx: &HttpFilterContext<'_>, filter_count: usize) -> bo
 /// [`execute_http_response`]: FilterPipeline::execute_http_response
 fn skipped_in_request_phase(ctx: &HttpFilterContext<'_>, tracked: bool, idx: usize) -> bool {
     tracked && ctx.executed_filter_indices.get(idx) == Some(&false)
+}
+
+// -----------------------------------------------------------------------------
+// Response Header Loan
+// -----------------------------------------------------------------------------
+
+/// The context's response header, lent out while body hooks read it shared.
+///
+/// Body hooks take `&mut` context while `response_conditions` read the
+/// header, so the header leaves the context for the call. Holding the
+/// context and the header in separate fields lets both borrows coexist;
+/// `Drop` puts the header back, so a hook that unwinds or a cancelled call
+/// cannot leave the context without it.
+struct ResponseHeaderLoan<'borrow, 'ctx> {
+    /// The context the header was taken from.
+    context: &'borrow mut HttpFilterContext<'ctx>,
+    /// The header, returned to `context` on drop.
+    header: Option<&'ctx mut crate::context::Response>,
+}
+
+impl<'borrow, 'ctx> ResponseHeaderLoan<'borrow, 'ctx> {
+    /// Take the header out of `context` until the loan drops.
+    fn new(context: &'borrow mut HttpFilterContext<'ctx>) -> Self {
+        let header = context.response_header.take();
+        Self { context, header }
+    }
+}
+
+impl Drop for ResponseHeaderLoan<'_, '_> {
+    fn drop(&mut self) {
+        self.context.response_header = self.header.take();
+    }
 }
 
 #[cfg(test)]

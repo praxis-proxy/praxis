@@ -32,6 +32,8 @@ extend-ignore-re = [
     'b"hel\\"lo"',
     'b"fo"',
     'b"ba\\0d"',
+    # SSE conformance vectors: a NUL byte splits "ba" and "d" in an id value.
+    'ba\\x00d',
     'r#"val\\?"ue"#',
     '"abd"',
     # The PII test contains a German sentence.

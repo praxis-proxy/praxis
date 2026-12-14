@@ -221,3 +221,69 @@ pub(super) fn withheld_upload(addr: &str, path: &str, length: usize) -> (u16, St
     let (status, body, _) = final_response(&mut stream).expect("complete rejection response");
     (status, body)
 }
+
+/// Verify local 417 responses without sending any fixed-length or chunked content.
+#[cfg(feature = "pingora")]
+pub(super) fn assert_local_expectations_rejected(expectations: &[&str]) {
+    let (backend, requests) = praxis_test_utils::start_recording_backend(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let config = local_pre_read_config(praxis_test_utils::free_port(), backend.port());
+    let proxy = praxis_test_utils::start_full_proxy(&config);
+    praxis_test_utils::wait_for_tcp(proxy.addr());
+    for expectation in expectations {
+        for framing in ["Content-Length: 2", "Transfer-Encoding: chunked"] {
+            let mut stream = TcpStream::connect(proxy.addr()).expect("connect headers-only request");
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(stream, "POST /local-expectation HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{framing}\r\n{expectation}Connection: close\r\n\r\n").expect("send headers without request content");
+            let response =
+                praxis_test_utils::read_h1_response(&mut std::io::BufReader::new(stream), false, 4096, |_| Ok(()));
+            assert!(
+                response.interim_statuses.is_empty(),
+                "local rejection must not invite an upload: {expectation:?}, {framing}: {response:?}"
+            );
+            assert_eq!(
+                response.status,
+                Some(417),
+                "local rejection must arrive before the withheld content: {expectation:?}, {framing}: {response:?}"
+            );
+            assert_eq!(response.abort, None, "the final rejection must complete: {response:?}");
+        }
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "local rejection must not forward requests to the successful backend"
+    );
+}
+
+/// Configure a body-inspecting proxy whose backend never generates 417 responses.
+#[cfg(feature = "pingora")]
+fn local_pre_read_config(proxy_port: u16, backend_port: u16) -> praxis_core::config::Config {
+    let yaml = format!(
+        r#"
+listeners:
+  - name: expectations
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: json_body_field
+        fields:
+          - field: model
+            header: X-Model
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints: ["127.0.0.1:{backend_port}"]
+insecure_options:
+  allow_private_endpoints: true
+"#
+    );
+    praxis_core::config::Config::from_yaml(&yaml).expect("local expectation rejection config")
+}

@@ -36,6 +36,9 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
+        if requires_managed_websocket_embedder(&path, &root) {
+            continue;
+        }
         // The Hyper adapter rejects this Pingora-only passthrough config.
         #[cfg(feature = "hyper")]
         if path.file_name().is_some_and(|name| name == "websocket.yaml") {
@@ -84,6 +87,12 @@ fn every_example_resolves_its_pipelines() {
         "examples must pass the same pipeline validation as startup:\n{}",
         failures.join("\n")
     );
+}
+
+/// The managed callout example requires the embedded bridge registered by
+/// the functional test `managed_callout_streams_and_cancels`.
+fn requires_managed_websocket_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
+    path == root.join("protocols/managed-websocket-callout.yaml")
 }
 
 #[test]
@@ -455,6 +464,7 @@ fn feature_exception_respects_config_phase() {
 /// Built-in filters that exist only behind a build feature, so an example
 /// using one is skipped when this test binary lacks the feature.
 const GATED_FILTERS: &[(&str, bool)] = &[
+    ("bandwidth_limit", cfg!(feature = "bandwidth")),
     ("basic_auth", cfg!(feature = "basic-auth-filter")),
     ("cloud_events", cfg!(feature = "cloud-events-filter")),
     ("iterative_request_router", cfg!(feature = "iterative-request-router")),

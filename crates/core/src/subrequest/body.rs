@@ -184,8 +184,22 @@ impl<C: Connector> SubResponseBody<C> {
                 Ok(Some(chunk))
             },
             Ok(Ok(None)) => {
-                // No more data. Check clean completion.
-                match self.session.as_mut().expect("session present").completion() {
+                // Drain terminal trailers before completion so HTTP/2 streams
+                // that end with a trailer block finish cleanly. A public
+                // streaming accessor for these trailers is deferred (#1740).
+                // Pace the wait with the same budget as body chunks: after
+                // `clear_read_timeout`, Pingora H2 has no transport timer.
+                match tokio::time::timeout(effective_timeout, session.read_response_trailers()).await {
+                    Ok(Ok(_)) => {},
+                    Ok(Err(err)) => {
+                        self.shutdown_and_done("io_error").await;
+                        return Err(transport_error(err, None));
+                    },
+                    Err(_elapsed) => {
+                        return self.timeout_after_wait().await;
+                    },
+                }
+                match session.completion() {
                     Ok(Completion::Finished) => {
                         self.release_session().await;
                         Ok(None)
@@ -204,25 +218,27 @@ impl<C: Connector> SubResponseBody<C> {
                 self.shutdown_and_done("io_error").await;
                 Err(transport_error(err, None))
             },
-            Err(_elapsed) => {
-                // Distinguish stream deadline, read timeout, and idle timeout.
-                if let Some(deadline) = self.stream_deadline
-                    && tokio::time::Instant::now() >= deadline
-                {
-                    self.shutdown_and_done("deadline_exceeded").await;
-                    return Err(SubRequestError::DeadlineExceeded);
-                }
-                if let Some(rt) = self.read_timeout
-                    && rt < self.idle_timeout
-                {
-                    self.shutdown_and_done("read_timeout").await;
-                    return Err(SubRequestError::Io("upstream read timeout".to_owned()));
-                }
-                let idle_timeout = self.idle_timeout;
-                self.shutdown_and_done("idle_timeout").await;
-                Err(SubRequestError::StreamIdleTimeout { idle_timeout })
-            },
+            Err(_elapsed) => self.timeout_after_wait().await,
         }
+    }
+
+    /// Classify a timed-out body or trailer wait into deadline / read / idle.
+    async fn timeout_after_wait(&mut self) -> Result<Option<Bytes>, SubRequestError> {
+        if let Some(deadline) = self.stream_deadline
+            && tokio::time::Instant::now() >= deadline
+        {
+            self.shutdown_and_done("deadline_exceeded").await;
+            return Err(SubRequestError::DeadlineExceeded);
+        }
+        if let Some(rt) = self.read_timeout
+            && rt < self.idle_timeout
+        {
+            self.shutdown_and_done("read_timeout").await;
+            return Err(SubRequestError::Io("upstream read timeout".to_owned()));
+        }
+        let idle_timeout = self.idle_timeout;
+        self.shutdown_and_done("idle_timeout").await;
+        Err(SubRequestError::StreamIdleTimeout { idle_timeout })
     }
 
     /// Shut down the session and mark the body as done.
