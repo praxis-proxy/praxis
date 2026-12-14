@@ -301,6 +301,46 @@ pub(crate) struct PolicyFilterConfig {
     /// ```
     #[serde(default)]
     pub context_meta: ContextMetaConfig,
+
+    /// Identity source for this instance's CMF / `http:` authorization.
+    ///
+    /// `standard` (default) is today's behavior unchanged: this instance
+    /// authenticates (via its own `plugins:` / `identity:` hooks) and may also
+    /// authorize, exactly as a single combined policy file does today.
+    ///
+    /// `authorize` consumes the verified subject, roles, teams, and mapped
+    /// claims a `standard` policy instance already published earlier in the
+    /// same request — including their original JSON claim types, not the
+    /// flattened string projection in the cross-crate `AuthenticatedIdentity`
+    /// contract — instead of resolving credentials again. Its referenced
+    /// policy document must declare no identity plugins or `identity:` hooks;
+    /// construction rejects one that does. Pipeline validation requires a
+    /// `standard` policy instance unconditionally reachable before this one;
+    /// a request that reaches it without that guarantee at runtime is
+    /// rejected rather than authorized as anonymous. A `tool:` route with no
+    /// applicable CEL rule still passes ("no applicable rule adds no
+    /// restriction"), including when the referenced document declares no
+    /// routes at all.
+    ///
+    /// ```yaml
+    /// filters:
+    ///   - filter: policy
+    ///     mode: authorize
+    ///     config_path: /etc/praxis/tool_authz.yaml
+    /// ```
+    #[serde(default)]
+    pub mode: PolicyMode,
+}
+
+/// [`PolicyFilterConfig::mode`] discriminant.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PolicyMode {
+    /// Authenticate (and optionally authorize) locally, as today.
+    #[default]
+    Standard,
+    /// Authorize only, against a prior `standard` instance's verified identity.
+    Authorize,
 }
 
 // -----------------------------------------------------------------------------

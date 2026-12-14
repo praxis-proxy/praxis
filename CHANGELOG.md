@@ -545,6 +545,16 @@ pipeline that routes and adds one header took about 360 ns, up from about
 - Callers can bind a deferred header credential to the resolved cluster
   staged for a filtered subrequest. The executor delivers it after outbound
   filters finish, including on retries within that cluster.
+- The `policy` filter gains `mode: authorize` (default: `mode: standard`,
+  today's behavior unchanged): an instance in this mode authorizes using the
+  verified subject, roles, teams, and claims a paired `standard` instance
+  earlier in the chain already resolved, instead of authenticating again.
+  Construction rejects a `mode: authorize` document that also declares
+  identity plugins. A `tools/call` whose target a trusted broker stage already
+  resolved (`PreparedMcpTool`) is projected into CEL as `mcp.method` and
+  `mcp.tool.name` / `mcp.tool.server_id`; a passing (or vacuous, no applicable
+  route) decision binds an `AuthorizedMcpTool` a later dispatch stage can
+  check against its own resolved target (#144).
 
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`

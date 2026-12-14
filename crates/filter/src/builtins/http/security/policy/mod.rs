@@ -523,3 +523,8 @@ mod unrouted_entity_tests;
     reason = "tests"
 )]
 mod tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+mod authorize_mode_tests;

@@ -32,7 +32,7 @@ use ppe::{
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
+    config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, PolicyMode, SecretRefreshConfig},
     filter::{DeclaredStages, PolicyFilter},
     register_policy_plugin_factory,
     request_state::state_mut,
@@ -1015,6 +1015,7 @@ pub(super) fn filter_config(path: String) -> PolicyFilterConfig {
         session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     }
 }
 

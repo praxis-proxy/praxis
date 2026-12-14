@@ -27,6 +27,7 @@
 
 #[cfg(feature = "upstream-binding")]
 mod binding;
+pub(super) mod request_policy;
 
 mod control_flow;
 mod route_decision;
