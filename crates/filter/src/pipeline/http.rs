@@ -898,14 +898,12 @@ impl FilterPipeline {
         if !self.body_capabilities.any_response_body_condition {
             return self.execute_http_response_body_with_response_header(ctx, body, end_of_stream, None);
         }
-        // Temporarily move the exclusive header borrow out of the context
-        // so a shared view can be passed alongside `&mut ctx` — no header
-        // map clone per body chunk.
-        let response_header = ctx.response_header.take();
-        let result =
-            self.execute_http_response_body_with_response_header(ctx, body, end_of_stream, response_header.as_deref());
-        ctx.response_header = response_header;
-        result
+        // Lend the exclusive header borrow out of the context so a shared
+        // view can be passed alongside `&mut ctx` — no header map clone per
+        // body chunk. The loan puts it back when dropped, even mid-hook.
+        let loan = ResponseHeaderLoan::new(ctx);
+        let response_header = loan.header.as_deref();
+        self.execute_http_response_body_with_response_header(loan.context, body, end_of_stream, response_header)
     }
 
     /// Run all HTTP response body filters in reverse order, using `response_header`
@@ -1085,6 +1083,38 @@ fn request_phase_tracked(ctx: &HttpFilterContext<'_>, filter_count: usize) -> bo
 /// [`execute_http_response`]: FilterPipeline::execute_http_response
 fn skipped_in_request_phase(ctx: &HttpFilterContext<'_>, tracked: bool, idx: usize) -> bool {
     tracked && ctx.executed_filter_indices.get(idx) == Some(&false)
+}
+
+// -----------------------------------------------------------------------------
+// Response Header Loan
+// -----------------------------------------------------------------------------
+
+/// The context's response header, lent out while body hooks read it shared.
+///
+/// Body hooks take `&mut` context while `response_conditions` read the
+/// header, so the header leaves the context for the call. Holding the
+/// context and the header in separate fields lets both borrows coexist;
+/// `Drop` puts the header back, so a hook that unwinds (or, once body
+/// hooks await, a cancelled call) cannot leave the context without it.
+struct ResponseHeaderLoan<'borrow, 'ctx> {
+    /// The context the header was taken from.
+    context: &'borrow mut HttpFilterContext<'ctx>,
+    /// The header, returned to `context` on drop.
+    header: Option<&'ctx mut crate::context::Response>,
+}
+
+impl<'borrow, 'ctx> ResponseHeaderLoan<'borrow, 'ctx> {
+    /// Take the header out of `context` until the loan drops.
+    fn new(context: &'borrow mut HttpFilterContext<'ctx>) -> Self {
+        let header = context.response_header.take();
+        Self { context, header }
+    }
+}
+
+impl Drop for ResponseHeaderLoan<'_, '_> {
+    fn drop(&mut self) {
+        self.context.response_header = self.header.take();
+    }
 }
 
 #[cfg(test)]

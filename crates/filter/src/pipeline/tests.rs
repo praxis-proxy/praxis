@@ -1232,6 +1232,63 @@ fn response_body_condition_when_match_executes_filter_with_ctx_header() {
     );
 }
 
+#[test]
+fn response_body_returns_the_lent_header_on_return_and_unwind() {
+    let pipeline =
+        make_pipeline_with_response_conditions(vec![(Box::new(PanicAtEndOfStream), vec![when_status(&[200])])]);
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut resp = crate::context::Response {
+        status: StatusCode::OK,
+        headers: HeaderMap::from_iter([(::http::header::HeaderName::from_static("x-kept"), "1".parse().unwrap())]),
+    };
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.response_header = Some(&mut resp);
+
+    let mut body = Some(Bytes::from_static(b"chunk"));
+    let _action = pipeline.execute_http_response_body(&mut ctx, &mut body, false).unwrap();
+    assert!(ctx.response_header.is_some(), "a normal return puts the header back");
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pipeline.execute_http_response_body(&mut ctx, &mut None, true)
+    }));
+
+    assert!(unwound.is_err(), "the matching body hook must run and unwind");
+    let header = ctx
+        .response_header
+        .as_deref()
+        .expect("an unwinding hook leaves the header lent back");
+    assert_eq!(header.status, StatusCode::OK);
+    assert_eq!(header.headers.get("x-kept").unwrap(), "1");
+}
+
+/// Response-body filter that unwinds at end of stream.
+struct PanicAtEndOfStream;
+
+#[async_trait]
+impl HttpFilter for PanicAtEndOfStream {
+    fn name(&self) -> &'static str {
+        "panic_at_end_of_stream"
+    }
+
+    async fn on_request(&self, _ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    fn on_response_body(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        assert!(!end_of_stream, "body hook unwinds at end of stream");
+        Ok(FilterAction::Continue)
+    }
+}
+
 #[tokio::test]
 async fn no_conditions_always_executes() {
     let counter = Arc::new(AtomicUsize::new(0));

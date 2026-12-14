@@ -13,7 +13,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -50,9 +50,24 @@ struct Witness {
     dispatched: Arc<AtomicBool>,
     /// 0 for none, then [`ExchangeFailure::Refused`] (1) or `Aborted` (2).
     failure: AtomicU8,
+    /// Optional callout-wide counter incremented when dialing starts.
+    dial_counter: Option<Arc<AtomicU32>>,
 }
 
 impl RequestProgress {
+    /// Fresh progress that also increments `dial_counter` when dialing starts.
+    ///
+    /// Circuit and admission rejections leave the counter unchanged because
+    /// dialing is marked only after those checks. Cancellation after dial start
+    /// still preserves the increment.
+    #[must_use]
+    pub fn with_dial_counter(dial_counter: Arc<AtomicU32>) -> Self {
+        Self(Arc::new(Witness {
+            dial_counter: Some(dial_counter),
+            ..Witness::default()
+        }))
+    }
+
     /// Whether this attempt reached the backend's request dispatch boundary.
     #[must_use]
     pub fn forwarded(&self) -> bool {
@@ -86,7 +101,11 @@ impl RequestProgress {
 
     /// Record the start of the connection attempt.
     pub(super) fn mark_dial_started(&self) {
-        self.0.stage.store(1, Ordering::Release);
+        if self.0.stage.swap(1, Ordering::AcqRel) == 0
+            && let Some(counter) = &self.0.dial_counter
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Share the witness with the backend that owns the dispatch boundary.

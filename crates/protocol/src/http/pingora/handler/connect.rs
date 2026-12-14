@@ -38,7 +38,6 @@ use tunnel::{TunnelCloseReason, TunnelStats, pump};
 
 use super::{
     HttpHandlerOptions,
-    body_util::BodyFilterOutput,
     inbound_admission::admit_inbound_session,
     request_body_filter::run_request_body,
     request_filter::{
@@ -802,12 +801,13 @@ fn established_head(
 /// follows. A tunnel a peer broke off gets no end of stream, as a response
 /// cut off midway gets none (see [`record_tunnel_failure`]).
 fn finish_tunnel_response(pipeline: &FilterPipeline, ctx: &mut PingoraRequestCtx) {
-    let Some((mut fctx, response_header)) = ctx.response_body_context_for(pipeline) else {
-        return;
+    let result = {
+        let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
+            return;
+        };
+        let response_header = loan.response_header;
+        pipeline.execute_http_response_body_with_response_header(&mut loan.context, &mut None, true, response_header)
     };
-    let result = pipeline.execute_http_response_body_with_response_header(&mut fctx, &mut None, true, response_header);
-    let output = BodyFilterOutput::take_from(&mut fctx);
-    output.write_back(ctx);
     if let Err(error) = result {
         warn!(error = %error, "response body filter error at tunnel close");
     }
@@ -1962,6 +1962,19 @@ allow_destinations:
             "no record before the tunnel ends"
         );
         drop(ctx);
+    }
+
+    #[test]
+    fn tunnel_close_returns_lent_state_when_a_hook_unwinds() {
+        use super::super::loan_tests::{assert_restored, lent_ctx, unwinding_pipeline};
+
+        let pipeline = unwinding_pipeline();
+        let mut ctx = lent_ctx(&pipeline);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finish_tunnel_response(&pipeline, &mut ctx);
+        }));
+        assert!(unwound.is_err(), "the end-of-stream hook unwinds");
+        assert_restored(&ctx, 0);
     }
 
     #[tokio::test]

@@ -297,9 +297,7 @@ async fn read_downstream(
     ctx: &mut PingoraRequestCtx,
     limit: usize,
 ) -> Result<PreparedBody> {
-    if expects_continue(session) {
-        session.write_continue_response().await?;
-    }
+    super::request_utils::continue_before_body_read(session).await?;
     let mut buf = BytesMut::new();
     loop {
         let mut piece = session
@@ -324,15 +322,6 @@ async fn read_downstream(
             return Ok(PreparedBody::Ready(buf.freeze()));
         }
     }
-}
-
-/// The client asked for `100 Continue` before sending the body.
-fn expects_continue(session: &Session) -> bool {
-    session
-        .req_header()
-        .headers
-        .get(http::header::EXPECT)
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
 }
 
 // -----------------------------------------------------------------------------
