@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Chain-binding filters can read a resolved cluster's fixed HTTP authority,
+  normalized base path, and TLS status from `ClusterRef` during pipeline builds.
+
 - Callers can bind a deferred header credential to the resolved cluster
   staged for a filtered subrequest. The executor delivers it after outbound
   filters finish, including on retries within that cluster.
