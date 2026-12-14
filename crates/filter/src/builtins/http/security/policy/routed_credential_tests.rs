@@ -102,6 +102,32 @@ async fn each_chosen_provider_gets_only_its_own_credential() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn evaluating_a_body_leaves_the_callers_credentials_for_earlier_filters() {
+    for (route, body) in [
+        (
+            "routes:\n  - llm: \"*\"\n    assertions: { request: { credential: { allow: [openai_secret] } } }\n",
+            COMPLETION,
+        ),
+        (HTTP_ROUTE, "payload"),
+    ] {
+        let policy = policy(route);
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+
+        evaluate(&policy, &mut ctx, body).await;
+
+        // The pre-read runs before the header phase of every filter, so an
+        // earlier `basic_auth` has not read the caller's credentials yet.
+        assert_eq!(credentials_sent(&ctx).len(), 3, "{route}");
+
+        publish(&mut ctx, openai("openai"));
+        let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        assert_eq!(credentials_sent(&ctx), [bearer()], "{route}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_http_route_binds_in_the_phase_that_evaluates_it() {
     let policy = policy(HTTP_ROUTE);
     let req = caller_request(Method::GET);

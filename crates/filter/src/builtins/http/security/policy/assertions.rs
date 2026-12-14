@@ -17,6 +17,7 @@ use ppe::praxis_policy_core::{
 use super::{
     filter::{AssertedSecretHeaders, PolicyFilter},
     request_headers,
+    routed_credential::{self, CredentialContract},
 };
 use crate::filter::HttpFilterContext;
 
@@ -136,10 +137,16 @@ fn queue_remove(ctx: &mut HttpFilterContext<'_>, lowercase: &str) -> bool {
 /// Governed names are set unconditionally to replace duplicate inbound values.
 /// Pending mutations are purged because later queue stages could otherwise
 /// override the contract.
+///
+/// `binding` is the contract of a request whose provider credential is still
+/// to be bound. Removals of the caller's credentials then wait for the bind:
+/// this can run in the body pre-read, before the header phase of an earlier
+/// filter that authenticates the caller.
 pub(super) fn apply_request_assertions(
     ctx: &mut HttpFilterContext<'_>,
     extensions: Option<&Extensions>,
     governed: &GovernedNames,
+    binding: Option<&CredentialContract>,
 ) -> (usize, usize) {
     let Some(asserted) = extensions.and_then(|ext| ext.http.as_ref()) else {
         return (0, 0);
@@ -155,7 +162,7 @@ pub(super) fn apply_request_assertions(
         .collect();
 
     let (mut set, mut removed) = govern_request(ctx, governed, &rendered);
-    let (diffed_set, diffed_removed) = diff_request(ctx, governed, &inbound, &rendered);
+    let (diffed_set, diffed_removed) = diff_request(ctx, governed, &inbound, &rendered, binding);
     set += diffed_set;
     removed += diffed_removed;
     (set, removed)
@@ -222,6 +229,7 @@ fn diff_request(
     governed: &GovernedNames,
     inbound: &HashMap<String, String>,
     rendered: &HashMap<String, String>,
+    binding: Option<&CredentialContract>,
 ) -> (usize, usize) {
     let mut set = 0;
     let mut removed = 0;
@@ -237,6 +245,10 @@ fn diff_request(
 
     for lowercase in inbound.keys() {
         if governed.governs(lowercase) || rendered.contains_key(lowercase) {
+            continue;
+        }
+        if binding.is_some_and(|contract| contract.strips(lowercase)) {
+            routed_credential::defer_removal(ctx, lowercase);
             continue;
         }
         if queue_remove(ctx, lowercase) {
