@@ -2441,9 +2441,9 @@ dependencies = [
 
 [[package]]
 name = "limitador"
-version = "0.14.1"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371eda62d2fe9465c815c7fae2103343c89a365a28cd03b3a731424300b9c832"
+checksum = "42267a36138aceb2d7741e7377955925da1e079b9784b12f60dcf98e2425d4b0"
 dependencies = [
  "async-trait",
  "cel 0.12.0",
@@ -3378,8 +3378,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c68de5cfa60abd27eec8db9ff244ec61ea9d904e3890c13cc8a41c04023bc27"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -3392,8 +3391,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-cmf"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d3ed1dd3302ce0f1b980366285bf8e3ddb2b030300bfc56f46cab12c662397a"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
@@ -3404,8 +3402,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-core"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "857cd7d9659b84afbce6c33f18f586da75046f543a187b1f884c0efef7dc5b66"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
 dependencies = [
  "async-trait",
  "futures",
@@ -3421,8 +3418,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-runtime"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1668814762e36c0bd038d3d6d3886b260e4cbaa353b01453457bdc1c2092031f"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3439,8 +3435,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-builtins"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c0f7736a1a325f55785e6d253901f316478cc2e5e777ba05541f2426201f4cc"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -3486,8 +3481,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-core"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d3943c991d601f62285047b2794878a22e64387301f8a1ce3d8afd21727ced2"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3517,8 +3511,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-orchestration"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf11b676381aea2141c4dc0884deff5e7d6b906062cca671d8f36525baae42fc"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
 dependencies = [
  "futures",
  "tokio",
@@ -5295,7 +5288,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
