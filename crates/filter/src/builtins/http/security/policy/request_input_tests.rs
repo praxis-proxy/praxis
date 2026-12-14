@@ -662,6 +662,39 @@ fn assertion_removal_still_governs_original_headers_after_a_prior_removal() {
 }
 
 #[test]
+fn assertion_removal_covers_a_header_whose_value_is_not_text() {
+    let (governed, rendered) = removal_assertion_contract(None);
+    let name = http::HeaderName::from_static("x-secret-token");
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers.insert(
+        name.clone(),
+        HeaderValue::from_bytes(b"spoofed\xff").expect("an opaque value"),
+    );
+    for removed_earlier in [false, true] {
+        let mut ctx = make_filter_context(&req);
+        if removed_earlier {
+            ctx.request_header_mutations
+                .push(crate::TrustedHeaderMutation::Remove(name.clone()));
+        }
+        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+        assert_eq!(counts, (0, 1), "removed_earlier={removed_earlier}");
+        assert_eq!(ctx.request_headers_to_remove, vec![name.clone()]);
+    }
+}
+
+#[test]
+fn an_assertion_that_cannot_be_sent_removes_the_inbound_header() {
+    let (governed, rendered) = removal_assertion_contract(Some("line\nbreak"));
+    let name = http::HeaderName::from_static("x-secret-token");
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers.insert(name.clone(), HeaderValue::from_static("spoofed"));
+    let mut ctx = make_filter_context(&req);
+    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+    assert_eq!(counts, (0, 1));
+    assert_eq!(ctx.request_headers_to_remove, vec![name]);
+}
+
+#[test]
 fn assertion_removal_does_not_suppress_a_rendered_replacement() {
     let (governed, rendered) = removal_assertion_contract(Some("asserted"));
     let name = http::HeaderName::from_static("x-secret-token");
