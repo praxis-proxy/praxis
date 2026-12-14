@@ -696,6 +696,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/rate-limit-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-llm-rate-limit.yaml" => &[ExternalFile {
+            path: "/etc/praxis/llm-rate-limit-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-query-credential.yaml" => &[ExternalFile {
             path: "/etc/praxis/query-credential-policy.yaml",
             loader: FileLoader::Policy,
