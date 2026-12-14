@@ -99,6 +99,27 @@ impl ClusterRef {
         &self.inner.name
     }
 
+    /// The exact fixed `http.authority` sent as the upstream `Host`, including
+    /// any explicit port. Returns `None` when the authority is unset or
+    /// derived from the selected endpoint.
+    #[must_use]
+    pub fn authority(&self) -> Option<&str> {
+        self.entry().fixed_authority()
+    }
+
+    /// The normalized `http.base_path` prefix prepended to upstream requests.
+    /// Returns `None` when the path is unset or `/`.
+    #[must_use]
+    pub fn base_path(&self) -> Option<&str> {
+        self.entry().base_path()
+    }
+
+    /// Whether the cluster uses TLS for upstream connections.
+    #[must_use]
+    pub fn uses_tls(&self) -> bool {
+        self.entry().uses_tls()
+    }
+
     /// Whether both handles identify the same resolved cluster.
     pub(crate) fn same_cluster(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
