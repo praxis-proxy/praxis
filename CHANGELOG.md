@@ -21,7 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - `ClusterRef::resolve` is public, so code outside a pipeline build, such as a
   background task, can stage a callout at a top-level cluster. Each call returns
-  an independent handle; chain-binding factories keep using `ChainBindingContext::cluster`.
+  an independent handle; chain-binding factories keep using
+  `ChainBindingContext::cluster`.
 
 - Callers can bind a deferred header credential to the resolved cluster
   staged for a filtered subrequest. The executor delivers it after outbound
