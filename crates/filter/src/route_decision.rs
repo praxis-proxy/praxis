@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! What a router decided for one request, in a form no other filter can forge.
+//! What a router decided for one request, in a form caller input cannot forge.
 //!
 //! A router that picks a provider embeds a [`RouteDecisionPublisher`] and
 //! publishes a [`RouteDecision`] through it. A filter that binds the
@@ -48,10 +48,7 @@ const MAX_LABEL_BYTES: usize = 1024; // 1 KiB
 ///     "intelligent_route",
 ///     "openai",
 ///     "openai-gpt-4o",
-///     CredentialRequirement::Required {
-///         reference,
-///         strategy: CredentialStrategy::Bearer,
-///     },
+///     CredentialRequirement::required(reference, CredentialStrategy::Bearer),
 /// )?;
 ///
 /// assert_eq!(decision.cluster(), "openai");
@@ -146,7 +143,9 @@ pub enum CredentialRequirement {
     /// The upstream takes no credential. Distinct from no decision at all.
     NotRequired,
 
-    /// The upstream needs the credential `reference` names.
+    /// The upstream needs the credential `reference` names. Build it with
+    /// [`CredentialRequirement::required`].
+    #[non_exhaustive]
     Required {
         /// Names the credential, never its value.
         reference: CredentialReference,
@@ -154,6 +153,15 @@ pub enum CredentialRequirement {
         /// How the upstream expects the credential to be written.
         strategy: CredentialStrategy,
     },
+}
+
+impl CredentialRequirement {
+    /// The upstream needs the credential `reference` names, written as
+    /// `strategy`.
+    #[must_use]
+    pub fn required(reference: CredentialReference, strategy: CredentialStrategy) -> Self {
+        Self::Required { reference, strategy }
+    }
 }
 
 /// How an upstream expects its credential to be written.
@@ -277,8 +285,10 @@ impl RouteDecisionPublisher {
     /// # Errors
     ///
     /// Returns [`RouteDecisionError::AlreadyPublished`] when the request already
-    /// has a decision, and [`RouteDecisionError::BindingConflict`] when its
-    /// logical upstream is already bound to another cluster.
+    /// has a decision, and [`RouteDecisionError::BindingConflict`] when this
+    /// publication would bind the logical upstream and another cluster already
+    /// holds it. In a pipeline that reads no binding, an inherited one is
+    /// ignored, as the built-in `router` ignores it.
     #[cfg_attr(
         not(feature = "upstream-binding"),
         expect(clippy::unused_self, reason = "the handle holds state only when it can bind")
@@ -289,21 +299,19 @@ impl RouteDecisionPublisher {
                 router: Arc::clone(&existing.router),
             });
         }
-        let conflict = ctx.bound_cluster().filter(|bound| *bound != decision.cluster());
-        if let Some(bound) = conflict {
-            return Err(RouteDecisionError::BindingConflict {
-                attempted: Arc::clone(&decision.cluster),
-                bound: Arc::from(bound),
-            });
-        }
         #[cfg(feature = "upstream-binding")]
-        if let Some(catalog) = self.catalog.get()
-            && let Err(frozen) = ctx.bind_upstream(Arc::clone(&decision.cluster), catalog)
-        {
-            return Err(RouteDecisionError::BindingConflict {
-                attempted: frozen.attempted,
-                bound: frozen.frozen,
-            });
+        if let Some(catalog) = self.catalog.get() {
+            if let Some(bound) = ctx.bound_cluster().filter(|bound| *bound != decision.cluster()) {
+                return Err(RouteDecisionError::BindingConflict {
+                    attempted: Arc::clone(&decision.cluster),
+                    bound: Arc::from(bound),
+                });
+            }
+            ctx.bind_upstream(Arc::clone(&decision.cluster), catalog)
+                .map_err(|frozen| RouteDecisionError::BindingConflict {
+                    attempted: frozen.attempted,
+                    bound: frozen.frozen,
+                })?;
         }
         ctx.cluster = Some(Arc::clone(&decision.cluster));
         ctx.extensions.insert(PublishedRouteDecision(decision));
@@ -621,20 +629,40 @@ mod tests {
         let mut ctx = make_filter_context(&request);
         ctx.publish_bound_upstream(Arc::from("openai"), None, None).unwrap();
 
-        for publisher in [RouteDecisionPublisher::new(), binding_publisher()] {
-            let error = publisher.publish(&mut ctx, required("anthropic")).unwrap_err();
-            assert_eq!(
-                error,
-                RouteDecisionError::BindingConflict {
-                    attempted: Arc::from("anthropic"),
-                    bound: Arc::from("openai"),
-                },
-                "the error must name both clusters"
-            );
-            assert_eq!(ctx.cluster, None, "the request must stay unrouted");
-            assert_eq!(ctx.route_decision(), None, "no decision must be stored");
-            assert_eq!(ctx.bound_cluster(), Some("openai"), "the binding must not move");
-        }
+        let error = binding_publisher()
+            .publish(&mut ctx, required("anthropic"))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            RouteDecisionError::BindingConflict {
+                attempted: Arc::from("anthropic"),
+                bound: Arc::from("openai"),
+            },
+            "the error must name both clusters"
+        );
+        assert_eq!(ctx.cluster, None, "the request must stay unrouted");
+        assert_eq!(ctx.route_decision(), None, "no decision must be stored");
+        assert_eq!(ctx.bound_cluster(), Some("openai"), "the binding must not move");
+    }
+
+    #[cfg(feature = "upstream-binding")]
+    #[test]
+    fn a_publisher_that_does_not_bind_ignores_an_inherited_binding() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.publish_bound_upstream(Arc::from("primary"), None, None).unwrap();
+        ctx.freeze_bound_upstream();
+
+        RouteDecisionPublisher::new()
+            .publish(&mut ctx, required("fallback"))
+            .unwrap();
+
+        assert_eq!(ctx.cluster.as_deref(), Some("fallback"));
+        assert_eq!(
+            ctx.bound_cluster(),
+            Some("primary"),
+            "the parent's binding must not move"
+        );
     }
 
     #[cfg(feature = "upstream-binding")]
@@ -678,10 +706,7 @@ mod tests {
             "test_router",
             cluster,
             &format!("{cluster}-candidate"),
-            CredentialRequirement::Required {
-                reference,
-                strategy: CredentialStrategy::Bearer,
-            },
+            CredentialRequirement::required(reference, CredentialStrategy::Bearer),
         )
         .unwrap()
     }

@@ -227,7 +227,10 @@ A router from any crate takes part by embedding a `RouteDecisionPublisher`,
 returning it from `HttpFilter::route_decision_publisher`, and calling
 `publish`. One publication sets `ctx.cluster`, stores the record and, when the
 pipeline reads the logical binding, binds the same cluster. If anything
-conflicts, nothing changes and the router gets an error.
+conflicts, nothing changes and the router gets an error. In a pipeline that
+reads no binding, such as an IRR fallback step, the router ignores an inherited
+one and may choose another cluster. A credential binder does not: it refuses a
+decision that differs from the request's binding.
 
 - The record is held outside `filter_metadata`, so no filter can forge it from
   caller input.
@@ -245,6 +248,7 @@ Praxis refuses a pipeline at load when a filter binds the routed credential
 - another filter selects a cluster before the publisher;
 - another filter selects a cluster, the publisher can run again, or an
   `iterative_request_router` starts its own exchange after the binder;
+- some path runs the binder again after it bound the credential;
 - another filter injects an upstream credential, such as
   `credential_injection`, anywhere in the pipeline.
 

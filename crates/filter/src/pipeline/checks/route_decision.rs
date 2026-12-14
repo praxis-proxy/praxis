@@ -11,7 +11,11 @@
 //!   binder, where it would send the credential elsewhere;
 //! - no filter after the binder hands the request to an `iterative_request_router`, whose steps choose their own
 //!   clusters;
+//! - no path runs the binder again, when its credential is already spent;
 //! - no other filter injects an upstream credential.
+//!
+//! They prove order, not that the binder always runs. Conditions and
+//! `failure_mode: open` on it fall under the general security filter checks.
 //!
 //! A pipeline without a binder passes unchecked. An IRR step is checked on its
 //! own, since it inherits no decision. None of these checks honor
@@ -131,6 +135,7 @@ fn check_binder_follows(
 /// Refuse anything after the binder that could send the bound request to
 /// another cluster.
 fn check_after_binder(filters: &[PipelineFilter], publisher: usize, binder: &Found<'_>, errors: &mut Vec<String>) {
+    let reported = errors.len();
     let mut push = |name: &str, problem: &str| {
         errors.push(format!(
             "filter '{name}' {problem} after '{}' bound the upstream credential, which could reach \
@@ -138,14 +143,22 @@ fn check_after_binder(filters: &[PipelineFilter], publisher: usize, binder: &Fou
             binder.name
         ));
     };
-    for pf in after(filters, binder) {
-        if filters.get(publisher).is_some_and(|node| std::ptr::eq(node, pf)) {
+    let later = after(filters, binder);
+    for pf in &later {
+        if filters.get(publisher).is_some_and(|node| std::ptr::eq(node, *pf)) {
             push(pf.filter.name(), "publishes again");
         } else if pf.filter.selects_cluster() {
             push(pf.filter.name(), "selects a cluster");
         } else if pf.filter.name() == "iterative_request_router" {
             push(pf.filter.name(), "starts its own exchange");
         }
+    }
+    if errors.len() == reported && later.iter().any(|pf| std::ptr::eq(*pf, binder.node)) {
+        errors.push(format!(
+            "filter '{}' can run again after it bound the upstream credential, which it does once; \
+             remove the branch that re-enters at or before it",
+            binder.name
+        ));
     }
 }
 
@@ -410,6 +423,15 @@ mod tests {
         assert_refused(
             &[publisher_filter("publisher"), credential_binder("binder"), looper],
             "filter 'publisher' publishes again after 'binder'",
+        );
+    }
+
+    #[test]
+    fn a_loop_back_to_the_binder_is_refused() {
+        let looper = with_conditional_branch(noop_filter("looper"), vec![], RejoinTarget::ReEnter(1));
+        assert_refused(
+            &[publisher_filter("publisher"), credential_binder("binder"), looper],
+            "filter 'binder' can run again",
         );
     }
 

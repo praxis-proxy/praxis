@@ -224,11 +224,11 @@ pub trait HttpFilter: Send + Sync {
     /// configurations that cannot receive a cluster selection and to
     /// reject multiple competing cluster selectors before the same
     /// load balancer. Filters that route to named clusters should
-    /// override this.
+    /// override this. A route decision publisher selects one by default.
     ///
     /// [`HttpFilterContext::cluster`]: crate::HttpFilterContext::cluster
     fn selects_cluster(&self) -> bool {
-        false
+        self.route_decision_publisher().is_some()
     }
 
     /// Whether `on_request` can assign a new [`HttpFilterContext::upstream`]
@@ -256,10 +256,12 @@ pub trait HttpFilter: Send + Sync {
     /// A router that returns one is a decision publisher. A pipeline with a
     /// credential binder ([`binds_route_credential`]) must have exactly one, at
     /// the top level and ahead of the binder. Return the same handle on every
-    /// call.
+    /// call, and override [`selected_clusters`] to list every cluster it may
+    /// choose.
     ///
     /// [`RouteDecision`]: crate::RouteDecision
     /// [`binds_route_credential`]: HttpFilter::binds_route_credential
+    /// [`selected_clusters`]: HttpFilter::selected_clusters
     fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
         None
     }
