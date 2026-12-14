@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "async-trait",
  "cargo_metadata",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy-core"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy-filter"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3658,7 +3658,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy-protocol"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3698,7 +3698,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy-tls"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "arc-swap",
  "notify",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-test-utils"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3748,7 +3748,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-benches"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-conformance"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "bytes",
  "h2",
@@ -3785,7 +3785,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-integration"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3821,7 +3821,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-resilience"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3837,7 +3837,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-rollout"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "chrono",
  "clap",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-schema"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3864,7 +3864,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-security"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "praxis-proxy-core",
  "praxis-proxy-filter",
@@ -6392,7 +6392,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "base64 0.23.1",
  "cargo_metadata",
