@@ -25,13 +25,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   also sets the logical upstream binding in pipelines that read it. Pipelines
   with a filter that binds a routed credential are checked at load: they need
   exactly one publisher ahead of it, and nothing after it may change the
-  cluster.
+  cluster. `HttpFilter` adds `route_decision_publisher`,
+  `binds_route_credential` and `injects_upstream_credential`. No built-in
+  router publishes a decision yet.
 
 - The `policy` filter binds routed provider credentials. After a router
   publishes its decision, the filter removes the caller's credentials and sets
   the chosen provider's key, or refuses the request with a `credential.*` code.
   A policy with a `request.credential` block needs a filter ahead of it that
-  publishes a route decision. See `policy-routed-credential.yaml`.
+  publishes a route decision, and cannot share a pipeline with
+  `credential_injection`. See `policy-routed-credential.yaml`.
 
 - The `policy` filter can run in an `iterative_request_router` step. Steps
   after the first carry no caller headers, so authenticate the caller ahead of

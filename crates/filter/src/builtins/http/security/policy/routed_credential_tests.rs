@@ -25,8 +25,8 @@ use super::{
     register_policy_plugin_factory,
 };
 use crate::{
-    BodyMode, CredentialReference, CredentialRequirement, CredentialStrategy, FilterAction, Rejection, RouteDecision,
-    RouteDecisionPublisher,
+    AuthenticatedIdentity, BodyMode, CredentialReference, CredentialRequirement, CredentialStrategy, FilterAction,
+    Rejection, RouteDecision, RouteDecisionPublisher, TrustedHeaderMutation,
     filter::{HttpFilter as _, HttpFilterContext},
     test_utils::{make_filter_context, make_request, make_response},
 };
@@ -175,6 +175,116 @@ async fn metadata_written_from_a_body_does_not_change_the_credential() {
     assert!(matches!(action, FilterAction::Continue), "{action:?}");
 
     assert_eq!(credentials_sent(&ctx), [bearer()], "only the typed decision counts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_headers_filter_cannot_change_the_bound_credential() {
+    let policy = policy(HTTP_ROUTE);
+    let name = || HeaderName::from_static("authorization");
+    for mutation in [
+        TrustedHeaderMutation::Remove(name()),
+        TrustedHeaderMutation::Set(name(), HeaderValue::from_static("Bearer static")),
+        TrustedHeaderMutation::Add(name(), "Bearer static".to_owned()),
+        TrustedHeaderMutation::Set(HeaderName::from_static("x-api-key"), HeaderValue::from_static("static")),
+    ] {
+        let req = caller_request(Method::GET);
+        let mut ctx = context(&req);
+        ctx.request_header_mutations.push(mutation.clone());
+        publish(&mut ctx, openai("openai"));
+
+        let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        assert_eq!(credentials_sent(&ctx), [bearer()], "{mutation:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_header_or_cookie_a_caller_key_was_read_from_is_removed() {
+    for (source, header, value) in [
+        (
+            "{ kind: header, name: X-Gateway-Key }",
+            "x-gateway-key",
+            "sk-test-alice",
+        ),
+        ("{ kind: cookie, name: key }", "cookie", "key=sk-test-alice"),
+    ] {
+        let dir = secrets_dir();
+        let path = write(&dir, "policy.yaml", &api_key_policy(&dir, source));
+        let filter = PolicyFilter::new(filter_config(path), None).expect("the policy must load");
+        let mut req = make_request(Method::GET, "/v1/models");
+        req.headers
+            .insert(HeaderName::from_static(header), HeaderValue::from_static(value));
+        let mut ctx = context(&req);
+        publish(&mut ctx, openai("openai"));
+
+        let action = filter.on_request(&mut ctx).await.expect("bind must not error");
+
+        assert!(matches!(action, FilterAction::Continue), "{source}: {action:?}");
+        assert_eq!(credentials_sent(&ctx), [bearer()], "{source}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_credential_beside_a_routed_one_is_refused_at_construction() {
+    let dir = secrets_dir();
+    let yaml = api_key_policy(&dir, "{ kind: query_param, name: api_key }");
+    let path = write(&dir, "policy.yaml", &yaml);
+    let error = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("the caller's key would stay in the upstream URL")
+        .to_string();
+    assert!(
+        error.contains("'api-keys'") && error.contains("routed provider credentials"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_without_authentication_keeps_an_earlier_identity() {
+    let policy = policy(HTTP_ROUTE);
+    let req = caller_request(Method::GET);
+    let mut ctx = context(&req);
+    let alice = AuthenticatedIdentity::new("alice".to_owned(), [], [], []).expect("a valid identity");
+    ctx.extensions.insert(alice);
+    publish(&mut ctx, openai("openai"));
+
+    let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert_eq!(
+        ctx.extensions
+            .get::<AuthenticatedIdentity>()
+            .map(AuthenticatedIdentity::subject_id),
+        Some("alice")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_that_echoes_the_credential_loses_it() {
+    let policy = policy(HTTP_ROUTE);
+    let req = caller_request(Method::GET);
+    let mut ctx = context(&req);
+    publish(&mut ctx, openai("openai"));
+    let bound = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+    assert!(matches!(bound, FilterAction::Continue), "{bound:?}");
+    let mut upstream = make_response();
+    upstream
+        .headers
+        .insert("authorization", HeaderValue::from_static("Bearer sk-openai"));
+    upstream.headers.insert("server", HeaderValue::from_static("upstream"));
+    ctx.response_header = Some(&mut upstream);
+
+    let action = policy
+        .filter
+        .on_response(&mut ctx)
+        .await
+        .expect("the response must pass");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert!(ctx.response_headers_modified, "the host must rewrite the headers");
+    assert!(!upstream.headers.contains_key("authorization"));
+    assert!(upstream.headers.contains_key("server"), "only the credential goes");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -513,6 +623,31 @@ fn policy(rest: &str) -> Policy {
     Policy { _dir: dir, filter }
 }
 
+/// An opted-in policy that reads the caller's API key from `source`.
+fn api_key_policy(dir: &TempDir, source: &str) -> String {
+    let keys = write(
+        dir,
+        "keys.yaml",
+        "keys:\n  - hash: \"sha256:4d692786b022a5d5a48381dcaf1e5e346366feb5579a1d699de2991d153b05f9\"\n    user: alice\n",
+    );
+    let table = TABLE.replace("{dir}", &dir.path().display().to_string());
+    let authenticated = table.replace("global:\n", "global:\n  authentication: [api-keys]\n");
+    format!(
+        "{authenticated}plugins:
+  - name: api-keys
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    on_error: fail
+    capabilities: [read_headers, read_query]
+    config:
+      credential: {source}
+      prefix: sk-test-
+      provider: {{ kind: file, path: \"{keys}\", index: sha256 }}
+      record_map: {{ subject: {{ id: user }} }}
+{HTTP_ROUTE}"
+    )
+}
+
 /// A directory holding both providers' keys.
 fn secrets_dir() -> TempDir {
     let dir = TempDir::new().expect("temporary directory");
@@ -612,7 +747,7 @@ fn undeclared() -> RouteDecision {
 /// A decision for `cluster` that needs the Secret `(name, key)`.
 fn keyed(cluster: &str, (name, key): (&str, &str), strategy: CredentialStrategy) -> RouteDecision {
     let reference = CredentialReference::kubernetes_secret(name, "grid", key).expect("a valid reference");
-    let credential = CredentialRequirement::Required { reference, strategy };
+    let credential = CredentialRequirement::required(reference, strategy);
     RouteDecision::new("test_router", cluster, "candidate", credential).expect("a valid decision")
 }
 
@@ -636,13 +771,24 @@ fn credentials_sent(ctx: &HttpFilterContext<'_>) -> Vec<(String, String)> {
     for (name, value) in &ctx.request_headers_to_set {
         headers.insert(name.clone(), value.clone());
     }
-    ["authorization", "x-api-key", "x-goog-api-key"]
-        .into_iter()
-        .filter_map(|name| {
-            let value = headers.get(name)?.to_str().expect("visible ASCII");
-            Some((name.to_owned(), value.to_owned()))
-        })
-        .collect()
+    // The header-phase log is applied after the grouped queues, then the adds.
+    for mutation in &ctx.request_header_mutations {
+        mutation.apply_to(&mut headers);
+    }
+    for (name, value) in &ctx.extra_request_headers {
+        TrustedHeaderMutation::Add(name.parse().expect("a header name"), value.clone()).apply_to(&mut headers);
+    }
+    [
+        "authorization",
+        "cookie",
+        "x-api-key",
+        "x-gateway-key",
+        "x-goog-api-key",
+    ]
+    .into_iter()
+    .flat_map(|name| headers.get_all(name).iter().map(move |value| (name, value)))
+    .map(|(name, value)| (name.to_owned(), value.to_str().expect("visible ASCII").to_owned()))
+    .collect()
 }
 
 /// Assert no provider credential was queued.

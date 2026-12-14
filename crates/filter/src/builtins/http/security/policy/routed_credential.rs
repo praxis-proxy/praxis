@@ -14,11 +14,19 @@ use http::{HeaderName, HeaderValue};
 use ppe::{
     CredentialAudit, CredentialBinding, CredentialPlan, CredentialReference as PolicyReference, CredentialSelector,
     CredentialStrategy as PolicyStrategy,
-    praxis_policy_core::{assertions::Direction, config::PolicyConfig, error::PluginViolation},
+    praxis_policy_core::{
+        assertions::Direction,
+        config::PolicyConfig,
+        credential_plan::{
+            CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_REFERENCE_UNDECLARED_CODE, CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+        },
+        error::PluginViolation,
+    },
 };
 
 use super::{
     assertions::assertion_levels,
+    construction::credential_source_headers,
     error::{http_authz_rejection, json_rpc_error_rejection, llm_deny_rejection},
     request_headers,
 };
@@ -34,17 +42,8 @@ use crate::{
 /// The router, the request and the logical binding disagree on the cluster.
 const CLUSTER_MISMATCH_CODE: &str = "credential.cluster_mismatch";
 
-/// The engine's code for a bind that could not run.
-const BIND_UNAVAILABLE_CODE: &str = "credential.bind_unavailable";
-
-/// The engine's code for a reference no mapping row declares.
-const REFERENCE_UNDECLARED_CODE: &str = "credential.reference_undeclared";
-
 /// The router needs a credential on a route that did not opt in.
 const ROUTE_NOT_ENABLED_CODE: &str = "credential.route_not_enabled";
-
-/// The engine's code for a value that cannot be sent as a header.
-const SECRET_UNAVAILABLE_CODE: &str = "credential.secret_unavailable";
 
 /// Fixed client text: a credential denial never says which credential.
 const REFUSED_REASON: &str = "the provider credential could not be used";
@@ -63,6 +62,9 @@ pub(super) struct CredentialContract {
 
     /// Whether any level opts in with `allow:`.
     opted_in: bool,
+
+    /// Headers the policy's own plugins read a caller credential from.
+    source_headers: BTreeSet<String>,
 }
 
 impl CredentialContract {
@@ -83,6 +85,7 @@ impl CredentialContract {
             let found: &mut Self = contract.get_or_insert_with(|| Self {
                 caller_headers: BTreeSet::new(),
                 opted_in: false,
+                source_headers: credential_source_headers(config),
             });
             found.caller_headers.extend(block.caller_headers());
             found.opted_in |= block.allow.is_some();
@@ -98,6 +101,12 @@ impl CredentialContract {
     /// Remove every caller credential the policy knows of.
     pub(super) fn strip(&self, ctx: &mut HttpFilterContext<'_>) {
         remove_all(ctx, &self.caller_headers);
+        self.strip_sources(ctx);
+    }
+
+    /// Remove the headers this policy read a caller credential from.
+    pub(super) fn strip_sources(&self, ctx: &mut HttpFilterContext<'_>) {
+        remove_all(ctx, &self.source_headers);
     }
 }
 
@@ -121,6 +130,9 @@ fn refuse_reserved(header: &str) -> Result<(), FilterError> {
 /// Where one request's credential is between evaluation and routing.
 #[derive(Default)]
 pub(super) struct CredentialState {
+    /// The header the bound credential was set in.
+    pub(super) header: Option<HeaderName>,
+
     /// The plan the allow returned, until it is bound.
     pub(super) plan: Option<CredentialPlan>,
 
@@ -179,6 +191,7 @@ pub(super) fn check_cluster(ctx: &HttpFilterContext<'_>) -> Result<(), Refusal> 
     }
     tracing::warn!(
         target: "policy.filter",
+        outcome = CLUSTER_MISMATCH_CODE,
         decided,
         selected = ctx.cluster.as_deref(),
         bound,
@@ -187,14 +200,17 @@ pub(super) fn check_cluster(ctx: &HttpFilterContext<'_>) -> Result<(), Refusal> 
     Err(refused(CLUSTER_MISMATCH_CODE))
 }
 
-/// The denial for a request whose plugin contexts an earlier dispatch lost.
-pub(super) fn bind_unavailable() -> Refusal {
-    refused(BIND_UNAVAILABLE_CODE)
+/// The denial for a bind this filter could not prepare.
+pub(super) fn bind_unavailable(cause: &str) -> Refusal {
+    log_refusal(CREDENTIAL_BIND_UNAVAILABLE_CODE, cause)
 }
 
 /// The denial for a router that needs a credential where no route allows one.
 pub(super) fn route_not_enabled() -> Refusal {
-    refused(ROUTE_NOT_ENABLED_CODE)
+    log_refusal(
+        ROUTE_NOT_ENABLED_CODE,
+        "the router requires a credential on a route that does not opt in",
+    )
 }
 
 /// Put the router's choice in the engine's terms.
@@ -217,8 +233,12 @@ pub(super) fn selector(decision: Option<&RouteDecision>) -> Result<CredentialSel
 fn policy_reference(reference: &CredentialReference) -> Result<PolicyReference, Refusal> {
     match reference {
         CredentialReference::KubernetesSecret(secret) => {
-            PolicyReference::kubernetes_secret(secret.name(), secret.namespace(), secret.key())
-                .map_err(|_error| refused(REFERENCE_UNDECLARED_CODE))
+            PolicyReference::kubernetes_secret(secret.name(), secret.namespace(), secret.key()).map_err(|_error| {
+                log_refusal(
+                    CREDENTIAL_REFERENCE_UNDECLARED_CODE,
+                    "the engine cannot express the reference",
+                )
+            })
         },
     }
 }
@@ -231,6 +251,12 @@ fn policy_strategy(strategy: CredentialStrategy) -> PolicyStrategy {
     }
 }
 
+/// Log a refusal the engine never saw, under the field its audit records use.
+fn log_refusal(code: &'static str, cause: &str) -> Refusal {
+    tracing::warn!(target: "policy.filter", outcome = code, cause, "refusing the provider credential");
+    refused(code)
+}
+
 /// A 503 denial that names no credential.
 fn refused(code: &str) -> Refusal {
     let details = [("http.status".to_owned(), serde_json::json!(503))].into();
@@ -241,18 +267,38 @@ fn refused(code: &str) -> Refusal {
 // Outcome
 // -----------------------------------------------------------------------------
 
-/// Remove the caller's credentials, then set the provider's.
-pub(super) fn apply(ctx: &mut HttpFilterContext<'_>, binding: &CredentialBinding) -> Result<(), Refusal> {
+/// Remove the caller's credentials, then set the provider's, returning the
+/// header it was set in.
+pub(super) fn apply(
+    ctx: &mut HttpFilterContext<'_>,
+    binding: &CredentialBinding,
+) -> Result<Option<HeaderName>, Refusal> {
     remove_all(ctx, binding.removals());
     let Some((name, value)) = binding.header() else {
-        return Ok(());
+        return Ok(None);
     };
     let (Ok(name), Ok(mut value)) = (HeaderName::try_from(name), HeaderValue::try_from(value)) else {
-        return Err(refused(SECRET_UNAVAILABLE_CODE));
+        return Err(log_refusal(
+            CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+            "the value is not a legal header",
+        ));
     };
     value.set_sensitive(true);
-    request_headers::set(ctx, name, value);
-    Ok(())
+    request_headers::set(ctx, name.clone(), value);
+    Ok(Some(name))
+}
+
+/// Remove the bound header from a response that echoes it, so the provider's
+/// key never reaches the client.
+pub(super) fn strip_echo(ctx: &mut HttpFilterContext<'_>, name: &HeaderName) {
+    let removed = ctx
+        .response_header
+        .as_mut()
+        .is_some_and(|response| response.headers.remove(name).is_some());
+    if removed {
+        ctx.response_headers_modified = true;
+        tracing::debug!(target: "policy.filter", header = %name, "removed an echoed provider credential");
+    }
 }
 
 /// Remove each representable header in `names`.

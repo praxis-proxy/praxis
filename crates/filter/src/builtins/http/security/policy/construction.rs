@@ -7,6 +7,8 @@
 //! `base_dir`, crypto backend failures, and a build that cannot honor a FIPS
 //! requirement.
 
+use std::collections::BTreeSet;
+
 use ppe::praxis_policy_core::{
     CRYPTO_FAILED_CODE,
     config::{PolicyConfig, PolicyGroup, route_bundle_names},
@@ -17,6 +19,7 @@ use ppe::praxis_policy_core::{
 };
 use praxis_core::connectivity::CidrRange;
 
+use super::routed_credential::CredentialContract;
 use crate::FilterError;
 
 // -----------------------------------------------------------------------------
@@ -332,15 +335,15 @@ fn has_external_base_url(issuer: &serde_json::Value) -> bool {
 }
 
 // -----------------------------------------------------------------------------
-// Query credentials and delegation
+// Query credentials
 // -----------------------------------------------------------------------------
 
 /// Refuse a policy that reads a credential from the query string and also
-/// delegates.
+/// delegates or binds a routed provider credential.
 ///
-/// A delegated token replaces the inbound credential upstream, but the filter
-/// does not rewrite the URL, so the caller's query credential would be
-/// forwarded beside it. Checks each plugin's `config:` and every
+/// Either replaces the inbound credential upstream, but the filter does not
+/// rewrite the URL, so the caller's query credential would be forwarded beside
+/// it. Checks each plugin's `config:` and every
 /// `authentication:` step override.
 ///
 /// # Errors
@@ -348,27 +351,23 @@ fn has_external_base_url(issuer: &serde_json::Value) -> bool {
 /// Returns a [`FilterError`] naming the query-credential plugin.
 ///
 /// [`FilterError`]: FilterError
-pub(super) fn refuse_query_credentials_with_delegation(policy: &PolicyConfig) -> Result<(), FilterError> {
+pub(super) fn refuse_forwarded_query_credentials(policy: &PolicyConfig) -> Result<(), FilterError> {
     let delegates = policy.plugins.iter().any(|plugin| {
         plugin.kind.starts_with(DELEGATOR_KIND_PREFIX) || plugin.hooks.iter().any(|hook| hook == HOOK_TOKEN_DELEGATE)
     });
-    if !delegates {
+    let replacement = if delegates {
+        "delegates; a delegated token"
+    } else if CredentialContract::from_config(policy)?.is_some_and(|contract| contract.opted_in()) {
+        "binds routed provider credentials; one"
+    } else {
         return Ok(());
-    }
-    let overrides = authentication_blocks(policy)
-        .flat_map(|block| block.steps.iter())
-        .map(|step| (step.name.as_str(), step.config_override.as_ref()));
-    let reader = policy
-        .plugins
-        .iter()
-        .map(|plugin| (plugin.name.as_str(), plugin.config.as_ref()))
-        .chain(overrides)
-        .find(|(_, config)| reads_query_credential(*config));
+    };
+    let reader = authentication_configs(policy).find(|(_, config)| reads_query_credential(config));
     match reader {
         Some((plugin, _)) => Err(format!(
             "policy: plugin '{plugin}' reads its credential from a query parameter and the policy \
-             delegates; a delegated token cannot be forwarded while the caller's query credential \
-             stays in the upstream URL. Use a header or cookie credential, or drop the delegation"
+             {replacement} cannot be forwarded while the caller's query credential stays in the \
+             upstream URL. Use a header or cookie credential"
         )
         .into()),
         None => Ok(()),
@@ -440,10 +439,45 @@ pub(super) fn require_file_secret_base_dir(policy: &PolicyConfig, host_file: boo
     .into())
 }
 
+/// Every plugin config and `authentication:` step override, with the plugin's
+/// name.
+fn authentication_configs(policy: &PolicyConfig) -> impl Iterator<Item = (&str, &serde_json::Value)> {
+    let overrides = authentication_blocks(policy)
+        .flat_map(|block| block.steps.iter())
+        .map(|step| (step.name.as_str(), step.config_override.as_ref()));
+    policy
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.name.as_str(), plugin.config.as_ref()))
+        .chain(overrides)
+        .filter_map(|(name, config)| Some((name, config?)))
+}
+
+/// The request headers, lowercase, that the policy's plugins read a caller's
+/// credential from.
+///
+/// Read from the configuration because some resolvers, such as the API key
+/// one, never record the credential they accepted.
+pub(super) fn credential_source_headers(policy: &PolicyConfig) -> BTreeSet<String> {
+    authentication_configs(policy)
+        .filter_map(|(_, config)| {
+            let Some(credential) = config.get("credential") else {
+                return config.get("header")?.as_str();
+            };
+            match credential.get("kind")?.as_str()? {
+                "cookie" => Some(http::header::COOKIE.as_str()),
+                "header" => credential.get("name")?.as_str(),
+                _ => None,
+            }
+        })
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 /// Whether a plugin config names a `query_param` credential.
-fn reads_query_credential(config: Option<&serde_json::Value>) -> bool {
+fn reads_query_credential(config: &serde_json::Value) -> bool {
     config
-        .and_then(|config| config.get("credential"))
+        .get("credential")
         .and_then(|credential| credential.get("kind"))
         .and_then(serde_json::Value::as_str)
         == Some(QUERY_CREDENTIAL_KIND)

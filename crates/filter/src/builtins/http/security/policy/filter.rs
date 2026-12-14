@@ -47,7 +47,7 @@ use super::{
     config::{BodyAccessMode, PolicyFilterConfig},
     construction::{
         FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
-        refuse_llm_input_limiters, refuse_query_credentials_with_delegation, require_dpop_external_base_url,
+        refuse_forwarded_query_credentials, refuse_llm_input_limiters, require_dpop_external_base_url,
         require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
@@ -602,10 +602,17 @@ pub(super) enum ResponseCustomState {
 /// the decision allows. A route that does not opt in is unaffected until the
 /// router requires a credential for it: the request is then refused with
 /// `credential.route_not_enabled`. A decision that no longer matches the
-/// request's cluster is refused with `credential.cluster_mismatch`. Entity
-/// routes that opt in buffer the request body, so they are decided before the
-/// credential is bound. Each bind logs the reference, the secret's name and
-/// the outcome under the `policy.filter` target, never the value.
+/// request's cluster is refused with `credential.cluster_mismatch`. When any
+/// level opts in and the policy has entity routes, the filter buffers every
+/// request body, so requests are decided before the credential is bound. Each bind or refusal logs the reference, the
+/// secret's name and the outcome under the `policy.filter` target, never the value. A response
+/// header that echoes the credential is removed.
+///
+/// The caller's credentials are `authorization`, `x-api-key`, every header a
+/// mapping presents on, and the header or cookie each credential this policy
+/// read arrived in. List any other in `strip:`, such as one an earlier filter
+/// checked. A policy that reads a credential from the query string cannot opt
+/// in, because the URL is forwarded unchanged.
 ///
 /// In an `iterative_request_router` step, `policy` runs again each time the
 /// step does. Steps after the first start without the caller's headers, so
@@ -770,6 +777,8 @@ pub(super) enum ResponseCustomState {
               enumerate, so a state machine would not model them"
 )]
 pub struct PolicyFilter {
+    /// Whether the policy resolves identity at all.
+    authenticates: bool,
     /// Filter-level configuration parsed from the YAML block. Held so
     /// `request_body_access` / `request_body_mode` / their response
     /// counterparts can branch on `body_access` per request.
@@ -1004,7 +1013,7 @@ impl PolicyFilter {
         let parsed = ppe::praxis_policy_core::config::parse_config(&yaml);
         if let Ok(document) = &parsed {
             require_dpop_external_base_url(document)?;
-            refuse_query_credentials_with_delegation(document)?;
+            refuse_forwarded_query_credentials(document)?;
             refuse_llm_input_limiters(document)?;
             let host_file = host.secret_providers.iter().any(|(kind, _)| kind == FILE_SECRET_KIND);
             require_file_secret_base_dir(document, host_file)?;
@@ -1151,6 +1160,7 @@ impl PolicyFilter {
         let limit_post = mgr.has_hooks_for(HOOK_RATELIMIT_POST_IDENTITY);
 
         Ok(Self {
+            authenticates: mgr.has_hooks_for(HOOK_IDENTITY_RESOLVE),
             cfg,
             mgr,
             response_context_mgr,
@@ -1916,7 +1926,13 @@ impl PolicyFilter {
     /// may authenticate a client or workload without resolving a user subject. In that case no `AuthenticatedIdentity`
     /// is published; a consumer that requires a user principal must fail closed when the
     /// extension is absent.
-    fn publish_authenticated_identity(ctx: &mut HttpFilterContext<'_>, identity: &IdentityPayload) {
+    ///
+    /// A policy that resolves no identity leaves the one an earlier policy
+    /// published, such as the parent of an `iterative_request_router` step.
+    fn publish_authenticated_identity(&self, ctx: &mut HttpFilterContext<'_>, identity: &IdentityPayload) {
+        if !self.authenticates {
+            return;
+        }
         Self::publish_identity_projection(ctx, Self::authenticated_identity(identity));
     }
 
@@ -2123,7 +2139,7 @@ impl PolicyFilter {
         if let Some(rejection) = self.post_identity_limit_http(ctx, &view, &identity).await? {
             return Ok(FilterAction::Reject(rejection));
         }
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
         Self::store_identity(ctx, identity);
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
@@ -2166,7 +2182,7 @@ impl PolicyFilter {
             if let Some(rejection) = self.post_identity_limit_http(ctx, view, &identity).await? {
                 return Ok(FilterAction::Reject(rejection));
             }
-            Self::publish_authenticated_identity(ctx, &identity);
+            self.publish_authenticated_identity(ctx, &identity);
             Self::store_identity(ctx, identity);
         }
         tracing::trace!(target: "policy.filter", "identity allow (gate)");
@@ -2219,7 +2235,7 @@ impl PolicyFilter {
             Ok(id) => id,
             Err(rej) => return Ok(FilterAction::Reject(rej)),
         };
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
 
         // Read what the handler needs before the document moves into the extensions.
         let payload = MessagePayload {
@@ -2715,7 +2731,7 @@ impl PolicyFilter {
         identity: IdentityPayload,
     ) -> Result<FilterAction, FilterError> {
         Self::expect_reply(ctx, ReplyFormat::Http);
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
         let extensions = Self::extensions_from_identity(view, &identity, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
             return Ok(FilterAction::Reject(denied.http()));
@@ -2850,13 +2866,12 @@ impl PolicyFilter {
         let plan = state.credential.plan.take();
         let reply = std::mem::take(&mut state.credential.reply);
         let bound = match plan {
-            Some(plan) => Box::pin(self.bind_plan(ctx, plan)).await,
+            Some(plan) => {
+                contract.strip_sources(ctx);
+                Box::pin(self.bind_plan(ctx, plan)).await
+            },
             None if routed_credential::requires_credential(ctx.route_decision()) => {
                 contract.strip(ctx);
-                tracing::warn!(
-                    target: "policy.filter",
-                    "the router requires a credential on a route that does not opt in; rejecting"
-                );
                 Err(routed_credential::route_not_enabled())
             },
             None => Ok(()),
@@ -2868,17 +2883,41 @@ impl PolicyFilter {
     async fn bind_plan(&self, ctx: &mut HttpFilterContext<'_>, plan: CredentialPlan) -> Result<(), Refusal> {
         routed_credential::check_cluster(ctx)?;
         let selector = routed_credential::selector(ctx.route_decision())?;
-        let table = state_mut(ctx).take_table().map_err(|error| {
-            tracing::error!(target: "policy.filter", %error, "cannot bind the provider credential");
-            routed_credential::bind_unavailable()
-        })?;
+        Self::strip_caller_tokens(ctx)?;
+        let table = state_mut(ctx)
+            .take_table()
+            .map_err(|error| routed_credential::bind_unavailable(&error.to_string()))?;
         let result = Box::pin(self.mgr.bind_credential(plan, selector, table)).await;
         state_mut(ctx).restore_table(result.context_table);
         routed_credential::log_audit(ctx.route_decision(), &result.audit);
         match result.outcome {
-            Ok(binding) => routed_credential::apply(ctx, &binding),
+            Ok(binding) => {
+                let header = routed_credential::apply(ctx, &binding)?;
+                state_mut(ctx).credential.header = header;
+                Ok(())
+            },
             Err(violation) => Err(Box::new(violation)),
         }
+    }
+
+    /// Remove the header or cookie each recorded caller token arrived in,
+    /// refusing a request whose credential cannot be removed.
+    fn strip_caller_tokens(ctx: &mut HttpFilterContext<'_>) -> Result<(), Refusal> {
+        let names: Option<Vec<http::header::HeaderName>> = Self::admitted_identity(ctx)
+            .and_then(|identity| identity.raw_credentials.as_ref())
+            .into_iter()
+            .flat_map(|raw| raw.inbound_tokens.values())
+            .map(|inbound| inbound_source_header(&inbound.source)?.parse().ok())
+            .collect();
+        let Some(names) = names else {
+            return Err(routed_credential::bind_unavailable(
+                "a caller credential cannot be removed from the upstream request",
+            ));
+        };
+        for name in names {
+            request_headers::remove(ctx, name);
+        }
+        Ok(())
     }
 
     /// The extensions a response-phase invocation carries: the identity admitted
@@ -3631,7 +3670,7 @@ impl HttpFilter for PolicyFilter {
             Ok(id) => id,
             Err(rej) => return Ok(FilterAction::Reject(rej)),
         };
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
         // The engine grants entity route handlers `read_headers` and
         // `read_query`, so one policy can combine `args.*` with `http.*`.
         let extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
@@ -3750,6 +3789,9 @@ impl HttpFilter for PolicyFilter {
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         if ctx.response_header.is_none() {
             return Ok(FilterAction::Continue);
+        }
+        if let Some(header) = state(ctx).and_then(|state| state.credential.header.clone()) {
+            routed_credential::strip_echo(ctx, &header);
         }
         if let Some(action) = self.dispatch_http_response_hook(ctx).await? {
             return Ok(action);

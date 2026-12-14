@@ -168,10 +168,10 @@ impl HttpFilter for Publisher {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let credential = CredentialRequirement::Required {
-            reference: CredentialReference::kubernetes_secret("chosen-key", "grid", "token")?,
-            strategy: CredentialStrategy::ApiKey,
-        };
+        let credential = CredentialRequirement::required(
+            CredentialReference::kubernetes_secret("chosen-key", "grid", "token")?,
+            CredentialStrategy::ApiKey,
+        );
         let decision = RouteDecision::new("test_publisher", "chosen", "chosen-1", credential)?;
         self.publisher.publish(ctx, decision)?;
         ctx.hedge_policy.clone_from(&self.hedge);

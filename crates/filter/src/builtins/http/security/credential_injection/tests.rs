@@ -215,6 +215,17 @@ clusters:
 }
 
 #[test]
+fn reports_that_it_injects_a_credential() {
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str("clusters: [{ name: openai, header: Authorization, value: sk-test }]").unwrap();
+    let filter = CredentialInjectionFilter::from_config(&yaml).unwrap();
+    assert!(
+        filter.injects_upstream_credential(),
+        "pipeline validation must keep it apart from a routed credential"
+    );
+}
+
+#[test]
 fn rejects_empty_clusters() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("clusters: []").unwrap();
     let err = CredentialInjectionFilter::from_config(&yaml)

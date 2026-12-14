@@ -94,6 +94,22 @@ fn a_load_balancer_on_the_frozen_binding_sends_the_decided_key() {
 }
 
 #[test]
+fn an_earlier_headers_filter_does_not_replace_the_key() {
+    let gateway = Gateway::start_with("- filter: policy", |_openai| {
+        "- filter: headers\n        request_set: [{ name: X-Api-Key, value: static }]\n\n      - filter: policy"
+            .to_owned()
+    });
+
+    let raw = gateway.complete("claude-sonnet", &[]);
+
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    assert_eq!(
+        gateway.credentials_at("anthropic"),
+        [[header("x-api-key", "sk-anthropic")]]
+    );
+}
+
+#[test]
 fn a_caller_narrowed_to_one_key_is_refused_the_other() {
     let gateway = Gateway::start();
 
@@ -501,13 +517,13 @@ impl HttpFilter for ProviderRouter {
             .ok_or("no candidate serves this model")?;
         let credential = match &candidate.credential {
             None => CredentialRequirement::NotRequired,
-            Some(needed) => CredentialRequirement::Required {
-                reference: CredentialReference::kubernetes_secret(&needed.name, &needed.namespace, &needed.key)?,
-                strategy: match needed.strategy {
+            Some(needed) => CredentialRequirement::required(
+                CredentialReference::kubernetes_secret(&needed.name, &needed.namespace, &needed.key)?,
+                match needed.strategy {
                     Strategy::ApiKey => CredentialStrategy::ApiKey,
                     Strategy::Bearer => CredentialStrategy::Bearer,
                 },
-            },
+            ),
         };
         let decision = RouteDecision::new("provider_router", &candidate.cluster, &candidate.model, credential)?;
         self.publisher.publish(ctx, decision)?;
