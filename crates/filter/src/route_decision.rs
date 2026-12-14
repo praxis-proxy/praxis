@@ -23,9 +23,11 @@ use crate::{context::HttpFilterContext, extensions::RequestExtensions};
 // Constants
 // -----------------------------------------------------------------------------
 
-/// Longest accepted reference field, the limit Kubernetes puts on Secret names
-/// and keys.
-const MAX_REFERENCE_FIELD_BYTES: usize = 253;
+/// Longest Secret name and Secret key Kubernetes accepts.
+const MAX_SECRET_FIELD_BYTES: usize = 253;
+
+/// Longest namespace name Kubernetes accepts.
+const MAX_NAMESPACE_BYTES: usize = 63;
 
 /// Longest accepted cluster, candidate, router or overlay revision name.
 const MAX_LABEL_BYTES: usize = 1024; // 1 KiB
@@ -182,14 +184,14 @@ impl CredentialReference {
     ///
     /// # Errors
     ///
-    /// Returns [`RouteDecisionError::InvalidField`] when a field is empty,
-    /// longer than 253 bytes, or holds anything but ASCII letters, digits,
-    /// `-`, `_` and `.`.
+    /// Returns [`RouteDecisionError::InvalidField`] when Kubernetes would refuse
+    /// a field: `name` must be a DNS-1123 subdomain, `namespace` a DNS-1123
+    /// label, and `key` a Secret data key.
     pub fn kubernetes_secret(name: &str, namespace: &str, key: &str) -> Result<Self, RouteDecisionError> {
         Ok(Self::KubernetesSecret(KubernetesSecretReference {
-            name: reference_field("name", name)?,
-            key: reference_field("key", key)?,
-            namespace: reference_field("namespace", namespace)?,
+            name: reference_field("name", name, is_dns_subdomain)?,
+            key: reference_field("key", key, is_secret_key)?,
+            namespace: reference_field("namespace", namespace, is_namespace)?,
         }))
     }
 }
@@ -413,16 +415,46 @@ fn label(field: &'static str, value: &str) -> Result<Arc<str>, RouteDecisionErro
         .ok_or(RouteDecisionError::InvalidField { field })
 }
 
-/// Accept one field of a Kubernetes Secret reference.
-fn reference_field(field: &'static str, value: &str) -> Result<Arc<str>, RouteDecisionError> {
-    let valid = !value.is_empty()
-        && value.len() <= MAX_REFERENCE_FIELD_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    valid
+/// Accept one field of a Kubernetes Secret reference that `is_valid` passes.
+fn reference_field(
+    field: &'static str,
+    value: &str,
+    is_valid: fn(&str) -> bool,
+) -> Result<Arc<str>, RouteDecisionError> {
+    is_valid(value)
         .then(|| Arc::from(value))
         .ok_or(RouteDecisionError::InvalidField { field })
+}
+
+/// Whether `name` is a DNS-1123 subdomain.
+fn is_dns_subdomain(name: &str) -> bool {
+    name.len() <= MAX_SECRET_FIELD_BYTES && name.split('.').all(is_dns_label)
+}
+
+/// Whether `name` is a namespace name.
+fn is_namespace(name: &str) -> bool {
+    name.len() <= MAX_NAMESPACE_BYTES && is_dns_label(name)
+}
+
+/// Whether `label` has DNS-1123 label form, whatever its length.
+fn is_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Whether `key` is a Secret data key.
+fn is_secret_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_SECRET_FIELD_BYTES
+        && key != "."
+        && !key.starts_with("..")
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 // -----------------------------------------------------------------------------
@@ -515,11 +547,20 @@ mod tests {
     #[test]
     fn malformed_fields_are_refused_without_echoing_them() {
         let oversized = "a".repeat(254);
+        let long_namespace = "a".repeat(64);
         for (name, namespace, key, field) in [
             ("", "grid", "token", "name"),
             (oversized.as_str(), "grid", "token", "name"),
+            ("OpenAI_Provider", "grid", "token", "name"),
+            ("openai-", "grid", "token", "name"),
+            ("openai..eu", "grid", "token", "name"),
             ("openai", "grid/other", "token", "namespace"),
+            ("openai", "grid.other", "token", "namespace"),
+            ("openai", long_namespace.as_str(), "token", "namespace"),
             ("openai", "grid", "sk live", "key"),
+            ("openai", "grid", "", "key"),
+            ("openai", "grid", ".", "key"),
+            ("openai", "grid", "..token", "key"),
         ] {
             let error = CredentialReference::kubernetes_secret(name, namespace, key).unwrap_err();
             assert_eq!(
@@ -533,6 +574,19 @@ mod tests {
             Err(RouteDecisionError::InvalidField { field: "cluster" }),
             "a cluster with a control character must be refused"
         );
+    }
+
+    #[test]
+    fn every_name_kubernetes_accepts_is_accepted() {
+        let longest = "a".repeat(253);
+        let longest_namespace = "a".repeat(63);
+        for (name, namespace, key) in [
+            ("openai.eu-1", "grid", "API_KEY.v2"),
+            (longest.as_str(), longest_namespace.as_str(), longest.as_str()),
+            ("0", "0", ".token"),
+        ] {
+            CredentialReference::kubernetes_secret(name, namespace, key).expect("a valid Secret reference");
+        }
     }
 
     #[test]
