@@ -2271,8 +2271,12 @@ impl PolicyFilter {
             );
         }
         // Apply assertions after delegation so strip rules govern delegated headers.
-        let (set, removed) =
-            apply_request_assertions(ctx, cmf_result.modified_extensions.as_ref(), &self.request_assertions);
+        let (set, removed) = apply_request_assertions(
+            ctx,
+            cmf_result.modified_extensions.as_ref(),
+            &self.request_assertions,
+            self.binding(&cmf_result),
+        );
         if set > 0 || removed > 0 {
             tracing::debug!(
                 target: "policy.filter",
@@ -2745,7 +2749,7 @@ impl PolicyFilter {
                 result.violation.as_ref(),
             )));
         }
-        if let Some(rejection) = self.apply_http_grants(ctx, result.modified_extensions.as_ref()) {
+        if let Some(rejection) = self.apply_http_grants(ctx, &result) {
             return Ok(FilterAction::Reject(rejection));
         }
         // Reuse the admitted identity so mid-exchange token expiry cannot cause a late deny.
@@ -2757,7 +2761,8 @@ impl PolicyFilter {
 
     /// Attach delegated tokens, then apply request assertions, so strip rules
     /// govern delegated headers.
-    fn apply_http_grants(&self, ctx: &mut HttpFilterContext<'_>, extensions: Option<&Extensions>) -> Option<Rejection> {
+    fn apply_http_grants(&self, ctx: &mut HttpFilterContext<'_>, result: &PipelineResult) -> Option<Rejection> {
+        let extensions = result.modified_extensions.as_ref();
         let attached = match attach_delegated_tokens(ctx, extensions) {
             Ok(attached) => attached,
             Err(rejection) => return Some(rejection),
@@ -2765,7 +2770,7 @@ impl PolicyFilter {
         if attached > 0 {
             tracing::debug!(target: "policy.filter", count = attached, "attached delegated tokens (http authz)");
         }
-        let (set, removed) = apply_request_assertions(ctx, extensions, &self.request_assertions);
+        let (set, removed) = apply_request_assertions(ctx, extensions, &self.request_assertions, self.binding(result));
         if set > 0 || removed > 0 {
             tracing::debug!(target: "policy.filter", set, removed, "applied request assertions (http authz)");
         }
@@ -2853,6 +2858,11 @@ impl PolicyFilter {
         state_mut(ctx).credential.reply = reply;
     }
 
+    /// The credential contract of an allow that still has a credential to bind.
+    fn binding(&self, result: &PipelineResult) -> Option<&CredentialContract> {
+        self.credential.as_ref().filter(|_| result.credential_plan.is_some())
+    }
+
     /// Keep the plan of an allow until the router has chosen an upstream.
     fn hold_plan(ctx: &mut HttpFilterContext<'_>, result: &mut PipelineResult) {
         state_mut(ctx).credential.plan = result.credential_plan.take();
@@ -2867,6 +2877,7 @@ impl PolicyFilter {
         let reply = std::mem::take(&mut state.credential.reply);
         let bound = match plan {
             Some(plan) => {
+                routed_credential::remove_deferred(ctx);
                 contract.strip_sources(ctx);
                 Box::pin(self.bind_plan(ctx, plan)).await
             },
@@ -3735,8 +3746,12 @@ impl HttpFilter for PolicyFilter {
             );
         }
         // Apply assertions after delegation so strip rules govern delegated headers.
-        let (set, removed) =
-            apply_request_assertions(ctx, cmf_result.modified_extensions.as_ref(), &self.request_assertions);
+        let (set, removed) = apply_request_assertions(
+            ctx,
+            cmf_result.modified_extensions.as_ref(),
+            &self.request_assertions,
+            self.binding(&cmf_result),
+        );
         if set > 0 || removed > 0 {
             tracing::debug!(
                 target: "policy.filter",

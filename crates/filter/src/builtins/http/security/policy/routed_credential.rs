@@ -29,6 +29,7 @@ use super::{
     construction::credential_source_headers,
     error::{http_authz_rejection, json_rpc_error_rejection, llm_deny_rejection},
     request_headers,
+    request_state::state_mut,
 };
 use crate::{
     CredentialReference, CredentialRequirement, CredentialStrategy, FilterError, HttpFilterContext, Rejection,
@@ -98,6 +99,11 @@ impl CredentialContract {
         self.opted_in
     }
 
+    /// Whether any level removes this (already lowercased) caller header.
+    pub(super) fn strips(&self, lowercase: &str) -> bool {
+        self.caller_headers.contains(lowercase)
+    }
+
     /// Remove every caller credential the policy knows of.
     pub(super) fn strip(&self, ctx: &mut HttpFilterContext<'_>) {
         remove_all(ctx, &self.caller_headers);
@@ -130,6 +136,9 @@ fn refuse_reserved(header: &str) -> Result<(), FilterError> {
 /// Where one request's credential is between evaluation and routing.
 #[derive(Default)]
 pub(super) struct CredentialState {
+    /// Caller headers the bind removes, lowercase.
+    deferred: BTreeSet<String>,
+
     /// The header the bound credential was set in.
     pub(super) header: Option<HeaderName>,
 
@@ -299,6 +308,17 @@ pub(super) fn strip_echo(ctx: &mut HttpFilterContext<'_>, name: &HeaderName) {
         ctx.response_headers_modified = true;
         tracing::debug!(target: "policy.filter", header = %name, "removed an echoed provider credential");
     }
+}
+
+/// Leave the removal of a caller header to the bind.
+pub(super) fn defer_removal(ctx: &mut HttpFilterContext<'_>, lowercase: &str) {
+    state_mut(ctx).credential.deferred.insert(lowercase.to_owned());
+}
+
+/// Remove the caller headers whose removal was left to the bind.
+pub(super) fn remove_deferred(ctx: &mut HttpFilterContext<'_>) {
+    let names = std::mem::take(&mut state_mut(ctx).credential.deferred);
+    remove_all(ctx, &names);
 }
 
 /// Remove each representable header in `names`.
