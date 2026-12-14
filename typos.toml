@@ -38,6 +38,8 @@ extend-ignore-re = [
     '"abd"',
     # The PII test contains a German sentence.
     'Grüße, meine Nummer ist',
+    # The watcher.rs tests contains url encoded strings
+    '/caf%c3%a9',
 ]
 
 [default.extend-identifiers]
