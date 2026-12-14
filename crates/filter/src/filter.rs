@@ -37,6 +37,20 @@ pub type FilterContext<'a> = HttpFilterContext<'a>;
 // HttpFilter Trait
 // -----------------------------------------------------------------------------
 
+/// A stage of a request policy chain. These roles validate filter order;
+/// filters still enforce each stage's outcome on the individual request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestPolicyStage {
+    /// Admit a caller before any protected resource lookup.
+    Authenticate,
+    /// Resolve a resource without performing the protected action.
+    Resolve,
+    /// Authorize the request using verified identity and resource facts.
+    Authorize,
+    /// Perform the authorized action on the resolved resource.
+    Dispatch,
+}
+
 /// A filter that participates in HTTP request/response processing.
 ///
 /// # Example
@@ -75,6 +89,15 @@ pub trait HttpFilter: Send + Sync {
 
     /// Unique name identifying this filter type (e.g. `"router"`, `"rate_limit"`).
     fn name(&self) -> &'static str;
+
+    /// Explicit role in a staged request policy chain, if any.
+    fn request_policy_stage(&self) -> Option<RequestPolicyStage> {
+        None
+    }
+
+    /// Enable request identity handoff for a validated split policy chain.
+    #[doc(hidden)]
+    fn enable_request_policy_identity_handoff(&mut self) {}
 
     /// Bind state shared by identical sticky-session configurations in this
     /// candidate pipeline generation. Called during pipeline construction,

@@ -26,7 +26,10 @@ use ppe::praxis_policy_core::{
     engine::PolicyEngine,
     error::{PluginError, PluginViolation},
     executor::PipelineResult,
-    extensions::{Credential, LLMExtension, LlmRequestDocument, MetaExtension, http::SecretHeaderProvenance},
+    extensions::{
+        ClientExtension, Credential, LLMExtension, LlmRequestDocument, MCPExtension, MetaExtension, SubjectExtension,
+        ToolMetadata, WorkloadIdentity, http::SecretHeaderProvenance,
+    },
     hooks::{Extensions, HookTypeDef},
     http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
     identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
@@ -40,7 +43,7 @@ use super::{
         unreachable_response_levels,
     },
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post},
-    config::{BodyAccessMode, PolicyFilterConfig},
+    config::{BodyAccessMode, PolicyFilterConfig, PolicyMode},
     construction::{
         FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
         refuse_llm_input_limiters, refuse_query_credentials_with_delegation, require_dpop_external_base_url,
@@ -69,6 +72,7 @@ use super::{
 use crate::{
     AuthenticatedIdentity, FilterAction, FilterError, FilterMetadata, Rejection,
     body::{BodyAccess, BodyMode},
+    extensions::{AuthorizedMcpTool, PreparedMcpTool},
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
 };
@@ -806,10 +810,45 @@ pub struct PolicyFilter {
     response_dispatch_timeout: std::time::Duration,
     /// Proxies trusted to report the client in `X-Forwarded-For`.
     trusted_proxies: Vec<CidrRange>,
+    /// Identity source: authenticate locally (`Standard`) or consume a prior
+    /// `Standard` instance's verified identity (`Authorize`).
+    mode: PolicyMode,
+    /// Whether to publish the typed identity snapshot a paired `mode:
+    /// authorize` instance consumes.
+    ///
+    /// `false` until pipeline construction confirms (via
+    /// [`HttpFilter::enable_request_policy_identity_handoff`]) that some
+    /// reachable `mode: authorize` instance actually pairs with this one.
+    /// Gating on a pipeline-validated flag, rather than publishing on every
+    /// request this instance's `mode` and route shape make eligible, avoids
+    /// cloning the subject/client/workload claims on every ordinary request
+    /// of a deployment that never uses `mode: authorize` at all.
+    ///
+    /// [`HttpFilter::enable_request_policy_identity_handoff`]: crate::filter::HttpFilter::enable_request_policy_identity_handoff
+    publishes_identity_handoff: bool,
     /// The transport installed on the engine, kept so tests can see which
     /// connector policy calls go through.
     #[cfg(all(test, feature = "policy-builtins"))]
     transport: Arc<PolicyHttpTransport>,
+}
+
+/// Typed identity slots a `standard` policy instance publishes for a later
+/// `mode: authorize` instance in the same request to consume.
+///
+/// Crate-private and never constructed outside this filter: carries only
+/// already-verified slots (no raw token, no delegation chain), and exists
+/// purely so `mode: authorize` can rebuild CEL identity facts
+/// (`subject.claims.*`, etc.) with their original JSON types rather than the
+/// flattened string projection in the cross-crate [`AuthenticatedIdentity`]
+/// contract.
+#[derive(Clone, Debug, Default)]
+struct PolicyIdentitySnapshot {
+    /// Verified caller and typed claims.
+    subject: Option<SubjectExtension>,
+    /// Verified client application.
+    client: Option<ClientExtension>,
+    /// Verified caller workload.
+    caller_workload: Option<WorkloadIdentity>,
 }
 
 /// Request-head admission supported by the policy configuration.
@@ -1009,6 +1048,17 @@ impl PolicyFilter {
         // Derive the evaluation shape from the loaded policy so the filter
         // needs no operator-set mode. `has_hooks_for` reports whether a hook
         // was wired by the policy (registered handler or route annotation).
+        let mode = cfg.mode;
+        if mode == PolicyMode::Authorize && mgr.has_hooks_for(HOOK_IDENTITY_RESOLVE) {
+            return Err(format!(
+                "policy: {} is configured with mode: authorize, which consumes a prior policy \
+                 instance's verified identity, but its policy document declares identity plugins \
+                 or an `identity:` hook. Move authentication to a separate identity-only (mode: \
+                 standard, the default) policy file ordered earlier in the chain.",
+                cfg.config_path,
+            )
+            .into());
+        }
         let http_global = mgr.has_hooks_for(HOOK_HTTP_REQUEST);
         // The engine installs a route's pre and post halves independently, so a
         // route whose only declarations are `result.<field>` pipelines or
@@ -1150,6 +1200,8 @@ impl PolicyFilter {
             llm_response_mutator_warned: AtomicBool::new(false),
             response_dispatch_timeout: dispatch_timeout,
             trusted_proxies,
+            mode,
+            publishes_identity_handoff: false,
             #[cfg(all(test, feature = "policy-builtins"))]
             transport,
         })
@@ -1750,6 +1802,9 @@ impl PolicyFilter {
         if let Some(rejection) = self.pre_identity_limit(ctx, view).await? {
             return Ok(Err(rejection));
         }
+        if self.mode == PolicyMode::Authorize {
+            return Ok(Self::preauthenticated_identity(ctx));
+        }
         let route_ext = Self::identity_extensions(view, entity_type, entity_name, &self.cfg);
         let payload = Self::identity_payload(view);
         let id_result = self
@@ -1899,6 +1954,64 @@ impl PolicyFilter {
     /// extension is absent.
     fn publish_authenticated_identity(ctx: &mut HttpFilterContext<'_>, identity: &IdentityPayload) {
         Self::publish_identity_projection(ctx, Self::authenticated_identity(identity));
+    }
+
+    /// [`Self::publish_authenticated_identity`], plus the typed snapshot a
+    /// paired `mode: authorize` instance consumes, gated on
+    /// `publishes_identity_handoff` (`false` unless pipeline construction
+    /// confirmed a reachable `mode: authorize` consumer actually pairs with
+    /// this instance). [`Self::publish_authenticated_identity`] still runs
+    /// unconditionally for this path's other consumers; only the extra clone
+    /// of the subject/client/workload claims is conditional.
+    fn publish_authenticated_identity_for_pairing(&self, ctx: &mut HttpFilterContext<'_>, identity: &IdentityPayload) {
+        Self::publish_authenticated_identity(ctx, identity);
+        if self.publishes_identity_handoff {
+            Self::publish_identity_snapshot(ctx, identity);
+        }
+    }
+
+    /// Publish the typed identity slots a later `mode: authorize` policy
+    /// instance consumes to rebuild CEL identity facts with their original
+    /// JSON claim types, instead of the flattened string projection in
+    /// [`AuthenticatedIdentity`]. Crate-private and policy-private: produced
+    /// and read only by this filter, and never carries a raw token or
+    /// delegation chain across the instance boundary.
+    fn publish_identity_snapshot(ctx: &mut HttpFilterContext<'_>, identity: &IdentityPayload) {
+        if identity.subject.is_none() && identity.client.is_none() && identity.caller_workload.is_none() {
+            // Do not let a snapshot from an earlier attempt on this request
+            // remain authoritative when the current identity resolved none
+            // of these slots.
+            ctx.extensions.remove::<PolicyIdentitySnapshot>();
+            return;
+        }
+        ctx.extensions.insert(PolicyIdentitySnapshot {
+            subject: identity.subject.clone(),
+            client: identity.client.clone(),
+            caller_workload: identity.caller_workload.clone(),
+        });
+    }
+
+    /// Build a synthetic `IdentityPayload` from the typed identity a prior
+    /// `standard` policy instance published, so `mode: authorize` can reuse
+    /// the same `extensions_from_identity` / CMF plumbing a resolved
+    /// credential would use. Carries no raw token or delegation chain: only
+    /// the already-verified subject / client / workload slots.
+    ///
+    /// Fails closed when no compatible predecessor ran for this request.
+    /// Pipeline validation requires one unconditionally reachable, but a
+    /// request that reaches here without it must not be authorized as
+    /// anonymous — a conditional branch, a `failure_mode: open` predecessor,
+    /// or a dynamic reload race could all produce this at runtime even though
+    /// the static graph looked sound.
+    fn preauthenticated_identity(ctx: &HttpFilterContext<'_>) -> Result<IdentityPayload, Rejection> {
+        let Some(snapshot) = ctx.extensions.get::<PolicyIdentitySnapshot>() else {
+            return Err(authorize_mode_missing_identity_rejection());
+        };
+        let mut identity = IdentityPayload::new(String::new(), TokenSource::Custom("policy.authorize".to_owned()));
+        identity.subject.clone_from(&snapshot.subject);
+        identity.client.clone_from(&snapshot.client);
+        identity.caller_workload.clone_from(&snapshot.caller_workload);
+        Ok(identity)
     }
 
     /// Register the compiled builtin factories and the policy visitor on `mgr`.
@@ -2064,6 +2177,9 @@ impl PolicyFilter {
         if let Some(rejection) = self.pre_identity_limit(ctx, view).await? {
             return Ok(Err(rejection));
         }
+        if self.mode == PolicyMode::Authorize {
+            return Ok(Self::preauthenticated_identity(ctx));
+        }
         let gate_ext = Self::identity_extensions(view, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
         let payload = Self::identity_payload(view);
         let result = self
@@ -2104,10 +2220,78 @@ impl PolicyFilter {
         if let Some(rejection) = self.post_identity_limit_http(ctx, &view, &identity).await? {
             return Ok(FilterAction::Reject(rejection));
         }
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity_for_pairing(ctx, &identity);
         Self::store_identity(ctx, identity);
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
+    }
+
+    /// Run any HTTP policy and finish authorization for a resolved request
+    /// when no entity routes are configured. Wait for the same body boundary
+    /// as the entity path so the resolver has already published its target.
+    async fn on_request_body_authorize_no_routes(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        if !end_of_stream {
+            return Ok(FilterAction::Continue);
+        }
+        if !Self::admission_complete(ctx) {
+            let action = if self.http_request_policy {
+                Box::pin(self.on_request_http_authz(ctx)).await?
+            } else {
+                self.complete_gated_admission(ctx).await?
+            };
+            if !matches!(action, FilterAction::Continue | FilterAction::BodyDone) {
+                return Ok(action);
+            }
+            Self::mark_admission_complete(ctx);
+        }
+        Self::complete_mcp_tool_authorization(ctx);
+        Ok(FilterAction::BodyDone)
+    }
+
+    /// Mark a `tools/call` whose target a broker lookup stage already
+    /// resolved as authorized, once authorization has completed without a
+    /// denial for this request — including a vacuous pass when no `tool:`
+    /// route applies, per "no applicable rule adds no restriction".
+    ///
+    /// A missing [`PreparedMcpTool`] (not a tool call, or a broker stage that
+    /// never ran) leaves nothing to authorize; a later dispatch stage that
+    /// still requires one fails closed on its own terms.
+    fn complete_mcp_tool_authorization(ctx: &mut HttpFilterContext<'_>) {
+        if ctx.filter_metadata.get("mcp.method") != Some("tools/call") {
+            return;
+        }
+        if let Some(prepared) = ctx.extensions.get::<PreparedMcpTool>().cloned() {
+            ctx.extensions.insert(AuthorizedMcpTool::new(prepared));
+        }
+    }
+
+    /// Project trusted MCP invocation facts into the CMF extensions passed to
+    /// a `tool:` route's predicate: the parsed method (distinct from
+    /// `http.method`) and, for a `tools/call` whose target a broker lookup
+    /// stage already resolved, the original backend tool name and its
+    /// configured server.
+    fn project_mcp_tool_facts(extensions: &mut Extensions, method: &str, prepared: Option<PreparedMcpTool>) {
+        let custom = Arc::make_mut(
+            extensions
+                .custom
+                .get_or_insert_with(|| Arc::new(std::collections::HashMap::new())),
+        );
+        custom.insert("mcp.method".to_owned(), serde_json::Value::String(method.to_owned()));
+
+        if method == "tools/call"
+            && let Some(prepared) = prepared
+        {
+            let mcp = Arc::make_mut(extensions.mcp.get_or_insert_with(|| Arc::new(MCPExtension::default())));
+            mcp.tool = Some(ToolMetadata {
+                name: prepared.name,
+                server_id: Some(prepared.server_id),
+                ..Default::default()
+            });
+        }
     }
 
     /// Enforce baseline identity unless admission already ran or requires a route.
@@ -2147,7 +2331,7 @@ impl PolicyFilter {
             if let Some(rejection) = self.post_identity_limit_http(ctx, view, &identity).await? {
                 return Ok(FilterAction::Reject(rejection));
             }
-            Self::publish_authenticated_identity(ctx, &identity);
+            self.publish_authenticated_identity_for_pairing(ctx, &identity);
             Self::store_identity(ctx, identity);
         }
         tracing::trace!(target: "policy.filter", "identity allow (gate)");
@@ -2693,7 +2877,7 @@ impl PolicyFilter {
         view: &RequestView,
         identity: IdentityPayload,
     ) -> Result<FilterAction, FilterError> {
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity_for_pairing(ctx, &identity);
         let extensions = Self::extensions_from_identity(view, &identity, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
             return Ok(FilterAction::Reject(denied.http()));
@@ -3208,6 +3392,25 @@ impl HttpFilter for PolicyFilter {
         "policy"
     }
 
+    fn request_policy_stage(&self) -> Option<crate::RequestPolicyStage> {
+        match self.mode {
+            // Entity routes (MCP/LLM) and a route-judged gate resolve identity
+            // per tool, prompt, resource, or model — `route_judges_identity`
+            // only arises when `entity_routes` does — rather than uniformly
+            // for the endpoint, so neither is a compatible `Authenticate`
+            // predecessor for a later `mode: authorize` instance. Pure
+            // identity-only and global `http:` policy (both resolve identity
+            // on the same entity-less HTTP coordinates) qualify.
+            PolicyMode::Standard if !self.entity_routes => Some(crate::RequestPolicyStage::Authenticate),
+            PolicyMode::Standard => None,
+            PolicyMode::Authorize => Some(crate::RequestPolicyStage::Authorize),
+        }
+    }
+
+    fn enable_request_policy_identity_handoff(&mut self) {
+        self.publishes_identity_handoff = true;
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         // `ReadOnly` is the minimum that gets us into `on_request_body`
         // (we need the body phase to fire so we can dispatch CMF after
@@ -3292,7 +3495,15 @@ impl HttpFilter for PolicyFilter {
             },
             HeadAdmission::Gate => {
                 let action = Box::pin(self.identity_gate(ctx, &view)).await?;
-                if !self.holds_gate_identity() && matches!(action, FilterAction::Continue) {
+                // `mode: authorize` with no declared entity routes still needs
+                // the body phase to read the classifier's `mcp.method` and
+                // complete a `tools/call`'s authorization (or vacuously pass
+                // with no applicable rule); do not let an early identity pass
+                // short-circuit the body phase before that can happen.
+                if !self.holds_gate_identity()
+                    && self.mode != PolicyMode::Authorize
+                    && matches!(action, FilterAction::Continue)
+                {
                     Self::mark_admission_complete(ctx);
                 }
                 Ok(action)
@@ -3336,7 +3547,9 @@ impl HttpFilter for PolicyFilter {
         // payload out of this method's stack frame.
         let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
         let action = Box::pin(self.identity_gate(ctx, &view)).await?;
-        if !self.entity_routes && matches!(action, FilterAction::Continue) {
+        // See the matching guard in `on_request_head`'s `HeadAdmission::Gate`
+        // arm: `mode: authorize` must wait for the body phase.
+        if !self.entity_routes && self.mode != PolicyMode::Authorize && matches!(action, FilterAction::Continue) {
             Self::mark_admission_complete(ctx);
         }
         Ok(action)
@@ -3360,6 +3573,9 @@ impl HttpFilter for PolicyFilter {
         // normal header-first lifecycle, the completion marker makes this a
         // no-op and prevents duplicate validation.
         if !self.entity_routes {
+            if self.mode == PolicyMode::Authorize {
+                return self.on_request_body_authorize_no_routes(ctx, end_of_stream).await;
+            }
             if Self::admission_complete(ctx) {
                 return Ok(FilterAction::BodyDone);
             }
@@ -3508,7 +3724,11 @@ impl HttpFilter for PolicyFilter {
         Self::publish_authenticated_identity(ctx, &identity);
         // The engine grants entity route handlers `read_headers` and
         // `read_query`, so one policy can combine `args.*` with `http.*`.
-        let extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
+        let mut extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
+        if self.mode == PolicyMode::Authorize {
+            let prepared = ctx.extensions.get::<PreparedMcpTool>().cloned();
+            Self::project_mcp_tool_facts(&mut extensions, &method, prepared);
+        }
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
         let parsed = ParsedEnvelope::parse(&body_bytes);
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
@@ -3616,6 +3836,9 @@ impl HttpFilter for PolicyFilter {
             entity = %entity_name,
             "CMF allow",
         );
+        if self.mode == PolicyMode::Authorize {
+            Self::complete_mcp_tool_authorization(ctx);
+        }
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
     }
@@ -3909,6 +4132,24 @@ pub(super) fn fit_to_original_length(new_bytes: Bytes, original_len: usize, meth
             new_bytes.slice(0..original_len)
         },
     }
+}
+
+/// Rejection emitted by `mode: authorize` when no compatible `standard`
+/// policy instance published a verified identity for this request. Pipeline
+/// validation requires one unconditionally reachable predecessor, so reaching
+/// this at runtime means it was skipped on this request's actual path: a
+/// conditional branch, a `failure_mode: open` predecessor, or a dynamic
+/// reload race. HTTP 500 because the misconfiguration (or transient reload)
+/// is server-side; fail closed rather than authorize an unauthenticated
+/// caller.
+fn authorize_mode_missing_identity_rejection() -> Rejection {
+    Rejection::status(500)
+        .with_header("Content-Type", "text/plain")
+        .with_header(VIOLATION_HEADER, "config.authorize_mode_missing_identity")
+        .with_body(Bytes::from_static(
+            b"policy: mode: authorize requires a verified identity published by a prior \
+              `standard` policy instance in this chain, but none ran for this request.",
+        ))
 }
 
 /// HTTP 500 rejection when deferred identity resolution never completed.

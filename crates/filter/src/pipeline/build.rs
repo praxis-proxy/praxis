@@ -138,12 +138,16 @@ impl FilterPipeline {
         Ok(pipeline)
     }
 
-    /// Compile route ownership once before a resolved pipeline can serve traffic.
-    #[cfg_attr(
-        not(feature = "managed-websocket"),
-        expect(clippy::unnecessary_wraps, reason = "reservation validation is feature-gated")
-    )]
-    pub(crate) fn try_from_filters(filters: Vec<PipelineFilter>) -> Result<Self, FilterError> {
+    /// Validate stage ordering and compile route ownership before serving traffic.
+    pub(crate) fn try_from_filters(mut filters: Vec<PipelineFilter>) -> Result<Self, FilterError> {
+        if let Some(index) = super::checks::request_policy::validate(&filters)?
+            && let Some(PipelineFilter {
+                filter: AnyFilter::Http(filter),
+                ..
+            }) = filters.get_mut(index)
+        {
+            filter.enable_request_policy_identity_handoff();
+        }
         #[cfg(feature = "managed-websocket")]
         let routes = super::websocket::Routes::compile(&filters)?;
         let pipeline = Self::from_filters(filters);

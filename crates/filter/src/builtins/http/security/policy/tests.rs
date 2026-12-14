@@ -18,7 +18,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
+    config::{BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig, PolicyMode, SecretRefreshConfig},
     context::{PolicyResponseContext, PolicyResponseOutput},
     filter::{PolicyFilter, ResponseCustomState},
 };
@@ -941,6 +941,7 @@ fn build_filter_with_meta(config_path: String, context_meta: ContextMetaConfig) 
             context_headers: HashMap::default(),
             context_meta,
             secrets: SecretRefreshConfig::default(),
+            mode: PolicyMode::default(),
         },
         None,
     )
@@ -1065,6 +1066,7 @@ fn build_filter_with_context(
             context_headers,
             context_meta,
             secrets: SecretRefreshConfig::default(),
+            mode: PolicyMode::default(),
         },
         None,
     )
@@ -1389,6 +1391,7 @@ fn filter_config(config_path: String) -> PolicyFilterConfig {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     }
 }
 
@@ -1627,6 +1630,7 @@ fn rejects_zero_max_buffer_bytes() {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("zero max_buffer_bytes must be rejected"),
@@ -1651,6 +1655,7 @@ fn rejects_oversized_max_buffer_bytes() {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("oversized max_buffer_bytes must be rejected"),
@@ -2754,6 +2759,7 @@ async fn missing_protocol_metadata_passes_when_not_required() {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     };
     let filter = PolicyFilter::new(cfg, None).expect("filter should construct");
 
@@ -4159,6 +4165,7 @@ async fn response_phase_without_request_identity_fails_closed() {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     };
     let filter = PolicyFilter::new(cfg, None).expect("filter should construct");
 
@@ -4734,6 +4741,7 @@ fn try_build_filter_allowing_private(
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
+            mode: PolicyMode::default(),
         },
         Some(connector),
     )
@@ -6212,6 +6220,7 @@ routes:
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     };
     let err = PolicyFilter::new(cfg, None)
         .err()
@@ -6788,6 +6797,7 @@ fn build_filter_with_llm(config_path: String, llm: super::config::LlmOptions) ->
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
+            mode: PolicyMode::default(),
         },
         None,
     )
@@ -7179,18 +7189,16 @@ fn the_lower_ceiling_binds_when_both_apply() {
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
+            mode: PolicyMode::default(),
         },
         None,
     )
     .expect("filter should construct");
 
-    assert!(
-        matches!(
-            filter.request_body_mode(),
-            BodyMode::StreamBuffer { max_bytes: Some(4096) }
-        ),
-        "the smaller of the two ceilings must win",
-    );
+    assert!(matches!(
+        filter.request_body_mode(),
+        BodyMode::StreamBuffer { max_bytes: Some(4096) }
+    ));
 }
 
 #[test]
@@ -7327,6 +7335,7 @@ fn build_read_write_filter(config_path: String) -> PolicyFilter {
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
+            mode: PolicyMode::default(),
         },
         None,
     )
@@ -7354,6 +7363,7 @@ fn build_hook_read_write_filter(config_path: String) -> PolicyFilter {
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
+            mode: PolicyMode::default(),
         },
         None,
     )
@@ -10995,6 +11005,7 @@ fn an_http_route_beside_entity_routes_fails_filter_construction() {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     };
     let err = PolicyFilter::new(cfg, None).err().expect("construction must fail");
     assert!(
@@ -11203,6 +11214,7 @@ fn minimal_cfg() -> PolicyFilterConfig {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     }
 }
 
@@ -11252,6 +11264,7 @@ fn policy_filter_new_rejects_non_reserved_context_header() {
         context_headers,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        mode: PolicyMode::default(),
     };
     let err = match PolicyFilter::new(cfg, None) {
         Ok(_) => panic!("a non-reserved context_header must be rejected at construction"),

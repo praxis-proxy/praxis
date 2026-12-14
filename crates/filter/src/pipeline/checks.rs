@@ -26,6 +26,7 @@
 
 #[cfg(feature = "upstream-binding")]
 mod binding;
+pub(super) mod request_policy;
 
 /// Without the `upstream-binding` feature no filter publishes or reads a
 /// binding, so the shared checks see a pipeline that never binds.
