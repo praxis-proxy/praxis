@@ -268,7 +268,9 @@ async fn send_chunk(
     chunk: bytes::Bytes,
 ) -> Step {
     let mut body = Some(chunk);
-    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut body, false).is_err()
+    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut body, false)
+        .await
+        .is_err()
         || streaming_size_limit_exceeded(&flight.ctx, &flight.pipeline)
     {
         return Step::Cancel;
@@ -288,7 +290,10 @@ async fn send_chunk(
 /// Run the end-of-stream body filters and end the relayed body.
 async fn finish(flight: &mut Flight, relay: &Relay, head: &praxis_filter::Response) -> Step {
     let mut last = None;
-    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut last, true).is_err() {
+    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut last, true)
+        .await
+        .is_err()
+    {
         return Step::Cancel;
     }
     let wrote = if let Some(chunk) = last {
@@ -912,7 +917,7 @@ mod tests {
             BodyAccess::ReadWrite(BodyRequirement::Optional)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             ctx: &mut HttpFilterContext<'_>,
             body: &mut Option<Bytes>,

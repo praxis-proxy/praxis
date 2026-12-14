@@ -572,7 +572,7 @@ impl HttpFilter for ResponseBodyRejectFilter {
         }
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -869,7 +869,7 @@ impl HttpFilter for ResponseBodyUppercaseFilter {
         BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
