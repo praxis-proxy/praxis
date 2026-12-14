@@ -154,7 +154,7 @@ pub(super) fn apply_request_assertions(
         .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
         .collect();
 
-    let (mut set, mut removed) = govern_request(ctx, governed, &inbound, &rendered);
+    let (mut set, mut removed) = govern_request(ctx, governed, &rendered);
     let (diffed_set, diffed_removed) = diff_request(ctx, governed, &inbound, &rendered);
     set += diffed_set;
     removed += diffed_removed;
@@ -162,14 +162,14 @@ pub(super) fn apply_request_assertions(
 }
 
 /// Collect request header names that assertion patterns may match.
-fn names_in_play(
-    ctx: &HttpFilterContext<'_>,
-    inbound: &HashMap<String, String>,
-    rendered: &HashMap<String, String>,
-) -> Vec<String> {
-    inbound
+///
+/// Inbound names come from the request itself, because the snapshot omits
+/// values that are not text.
+fn names_in_play(ctx: &HttpFilterContext<'_>, rendered: &HashMap<String, String>) -> Vec<String> {
+    ctx.request
+        .headers
         .keys()
-        .cloned()
+        .map(|name| name.as_str().to_owned())
         .chain(rendered.keys().cloned())
         .chain(request_headers::pending_names(ctx).map(|name| name.as_str().to_owned()))
         .chain(
@@ -186,26 +186,30 @@ fn names_in_play(
 }
 
 /// Apply assertions to governed request header names.
+///
+/// A value that cannot be sent is treated as not rendered, so the inbound
+/// header never takes its place.
 fn govern_request(
     ctx: &mut HttpFilterContext<'_>,
     governed: &GovernedNames,
-    inbound: &HashMap<String, String>,
     rendered: &HashMap<String, String>,
 ) -> (usize, usize) {
     if governed.is_empty() {
         return (0, 0);
     }
-    let in_play = names_in_play(ctx, inbound, rendered);
+    let in_play = names_in_play(ctx, rendered);
 
     let mut set = 0;
     let mut removed = 0;
     for lowercase in governed.candidates(in_play.iter().map(String::as_str)) {
         let had_pending = request_headers::purge_pending(ctx, &lowercase);
-        if let Some(value) = rendered.get(&lowercase).cloned() {
-            if queue_set(ctx, &lowercase, &value) {
-                set += 1;
-            }
-        } else if (inbound.contains_key(&lowercase) || had_pending) && queue_remove(ctx, &lowercase) {
+        let present = had_pending || ctx.request.headers.contains_key(lowercase.as_str());
+        if rendered
+            .get(&lowercase)
+            .is_some_and(|value| queue_set(ctx, &lowercase, value))
+        {
+            set += 1;
+        } else if present && queue_remove(ctx, &lowercase) {
             removed += 1;
         }
     }
