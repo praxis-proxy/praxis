@@ -315,6 +315,157 @@ async fn built_binding_router_resolves_metadata_from_pipeline_catalog() {
 }
 
 #[cfg(feature = "upstream-binding")]
+#[tokio::test]
+async fn one_publication_decides_and_binds_before_branches_run() {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: test_route_publisher
+  cluster: inference
+  branch_chains:
+    - name: bound
+      chains:
+        - name: inline
+          filters:
+            - filter: headers
+              conditions: [{when: {bound_upstream: {application_provider: openai}}}]
+              request_set: [{name: x-bound, value: "true"}]
+- filter: load_balancer
+  clusters:
+    - name: inference
+      http: {application_protocol: openai_responses, application_provider: openai}
+      endpoints: ["127.0.0.1:9"]
+"#,
+    )
+    .unwrap();
+    let pipeline = build_with_publisher(&mut entries);
+    let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+    assert!(
+        errors.is_empty(),
+        "the publisher must count as the binding router: {errors:?}"
+    );
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+
+    let _action = pipeline.execute_http_request(&mut ctx).await.unwrap();
+
+    assert_eq!(
+        ctx.route_decision().map(crate::RouteDecision::cluster),
+        Some("inference"),
+        "the decision must be recorded"
+    );
+    assert_eq!(ctx.bound_cluster(), Some("inference"), "the same cluster must be bound");
+    assert_eq!(
+        ctx.bound_application_protocol(),
+        Some("openai_responses"),
+        "the binding must carry the catalog's metadata"
+    );
+    assert!(ctx.bound_upstream_frozen(), "the executor must freeze the binding");
+    assert_eq!(
+        ctx.pending_header_value(&HeaderName::from_static("x-bound")),
+        Ok(PendingHeaderResult::Value("true".to_owned())),
+        "the publisher's own branch must already see the binding"
+    );
+}
+
+#[cfg(feature = "upstream-binding")]
+#[tokio::test]
+async fn a_publisher_binds_nothing_when_no_filter_reads_the_binding() {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: test_route_publisher
+  cluster: inference
+- filter: load_balancer
+  clusters: [{name: inference, endpoints: ["127.0.0.1:9"]}]
+"#,
+    )
+    .unwrap();
+    let pipeline = build_with_publisher(&mut entries);
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+
+    let _action = pipeline.execute_http_request(&mut ctx).await.unwrap();
+
+    assert!(ctx.route_decision().is_some(), "the decision must be recorded");
+    assert_eq!(ctx.bound_cluster(), None, "no filter asked for a binding");
+}
+
+#[cfg(feature = "upstream-binding")]
+#[test]
+fn misplaced_publishers_are_refused_when_the_binding_is_read() {
+    let reader = r#"
+- filter: headers
+  conditions: [{when: {bound_upstream: {application_provider: openai}}}]
+  request_set: [{name: x-bound, value: "true"}]
+- filter: load_balancer
+  clusters:
+    - name: inference
+      http: {application_provider: openai}
+      endpoints: ["127.0.0.1:9"]
+"#;
+    let publisher = "- {filter: test_route_publisher, cluster: inference}";
+    let router = r#"- {filter: router, routes: [{path_prefix: "/", cluster: inference}]}"#;
+    let branch = "
+- filter: headers
+  branch_chains:
+    - name: inline
+      chains: [{name: inline, filters: [{filter: test_route_publisher, cluster: inference}]}]";
+    let looped = "
+- filter: test_route_publisher
+  cluster: inference
+  name: decide
+- filter: headers
+  branch_chains:
+    - name: again
+      max_iterations: 1
+      rejoin: decide
+      on_result: {filter: headers, key: action, result: again}
+      chains: [{name: noop, filters: [{filter: headers}]}]";
+    for (routing, expected) in [
+        (
+            format!("{router}\n{publisher}"),
+            "publishes a second logical upstream binding",
+        ),
+        (
+            branch.to_owned(),
+            "publishes a logical upstream binding inside a branch",
+        ),
+        (looped.to_owned(), "re-enters where the binding router runs again"),
+    ] {
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&format!("{routing}\n{reader}")).unwrap();
+        let pipeline = build_with_publisher(&mut entries);
+        let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+        assert!(
+            errors.iter().any(|error| error.contains(expected)),
+            "expected {expected:?}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn credential_binder_checks_run_when_a_pipeline_is_built() {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: router
+  routes: [{path_prefix: "/", cluster: inference}]
+- filter: test_credential_binder
+- filter: load_balancer
+  clusters: [{name: inference, endpoints: ["127.0.0.1:9"]}]
+"#,
+    )
+    .unwrap();
+    let pipeline = build_with_publisher(&mut entries);
+
+    let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("no filter in this pipeline publishes a route decision")),
+        "the binder must be refused: {errors:?}"
+    );
+}
+
+#[cfg(feature = "upstream-binding")]
 #[test]
 fn deny_branch_before_bound_dispatch_is_accepted_from_yaml() {
     let registry = FilterRegistry::with_builtins();
@@ -6394,6 +6545,18 @@ fn tcp_access_log_entry() -> FilterEntry {
 }
 
 /// Register a noop HTTP filter whose type name is `name`.
+/// Build `entries` with the route decision test filters registered.
+fn build_with_publisher(entries: &mut [FilterEntry]) -> FilterPipeline {
+    FilterPipeline::build_with_chains(
+        entries,
+        &crate::test_utils::route_decision_registry(),
+        &HashMap::new(),
+        &praxis_core::config::InsecureOptions::default(),
+        &[],
+    )
+    .unwrap()
+}
+
 fn register_named_filter(registry: &mut FilterRegistry, name: &'static str, class: SecurityClass) {
     let factory = FilterFactory::Http(Arc::new(move |_| Ok(Box::new(NamedNoopFilter(name)))));
     registry

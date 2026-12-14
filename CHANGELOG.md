@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
+  and required credential) through a `RouteDecisionPublisher`, and later
+  filters read it with `HttpFilterContext::route_decision`. One publication
+  also sets the logical upstream binding in pipelines that read it. Pipelines
+  with a filter that binds a routed credential are checked at load: they need
+  exactly one publisher ahead of it, and nothing after it may change the
+  cluster.
+
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
   (`outcome`, optional `transport_failure`, `dial_attempts`) and the same

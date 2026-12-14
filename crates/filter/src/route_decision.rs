@@ -1,0 +1,647 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! What a router decided for one request, in a form no other filter can forge.
+//!
+//! A router that picks a provider embeds a [`RouteDecisionPublisher`] and
+//! publishes a [`RouteDecision`] through it. A filter that binds the
+//! provider's credential reads the decision back with
+//! [`HttpFilterContext::route_decision`]. The record never travels in
+//! `filter_metadata`, which any filter can write from caller input.
+//!
+//! [`HttpFilterContext::route_decision`]: crate::HttpFilterContext::route_decision
+
+#[cfg(feature = "upstream-binding")]
+use std::sync::OnceLock;
+use std::{fmt, sync::Arc};
+
+#[cfg(feature = "upstream-binding")]
+use crate::pipeline::catalog::ClusterApplicationCatalog;
+use crate::{context::HttpFilterContext, extensions::RequestExtensions};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Longest accepted reference field, the limit Kubernetes puts on Secret names
+/// and keys.
+const MAX_REFERENCE_FIELD_BYTES: usize = 253;
+
+/// Longest accepted cluster, candidate, router or overlay revision name.
+const MAX_LABEL_BYTES: usize = 1024; // 1 KiB
+
+// -----------------------------------------------------------------------------
+// RouteDecision
+// -----------------------------------------------------------------------------
+
+/// The upstream a router chose, and the credential that upstream needs.
+///
+/// ```
+/// use praxis_filter::{
+///     CredentialReference, CredentialRequirement, CredentialStrategy, RouteDecision,
+/// };
+///
+/// let reference = CredentialReference::kubernetes_secret("openai-provider", "grid", "token")?;
+/// let decision = RouteDecision::new(
+///     "intelligent_route",
+///     "openai",
+///     "openai-gpt-4o",
+///     CredentialRequirement::Required {
+///         reference,
+///         strategy: CredentialStrategy::Bearer,
+///     },
+/// )?;
+///
+/// assert_eq!(decision.cluster(), "openai");
+/// # Ok::<(), praxis_filter::RouteDecisionError>(())
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteDecision {
+    /// The router's identifier for the chosen candidate.
+    candidate: Arc<str>,
+
+    /// The cluster the request goes to.
+    cluster: Arc<str>,
+
+    /// Whether the cluster needs a credential, and which one.
+    credential: CredentialRequirement,
+
+    /// The revision of the routing overlay the choice came from.
+    overlay_revision: Option<Arc<str>>,
+
+    /// The filter type of the router that decided.
+    router: Arc<str>,
+}
+
+impl RouteDecision {
+    /// Record that `router` chose `candidate` in `cluster`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteDecisionError::InvalidField`] when a name is empty, too
+    /// long or contains a control character.
+    pub fn new(
+        router: &str,
+        cluster: &str,
+        candidate: &str,
+        credential: CredentialRequirement,
+    ) -> Result<Self, RouteDecisionError> {
+        Ok(Self {
+            candidate: label("candidate", candidate)?,
+            cluster: label("cluster", cluster)?,
+            credential,
+            overlay_revision: None,
+            router: label("router", router)?,
+        })
+    }
+
+    /// The router's identifier for the chosen candidate.
+    #[must_use]
+    pub fn candidate(&self) -> &str {
+        &self.candidate
+    }
+
+    /// The cluster the request goes to.
+    #[must_use]
+    pub fn cluster(&self) -> &str {
+        &self.cluster
+    }
+
+    /// Whether the cluster needs a credential, and which one.
+    #[must_use]
+    pub fn credential(&self) -> &CredentialRequirement {
+        &self.credential
+    }
+
+    /// The revision of the routing overlay the choice came from, if any.
+    #[must_use]
+    pub fn overlay_revision(&self) -> Option<&str> {
+        self.overlay_revision.as_deref()
+    }
+
+    /// The filter type of the router that decided.
+    #[must_use]
+    pub fn router(&self) -> &str {
+        &self.router
+    }
+
+    /// Record the overlay revision the choice came from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteDecisionError::InvalidField`] as [`RouteDecision::new`]
+    /// does.
+    pub fn with_overlay_revision(mut self, revision: &str) -> Result<Self, RouteDecisionError> {
+        self.overlay_revision = Some(label("overlay_revision", revision)?);
+        Ok(self)
+    }
+}
+
+/// Whether a chosen upstream needs a credential.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CredentialRequirement {
+    /// The upstream takes no credential. Distinct from no decision at all.
+    NotRequired,
+
+    /// The upstream needs the credential `reference` names.
+    Required {
+        /// Names the credential, never its value.
+        reference: CredentialReference,
+
+        /// How the upstream expects the credential to be written.
+        strategy: CredentialStrategy,
+    },
+}
+
+/// How an upstream expects its credential to be written.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum CredentialStrategy {
+    /// The bare key under a vendor header.
+    ApiKey,
+
+    /// `Authorization: Bearer <token>`.
+    Bearer,
+}
+
+// -----------------------------------------------------------------------------
+// CredentialReference
+// -----------------------------------------------------------------------------
+
+/// The name of a credential, as routing configuration spells it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum CredentialReference {
+    /// One key of a Kubernetes Secret.
+    KubernetesSecret(KubernetesSecretReference),
+}
+
+impl CredentialReference {
+    /// Name `key` of the Secret `name` in `namespace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteDecisionError::InvalidField`] when a field is empty,
+    /// longer than 253 bytes, or holds anything but ASCII letters, digits,
+    /// `-`, `_` and `.`.
+    pub fn kubernetes_secret(name: &str, namespace: &str, key: &str) -> Result<Self, RouteDecisionError> {
+        Ok(Self::KubernetesSecret(KubernetesSecretReference {
+            name: reference_field("name", name)?,
+            key: reference_field("key", key)?,
+            namespace: reference_field("namespace", namespace)?,
+        }))
+    }
+}
+
+impl fmt::Display for CredentialReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KubernetesSecret(secret) => write!(
+                f,
+                "kubernetes_secret {}/{}/{}",
+                secret.namespace, secret.name, secret.key
+            ),
+        }
+    }
+}
+
+/// One key of a Kubernetes Secret.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct KubernetesSecretReference {
+    /// The Secret's name.
+    name: Arc<str>,
+
+    /// The key within the Secret's data.
+    key: Arc<str>,
+
+    /// The Secret's namespace.
+    namespace: Arc<str>,
+}
+
+impl KubernetesSecretReference {
+    /// The Secret's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The key within the Secret's data.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The Secret's namespace.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+}
+
+// -----------------------------------------------------------------------------
+// RouteDecisionPublisher
+// -----------------------------------------------------------------------------
+
+/// A router's right to publish route decisions.
+///
+/// Embed one, return it from [`HttpFilter::route_decision_publisher`], and
+/// publish through it. Pipeline construction then places the router correctly
+/// and, when a later filter reads the logical upstream binding, makes the same
+/// publication bind the upstream too.
+///
+/// [`HttpFilter::route_decision_publisher`]: crate::HttpFilter::route_decision_publisher
+#[derive(Debug, Default)]
+pub struct RouteDecisionPublisher {
+    /// The pipeline's cluster catalog, set only when the pipeline reads the
+    /// logical binding.
+    #[cfg(feature = "upstream-binding")]
+    catalog: OnceLock<Arc<ClusterApplicationCatalog>>,
+}
+
+impl RouteDecisionPublisher {
+    /// Create a publisher for one router instance.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publish `decision` and route the request to its cluster.
+    ///
+    /// Publishes once per pipeline run: each `iterative_request_router` step and
+    /// each outbound callout starts without a decision. Nothing changes when
+    /// this fails, and the router must reject the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteDecisionError::AlreadyPublished`] when the request already
+    /// has a decision, and [`RouteDecisionError::BindingConflict`] when its
+    /// logical upstream is already bound to another cluster.
+    #[cfg_attr(
+        not(feature = "upstream-binding"),
+        expect(clippy::unused_self, reason = "the handle holds state only when it can bind")
+    )]
+    pub fn publish(&self, ctx: &mut HttpFilterContext<'_>, decision: RouteDecision) -> Result<(), RouteDecisionError> {
+        if let Some(existing) = ctx.route_decision() {
+            return Err(RouteDecisionError::AlreadyPublished {
+                router: Arc::clone(&existing.router),
+            });
+        }
+        let conflict = ctx.bound_cluster().filter(|bound| *bound != decision.cluster());
+        if let Some(bound) = conflict {
+            return Err(RouteDecisionError::BindingConflict {
+                attempted: Arc::clone(&decision.cluster),
+                bound: Arc::from(bound),
+            });
+        }
+        #[cfg(feature = "upstream-binding")]
+        if let Some(catalog) = self.catalog.get()
+            && let Err(frozen) = ctx.bind_upstream(Arc::clone(&decision.cluster), catalog)
+        {
+            return Err(RouteDecisionError::BindingConflict {
+                attempted: frozen.attempted,
+                bound: frozen.frozen,
+            });
+        }
+        ctx.cluster = Some(Arc::clone(&decision.cluster));
+        ctx.extensions.insert(PublishedRouteDecision(decision));
+        Ok(())
+    }
+
+    /// Whether a publication also binds the logical upstream.
+    #[cfg(feature = "upstream-binding")]
+    pub(crate) fn binds_upstream(&self) -> bool {
+        self.catalog.get().is_some()
+    }
+
+    /// Make every publication bind the logical upstream from `catalog`.
+    #[cfg(feature = "upstream-binding")]
+    pub(crate) fn enable_upstream_binding(&self, catalog: Arc<ClusterApplicationCatalog>) {
+        if self.catalog.set(catalog).is_err() {
+            tracing::debug!("upstream binding was already enabled for this route decision publisher");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// PublishedRouteDecision
+// -----------------------------------------------------------------------------
+
+/// The request's decision. Crate-private, so only [`RouteDecisionPublisher`]
+/// can store one.
+#[derive(Clone, Debug)]
+pub(crate) struct PublishedRouteDecision(RouteDecision);
+
+/// The decision stored for the current pipeline run.
+pub(crate) fn published(extensions: &RequestExtensions) -> Option<&RouteDecision> {
+    extensions.get::<PublishedRouteDecision>().map(|stored| &stored.0)
+}
+
+/// Decisions set aside while nested pipelines run, outermost first.
+#[derive(Default)]
+struct ParentRouteDecisions(Vec<Option<PublishedRouteDecision>>);
+
+/// Set the decision aside, so a nested pipeline (an `iterative_request_router`
+/// step or an outbound callout) neither reads it nor collides with it.
+pub(crate) fn enter_nested_scope(extensions: &mut RequestExtensions) {
+    let decision = extensions.remove::<PublishedRouteDecision>();
+    let mut parents = extensions.remove::<ParentRouteDecisions>().unwrap_or_default();
+    parents.0.push(decision);
+    extensions.insert(parents);
+}
+
+/// Drop the nested pipeline's decision and restore its parent's.
+pub(crate) fn restore_parent_scope(extensions: &mut RequestExtensions) {
+    let Some(mut parents) = extensions.remove::<ParentRouteDecisions>() else {
+        return;
+    };
+    let Some(decision) = parents.0.pop() else {
+        return;
+    };
+    extensions.remove::<PublishedRouteDecision>();
+    if let Some(decision) = decision {
+        extensions.insert(decision);
+    }
+    if !parents.0.is_empty() {
+        extensions.insert(parents);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// RouteDecisionError
+// -----------------------------------------------------------------------------
+
+/// Why a route decision could not be built or published.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RouteDecisionError {
+    /// The request already has a decision.
+    #[error("router '{router}' already published a route decision for this request")]
+    AlreadyPublished {
+        /// The router that published first.
+        router: Arc<str>,
+    },
+
+    /// The request's logical upstream is bound to another cluster.
+    #[error("cannot route to cluster '{attempted}': the request is bound to '{bound}'")]
+    BindingConflict {
+        /// The cluster the decision named.
+        attempted: Arc<str>,
+
+        /// The cluster already bound.
+        bound: Arc<str>,
+    },
+
+    /// A name is empty, too long, or holds a character it may not.
+    #[error("invalid route decision field '{field}'")]
+    InvalidField {
+        /// The refused field. Its value is left out, since it may be a
+        /// mispasted secret.
+        field: &'static str,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Validation Utilities
+// -----------------------------------------------------------------------------
+
+/// Accept a non-empty, bounded name without control characters.
+fn label(field: &'static str, value: &str) -> Result<Arc<str>, RouteDecisionError> {
+    let valid = !value.is_empty() && value.len() <= MAX_LABEL_BYTES && !value.chars().any(char::is_control);
+    valid
+        .then(|| Arc::from(value))
+        .ok_or(RouteDecisionError::InvalidField { field })
+}
+
+/// Accept one field of a Kubernetes Secret reference.
+fn reference_field(field: &'static str, value: &str) -> Result<Arc<str>, RouteDecisionError> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_REFERENCE_FIELD_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    valid
+        .then(|| Arc::from(value))
+        .ok_or(RouteDecisionError::InvalidField { field })
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
+mod tests {
+    use http::Method;
+
+    use super::*;
+    use crate::test_utils::{make_filter_context, make_request};
+
+    #[test]
+    fn publishing_routes_the_request_and_records_the_decision() {
+        let request = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        let decision = required("openai").with_overlay_revision("rev-7").unwrap();
+
+        RouteDecisionPublisher::new()
+            .publish(&mut ctx, decision.clone())
+            .unwrap();
+
+        assert_eq!(
+            ctx.cluster.as_deref(),
+            Some("openai"),
+            "the decision must select its cluster"
+        );
+        assert_eq!(
+            ctx.route_decision(),
+            Some(&decision),
+            "the record must read back unchanged"
+        );
+        assert_eq!(decision.router(), "test_router", "the router must be named");
+        assert_eq!(decision.candidate(), "openai-candidate", "the candidate must be named");
+        assert_eq!(
+            decision.overlay_revision(),
+            Some("rev-7"),
+            "the overlay revision must be kept"
+        );
+        assert!(
+            ctx.filter_metadata.is_empty(),
+            "the decision must not travel in filter metadata"
+        );
+    }
+
+    #[test]
+    fn a_second_publication_changes_nothing() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        let publisher = RouteDecisionPublisher::new();
+        publisher.publish(&mut ctx, required("openai")).unwrap();
+
+        let error = publisher.publish(&mut ctx, required("anthropic")).unwrap_err();
+
+        assert_eq!(
+            error,
+            RouteDecisionError::AlreadyPublished {
+                router: Arc::from("test_router")
+            },
+            "the error must name the first router"
+        );
+        assert_eq!(ctx.cluster.as_deref(), Some("openai"), "the cluster must not move");
+        assert_eq!(
+            ctx.route_decision().map(RouteDecision::cluster),
+            Some("openai"),
+            "the record must not change"
+        );
+    }
+
+    #[test]
+    fn no_credential_needed_differs_from_no_decision() {
+        let request = make_request(Method::GET, "/");
+        let mut ctx = make_filter_context(&request);
+        assert_eq!(ctx.route_decision(), None, "nothing has been decided yet");
+
+        let decision =
+            RouteDecision::new("test_router", "local", "local-1", CredentialRequirement::NotRequired).unwrap();
+        RouteDecisionPublisher::new().publish(&mut ctx, decision).unwrap();
+
+        assert_eq!(
+            ctx.route_decision().map(RouteDecision::credential),
+            Some(&CredentialRequirement::NotRequired),
+            "a reader must see that the upstream takes no credential"
+        );
+    }
+
+    #[test]
+    fn malformed_fields_are_refused_without_echoing_them() {
+        let oversized = "a".repeat(254);
+        for (name, namespace, key, field) in [
+            ("", "grid", "token", "name"),
+            (oversized.as_str(), "grid", "token", "name"),
+            ("openai", "grid/other", "token", "namespace"),
+            ("openai", "grid", "sk live", "key"),
+        ] {
+            let error = CredentialReference::kubernetes_secret(name, namespace, key).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("invalid route decision field '{field}'"),
+                "the error must name the field and leave its value out"
+            );
+        }
+        assert_eq!(
+            RouteDecision::new("test_router", "a\nb", "c", CredentialRequirement::NotRequired),
+            Err(RouteDecisionError::InvalidField { field: "cluster" }),
+            "a cluster with a control character must be refused"
+        );
+    }
+
+    #[test]
+    fn nested_scopes_hide_and_restore_the_parent_decision() {
+        let mut extensions = RequestExtensions::default();
+        extensions.insert(PublishedRouteDecision(required("parent")));
+
+        enter_nested_scope(&mut extensions);
+        assert_eq!(
+            stored_cluster(&extensions),
+            None,
+            "a nested pipeline must start undecided"
+        );
+        extensions.insert(PublishedRouteDecision(required("child")));
+        enter_nested_scope(&mut extensions);
+        assert_eq!(stored_cluster(&extensions), None, "so must one nested inside it");
+
+        restore_parent_scope(&mut extensions);
+        assert_eq!(
+            stored_cluster(&extensions),
+            Some("child"),
+            "the middle scope must come back"
+        );
+        restore_parent_scope(&mut extensions);
+        assert_eq!(stored_cluster(&extensions), Some("parent"), "then the outer one");
+    }
+
+    #[cfg(feature = "upstream-binding")]
+    #[test]
+    fn a_conflicting_binding_leaves_every_record_alone() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.publish_bound_upstream(Arc::from("openai"), None, None).unwrap();
+
+        for publisher in [RouteDecisionPublisher::new(), binding_publisher()] {
+            let error = publisher.publish(&mut ctx, required("anthropic")).unwrap_err();
+            assert_eq!(
+                error,
+                RouteDecisionError::BindingConflict {
+                    attempted: Arc::from("anthropic"),
+                    bound: Arc::from("openai"),
+                },
+                "the error must name both clusters"
+            );
+            assert_eq!(ctx.cluster, None, "the request must stay unrouted");
+            assert_eq!(ctx.route_decision(), None, "no decision must be stored");
+            assert_eq!(ctx.bound_cluster(), Some("openai"), "the binding must not move");
+        }
+    }
+
+    #[cfg(feature = "upstream-binding")]
+    #[test]
+    fn a_matching_frozen_binding_keeps_its_metadata() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.publish_bound_upstream(Arc::from("openai"), Some(Arc::from("parent_protocol")), None)
+            .unwrap();
+        ctx.freeze_bound_upstream();
+
+        binding_publisher().publish(&mut ctx, required("openai")).unwrap();
+
+        assert_eq!(
+            ctx.bound_application_protocol(),
+            Some("parent_protocol"),
+            "a frozen binding must keep the metadata it was frozen with"
+        );
+    }
+
+    #[cfg(feature = "upstream-binding")]
+    #[test]
+    fn without_a_catalog_nothing_is_bound() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+
+        RouteDecisionPublisher::new()
+            .publish(&mut ctx, required("openai"))
+            .unwrap();
+
+        assert_eq!(ctx.bound_cluster(), None, "a credential-only pipeline must not bind");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    fn required(cluster: &str) -> RouteDecision {
+        let reference = CredentialReference::kubernetes_secret("provider", "grid", "token").unwrap();
+        RouteDecision::new(
+            "test_router",
+            cluster,
+            &format!("{cluster}-candidate"),
+            CredentialRequirement::Required {
+                reference,
+                strategy: CredentialStrategy::Bearer,
+            },
+        )
+        .unwrap()
+    }
+
+    fn stored_cluster(extensions: &RequestExtensions) -> Option<&str> {
+        extensions
+            .get::<PublishedRouteDecision>()
+            .map(|published| published.0.cluster())
+    }
+
+    #[cfg(feature = "upstream-binding")]
+    fn binding_publisher() -> RouteDecisionPublisher {
+        let publisher = RouteDecisionPublisher::new();
+        publisher.enable_upstream_binding(Arc::new(ClusterApplicationCatalog::default()));
+        publisher
+    }
+}

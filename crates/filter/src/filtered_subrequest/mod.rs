@@ -155,6 +155,7 @@ use crate::{
     context::PendingStreamChunks,
     extensions::{RequestExtensions, SelectedClusterApplication},
     results::RetainedFilterResults,
+    route_decision,
 };
 
 /// Parent routing state shadowed while a nested pipeline executes.
@@ -186,6 +187,7 @@ struct ParentUpstreamStates(Vec<ParentUpstreamState>);
 #[cfg(feature = "upstream-binding")]
 fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, inherits_binding: bool) {
     enter_nested_transport_scope(extensions);
+    route_decision::enter_nested_scope(extensions);
     let (binding, frozen) = if inherits_binding {
         (
             extensions.get::<BoundUpstream>().cloned(),
@@ -214,6 +216,7 @@ fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, inherits_bind
 #[cfg(not(feature = "upstream-binding"))]
 fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, _inherits_binding: bool) {
     enter_nested_transport_scope(extensions);
+    route_decision::enter_nested_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
 }
 
@@ -221,6 +224,7 @@ fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, _inherits_bin
 #[cfg(feature = "upstream-binding")]
 fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
     restore_parent_transport_scope(extensions);
+    route_decision::restore_parent_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
     let Some(mut states) = extensions.remove::<ParentUpstreamStates>() else {
         return;
@@ -253,6 +257,7 @@ fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
 #[cfg(not(feature = "upstream-binding"))]
 fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
     restore_parent_transport_scope(extensions);
+    route_decision::restore_parent_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
 }
 

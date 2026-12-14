@@ -378,6 +378,7 @@ impl FilterPipeline {
         super::checks::check_branch_body_filters(&self.filters, &mut errors);
         super::checks::check_branch_selected_upstream_body_filters(&self.filters, &mut errors);
         super::checks::check_selected_upstream_body_mode(&self.filters, &mut errors);
+        super::checks::check_credential_binding(&self.filters, &mut errors);
         #[cfg(feature = "upstream-binding")]
         self.binding_errors(in_irr_step, &names, &mut errors);
         #[cfg(not(feature = "upstream-binding"))]

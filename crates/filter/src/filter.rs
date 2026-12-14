@@ -251,6 +251,39 @@ pub trait HttpFilter: Send + Sync {
         Vec::new()
     }
 
+    /// The handle this router publishes its [`RouteDecision`] through.
+    ///
+    /// A router that returns one is a decision publisher. A pipeline with a
+    /// credential binder ([`binds_route_credential`]) must have exactly one, at
+    /// the top level and ahead of the binder. Return the same handle on every
+    /// call.
+    ///
+    /// [`RouteDecision`]: crate::RouteDecision
+    /// [`binds_route_credential`]: HttpFilter::binds_route_credential
+    fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
+        None
+    }
+
+    /// Whether this filter sets the credential the request's
+    /// [`RouteDecision`] requires.
+    ///
+    /// Pipeline validation then requires a decision before this filter and
+    /// refuses anything after it that could send the request, with its
+    /// credential, to another cluster.
+    ///
+    /// [`RouteDecision`]: crate::RouteDecision
+    fn binds_route_credential(&self) -> bool {
+        false
+    }
+
+    /// Whether this filter sets an upstream credential by its own means.
+    ///
+    /// Such a filter cannot share a pipeline with a credential binder, whose
+    /// credential it could replace or join.
+    fn injects_upstream_credential(&self) -> bool {
+        false
+    }
+
     /// Claim the request's deferred access record from the logging phase.
     ///
     /// The access log normally emits from its own completion hooks, but
@@ -325,17 +358,20 @@ pub trait HttpFilter: Send + Sync {
 
     /// Whether this filter publishes the request's logical upstream binding.
     ///
-    /// Framework-internal: only the built-in `router` can publish, because the
-    /// context API that writes the binding is crate-private, and it reports
-    /// `true` only after [`enable_upstream_binding`] handed it a catalog.
-    /// Pipeline validation treats the first filter that reports `true` as the
-    /// binding router, so an out-of-tree filter must leave the default.
+    /// Framework-internal. Two kinds of filter publish one: the built-in
+    /// `router`, and a filter with a [`route_decision_publisher`], whose
+    /// decision binds its cluster in the same step. Either reports `true` only
+    /// after [`enable_upstream_binding`] handed it a catalog. Pipeline
+    /// validation treats the first filter that reports `true` as the binding
+    /// router, so an out-of-tree filter must leave the default.
     ///
     /// [`enable_upstream_binding`]: HttpFilter::enable_upstream_binding
+    /// [`route_decision_publisher`]: HttpFilter::route_decision_publisher
     #[doc(hidden)]
     #[cfg(feature = "upstream-binding")]
     fn binds_upstream(&self) -> bool {
-        false
+        self.route_decision_publisher()
+            .is_some_and(crate::RouteDecisionPublisher::binds_upstream)
     }
 
     /// Enable logical-upstream publication for this filter.
@@ -344,11 +380,17 @@ pub trait HttpFilter: Send + Sync {
     /// contains a bound-upstream observer or consumer, passing the pipeline's
     /// cluster `catalog` so a published binding carries each cluster's
     /// application metadata. The built-in `router` uses the hook to keep
-    /// ordinary routing pipelines on their pre-binding fast path; other
-    /// filters leave the default no-op implementation.
+    /// ordinary routing pipelines on their pre-binding fast path. The default
+    /// enables the filter's [`route_decision_publisher`], if it has one.
+    ///
+    /// [`route_decision_publisher`]: HttpFilter::route_decision_publisher
     #[doc(hidden)]
     #[cfg(feature = "upstream-binding")]
-    fn enable_upstream_binding(&mut self, _catalog: Arc<ClusterApplicationCatalog>) {}
+    fn enable_upstream_binding(&mut self, catalog: Arc<ClusterApplicationCatalog>) {
+        if let Some(publisher) = self.route_decision_publisher() {
+            publisher.enable_upstream_binding(catalog);
+        }
+    }
 
     /// Whether this filter selects its cluster from the frozen logical
     /// binding (`BoundUpstream`) rather than a preceding `router`'s
