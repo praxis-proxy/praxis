@@ -81,6 +81,7 @@ pub use validate::{
     ClusterDeclarations, MAX_BRANCH_DEPTH, MAX_ITERATIONS_CEILING, TERMINAL_FILTERS, count_build_branches,
     is_ssrf_sensitive, resolve_chain_entries_references, validate_chain_entries_branch_chains,
     validate_chain_entries_cardinality, validate_chain_entries_conditions, validate_chain_entries_inline_clusters,
+    validate_chain_entries_inline_clusters_with_declarations,
 };
 
 // -----------------------------------------------------------------------------
@@ -700,6 +701,10 @@ filter_chains:
                 .file_name()
                 .is_some_and(|n| n == "bound-upstream-condition.yaml" || n == "bound-upstream-dispatch.yaml")
             {
+                continue;
+            }
+            #[cfg(not(feature = "fallback-cluster"))]
+            if entry.file_name().is_some_and(|n| n == "health-based-failover.yaml") {
                 continue;
             }
             #[cfg(not(feature = "slow-start"))]

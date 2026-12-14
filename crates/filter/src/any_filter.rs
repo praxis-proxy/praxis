@@ -131,6 +131,30 @@ impl AnyFilter {
         }
     }
 
+    /// The `fallback_cluster` targets this filter can fail over to.
+    pub fn fallback_clusters(&self) -> Vec<String> {
+        match self {
+            Self::Http(f) => f.fallback_clusters(),
+            Self::Tcp(_) => Vec::new(),
+        }
+    }
+
+    /// `(routed, fallback)` pairs this filter can fail over between.
+    pub fn failover_routes(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Http(f) => f.failover_routes(),
+            Self::Tcp(_) => Vec::new(),
+        }
+    }
+
+    /// The clusters this filter runs a circuit breaker for.
+    pub fn circuit_breaker_clusters(&self) -> Vec<String> {
+        match self {
+            Self::Http(f) => f.circuit_breaker_clusters(),
+            Self::Tcp(_) => Vec::new(),
+        }
+    }
+
     /// Whether the filter selects its target cluster from the frozen logical
     /// binding rather than a preceding router (a `cluster_source:
     /// bound_upstream` load balancer). TCP filters never do.

@@ -126,8 +126,10 @@ impl Config {
         validate_cluster_names(&self.clusters)?;
         validate_clusters(&self.clusters, &self.insecure_options)?;
         resolve_inline_cluster_references(&mut self.filter_chains, &self.clusters)?;
-        validate_inline_clusters(&self.filter_chains, &self.insecure_options)?;
+        validate_inline_clusters(&self.filter_chains, &self.clusters, &self.insecure_options)?;
         validate_tcp_listener_clusters(&self.listeners, &self.filter_chains)?;
+        #[cfg(feature = "fallback-cluster")]
+        super::fallback::validate_failover(&self.clusters)?;
         validate_selected_upstream_matchers(&self.filter_chains, &self.clusters)?;
         self.validate_runtime()?;
         validate_shutdown_drain_delay(self.shutdown_drain_delay_secs, self.shutdown_timeout_secs)?;

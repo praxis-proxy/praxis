@@ -235,6 +235,71 @@ A success resets the failure counter and a failure resets the success
 counter, so an endpoint that alternates never transitions. Active and passive
 checks share the same counters and state.
 
+## Health-Based Failover
+
+Requires the experimental `fallback-cluster` Cargo feature (off by default);
+without it the `fallback_cluster` key is rejected. See
+[build features](build-features.md).
+
+An inline `load_balancer` or `tcp_load_balancer` cluster may set
+`fallback_cluster` to another cluster in the same `clusters:` list. When every
+endpoint of the routed cluster is unhealthy, the request or connection goes to
+the fallback instead. If the fallback is down too, its panic mode selects from
+its endpoints. The decision is made per request or connection, so traffic
+returns to the primary as soon as one primary endpoint is healthy again. See
+[health-based-failover.yaml](../../examples/configs/traffic-management/health-based-failover.yaml).
+
+Validation rejects a config unless:
+
+- the fallback is in the same inline list and sets no `fallback_cluster` of its
+  own (failover is single-hop);
+- both clusters have a same-named top-level cluster with a `health_check` and
+  the same endpoint set, because failover reads health from the top-level
+  declarations;
+- both clusters have the same `http.application_protocol` and
+  `http.application_provider`.
+
+A top-level cluster cannot set `fallback_cluster`. Inline outbound chains are
+held to the same rules.
+
+`credential_injection` must run after a `load_balancer` that can fail over.
+It picks its header for `ctx.cluster` when it runs; ahead of the load
+balancer that is the routed cluster, so a failover would send the routed
+cluster's secret to the fallback. Pipeline validation rejects that order,
+and the load balancer answers 503 rather than fail over with a credential
+queued for the routed cluster.
+
+`circuit_breaker` must also run after such a `load_balancer`. Ahead of it,
+the breaker takes its token for the routed cluster, so the fallback's
+failures would trip the routed cluster's breaker, and its open circuit
+would reject requests the fallback could serve. Pipeline validation rejects
+a breaker for a routed cluster in that position. A breaker for only the
+fallback cluster is allowed there with a warning: failed-over requests
+pass it without being counted.
+
+When a request fails over:
+
+- An endpoint pinned by `sticky_sessions` for the primary is ignored for that
+  request, even with `failover: false`. If the fallback has its own sticky
+  config, it records the endpoint that served in its own store, but that
+  record does not pin later requests during the outage, because
+  `sticky_sessions` looks up the routed primary's pin. The fallback reads
+  the session key with its own config (its `cookie_name` or `header_name`),
+  never the key read for the primary. Give the fallback
+  its own `cookie_name`; with a shared name its `Set-Cookie` replaces the
+  primary session, and recovery starts a new primary session.
+- With `cluster_source: bound_upstream`, the bound cluster stays the primary,
+  so `bound_upstream` conditions still see it.
+- The `cluster` access-log field and the upstream metrics name the fallback.
+  The load balancer sets the `lb.fallback_from` filter metadata to the routed
+  cluster; log it with the `metadata.lb.fallback_from` access-log field.
+  `tcp_access_log` records it as `fallback_from`.
+- `praxis_lb_fallback_total{cluster="<routed>",fallback="<fallback>"}` counts
+  the failover, for HTTP and TCP.
+
+A request whose upstream was already chosen by `endpoint_selector` never fails
+over.
+
 ## Admin Health Endpoints
 
 The health and metrics listener (`admin.metrics_address`) serves two
@@ -282,6 +347,13 @@ admin:
   metrics_address: "127.0.0.1:9902"
   readiness: upstreams
 ```
+
+`readiness: upstreams` does not account for
+[health-based failover](#health-based-failover): a primary cluster with no
+healthy endpoints still makes `/ready` return `503`, even while its
+`fallback_cluster` is serving its traffic. Since every replica sees the same
+health state, all of them report not-ready together and the failover is
+lost. Keep the default `readiness: serving` when using `fallback_cluster`.
 
 In both modes, `/ready` returns `503` while the replica is initializing,
 draining, or stopped, with `{"status":"initializing"}`,

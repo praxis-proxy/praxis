@@ -148,6 +148,7 @@ connection, so lean-build checks work. Library consumers that depend on
 | `iterative-request-router` | off (experimental) | The `iterative_request_router` filter. | On for callout and failover pipelines (the AI gateway relies on it). No extra dependencies; pulls in `upstream-binding`. |
 | `router-json-aliases` | off (experimental) | The `router` filter's JSON-alias body-routing groundwork. | Groundwork only, not wired into routing. |
 | `slow-start` | off (experimental) | Per-cluster `slow_start` config. | The key is rejected unless the feature is on. |
+| `fallback-cluster` | off (experimental) | Health-based failover: `fallback_cluster` on inline `load_balancer` and `tcp_load_balancer` clusters. | On to fail over to another cluster when every endpoint of the routed cluster is unhealthy. The key is rejected unless the feature is on. See [health checking](health-checking.md#health-based-failover). |
 | `forward-proxy` | off (experimental) | The listener `forward_proxy` block, the HTTP CONNECT runtime, and absolute-form forwarding of plain `http://` requests. | On for an egress gateway in front of `HTTP_PROXY`/`HTTPS_PROXY` clients. The key is rejected unless the feature is on. |
 | `bound-upstream-request-body` | off (experimental) | The `HttpFilter::on_bound_upstream_request_body` hook. | For out-of-tree filters that inspect or rewrite the request body against the bound upstream. Pulls in `upstream-binding`. |
 | `chain-binding` | off (experimental) | The `register_chain_binding` outbound-callout API, deferred credentials, and cluster-staged callouts. | For out-of-tree callout filters. |
@@ -194,6 +195,10 @@ experimental build in production. Details beyond the table:
 - **`slow-start`**: with the feature on, round robin, random,
   least-connections, and power-of-two-choices apply the ramp; hash
   strategies keep the configured weight.
+- **`fallback-cluster`**: the failover decision is made in the load balancer,
+  after earlier filters have read `ctx.cluster`. Filters that key state on
+  the cluster must tolerate the switch; `credential_injection` must follow
+  the load balancer.
 - **`forward-proxy`**: turns a `protocol: http` listener into an HTTP CONNECT
   egress gateway. CONNECT requests run the filter pipeline, then the
   destination allowlist and the private-IP guard decide the dial, and the

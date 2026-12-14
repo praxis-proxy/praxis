@@ -20,6 +20,11 @@ use crate::{
 
 /// Logs TCP connection events.
 ///
+/// Both records include `fallback_from`: the routed cluster when
+/// `tcp_load_balancer` failed the connection over to its `fallback_cluster`,
+/// `-` otherwise. The accepted record sees it only when this filter runs after
+/// the load balancer, as with `upstream`.
+///
 /// # YAML configuration
 ///
 /// ```yaml
@@ -64,6 +69,7 @@ impl TcpFilter for TcpAccessLogFilter {
             local = ctx.local_addr,
             upstream = ctx.upstream_addr.as_deref().unwrap_or("-"),
             sni = ctx.sni.unwrap_or("-"),
+            fallback_from = ctx.fallback_from.as_deref().unwrap_or("-"),
             "TCP connection accepted"
         );
         Ok(FilterAction::Continue)
@@ -78,6 +84,7 @@ impl TcpFilter for TcpAccessLogFilter {
             duration_ms,
             bytes_in = ctx.bytes_in,
             bytes_out = ctx.bytes_out,
+            fallback_from = ctx.fallback_from.as_deref().unwrap_or("-"),
             "TCP connection closed"
         );
         Ok(())
@@ -125,6 +132,7 @@ mod tests {
             upstream_addr: Some(std::borrow::Cow::Borrowed("10.0.0.1:80")),
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),
@@ -145,6 +153,7 @@ mod tests {
             upstream_addr: Some(std::borrow::Cow::Borrowed("10.0.0.1:80")),
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: Instant::now(),
@@ -152,5 +161,39 @@ mod tests {
             bytes_out: 2048,
         };
         filter.on_disconnect(&mut ctx).await.unwrap();
+    }
+
+    #[test]
+    fn records_log_fallback_from() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for (fallback_from, expected) in [
+            (None, r#"fallback_from="-""#),
+            (Some("tcp-a"), r#"fallback_from="tcp-a""#),
+        ] {
+            let mut ctx = TcpFilterContext {
+                remote_addr: "127.0.0.1:12345",
+                local_addr: "0.0.0.0:9000",
+                sni: None,
+                upstream_addr: Some(std::borrow::Cow::Borrowed("10.0.0.2:80")),
+                lb_selection: None,
+                cluster: Some("tcp-b".into()),
+                fallback_from: fallback_from.map(Into::into),
+                health_registry: None,
+                kv_stores: None,
+                connect_time: Instant::now(),
+                bytes_in: 0,
+                bytes_out: 0,
+            };
+            let logs = crate::test_utils::capture_logs(|| {
+                runtime.block_on(async {
+                    drop(TcpAccessLogFilter.on_connect(&mut ctx).await.unwrap());
+                    TcpAccessLogFilter.on_disconnect(&mut ctx).await.unwrap();
+                });
+            });
+            for record in ["TCP connection accepted", "TCP connection closed"] {
+                let line = logs.lines().find(|line| line.contains(record)).unwrap();
+                assert!(line.contains(expected), "{record:?} should log {expected}: {line}");
+            }
+        }
     }
 }

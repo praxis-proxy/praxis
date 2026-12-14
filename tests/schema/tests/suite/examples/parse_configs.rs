@@ -29,6 +29,13 @@ fn all_example_configs_parse() {
         {
             continue;
         }
+        #[cfg(not(feature = "fallback-cluster"))]
+        if entry
+            .file_name()
+            .is_some_and(|name| name == "health-based-failover.yaml")
+        {
+            continue;
+        }
         #[cfg(not(feature = "slow-start"))]
         if entry.file_name().is_some_and(|n| n == "slow-start.yaml") {
             continue;
