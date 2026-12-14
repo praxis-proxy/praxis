@@ -462,6 +462,60 @@ fn ordered_delegation_strips_inbound_and_yields_to_assertions() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "delegation and assertion ordering regression")]
+fn a_credential_mapping_leaves_a_delegated_token_in_place() {
+    use http::HeaderValue;
+    use ppe::praxis_policy_core::{
+        assertions::Direction,
+        extensions::{Credential, HttpExtension},
+    };
+
+    use super::assertions::{GovernedNames, apply_request_assertions};
+
+    let config = ppe::praxis_policy_core::config::parse_config(
+        "secrets:
+  providers: { mounts: { kind: file, base_dir: /run/secrets } }
+  values: { openai_key: { provider: mounts, ref: openai-provider/token } }
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: openai-provider, namespace: grid, key: token } }
+            secret: openai_key
+            clusters: [openai]
+            present: bearer
+",
+    )
+    .expect("credential mapping");
+    let governed = GovernedNames::from_config(&config, Direction::Request);
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers
+        .insert("authorization", HeaderValue::from_static("Bearer caller-token"));
+    let mut ctx = make_filter_context(&req);
+    let mut ext = delegation_extensions(Credential::Header {
+        name: "Authorization".to_owned(),
+    });
+    ext.http = Some(Arc::new(HttpExtension {
+        request_headers: [("authorization".to_owned(), "Bearer caller-token".to_owned())].into(),
+        ..HttpExtension::default()
+    }));
+
+    assert_eq!(
+        attach_delegated_tokens(&mut ctx, Some(&ext)).expect("delegation attaches"),
+        1
+    );
+    apply_request_assertions(&mut ctx, Some(&ext), &governed);
+
+    assert!(
+        matches!(ctx.request_headers_to_set.as_slice(), [(name, value)]
+            if name == "authorization" && value == "Bearer delegated-secret"),
+        "the caller's token must not replace the delegated one: {:?}",
+        ctx.request_headers_to_set
+    );
+}
+
+#[test]
 fn a_query_credential_beside_delegation_is_refused_at_construction() {
     let yaml = API_KEY_POLICY
         .replace("{credential}", QUERY_CREDENTIAL)

@@ -1091,7 +1091,7 @@ impl PolicyFilter {
         }
         let request_assertions = GovernedNames::from_config(&policy_config, Direction::Request);
         let response_assertions = GovernedNames::from_config(&policy_config, Direction::Response);
-        let http_request_policy = http_global || !request_assertions.is_empty();
+        let http_request_policy = http_global || opted_in || !request_assertions.is_empty();
         if entity_routes && http_request_policy {
             for message in identity_only_fallback_warnings(&cfg, mcp_routes, llm_routes) {
                 tracing::warn!(target: "policy.filter", "{message}");

@@ -47,6 +47,9 @@ pub(super) fn assertion_levels(config: &PolicyConfig) -> impl Iterator<Item = &A
 ///
 /// This is a conservative union across policy levels because the engine returns
 /// rendered headers without identifying the contract that produced them.
+///
+/// The headers of a `credential:` block are not among them: they are removed
+/// at bind time, and only on a route that opted in.
 pub(super) struct GovernedNames {
     /// Lowercased names an entry targets.
     names: HashSet<String>,
@@ -67,9 +70,6 @@ impl GovernedNames {
             }
             for pattern in &block.strip {
                 strip.push(pattern.clone());
-            }
-            if let Some(credential) = &block.credential {
-                names.extend(credential.caller_headers());
             }
         }
 
