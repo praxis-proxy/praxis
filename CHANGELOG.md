@@ -24,6 +24,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keyed on the resolved model and identity. Denial is HTTP 429 with
   `Retry-After`; a request the content policy denies is never counted.
 
+- `ClusterRef::resolve` is public, so code outside a pipeline build, such as a
+  background task, can stage a callout at a top-level cluster. Each call returns
+  an independent handle; chain-binding factories keep using
+  `ChainBindingContext::cluster`.
+
 - Chain-binding filters can read a resolved cluster's fixed HTTP authority,
   normalized base path, and TLS status from `ClusterRef` during pipeline builds.
 
@@ -304,6 +309,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Both metrics are independent of overload protection.
 
 ### Changed
+
+- **Breaking:** `HttpFilter::on_response_body` is now `async fn`, like
+  `on_request_body` (#1778). Custom filters change `fn on_response_body` to
+  `async fn on_response_body`; hooks that do not await behave as before.
 
 - **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
   `local_socket_addr`; custom constructors must initialize them, to `None`

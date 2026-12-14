@@ -502,3 +502,43 @@ fn cluster_callout_pinned_to_the_first_dialed_endpoint_stays_there() {
         );
     }
 }
+
+#[tokio::test]
+async fn resolved_cluster_callout_runs_outside_a_pipeline_build() {
+    praxis_test_utils::ensure_crypto_provider();
+    let (backend, log) = start_recording_backend(|_| b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok".to_vec());
+    let declared: praxis_core::config::Cluster =
+        serde_yaml::from_str(&format!("name: store\nendpoints: [\"127.0.0.1:{}\"]", backend.port())).unwrap();
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(StagedCluster::new(&target));
+    let outbound = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
+    let client =
+        praxis_core::subrequest::SubRequestClient::new(praxis_core::subrequest::SubRequestConnector::new(1, None));
+    let downstream = SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor = FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1 << 20, Duration::from_secs(5));
+    let request = SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/object"),
+        headers: http::HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+
+    let response = Box::pin(executor.run(
+        &Arc::new(outbound),
+        &request,
+        extensions,
+        Instant::now() + Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+
+    let CalloutResponse::Buffered(response) = response else {
+        panic!("expected a buffered response");
+    };
+    assert_eq!(response.status, 201, "the callout reached the resolved cluster");
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "the backend received exactly one request");
+    let line = &seen.first().unwrap().request_line;
+    assert!(line.starts_with("GET /object "), "the backend saw the callout: {line}");
+}

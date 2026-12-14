@@ -1729,7 +1729,7 @@ impl praxis_filter::HttpFilter for ResponseMetadataObserver {
         Ok(praxis_filter::FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut praxis_filter::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
