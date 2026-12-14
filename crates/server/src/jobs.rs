@@ -14,7 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use praxis_filter::jobs::{JobHandle, JobId, JobSpec, JobSubmissionError, JobSubmitter};
@@ -29,26 +29,31 @@ use tracing::{debug, error, info, warn};
 /// Process-lifetime background job runtime.
 ///
 /// Created once at startup from the `jobs:` config section and stored
-/// in `ServerState`. The runtime outlives config
+/// in [`ServerBackgroundTasks`]. The runtime outlives config
 /// reloads: filters submit through a [`JobHandle`] that wraps the
 /// runtime's [`JobRuntimeSubmitter`].
+///
+/// [`ServerBackgroundTasks`]: crate::server::ServerBackgroundTasks
 pub(crate) struct JobRuntime {
     /// Shutdown signal — cancelling this drains the worker pool.
     shutdown: CancellationToken,
-    /// Worker task set handle — consumed by [`Self::stop`].
-    workers: Option<tokio::task::JoinHandle<()>>,
+    /// Dedicated thread running the worker loop's Tokio runtime.
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl JobRuntime {
     /// Start a new runtime with the given configuration.
     ///
+    /// Spawns a dedicated thread with its own Tokio current-thread
+    /// runtime, since server startup runs before the backend runtime
+    /// exists and a bare `tokio::spawn` would panic.
+    ///
     /// Returns the runtime (for lifecycle management) and a
     /// [`JobHandle`] that filters use to submit work.
+    #[expect(clippy::too_many_lines, reason = "startup assembly is one logical unit")]
     pub(crate) fn start(config: &praxis_core::config::JobsConfig) -> (Self, JobHandle) {
-        #[expect(clippy::as_conversions, reason = "u32 → usize is widening on all supported targets")]
-        let queue_size = config.queue_size.get() as usize;
-        #[expect(clippy::as_conversions, reason = "u32 → usize is widening on all supported targets")]
-        let worker_count = config.workers.get() as usize;
+        let queue_size = usize::try_from(config.queue_size.get()).unwrap_or(usize::MAX);
+        let worker_count = usize::try_from(config.workers.get()).unwrap_or(usize::MAX);
         let default_timeout = Duration::from_secs(config.timeout_secs.get());
 
         let (tx, rx) = mpsc::channel::<JobSpec>(queue_size);
@@ -60,15 +65,35 @@ impl JobRuntime {
         });
 
         let worker_shutdown = shutdown.clone();
-        let workers = tokio::spawn(async move {
-            run_workers(rx, worker_count, default_timeout, worker_shutdown).await;
+        #[cfg(test)]
+        let observation = crate::server::background_observation::capture();
+        let thread = std::thread::spawn(move || {
+            #[cfg(test)]
+            let _observation = crate::server::background_observation::start("job runtime", observation);
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    error!(error = %err, "failed to start job runtime");
+                    return;
+                },
+            };
+            rt.block_on(run_workers(rx, worker_count, default_timeout, worker_shutdown));
         });
 
         let runtime = Self {
             shutdown,
-            workers: Some(workers),
+            thread: Some(thread),
         };
         let handle = JobHandle::new(submitter);
+
+        let default_bytes = praxis_core::config::JobsConfig::default().max_queued_bytes.get();
+        if config.max_queued_bytes.get() != default_bytes {
+            warn!(
+                max_queued_bytes = config.max_queued_bytes.get(),
+                "max_queued_bytes is configured but not yet enforced; \
+                 the setting will take effect in a future release"
+            );
+        }
 
         info!(
             queue_size,
@@ -81,14 +106,10 @@ impl JobRuntime {
     }
 
     /// Drain workers and shut down within the given deadline.
-    #[expect(dead_code, reason = "wired in the lifecycle commit")]
-    pub(crate) fn stop(&mut self, deadline: std::time::Instant) {
+    pub(crate) fn stop(&mut self, deadline: Instant) {
         self.shutdown.cancel();
-        if let Some(handle) = self.workers.take() {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                drop(rt.block_on(async { tokio::time::timeout(remaining, handle).await }));
-            }
+        if let Some(thread) = self.thread.take() {
+            super::server::join_background_thread(thread, deadline, "job runtime");
         }
     }
 }
@@ -119,10 +140,14 @@ async fn run_workers(
                 debug!(pending = tasks.len(), "job runtime shutting down, draining workers");
                 break;
             }
-            spec = rx.recv() => {
+            spec = rx.recv(), if tasks.len() < max_workers => {
                 match spec {
                     None => { debug!("job channel closed, draining workers"); break; }
-                    Some(spec) => dispatch(&mut tasks, spec, max_workers, default_timeout).await,
+                    Some(spec) => {
+                        let timeout = spec.timeout.unwrap_or(default_timeout);
+                        let label = spec.label.clone();
+                        tasks.spawn(execute_job(label, spec.task, timeout));
+                    }
                 }
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
@@ -131,18 +156,6 @@ async fn run_workers(
         }
     }
     drain(&mut tasks).await;
-}
-
-/// Wait for capacity and spawn one job.
-async fn dispatch(tasks: &mut JoinSet<()>, spec: JobSpec, max_workers: usize, default_timeout: Duration) {
-    while tasks.len() >= max_workers {
-        if let Some(result) = tasks.join_next().await {
-            log_completion(&result);
-        }
-    }
-    let timeout = spec.timeout.unwrap_or(default_timeout);
-    let label = spec.label.clone();
-    tasks.spawn(execute_job(label, spec.task, timeout));
 }
 
 /// Drain remaining tasks after the main loop exits.
@@ -186,11 +199,11 @@ struct JobRuntimeSubmitter {
 
 impl JobSubmitter for JobRuntimeSubmitter {
     fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError> {
-        let id = JobId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
         self.tx.try_send(spec).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => JobSubmissionError::QueueFull,
             mpsc::error::TrySendError::Closed(_) => JobSubmissionError::NoRuntime,
         })?;
+        let id = JobId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
         debug!(%id, "job submitted");
         Ok(id)
     }
@@ -223,11 +236,11 @@ mod tests {
         }
     }
 
-    async fn shutdown(runtime: &mut JobRuntime) {
-        runtime.shutdown.cancel();
-        if let Some(worker_handle) = runtime.workers.take() {
-            worker_handle.await.unwrap();
-        }
+    fn shutdown(runtime: &mut JobRuntime) {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        runtime.stop(deadline);
     }
 
     #[tokio::test]
@@ -249,7 +262,7 @@ mod tests {
         assert_eq!(id.get(), 1);
         let result = tokio::time::timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
         assert_eq!(result, 42);
-        shutdown(&mut runtime).await;
+        shutdown(&mut runtime);
     }
 
     #[tokio::test]
@@ -276,7 +289,7 @@ mod tests {
         assert!(matches!(err, JobSubmissionError::QueueFull));
 
         drop(block_tx);
-        shutdown(&mut runtime).await;
+        shutdown(&mut runtime);
     }
 
     #[tokio::test]
@@ -310,7 +323,7 @@ mod tests {
 
         let done = tokio::time::timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
         assert!(done);
-        shutdown(&mut runtime).await;
+        shutdown(&mut runtime);
     }
 
     #[tokio::test]
@@ -334,6 +347,6 @@ mod tests {
 
         assert_eq!(id1.get(), 1);
         assert_eq!(id2.get(), 2);
-        shutdown(&mut runtime).await;
+        shutdown(&mut runtime);
     }
 }

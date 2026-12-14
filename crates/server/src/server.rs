@@ -561,6 +561,9 @@ struct ServerBackgroundTasks {
     housekeeping: Option<(CancellationToken, std::thread::JoinHandle<()>)>,
     /// Configuration watcher runtime, started after protocol registration.
     watcher: Option<ConfigWatcher>,
+    /// Background job runtime, if `jobs:` is configured.
+    #[cfg(feature = "jobs-config")]
+    job_runtime: Option<crate::jobs::JobRuntime>,
 }
 
 impl Drop for ServerBackgroundTasks {
@@ -579,6 +582,10 @@ impl Drop for ServerBackgroundTasks {
             shutdown.cancel();
             join_background_thread(handle, deadline, "housekeeping runtime");
         }
+        #[cfg(feature = "jobs-config")]
+        if let Some(ref mut runtime) = self.job_runtime {
+            runtime.stop(deadline);
+        }
         self.health.stop_until(deadline);
     }
 }
@@ -588,7 +595,7 @@ impl Drop for ServerBackgroundTasks {
     clippy::disallowed_methods,
     reason = "synchronous Drop polls thread completion within one deadline"
 )]
-fn join_background_thread(handle: std::thread::JoinHandle<()>, deadline: Instant, name: &'static str) {
+pub(crate) fn join_background_thread(handle: std::thread::JoinHandle<()>, deadline: Instant, name: &'static str) {
     while !handle.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
     }
@@ -635,11 +642,6 @@ struct ServerState {
 
     /// Shared sub-request client for iterative sub-requests.
     subrequest_client: SubRequestClient,
-
-    /// Background job runtime, if `jobs:` is configured.
-    #[cfg(feature = "jobs-config")]
-    #[expect(dead_code, reason = "wired in the lifecycle commit")]
-    job_runtime: Option<crate::jobs::JobRuntime>,
 
     /// Job submission handle shared with pipelines.
     #[cfg(feature = "jobs-config")]
@@ -819,6 +821,8 @@ fn build_server_state(
             pipelines.overload(),
         ),
         watcher: None,
+        #[cfg(feature = "jobs-config")]
+        job_runtime,
     };
 
     let state = ServerState {
@@ -829,8 +833,6 @@ fn build_server_state(
         session_stores,
         slow_start_registry,
         subrequest_client,
-        #[cfg(feature = "jobs-config")]
-        job_runtime,
         #[cfg(feature = "jobs-config")]
         job_handle,
         health_shutdown,
@@ -2120,6 +2122,8 @@ filter_chains:
                 ))),
                 thread: Some(watcher),
             }),
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         });
 
         let exited: std::collections::HashSet<_> = std::iter::repeat_with(|| {
@@ -2150,6 +2154,8 @@ filter_chains:
             health: Arc::new(HealthTaskLifecycle::new()),
             housekeeping: None,
             watcher: None,
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         });
     }
 
@@ -2179,6 +2185,8 @@ filter_chains:
                 ))),
                 thread: Some(watcher),
             }),
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         };
         let cleanup = std::thread::spawn(move || drop(owner));
         let reached_join = blocked.recv_timeout(Duration::from_secs(1));
@@ -2770,6 +2778,8 @@ runtime:
             health: Arc::new(HealthTaskLifecycle::new()),
             housekeeping,
             watcher: None,
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         }
     }
 

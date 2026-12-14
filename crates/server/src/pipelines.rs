@@ -285,6 +285,7 @@ pub(crate) fn resolve_pipelines_with_composition(
         )?;
         let listener_session_stores = Arc::new(session_stores.candidate());
         pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
+        let listener_job_handle = if listener.job_queue.is_some() { job_handle } else { None };
         configure_pipeline(
             &mut pipeline,
             config,
@@ -293,7 +294,7 @@ pub(crate) fn resolve_pipelines_with_composition(
             &listener_session_stores,
             slow_start_registry,
             subrequest_client,
-            job_handle,
+            listener_job_handle,
         )
         .map_err(|error| format!("listener '{}': {error}", listener.name))?;
 
