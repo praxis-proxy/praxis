@@ -31,60 +31,45 @@ use std::{
     sync::{Arc, LazyLock, RwLock},
 };
 
-/// Builds a fresh factory each time it is called.
-///
-/// A closure rather than a stored factory because
-/// `PolicyEngine::register_factory` takes its factory by value, and one
-/// registration has to serve more than one manager: `PolicyFilter::new` runs
-/// once per filter instance and again on every hot reload.
+/// Builds a fresh plugin factory each time it is called.
 pub type PolicyPluginFactoryFn = Arc<dyn Fn() -> Box<dyn ppe::PluginFactory> + Send + Sync>;
 
 /// Host registrations, keyed by the `kind:` they serve.
 ///
-/// Read on every filter construction and never emptied. Draining it would make
-/// the first `PolicyFilter` work and every later one fail, which in practice
-/// means a gateway that starts cleanly and then fails its first config reload
-/// with "no factory registered" for a config that had just been working.
+/// Registrations remain available across filter constructions and reloads.
 static HOST_FACTORIES: LazyLock<RwLock<BTreeMap<String, PolicyPluginFactoryFn>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
 /// Register a plugin factory for a policy-document `kind:`.
 ///
-/// Call before the server starts. Registrations are applied *after* the engine's
-/// bundled factories, so registering a `kind` the engine also provides replaces
-/// it — that is the useful direction, letting a deployment swap a bundled
-/// implementation for its own without forking. Registering the same `kind` twice
-/// here keeps the later call.
+/// Registering a bundled kind replaces its factory. Registering the same
+/// `kind` twice keeps the later call. Each filter construction calls `make`
+/// for a fresh factory.
 ///
-/// The factory is built fresh for each `PolicyFilter`, so it need not be `Clone`
-/// and may capture host state in the closure.
+/// The factory, the plugins it builds, and anything they capture must not
+/// block when dropped. Register at startup or between reloads, not while
+/// filters are being built. See [`PolicyFilter`] for initialization limits.
+///
+/// [`PolicyFilter`]: super::PolicyFilter
 pub fn register_policy_plugin_factory(kind: impl Into<String>, make: PolicyPluginFactoryFn) {
-    HOST_FACTORIES
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(kind.into(), make);
+    super::replace_maker(&HOST_FACTORIES, kind.into(), make);
 }
 
-/// Every host registration, as `(kind, fresh factory)` pairs.
-///
-/// Called by `PolicyFilter::new`. Factories are constructed here rather than
-/// handed out as closures so the lock is released before any of them runs.
-pub(super) fn host_plugin_factories() -> Vec<(String, Box<dyn ppe::PluginFactory>)> {
-    // Snapshot the closures first: a `make` that registers another kind
-    // takes the write lock, which would deadlock under a live read guard.
-    let makers: Vec<(String, PolicyPluginFactoryFn)> = HOST_FACTORIES
+/// Snapshot the host registrations for construction and FIPS validation.
+pub(super) fn host_plugin_makers() -> Vec<(String, PolicyPluginFactoryFn)> {
+    // Release the registry lock before running factories: a factory may
+    // register another kind and would otherwise deadlock on the write lock.
+    HOST_FACTORIES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|(kind, make)| (kind.clone(), Arc::clone(make)))
-        .collect();
-    makers.into_iter().map(|(kind, make)| (kind, make())).collect()
+        .collect()
 }
 
-/// How many kinds a host has registered. For diagnostics at startup.
-pub(super) fn host_plugin_count() -> usize {
-    HOST_FACTORIES
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
+/// A fresh factory for every snapshotted registration, as `(kind, factory)`.
+pub(super) fn host_plugin_factories(
+    makers: &[(String, PolicyPluginFactoryFn)],
+) -> Vec<(String, Box<dyn ppe::PluginFactory>)> {
+    makers.iter().map(|(kind, make)| (kind.clone(), make())).collect()
 }

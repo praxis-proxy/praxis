@@ -57,11 +57,12 @@ pub(in crate::http) fn body_limit_rejection(limit: usize, attempted: u64, phase:
 pub(in crate::http) fn declared_body_rejection(
     headers: &http::HeaderMap,
     pipeline: &FilterPipeline,
+    mode: BodyMode,
 ) -> Option<Rejection> {
     if headers.contains_key(http::header::TRANSFER_ENCODING) {
         return None;
     }
-    let limit = input_body_limit(pipeline)?;
+    let limit = input_body_limit(pipeline, mode)?;
     let length = headers
         .get(http::header::CONTENT_LENGTH)?
         .to_str()
@@ -77,8 +78,8 @@ pub(in crate::http) fn declared_body_rejection(
 
 /// Resolve the baseline input limit without imposing buffering on streams.
 /// Future modes use the absolute ceiling until their admission policy is defined.
-fn input_body_limit(pipeline: &FilterPipeline) -> Option<usize> {
-    let mode_limit = match pipeline.body_capabilities().request_body_mode {
+fn input_body_limit(pipeline: &FilterPipeline, mode: BodyMode) -> Option<usize> {
+    let mode_limit = match mode {
         BodyMode::StreamBuffer { max_bytes } => Some(
             max_bytes
                 .unwrap_or_else(|| pipeline.buffer_cap())
@@ -111,7 +112,8 @@ mod tests {
             ] {
                 headers.insert(http::header::CONTENT_LENGTH, value.parse()?);
                 assert_eq!(
-                    declared_body_rejection(&headers, &pipeline).map(|rejection| rejection.status),
+                    declared_body_rejection(&headers, &pipeline, pipeline.body_capabilities().request_body_mode)
+                        .map(|rejection| rejection.status),
                     (size > 10).then_some(413),
                     "only lengths above the limit must be rejected: {value:?}"
                 );
@@ -128,12 +130,15 @@ mod tests {
             let pipeline = buffered_pipeline(buffer, listener)?;
             headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("11"));
             assert_eq!(
-                declared_body_rejection(&headers, &pipeline).map(|rejection| rejection.status),
+                declared_body_rejection(&headers, &pipeline, pipeline.body_capabilities().request_body_mode)
+                    .map(|rejection| rejection.status),
                 Some(413)
             );
 
             headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("10"));
-            assert!(declared_body_rejection(&headers, &pipeline).is_none());
+            assert!(
+                declared_body_rejection(&headers, &pipeline, pipeline.body_capabilities().request_body_mode).is_none()
+            );
         }
         Ok(())
     }
@@ -143,13 +148,28 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("11"));
-        assert!(declared_body_rejection(&headers, &pipeline(None)?).is_none());
+        assert!(declared_body_rejection(&headers, &pipeline(None)?, BodyMode::Stream).is_none());
 
         headers.insert(
             http::header::TRANSFER_ENCODING,
             http::HeaderValue::from_static("chunked"),
         );
-        assert!(declared_body_rejection(&headers, &pipeline(Some(10))?).is_none());
+        assert!(declared_body_rejection(&headers, &pipeline(Some(10))?, BodyMode::Stream).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_buffer_does_not_limit_a_stream_below_the_listener_ceiling()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let pipeline = buffered_pipeline(10, 20)?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("15"));
+        assert!(declared_body_rejection(&headers, &pipeline, BodyMode::Stream).is_none());
+        headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("21"));
+        assert_eq!(
+            declared_body_rejection(&headers, &pipeline, BodyMode::Stream).map(|r| r.status),
+            Some(413)
+        );
         Ok(())
     }
 

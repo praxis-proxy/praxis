@@ -126,7 +126,7 @@ pub(super) fn scripted_pipeline(script: Script) -> FilterPipeline {
 
 /// A pipeline of one filter that follows `script`, with `settings` added to
 /// its entry.
-fn build_scripted(script: Script, settings: &str) -> FilterPipeline {
+pub(super) fn build_scripted(script: Script, settings: &str) -> FilterPipeline {
     let mut registry = FilterRegistry::with_builtins();
     let factory = FilterFactory::Http(Arc::new(move |_config| {
         Ok(Box::new(Scripted { script: script.clone() }))
@@ -457,6 +457,12 @@ impl Upstream {
         Self::listen(move |stream| answer_early(stream, reply)).await
     }
 
+    /// An upstream that answers with `reply` only after it has read one
+    /// byte of the request body.
+    pub(super) async fn answering_after_body() -> Self {
+        Self::listen(answer_after_body).await
+    }
+
     /// An upstream that reads each request head, answers with `reply`, and
     /// closes the connection, cutting short a body `reply` promised.
     pub(super) async fn answering_then_closing(reply: &'static [u8]) -> Self {
@@ -566,6 +572,26 @@ async fn answer_and_close(mut stream: TcpStream, reply: &'static [u8]) {
     if read_head(&mut stream).await && stream.write_all(reply).await.is_ok() {
         drop(stream.shutdown().await);
     }
+}
+
+/// Send a 200 only after Hyper decodes the first nonempty payload frame.
+async fn answer_after_body(stream: TcpStream) {
+    use http_body_util::{BodyExt as _, Empty};
+
+    let service = hyper::service::service_fn(|request: Request<Incoming>| async {
+        let mut body = request.into_body();
+        while let Some(frame) = body.frame().await.transpose()? {
+            if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                return Ok(Response::new(Empty::<Bytes>::new()));
+            }
+        }
+        std::future::pending::<Result<Response<Empty<Bytes>>, hyper::Error>>().await
+    });
+    drop(
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await,
+    );
 }
 
 /// Answer the request on `stream` with `reply` once its head arrived, then

@@ -22,7 +22,49 @@ pub fn http_send(addr: &str, request: &str) -> String {
     let mut stream = tcp_connect(addr);
 
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    http_send_on_connection(&mut stream, request)
+    let response = http_send_on_connection(&mut stream, request);
+    if announces_close(request) || announces_close(&response) {
+        await_server_close(&mut stream);
+    }
+    response
+}
+
+/// Longest wait for the server to close a connection it said it would close.
+const SERVER_CLOSE_WAIT: Duration = Duration::from_secs(1); // 1 s
+
+/// Whether an HTTP/1 message head says the connection closes after it:
+/// a `Connection: close` header, or HTTP/1.0 without `keep-alive`.
+fn announces_close(message: &str) -> bool {
+    let head = message.split("\r\n\r\n").next().unwrap_or_default();
+    let mut lines = head.lines();
+    let http10 = lines.next().is_some_and(|start| start.contains("HTTP/1.0"));
+    let connection = lines
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("connection"))
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let has = |token: &str| {
+        connection
+            .iter()
+            .any(|value| value.split(',').any(|item| item.trim() == token))
+    };
+    has("close") || (http10 && !has("keep-alive"))
+}
+
+/// Read until the server closes the connection, or [`SERVER_CLOSE_WAIT`]
+/// passes, before the caller drops it.
+///
+/// The side that closes a TCP connection first keeps it in `TIME_WAIT` for
+/// two maximum segment lifetimes. Dropping the stream as soon as the response
+/// is read races the server's own close, and when the client wins, its
+/// ephemeral port stays unusable for 30 s on macOS, whose 16,384-port range
+/// a test that makes thousands of requests then exhausts ("Can't assign
+/// requested address"). Letting the server close first keeps the `TIME_WAIT`
+/// on the server's listening port instead.
+fn await_server_close(stream: &mut TcpStream) {
+    let deadline = Instant::now() + SERVER_CLOSE_WAIT;
+    let mut sink = [0_u8; 512];
+    while matches!(read_chunk(stream, &mut sink, Some(deadline)), Ok(count) if count > 0) {}
 }
 
 /// Send a request on an existing HTTP/1.1 connection and read one response.
@@ -1009,6 +1051,39 @@ mod tests {
                 "framing must preserve the full response and allow the next request"
             );
         }
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn close_wait_is_one_deadline_when_the_server_keeps_sending() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let address = listener.local_addr().expect("address").to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0; RAW_GET.len()];
+            stream.read_exact(&mut request).expect("request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .expect("response");
+            // Each byte arrives well inside one read timeout, for longer than the close wait.
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(200));
+                if stream.write_all(b"\r\n").is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let response = http_send(&address, RAW_GET);
+        let elapsed = started.elapsed();
+        assert!(
+            response.ends_with("\r\n\r\nok"),
+            "the framed response should be returned"
+        );
+        assert!(
+            elapsed < SERVER_CLOSE_WAIT + Duration::from_secs(1),
+            "a peer that keeps sending must not extend the close wait past its deadline: {elapsed:?}"
+        );
         server.join().expect("server");
     }
 

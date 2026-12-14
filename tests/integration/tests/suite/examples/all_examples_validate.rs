@@ -36,6 +36,9 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
+        if requires_managed_websocket_embedder(&path, &root) {
+            continue;
+        }
         // The Hyper adapter rejects this Pingora-only passthrough config.
         #[cfg(feature = "hyper")]
         if path.file_name().is_some_and(|name| name == "websocket.yaml") {
@@ -58,10 +61,11 @@ fn every_example_resolves_its_pipelines() {
             continue;
         }
         #[cfg(not(feature = "forward-proxy"))]
-        if path
-            .file_name()
-            .is_some_and(|name| name == "forward-proxy.yaml" || name == "forward-proxy-ip-acl.yaml")
-        {
+        if path.file_name().is_some_and(|name| {
+            name == "forward-proxy.yaml"
+                || name == "forward-proxy-ip-acl.yaml"
+                || name == "forward-proxy-local-service.yaml"
+        }) {
             continue;
         }
         let relative = path.strip_prefix(&root).expect("example under root");
@@ -83,6 +87,12 @@ fn every_example_resolves_its_pipelines() {
         "examples must pass the same pipeline validation as startup:\n{}",
         failures.join("\n")
     );
+}
+
+/// The managed callout example requires the embedded bridge registered by
+/// the functional test `managed_callout_streams_and_cancels`.
+fn requires_managed_websocket_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
+    path == root.join("protocols/managed-websocket-callout.yaml")
 }
 
 #[test]
@@ -454,6 +464,7 @@ fn feature_exception_respects_config_phase() {
 /// Built-in filters that exist only behind a build feature, so an example
 /// using one is skipped when this test binary lacks the feature.
 const GATED_FILTERS: &[(&str, bool)] = &[
+    ("bandwidth_limit", cfg!(feature = "bandwidth")),
     ("basic_auth", cfg!(feature = "basic-auth-filter")),
     ("cloud_events", cfg!(feature = "cloud-events-filter")),
     ("iterative_request_router", cfg!(feature = "iterative-request-router")),
@@ -693,6 +704,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/assertions-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-secret-refresh.yaml" => &[ExternalFile {
+            path: "/etc/praxis/secret-refresh-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-request-context.yaml" => &[ExternalFile {
             path: "/etc/praxis/request-context-policy.yaml",
             loader: FileLoader::Policy,
@@ -709,12 +724,24 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/admission-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-basic.yaml" => &[ExternalFile {
+            path: "/etc/praxis/basic-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-file-secret.yaml" => &[ExternalFile {
+            path: "/etc/praxis/file-secret-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-http.yaml" => &[ExternalFile {
             path: "/etc/praxis/http-policy.yaml",
             loader: FileLoader::Policy,
         }],
         "security/policy-llm-input.yaml" => &[ExternalFile {
             path: "/etc/praxis/llm-input-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-mcp-response.yaml" => &[ExternalFile {
+            path: "/etc/praxis/mcp-response-policy.yaml",
             loader: FileLoader::Policy,
         }],
         _ => &[],

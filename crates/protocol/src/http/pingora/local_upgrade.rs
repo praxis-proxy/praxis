@@ -11,6 +11,15 @@ use pingora_proxy::Session;
 
 use crate::http::upgrade::{self, WebSocketOffer};
 
+/// Preserve the WebSocket switch while removing other hop-by-hop fields.
+const SWITCH_HEADER_POLICY: praxis_core::next_hop_headers::StripHopByHopOptions<'static> =
+    praxis_core::next_hop_headers::StripHopByHopOptions {
+        static_headers: praxis_core::reserved_headers::RESPONSE_HOP_BY_HOP_HEADERS,
+        upgrade: praxis_core::next_hop_headers::UpgradePreserve::If101 { is_101: true },
+        restore_chunked_framing: false,
+        suppress_chunked_restore_on_websocket: true,
+    };
+
 /// The client offer and request target captured before request filters run.
 pub struct PreparedLocalWebSocket {
     /// Validated negotiation fields and computed acceptance.
@@ -71,7 +80,7 @@ impl PreparedLocalWebSocket {
     pub(super) async fn commit_filtered(
         self,
         session: &mut Session,
-        response: praxis_filter::Response,
+        mut response: praxis_filter::Response,
     ) -> Result<LocalWebSocket<'_>> {
         self.validate(session)?;
         upgrade::validate_response(&self.offer, &response.headers)
@@ -88,6 +97,10 @@ impl PreparedLocalWebSocket {
         {
             return Error::e_explain(ErrorType::InternalError, "invalid filtered local WebSocket handshake");
         }
+        praxis_core::next_hop_headers::strip_hop_by_hop(&mut response.headers, SWITCH_HEADER_POLICY);
+        response
+            .headers
+            .insert(header::CONNECTION, http::HeaderValue::from_static("Upgrade"));
         let mut head = ResponseHeader::build(response.status, Some(response.headers.len()))?;
         head.set_version(Version::HTTP_11);
         for (name, value) in &response.headers {
@@ -189,6 +202,11 @@ impl<'a> LocalWebSocket<'a> {
             .write_response_header(Box::new(head))
             .await?;
         Ok(Self { session })
+    }
+
+    /// Shut down the HTTP/1 transport after exchanging Close frames.
+    pub(super) async fn shutdown(&mut self) {
+        self.session.as_downstream_mut().shutdown().await;
     }
 
     /// Read a transport chunk, including bytes prefetched with the request head.

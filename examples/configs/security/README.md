@@ -30,6 +30,9 @@ and absolute-form requests, gated by a destination allowlist, by `ip_acl`/`polic
 or both. An enabled block with neither is rejected at load. That check is for
 the presence of a control, not its strictness: an `ip_acl` with no entries
 admits every client, so keep its `allow` list narrow.
+A destination rule can also list one IP address and port, such as a service
+on the proxy's own host; see
+[forward-proxy-local-service.yaml](forward-proxy-local-service.yaml).
 
 The category also holds `basic_auth`, `csrf`, `ip_acl`, `credential_injection`,
 `forwarded_headers`, and `peer_identity_trust`.

@@ -4,6 +4,7 @@
 //! Tests for pipeline construction, body capabilities, execution, and ordering warnings.
 
 mod activity_metrics;
+mod body_participation;
 
 use std::{
     collections::HashMap,
@@ -1229,6 +1230,63 @@ fn response_body_condition_when_match_executes_filter_with_ctx_header() {
         1,
         "response body filter should execute when ctx response status matches"
     );
+}
+
+#[test]
+fn response_body_returns_the_lent_header_on_return_and_unwind() {
+    let pipeline =
+        make_pipeline_with_response_conditions(vec![(Box::new(PanicAtEndOfStream), vec![when_status(&[200])])]);
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut resp = crate::context::Response {
+        status: StatusCode::OK,
+        headers: HeaderMap::from_iter([(::http::header::HeaderName::from_static("x-kept"), "1".parse().unwrap())]),
+    };
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.response_header = Some(&mut resp);
+
+    let mut body = Some(Bytes::from_static(b"chunk"));
+    let _action = pipeline.execute_http_response_body(&mut ctx, &mut body, false).unwrap();
+    assert!(ctx.response_header.is_some(), "a normal return puts the header back");
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pipeline.execute_http_response_body(&mut ctx, &mut None, true)
+    }));
+
+    assert!(unwound.is_err(), "the matching body hook must run and unwind");
+    let header = ctx
+        .response_header
+        .as_deref()
+        .expect("an unwinding hook leaves the header lent back");
+    assert_eq!(header.status, StatusCode::OK);
+    assert_eq!(header.headers.get("x-kept").unwrap(), "1");
+}
+
+/// Response-body filter that unwinds at end of stream.
+struct PanicAtEndOfStream;
+
+#[async_trait]
+impl HttpFilter for PanicAtEndOfStream {
+    fn name(&self) -> &'static str {
+        "panic_at_end_of_stream"
+    }
+
+    async fn on_request(&self, _ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    fn on_response_body(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        assert!(!end_of_stream, "body hook unwinds at end of stream");
+        Ok(FilterAction::Continue)
+    }
 }
 
 #[tokio::test]
@@ -3588,6 +3646,8 @@ async fn skip_to_excludes_skipped_filters_from_response() {
     );
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3613,6 +3673,7 @@ async fn skip_to_excludes_skipped_filters_from_response() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -3676,6 +3737,8 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
     );
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3701,6 +3764,7 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -3742,6 +3806,8 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
     let log: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3786,6 +3852,7 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -3821,6 +3888,8 @@ async fn all_executed_filters_run_on_response() {
     let log: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3865,6 +3934,7 @@ async fn all_executed_filters_run_on_response() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -4056,6 +4126,8 @@ async fn skipped_filter_skips_its_branches() {
     parent.branches = vec![branch];
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -4081,6 +4153,7 @@ async fn skipped_filter_skips_its_branches() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -5691,6 +5764,7 @@ fn with_body_indices(mut pipeline: FilterPipeline) -> FilterPipeline {
     pipeline.request_head_filter_indices = super::body::request_head_filter_indices(&pipeline.filters);
     pipeline.shielded_admitter_indices = super::body::shielded_admitter_indices(&pipeline.filters);
     pipeline.request_body_filter_indices = request;
+    pipeline.conditional_request_body_indices = super::body::conditional_request_body_indices(&pipeline.filters);
     pipeline.response_body_filter_indices = response;
     pipeline.selected_upstream_request_body_filter_indices =
         super::body::selected_upstream_request_body_indices(&pipeline.filters);
@@ -5706,6 +5780,8 @@ fn with_body_indices(mut pipeline: FilterPipeline) -> FilterPipeline {
 /// explicit body capabilities (defaults everywhere else).
 fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilter>) -> FilterPipeline {
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -5731,6 +5807,7 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6154,6 +6231,8 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
     let body_capabilities = compute_body_capabilities(&filters);
 
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6179,6 +6258,7 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6200,6 +6280,8 @@ fn make_pipeline_with_conditions(
     let body_capabilities = compute_body_capabilities(&filters);
 
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6225,6 +6307,7 @@ fn make_pipeline_with_conditions(
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6246,6 +6329,8 @@ fn make_pipeline_with_response_conditions(
     let body_capabilities = compute_body_capabilities(&filters);
 
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6271,6 +6356,7 @@ fn make_pipeline_with_response_conditions(
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]
@@ -6953,6 +7039,8 @@ fn streaming_capability_not_detected_for_normal_filter() {
 fn streaming_capability_detected_when_filter_declares_it() {
     let streaming_pf = super::test_filters::streaming_capable_filter();
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -6978,6 +7066,7 @@ fn streaming_capability_detected_when_filter_declares_it() {
         request_head_filter_indices: Vec::new(),
         shielded_admitter_indices: Vec::new(),
         request_body_filter_indices: Vec::new(),
+        conditional_request_body_indices: Vec::new(),
         response_body_filter_indices: Vec::new(),
         selected_upstream_request_body_filter_indices: Vec::new(),
         #[cfg(feature = "bound-upstream-request-body")]

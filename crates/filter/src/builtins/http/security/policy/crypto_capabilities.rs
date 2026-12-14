@@ -68,7 +68,7 @@ fn a_fips_selection_without_the_limiter_is_not_blocked() {
         "no unvalidated combination is compiled"
     );
     assert_eq!(
-        assess_fips(0, &report),
+        assess_fips(0, 0, &report),
         None,
         "a safe FIPS selection without host plugins must not block"
     );
@@ -85,7 +85,7 @@ fn the_limiter_with_the_fips_backend_blocks_fips() {
         "the refusal must name the limiter and say it is unvalidated: {reason}"
     );
     assert!(
-        assess_fips(0, &ppe::crypto_capability_report()).is_some(),
+        assess_fips(0, 0, &ppe::crypto_capability_report()).is_some(),
         "the combination must block FIPS even without host plugins"
     );
 }
@@ -93,11 +93,23 @@ fn the_limiter_with_the_fips_backend_blocks_fips() {
 #[test]
 fn a_registered_host_plugin_blocks_fips_even_with_a_safe_report() {
     let report = ppe::crypto_capability_report();
-    let Some(reason) = assess_fips(1, &report) else {
+    let Some(reason) = assess_fips(1, 0, &report) else {
         panic!("an unreviewed host plugin must block FIPS");
     };
     assert!(
         reason.contains("host policy plugin"),
-        "the refusal must name the host plugins: {reason}"
+        "the refusal must name the host plugins"
+    );
+}
+
+#[test]
+fn a_registered_host_secret_provider_blocks_fips_even_with_a_safe_report() {
+    let report = ppe::crypto_capability_report();
+    let Some(reason) = assess_fips(0, 1, &report) else {
+        panic!("an unreviewed host secret provider must block FIPS");
+    };
+    assert!(
+        reason.contains("host secret provider"),
+        "the refusal must name the host secret providers"
     );
 }

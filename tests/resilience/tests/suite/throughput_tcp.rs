@@ -13,7 +13,7 @@ use std::{
 use praxis_core::config::Config;
 use praxis_test_utils::{free_port, wait_for_tcp};
 
-use crate::throughput_utils::{BenchResult, assert_performance, report_results};
+use crate::throughput_utils::{BenchResult, assert_performance, exclusive_measurement, report_results};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -122,6 +122,7 @@ fn run_tcp_benchmark(
     concurrency: usize,
     warmup: usize,
 ) -> BenchResult {
+    let _measuring = exclusive_measurement();
     for _ in 0..warmup {
         tcp_echo_roundtrip(addr, message);
     }

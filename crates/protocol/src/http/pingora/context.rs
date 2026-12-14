@@ -3,10 +3,18 @@
 
 //! Per-request context that carries filter pipeline results through Pingora's request/response lifecycle hooks.
 
-use std::{collections::VecDeque, net::IpAddr, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
 
 use bytes::Bytes;
-use praxis_core::{connectivity::Upstream, server::LifecycleHandle};
+use praxis_core::{
+    connectivity::{Upstream, normalize_mapped_socket_addr},
+    server::LifecycleHandle,
+};
 use praxis_filter::{BodyBuffer, BodyMode, FilterPipeline, Request, Response, TrustedHeaderMutation};
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::Span;
@@ -76,6 +84,12 @@ pub struct PingoraRequestCtx {
 
     /// Downstream client IP address.
     pub client_addr: Option<IpAddr>,
+
+    /// Downstream client address and port.
+    pub client_socket_addr: Option<SocketAddr>,
+
+    /// Local address and port the downstream connection arrived on.
+    pub local_socket_addr: Option<SocketAddr>,
 
     /// HTTP version of the downstream client request.
     ///
@@ -374,6 +388,12 @@ pub struct PingoraRequestCtx {
     #[cfg(feature = "pingora")]
     pub(crate) rejection_cleanup_pending: bool,
 
+    /// The upstream's final response head also ended its stream, so Pingora
+    /// will deliver no body task. Set per head and consumed by
+    /// `response_filter`, so it never outlives the attempt that produced it.
+    #[cfg(feature = "pingora")]
+    pub(crate) upstream_head_ended_stream: bool,
+
     /// Whether the response was delivered to completion: a bodyless
     /// response finished its response phase, or the response body
     /// reached end-of-stream. When still `false` in the `logging()`
@@ -407,6 +427,9 @@ pub struct PingoraRequestCtx {
     /// Shared with the filter contexts the phases run on rather than copied,
     /// so a cancelled phase cannot strand the slot or release it twice.
     pub cluster_admission: Option<Arc<praxis_core::retry::AdmissionLease>>,
+
+    /// The selected endpoint reservation, owned across filter phases.
+    pub endpoint_lease: Option<Arc<praxis_filter::EndpointLease>>,
 
     /// Reselector for alternate-host selection on retry.
     pub endpoint_reselector: Option<Arc<praxis_filter::EndpointReselector>>,
@@ -476,6 +499,8 @@ macro_rules! filter_context {
             body_done_indices: std::mem::take(&mut $ctx.cached_body_done_indices),
             branch_iterations: std::collections::HashMap::new(),
             client_addr: $ctx.client_addr,
+            client_socket_addr: $ctx.client_socket_addr,
+            local_socket_addr: $ctx.local_socket_addr,
             cluster: $ctx.cluster.take(),
             current_filter_id: None,
             downstream_tls: $ctx.downstream_tls,
@@ -519,6 +544,7 @@ macro_rules! filter_context {
             route_retry_policy: $ctx.route_retry_policy.clone(),
             hedge_policy: $ctx.hedge_policy.clone(),
             cluster_admission: $ctx.cluster_admission.clone(),
+            endpoint_lease: $ctx.endpoint_lease.take(),
             endpoint_reselector: $ctx.endpoint_reselector.clone(),
             pinned_endpoint_address: None,
             time_source: $pipeline.time_source(),
@@ -528,6 +554,16 @@ macro_rules! filter_context {
 }
 
 impl PingoraRequestCtx {
+    /// Record the downstream connection's client and local addresses.
+    ///
+    /// IPv4-mapped IPv6 addresses are normalized to IPv4, and `client_addr`
+    /// takes the client's IP, so it always matches `client_socket_addr`.
+    pub fn record_downstream_addrs(&mut self, client: Option<SocketAddr>, local: Option<SocketAddr>) {
+        self.client_socket_addr = client.map(normalize_mapped_socket_addr);
+        self.client_addr = self.client_socket_addr.map(|addr| addr.ip());
+        self.local_socket_addr = local.map(normalize_mapped_socket_addr);
+    }
+
     /// Build an [`HttpFilterContext`] using an external request reference.
     ///
     /// Takes `cluster` and `upstream` from `self` (leaving `None`
@@ -607,6 +643,44 @@ impl PingoraRequestCtx {
         Some((filter_context!(self, pipeline, request, None), response_header))
     }
 
+    /// Lend request state to a response-body filter context until the loan drops.
+    ///
+    /// Like [`response_body_context_for`], but every field the context takes
+    /// from `self` goes back when the returned [`ResponseBodyLoan`] drops,
+    /// whether the body hooks returned, unwound, or were cancelled.
+    ///
+    /// Returns `None` when `request_snapshot` is not set.
+    ///
+    /// [`response_body_context_for`]: Self::response_body_context_for
+    pub(crate) fn lend_response_body_context<'a>(
+        &'a mut self,
+        pipeline: &'a FilterPipeline,
+    ) -> Option<ResponseBodyLoan<'a>> {
+        let request = self.request_snapshot.as_ref()?;
+        let context = filter_context!(self, pipeline, request, None);
+        Some(ResponseBodyLoan {
+            context,
+            response_header: self.response_header_snapshot.as_ref(),
+            home: LoanHome {
+                attempted_endpoints: &mut self.attempted_endpoints,
+                body_done_indices: &mut self.cached_body_done_indices,
+                cluster: &mut self.cluster,
+                endpoint_lease: &mut self.endpoint_lease,
+                executed_branch_filters: &mut self.cached_executed_branch_filters,
+                executed_filter_indices: &mut self.cached_executed_filter_indices,
+                extensions: &mut self.extensions,
+                filter_metadata: &mut self.filter_metadata,
+                filter_results: &mut self.filter_results,
+                filter_state: &mut self.filter_state,
+                pre_read_mutations: &mut self.pre_read_mutations,
+                response_body_bytes: &mut self.response_body_bytes,
+                rewritten_path: &mut self.rewritten_path,
+                structured_metadata: &mut self.structured_metadata,
+                upstream: &mut self.upstream,
+            },
+        })
+    }
+
     /// Pin the current pipeline for this request's entire lifecycle.
     ///
     /// Clones the [`Arc`] from the [`ArcSwap`] and stores it in
@@ -655,6 +729,84 @@ impl PingoraRequestCtx {
     }
 }
 
+/// A response-body filter context holding state lent by [`PingoraRequestCtx`].
+///
+/// The context borrows the request snapshot, so the fields it takes are
+/// borrowed one by one beside it rather than through `&mut` on the whole
+/// request context. `Drop` is the only write-back: a body hook that
+/// unwinds (or, once body hooks await, a cancelled call) still returns
+/// the state that `logging()`, completion observers, and bandwidth
+/// accounting read afterwards.
+pub(crate) struct ResponseBodyLoan<'a> {
+    /// Filter context the body hooks run against.
+    pub(crate) context: praxis_filter::HttpFilterContext<'a>,
+    /// Response head saved during the response phase, for `response_conditions`.
+    pub(crate) response_header: Option<&'a Response>,
+    /// Where each lent field returns on drop.
+    home: LoanHome<'a>,
+}
+
+impl Drop for ResponseBodyLoan<'_> {
+    fn drop(&mut self) {
+        self.home.restore(&mut self.context);
+    }
+}
+
+/// The [`PingoraRequestCtx`] fields `filter_context!` takes, borrowed apart.
+struct LoanHome<'a> {
+    /// Home of [`PingoraRequestCtx::attempted_endpoints`].
+    attempted_endpoints: &'a mut Vec<Arc<str>>,
+    /// Home of [`PingoraRequestCtx::cached_body_done_indices`].
+    body_done_indices: &'a mut Vec<bool>,
+    /// Home of [`PingoraRequestCtx::cluster`].
+    cluster: &'a mut Option<Arc<str>>,
+    /// Home of [`PingoraRequestCtx::endpoint_lease`].
+    endpoint_lease: &'a mut Option<Arc<praxis_filter::EndpointLease>>,
+    /// Home of [`PingoraRequestCtx::cached_executed_branch_filters`].
+    executed_branch_filters: &'a mut Vec<bool>,
+    /// Home of [`PingoraRequestCtx::cached_executed_filter_indices`].
+    executed_filter_indices: &'a mut Vec<bool>,
+    /// Home of [`PingoraRequestCtx::extensions`].
+    extensions: &'a mut praxis_filter::RequestExtensions,
+    /// Home of [`PingoraRequestCtx::filter_metadata`].
+    filter_metadata: &'a mut praxis_filter::FilterMetadata,
+    /// Home of [`PingoraRequestCtx::filter_results`].
+    filter_results: &'a mut std::collections::HashMap<&'static str, praxis_filter::FilterResultSet>,
+    /// Home of [`PingoraRequestCtx::filter_state`].
+    filter_state: &'a mut std::collections::HashMap<usize, Box<dyn std::any::Any + Send + Sync>>,
+    /// Home of [`PingoraRequestCtx::pre_read_mutations`].
+    pre_read_mutations: &'a mut Vec<TrustedHeaderMutation>,
+    /// Home of [`PingoraRequestCtx::response_body_bytes`].
+    response_body_bytes: &'a mut u64,
+    /// Home of [`PingoraRequestCtx::rewritten_path`].
+    rewritten_path: &'a mut Option<String>,
+    /// Home of [`PingoraRequestCtx::structured_metadata`].
+    structured_metadata: &'a mut std::collections::HashMap<String, serde_json::Value>,
+    /// Home of [`PingoraRequestCtx::upstream`].
+    upstream: &'a mut Option<Upstream>,
+}
+
+impl LoanHome<'_> {
+    /// Move every lent field from `context` back to its home.
+    fn restore(&mut self, context: &mut praxis_filter::HttpFilterContext<'_>) {
+        *self.attempted_endpoints = std::mem::take(&mut context.attempted_endpoints);
+        *self.body_done_indices = std::mem::take(&mut context.body_done_indices);
+        *self.cluster = context.cluster.take();
+        *self.endpoint_lease = context.endpoint_lease.take();
+        *self.executed_branch_filters = std::mem::take(&mut context.executed_branch_filters);
+        *self.executed_filter_indices = std::mem::take(&mut context.executed_filter_indices);
+        *self.extensions = std::mem::take(&mut context.extensions);
+        *self.filter_metadata = std::mem::take(&mut context.filter_metadata);
+        *self.filter_results = std::mem::take(&mut context.filter_results);
+        *self.filter_state = std::mem::take(&mut context.filter_state);
+        *self.pre_read_mutations = std::mem::take(&mut context.pre_read_mutations);
+        *self.response_body_bytes = context.response_body_bytes;
+        *self.rewritten_path = context.rewritten_path.take();
+        *self.structured_metadata = std::mem::take(&mut context.structured_metadata);
+        *self.upstream = context.upstream.take();
+    }
+}
+
 impl Default for PingoraRequestCtx {
     #[expect(
         clippy::too_many_lines,
@@ -673,6 +825,8 @@ impl Default for PingoraRequestCtx {
             cached_executed_branch_filters: Vec::new(),
             cached_executed_filter_indices: Vec::new(),
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             lifecycle: None,
             client_http_version: None,
             cluster: None,
@@ -724,6 +878,8 @@ impl Default for PingoraRequestCtx {
             pending_rejection: None,
             #[cfg(feature = "pingora")]
             rejection_cleanup_pending: false,
+            #[cfg(feature = "pingora")]
+            upstream_head_ended_stream: false,
             retries: 0,
             rewritten_path: None,
             selected_endpoint_index: None,
@@ -732,6 +888,7 @@ impl Default for PingoraRequestCtx {
             route_retry_policy: None,
             hedge_policy: None,
             cluster_admission: None,
+            endpoint_lease: None,
             endpoint_reselector: None,
             pending_backoff: None,
             prior_attempt_sni: None,
@@ -771,6 +928,30 @@ mod tests {
     fn default_state_has_no_client_addr() {
         let ctx = default_ctx();
         assert!(ctx.client_addr.is_none(), "default client_addr should be None");
+    }
+
+    #[test]
+    fn recorded_downstream_addrs_are_normalized_and_agree() {
+        let mut ctx = default_ctx();
+        ctx.record_downstream_addrs(
+            Some("[::ffff:192.0.2.7]:50123".parse().unwrap()),
+            Some("[::ffff:127.0.0.1]:8080".parse().unwrap()),
+        );
+        assert_eq!(
+            ctx.client_socket_addr,
+            Some("192.0.2.7:50123".parse().unwrap()),
+            "the mapped client keeps its port"
+        );
+        assert_eq!(
+            ctx.client_addr,
+            Some("192.0.2.7".parse().unwrap()),
+            "IP matches the socket"
+        );
+        assert_eq!(
+            ctx.local_socket_addr,
+            Some("127.0.0.1:8080".parse().unwrap()),
+            "the mapped local address is IPv4"
+        );
     }
 
     #[test]

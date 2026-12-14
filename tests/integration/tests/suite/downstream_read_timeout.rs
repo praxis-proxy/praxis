@@ -197,7 +197,7 @@ impl UploadBackend {
         let worker = std::thread::spawn(move || {
             let mut handlers = Vec::new();
             while !worker_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((stream, _)) => {
                         let sender = sender.clone();
                         handlers.push(std::thread::spawn(move || handle_upload(stream, &sender)));

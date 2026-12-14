@@ -274,7 +274,7 @@ impl RestartableBackend {
             let listener = TcpListener::bind(format!("127.0.0.1:{port}")).expect("bind for restart");
             drop(listener.set_nonblocking(true));
             while running.load(Ordering::SeqCst) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut stream, _)) => {
                         let body = body.clone();
                         std::thread::spawn(move || {

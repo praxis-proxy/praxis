@@ -4,7 +4,7 @@
 //! Shared benchmark harness for Praxis system benchmarks.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -104,11 +104,27 @@ pub(crate) struct BenchResult {
 // Benchmark Runner
 // -----------------------------------------------------------------------------
 
+/// Serializes the measured phase of every throughput benchmark.
+static MEASUREMENT: Mutex<()> = Mutex::new(());
+
+/// Hold while a benchmark warms up and measures, so benchmarks never run
+/// their timed phases at the same time.
+///
+/// The test harness runs one test per core, so on a many-core host every
+/// benchmark would otherwise measure at once, each with its own client
+/// threads and proxy, and each would see a fraction of the machine. The
+/// floors are sized for a benchmark that shares the host only with the
+/// suite's other tests, as on a four-core CI runner.
+pub(crate) fn exclusive_measurement() -> MutexGuard<'static, ()> {
+    MEASUREMENT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Run a benchmark using a custom request function.
 pub(crate) fn run_benchmark<F>(config: &BenchConfig, addr: &str, make_request: F) -> BenchResult
 where
     F: Fn(&str) -> (u16, String) + Send + Sync + 'static,
 {
+    let _measuring = exclusive_measurement();
     let addr_owned = addr.to_owned();
     for _ in 0..config.warmup {
         make_request(&addr_owned);

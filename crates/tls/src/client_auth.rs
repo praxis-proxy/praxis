@@ -22,7 +22,7 @@ use rustls::{
 };
 
 #[cfg(feature = "spiffe")]
-use crate::spiffe::{PeerAuth, authorize_peer};
+use crate::spiffe::{PeerAuth, authorize_peer, signing_intermediates};
 use crate::{ClientCertMode, TlsError};
 
 // -----------------------------------------------------------------------------
@@ -153,8 +153,9 @@ impl ClientCertVerifier for NamedPeerVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        // RFC 5280 §6: chain before name.
-        let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        // RFC 5280 §6: chain before name, built only from intermediates that may sign.
+        let intermediates = signing_intermediates(intermediates);
+        let verified = self.inner.verify_client_cert(end_entity, &intermediates, now)?;
 
         // X509-SVID leaf, then allowlist. Log why a peer was rejected so an
         // operator can tell an invalid SVID from an allowlist miss; the peer sees

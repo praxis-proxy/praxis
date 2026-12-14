@@ -6,6 +6,39 @@ context access, and short-circuit behavior. For a first filter, follow the
 filter crate. The [filter system documentation](../filters/README.md) is the
 API reference.
 
+## Request-specific body processing
+
+Use existing filter conditions to limit full-body inspection to an endpoint:
+
+```yaml
+- filter: my_inspector
+  conditions:
+    - when:
+        methods: [POST]
+        path: /inspect
+```
+
+Before reading a request body, Core excludes request-body requirements proven
+inactive by the original method/path. The normal condition dispatcher also
+skips their hooks when another filter requires buffering. A matching `unless`
+excludes a filter only when its whole predicate is decidable at this point.
+Header, gRPC, and upstream predicates remain conservative because early
+method/path evaluation cannot settle them. The same target exclusion covers
+pre-read, bound-upstream, and selected-upstream body participants. Other
+applicable filters and configured transfer/buffer limits still apply.
+
+Custom protocol adapters must call
+`pipeline.request_body_mode_for(&request)` before reading a request body.
+`pipeline.body_capabilities().request_body_mode` remains the conservative
+static inventory: existing adapters still compile and retain legacy buffering
+and buffer limits until migrated. Response capabilities still use the inventory.
+
+Matching full-JSON inspections still wait for end-of-stream. A prefix can
+contain a useful field while later bytes contain malformed JSON or duplicate
+members. This API does not introduce early forwarding: the current pre-read
+pass records `Release` but continues reading to end-of-stream. An early-release
+implementation must preserve other readers, writers, limits, and retry replay.
+
 ## Auto-Discovery (Recommended)
 
 An external filter crate registers itself at build time. Praxis needs a
@@ -539,7 +572,7 @@ What the executor does with a staged cluster:
 - **Admission.** Staging a callout claims one of the cluster's
   `max_connections` slots, held across retries until its response ends (for
   a streaming callout, until the body finishes or is dropped). A callout
-  staged at a cluster at its ceiling fails without dialing.
+  that needs a fresh slot fails without dialing when the cluster is full.
 - **Pinning.** `ctx.upstream` is re-pinned after the request phase and after
   the selected-upstream body phase, so a chain filter cannot retarget the
   callout. If a chain filter changes `ctx.cluster` (a `router`, say), the
@@ -614,7 +647,13 @@ A pinned callout differs from the rules above in four ways:
 - Like a `load_balancer` session-affinity pin, it doesn't count toward the
   in-flight load that strategies such as `least_connections` and `p2c` track.
 
-Admission, passive health, credentials, and the cluster's TLS, authority, and
+An address pin claims its own `max_connections` slot. To reply to an open
+cluster stream, insert the destination returned by `dialed.follow_up()` into
+the reply's extensions. It targets the stream's resolved cluster and endpoint
+and shares its admission, so the reply can proceed when the cluster is full.
+Once the shared slot is released, staging that destination claims a fresh slot.
+
+Passive health, credentials, and the cluster's TLS, authority, and
 connection options apply as for any staged callout. The executor removes
 `DialedEndpoint` from the extensions before the outbound chain runs, so chain
 filters cannot read or replace it.

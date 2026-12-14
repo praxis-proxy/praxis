@@ -55,6 +55,8 @@ openssl = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 serde_yaml = { workspace = true }
+# An explicitly bound source port for `refusing_addr` (net/port.rs).
+socket2 = { workspace = true }
 tempfile = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }

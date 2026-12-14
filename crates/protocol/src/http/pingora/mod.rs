@@ -94,7 +94,8 @@ impl Protocol for PingoraHttp {
         }
 
         let options = handler::HttpHandlerOptions::default()
-            .with_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
+            .with_allow_private_upstreams(config.insecure_options.allow_private_upstreams)
+            .with_allow_private_endpoints(config.insecure_options.allow_private_endpoints);
         let mut cert_watcher_shutdowns = crate::cert_watcher_shutdowns::RegistrationWatchers::default();
         let lifecycle = server.lifecycle();
         for listener in &http_listeners {
@@ -168,6 +169,7 @@ mod tests {
             address: "127.0.0.1:8080".to_owned(),
             protocol,
             cluster: None,
+            http1_only: false,
             downstream_keepalive_timeout_ms: None,
             downstream_read_timeout_ms: None,
             filter_chains: vec![],

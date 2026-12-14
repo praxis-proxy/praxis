@@ -497,9 +497,13 @@ fn resolve_listener_pipeline(config: &Config, listener: &Listener, registry: &Fi
         .for_listener(listener)
         .unwrap_or_else(|err| panic!("{err}"));
 
+    #[cfg(feature = "pingora")]
+    let registry = registry.for_pingora_listener(listener);
+    #[cfg(not(feature = "pingora"))]
+    let registry = registry.for_protocol(listener.protocol);
     let mut pipeline = FilterPipeline::build_with_chains(
         &mut entries,
-        registry,
+        &registry,
         &chains,
         &config.insecure_options,
         &config.clusters,
@@ -861,12 +865,15 @@ where
         .then(admin::install_prometheus_admin_recorder);
 
     if let Some(metrics_addr) = &config.admin.metrics_address {
-        admin::add_health_endpoint_with_pipelines(
+        let lifecycle = runtime.lifecycle();
+        admin::add_health_endpoint_with_pipelines_and_policy(
             &mut runtime,
             metrics_addr,
             Some(Arc::clone(&health_registry)),
             config.admin.verbose,
             Some((Arc::clone(&pipelines), Arc::clone(&listener_meta))),
+            config.admin.readiness,
+            Some(lifecycle),
         );
     }
 
@@ -1730,7 +1737,7 @@ insecure_options:
             let thread_stop = Arc::clone(&stop);
             let endpoint = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Acquire) {
-                    match listener.accept() {
+                    match crate::net::port::accept_blocking(&listener) {
                         Ok((stream, _)) => {
                             sender.send(()).expect("report health probe");
                             drop(stream);

@@ -151,8 +151,13 @@ fn run_container(engine: &str, port: u16) -> String {
         .to_owned()
 }
 
-/// Detect the container engine to use.
-fn detect_container_engine() -> String {
+/// Detect the container engine to use: `CONTAINER_ENGINE` when set, else
+/// `podman`, else `docker`.
+///
+/// # Panics
+///
+/// Panics if no container engine is found.
+pub fn detect_container_engine() -> String {
     if let Ok(engine) = std::env::var("CONTAINER_ENGINE") {
         return engine;
     }

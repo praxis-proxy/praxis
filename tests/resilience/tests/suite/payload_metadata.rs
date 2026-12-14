@@ -438,7 +438,7 @@ fn event_peer() -> EventPeer {
             if flag.load(Ordering::Relaxed) {
                 return Err(io::Error::other("SSE source cancelled before accept"));
             }
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
                 Err(error) => return Err(error),

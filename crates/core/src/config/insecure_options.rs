@@ -185,7 +185,8 @@ pub struct InsecureOptions {
     pub allow_open_security_filters: bool,
 
     /// Allow cluster endpoints to resolve to loopback, link-local,
-    /// or cloud metadata addresses.
+    /// or cloud metadata addresses, and forward-proxy
+    /// `allow_destinations` rules to list such an address.
     pub allow_private_endpoints: bool,
 
     /// Allow health checks to loopback/metadata addresses. The probed
@@ -201,7 +202,8 @@ pub struct InsecureOptions {
     ///
     /// Literal `host:port` upstreams are not affected: they cannot be
     /// substituted by a resolver, and are gated at config time by
-    /// [`allow_private_endpoints`].
+    /// [`allow_private_endpoints`]. Neither is an IP address a forward-proxy
+    /// `allow_destinations` rule lists, on its port.
     ///
     /// Prefer a cluster's [`trusted_private_endpoints`] to trust one hostname.
     ///

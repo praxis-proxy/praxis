@@ -137,7 +137,7 @@ impl DelayedBackend {
         let active = Arc::clone(&running);
         let worker = std::thread::spawn(move || {
             while active.load(Ordering::Acquire) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((stream, _)) => delayed_response(stream, &delivered),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));

@@ -31,10 +31,13 @@ approval service, or session store. To build with fewer plugins, see
 
 An HR employee can read compensation records; an engineer's request is denied
 before it reaches the backend. Route rules decide using attributes from
-verified JWT or API-key identities, and PPE can resolve the user, client, and
-workload identities independently. Rules can also call embedded Cedar, CEL,
-or OPA/Rego decision points. See the [tool-access example][tool-access],
-[HTTP routing][http], and [PDP integration][pdp].
+verified JWT, API-key, OAuth introspection, or Kubernetes TokenReview
+identities, and PPE can resolve the user, client, and workload identities
+independently. Revocation checks can confirm with the issuer that a token is
+still active. Rules can also call embedded Cedar, CEL, or OPA/Rego decision
+points, or the Kubernetes API server through a SubjectAccessReview. See the
+[tool-access example][tool-access], [HTTP routing][http], and
+[PDP integration][pdp].
 
 ### Model access and inference inputs
 

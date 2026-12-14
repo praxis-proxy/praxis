@@ -66,7 +66,7 @@ fn attempt_backend(status: Option<u16>) -> AttemptBackend {
     let stopping = Arc::clone(&stop);
     let worker = thread::spawn(move || {
         while !stopping.load(Ordering::SeqCst) {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => {
                     accepted_tx.send(()).unwrap();
                     receive_attempt(stream, status, &sender, &arrival_sender);
@@ -328,7 +328,7 @@ mod iterative {
         let stopping = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((stream, _)) => {
                         accepted_tx.send(()).unwrap();
                         stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();

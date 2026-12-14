@@ -199,12 +199,22 @@ followed here by the Policy startup scenarios.
 The runner tests the exact image that job built and scanned: the action saves
 the image as an artifact with its id (as `make fips-image-save` does), and
 the runner loads it and checks the id against the one the hosted job
-recorded (`make fips-image-load`). A self-hosted runner must never run a
-fork's code, so on pull requests the job runs only for branches of this
-repository; it also runs on every push to main, nightly, and on dispatch.
-The release workflow's `fips-host` job pulls the pushed `-fips` image by
-digest, attests and probes it (without repeating the suites), and the draft
-release waits for it.
+recorded (`make fips-image-load`).
+
+The host job runs weekly on `main` (Monday at 03:41 UTC) and on release
+tags. For a PR from a branch in this repository, add the `run-fips-host`
+label to request one run. Remove and re-add the label to test a later
+revision. Fork PRs use the hosted `ubi-image` check.
+
+When weekly verification fails, the workflow opens or updates an
+`area/fips` issue with the run link and both job results. Set the repository
+Actions variable `FIPS_FAILURE_NOTIFY_USER` to the GitHub username to mention.
+
+The release workflow waits for a successful full host suite at the exact
+release commit. If proof is missing or failed, dispatch the `FIPS` workflow
+on the release tag, wait for `fips-host` to pass, then rerun the release.
+After the suite passes, the release workflow attests and probes the pushed
+`-fips` image by digest before cutting the draft.
 
 ## What the report checks
 

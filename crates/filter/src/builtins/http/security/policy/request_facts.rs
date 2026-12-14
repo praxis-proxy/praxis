@@ -6,7 +6,9 @@
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use http::HeaderMap;
-use ppe::praxis_policy_core::extensions::{HttpExtension, RequestExtension, http::SecretHeaderProvenance};
+use ppe::praxis_policy_core::extensions::{
+    ClientAddress, HttpExtension, RequestExtension, http::SecretHeaderProvenance,
+};
 use praxis_core::connectivity::CidrRange;
 
 use crate::{Request, client_address::resolve_client_address, filter::HttpFilterContext};
@@ -128,6 +130,13 @@ impl RequestView {
             headers,
             secret_headers,
         }
+    }
+
+    /// The client address in the normalized form `http.client_address`
+    /// carries: an IPv6 address becomes its /64.
+    pub(super) fn client_address(&self) -> Option<String> {
+        let address = self.facts.client_address?;
+        ClientAddress::parse(&address.to_string()).as_str().map(str::to_owned)
     }
 
     /// The headers identity resolution and `context_headers` read.

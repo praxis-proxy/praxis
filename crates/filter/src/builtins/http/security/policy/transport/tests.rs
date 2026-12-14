@@ -227,6 +227,13 @@ fn every_transport_failure_maps_to_a_verdict_on_delivery() {
             false,
         ),
         (
+            SubRequestError::AdmissionUnavailable { max_connections: 7 },
+            HttpTransportError::Rejected(
+                "sub-request admission unavailable (all 7 slots busy, not waiting)".to_owned(),
+            ),
+            false,
+        ),
+        (
             SubRequestError::CircuitOpen {
                 peer: "10.0.0.1:443".to_owned(),
             },
@@ -295,6 +302,23 @@ fn a_starved_call_is_retryable_and_names_the_limit_it_hit() {
         mapped.to_string().contains("all 1 slots busy"),
         "the message must send an operator to the limit, not to the network; got {mapped}"
     );
+}
+
+#[test]
+fn a_refresh_refused_admission_is_not_retried() {
+    let mapped = map_error(&SubRequestError::AdmissionUnavailable { max_connections: 1 });
+
+    assert!(matches!(mapped, HttpTransportError::Rejected(_)), "got {mapped:?}");
+    assert!(!mapped.may_have_reached_peer(), "nothing was sent");
+    for (name, policy) in [
+        ("idempotent", RetryPolicy::idempotent()),
+        ("undelivered-only", RetryPolicy::undelivered_only()),
+    ] {
+        assert!(
+            !policy.should_retry(&mapped),
+            "a {name} retry must not repeat a refused refresh in the same pass"
+        );
+    }
 }
 
 #[test]
@@ -916,6 +940,197 @@ async fn a_failed_exchange_is_never_resent() {
         assert_eq!(backend.head_count(), 1, "{method}: the request was sent once");
         assert_eq!(backend.connections(), 1, "{method}: one connection was opened");
     }
+}
+
+#[test]
+fn a_refresh_thread_call_leaves_no_connection_for_request_time_calls() {
+    praxis_tls::provider::install();
+    let backend = Backend::spawn(Reply::Keepalive(OK_RESPONSE));
+    let shared = crate::test_support::connector(8, None);
+    let transport = Arc::new(PolicyHttpTransport::with_connector(Some(shared), true, no_allowlist()));
+    let request = || HttpRequest::get(backend.url("/v1/secret/data/app")).timeout(Duration::from_secs(5));
+
+    let (_idle_refresh_runtime, refreshed) = call_from_a_refresh_thread(&transport, request());
+    assert_eq!(refreshed.unwrap().status, 200, "the refresh call completes");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let answered =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), transport.execute(request())).await });
+
+    assert_eq!(
+        answered
+            .expect("a request-time call must not wait on the idle refresh runtime")
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        backend.connections(),
+        2,
+        "the request-time call dials its own connection rather than reuse the refresh one"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario across the refresh and dispatch pools"
+)]
+fn isolated_pools_share_the_runtime_admission_limit() {
+    praxis_tls::provider::install();
+    let backend = Backend::spawn(Reply::Keepalive(OK_RESPONSE));
+    let shared = crate::test_support::connector(8, Some(1));
+    let transport = Arc::new(PolicyHttpTransport::with_connector(
+        Some(shared.clone()),
+        true,
+        no_allowlist(),
+    ));
+    let request = |timeout| HttpRequest::get(backend.url("/v1/secret/data/app")).timeout(timeout);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let held = runtime
+        .block_on(shared.acquire_permit())
+        .expect("a limit is configured");
+
+    let started = std::time::Instant::now();
+    let (_idle, refreshed) = call_from_a_refresh_thread(&transport, request(Duration::from_secs(5)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a refresh call does not wait for the held permit"
+    );
+    assert!(
+        matches!(&refreshed, Err(HttpTransportError::Rejected(message)) if message.contains("not waiting")),
+        "a refresh call is refused at once while every slot is held"
+    );
+
+    let dispatching = Arc::clone(&transport);
+    let dispatch_request = request(Duration::from_millis(300));
+    let dispatched = super::super::dispatch::block_on_bounded(
+        async move { dispatching.execute(dispatch_request).await },
+        Duration::from_secs(5),
+    )
+    .expect("the dispatch runtime runs the call");
+    assert!(
+        matches!(&dispatched, Err(HttpTransportError::Connect(message)) if message.contains("admission timeout")),
+        "a dispatch call waits for the permit until its deadline"
+    );
+    assert_eq!(backend.head_count(), 0, "no request went out past the limit");
+
+    let starved = runtime.block_on(transport.execute(request(Duration::from_millis(300))));
+    assert!(
+        matches!(&starved, Err(HttpTransportError::Connect(message)) if message.contains("admission timeout")),
+        "a request-path call waits for the held permit until its deadline: {starved:?}"
+    );
+    assert_eq!(backend.head_count(), 0, "no request went out past the limit");
+
+    drop(held);
+    let answered = runtime.block_on(transport.execute(request(Duration::from_secs(5))));
+    assert_eq!(
+        answered.unwrap().status,
+        200,
+        "the request-path call proceeds once the permit is free"
+    );
+
+    let (_idle, refreshed) = call_from_a_refresh_thread(&transport, request(Duration::from_secs(5)));
+    assert_eq!(refreshed.unwrap().status, 200, "a refresh call takes a free slot");
+    assert_eq!(backend.head_count(), 2, "the request-path and refresh calls went out");
+}
+
+/// Execute a refresh request and return its result with an idle runtime.
+fn call_from_a_refresh_thread(
+    transport: &Arc<PolicyHttpTransport>,
+    request: HttpRequest,
+) -> (tokio::runtime::Runtime, Result<HttpResponse, HttpTransportError>) {
+    let transport = Arc::clone(transport);
+    std::thread::spawn(move || {
+        super::super::secret_refresh::mark_refresh_thread();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(transport.execute(request));
+        (runtime, result)
+    })
+    .join()
+    .unwrap()
+}
+
+#[cfg(any(feature = "policy-builtins", feature = "policy-secrets-vault"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario: a Vault read through a saturated refresh client"
+)]
+fn a_vault_read_refused_admission_fails_once_without_a_retry() {
+    use ppe::praxis_policy_core::secrets::{SecretProviderConfig, SecretProviderFactory as _};
+
+    /// Counts the calls made through the transport it wraps.
+    #[derive(Debug)]
+    struct CountingTransport {
+        /// Calls made so far.
+        calls: AtomicUsize,
+        /// The transport under test.
+        inner: PolicyHttpTransport,
+    }
+
+    #[async_trait]
+    impl HttpTransport for CountingTransport {
+        async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.execute(req).await
+        }
+    }
+
+    praxis_tls::provider::install();
+    let backend = Backend::spawn(Reply::Keepalive(OK_RESPONSE));
+    let shared = crate::test_support::connector(8, Some(1));
+    let counting = Arc::new(CountingTransport {
+        calls: AtomicUsize::new(0),
+        inner: PolicyHttpTransport::with_connector(Some(shared.clone()), true, no_allowlist()),
+    });
+    let dyn_transport: Arc<dyn HttpTransport> = Arc::<CountingTransport>::clone(&counting);
+    let settings = format!(
+        "address: {}\ninsecure_http: true\nallow_insecure_literal: true\nauth:\n  method: approle\n  \
+         role_id: role\n  secret_id:\n    literal: secret",
+        backend.url("")
+    );
+    let provider = ppe::VaultSecretProviderFactory::new(dyn_transport)
+        .build(&SecretProviderConfig {
+            kind: ppe::VAULT_SECRET_KIND.to_owned(),
+            settings: serde_yaml::from_str(&settings).unwrap(),
+        })
+        .expect("the provider builds");
+    let held = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(shared.acquire_permit())
+        .expect("a limit is configured");
+
+    let read = std::thread::spawn(move || {
+        super::super::secret_refresh::mark_refresh_thread();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(provider.get_secret("secret/app#password"))
+    })
+    .join()
+    .unwrap();
+    drop(held);
+
+    assert!(read.is_err(), "the read fails while every slot is busy");
+    assert_eq!(
+        counting.calls.load(Ordering::SeqCst),
+        1,
+        "the Vault login is tried once, not retried in the same refresh"
+    );
+    assert_eq!(backend.head_count(), 0, "nothing reached Vault");
 }
 
 #[test]

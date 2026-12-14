@@ -1,0 +1,39 @@
+# Policy fixture for the `security/policy-basic.yaml` example integration
+# test. The test rewrites the example's `config_path` to a copy of this file,
+# with the `.htpasswd` path below pointed at `basic.htpasswd` beside it.
+#
+# Shape: one `identity/basic` resolver backed by an `.htpasswd` file, a
+# `global` policy that admits any authenticated caller, and a request strip of
+# `Authorization` so the backend never receives the reusable password.
+
+plugins:
+  - name: basic-users
+    kind: identity/basic
+    hooks: [identity.resolve]
+    on_error: fail
+    config:
+      realm: "praxis-example"
+      credential:
+        kind: header
+        name: Authorization
+      provider:
+        kind: htpasswd
+        path: /etc/praxis/htpasswd
+        # A removed user keeps authenticating until the next reload.
+        refresh_secs: 30
+        max_staleness_secs: 300
+      failure_limit:
+        max_failures: 3
+
+global:
+  authentication:
+    - basic-users
+  authorization:
+    pre_invocation:
+      - "require(authenticated)"
+  assertions:
+    request:
+      # Basic carries the password itself, so drop it once the caller is
+      # resolved rather than hand it to the backend.
+      strip:
+        - authorization

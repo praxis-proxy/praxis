@@ -131,13 +131,10 @@ fn exported_parentage_links_edge_provider_and_backend() {
 
     let backend = start_header_echo_backend();
     let subrequest_backend = start_header_echo_backend();
-    // Keep this port bound without listening so another test process cannot
-    // turn the intended connect refusal into a successful backend response.
-    let retry_dead_socket = tokio::net::TcpSocket::new_v4().expect("create refused retry endpoint");
-    retry_dead_socket
-        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .expect("reserve refused retry endpoint");
-    let retry_dead_port = retry_dead_socket.local_addr().expect("refused endpoint address").port();
+    // Keep this port reserved so another test process cannot turn the
+    // intended connect refusal into a successful backend response.
+    let (retry_dead_socket, retry_dead_addr) = praxis_test_utils::refusing_addr();
+    let retry_dead_port = retry_dead_addr.port();
     let provider_port = free_port();
     let edge_port = free_port();
     let routing_edge_port = free_port();

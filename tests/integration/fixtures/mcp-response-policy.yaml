@@ -1,0 +1,39 @@
+# Policy fixture for the `security/policy-mcp-response.yaml` example
+# integration test. The example points `config_path` at an operator-supplied
+# deployment path; the test rewrites that to this file.
+#
+# One HS256 JWT identity plugin, plus a `prompt:` and a `resource:` route whose
+# `result.content` pipeline redacts PII from the returned text. Production
+# deployments should replace the shared secret with RS256 and JWKS.
+
+plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      header: Authorization
+      trusted_issuers:
+        - issuer: "https://idp.example.com"
+          audiences: ["praxis-policy-example"]
+          algorithms: ["HS256"]
+          decoding_key:
+            kind: secret
+            secret: "REPLACE-WITH-A-PROPERLY-RANDOM-SHARED-SECRET-DO-NOT-COMMIT"
+          leeway_seconds: 60
+      claim_mapper: standard
+
+global:
+  authentication:
+    - jwt-user
+
+routes:
+  # The rendered prompt's text is redacted before it reaches the client.
+  - prompt: summarize
+    result:
+      content: "str | pii.redact"
+  # The resource's text is redacted; its `uri` and `blob` are never changed.
+  - resource: "file:///data.csv"
+    result:
+      content: "str | pii.redact"

@@ -1129,6 +1129,17 @@ struct JsonResponseObservation {
     body: Vec<u8>,
 }
 
+async fn connect_h2(
+    address: &str,
+) -> (
+    h2::client::SendRequest<bytes::Bytes>,
+    tokio::task::JoinHandle<Result<(), h2::Error>>,
+) {
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (sender, connection) = h2::client::handshake(stream).await.unwrap();
+    (sender, tokio::spawn(connection))
+}
+
 /// Read through either downstream protocol, preserving incomplete responses.
 fn observe_json_response(address: &str, http2: bool, seen: &std::sync::mpsc::Sender<()>) -> JsonResponseObservation {
     use std::{
@@ -1141,9 +1152,7 @@ fn observe_json_response(address: &str, http2: bool, seen: &std::sync::mpsc::Sen
     if http2 {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(20), async {
-                let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-                let (mut sender, connection) = h2::client::handshake(stream).await.unwrap();
-                let driver = tokio::spawn(connection);
+                let (mut sender, driver) = connect_h2(address).await;
                 let request = http::Request::builder()
                     .uri(format!("http://{address}/"))
                     .body(())

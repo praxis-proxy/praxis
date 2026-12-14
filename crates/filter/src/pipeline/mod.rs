@@ -51,6 +51,8 @@ mod tcp;
 #[cfg(test)]
 mod test_filters;
 mod upgrade;
+#[cfg(feature = "managed-websocket")]
+mod websocket;
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -109,10 +111,19 @@ use crate::{
     reason = "independent server-injected runtime toggles, not a state machine"
 )]
 pub struct FilterPipeline {
+    /// Managed routes compiled for this pipeline generation.
+    #[cfg(feature = "managed-websocket")]
+    websocket_routes: websocket::Routes,
+
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
 
-    /// Pre-computed body processing capabilities for this pipeline.
+    /// Pre-computed, conservative body capabilities for the entire pipeline.
+    ///
+    /// This inventory includes conditionally inactive filters. Protocol adapters
+    /// must use [`Self::request_body_mode_for`] before reading a request body.
+    /// Using this static request mode preserves legacy buffering and limits,
+    /// including on requests whose method/path conditions exclude body readers.
     body_capabilities: BodyCapabilities,
 
     /// Whether any top-level or branch HTTP filter requests terminal observation.
@@ -188,6 +199,9 @@ pub struct FilterPipeline {
 
     /// Indices into `filters` of filters declaring request-body access.
     request_body_filter_indices: Vec<usize>,
+
+    /// Conditional request-body participants in every lifecycle phase.
+    conditional_request_body_indices: Vec<usize>,
 
     /// Indices into `filters` of filters declaring response-body access.
     response_body_filter_indices: Vec<usize>,
@@ -292,6 +306,23 @@ impl FilterPipeline {
             || protocol.eq_ignore_ascii_case("websocket"),
             |policy| policy.action_for(protocol) == UpgradeAction::Passthrough,
         )
+    }
+
+    /// Whether this pipeline requires downstream managed WebSocket admission.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "managed-websocket"),
+        expect(clippy::unused_self, reason = "builds without reservations have no route table")
+    )]
+    pub fn requires_managed_websocket(&self) -> bool {
+        #[cfg(feature = "managed-websocket")]
+        {
+            !self.websocket_routes.owners.is_empty()
+        }
+        #[cfg(not(feature = "managed-websocket"))]
+        {
+            false
+        }
     }
 
     /// Whether the listener has an explicit upgrade policy.
@@ -441,7 +472,10 @@ impl FilterPipeline {
         self.request_body_ceiling
     }
 
-    /// Effective request-body byte limit for the selected-upstream phase.
+    /// Conservative build-time byte limit for the selected-upstream phase.
+    ///
+    /// Runtime adapters select this request's mode with [`Self::request_body_mode_for`]
+    /// and apply its limit; this getter preserves the static inventory contract.
     ///
     /// The adapted output is checked against the merged `StreamBuffer` limit
     /// clamped to the listener ceiling — the same bound that governed the
@@ -462,7 +496,12 @@ impl FilterPipeline {
     /// ```
     #[must_use]
     pub fn selected_upstream_request_body_limit(&self) -> usize {
-        let mode_limit = match self.body_capabilities().request_body_mode {
+        self.request_body_limit(self.body_capabilities().request_body_mode)
+    }
+
+    /// Buffered output limit derived from this request's selected delivery mode.
+    pub(crate) fn request_body_limit(&self, mode: BodyMode) -> usize {
+        let mode_limit = match mode {
             BodyMode::StreamBuffer { max_bytes } => max_bytes.unwrap_or(self.buffer_cap),
             // Defensive default: selected-upstream participation always merges the
             // request-body mode to StreamBuffer (see `selected_upstream_body_mode`
@@ -489,9 +528,39 @@ impl FilterPipeline {
         self.response_body_ceiling
     }
 
-    /// Pre-computed body processing capabilities for this pipeline.
+    /// Conservative build-time inventory, including conditionally inactive filters.
+    ///
+    /// HTTP adapters must use [`Self::request_body_mode_for`] before reading a
+    /// request body. Response capabilities and static introspection use this inventory.
     pub fn body_capabilities(&self) -> &BodyCapabilities {
         &self.body_capabilities
+    }
+
+    /// Request delivery mode after excluding inapplicable request-body filters.
+    ///
+    /// Call before reading the body. Other filters, post-routing body phases,
+    /// listener transfer ceilings, and the buffering cap remain authoritative.
+    /// Static capabilities remain the conservative build-time inventory.
+    #[must_use]
+    pub fn request_body_mode_for(&self, request: &crate::Request) -> BodyMode {
+        if self.conditional_request_body_indices.iter().all(|idx| {
+            self.filters
+                .get(*idx)
+                .is_none_or(|pf| crate::condition::may_execute_before_body(&pf.conditions, request))
+        }) {
+            return self.body_capabilities.request_body_mode;
+        }
+        let caps = body::request_body_capabilities_for(&self.filters, request);
+        let mode = caps.request_body_mode;
+        let mode = self
+            .request_body_ceiling
+            .map_or(mode, |ceiling| clamp_body_mode(mode, ceiling, caps.needs_request_body));
+        match mode {
+            BodyMode::StreamBuffer { max_bytes } => BodyMode::StreamBuffer {
+                max_bytes: Some(max_bytes.unwrap_or(self.buffer_cap).min(self.buffer_cap)),
+            },
+            BodyMode::Stream | BodyMode::SizeLimit { .. } => mode,
+        }
     }
 
     /// Reset request-body completion flags before replaying an upstream attempt.

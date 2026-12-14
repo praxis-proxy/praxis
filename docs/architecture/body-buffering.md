@@ -3,6 +3,33 @@
 How body chunks move through the filter pipeline, how delivery modes combine,
 and how size limits layer.
 
+## Request-specific planning
+
+`body_capabilities()` is the conservative inventory computed when a pipeline
+is built. HTTP adapters call `request_body_mode_for(&request)` before reading
+a request and use the returned mode for admission and delivery. Response
+capabilities continue to use the static inventory.
+
+The planner excludes request-body participants proved inactive by the original
+method/path, across pre-read, bound-upstream, and selected-upstream phases.
+A `when` target mismatch excludes; an `unless` excludes only when its complete
+predicate is decidable and matches. Header, gRPC, and upstream predicates stay
+conservative. Full condition evaluation still controls actual hook execution.
+Unconditioned pipelines reuse the static mode without a condition scan.
+
+An excluded writer contributes neither its buffer limit nor a body rewrite.
+Applicable post-routing writes are checked against the request's effective
+buffered limit. Pre-read and selected-upstream forwarding retain rewritten
+bytes for replay only when immutable body storage changes; `Bytes` handles
+share storage during that check, without copying or scanning the payload.
+A subrequest still pins retries whenever an eligible selected writer ran.
+
+Matching full-JSON inspectors wait for end-of-stream, including after a
+pre-read `Release`; this change does not add early forwarding. Static startup
+validation requiring a buffered listener's request ceiling to fit its global
+buffer cap remains unchanged. See [extension guidance](../developing/extensions.md#request-specific-body-processing)
+for adapter migration and [an example](../../examples/configs/payload-processing/conditional-field-extraction.yaml).
+
 ## BodyMode Variants
 
 Each filter declares a delivery mode for request and response bodies through

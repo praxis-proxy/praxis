@@ -14,7 +14,7 @@ use praxis_core::{config::Cluster, subrequest::SubRequestClient};
 
 use super::{
     StagedCluster, StagedUpstream,
-    tests::{callout_registry, drain, register_completion_observer, spawn_raw_backend},
+    tests::{callout_registry, drain, register_completion_observer, spawn_capturing_backend, spawn_raw_backend},
 };
 use crate::{
     CalloutResponse, ClusterRef, FilterAction, FilterError, FilterFactory, FilterPipeline, FilterRegistry,
@@ -284,6 +284,30 @@ pub(super) fn hits(counter: &std::sync::atomic::AtomicUsize) -> usize {
 // -----------------------------------------------------------------------------
 // Staging
 // -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn staged_cluster_private_hostname_policy_reaches_peer_resolution() {
+    use praxis_core::connectivity::peer::{resolve_upstream_checked, seed_dns};
+
+    let host = "staged-cluster-private.invalid";
+    let private = "10.0.0.1:8080".parse::<SocketAddr>().unwrap();
+    seed_dns(host, &[private.ip()]);
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+
+    for trusted in [false, true] {
+        let mut config: Cluster = serde_yaml::from_str(&format!("name: private\nendpoints: ['{host}:8080']")).unwrap();
+        if trusted {
+            config.trusted_private_endpoints = vec![host.to_owned()];
+        }
+        let cluster = ClusterRef::resolve(&config).unwrap();
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        ctx.extensions = staged(&cluster);
+        let (upstream, _pinned) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
+
+        let result = resolve_upstream_checked(&upstream, false).await;
+        assert_eq!(result.ok(), trusted.then_some(private));
+    }
+}
 
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
@@ -848,6 +872,80 @@ async fn cluster_callout_stops_at_step_deadline() {
 }
 
 #[tokio::test]
+async fn cluster_credential_rejects_missing_or_different_staged_cluster_before_dial() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let other = ClusterRef::resolve(&declared).unwrap();
+    let seen = Arc::default();
+    let outbound = pipeline(
+        "- filter: test_cluster_retarget\n",
+        &registry(&seen, address),
+        &[declared],
+    );
+    let executor = executor(Duration::from_secs(5));
+
+    for mut extensions in [RequestExtensions::default(), staged(&other)] {
+        let mut pending = crate::PendingCredentials::new();
+        pending.push(
+            crate::DeferredCredential::for_cluster(&target, http::header::AUTHORIZATION, "Bearer cluster-secret")
+                .unwrap(),
+        );
+        extensions.insert(pending);
+
+        let error = run_buffered(&executor, &outbound, &get(), extensions)
+            .await
+            .expect_err("the credential requires the exact staged cluster");
+        assert!(
+            error
+                .to_string()
+                .contains("credential requires staged cluster 'weather-mcp'")
+        );
+        assert_eq!(hits(&requests), 0);
+    }
+
+    let response = run_buffered(&executor, &outbound, &get(), RequestExtensions::default())
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(response.status, 200);
+    assert_eq!(hits(&requests), 1);
+}
+
+#[tokio::test]
+async fn cluster_credential_is_injected_on_each_endpoint_retry() {
+    let first_request = Arc::default();
+    let retry_request = Arc::default();
+    let (failing, failing_backend) = spawn_capturing_backend(UNAVAILABLE, Arc::clone(&first_request)).await;
+    let (live, live_backend) = spawn_capturing_backend(OK, Arc::clone(&retry_request)).await;
+    let declared = cluster(&[failing, live], &retry_policy("status_5xx", ""));
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline("[]", &callout_registry(), &[declared]);
+    let mut extensions = staged(&target);
+    let mut pending = crate::PendingCredentials::new();
+    pending.push(
+        crate::DeferredCredential::for_cluster(&target, http::header::AUTHORIZATION, "Bearer cluster-secret").unwrap(),
+    );
+    extensions.insert(pending);
+
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), extensions)
+        .await
+        .unwrap();
+    failing_backend.abort();
+    live_backend.abort();
+
+    assert_eq!(response.status, 200);
+    for captured in [first_request, retry_request] {
+        let request = captured.lock().unwrap();
+        assert!(
+            String::from_utf8_lossy(&request)
+                .to_ascii_lowercase()
+                .contains("authorization: bearer cluster-secret\r\n")
+        );
+    }
+}
+
+#[tokio::test]
 async fn cluster_callout_stops_when_credentials_would_change() {
     let (failing, _failing_hits, failing_backend) = spawn_counting_backend(UNAVAILABLE).await;
     let (other, other_hits, other_backend) = spawn_counting_backend(OK).await;
@@ -1059,6 +1157,7 @@ fn caller_side_outcomes_are_not_endpoint_observations() {
                 status: 503,
                 headers: HeaderMap::new(),
                 body: bytes::Bytes::new(),
+                trailers: None,
             },
             ResponseOrigin::Transport,
             Some(failure),
@@ -1190,6 +1289,7 @@ fn local_request_errors_are_not_endpoint_observations() {
                 status: 502,
                 headers: HeaderMap::new(),
                 body: bytes::Bytes::new(),
+                trailers: None,
             },
             super::types::ResponseOrigin::Transport,
             Some(kind),
@@ -1573,6 +1673,7 @@ fn http2_failures_keep_their_retry_class() {
                 status: 502,
                 headers: HeaderMap::new(),
                 body: bytes::Bytes::new(),
+                trailers: None,
             },
             ResponseOrigin::Transport,
             Some(TransportFailure::Io),
@@ -1697,4 +1798,69 @@ async fn cluster_upload_admission_deadline_is_not_an_endpoint_failure() {
         state.endpoints()[0].is_healthy(),
         "local pacing cannot eject the endpoint"
     );
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_does_not_reject_a_larger_unrelated_callout() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/other".parse().unwrap();
+    request.body = bytes::Bytes::from(vec![b'a'; 129]);
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(
+        response.status, 200,
+        "the excluded writer's 64-byte cap must not reject the callout"
+    );
+    assert_eq!(hits(&requests), 1, "the unrelated request actually reached the backend");
+}
+
+#[tokio::test]
+async fn conditional_selected_writer_output_still_obeys_the_matching_limit() {
+    let (address, requests, backend) = spawn_counting_backend(OK).await;
+    let declared = cluster(&[address], "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_endpoint_body",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(EndpointBodyFilter)))),
+        )
+        .unwrap();
+    let mut pipeline = pipeline(
+        "- filter: test_endpoint_body\n  conditions:\n    - when:\n        path: /inspect\n",
+        &registry,
+        &[declared],
+    );
+    Arc::get_mut(&mut pipeline)
+        .unwrap()
+        .apply_body_limits(Some(16), None, false)
+        .unwrap();
+    let mut request = get();
+    request.method = http::Method::POST;
+    request.uri = "/inspect".parse().unwrap();
+    request.body = bytes::Bytes::from_static(b"x");
+    let response = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &request, staged(&target))
+        .await
+        .unwrap();
+    backend.abort();
+    assert_eq!(response.status, 413, "the adapter's expanded output exceeds 16 bytes");
+    assert_eq!(hits(&requests), 0, "oversized adapted bytes must not reach the backend");
 }

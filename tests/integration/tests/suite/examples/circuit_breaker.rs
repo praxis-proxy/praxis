@@ -150,7 +150,7 @@ impl BreakerBackend {
         let state = std::sync::Arc::clone(&self.state);
         self.workers.push(std::thread::spawn(move || {
             while running.load(Ordering::Acquire) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((stream, _)) => respond_breaker(stream, &state),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(5));

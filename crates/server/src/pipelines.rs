@@ -272,6 +272,10 @@ pub(crate) fn resolve_pipelines_with_composition(
         // the full configuration or conditional filters and branch chains would
         // appear absent.
         let entry_snapshot = entries.clone();
+        #[cfg(all(feature = "bandwidth", feature = "pingora"))]
+        let registry = registry.for_pingora_listener(listener);
+        #[cfg(all(feature = "bandwidth", not(feature = "pingora")))]
+        let registry = registry.for_protocol(listener.protocol);
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
@@ -279,6 +283,7 @@ pub(crate) fn resolve_pipelines_with_composition(
             &config.insecure_options,
             &config.clusters,
         )?;
+        praxis_protocol::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline)?;
         let listener_session_stores = Arc::new(session_stores.candidate());
         pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
         configure_pipeline(
@@ -327,9 +332,9 @@ pub(crate) fn resolve_pipelines_with_composition(
     let protocols = config
         .listeners
         .iter()
-        .map(|listener| (listener.name.clone(), listener.protocol))
+        .map(|listener| (listener.name.clone(), (listener.protocol, listener.http1_only)))
         .collect();
-    Ok(ListenerPipelines::with_protocols(pipelines, protocols))
+    Ok(ListenerPipelines::with_bound_protocols(pipelines, protocols))
 }
 
 /// Copy `registry` for one runtime, handing `subrequest_client`'s connector to

@@ -862,9 +862,140 @@ fn h2_probe_fails_against_non_h2_endpoint() {
     assert!(!result, "h2_probe should fail against a non-listening port");
 }
 
+/// In `serving` mode a cluster with no healthy endpoints leaves the replica
+/// ready, still reports the degraded cluster, and the healthy cluster serves.
+#[test]
+fn ready_serving_mode_stays_ready_with_a_down_cluster() {
+    let up = start_backend_with_shutdown("up");
+    let proxy = format!("127.0.0.1:{}", free_port());
+    let admin = format!("127.0.0.1:{}", free_port());
+    let config = two_cluster_readiness_config("serving", &proxy, &admin, up.port(), free_port());
+    let _proxy = start_full_proxy(&config);
+    wait_for_http(&proxy);
+    wait_for_http(&admin);
+
+    let (status, body) = wait_for_degraded_cluster(&admin);
+    assert_eq!(status, 200, "serving mode must stay ready with a down cluster: {body}");
+    assert_eq!(body["status"], "ok", "serving mode must report ok: {body}");
+    assert_eq!(
+        body["clusters"]["total"], 2,
+        "both checked clusters are counted: {body}"
+    );
+    assert_eq!(body["clusters"]["healthy"], 1, "the up cluster is healthy: {body}");
+
+    assert_eq!(
+        http_get(&proxy, "/", None),
+        (200, "up".to_owned()),
+        "the healthy cluster must keep serving"
+    );
+}
+
+/// In `upstreams` mode the same down cluster fails readiness, while requests
+/// routed to the healthy cluster keep succeeding.
+#[test]
+fn ready_upstreams_mode_fails_with_a_down_cluster() {
+    let up = start_backend_with_shutdown("up");
+    let proxy = format!("127.0.0.1:{}", free_port());
+    let admin = format!("127.0.0.1:{}", free_port());
+    let config = two_cluster_readiness_config("upstreams", &proxy, &admin, up.port(), free_port());
+    let _proxy = start_full_proxy(&config);
+    wait_for_http(&proxy);
+    wait_for_http(&admin);
+
+    let (status, body) = wait_for_degraded_cluster(&admin);
+    assert_eq!(
+        status, 503,
+        "upstreams mode must fail readiness on a down cluster: {body}"
+    );
+    assert_eq!(
+        body["status"], "degraded",
+        "upstreams mode must report degraded: {body}"
+    );
+    assert_eq!(body["clusters"]["healthy"], 1, "the up cluster is healthy: {body}");
+
+    assert_eq!(
+        http_get(&proxy, "/", None),
+        (200, "up".to_owned()),
+        "readiness must not affect traffic to the healthy cluster"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Two TCP-checked clusters: `up` serves `/`, `down` (nothing listening on
+/// `dead_port`) serves `/down`.
+fn two_cluster_readiness_config(readiness: &str, proxy: &str, admin: &str, up_port: u16, dead_port: u16) -> Config {
+    let yaml = format!(
+        r#"
+admin:
+  metrics_address: "{admin}"
+  readiness: {readiness}
+listeners:
+  - name: default
+    address: "{proxy}"
+    filter_chains: [main]
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_health_checks: true
+clusters:
+  - name: up
+    endpoints:
+      - "127.0.0.1:{up_port}"
+    health_check:
+      type: tcp
+      interval_ms: 100
+      timeout_ms: 50
+      healthy_threshold: 1
+      unhealthy_threshold: 1
+  - name: down
+    endpoints:
+      - "127.0.0.1:{dead_port}"
+    health_check:
+      type: tcp
+      interval_ms: 100
+      timeout_ms: 50
+      healthy_threshold: 1
+      unhealthy_threshold: 1
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/down"
+            cluster: down
+          - path_prefix: "/"
+            cluster: up
+      - filter: load_balancer
+        clusters:
+          - name: up
+            endpoints:
+              - "127.0.0.1:{up_port}"
+          - name: down
+            endpoints:
+              - "127.0.0.1:{dead_port}"
+"#
+    );
+    Config::from_yaml(&yaml).expect("two-cluster readiness config should parse")
+}
+
+/// Poll `/ready` until health checks mark exactly one cluster degraded.
+fn wait_for_degraded_cluster(admin: &str) -> (u16, serde_json::Value) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, body) = http_get(admin, "/ready", None);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        if json["clusters"]["degraded"] == 1 {
+            return (status, json);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the down cluster was never reported degraded: {status} {body}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// A backend server that can be stopped mid-test.
 struct StoppableBackend {
@@ -886,7 +1017,7 @@ impl StoppableBackend {
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             while running_clone.load(Ordering::Relaxed) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut stream, _)) => {
                         let body = body.clone();
                         std::thread::spawn(move || {

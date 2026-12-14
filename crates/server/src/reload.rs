@@ -341,6 +341,12 @@ fn reject_protocol_changes(
     new_config: &Config,
     live: &ListenerPipelines,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(listener) = new_config.listeners.iter().find(|listener| {
+        live.http1_only(&listener.name)
+            .is_some_and(|bound| bound != listener.http1_only)
+    }) {
+        return Err(format!("listener '{}' http1_only changed; requires restart", listener.name).into());
+    }
     let Some((listener, bound)) = new_config.listeners.iter().find_map(|listener| {
         live.protocol(&listener.name)
             .filter(|bound| *bound != listener.protocol)
@@ -1224,6 +1230,22 @@ filter_chains:
                 .is_none(),
             "no global CA keeps the default trust behavior"
         );
+    }
+
+    #[test]
+    fn changing_http1_only_requires_restart_in_both_directions() {
+        for bound in [false, true] {
+            let mut startup = valid_config();
+            startup.listeners[0].http1_only = bound;
+            let (live, mut candidate, ..) = setup_live_pipelines_from(startup);
+            reject_protocol_changes(&candidate, &live).unwrap();
+            candidate.listeners[0].http1_only = !bound;
+            let error = reject_protocol_changes(&candidate, &live).unwrap_err();
+            assert!(
+                error.to_string().contains("http1_only changed; requires restart"),
+                "{error}"
+            );
+        }
     }
 
     /// Startup bound the `web` handler for HTTP. A reload that turns `web`

@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use rustls::pki_types::CertificateDer;
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer as _};
 
 /// The URI subject alternative names of an already-parsed certificate (the
@@ -96,7 +97,7 @@ fn validated_svid_id_from_der(leaf_der: &[u8]) -> Option<String> {
 /// both serverAuth and clientAuth. A malformed extension or unmet rule yields
 /// `None` (fail closed). Chain and validity are the caller's trust-anchor check.
 fn validated_svid_id<'cert>(cert: &'cert X509Certificate<'cert>) -> Option<&'cert str> {
-    if has_unusable_extension(cert) {
+    if has_unusable_extension(cert) || has_unreadable_name(cert) {
         return None;
     }
     // 4.1 / 5: a leaf MUST NOT set cA true. A malformed extension rejects; an
@@ -146,6 +147,50 @@ fn has_unusable_extension(cert: &X509Certificate<'_>) -> bool {
     })
 }
 
+/// The presented intermediates that may sign certificates.
+///
+/// RFC 5280 section 6.1.4 (n) and X509-SVID section 4.3: a certificate whose
+/// keyUsage is present without keyCertSign cannot issue. rustls-webpki ignores
+/// keyUsage when it validates a path, so such a certificate is withheld from
+/// path building here. An absent keyUsage is left to the chain check.
+pub(crate) fn signing_intermediates<'der>(intermediates: &'der [CertificateDer<'_>]) -> Vec<CertificateDer<'der>> {
+    intermediates
+        .iter()
+        .filter(|der| may_sign(der))
+        .map(|der| CertificateDer::from(der.as_ref()))
+        .collect()
+}
+
+/// Whether the certificate parses and its keyUsage, when present, sets keyCertSign.
+fn may_sign(der: &[u8]) -> bool {
+    let signs = X509Certificate::from_der(der)
+        .ok()
+        .and_then(|(_, cert)| {
+            cert.key_usage()
+                .ok()
+                .map(|ku| ku.is_none_or(|ku| ku.value.key_cert_sign()))
+        })
+        .unwrap_or(false);
+    if !signs {
+        tracing::debug!("withholding a presented intermediate that may not sign certificates");
+    }
+    signs
+}
+
+/// Whether the subject alternative name holds a name the parser could not read,
+/// such as a URI whose bytes are not UTF-8.
+///
+/// x509-parser reports such a name as invalid and keeps its type tag, so it
+/// would otherwise go uncounted by the one-URI rule (X509-SVID section 2).
+fn has_unreadable_name(cert: &X509Certificate<'_>) -> bool {
+    cert.subject_alternative_name().ok().flatten().is_some_and(|san| {
+        san.value
+            .general_names
+            .iter()
+            .any(|name| matches!(name, GeneralName::Invalid(..)))
+    })
+}
+
 /// Whether `id` is a valid leaf SPIFFE ID: a valid SPIFFE ID by the SPIFFE-ID
 /// spec (scheme, trust-domain and path grammar parsed by the `spiffe` crate) with
 /// a non-empty path, so it names a workload rather than the trust domain root
@@ -166,6 +211,21 @@ pub(crate) fn is_leaf_spiffe_id(id: &str) -> bool {
             .parse::<spiffe::SpiffeId>()
             .is_ok_and(|sid| !sid.path().is_empty() && sid.to_string() == id)
 }
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::expect_used, reason = "tests")]
+mod conformance;
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::expect_used, reason = "tests")]
+mod chain_conformance;
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::expect_used, clippy::panic, reason = "tests")]
+mod ledger;
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -591,7 +651,7 @@ mod tests {
         use rcgen::Issuer;
         use rustls::{
             ClientConfig, ClientConnection, RootCertStore, ServerConnection,
-            pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _},
+            pki_types::{PrivateKeyDer, ServerName, pem::PemObject as _},
         };
 
         use super::*;

@@ -240,7 +240,7 @@ impl Worker {
 /// Poll a listener until connected or stopped.
 fn accept(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
     loop {
-        match listener.accept() {
+        match crate::net::port::accept_blocking(listener) {
             Ok((stream, _)) => return Some(stream),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Relaxed) {

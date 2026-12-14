@@ -278,6 +278,11 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(75)).await;
         tokio::task::yield_now().await;
+        // Past Pingora's native 60 s read default, run the clock in real time
+        // again: a paused clock auto-advances whenever every task waits, so
+        // it could jump to the 120 s budget before the kernel reports the
+        // request's bytes (as kqueue does on macOS), failing the read.
+        tokio::time::resume();
         let _sent = client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         serving.await.unwrap();
         assert!(

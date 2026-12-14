@@ -55,6 +55,9 @@ pub(super) struct PolicyHttpTransport {
     /// can be a worker blocked waiting for the very hook making the call.
     dispatch_client: OnceLock<SubRequestClient>,
 
+    /// HTTP client with a pool reserved for secret refreshes.
+    refresh_client: OnceLock<SubRequestClient>,
+
     /// Whether private and loopback destinations are permitted.
     allow_private: bool,
 
@@ -79,25 +82,42 @@ impl PolicyHttpTransport {
             shared,
             client: OnceLock::new(),
             dispatch_client: OnceLock::new(),
+            refresh_client: OnceLock::new(),
             allow_private,
             private_allowlist,
         }
     }
 
     /// The client for the calling runtime, built lazily. Calls from the
-    /// response-hook dispatch runtime get a pool of their own.
+    /// response-hook dispatch runtime and from a secret refresh thread each
+    /// get a pool of their own.
     fn client(&self) -> &SubRequestClient {
         if super::dispatch::on_dispatch_runtime() {
-            return self.dispatch_client.get_or_init(|| {
-                let max_connections = self
-                    .shared
-                    .as_ref()
-                    .and_then(SubRequestConnector::configured_max_connections);
-                let connector = SubRequestConnector::new(DEFAULT_SUBREQUEST_POOL_SIZE, max_connections);
-                SubRequestClient::with_max_response_bytes(connector, DEFAULT_MAX_RESPONSE_BYTES)
-            });
+            return self.dispatch_client.get_or_init(|| self.isolated_client(true));
+        }
+        if super::secret_refresh::on_refresh_thread() {
+            // Refresh runtimes are idle between passes; their pooled connections
+            // must never be reused by request-time calls.
+            // Refresh never queues for an admission slot behind request-time
+            // calls: with every slot busy its read fails for this pass.
+            return self.refresh_client.get_or_init(|| self.isolated_client(false));
         }
         self.client.get_or_init(|| build_client(self.shared.clone()))
+    }
+
+    /// A client with a separate pool and shared admission and circuit breakers.
+    /// Waits for busy admission slots only when `waits` is `true`.
+    fn isolated_client(&self, waits: bool) -> SubRequestClient {
+        let connector = self.shared.as_ref().map_or_else(
+            || SubRequestConnector::new(DEFAULT_SUBREQUEST_POOL_SIZE, None),
+            |shared| shared.with_separate_pool(DEFAULT_SUBREQUEST_POOL_SIZE),
+        );
+        let connector = if waits {
+            connector
+        } else {
+            connector.without_admission_wait()
+        };
+        SubRequestClient::with_max_response_bytes(connector, DEFAULT_MAX_RESPONSE_BYTES)
     }
 
     /// Test accessor for the connector this transport was handed, if any.
@@ -345,6 +365,11 @@ fn map_error(error: &SubRequestError) -> HttpTransportError {
         // retryable; `Rejected` would suppress the engine's retries.
         SubRequestError::AdmissionTimeout { max_connections } => HttpTransportError::Connect(format!(
             "sub-request admission timeout (all {max_connections} slots busy)"
+        )),
+        // A refresh that found every slot busy is refused, so a provider
+        // does not retry it in the same pass; the next refresh tries again.
+        SubRequestError::AdmissionUnavailable { max_connections } => HttpTransportError::Rejected(format!(
+            "sub-request admission unavailable (all {max_connections} slots busy, not waiting)"
         )),
         SubRequestError::CircuitOpen { peer } => HttpTransportError::Rejected(format!("circuit open for peer {peer}")),
         SubRequestError::Connect(message) => HttpTransportError::Connect(message.clone()),

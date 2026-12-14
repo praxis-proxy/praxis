@@ -37,9 +37,10 @@ pub use http2::{
     start_h2_upload_paused_after_prefix,
 };
 pub use port::{
-    PortGuard, bind_unique_port, bind_unique_port_on, free_port, free_port_guard, free_port_v6, ipv6_available,
+    PortGuard, accept_blocking, bind_unique_port, bind_unique_port_on, free_port, free_port_guard, free_port_v6,
+    ipv6_available, refusing_addr,
 };
-pub use postgres::{PostgresGuard, start_postgres};
+pub use postgres::{PostgresGuard, detect_container_engine, start_postgres};
 pub use tls::{
     ClientCert, TestCertificates, TlsProbeEnd, TlsProbeOutcome, ensure_crypto_provider, https_client_config, https_get,
     https_get_attempt, https_get_attempt_on, parse_cert_chain_and_key, start_counting_tls_backend, start_mtls_backend,

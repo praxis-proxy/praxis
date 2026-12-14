@@ -9,7 +9,7 @@ use praxis_core::{connectivity::PreparedTarget, subrequest::SubRequestClient};
 
 use crate::{
     CalloutOutcome, FilterError, FilterPipeline, FilteredSubrequestExecutor, HttpFilterContext, RequestExtensions,
-    StagedUpstream, StagedUpstreamFallback, SubRequest, SubrequestRuntime,
+    StagedResponseMode, StagedUpstream, StagedUpstreamFallback, SubRequest, SubrequestRuntime,
 };
 
 /// Transport requirements declared by a filter that adopts Core binding.
@@ -37,11 +37,14 @@ impl OutboundHttpRequirements {
         {
             return Err("outbound HTTP callout requires a staged destination".into());
         }
-        if mode == Some(Streaming) && !self.requires_streaming {
+        // A caller may also stage the mode in its extensions; an explicit mode
+        // replaces it below, so check whichever one the executor will apply.
+        let effective = mode.or_else(|| extensions.get::<StagedResponseMode>().map(|staged| staged.0));
+        if effective == Some(Streaming) && !self.requires_streaming {
             return Err("outbound HTTP caller must declare streaming support".into());
         }
         if let Some(selected) = mode.or_else(|| self.requires_streaming.then_some(Streaming)) {
-            extensions.insert(CalloutMode(selected));
+            extensions.insert(StagedResponseMode(selected));
         }
         Ok(())
     }
@@ -56,6 +59,15 @@ pub(crate) struct BoundOutboundHttp {
     pub(crate) requirements: OutboundHttpRequirements,
 }
 
+/// Context projected into each outbound operation.
+enum CalloutOrigin {
+    /// Ordinary HTTP filter invocation.
+    Request,
+    /// Managed session with its accepted identity.
+    #[cfg(feature = "managed-websocket")]
+    Session(Option<crate::AuthenticatedIdentity>),
+}
+
 /// Owned handle for dispatching through the active filter's outbound chain.
 pub struct OutboundHttpClient {
     /// The active filter's binding.
@@ -66,10 +78,9 @@ pub struct OutboundHttpClient {
     runtime: SubrequestRuntime,
     /// Nesting depth of the originating exchange.
     depth: u8,
+    /// Accepted WebSocket metadata, when this client belongs to a session.
+    origin: CalloutOrigin,
 }
-
-/// Call-scoped transport mode consumed by the executor before filter hooks.
-pub(crate) struct CalloutMode(pub(crate) crate::SubRequestResponseMode);
 
 /// A classified callout result and the transport failure behind any synthetic response.
 pub struct OutboundHttpOutcome {
@@ -77,6 +88,8 @@ pub struct OutboundHttpOutcome {
     pub outcome: CalloutOutcome,
     /// Transport failure behind a synthesized gateway response, when present.
     pub transport_failure: Option<crate::CalloutTransportFailure>,
+    /// Transport dials started for this callout (zero if rejected before dial).
+    pub dial_attempts: u32,
 }
 
 impl OutboundHttpClient {
@@ -87,12 +100,26 @@ impl OutboundHttpClient {
             binding: ctx.extensions.outbound.binding.clone()?,
             client: ctx.subrequest_client()?.clone(),
             depth: ctx.extensions.outbound.depth,
-            runtime: SubrequestRuntime::new(
-                ctx.client_addr,
-                ctx.downstream_tls,
-                ctx.peer_identity.clone(),
-                ctx.request_start,
-            ),
+            origin: CalloutOrigin::Request,
+            runtime: SubrequestRuntime::from_context(ctx),
+        })
+    }
+
+    /// Build a session client for the accepted top-level claimant.
+    #[cfg(feature = "managed-websocket")]
+    #[doc(hidden)]
+    pub fn for_managed_websocket(
+        pipeline: &FilterPipeline,
+        index: usize,
+        runtime: SubrequestRuntime,
+        identity: Option<crate::AuthenticatedIdentity>,
+    ) -> Option<Self> {
+        Some(Self {
+            binding: pipeline.filters.get(index)?.outbound_http.clone()?,
+            client: pipeline.subrequest_client()?.clone(),
+            runtime,
+            depth: 0,
+            origin: CalloutOrigin::Session(identity),
         })
     }
 
@@ -100,7 +127,8 @@ impl OutboundHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns a filter or transport setup error.
+    /// Returns a filter or transport setup error. Managed WebSocket clients
+    /// require the outbound chain to select the destination.
     #[expect(
         clippy::too_many_arguments,
         reason = "the validated target is additional to the standard call arguments"
@@ -114,6 +142,10 @@ impl OutboundHttpClient {
         max_response_bytes: usize,
         deadline: Instant,
     ) -> Result<OutboundHttpOutcome, FilterError> {
+        #[cfg(feature = "managed-websocket")]
+        if matches!(self.origin, CalloutOrigin::Session(_)) {
+            return Err("managed WebSocket HTTP callouts require a chain-selected destination".into());
+        }
         extensions.insert(StagedUpstream::from_prepared_target(&target)?);
         extensions.insert(StagedUpstreamFallback::from_prepared_target(&target));
         let prepared = target.bind(request);
@@ -139,11 +171,12 @@ impl OutboundHttpClient {
         max_response_bytes: usize,
         deadline: Instant,
     ) -> Result<OutboundHttpOutcome, FilterError> {
-        self.binding.requirements.prepare(&mut extensions, mode)?;
         let timeout = deadline.saturating_duration_since(Instant::now());
+        let runtime = self.prepare_runtime(&mut extensions);
+        self.binding.requirements.prepare(&mut extensions, mode)?;
         let executor = FilteredSubrequestExecutor::for_callout(
             self.client.clone(),
-            self.runtime.clone(),
+            runtime,
             self.depth,
             max_response_bytes,
             timeout,
@@ -154,11 +187,32 @@ impl OutboundHttpClient {
             deadline,
             extensions,
         );
-        let (outcome, transport_failure) = executor.classify_callout(executor.execute_boxed(input).await)?;
+        let (outcome, transport_failure, dial_attempts) =
+            executor.classify_callout(executor.execute_boxed(input).await)?;
         Ok(OutboundHttpOutcome {
             outcome,
             transport_failure,
+            dial_attempts,
         })
+    }
+
+    /// Build fresh metadata for managed operations.
+    fn prepare_runtime(&self, extensions: &mut RequestExtensions) -> SubrequestRuntime {
+        #[cfg(not(feature = "managed-websocket"))]
+        let _ = extensions;
+        match &self.origin {
+            CalloutOrigin::Request => self.runtime.clone(),
+            #[cfg(feature = "managed-websocket")]
+            CalloutOrigin::Session(identity) => {
+                let mut runtime = self.runtime.clone();
+                runtime.request_start = Instant::now();
+                *extensions = RequestExtensions::default();
+                if let Some(identity) = identity {
+                    extensions.insert(identity.clone());
+                }
+                runtime
+            },
+        }
     }
 }
 
@@ -412,6 +466,43 @@ mod tests {
         ));
         assert_eq!(ctx.extensions.get::<ObservedStatuses>().unwrap().0, [201, 202]);
         assert!(ctx.outbound_http().is_none(), "the binding is scoped to the invocation");
+    }
+
+    #[test]
+    fn staged_streaming_requires_a_streaming_declaration() {
+        use crate::{
+            RequestExtensions, StagedResponseMode,
+            SubRequestResponseMode::{Buffered, Streaming},
+        };
+
+        let staged = || {
+            let mut extensions = RequestExtensions::default();
+            extensions.insert(StagedResponseMode(Streaming));
+            extensions
+        };
+        let undeclared = OutboundHttpRequirements::default();
+        let error = undeclared
+            .prepare(&mut staged(), None)
+            .expect_err("a staged streaming mode must not bypass the declaration");
+        assert!(error.to_string().contains("declare streaming support"), "{error}");
+
+        let mut extensions = staged();
+        undeclared
+            .prepare(&mut extensions, Some(Buffered))
+            .expect("an explicit buffered mode replaces the staged one");
+        assert_eq!(
+            extensions.get::<StagedResponseMode>(),
+            Some(&StagedResponseMode(Buffered)),
+            "the explicit mode is what the executor applies"
+        );
+
+        let declared = OutboundHttpRequirements {
+            requires_streaming: true,
+            ..OutboundHttpRequirements::default()
+        };
+        declared
+            .prepare(&mut staged(), None)
+            .expect("a streaming caller may stage streaming");
     }
 
     #[test]

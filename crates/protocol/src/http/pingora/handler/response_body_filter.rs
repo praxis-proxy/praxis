@@ -12,17 +12,14 @@
 //! [`BodyMode`]: praxis_filter::BodyMode
 //! [`HttpFilter::on_response_body`]: praxis_filter::HttpFilter::on_response_body
 
-#[cfg(feature = "pingora")]
-use std::time::Duration;
-
 use bytes::Bytes;
-use praxis_filter::{BodyMode, FilterAction, FilterPipeline};
+use praxis_filter::{BodyMode, FilterAction, FilterPipeline, cancel_download_pace};
 use tracing::{debug, error};
 
 use super::{
     super::context::PingoraRequestCtx,
     body_util::{
-        BodyFilterOutput, accumulate_stream_buffer, check_body_size_limit, exceeds_body_ceiling, release_stream_buffer,
+        accumulate_stream_buffer, check_body_size_limit, exceeds_body_ceiling, release_stream_buffer,
         suppress_stream_buffer_chunk,
     },
 };
@@ -40,14 +37,48 @@ pub(super) fn execute(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
     ctx: &mut PingoraRequestCtx,
-) -> pingora_core::Result<Option<Duration>> {
+) -> pingora_core::Result<()> {
     run_response_body(pipeline, body, end_of_stream, ctx)
-        .map(|()| None)
         .map_err(|reason| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason))
+}
+
+/// Run the end-of-stream body filters for a response whose upstream head
+/// ended the stream.
+///
+/// Pingora delivers no body task after such a head, but filters get one
+/// `end_of_stream` call for every response that can carry a body, as on the
+/// hyper backend. The head reaches the client with the stream already ended,
+/// so bytes a filter returns here cannot be sent and are dropped.
+#[cfg(feature = "pingora")]
+pub(super) fn end_at_head(
+    pipeline: &FilterPipeline,
+    status: http::StatusCode,
+    ctx: &mut PingoraRequestCtx,
+) -> pingora_core::Result<()> {
+    let bodyless = ctx
+        .request_snapshot
+        .as_ref()
+        .is_some_and(|request| praxis_filter::bodyless_response(status, &request.method));
+    if bodyless {
+        return Ok(());
+    }
+    let mut body = None;
+    execute(pipeline, &mut body, true, ctx)?;
+    cancel_download_pace(&mut ctx.extensions);
+    if let Some(dropped) = body.filter(|bytes| !bytes.is_empty()) {
+        tracing::warn!(
+            bytes = dropped.len(),
+            "dropping response body bytes produced after the upstream ended the response at its head"
+        );
+    }
+    Ok(())
 }
 
 /// Run body filters on a response body chunk; the backend-neutral core of
 /// `execute`.
+///
+/// Download grants reserved here stay uncommitted. The protocol commits
+/// them after Pingora sends the bytes, and refunds them when the write fails.
 ///
 /// # Errors
 ///
@@ -110,16 +141,18 @@ pub(in crate::http) fn run_response_body(
         _ => tracing::error!("unhandled BodyMode variant in response body filter"),
     }
 
-    let (result, response_body_bytes, output) = {
-        let (mut fctx, response_header) = ctx
-            .response_body_context_for(pipeline)
+    let result = {
+        let mut loan = ctx
+            .lend_response_body_context(pipeline)
             .ok_or_else(|| "request snapshot not set when response body hooks are active".to_owned())?;
-        let r =
-            pipeline.execute_http_response_body_with_response_header(&mut fctx, body, end_of_stream, response_header);
-        (r, fctx.response_body_bytes, BodyFilterOutput::take_from(&mut fctx))
+        let response_header = loan.response_header;
+        pipeline.execute_http_response_body_with_response_header(
+            &mut loan.context,
+            body,
+            end_of_stream,
+            response_header,
+        )
     };
-    ctx.response_body_bytes = response_body_bytes;
-    output.write_back(ctx);
 
     match result {
         Ok(
@@ -144,6 +177,11 @@ pub(in crate::http) fn run_response_body(
             Ok(())
         },
         Ok(FilterAction::Reject(rejection)) => {
+            cancel_download_pace(&mut ctx.extensions);
+            if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                tracing::warn!(%reason, "closing connection");
+                return Err(reason.to_owned());
+            }
             debug!(
                 status = rejection.status,
                 "response body filter rejected response; aborting connection"
@@ -154,6 +192,7 @@ pub(in crate::http) fn run_response_body(
             ))
         },
         Err(e) => {
+            cancel_download_pace(&mut ctx.extensions);
             error!(error = %e, "filter pipeline error during response body");
             Err(format!("response body filter error: {e}"))
         },
@@ -200,17 +239,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_body_capabilities_returns_none() {
-        let pipeline = make_pipeline();
-        let mut body: Option<Bytes> = None;
-        let mut ctx = make_ctx();
-
-        let result = execute(&pipeline, &mut body, true, &mut ctx);
-
-        assert_eq!(result.unwrap(), None, "should return None when no body capabilities");
-    }
-
-    #[test]
     fn body_untouched_when_no_capabilities() {
         let pipeline = make_pipeline();
         let mut body = Some(Bytes::from_static(b"response data"));
@@ -254,9 +282,7 @@ mod tests {
         let mut ctx = make_ctx();
         ctx.connection_upgraded = true;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx);
-
-        assert_eq!(result.unwrap(), None, "should return None when connection upgraded");
+        execute(&pipeline, &mut body, false, &mut ctx).unwrap();
         assert_eq!(
             body,
             Some(Bytes::from_static(b"should be ignored")),

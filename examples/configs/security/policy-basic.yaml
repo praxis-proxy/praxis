@@ -1,0 +1,58 @@
+# HTTP Basic authentication
+#
+# Authenticates generic HTTP traffic with usernames and passwords using the
+# Praxis Policy Engine. The `policy` filter loads a policy whose only identity
+# resolver is `identity/basic`: it reads `Authorization: Basic <credentials>`
+# and verifies the password against an `.htpasswd` file of bcrypt hashes. A
+# missing or wrong credential is rejected with HTTP 401 and a
+# `WWW-Authenticate: Basic realm="..."` challenge. The policy strips
+# `Authorization` from the forwarded request: the header carries the reusable
+# password, and the backend only needs the proxy's decision.
+#
+# Basic sends the password in the clear on every request, so accept it only
+# over TLS: give the listener a `tls:` block in production. Repeated failures
+# for a user lock out the client address that sent them; behind a load
+# balancer, list it in the filter's `trusted_proxies` so each caller is counted
+# separately rather than sharing the balancer's budget.
+#
+# Setup: install the policy document, starting from the test fixture, and
+# create the `.htpasswd` file it names with bcrypt hashes (`htpasswd -B`),
+# readable only by the user running the proxy (here `$USER`):
+#
+#   sudo install -d /etc/praxis
+#   sudo install -m 0644 tests/integration/fixtures/basic-policy.yaml /etc/praxis/basic-policy.yaml
+#   sudo htpasswd -B -c /etc/praxis/htpasswd alice
+#   sudo chown "$USER" /etc/praxis/htpasswd && sudo chmod 0400 /etc/praxis/htpasswd
+#
+# Usage:
+#   cargo run -p praxis-proxy -- -c examples/configs/security/policy-basic.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      # `config_path` points at the policy document, which declares the
+      # `identity/basic` resolver, a `global` policy that requires an
+      # authenticated caller, and a request `strip:` of `Authorization` so the
+      # password does not reach the backend.
+      - filter: policy
+        config_path: /etc/praxis/basic-policy.yaml
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

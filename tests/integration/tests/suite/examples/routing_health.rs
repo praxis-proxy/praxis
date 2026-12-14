@@ -101,7 +101,7 @@ impl Drop for TestHealthBackend {
 /// Serve probe and identity responses until the backend guard is dropped.
 fn serve(listener: &TcpListener, identity: &str, healthy: &AtomicBool, probes: &AtomicUsize, running: &AtomicBool) {
     while running.load(Ordering::Acquire) {
-        match listener.accept() {
+        match praxis_test_utils::accept_blocking(listener) {
             Ok((stream, _)) => respond(stream, identity, healthy, probes),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10));

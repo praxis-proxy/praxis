@@ -64,18 +64,20 @@ Phase 1 runs on the tag push:
    build-verifies each crate)
 5. Build and publish the standard and FIPS container images to GHCR with the
    immutable `:<version>` and `:sha-<hash>` tags (see [Image Tags](#image-tags))
-6. Cut a draft release with generated notes (a pre-release draft for a
+6. Wait for the [FIPS host suite](fips.md#the-runner-job) to pass at the exact
+   release commit, then attest the pushed FIPS image by digest
+7. Cut a draft release with generated notes (a pre-release draft for a
    pre-release tag)
 
 Review and edit the draft notes (see [Changelog](#changelog)), then publish
 the release from the GitHub UI. Nothing reaches crates.io until you do.
 Publishing starts Phase 2:
 
-7. Re-validate the tag against `Cargo.toml`, then publish the workspace to
+8. Re-validate the tag against `Cargo.toml`, then publish the workspace to
    crates.io in one dependency-ordered run (`make publish`, which skips crates
    the index already has at this version, so a partial or repeated publish is
    safe to run again)
-8. For a stable (non pre-release) release, advance the moving
+9. For a stable (non pre-release) release, advance the moving
    `:<major>.<minor>` and `:latest` container tags and their `-fips`
    counterparts
 

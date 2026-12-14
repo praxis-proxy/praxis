@@ -3,7 +3,11 @@
 
 //! Tests for the trusted private endpoints example configuration.
 
-use std::net::{IpAddr, UdpSocket};
+use std::{
+    io::{Read as _, Write as _},
+    net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
+    time::Duration,
+};
 
 use praxis_core::{config::Config, connectivity::peer::seed_dns};
 use praxis_test_utils::{Backend, example_config_path, free_port, http_get};
@@ -27,6 +31,9 @@ fn trusted_private_endpoints_reach_a_listed_private_host() {
     let ip = host_private_ip().expect("test setup: this host needs an RFC 1918 or unique-local address");
     let backend = Backend::fixed("private-backend").start_on_with_shutdown(ip);
     let backend_port = backend.port();
+    if !private_backend_reachable(SocketAddr::new(ip, backend_port)) {
+        return;
+    }
     seed_dns(FQDN, &[ip]);
 
     let proxy = praxis_test_utils::start_proxy(&example_config(backend_port, true));
@@ -90,6 +97,36 @@ fn example_config(backend_port: u16, listed: bool) -> Config {
         yaml.push_str("\ninsecure_options:\n  allow_private_endpoints: true\n  allow_private_health_checks: true\n");
     }
     Config::from_yaml(&yaml).expect("trusted private endpoints example should parse")
+}
+
+/// Whether this test process gets an answer from its own backend at
+/// `backend`, on the host's private address.
+///
+/// On macOS the Application Firewall holds traffic to a test binary's
+/// non-loopback listener while it asks whether to allow the binary, and
+/// drops it once the binary is blocked; the TCP handshake still completes,
+/// so only a full request shows it. Cargo signs each build anew, so the
+/// question comes back with every build. There the test skips with a note;
+/// anywhere else an unreachable backend fails it.
+fn private_backend_reachable(backend: SocketAddr) -> bool {
+    let answered = || -> std::io::Result<bool> {
+        let mut stream = TcpStream::connect_timeout(&backend, Duration::from_secs(2))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: probe\r\nConnection: close\r\n\r\n")?;
+        let mut head = [0_u8; 5];
+        stream.read_exact(&mut head)?;
+        Ok(&head == b"HTTP/")
+    };
+    let reachable = answered().unwrap_or(false);
+    if !reachable && cfg!(target_os = "macos") {
+        eprintln!(
+            "skipping: this test's backend on {backend} is unreachable; allow the test binary through the \
+             macOS Application Firewall (see docs/developing/getting-started.md)"
+        );
+        return false;
+    }
+    assert!(reachable, "the backend on {backend} must accept connections");
+    true
 }
 
 /// This host's outbound RFC 1918 or unique-local address, if it has one.

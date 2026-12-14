@@ -3,7 +3,7 @@
 
 //! Network utilities: CIDR range matching and IP address normalization.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use super::classification::{classify_ip, classify_without_nat64};
 
@@ -36,6 +36,32 @@ pub fn normalize_mapped_ipv4(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// Convert an IPv4-mapped IPv6 socket address (`[::ffff:A.B.C.D]:port`) to
+/// plain IPv4, keeping the port.
+///
+/// Native IPv4 and non-mapped IPv6 socket addresses pass through unchanged.
+///
+/// ```
+/// use std::net::SocketAddr;
+///
+/// use praxis_core::connectivity::normalize_mapped_socket_addr;
+///
+/// let mapped: SocketAddr = "[::ffff:10.0.0.1]:41234".parse().unwrap();
+/// assert_eq!(
+///     normalize_mapped_socket_addr(mapped),
+///     "10.0.0.1:41234".parse::<SocketAddr>().unwrap(),
+/// );
+/// ```
+pub fn normalize_mapped_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(SocketAddr::V6(v6), |v4| SocketAddr::from((v4, v6.port()))),
+        v4 @ SocketAddr::V4(_) => v4,
     }
 }
 
@@ -305,6 +331,28 @@ fn v6_mask(prefix_len: u8) -> u128 {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_socket_addr_becomes_ipv4_with_its_port() {
+        let mapped: SocketAddr = "[::ffff:192.0.2.7]:50123".parse().unwrap();
+        assert_eq!(
+            normalize_mapped_socket_addr(mapped),
+            "192.0.2.7:50123".parse::<SocketAddr>().unwrap(),
+            "a mapped address should become IPv4 and keep its port"
+        );
+    }
+
+    #[test]
+    fn native_socket_addrs_pass_through() {
+        let v4: SocketAddr = "192.0.2.7:443".parse().unwrap();
+        assert_eq!(normalize_mapped_socket_addr(v4), v4, "IPv4 should be unchanged");
+        let v6 = SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 8080, 0, 3));
+        assert_eq!(
+            normalize_mapped_socket_addr(v6),
+            v6,
+            "native IPv6 should keep its port and scope"
+        );
+    }
 
     #[test]
     fn parse_v4() {

@@ -338,6 +338,7 @@ shared workflows in `praxis-proxy/conventions`.
 | `codeql.yaml` | CodeQL security analysis | push/PR, weekly |
 | `documentation.yaml` | Rustdoc generation | push/PR |
 | `msrv.yaml` | Minimum supported Rust version check | push/PR |
+| `fuzz.yaml` | Run fuzz targets or build them on affected PRs | nightly/manual/PR |
 | `nightly.yaml` | Comprehensive nightly test runs | nightly |
 | `pull-request-conventions.yaml` | PR lifecycle management (draft on failure, close stale) | PRs |
 | `release.yaml` | Release | tag |

@@ -14,10 +14,8 @@ use bytes::Bytes;
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
 #[cfg(feature = "pingora")]
-use praxis_core::connectivity::normalize_mapped_ipv4;
-#[cfg(feature = "pingora")]
-use praxis_filter::{BodyMode, Rejection};
-use praxis_filter::{FilterAction, FilterError, FilterPipeline, Request, TrustedHeaderMutation};
+use praxis_filter::Rejection;
+use praxis_filter::{BodyMode, FilterAction, FilterError, FilterPipeline, Request, TrustedHeaderMutation};
 #[cfg(feature = "pingora")]
 use tracing::{Instrument as _, error, warn};
 
@@ -26,13 +24,15 @@ use super::{
     super::super::convert::{request_header_from_session, send_rejection_for},
     error_handling::handle_pre_read_io_error,
     header_mutations::{apply_pre_read_mutations, apply_request_mutations_to_session},
-    request_utils::{create_request_span, record_exported_trace_id, snapshot_for_early_exit},
+    request_utils::{create_request_span, record_exported_trace_id, record_session_addrs, snapshot_for_early_exit},
     stream_buffer::PreReadError,
     terminal_responses::{run_streaming_terminal_response, run_terminal_response},
 };
 use super::{
     super::{super::context::PingoraRequestCtx, body_util::clamp_body_mode_to_ceiling},
-    body_handling::{selected_upstream_body_limit, store_adapted_request_body, store_canonical_request_body},
+    body_handling::{
+        body_storage_changed, selected_upstream_body_limit, store_adapted_request_body, store_canonical_request_body,
+    },
     header_mutations::apply_pending_header_mutations,
     request_utils::templated_route,
 };
@@ -127,13 +127,18 @@ pub(in crate::http) async fn execute(
         return Ok(true);
     }
     #[cfg(feature = "managed-websocket")]
-    let managed_offer = (ctx.admitted_websocket.is_some() && pipeline.managed_websocket_claimants().next().is_some())
-        .then(|| crate::http::pingora::local_upgrade::PreparedLocalWebSocket::prepare(session));
-    ctx.client_addr = session
-        .client_addr()
-        .and_then(|a| a.as_inet())
-        .map(std::net::SocketAddr::ip)
-        .map(normalize_mapped_ipv4);
+    let managed_offer =
+        match super::managed_websocket::prepare(pipeline, &request, session, ctx.admitted_websocket.is_some()) {
+            Ok(offer) => offer,
+            Err(rejection) => {
+                ctx.stamp_error_type("managed_websocket_admission");
+                ctx.request_snapshot.get_or_insert(request);
+                snapshot_for_early_exit(session, ctx);
+                send_rejection_for(session, rejection, ctx).await;
+                return Ok(true);
+            },
+        };
+    record_session_addrs(session, ctx);
     let ssl_digest = session.digest().and_then(|d| d.ssl_digest.as_ref());
     ctx.downstream_tls = ssl_digest.is_some();
     ctx.peer_identity = ssl_digest
@@ -154,7 +159,7 @@ pub(in crate::http) async fn execute(
     record_exported_trace_id(&ctx.request_span, &mut ctx.extensions);
 
     let caps = pipeline.body_capabilities();
-    ctx.request_body_mode = caps.request_body_mode;
+    ctx.request_body_mode = pipeline.request_body_mode_for(&request);
     ctx.response_body_mode = caps.response_body_mode;
 
     let span = ctx.request_span.clone();
@@ -165,7 +170,7 @@ pub(in crate::http) async fn execute(
         return Ok(true);
     }
 
-    if matches!(caps.request_body_mode, BodyMode::StreamBuffer { .. }) {
+    if matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. }) {
         tracing::debug!("pre-reading request body for StreamBuffer inspection");
         let span = ctx.request_span.clone();
         match super::stream_buffer::pre_read_body(pipeline, session, ctx, &request)
@@ -184,6 +189,10 @@ pub(in crate::http) async fn execute(
                 // silently drop the request from praxis_errors_total.
                 stamp_body_rejection(ctx);
                 ctx.request_snapshot = Some(request);
+                if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                    ctx.pending_rejection = Some(rejection);
+                    return Err(super::super::bandwidth::close_error(reason));
+                }
                 send_rejection_for(session, rejection, ctx).await;
                 return Ok(true);
             },
@@ -202,7 +211,28 @@ pub(in crate::http) async fn execute(
     }
 
     let span = ctx.request_span.clone();
-    let pipeline_result = run_pipeline(pipeline, request, ctx).instrument(span).await;
+    let pipeline_result = match Box::pin(super::run_until_downstream_closes(
+        session,
+        run_pipeline(pipeline, request, ctx).instrument(span),
+    ))
+    .await
+    {
+        Ok(result) => result,
+        Err(closed) => {
+            let error = super::downstream_close_error(closed);
+            // `run_pipeline` owns the request while it is pending, so its
+            // write-back cannot populate the snapshot after cancellation.
+            // Preserve the ingress request for completion observers and
+            // fallback access logging before handing the error to Pingora.
+            snapshot_for_early_exit(session, ctx);
+            ctx.ended_by_client = true;
+            ctx.stamp_error_type(crate::http::pingora::metrics::error_type_for(
+                error.etype(),
+                error.esource(),
+            ));
+            return Err(error);
+        },
+    };
 
     match pipeline_result {
         Ok(PipelineResult {
@@ -230,17 +260,7 @@ pub(in crate::http) async fn execute(
                 let _insert = req_headers.insert_header(name.clone(), value.clone());
             }
             apply_request_mutations_to_session(session, &header_mutations);
-            let req_headers = session.req_header_mut();
-            for (name, value) in extra_headers {
-                // Most promoted names are `Cow::Borrowed` statics
-                // ("X-Forwarded-For", …): Pingora converts a &'static
-                // str zero-copy, while `into_owned` heap-copied every
-                // one per request.
-                let _insert = match name {
-                    Cow::Borrowed(name) => req_headers.insert_header(name, value),
-                    Cow::Owned(name) => req_headers.insert_header(name, value),
-                };
-            }
+            apply_promoted_headers(session.req_header_mut(), extra_headers);
             if reject_mutated_websocket(session, ctx).await {
                 return Ok(true);
             }
@@ -255,6 +275,10 @@ pub(in crate::http) async fn execute(
             ..
         }) => {
             stamp_body_rejection(ctx);
+            if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+                ctx.pending_rejection = Some(rejection);
+                return Err(super::super::bandwidth::close_error(reason));
+            }
             send_rejection_for(session, rejection, ctx).await;
             Ok(true)
         },
@@ -368,6 +392,39 @@ async fn admit_websocket_upgrade(
 }
 
 // -----------------------------------------------------------------------------
+// Connection Identity
+// -----------------------------------------------------------------------------
+
+/// Watch the socket digest so a per-connection budget ends with the connection.
+#[cfg(feature = "pingora")]
+pub(in crate::http::pingora::handler) fn remember_downstream_connection(
+    session: &Session,
+    ctx: &mut PingoraRequestCtx,
+) {
+    if let Some(id) = socket_connection_id(session) {
+        super::super::bandwidth::remember_connection(&mut ctx.extensions, id, connection_watch(session));
+    }
+}
+
+/// Watch the socket digest while the connection stays open.
+#[cfg(feature = "pingora")]
+fn connection_watch(session: &Session) -> Option<praxis_filter::ConnectionAlive> {
+    session
+        .digest()
+        .and_then(|digest| digest.socket_digest.as_ref())
+        .map(praxis_filter::ConnectionAlive::watch)
+}
+
+/// Pointer identity of the connection digest, shared by HTTP/2 streams.
+#[cfg(feature = "pingora")]
+fn socket_connection_id(session: &Session) -> Option<u64> {
+    session
+        .digest()
+        .and_then(|digest| digest.socket_digest.as_ref())
+        .map(|socket| super::super::bandwidth::pointer_key(Arc::as_ptr(socket).addr()))
+}
+
+// -----------------------------------------------------------------------------
 // Request-Phase Pipeline
 // -----------------------------------------------------------------------------
 
@@ -400,6 +457,7 @@ pub(in crate::http) async fn run_pipeline(
         route_retry_policy,
         hedge_policy,
         cluster_admission,
+        endpoint_lease,
         endpoint_reselector,
         extensions,
         filter_metadata,
@@ -414,7 +472,7 @@ pub(in crate::http) async fn run_pipeline(
         canonical_body,
         adapted_body,
     ) = {
-        let selected_upstream_participates = pipeline.body_capabilities().needs_selected_upstream_request_body;
+        let selected_upstream_participates = matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. });
         // Canonical pre-read body for the selected-upstream phase. Read before
         // building the filter context, which borrows nothing from `ctx`.
         let pre_read_body = if selected_upstream_participates {
@@ -461,6 +519,9 @@ pub(in crate::http) async fn run_pipeline(
         // filter's `Release`/`BodyDone` into `Continue` (run_request_filter,
         // crates/filter/src/pipeline/http_utils.rs), so only `Continue` is
         // reachable here; the full set keeps the three gates in lockstep.
+        // Retain an immutable handle so a replaced body is distinguished from
+        // skipped/read-only/no-op selected filters without copying payload bytes.
+        let original_body = working_body.clone();
         let mut adapted_body: Option<AdaptedRequestBody> = None;
         if selected_upstream_participates
             && matches!(
@@ -476,21 +537,22 @@ pub(in crate::http) async fn run_pipeline(
                 Ok(FilterAction::Reject(rejection)) => {
                     action = Ok(FilterAction::Reject(rejection));
                 },
-                Ok(_) => {
-                    if pipeline.body_capabilities().any_selected_upstream_request_body_writer {
-                        let adapted_len = working_body.as_ref().map_or(0, Bytes::len);
-                        let limit = selected_upstream_body_limit(pipeline);
-                        if adapted_len > limit {
-                            action = Ok(FilterAction::Reject(body_limit_rejection(
-                                limit,
-                                u64::try_from(adapted_len).unwrap_or(u64::MAX),
-                                BodyLimitPhase::SelectedUpstream,
-                            )));
-                        } else {
-                            adapted_body = Some(AdaptedRequestBody(working_body));
-                        }
+                // Pre-read enrichment is not selected-upstream output. Validate
+                // this phase's limit only when it replaced the immutable body.
+                Ok(_) if body_storage_changed(original_body.as_ref(), working_body.as_ref()) => {
+                    let adapted_len = working_body.as_ref().map_or(0, Bytes::len);
+                    let limit = selected_upstream_body_limit(pipeline, baseline_request_body_mode);
+                    if adapted_len > limit {
+                        action = Ok(FilterAction::Reject(body_limit_rejection(
+                            limit,
+                            u64::try_from(adapted_len).unwrap_or(u64::MAX),
+                            BodyLimitPhase::SelectedUpstream,
+                        )));
+                    } else {
+                        adapted_body = Some(AdaptedRequestBody(working_body));
                     }
                 },
+                Ok(_) => {},
                 Err(e) => {
                     action = Err(e);
                 },
@@ -515,6 +577,7 @@ pub(in crate::http) async fn run_pipeline(
             filter_ctx.route_retry_policy,
             filter_ctx.hedge_policy,
             filter_ctx.cluster_admission,
+            filter_ctx.endpoint_lease,
             filter_ctx.endpoint_reselector,
             filter_ctx.extensions,
             filter_ctx.filter_metadata,
@@ -574,6 +637,7 @@ pub(in crate::http) async fn run_pipeline(
     ctx.upstream = upstream;
     ctx.selected_endpoint_index = selected_endpoint_index;
     ctx.cluster_admission = cluster_admission;
+    ctx.endpoint_lease = endpoint_lease;
     ctx.endpoint_reselector = endpoint_reselector;
 
     match action {
@@ -624,6 +688,28 @@ pub(in crate::http) async fn run_pipeline(
     }
 }
 
+/// Insert promoted request headers using byte validation for UTF-8 values.
+#[cfg(feature = "pingora")]
+fn apply_promoted_headers(
+    req_headers: &mut pingora_http::RequestHeader,
+    extra_headers: Vec<(Cow<'static, str>, String)>,
+) {
+    for (name, value) in extra_headers {
+        let Ok(value) = http::HeaderValue::try_from(value.into_bytes()) else {
+            warn!(header = %name, "skipping invalid promoted header");
+            continue;
+        };
+        // Most promoted names are `Cow::Borrowed` statics
+        // ("X-Forwarded-For", …): Pingora converts a &'static
+        // str zero-copy, while `into_owned` heap-copied every
+        // one per request.
+        let _insert = match name {
+            Cow::Borrowed(name) => req_headers.insert_header(name, value),
+            Cow::Owned(name) => req_headers.insert_header(name, value),
+        };
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -641,12 +727,10 @@ mod tests {
     use std::{collections::VecDeque, net::IpAddr, sync::atomic::Ordering as AtomicOrdering, time::Duration};
 
     use http::{HeaderMap, Method, Uri};
-    use praxis_core::config::FailureMode;
-    #[cfg(not(feature = "pingora"))]
-    use praxis_core::connectivity::normalize_mapped_ipv4;
+    use praxis_core::{config::FailureMode, connectivity::normalize_mapped_ipv4};
     use praxis_filter::FilterRegistry;
     #[cfg(not(feature = "pingora"))]
-    use praxis_filter::{BodyMode, Rejection};
+    use praxis_filter::Rejection;
 
     use super::*;
     use crate::http::pingora::handler::{response_filter::run_response_filters, retry_util::release_retry_state};
@@ -1321,6 +1405,9 @@ mod tests {
 
         use super::*;
 
+        /// Peer-close fixture releases application cleanup only after observing transport EOF.
+        static CLIENT_SAW_EOF: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
         /// A filter which claims an upgrade after the HTTP request phase.
         struct Claim;
 
@@ -1350,6 +1437,15 @@ mod tests {
                 if ctx.request.uri.path() == "/response-reject" {
                     return Ok(FilterAction::Reject(Rejection::status(403)));
                 }
+                if let Some(response) = ctx.response_header.as_mut() {
+                    response.headers.insert(
+                        http::header::CONNECTION,
+                        http::HeaderValue::from_static("Upgrade, X-Hop"),
+                    );
+                    response
+                        .headers
+                        .insert("x-hop", http::HeaderValue::from_static("remove-me"));
+                }
                 Ok(FilterAction::Continue)
             }
         }
@@ -1364,9 +1460,155 @@ mod tests {
                 if context.target().path() == "/pending" {
                     return std::future::pending().await;
                 }
+                if context.target().path() == "/peer-close" {
+                    assert!(io.receive().await?.is_none());
+                    CLIENT_SAW_EOF.notified().await;
+                    return Ok(io
+                        .send(ManagedWebSocketMessage::Text("late reply".into()))
+                        .await
+                        .map_err(std::io::Error::other)?);
+                }
                 assert_eq!(context.target().path(), "/ws");
                 assert!(matches!(io.receive().await?, Some(ManagedWebSocketMessage::Text(text)) if text.is_empty()));
                 io.send(ManagedWebSocketMessage::Text("ok".into())).await
+            }
+        }
+
+        /// A configured application can claim or decline its reserved path.
+        struct Reserved;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for Reserved {
+            fn name(&self) -> &'static str {
+                "reserved"
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+
+            fn can_claim_managed_websocket(&self) -> bool {
+                true
+            }
+
+            fn managed_websocket_path(&self) -> Option<&str> {
+                Some("/ws")
+            }
+
+            async fn on_managed_websocket(&self, context: &ManagedWebSocketContext) -> ManagedWebSocketDecision {
+                assert_eq!(context.target().path(), "/ws");
+                if context.target().query() == Some("claim") {
+                    return ManagedWebSocketDecision::Claim(Box::new(Claim));
+                }
+                ManagedWebSocketDecision::Pass
+            }
+        }
+
+        /// Build a listener with a reserved and a legacy claimant from normal filter entries.
+        fn build_claimants(yaml: &str) -> Result<FilterPipeline, FilterError> {
+            let mut registry = FilterRegistry::with_builtins();
+            registry.register(
+                "reserved",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(Reserved)))),
+            )?;
+            registry.register(
+                "managed_claim",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(Claim)))),
+            )?;
+            let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(yaml)?;
+            FilterPipeline::build_with_chains(
+                &mut entries,
+                &registry,
+                &std::collections::HashMap::new(),
+                &praxis_core::config::InsecureOptions::default(),
+                &[],
+            )
+        }
+
+        #[test]
+        fn rejects_ambiguous_or_fail_open_reservations_at_build() {
+            for (yaml, message) in [
+                (
+                    "- filter: reserved\n- filter: reserved",
+                    "duplicate managed WebSocket reservation",
+                ),
+                (
+                    "- filter: reserved\n  failure_mode: open",
+                    "requires failure_mode: closed",
+                ),
+                (
+                    "- filter: managed_claim\n  branch_chains: [{name: nested, rejoin: next, chains: [{name: nested_chain, filters: [{filter: reserved}]}]}]",
+                    "must reserve paths at the top level",
+                ),
+            ] {
+                assert!(build_claimants(yaml).err().unwrap().to_string().contains(message));
+            }
+        }
+
+        #[test]
+        fn managed_reservation_swap_requires_a_known_http_listener() {
+            use praxis_core::config::ProtocolKind;
+            let reserved = Arc::new(build_claimants("- filter: reserved").unwrap());
+            for protocol in [None, Some(ProtocolKind::Tcp), Some(ProtocolKind::Http)] {
+                let old = Arc::new(build_claimants("[]").unwrap());
+                let pipelines = crate::ListenerPipelines::with_protocols(
+                    std::collections::HashMap::from([("web".into(), Arc::clone(&old))]),
+                    protocol.into_iter().map(|kind| ("web".into(), kind)).collect(),
+                );
+                pipelines.swap("web", Arc::clone(&reserved));
+                let installed = pipelines.get("web").unwrap().load_full();
+                let expected = if protocol == Some(ProtocolKind::Http) {
+                    &reserved
+                } else {
+                    &old
+                };
+                assert!(Arc::ptr_eq(&installed, expected));
+            }
+        }
+
+        #[tokio::test]
+        async fn skipped_or_rewritten_owner_refuses_the_reserved_get() {
+            for yaml in [
+                "- filter: managed_claim\n- filter: reserved\n  conditions: [{when: {methods: [POST]}}]",
+                "- filter: path_rewrite\n  strip_prefix: /ws\n- filter: reserved",
+            ] {
+                let pipeline = build_claimants(yaml).unwrap();
+                let (mut client, server) = tokio::io::duplex(2048);
+                client.write_all(b"GET /ws?claim HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                let mut ctx = make_ctx();
+                assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+                assert_eq!(session.response_written().unwrap().status, http::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    ctx.error_type,
+                    Some(crate::http::pingora::metrics::ERROR_TYPE_FILTER_REJECT)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn reserved_get_fails_locally_while_post_and_other_paths_continue() {
+            let pipeline = participant_pipeline("reserved", || Box::new(Reserved));
+            let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            for (method, path, headers, status) in [
+                ("GET", "/ws", "", Some(http::StatusCode::BAD_REQUEST)),
+                ("GET", "/ws?lane=1", upgrade, Some(http::StatusCode::FORBIDDEN)),
+                ("GET", "/another", upgrade, None),
+                ("POST", "/ws", "Content-Length: 0\r\n", None),
+            ] {
+                let (mut client, server) = tokio::io::duplex(2048);
+                let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                assert_eq!(
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                        .await
+                        .unwrap(),
+                    status.is_some()
+                );
+                assert_eq!(session.response_written().map(|response| response.status), status);
             }
         }
 
@@ -1441,20 +1683,74 @@ mod tests {
             let mut session = Session::new_h1(Box::new(server));
             assert!(session.read_request().await.unwrap());
             let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
-            assert!(
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
-                )
-                .await
-                .unwrap()
-                .unwrap()
-            );
+            let mut context = make_ctx();
+            let mut server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let peer = async {
+                    let mut wire = Vec::new();
+                    while !wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8") {
+                        wire.push(client.read_u8().await.unwrap());
+                    }
+                    assert!(wire.starts_with(b"HTTP/1.1 101 "));
+                    let head = String::from_utf8_lossy(&wire).to_ascii_lowercase();
+                    assert!(head.lines().any(|line| line == "connection: upgrade"));
+                    assert!(!head.contains("x-hop"));
+                };
+                tokio::select! {
+                    biased;
+                    result = &mut server => panic!("server finished before the peer replied: {result:?}"),
+                    () = peer => {},
+                }
+                client.write_all(b"\x88\x80abcd").await.unwrap();
+                assert!(server.await.unwrap());
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn server_close_times_out_when_peer_stays_silent() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x81\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let started = tokio::time::Instant::now();
+            let handled = tokio::time::timeout(
+                Duration::from_secs(6),
+                Box::pin(execute(&pipeline, &mut session, &mut make_ctx())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(handled);
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
             drop(session);
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).await.unwrap();
-            assert!(wire.starts_with(b"HTTP/1.1 101 "));
-            assert!(wire.ends_with(b"\x81\x02ok\x88\x02\x03\xe8"));
+            assert!(wire.ends_with(b"\x88\x02\x03\xe8"));
+        }
+
+        #[tokio::test]
+        async fn peer_close_notifies_managed_application() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /peer-close HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x88\x80abcd").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            let mut context = make_ctx();
+            let peer = async {
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).await.unwrap();
+                assert!(wire.ends_with(b"\x88\x00"));
+                CLIENT_SAW_EOF.notify_one();
+            };
+            let server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let (handled, ()) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, peer) })
+                .await
+                .unwrap();
+            assert!(handled.unwrap());
+            assert!(context.error_type.is_none());
         }
     }
 
@@ -1475,6 +1771,7 @@ mod tests {
             Box::new(SelectedUpstreamUppercaseFilter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         // Simulate pre-read having buffered the canonical body, and an upstream
         // having been selected during the request phase.
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"original")]));
@@ -1507,6 +1804,7 @@ mod tests {
             (b"-", Some(b"")),
         ] {
             let mut ctx = make_ctx();
+            ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
             ctx.pre_read_body = Some(VecDeque::from([Bytes::copy_from_slice(original)]));
             ctx.upstream = Some(make_test_upstream());
             let result = run_pipeline(&pipeline, make_request(), &mut ctx).await.unwrap();
@@ -1534,7 +1832,7 @@ mod tests {
         let mut pipeline = participant_pipeline("widen_body_modes", || Box::new(WidenBodyModesFilter));
         pipeline.apply_body_limits(Some(4), Some(7), false).unwrap();
         let mut ctx = make_ctx();
-        ctx.request_body_mode = pipeline.body_capabilities().request_body_mode;
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.response_body_mode = pipeline.body_capabilities().response_body_mode;
         let result = run_pipeline(&pipeline, make_request(), &mut ctx).await.unwrap();
         assert!(matches!(result.action, FilterAction::Continue));
@@ -1555,6 +1853,7 @@ mod tests {
             Box::new(SelectedUpstreamReject413Filter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.cluster = Some(Arc::from("backend"));
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"body")]));
         ctx.upstream = Some(make_test_upstream());
@@ -1580,6 +1879,7 @@ mod tests {
     async fn selected_upstream_phase_error_propagates() {
         let pipeline = participant_pipeline("selected_upstream_error", || Box::new(SelectedUpstreamErrorFilter));
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"body")]));
         ctx.upstream = Some(make_test_upstream());
 
@@ -1601,6 +1901,7 @@ mod tests {
             Box::new(SelectedUpstreamUppercaseFilter)
         });
         let mut ctx = make_ctx();
+        ctx.request_body_mode = pipeline.request_body_mode_for(&make_request());
         ctx.pre_read_body = Some(VecDeque::from([Bytes::from_static(b"original")]));
         // No upstream selected -> phase must not run.
 

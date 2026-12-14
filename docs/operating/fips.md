@@ -97,9 +97,9 @@ turns it on. It is a check, not a switch. With it on, praxis refuses to start:
   aws-lc-rs and hashes with the RustCrypto `hmac` and `sha2` crates, none of
   which is the system OpenSSL. A build that opts into Policy on the FIPS
   backend passes only when every compiled Policy builtin uses that backend,
-  no host policy plugin factory is registered, and the experimental Policy
-  rate limiter (`policy-experimental-ratelimit`) is left out, since that
-  combination has not been validated.
+  no host policy plugin or secret provider factory is registered, and the
+  experimental Policy rate limiter (`policy-experimental-ratelimit`) is left
+  out, since that combination has not been validated.
 
 The check covers what is compiled in, not whether the host can run it. Policy
 checks that itself at filter construction, on startup and on every reload;

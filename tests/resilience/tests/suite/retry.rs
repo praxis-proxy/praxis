@@ -133,7 +133,7 @@ impl CountedBackend {
         let expected_request = format!("GET {expected_path} HTTP/1.1");
         let worker = thread::spawn(move || {
             while !worker_stop.load(Ordering::Acquire) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut stream, _)) => {
                         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                         stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();

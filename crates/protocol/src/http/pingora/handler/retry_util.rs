@@ -182,12 +182,15 @@ pub(in crate::http) fn release_retry_state(ctx: &mut PingoraRequestCtx) {
     if let Some(lease) = ctx.cluster_admission.take()
         && lease.release()
         && ctx.filter_metadata.contains_key("lb.selected")
-        && let (Some(reselector), Some(upstream)) = (
+    {
+        if let Some(endpoint_lease) = ctx.endpoint_lease.take() {
+            endpoint_lease.release();
+        } else if let (Some(reselector), Some(upstream)) = (
             ctx.endpoint_reselector.as_ref(),
             ctx.upstream_for_retry.as_ref().or(ctx.upstream.as_ref()),
-        )
-    {
-        reselector.release(&upstream.address);
+        ) {
+            reselector.release(&upstream.address);
+        }
     }
 }
 
@@ -198,7 +201,9 @@ fn clear_for_reselection(ctx: &mut PingoraRequestCtx) {
     let failed = ctx.upstream_for_retry.take();
     // Body hooks restore a copy here; it must not outlive the attempt's endpoint counter.
     ctx.upstream = None;
-    if let Some(upstream) = failed.as_ref()
+    if let Some(endpoint_lease) = ctx.endpoint_lease.take() {
+        endpoint_lease.release();
+    } else if let Some(upstream) = failed.as_ref()
         && let Some(reselector) = ctx.endpoint_reselector.as_ref()
     {
         reselector.release(&upstream.address);

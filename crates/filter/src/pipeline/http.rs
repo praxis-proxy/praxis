@@ -660,6 +660,18 @@ impl FilterPipeline {
         }
     }
 
+    /// Whether an actual request-phase participant can adapt a selected body.
+    pub(crate) fn selected_body_writer_for(&self, ctx: &HttpFilterContext<'_>) -> bool {
+        let tracked = request_phase_tracked(ctx, self.filters.len());
+        self.selected_upstream_request_body_filter_indices.iter().any(|&index| {
+            self.filters.get(index).is_some_and(|pf| {
+                !skipped_in_request_phase(ctx, tracked, index)
+                    && crate::condition::may_execute_before_body(&pf.conditions, ctx.request)
+                    && matches!(&pf.filter, AnyFilter::Http(filter) if filter.selected_upstream_request_body_access().is_writable())
+            })
+        })
+    }
+
     /// Run all selected-upstream request body filters in pipeline order.
     ///
     /// Runs after the request phase has selected an upstream cluster, over
@@ -698,7 +710,9 @@ impl FilterPipeline {
             let Some(pf) = self.filters.get(idx) else {
                 continue;
             };
-            if skipped_in_request_phase(ctx, request_phase_tracked, idx) {
+            if skipped_in_request_phase(ctx, request_phase_tracked, idx)
+                || !crate::condition::may_execute_before_body(&pf.conditions, ctx.request)
+            {
                 trace!(
                     filter = pf.filter.name(),
                     "skipped selected-upstream request body (not executed in request phase)"
@@ -754,10 +768,11 @@ impl FilterPipeline {
         if self.bound_upstream_request_body_filter_indices.is_empty() {
             return Ok(FilterAction::Continue);
         }
+        let limit = self.request_body_limit(self.request_body_mode_for(ctx.request));
         let (action, rewrote) = self.execute_http_bound_upstream_request_body(ctx).await?;
         if rewrote && matches!(action, FilterAction::Continue) {
             let rewritten = ctx.buffered_request_body.clone().unwrap_or_default();
-            if rewritten.len() > self.selected_upstream_request_body_limit() {
+            if rewritten.len() > limit {
                 return Ok(FilterAction::Reject(Rejection::status(413)));
             }
             ctx.extensions.insert(BoundRequestBodyRewrite(rewritten));
@@ -883,14 +898,12 @@ impl FilterPipeline {
         if !self.body_capabilities.any_response_body_condition {
             return self.execute_http_response_body_with_response_header(ctx, body, end_of_stream, None);
         }
-        // Temporarily move the exclusive header borrow out of the context
-        // so a shared view can be passed alongside `&mut ctx` — no header
-        // map clone per body chunk.
-        let response_header = ctx.response_header.take();
-        let result =
-            self.execute_http_response_body_with_response_header(ctx, body, end_of_stream, response_header.as_deref());
-        ctx.response_header = response_header;
-        result
+        // Lend the exclusive header borrow out of the context so a shared
+        // view can be passed alongside `&mut ctx` — no header map clone per
+        // body chunk. The loan puts it back when dropped, even mid-hook.
+        let loan = ResponseHeaderLoan::new(ctx);
+        let response_header = loan.header.as_deref();
+        self.execute_http_response_body_with_response_header(loan.context, body, end_of_stream, response_header)
     }
 
     /// Run all HTTP response body filters in reverse order, using `response_header`
@@ -1070,6 +1083,38 @@ fn request_phase_tracked(ctx: &HttpFilterContext<'_>, filter_count: usize) -> bo
 /// [`execute_http_response`]: FilterPipeline::execute_http_response
 fn skipped_in_request_phase(ctx: &HttpFilterContext<'_>, tracked: bool, idx: usize) -> bool {
     tracked && ctx.executed_filter_indices.get(idx) == Some(&false)
+}
+
+// -----------------------------------------------------------------------------
+// Response Header Loan
+// -----------------------------------------------------------------------------
+
+/// The context's response header, lent out while body hooks read it shared.
+///
+/// Body hooks take `&mut` context while `response_conditions` read the
+/// header, so the header leaves the context for the call. Holding the
+/// context and the header in separate fields lets both borrows coexist;
+/// `Drop` puts the header back, so a hook that unwinds (or, once body
+/// hooks await, a cancelled call) cannot leave the context without it.
+struct ResponseHeaderLoan<'borrow, 'ctx> {
+    /// The context the header was taken from.
+    context: &'borrow mut HttpFilterContext<'ctx>,
+    /// The header, returned to `context` on drop.
+    header: Option<&'ctx mut crate::context::Response>,
+}
+
+impl<'borrow, 'ctx> ResponseHeaderLoan<'borrow, 'ctx> {
+    /// Take the header out of `context` until the loan drops.
+    fn new(context: &'borrow mut HttpFilterContext<'ctx>) -> Self {
+        let header = context.response_header.take();
+        Self { context, header }
+    }
+}
+
+impl Drop for ResponseHeaderLoan<'_, '_> {
+    fn drop(&mut self) {
+        self.context.response_header = self.header.take();
+    }
 }
 
 #[cfg(test)]

@@ -46,24 +46,40 @@ pub(in crate::http) async fn run_terminal_response(
     let prepared = Box::pin(prepare_terminal_response(pipeline, ctx, status, headers, None)).await;
     let mut resp = match prepared {
         Ok(resp) => resp,
-        Err(rejection) => {
-            Box::pin(send_rejection_for(session, rejection, ctx)).await;
-            return;
-        },
+        Err(rejection) => return Box::pin(send_rejection_for(session, rejection, ctx)).await,
     };
+    if !Box::pin(keep_terminal_body(pipeline, session, ctx, &resp, &mut body)).await {
+        return;
+    }
+    strip_hop_by_hop_header_map(&mut resp.headers, RESPONSE_HOP_BY_HOP);
+    strip_reserved_internal_header_map(&mut resp.headers);
+    Box::pin(send_terminal_to_session(session, ctx, &resp, body)).await;
+}
+
+/// Run the body filters unless the response carries no body.
+///
+/// `false` when a filter rejected it and that rejection was already sent.
+#[cfg(feature = "pingora")]
+async fn keep_terminal_body(
+    pipeline: &FilterPipeline,
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+    resp: &praxis_filter::Response,
+    body: &mut Option<Bytes>,
+) -> bool {
     let is_bodyless = ctx
         .request_snapshot
         .as_ref()
         .is_some_and(|request| praxis_filter::bodyless_response(resp.status, &request.method));
     if is_bodyless {
         ctx.response_delivery_complete = true;
-    } else if let Err(rejection) = run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut body, true) {
-        Box::pin(send_rejection_for(session, rejection, ctx)).await;
-        return;
+        return true;
     }
-    strip_hop_by_hop_header_map(&mut resp.headers, RESPONSE_HOP_BY_HOP);
-    strip_reserved_internal_header_map(&mut resp.headers);
-    Box::pin(send_terminal_to_session(session, &resp, body, ctx)).await;
+    if let Err(rejection) = run_parent_terminal_body_filters(pipeline, ctx, resp, body, true) {
+        Box::pin(send_rejection_for(session, rejection, ctx)).await;
+        return false;
+    }
+    true
 }
 
 /// Run response-header filters and persist their request-scoped state.
@@ -190,7 +206,6 @@ impl Drop for TerminalExtensionLoan<'_, '_> {
 }
 
 /// Run one parent response-body filter invocation and persist its state.
-#[expect(clippy::too_many_lines, reason = "writeback destructuring")]
 pub(in crate::http) fn run_parent_terminal_body_filters(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
@@ -198,54 +213,17 @@ pub(in crate::http) fn run_parent_terminal_body_filters(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> Result<(), Rejection> {
-    let (
-        result,
-        response_body_bytes,
-        cluster,
-        upstream,
-        extensions,
-        filter_metadata,
-        filter_state,
-        filter_results,
-        structured_metadata,
-        executed_branch_filters,
-        executed_indices,
-        body_done,
-    ) = {
-        let Some(mut fctx) = ctx.filter_context_for(pipeline, None) else {
+    let result = {
+        let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
             warn!("request snapshot not set for terminal response body; sending as-is");
             return Ok(());
         };
-        let r = pipeline.execute_http_response_body_with_response_header(&mut fctx, body, end_of_stream, Some(resp));
-        (
-            r,
-            fctx.response_body_bytes,
-            fctx.cluster,
-            fctx.upstream,
-            fctx.extensions,
-            fctx.filter_metadata,
-            fctx.filter_state,
-            fctx.filter_results,
-            fctx.structured_metadata,
-            fctx.executed_branch_filters,
-            fctx.executed_filter_indices,
-            fctx.body_done_indices,
-        )
+        pipeline.execute_http_response_body_with_response_header(&mut loan.context, body, end_of_stream, Some(resp))
     };
-    ctx.response_body_bytes = response_body_bytes;
-    ctx.cluster = cluster;
-    ctx.upstream = upstream;
-    ctx.extensions = extensions;
-    ctx.filter_metadata = filter_metadata;
-    ctx.filter_state = filter_state;
-    ctx.filter_results = filter_results;
-    ctx.structured_metadata = structured_metadata;
-    ctx.cached_executed_branch_filters = executed_branch_filters;
-    ctx.cached_executed_filter_indices = executed_indices;
-    ctx.cached_body_done_indices = body_done;
 
     match result {
         Ok(FilterAction::Reject(rejection)) => {
+            praxis_filter::cancel_download_pace(&mut ctx.extensions);
             warn!(
                 status = rejection.status,
                 "response body filter rejected terminal response"
@@ -253,6 +231,7 @@ pub(in crate::http) fn run_parent_terminal_body_filters(
             Err(rejection)
         },
         Err(e) => {
+            praxis_filter::cancel_download_pace(&mut ctx.extensions);
             error!(error = %e, "response body filter error on terminal response");
             Err(Rejection::status(500))
         },
@@ -350,6 +329,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
         };
         let Some(source_result) = source_result else {
             streaming_body.swap_extensions(&mut ctx.extensions);
+            praxis_filter::settle_download_write(&mut ctx.extensions, false);
             streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
             session.as_downstream_mut().shutdown().await;
             return;
@@ -361,13 +341,14 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut body, false).is_err()
                     || streaming_size_limit_exceeded(ctx, pipeline)
                 {
+                    praxis_filter::settle_download_write(&mut ctx.extensions, false);
                     streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
+                let wrote = write_paced_terminal_chunk(session, ctx, body, false).await;
                 streaming_body.swap_extensions(&mut ctx.extensions);
-                if let Err(e) = session.write_response_body(body, false).await {
-                    debug!(error = %e, "failed to write streaming terminal response body");
+                if !wrote {
                     streaming_body.swap_extensions(&mut ctx.extensions);
                     streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
@@ -379,13 +360,13 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut completion_body = None;
                 if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut completion_body, true).is_err() {
+                    praxis_filter::settle_download_write(&mut ctx.extensions, false);
                     streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
                     return;
                 }
                 close_keepalive_under_overload(session, ctx.overload.as_deref());
-                if let Err(e) = session.write_response_body(completion_body, true).await {
-                    debug!(error = %e, "failed to finish streaming terminal response");
+                if !write_paced_terminal_chunk(session, ctx, completion_body, true).await {
                     session.as_downstream_mut().shutdown().await;
                 }
                 close_keepalive_under_overload(session, ctx.overload.as_deref());
@@ -393,12 +374,38 @@ pub(in crate::http) async fn run_streaming_terminal_response(
             },
             Err(e) => {
                 streaming_body.swap_extensions(&mut ctx.extensions);
+                praxis_filter::settle_download_write(&mut ctx.extensions, false);
                 warn!(error = %e, "streaming terminal response source failed after commitment");
                 streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                 session.as_downstream_mut().shutdown().await;
                 return;
             },
         }
+    }
+}
+
+/// Pace one streaming terminal chunk and settle its grant from that write.
+#[cfg(feature = "pingora")]
+async fn write_paced_terminal_chunk(
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+    body: Option<Bytes>,
+    end_of_stream: bool,
+) -> bool {
+    match super::super::bandwidth::write_download(session, Some(&mut ctx.extensions), body, end_of_stream).await {
+        Ok(()) => {
+            praxis_filter::settle_download_write(&mut ctx.extensions, true);
+            true
+        },
+        Err(error) => {
+            debug!(
+                error = %error,
+                end_of_stream,
+                "failed to write streaming terminal response body"
+            );
+            praxis_filter::settle_download_write(&mut ctx.extensions, false);
+            false
+        },
     }
 }
 
@@ -558,12 +565,16 @@ fn add_terminal_drain_connection_close(
 }
 
 /// Write a terminal response (headers + optional body) to the Pingora session.
+///
+/// The status line is flushed before the bandwidth wait. A content-length
+/// head would stay in the write buffer until the body finished, so a paced
+/// body is framed without that length and the head leaves before the wait.
 #[cfg(feature = "pingora")]
 async fn send_terminal_to_session(
     session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
     resp: &praxis_filter::Response,
     body: Option<Bytes>,
-    ctx: &mut PingoraRequestCtx,
 ) {
     close_keepalive_under_overload(session, ctx.overload.as_deref());
     let is_head = session.req_header().method == http::Method::HEAD;
@@ -571,25 +582,46 @@ async fn send_terminal_to_session(
     let body_prohibited = status == http::StatusCode::NO_CONTENT || status == http::StatusCode::NOT_MODIFIED;
 
     let Some(mut header) = build_terminal_header(resp, body.as_ref(), body_prohibited, is_head) else {
+        praxis_filter::cancel_download_pace(&mut ctx.extensions);
         send_rejection_for(session, Rejection::status(500), ctx).await;
         return;
     };
     add_terminal_drain_connection_close(session, &mut header, ctx);
     let send_body = !is_head && !body_prohibited;
-    if let Err(e) = session
+    let version = super::super::bandwidth::downstream_version(session);
+    super::super::bandwidth::frame_paced_head(&mut header, &ctx.extensions, version);
+    if let Err(error) = session
         .write_response_header(Box::new(header), !send_body || body.is_none())
         .await
     {
-        debug!(error = %e, "failed to write terminal response header");
+        debug!(error = %error, "failed to write terminal response header");
+        praxis_filter::cancel_download_pace(&mut ctx.extensions);
         return;
     }
     ctx.rejection_cleanup_pending = true;
-    if send_body
-        && let Some(b) = body
-        && let Err(e) = session.write_response_body(Some(b), true).await
-    {
-        debug!(error = %e, "failed to write terminal response body");
+    let wrote = write_terminal_body(session, send_body, body, &mut ctx.extensions).await;
+    praxis_filter::settle_download_write(&mut ctx.extensions, wrote);
+}
+
+/// Write the buffered terminal body. `false` when that write fails.
+#[cfg(feature = "pingora")]
+async fn write_terminal_body(
+    session: &mut Session,
+    send_body: bool,
+    body: Option<Bytes>,
+    extensions: &mut praxis_filter::RequestExtensions,
+) -> bool {
+    if !send_body {
+        return true;
     }
+    let Some(chunk) = body else {
+        return true;
+    };
+    if let Err(error) = super::super::bandwidth::write_download(session, Some(extensions), Some(chunk), true).await {
+        debug!(error = %error, "failed to write terminal response body");
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

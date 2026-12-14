@@ -32,7 +32,7 @@ pub use head_classifier::HeadClassifierFilter;
 pub use iterative_request_router::IterativeRequestRouterFilter;
 #[cfg(feature = "chain-binding")]
 pub(crate) use load_balancer::{ClusterEntry, build_cluster_entry};
-pub use load_balancer::{EndpointReselector, LoadBalancerFilter};
+pub use load_balancer::{EndpointLease, EndpointReselector, LoadBalancerFilter};
 pub use rate_limit::{RateLimitFilter, RateLimitMode, RateLimitScope};
 pub use redirect::{RedirectFilter, RedirectStatus};
 pub use router::RouterFilter;

@@ -530,7 +530,7 @@ fn aborting_upload_peer(spec: PayloadSpec, early: bool) -> AbortingUploadPeer {
     let (tx, receipt) = mpsc::channel();
     let worker = thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => {
                     let mut slot = socket.lock().unwrap();
                     if flag.load(Ordering::Relaxed) {
@@ -708,7 +708,7 @@ fn slow_peer() -> SlowPeer {
     let (tx, receipts) = mpsc::channel();
     let worker = thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
-            match listener.accept() {
+            match praxis_test_utils::accept_blocking(&listener) {
                 Ok((stream, _)) => {
                     let mut slot = socket.lock().unwrap();
                     if flag.load(Ordering::Relaxed) {

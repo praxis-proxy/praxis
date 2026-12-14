@@ -206,7 +206,7 @@ impl TcpHealthBackend {
         let identity = self.identity;
         self.worker = Some(std::thread::spawn(move || {
             while running.load(Ordering::Acquire) {
-                match listener.accept() {
+                match praxis_test_utils::accept_blocking(&listener) {
                     Ok((mut stream, _)) => {
                         connections.fetch_add(1, Ordering::Release);
                         stream

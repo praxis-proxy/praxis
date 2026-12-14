@@ -526,3 +526,44 @@ fn body_size_example_routes_late_selector_at_limit_and_rejects_one_over() {
         backend.join();
     }
 }
+
+/// The existing conditional-extraction example must stream nonmatching uploads.
+#[test]
+fn conditional_field_extraction_streams_upload_before_eof() {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpStream,
+        time::Duration,
+    };
+    let spec = PayloadSpec::padded(6, b"abcdef", b"", b' ').unwrap();
+    let backend = start_counting_backend(spec, "upload", 128);
+    let config = load_example_config(
+        "payload-processing/conditional-field-extraction.yaml",
+        free_port(),
+        HashMap::from([
+            ("10.0.1.1:8080", backend.port),
+            ("10.0.2.1:8080", backend.port),
+            ("10.0.3.1:8080", backend.port),
+        ]),
+    );
+    let proxy = start_full_proxy(&config);
+    wait_for_tcp(proxy.addr());
+    let mut client = TcpStream::connect(proxy.addr()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client
+        .write_all(b"POST /uploads HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc")
+        .unwrap();
+    backend
+        .first_byte
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the example must forward the upload prefix before receiving the tail");
+    client.write_all(b"def").unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert_eq!(parse_status(&response), 200);
+    let receipt = backend.receipt.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(receipt.verified_bytes, 6);
+    assert_eq!(receipt.abort, None);
+    assert!(!receipt.headers.iter().any(|(name, _)| name == "x-model"));
+    backend.join();
+}
