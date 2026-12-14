@@ -112,7 +112,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Config load refuses a rule path that a `canonical` listener could never
   deliver: a router `path` or `path_prefix`, a `head_classifier` rule
   `path_prefix`, or a `when`/`unless` path in any chain the listener reaches.
-  The error names the listener, the chain and the path, and gives the
+  The error names the listener, the chain, the key path within the chain
+  (such as `filters[1].routes[0].path_prefix`) and the path, and gives the
   canonical spelling. A reload that adds such a path is refused and the old
   config keeps serving.
 
@@ -120,7 +121,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `/admin`, `/a%3ab` becomes `/a%3Ab`, `/%7Euser` becomes `/~user`).
   A path with `%2F` or `%5C` needs `escaped_slashes: keep` on the listener
   and uppercase hex. A chain used only by `path_normalization: none`
-  listeners is not checked.
+  listeners is not checked. Rewrite targets are not checked: if a
+  `path_rewrite` or `url_rewrite` earlier in the chain produces the old
+  spelling (`/%61dmin`), change its target to the new one (`/admin`) too, or
+  the router compares the rewritten path against the new rule and misses.
 
 ### Fixed
 

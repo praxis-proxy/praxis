@@ -99,6 +99,11 @@ pub struct Listener {
     /// [`Listener::escaped_slashes`]; startup logs a warning for a listener
     /// set to `keep`.
     ///
+    /// Not enforced on requests yet: in this release the setting drives
+    /// config validation (rule paths are checked against it) and startup
+    /// and reload warnings only. Request admission starts applying it in a
+    /// follow-up release.
+    ///
     /// ```
     /// use praxis_core::config::{EscapedSlashes, Listener};
     ///
@@ -228,6 +233,11 @@ pub struct Listener {
     /// [`Listener::path_normalization`]; startup logs a warning for a
     /// listener set to `none`.
     ///
+    /// Not enforced on requests yet: in this release the setting drives
+    /// config validation (rule paths are checked against it) and startup
+    /// and reload warnings only. Request admission starts applying it in a
+    /// follow-up release.
+    ///
     /// ```
     /// use praxis_core::config::{Listener, PathNormalization};
     ///
@@ -287,12 +297,16 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// The path normalization this listener applies, `canonical` when unset.
+    /// The path normalization this listener is configured with, `canonical`
+    /// when unset. Config validation reads it; request admission does not
+    /// apply it yet.
     pub fn path_normalization(&self) -> PathNormalization {
         self.path_normalization.unwrap_or_default()
     }
 
-    /// What this listener does with escaped slashes, `reject` when unset.
+    /// What this listener is configured to do with escaped slashes, `reject`
+    /// when unset. Config validation reads it; request admission does not
+    /// apply it yet.
     pub fn escaped_slashes(&self) -> EscapedSlashes {
         self.escaped_slashes.unwrap_or_default()
     }
@@ -402,6 +416,9 @@ pub enum UpgradeAction {
 
 /// Whether a listener rewrites request paths into one canonical form.
 ///
+/// Request admission does not apply this yet; in this release it drives
+/// config validation and startup and reload warnings only.
+///
 /// ```
 /// use praxis_core::config::PathNormalization;
 ///
@@ -426,6 +443,9 @@ pub enum PathNormalization {
 }
 
 /// What a listener does with escaped path separators (`%2F`, `%5C`).
+///
+/// Request admission does not apply this yet; in this release it drives
+/// config validation and startup and reload warnings only.
 ///
 /// ```
 /// use praxis_core::config::EscapedSlashes;

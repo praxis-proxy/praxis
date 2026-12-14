@@ -111,6 +111,7 @@ rcgen = { workspace = true }
 serde_json = { workspace = true }
 h2 = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+proptest = { workspace = true }
 # `test_utils::gen_test_certs` mints a real CA PEM for the runtime trust-anchor tests.
 praxis-tls = { workspace = true, features = ["bench-utils"] }
 tempfile = { workspace = true }

@@ -380,6 +380,69 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
+    // Properties
+    // -------------------------------------------------------------------------
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// One path segment: ordinary text, a dot segment in any spelling,
+        /// an empty segment (a repeated `/`), an escape of any byte in
+        /// either hex case, an escaped separator, raw or escaped UTF-8, or a
+        /// malformed escape.
+        fn segment() -> impl Strategy<Value = String> {
+            prop_oneof![
+                "[a-zA-Z0-9_~-]{1,4}",
+                prop::sample::select(vec![".", "..", "%2e", "%2E", ".%2e", "%2e."]).prop_map(str::to_owned),
+                Just(String::new()),
+                any::<u8>().prop_map(|byte| format!("%{byte:02x}")),
+                any::<u8>().prop_map(|byte| format!("%{byte:02X}")),
+                prop::sample::select(vec!["%2f", "%2F", "%5c", "%5C"]).prop_map(str::to_owned),
+                prop::sample::select(vec!["é", "caf%c3%a9", "日本", "%e2%82%ac"]).prop_map(str::to_owned),
+                prop::sample::select(vec!["%", "%g1", "%4"]).prop_map(str::to_owned),
+            ]
+        }
+
+        /// An absolute path of up to eight generated segments.
+        fn path() -> impl Strategy<Value = String> {
+            prop::collection::vec(segment(), 0..=8).prop_map(|segments| format!("/{}", segments.join("/")))
+        }
+
+        /// Either escaped-slash mode.
+        fn mode() -> impl Strategy<Value = EscapedSlashes> {
+            prop_oneof![Just(Reject), Just(Keep)]
+        }
+
+        proptest! {
+            #[test]
+            fn canonical_output_is_a_borrowed_fixed_point(input in path(), slashes in mode()) {
+                if let Ok(out) = canonicalize_path(&input, slashes) {
+                    let again = canonicalize_path(&out, slashes);
+                    prop_assert!(
+                        matches!(again, Ok(Cow::Borrowed(same)) if same == &*out),
+                        "{out:?} from {input:?} under {slashes:?} must canonicalize to itself, borrowed: {again:?}"
+                    );
+                    assert_canonical_shape(&out, slashes);
+                }
+            }
+
+            #[test]
+            fn borrowed_exactly_when_canonical(input in path(), slashes in mode()) {
+                let borrowed = matches!(canonicalize_path(&input, slashes), Ok(Cow::Borrowed(_)));
+                prop_assert_eq!(
+                    borrowed,
+                    is_canonical_path(&input, slashes),
+                    "is_canonical_path must agree with a borrowed result for {:?} under {:?}",
+                    input,
+                    slashes
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
 

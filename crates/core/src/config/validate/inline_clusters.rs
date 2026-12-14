@@ -595,18 +595,30 @@ fn listener_defines_tcp_cluster(
 /// filters, and can themselves declare inline load-balancer clusters that
 /// would otherwise bypass validation.
 pub(super) fn extract_step_filters(chain_name: &str, entry: &FilterEntry) -> Result<Vec<FilterEntry>, ProxyError> {
+    Ok(extract_indexed_step_filters(chain_name, entry)?
+        .into_iter()
+        .flat_map(|(_, filters)| filters)
+        .collect())
+}
+
+/// A step's index in `steps` and the filters it declares.
+pub(super) type IndexedStepFilters = (usize, Vec<FilterEntry>);
+
+/// Like [`extract_step_filters`], but keeps each step's index in `steps`
+/// next to its filters, so a caller can name the step in an error.
+pub(super) fn extract_indexed_step_filters(
+    chain_name: &str,
+    entry: &FilterEntry,
+) -> Result<Vec<IndexedStepFilters>, ProxyError> {
     let serde_yaml::Value::Mapping(mapping) = &entry.config else {
         return Ok(Vec::new());
     };
     let Some(serde_yaml::Value::Sequence(steps)) = mapping.get("steps") else {
         return Ok(Vec::new());
     };
-    let mut filters = Vec::new();
-    for step in steps {
-        let serde_yaml::Value::Mapping(step_map) = step else {
-            continue;
-        };
-        let Some(step_filters) = step_map.get("filters") else {
+    let mut indexed = Vec::new();
+    for (step_idx, step) in steps.iter().enumerate() {
+        let Some(step_filters) = step.as_mapping().and_then(|step_map| step_map.get("filters")) else {
             continue;
         };
         let parsed: Vec<FilterEntry> = serde_yaml::from_value(step_filters.clone()).map_err(|err| {
@@ -615,9 +627,9 @@ pub(super) fn extract_step_filters(chain_name: &str, entry: &FilterEntry) -> Res
                 entry.filter_type
             ))
         })?;
-        filters.extend(parsed);
+        indexed.push((step_idx, parsed));
     }
-    Ok(filters)
+    Ok(indexed)
 }
 
 /// Deserialize the `clusters` key from an opaque filter config, if present.
