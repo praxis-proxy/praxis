@@ -91,6 +91,10 @@ mod streaming;
     reason = "tests"
 )]
 mod tests;
+#[cfg(all(feature = "chain-binding", feature = "managed-websocket"))]
+mod websocket;
+#[cfg(all(feature = "chain-binding", feature = "managed-websocket"))]
+pub use websocket::WebSocketConnection;
 mod transport;
 mod types;
 
@@ -496,6 +500,21 @@ pub struct FilteredSubrequestExecutor {
 }
 
 impl FilteredSubrequestExecutor {
+    #[cfg(all(feature = "chain-binding", feature = "managed-websocket"))]
+    /// Select, authenticate and upgrade a cluster peer within one callout deadline.
+    /// The configured response ceiling bounds frames and reassembled messages.
+    ///
+    /// # Errors
+    /// Fail closed on policy, TLS, dial, upgrade or timeout failure.
+    pub async fn connect_websocket(
+        &self,
+        pipeline: &FilterPipeline,
+        cluster: &crate::ClusterRef,
+        path: http::Uri,
+    ) -> Result<WebSocketConnection, FilterError> {
+        Box::pin(websocket::connect_websocket(self, pipeline, cluster, path)).await
+    }
+
     /// Build an executor for one logical filtered-sub-request sequence.
     #[expect(
         clippy::too_many_arguments,

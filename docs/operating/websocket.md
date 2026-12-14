@@ -119,3 +119,24 @@ Consume the filtered response incrementally. Race body reads and WebSocket
 sends against both the operation deadline and
 `ManagedWebSocketContext::closed`. Dropping an in-flight call or the response
 body ends its ownership of the upstream exchange.
+
+## Managed application identity and provider upgrades
+
+An upgrade owner may publish a typed `ManagedWebSocketState` in the request
+extensions. Pingora projects that state into the same handshake's
+`ManagedWebSocketContext`. Retain only the verified attributes needed for
+session checks. Keep bearer tokens and raw request headers out of this state.
+
+Enable `managed-websocket` and `chain-binding` for outbound upgrades. Call
+`FilteredSubrequestExecutor::connect_websocket` with a bound credential
+chain, named cluster and relative request path. Core selects a peer, applies
+address policy, validates the configured CA and server name, and injects
+credentials on a fresh GET. The dial and upgrade share the callout deadline.
+Core reports the attempt to passive health and holds the cluster lease
+until the returned connection is dropped. No redirects or automatic
+application retries occur. The callout response limit bounds both frames
+and complete messages.
+
+Use `WebSocketConnection::stream` to exchange application messages.
+`WebSocketConnection::loopback` supports an explicitly configured local
+IPv4 service only. It has no cluster or injected credentials.

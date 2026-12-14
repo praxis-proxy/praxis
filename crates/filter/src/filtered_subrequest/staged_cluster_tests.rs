@@ -1864,3 +1864,100 @@ async fn conditional_selected_writer_output_still_obeys_the_matching_limit() {
     assert_eq!(response.status, 413, "the adapter's expanded output exceeds 16 bytes");
     assert_eq!(hits(&requests), 0, "oversized adapted bytes must not reach the backend");
 }
+
+/// Admission belongs to the selected WebSocket target, including handshake failure paths.
+#[cfg(feature = "managed-websocket")]
+#[tokio::test]
+async fn websocket_target_owns_lease_and_only_selected_credentials() {
+    let mut declared = cluster(
+        &["127.0.0.1:9443".parse().unwrap()],
+        "max_connections: 1\ntls:\n  sni: upstream.example\n  verify: true\n",
+    );
+    declared.name = Arc::from("inference");
+    let mut other = declared.clone();
+    other.name = Arc::from("other");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let registry = callout_registry();
+    let mut chain = pipeline(
+        "- filter: credential_injection\n  clusters:\n    - name: other\n      header: Authorization\n      value: 'Bearer unrelated'\n    - name: inference\n      header: Authorization\n      value: 'Bearer fixture'\n",
+        &registry,
+        &[other, declared],
+    );
+    Arc::get_mut(&mut chain).unwrap().set_allow_private_upstreams(true);
+    let runner = executor(Duration::from_secs(2));
+    let prepare = || super::websocket::prepare_websocket(&runner, &chain, &target, http::Uri::from_static("/stream"));
+    let selected = prepare().await.unwrap();
+    assert_eq!(selected.uri.scheme_str(), Some("wss"));
+    assert_eq!(selected.headers["authorization"], "Bearer fixture");
+    assert_eq!(target.active_requests(), 1);
+    assert!(prepare().await.is_err());
+    drop(selected);
+    assert_eq!(target.active_requests(), 0);
+    drop(prepare().await.unwrap());
+    assert_eq!(target.active_requests(), 0);
+}
+
+#[cfg(feature = "managed-websocket")]
+#[tokio::test]
+async fn websocket_target_releases_on_failure_and_rejects_noncredential_filters() {
+    let declared = cluster(&["127.0.0.1:9443".parse().unwrap()], "max_connections: 1\n");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let registry = callout_registry();
+    let invalid = pipeline(
+        "- filter: test_streaming_selector",
+        &registry,
+        std::slice::from_ref(&declared),
+    );
+    assert!(!invalid.supports_websocket_credentials());
+    let mut empty = pipeline("[]", &registry, &[declared]);
+    Arc::get_mut(&mut empty).unwrap().set_allow_private_upstreams(true);
+    let runner = executor(Duration::from_secs(2));
+    assert!(
+        super::websocket::prepare_websocket(&runner, &empty, &target, http::Uri::from_static("/stream"))
+            .await
+            .is_err()
+    );
+    assert_eq!(target.active_requests(), 0);
+}
+
+/// An unsuccessful upgrade must release the only lease and update the
+/// selected endpoint's health without replaying the request.
+#[cfg(feature = "managed-websocket")]
+#[tokio::test]
+async fn websocket_target_reports_failure_and_releases_capacity() {
+    let declared = cluster(
+        &["127.0.0.1:9443".parse().unwrap()],
+        "max_connections: 1\ntls:\n  sni: upstream.example\n  verify: true\nhealth_check:\n  type: tcp\n  interval_ms: 60000\n  passive_unhealthy_threshold: 1\n",
+    );
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut chain = pipeline("[]", &callout_registry(), &[declared]);
+    Arc::get_mut(&mut chain).unwrap().set_allow_private_upstreams(true);
+    let state = chain.health_registry().unwrap().get("weather-mcp").unwrap();
+    assert!(state.endpoints()[0].is_healthy());
+    let client = executor(Duration::from_secs(2));
+    assert!(
+        Box::pin(client.connect_websocket(&chain, &target, http::Uri::from_static("/stream")))
+            .await
+            .is_err()
+    );
+    assert!(!state.endpoints()[0].is_healthy());
+    assert_eq!(target.active_requests(), 0);
+}
+
+#[cfg(feature = "managed-websocket")]
+#[tokio::test]
+async fn websocket_target_loopback_rejects_remote_or_absolute() {
+    for (address, path) in [("192.0.2.5:443", "/ok"), ("127.0.0.1:1234", "ws://other.example/path")] {
+        let result = Box::pin(crate::WebSocketConnection::loopback(
+            address.parse().unwrap(),
+            http::Uri::from_static(path),
+            1024,
+            Duration::from_secs(1),
+        ))
+        .await;
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "expected loopback address and relative path"
+        );
+    }
+}

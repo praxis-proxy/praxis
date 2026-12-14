@@ -192,6 +192,8 @@ pub use factory::{
     tcp_builtin,
 };
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
+#[cfg(all(feature = "chain-binding", feature = "managed-websocket"))]
+pub use filtered_subrequest::WebSocketConnection;
 pub use filtered_subrequest::{
     CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, ClassifiedCallout, FilteredSubrequestExecutor,
     StagedResponseMode, StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,

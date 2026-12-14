@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Carry typed application state from a verified managed WebSocket handshake
+  and open cluster-bound WSS connections with verified TLS, credential
+  injection, passive health reporting and connection leases.
+
 - `ClusterRef::resolve` is public, so code outside a pipeline build, such as a
   background task, can stage a callout at a top-level cluster. Each call returns
   an independent handle; chain-binding factories keep using
