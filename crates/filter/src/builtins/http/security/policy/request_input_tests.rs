@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    construction::refuse_query_credentials_with_delegation,
+    construction::refuse_forwarded_query_credentials,
     feature_tests::{filter_config, write_policy},
     filter::{PolicyFilter, attach_delegated_tokens},
 };
@@ -523,7 +523,7 @@ fn a_query_credential_beside_delegation_is_refused_at_construction() {
         .replace("{keys}", "/unused.yaml")
         .replace("global:\n", &format!("{DELEGATOR}global:\n"));
     let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
-    let error = refuse_query_credentials_with_delegation(&parsed)
+    let error = refuse_forwarded_query_credentials(&parsed)
         .expect_err("a query credential beside delegation must be refused")
         .to_string();
     assert!(
@@ -540,7 +540,7 @@ fn a_query_credential_beside_delegation_is_refused_at_construction() {
     let header = yaml.replace(QUERY_CREDENTIAL, HEADER_CREDENTIAL);
     let parsed = ppe::praxis_policy_core::config::parse_config(&header).expect("the fixture parses");
     assert!(
-        refuse_query_credentials_with_delegation(&parsed).is_ok(),
+        refuse_forwarded_query_credentials(&parsed).is_ok(),
         "a header credential can be stripped, so delegation is allowed"
     );
 }
