@@ -1152,37 +1152,63 @@ mod tests {
         let original_hash = composite_hash(VALID_YAML, &[]);
         let mut hash = original_hash;
 
-        let with_route = VALID_YAML.replace(
-            "    filters:\n",
-            "    filters:\n      - filter: router\n        routes:\n          - path_prefix: \"/caf%c3%a9\"\n            cluster: web\n",
-        );
-        std::fs::write(&config_path, with_route).unwrap();
-        let ok = handle_reload(
-            &config_path,
-            &[],
-            &mut config,
-            &mut hash,
-            &registry,
-            &pipelines,
-            &listener_meta,
-            &cluster_meta,
-            &health_shutdown,
-            None,
-            &kv_stores,
-            &session_stores,
-            &slow_start_registry,
-            &subrequest_client,
-            None,
-            &PipelineComposition::default(),
-        );
+        let with_route = |prefix: &str| {
+            VALID_YAML.replace(
+                "      - filter: static_response\n        status: 200\n",
+                &format!(
+                    "      - filter: router\n        routes:\n          - path_prefix: \"{prefix}\"\n            cluster: backend\n      - filter: load_balancer\n        clusters:\n          - name: backend\n            endpoints: [\"10.0.0.1:80\"]\n"
+                ),
+            )
+        };
+        let reload = |running: &mut Config, running_hash: &mut u64| {
+            handle_reload(
+                &config_path,
+                &[],
+                running,
+                running_hash,
+                &registry,
+                &pipelines,
+                &listener_meta,
+                &cluster_meta,
+                &health_shutdown,
+                None,
+                &kv_stores,
+                &session_stores,
+                &slow_start_registry,
+                &subrequest_client,
+                None,
+                &PipelineComposition::default(),
+            )
+        };
 
-        assert!(!ok, "a route path the default listener never delivers must not reload");
+        let non_canonical = with_route("/caf%c3%a9");
+        let refusal = Config::from_yaml(&non_canonical).unwrap_err().to_string();
+        assert!(
+            refusal.contains("rule path '/caf%c3%a9' is not canonical"),
+            "the canonical-path check is what refuses this config: {refusal}"
+        );
+        std::fs::write(&config_path, &non_canonical).unwrap();
+        assert!(
+            !reload(&mut config, &mut hash),
+            "a route path the default listener never delivers must not reload"
+        );
         assert_eq!(
             config.filter_chains[0].filters.len(),
             1,
             "a rejected reload must leave the running config untouched"
         );
         assert_eq!(hash, original_hash, "a rejected reload must leave the hash untouched");
+
+        std::fs::write(&config_path, with_route("/caf%C3%A9")).unwrap();
+        assert!(
+            reload(&mut config, &mut hash),
+            "the same config with the canonical spelling must reload"
+        );
+        assert_eq!(
+            config.filter_chains[0].filters.len(),
+            2,
+            "the canonical route is applied"
+        );
     }
 
     #[test]

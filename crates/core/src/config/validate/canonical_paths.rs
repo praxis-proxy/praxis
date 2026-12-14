@@ -15,10 +15,11 @@ use crate::{
     path::canonicalize_path,
 };
 
-/// Refuse a route or condition path that a canonicalizing HTTP listener would
-/// never deliver, so no rule silently stops matching and lets requests fall
-/// through to a looser one. Each such listener checks every chain it reaches,
-/// directly or through named branches; `none` listeners check nothing.
+/// Refuse a route, classifier or condition path that a canonicalizing HTTP
+/// listener would never deliver, so no rule silently stops matching and lets
+/// requests fall through to a looser one. Each such listener checks every
+/// chain it reaches, directly or through named branches; `none` listeners
+/// check nothing.
 pub(super) fn validate_canonical_rule_paths(
     chains: &[FilterChainConfig],
     listeners: &[Listener],
@@ -47,7 +48,14 @@ pub(super) fn validate_canonical_rule_paths(
     Ok(())
 }
 
-/// Collect one entry's condition and router paths, recursing into inline
+/// Filters whose config holds a list of rules matched against the request
+/// path: the filter type, the list key, and each rule's path keys.
+const PATH_RULE_FILTERS: &[(&str, &str, &[&str])] = &[
+    ("router", "routes", &["path", "path_prefix"]),
+    ("head_classifier", "rules", &["path_prefix"]),
+];
+
+/// Collect one entry's condition and rule paths, recursing into inline
 /// branch chains and iterative-router steps; named branch chains are queued.
 fn entry_paths(
     chain_name: &str,
@@ -56,15 +64,17 @@ fn entry_paths(
     pending: &mut Vec<String>,
 ) -> Result<(), ProxyError> {
     condition_paths(&entry.conditions, paths);
-    if entry.filter_type == "router"
-        && let Some(serde_yaml::Value::Sequence(routes)) = entry.config.get("routes")
-    {
-        for key in ["path", "path_prefix"] {
-            paths.extend(
-                routes
-                    .iter()
-                    .filter_map(|route| route.get(key)?.as_str().map(str::to_owned)),
-            );
+    for &(filter_type, list_key, path_keys) in PATH_RULE_FILTERS {
+        if entry.filter_type == filter_type
+            && let Some(serde_yaml::Value::Sequence(rules)) = entry.config.get(list_key)
+        {
+            for key in path_keys {
+                paths.extend(
+                    rules
+                        .iter()
+                        .filter_map(|rule| rule.get(key)?.as_str().map(str::to_owned)),
+                );
+            }
         }
     }
     for chain_ref in entry.branch_chains.iter().flatten().flat_map(|branch| &branch.chains) {
@@ -157,6 +167,16 @@ mod tests {
         assert!(
             err.contains("use '/caf%C3%A9' instead"),
             "error gives canonical form: {err}"
+        );
+    }
+
+    #[test]
+    fn non_canonical_head_classifier_prefix_fails_under_default_listener() {
+        let filters = "      - filter: head_classifier\n        rules:\n          - path_prefix: \"//x\"\n            class: restricted\n";
+        let err = load_err(&config(&[""], filters));
+        assert!(
+            err.contains("'//x'") && err.contains("use '/x' instead"),
+            "head_classifier rule path is checked: {err}"
         );
     }
 
