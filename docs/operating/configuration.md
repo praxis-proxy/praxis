@@ -477,7 +477,7 @@ slots for up to 30 seconds; size for that. A configured
 
 HTTP request metrics are recorded when either admin listener is configured,
 but `/metrics` is exposed only on `admin.metrics_address`. Per-filter hook
-duration histograms are opt-in:
+duration metrics are opt-in:
 
 ```yaml
 metrics:
@@ -486,7 +486,7 @@ metrics:
 
 `filter_duration` defaults to `false`. When enabled, it records wall-clock
 duration for each HTTP filter hook as
-[`praxis_filter_duration_seconds`](observability.md#praxis_filter_duration_seconds-histogram),
+[`praxis_filter_duration_seconds`](observability.md#praxis_filter_duration_seconds-summary),
 which lists its `filter`, `phase`, and `stream` labels. Enabling it without `admin.metrics_address` logs a
 startup warning: metrics are recorded but not exposed.
 
