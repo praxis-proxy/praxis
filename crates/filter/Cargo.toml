@@ -18,7 +18,8 @@ harness = false
 
 [features]
 default = ["policy-builtins"]
-managed-websocket = []
+# No client dependencies for regular HTTP and pass-through WebSockets.
+managed-websocket = ["dep:rustls", "dep:tokio-rustls", "dep:tokio-tungstenite"]
 # The `policy` filter and the Policy engine, with no builtin plugin and no
 # crypto backend. Every build that names it must also select exactly one
 # backend (`policy-crypto-default` or `policy-crypto-fips`); PPE refuses to
@@ -144,6 +145,9 @@ percent-encoding = { workspace = true }
 # egress contract and never needs a network backend of its own.
 praxis-core = { workspace = true }
 praxis-tls = { workspace = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 rand = { workspace = true }
 regex = { workspace = true }
 secrecy = { workspace = true }

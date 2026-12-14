@@ -622,6 +622,13 @@ impl FilterPipeline {
         self.filters.iter().any(|pf| pf.filter.name() == type_name)
     }
 
+    /// WebSocket handshakes can run credential injection only. Reject filters
+    /// that would require the HTTP body or response lifecycle.
+    #[cfg(all(feature = "chain-binding", feature = "managed-websocket"))]
+    pub fn supports_websocket_credentials(&self) -> bool {
+        self.filters.iter().all(|pf| pf.filter.name() == "credential_injection")
+    }
+
     /// Whether a top-level `trace_context` filter matches this request.
     pub(crate) fn enables_trace_propagation(&self, request: &crate::Request) -> bool {
         self.trace_context_filter_indices.iter().any(|&idx| {

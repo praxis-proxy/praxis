@@ -9,10 +9,24 @@ use http::Uri;
 
 use crate::{AuthenticatedIdentity, FilterError, Rejection};
 
+/// Typed, credential-free session state published by the upgrade filter.
+/// Only this explicit projection crosses the HTTP request boundary.
+#[derive(Clone)]
+pub struct ManagedWebSocketState(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+impl ManagedWebSocketState {
+    /// Retain the verified session attributes, never the original credential.
+    #[must_use]
+    pub fn new<T: Send + Sync + 'static>(state: T) -> Self {
+        Self(std::sync::Arc::new(state))
+    }
+}
+
 /// Immutable request metadata projected by the downstream protocol before takeover.
 pub struct ManagedWebSocketContext {
     /// Approved request target.
     target: Uri,
+    /// Optional application projection for this handshake only.
+    state: Option<ManagedWebSocketState>,
     /// Identity established by authentication filters, when present.
     identity: Option<AuthenticatedIdentity>,
     /// Outbound chain of the accepted claimant.
@@ -29,6 +43,7 @@ impl ManagedWebSocketContext {
         Self {
             target,
             identity,
+            state: None,
             #[cfg(feature = "chain-binding")]
             outbound_http: None,
             closing: None,
@@ -99,6 +114,19 @@ impl ManagedWebSocketContext {
         } else {
             std::future::pending::<()>().await;
         }
+    }
+
+    /// Attach the application projection for this handshake.
+    #[must_use]
+    pub fn with_state(mut self, state: Option<ManagedWebSocketState>) -> Self {
+        self.state = state;
+        self
+    }
+
+    /// Retrieve the typed projection when it matches the application.
+    #[must_use]
+    pub fn state<T: 'static>(&self) -> Option<&T> {
+        self.state.as_ref()?.0.downcast_ref()
     }
 
     /// Return the approved request target.
@@ -192,6 +220,17 @@ mod tests {
         async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
             Ok(FilterAction::Continue)
         }
+    }
+
+    #[test]
+    fn managed_websocket_state_is_typed_and_scoped_to_one_handshake() {
+        let first = ManagedWebSocketContext::new(Uri::from_static("/"), None)
+            .with_state(Some(ManagedWebSocketState::new(41_u64)));
+        let second = ManagedWebSocketContext::new(Uri::from_static("/"), None);
+        assert_eq!(first.state::<u64>(), Some(&41));
+        assert_eq!(first.state::<String>(), None);
+        assert_eq!(second.state::<u64>(), None);
+        assert_eq!(first.with_state(None).state::<u64>(), None);
     }
 
     #[tokio::test]

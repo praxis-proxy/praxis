@@ -97,7 +97,8 @@ pub(super) async fn dispatch(
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
-        let context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned());
+        let context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned())
+            .with_state(ctx.extensions.get().cloned());
         match filter.on_managed_websocket(&context).await {
             ManagedWebSocketDecision::Pass => (),
             ManagedWebSocketDecision::Reject(rejection) => {
