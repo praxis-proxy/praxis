@@ -111,7 +111,9 @@ impl Relaying {
     /// Filter one upstream chunk and hand it to the client.
     async fn deliver(&mut self, chunk: Bytes) -> Result<(), Ended> {
         let mut body = Some(chunk);
-        run_response_body(&self.flight.pipeline, &mut body, false, &mut self.flight.ctx).map_err(Ended::Filter)?;
+        run_response_body(&self.flight.pipeline, &mut body, false, &mut self.flight.ctx)
+            .await
+            .map_err(Ended::Filter)?;
         match body {
             Some(chunk) => self.write_during_upload(chunk).await,
             None => Ok(()),
@@ -130,12 +132,18 @@ impl Relaying {
             mut body,
             replacement,
             trailers,
-        } = match self.take_trailers() {
+        } = match Box::pin(self.take_trailers()).await {
             Ok(value) => value,
             Err(reason) => return Ended::Filter(reason),
         };
         if !self.flight.ctx.response_delivery_complete
-            && let Err(reason) = run_response_body(&self.flight.pipeline, &mut body, true, &mut self.flight.ctx)
+            && let Err(reason) = Box::pin(run_response_body(
+                &self.flight.pipeline,
+                &mut body,
+                true,
+                &mut self.flight.ctx,
+            ))
+            .await
         {
             return Ended::Filter(reason);
         }
@@ -151,7 +159,7 @@ impl Relaying {
     /// filters over it and end the client's body.
     async fn deliver_last(&mut self, last: Bytes) -> Ended {
         let mut body = Some(last);
-        if let Err(reason) = run_response_body(&self.flight.pipeline, &mut body, true, &mut self.flight.ctx) {
+        if let Err(reason) = run_response_body(&self.flight.pipeline, &mut body, true, &mut self.flight.ctx).await {
             return Ended::Filter(reason);
         }
         if let Some(chunk) = body
@@ -365,7 +373,7 @@ impl Relaying {
 
     /// Retain final body bytes alongside forwarded trailers, or replace the
     /// trailers when a filter deliberately converts them into body bytes.
-    fn take_trailers(&mut self) -> Result<FinalFrames, String> {
+    async fn take_trailers(&mut self) -> Result<FinalFrames, String> {
         let Some(mut trailers) = self.session.take_trailers() else {
             return Ok(FinalFrames::default());
         };
@@ -378,7 +386,8 @@ impl Relaying {
             });
         }
         let (body, replacement) =
-            response_trailer_filter::filter_trailers(&self.flight.pipeline, &mut trailers, &mut self.flight.ctx)?;
+            response_trailer_filter::filter_trailers(&self.flight.pipeline, &mut trailers, &mut self.flight.ctx)
+                .await?;
         strip_reserved_internal_header_map(&mut trailers);
         Ok(FinalFrames {
             body,
@@ -1376,7 +1385,9 @@ mod tests {
         relay.flight.ctx.client_addr = Some(std::net::Ipv4Addr::LOCALHOST.into());
         relay.flight.ctx.cached_executed_filter_indices = vec![true; 2];
         let mut chunk = Some(Bytes::from_static(b"ok"));
-        run_response_body(&pipeline, &mut chunk, false, &mut relay.flight.ctx).unwrap();
+        run_response_body(&pipeline, &mut chunk, false, &mut relay.flight.ctx)
+            .await
+            .unwrap();
         assert!(praxis_filter::download_grants_pending(&relay.flight.ctx.extensions));
         write_paced(&relay.relay, &mut relay.flight, Bytes::new())
             .await

@@ -661,7 +661,7 @@ async fn open_tunnel(
     // request: its body filters see no end of stream, and the logging hook
     // writes its access record unsampled.
     if !record_tunnel_failure(ctx, stats.reason) {
-        finish_tunnel_response(pipeline, ctx);
+        Box::pin(finish_tunnel_response(pipeline, ctx)).await;
     }
     Ok(true)
 }
@@ -800,13 +800,15 @@ fn established_head(
 /// byte counts. The response is then delivered, so no fallback record
 /// follows. A tunnel a peer broke off gets no end of stream, as a response
 /// cut off midway gets none (see [`record_tunnel_failure`]).
-fn finish_tunnel_response(pipeline: &FilterPipeline, ctx: &mut PingoraRequestCtx) {
+async fn finish_tunnel_response(pipeline: &FilterPipeline, ctx: &mut PingoraRequestCtx) {
     let result = {
         let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
             return;
         };
         let response_header = loan.response_header;
-        pipeline.execute_http_response_body_with_response_header(&mut loan.context, &mut None, true, response_header)
+        pipeline
+            .execute_http_response_body_with_response_header(&mut loan.context, &mut None, true, response_header)
+            .await
     };
     if let Err(error) = result {
         warn!(error = %error, "response body filter error at tunnel close");
@@ -1964,21 +1966,26 @@ allow_destinations:
         drop(ctx);
     }
 
-    #[test]
-    fn tunnel_close_returns_lent_state_when_a_hook_unwinds() {
+    #[tokio::test]
+    async fn tunnel_close_returns_lent_state_when_a_hook_unwinds() {
+        use futures::FutureExt as _;
+
         use super::super::loan_tests::{assert_restored, lent_ctx, unwinding_pipeline};
 
         let pipeline = unwinding_pipeline();
-        let mut ctx = lent_ctx(&pipeline);
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            finish_tunnel_response(&pipeline, &mut ctx);
-        }));
+        let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
+        let unwound = std::panic::AssertUnwindSafe(finish_tunnel_response(&pipeline, &mut ctx))
+            .catch_unwind()
+            .await;
         assert!(unwound.is_err(), "the end-of-stream hook unwinds");
         assert_restored(&ctx, 0);
+        drop(ctx);
     }
 
     #[tokio::test]
     async fn tunnel_close_emits_the_access_record_with_tunnel_bytes() {
+        use tracing::instrument::WithSubscriber as _;
+
         // The record must come from access_log, not the logging fallback.
         let pipeline = pipeline("- filter: access_log\n");
         let mut ctx = established_tunnel(&pipeline).await;
@@ -1990,10 +1997,9 @@ allow_destinations:
             .with_max_level(tracing::Level::INFO)
             .with_writer(std::io::sink)
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            finish_tunnel_response(&pipeline, &mut ctx);
-        });
+        let close = finish_tunnel_response(&pipeline, &mut ctx).with_subscriber(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        close.await;
         assert!(ctx.response_delivery_complete, "the fallback record must not follow");
         assert!(
             access_record_emitted(&mut ctx, &pipeline),
@@ -2558,7 +2564,7 @@ allow_destinations:
             }
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             _ctx: &mut praxis_filter::HttpFilterContext<'_>,
             _body: &mut Option<bytes::Bytes>,
