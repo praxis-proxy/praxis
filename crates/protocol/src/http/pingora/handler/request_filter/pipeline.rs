@@ -260,17 +260,7 @@ pub(in crate::http) async fn execute(
                 let _insert = req_headers.insert_header(name.clone(), value.clone());
             }
             apply_request_mutations_to_session(session, &header_mutations);
-            let req_headers = session.req_header_mut();
-            for (name, value) in extra_headers {
-                // Most promoted names are `Cow::Borrowed` statics
-                // ("X-Forwarded-For", …): Pingora converts a &'static
-                // str zero-copy, while `into_owned` heap-copied every
-                // one per request.
-                let _insert = match name {
-                    Cow::Borrowed(name) => req_headers.insert_header(name, value),
-                    Cow::Owned(name) => req_headers.insert_header(name, value),
-                };
-            }
+            apply_promoted_headers(session.req_header_mut(), extra_headers);
             if reject_mutated_websocket(session, ctx).await {
                 return Ok(true);
             }
@@ -695,6 +685,28 @@ pub(in crate::http) async fn run_pipeline(
             header_mutations: Vec::new(),
         }),
         Err(e) => Err(e),
+    }
+}
+
+/// Insert promoted request headers using byte validation for UTF-8 values.
+#[cfg(feature = "pingora")]
+fn apply_promoted_headers(
+    req_headers: &mut pingora_http::RequestHeader,
+    extra_headers: Vec<(Cow<'static, str>, String)>,
+) {
+    for (name, value) in extra_headers {
+        let Ok(value) = http::HeaderValue::try_from(value.into_bytes()) else {
+            warn!(header = %name, "skipping invalid promoted header");
+            continue;
+        };
+        // Most promoted names are `Cow::Borrowed` statics
+        // ("X-Forwarded-For", …): Pingora converts a &'static
+        // str zero-copy, while `into_owned` heap-copied every
+        // one per request.
+        let _insert = match name {
+            Cow::Borrowed(name) => req_headers.insert_header(name, value),
+            Cow::Owned(name) => req_headers.insert_header(name, value),
+        };
     }
 }
 

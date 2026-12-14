@@ -105,7 +105,7 @@ forward-proxy = ["praxis-protocol/forward-proxy", "experimental"]
 # The bound-upstream request-body hook. Off by default; experimental.
 bound-upstream-request-body = ["praxis-filter/bound-upstream-request-body", "upstream-binding", "experimental"]
 # The chain-binding registry extension API. Off by default; experimental.
-chain-binding = ["praxis-filter/chain-binding", "experimental"]
+chain-binding = ["praxis-filter/chain-binding", "praxis-protocol/chain-binding", "experimental"]
 # SPIFFE X.509-SVID mTLS peer identity. Off by default; experimental.
 spiffe = ["praxis-protocol/spiffe", "praxis-filter/spiffe", "experimental"]
 # Hedged requests. Off by default; experimental.

@@ -75,6 +75,14 @@ impl SubrequestRuntime {
         }
     }
 
+    /// Set the downstream connection's client and local socket addresses.
+    #[must_use]
+    pub const fn with_socket_addresses(mut self, client: Option<SocketAddr>, local: Option<SocketAddr>) -> Self {
+        self.client_socket_addr = client;
+        self.local_socket_addr = local;
+        self
+    }
+
     /// Capture every downstream attribute of `ctx`, including the
     /// connection's client and local socket addresses.
     #[must_use]
@@ -313,12 +321,6 @@ pub enum CalloutResponse {
 /// Marked `#[non_exhaustive]` so future classified outcomes can be added
 /// without breaking downstream `match` arms.
 #[non_exhaustive]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Response carries CalloutResponse/SubResponse by value; boxing \
-              would churn every callout match for an 8-byte trailer pointer \
-              added in #1740"
-)]
 pub enum CalloutOutcome {
     /// The outbound chain produced a response — buffered or streaming.
     Response(CalloutResponse),

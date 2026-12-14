@@ -23,6 +23,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   background task, can stage a callout at a top-level cluster. Each call returns
   an independent handle; chain-binding factories keep using `ChainBindingContext::cluster`.
 
+- Callers can bind a deferred header credential to the resolved cluster
+  staged for a filtered subrequest. The executor delivers it after outbound
+  filters finish, including on retries within that cluster.
+
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
   (`outcome`, optional `transport_failure`, `dial_attempts`) and the same
@@ -31,6 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and admission timeouts stay at zero and cancellation after dial start still
   keeps the count. Upload pacing timeouts surface `DeadlineExceeded`; a genuine
   upstream 504 leaves `transport_failure` unset (#1753).
+
+- Experimental managed WebSocket applications can stream filtered HTTP
+  callouts through the claiming filter's configured outbound chain.
 
 - Buffered sub-responses expose terminal HTTP/2 trailers as
   `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
@@ -77,6 +84,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Preserve UTF-8 bytes when promoting JSON body fields to request headers.
 - Send HTTP/1.1 `100 Continue` before Pingora body pre-reading so clients waiting for
   permission to upload do not deadlock with body-inspecting filters. Declared
   lengths above `max_request_bytes` are rejected before inviting the upload.
