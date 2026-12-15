@@ -29,7 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   filter setting `authorization` or a second `policy` asserting it.
   `HttpFilter` adds `route_decision_publisher`, `binds_route_credential`,
   `injects_upstream_credential`, `route_credential_headers` and
-  `may_write_request_header`. No built-in router publishes a decision yet.
+  `may_write_request_header`. A callout staged at a URL fails when its
+  outbound chain binds the credential a decision requires, since the URL is
+  not the decided cluster. No built-in router publishes a decision yet.
 
 - The `policy` filter binds routed provider credentials. After a router
   publishes its decision, the filter removes the caller's credentials and sets

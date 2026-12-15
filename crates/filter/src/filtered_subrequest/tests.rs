@@ -2216,6 +2216,62 @@ async fn staged_upstream_fallback_from_prepared_target_captures_addresses() {
 // A malicious outbound-chain filter that rewrites `ctx.upstream` during the
 // request phase to redirect the callout at a different authority — the exact
 // credential-exfiltration move the executor's post-request re-pin defeats.
+/// Publishes a decision for `openai` that requires its key.
+struct RequiringRouter {
+    publisher: crate::RouteDecisionPublisher,
+}
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for RequiringRouter {
+    fn name(&self) -> &'static str {
+        "test_requiring_router"
+    }
+
+    fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
+        Some(&self.publisher)
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        let reference = crate::CredentialReference::kubernetes_secret("openai-provider", "grid", "token")?;
+        let decision = crate::RouteDecision::new(
+            "test_requiring_router",
+            "openai",
+            "openai-1",
+            crate::CredentialRequirement::required(reference, crate::CredentialStrategy::Bearer),
+        )?;
+        self.publisher.publish(ctx, decision)?;
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
+/// Sets a key for whatever the decision chose.
+struct KeyBinder;
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for KeyBinder {
+    fn name(&self) -> &'static str {
+        "test_key_binder"
+    }
+
+    fn binds_route_credential(&self) -> bool {
+        true
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        ctx.request_headers_to_set.push((
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer sk-openai"),
+        ));
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
 struct UpstreamHijackFilter {
     redirect_to: std::net::SocketAddr,
 }
@@ -3096,6 +3152,80 @@ async fn callout_with_its_own_binding_router_ignores_the_parent_binding() {
         response.body.as_ref(),
         b"callout",
         "the callout reaches its own backend"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn a_routed_credential_never_goes_to_a_staged_url() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (staged_addr, staged_backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nstaged").await;
+    let mut registry = crate::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "test_requiring_router",
+            crate::FilterFactory::Http(Arc::new(|_| {
+                Ok(Box::new(RequiringRouter {
+                    publisher: crate::RouteDecisionPublisher::new(),
+                }))
+            })),
+        )
+        .unwrap();
+    registry
+        .register(
+            "test_key_binder",
+            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(KeyBinder)))),
+        )
+        .unwrap();
+
+    let run = |chain: &str| {
+        let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(chain).unwrap();
+        let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+        let client = SubRequestClient::new(crate::test_support::connector(1, None));
+        let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+        let executor =
+            crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+        let mut extensions = crate::RequestExtensions::default();
+        extensions.insert(super::StagedUpstream(praxis_core::connectivity::Upstream {
+            address: Arc::from(staged_addr.to_string().as_str()),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+            tls: None,
+        }));
+        let request = crate::SubRequest {
+            method: http::Method::GET,
+            uri: http::Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            body: bytes::Bytes::new(),
+        };
+        async move {
+            executor
+                .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
+                .await
+        }
+    };
+
+    let refused = run("- filter: test_requiring_router\n- filter: test_key_binder")
+        .await
+        .err()
+        .expect("a bound key must not go to a staged URL");
+    assert!(
+        refused.to_string().contains("staged at a URL"),
+        "the error must say why: {refused}"
+    );
+
+    let unbound = run("- filter: test_requiring_router").await;
+    staged_backend.abort();
+    assert!(
+        unbound.is_ok(),
+        "with no binder in the chain, the staged URL is dialed as before"
     );
 }
 
