@@ -110,11 +110,7 @@ impl Delivery<'_> {
         // Keep the preflight headers for body policy checks after wire sanitation.
         let policy_head = std::mem::replace(wire_head, response.head());
         prepare_response_framing(wire_head, &ctx.request.method);
-        if self.cancellation.is_cancelled() {
-            return Err("local delivery cancelled".into());
-        }
-        completion.committed = true;
-        self.commit_head(transport, wire_head).await?;
+        self.commit_head(transport, wire_head, completion).await?;
         while let Some(chunk) = pending {
             self.write_chunk(transport, chunk, completion).await?;
             pending = self
@@ -168,18 +164,23 @@ impl Delivery<'_> {
         head: &mut Response,
         completion: &mut LocalCompletion,
     ) -> Result<(), FilterError> {
-        if self.cancellation.is_cancelled() {
-            return Err("local delivery cancelled".into());
-        }
-        completion.committed = true;
-        self.commit_head(transport, head).await?;
+        self.commit_head(transport, head, completion).await?;
         self.cancellable(transport.finish(completion.request_eof)).await
     }
 
-    /// Strip fields that cannot cross the local response hop before commitment.
-    async fn commit_head(&self, transport: &mut dyn LocalTransport, head: &mut Response) -> Result<(), FilterError> {
+    /// Sanitize the head and record commitment once the transport starts writing.
+    async fn commit_head(
+        &self,
+        transport: &mut dyn LocalTransport,
+        head: &mut Response,
+        completion: &mut LocalCompletion,
+    ) -> Result<(), FilterError> {
         strip_response_head_headers(head);
-        self.cancellable(transport.write_head(head)).await
+        self.cancellable(async {
+            completion.committed = true;
+            transport.write_head(head).await
+        })
+        .await
     }
 
     /// Await nonempty writes before allowing another source pull.

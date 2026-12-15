@@ -65,6 +65,8 @@ pub(super) struct Observations {
     pub(super) fail_read: bool,
     /// Fault injected at the selected transport operation.
     pub(super) transport_failure: Option<TransportFailure>,
+    /// Cancellation signalled after a header write starts.
+    pub(super) cancel_on_head_write: Option<LocalCancellation>,
     pub(super) cancel_on_write: Option<LocalCancellation>,
     pub(super) completion_extensions: Vec<&'static str>,
 }
@@ -623,10 +625,17 @@ impl LocalTransport for Transport {
 
     async fn write_head(&mut self, head: &Response) -> Result<(), FilterError> {
         self.state.event("headers");
-        let mut inner = self.state.inner.lock().unwrap();
-        inner.head = Some((head.status.as_u16(), head.headers.clone()));
-        if inner.transport_failure == Some(TransportFailure::WriteHead) {
-            return Err("response header write failed".into());
+        let cancel = {
+            let mut inner = self.state.inner.lock().unwrap();
+            inner.head = Some((head.status.as_u16(), head.headers.clone()));
+            if inner.transport_failure == Some(TransportFailure::WriteHead) {
+                return Err("response header write failed".into());
+            }
+            inner.cancel_on_head_write.take()
+        };
+        if let Some(cancellation) = cancel {
+            cancellation.cancel();
+            std::future::pending::<()>().await;
         }
         Ok(())
     }

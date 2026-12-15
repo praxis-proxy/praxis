@@ -846,6 +846,51 @@ async fn transport_failures_finish_once_without_replacing_committed_headers() {
     }
 }
 
+#[tokio::test]
+async fn cancelled_header_write_remains_committed_for_normal_and_fallback_responses() {
+    for (kind, status) in [(HandlerKind::Consume, 200), (HandlerKind::SourceErrorBefore, 500)] {
+        let state = State::default();
+        let mut owner = Fixture::owner(state.clone());
+        owner.handler = kind;
+        let pipeline = pipeline(vec![owner]);
+        let request = praxis_filter::Request {
+            method: http::Method::POST,
+            uri: "/files".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+        };
+        let mut head = Response {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+        };
+        let mut ctx = context::context(&request, &pipeline);
+        ctx.response_header = Some(&mut head);
+        let exchange = LocalExchange::claim(&pipeline, &mut ctx).unwrap();
+        state.inner.lock().unwrap().cancel_on_head_write = Some(exchange.cancellation());
+        let mut transport = Transport {
+            state: state.clone(),
+            input: Input::bytes(1),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            exchange.run(&mut ctx, &mut transport),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.outcome, LocalOutcome::Cancelled, "{kind:?}");
+        assert_eq!(result.status, status, "{kind:?}");
+        assert!(result.committed, "a started write may have partially succeeded");
+        assert_eq!(result.response_bytes, 0, "{kind:?}");
+        assert!(
+            state
+                .events()
+                .ends_with(&["headers".into(), "abort".into(), "finalize".into(), "complete".into()]),
+            "{kind:?}"
+        );
+        assert_complete(&state, 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn stalled_transport_abort_allows_managed_completion() {
     use std::time::Duration;
