@@ -19,7 +19,8 @@ without starting workers. The bundled fallback has no file to watch.
 
 ```console
 cargo run -p praxis-proxy --features composition-config --example composition_config
-cargo run -p praxis-proxy --features composition-config --example composition_config -- -c examples/configs/operations/runtime-services.yaml
+cargo run -p praxis-proxy --features composition-config --example composition_config \
+  -- -c examples/configs/operations/runtime-services.yaml
 ```
 
 ## Structure

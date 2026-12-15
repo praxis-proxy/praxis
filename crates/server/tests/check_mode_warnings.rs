@@ -316,7 +316,6 @@ fn validate_rejects_inconsistent_tcp_group() {
     );
 }
 
-/// Discovery is relative to the CLI working directory, independently of the caller's environment.
 #[test]
 fn check_modes_use_builtin_defaults_in_an_empty_directory() -> Result<(), praxis::StartupError> {
     let dir = tempfile::tempdir()?;

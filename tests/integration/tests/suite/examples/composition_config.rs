@@ -34,7 +34,6 @@ fn check_dump(command: &mut Command, source: &str, listener: &str) {
     );
 }
 
-/// The distribution supplies YAML only when the operator file is absent.
 #[test]
 fn operator_source_precedence() {
     let dir = tempfile::tempdir().expect("isolated working directory");
@@ -46,7 +45,6 @@ fn operator_source_precedence() {
     check_dump(example(dir.path()).args(["-c", &explicit]), &explicit, "embedded");
 }
 
-/// A broken operator link must fail before any fallback YAML is printed.
 #[cfg(unix)]
 #[test]
 fn broken_local_link_rejects_dump() {
@@ -61,7 +59,6 @@ fn broken_local_link_rejects_dump() {
     assert!(output.stdout.is_empty());
 }
 
-/// Resolve the bundled YAML in an empty directory, then serve a real request.
 #[test]
 fn fallback_serves_welcome() {
     const CHILD: &str = "PRAXIS_TEST_BUNDLED_CONFIG";

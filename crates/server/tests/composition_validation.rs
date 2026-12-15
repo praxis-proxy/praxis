@@ -132,7 +132,6 @@ fn rejecting_composition() -> ServerComposition {
     })
 }
 
-/// Check modes reject the same downstream candidate before emitting any YAML.
 #[test]
 fn offline_modes_apply_the_same_downstream_validator() -> Result<(), praxis::StartupError> {
     let file = tempfile::NamedTempFile::new()?;

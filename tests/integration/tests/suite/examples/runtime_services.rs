@@ -185,7 +185,6 @@ fn validation_does_not_start_embedding_services() {
     assert!(!started.load(Ordering::Acquire));
 }
 
-/// Dump resolves the example while keeping runtime contributions dormant.
 #[test]
 fn dump_does_not_start_embedding_services() {
     let started = Arc::new(AtomicBool::new(false));
