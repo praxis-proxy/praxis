@@ -16,9 +16,13 @@
 //!
 //! [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
-use praxis_core::{config::Cluster, connectivity::Upstream, retry::AdmissionLease};
+use praxis_core::{
+    config::Cluster,
+    connectivity::{Upstream, classify_ip},
+    retry::AdmissionLease,
+};
 
 use crate::{
     FilterError, HttpFilterContext,
@@ -73,11 +77,24 @@ impl ClusterRef {
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] when the cluster's TLS material or authority
-    /// override cannot be prepared.
+    /// Returns [`FilterError`] when an endpoint is a cloud metadata address or
+    /// the cluster's TLS material or authority override cannot be prepared.
     ///
     /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
     pub fn resolve(cluster: &Cluster) -> Result<Self, FilterError> {
+        for endpoint in &cluster.endpoints {
+            let address = endpoint.address();
+            if address
+                .parse::<SocketAddr>()
+                .is_ok_and(|socket| classify_ip(&socket.ip()).is_cloud_metadata())
+            {
+                return Err(format!(
+                    "cluster '{}': endpoint '{address}' is a cloud metadata address",
+                    cluster.name
+                )
+                .into());
+            }
+        }
         Ok(Self {
             inner: Arc::new(ClusterRefInner {
                 name: Arc::clone(&cluster.name),

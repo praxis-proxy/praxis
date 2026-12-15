@@ -386,7 +386,8 @@ impl<'a> ChainBindingContext<'a> {
     /// # Errors
     ///
     /// Returns [`FilterError`] if no top-level cluster has this name, or its
-    /// TLS material or authority override cannot be prepared.
+    /// TLS material or authority override cannot be prepared, or a literal
+    /// endpoint is a cloud metadata address.
     #[cfg(feature = "chain-binding")]
     pub fn cluster(&self, name: &str) -> Result<ClusterRef, FilterError> {
         if let Some(cached) = self.stack.clusters.borrow().get(name) {
@@ -2077,6 +2078,18 @@ mod tests {
             ctx.cluster("weather-mcp").expect("declared cluster").name().to_owned()
         });
         assert_eq!(name, "weather-mcp");
+    }
+
+    #[test]
+    fn cluster_rejects_literal_cloud_metadata_endpoints() {
+        for endpoint in ["169.254.169.254:80", "[fd00:ec2::254]:80"] {
+            let yaml = format!("name: upstream\nendpoints: ['127.0.0.1:8080', '{endpoint}']");
+            let clusters = [serde_yaml::from_str(&yaml).expect("cluster yaml")];
+            let Err(error) = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream")) else {
+                panic!("binding accepted metadata endpoint {endpoint}");
+            };
+            assert!(error.to_string().contains("is a cloud metadata address"), "{error}");
+        }
     }
 
     #[test]

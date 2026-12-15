@@ -714,6 +714,10 @@ filter_chains:
             }) {
                 continue;
             }
+            #[cfg(not(feature = "jobs-config"))]
+            if entry.file_name().is_some_and(|n| n == "background-jobs.yaml") {
+                continue;
+            }
             Config::from_file(&entry).unwrap_or_else(|err| panic!("{}: {err}", entry.display()));
             count += 1;
         }
