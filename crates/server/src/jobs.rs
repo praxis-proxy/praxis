@@ -59,7 +59,8 @@ impl JobRuntime {
     /// Returns the runtime (for lifecycle management) and a
     /// [`JobHandle`] that filters use to submit work.
     #[expect(clippy::too_many_lines, reason = "startup assembly is one logical unit")]
-    pub(crate) fn start(config: &praxis_core::config::JobsConfig) -> (Self, JobHandle) {
+    pub(crate) fn start(config: &praxis_core::config::JobsConfig) -> std::io::Result<(Self, JobHandle)> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let queue_size = usize::try_from(config.queue_size.get()).unwrap_or(usize::MAX);
         let worker_count = usize::try_from(config.workers.get()).unwrap_or(usize::MAX);
         let default_timeout = Duration::from_secs(config.timeout_secs.get());
@@ -77,24 +78,19 @@ impl JobRuntime {
         let worker_deadline = Arc::clone(&deadline);
         #[cfg(test)]
         let observation = crate::server::background_observation::capture();
-        let thread = std::thread::spawn(move || {
-            #[cfg(test)]
-            let _observation = crate::server::background_observation::start("job runtime", observation);
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt,
-                Err(err) => {
-                    error!(error = %err, "failed to start job runtime");
-                    return;
-                },
-            };
-            rt.block_on(run_workers(
-                rx,
-                worker_count,
-                default_timeout,
-                worker_shutdown,
-                worker_deadline,
-            ));
-        });
+        let thread = std::thread::Builder::new()
+            .name("praxis-jobs".to_owned())
+            .spawn(move || {
+                #[cfg(test)]
+                let _observation = crate::server::background_observation::start("job runtime", observation);
+                rt.block_on(run_workers(
+                    rx,
+                    worker_count,
+                    default_timeout,
+                    worker_shutdown,
+                    worker_deadline,
+                ));
+            })?;
 
         let runtime = Self {
             shutdown,
@@ -115,7 +111,7 @@ impl JobRuntime {
             "background job runtime started"
         );
 
-        (runtime, handle)
+        Ok((runtime, handle))
     }
 
     /// Close admission, discard queued jobs and give running jobs until the deadline.
@@ -278,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn submit_and_complete() {
-        let (mut runtime, submitter) = JobRuntime::start(&test_config());
+        let (mut runtime, submitter) = JobRuntime::start(&test_config()).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         let id = submitter
@@ -302,20 +298,25 @@ mod tests {
     async fn queue_full_returns_error() {
         let config: praxis_core::config::JobsConfig =
             serde_yaml::from_str("queue_size: 1\nworkers: 1\ntimeout_secs: 10").unwrap();
-        let (mut runtime, submitter) = JobRuntime::start(&config);
+        let (mut runtime, submitter) = JobRuntime::start(&config).unwrap();
 
         let (block_tx, block_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
         submitter
             .submit(JobSpec {
                 label: "blocker".to_owned(),
                 timeout: None,
                 task: Box::pin(async move {
+                    started.send(()).unwrap();
                     drop(block_rx.await);
                     Ok(())
                 }),
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .unwrap()
+            .unwrap();
 
         submitter.submit(noop_spec("queued")).unwrap();
         let err = submitter.submit(noop_spec("overflow")).unwrap_err();
@@ -329,7 +330,7 @@ mod tests {
     async fn job_timeout_does_not_block_workers() {
         let config: praxis_core::config::JobsConfig =
             serde_yaml::from_str("queue_size: 4\nworkers: 1\ntimeout_secs: 1").unwrap();
-        let (mut runtime, submitter) = JobRuntime::start(&config);
+        let (mut runtime, submitter) = JobRuntime::start(&config).unwrap();
 
         submitter
             .submit(JobSpec {
@@ -363,7 +364,7 @@ mod tests {
     #[expect(clippy::too_many_lines, reason = "exercise both queued and running job cancellation")]
     fn shutdown_cancels_running_and_waiting_jobs() {
         let config = serde_yaml::from_str("queue_size: 1\nworkers: 1\ntimeout_secs: 30").unwrap();
-        let (mut runtime, submitter) = JobRuntime::start(&config);
+        let (mut runtime, submitter) = JobRuntime::start(&config).unwrap();
         let (started, running) = std::sync::mpsc::channel();
         let (active, active_result) = std::sync::mpsc::channel::<()>();
         let (waiting, waiting_result) = std::sync::mpsc::channel();
@@ -398,7 +399,7 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_ids() {
-        let (mut runtime, submitter) = JobRuntime::start(&test_config());
+        let (mut runtime, submitter) = JobRuntime::start(&test_config()).unwrap();
 
         let id1 = submitter
             .submit(JobSpec {
