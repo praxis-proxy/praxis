@@ -61,7 +61,7 @@ fn assert_body_activity_uses_request_recorders(request_body: bool) {
                 if request_body {
                     drop(run_ready(pipeline.execute_http_request_body(&mut ctx, &mut body, false)).unwrap());
                 } else {
-                    drop(pipeline.execute_http_response_body(&mut ctx, &mut body, false).unwrap());
+                    drop(run_ready(pipeline.execute_http_response_body(&mut ctx, &mut body, false)).unwrap());
                 }
                 for label in labels {
                     assert!(filter_activity_sample(handle, label).abs() < f64::EPSILON);
@@ -219,7 +219,7 @@ impl HttpFilter for HookProbe {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,

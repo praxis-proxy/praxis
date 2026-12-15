@@ -13,6 +13,7 @@ readme.workspace = true
 name = "praxis_protocol"
 
 [features]
+chain-binding = ["praxis-filter/chain-binding"]
 # Adapter-neutral local HTTP lifecycle; live serving is not enabled yet.
 local-http = ["praxis-filter/local-http"]
 # Shared byte-budget types used by protocol adapters. Off by default.
@@ -114,7 +115,9 @@ metrics-exporter-prometheus = { workspace = true }
 opentelemetry = { workspace = true, optional = true }
 pingora-core = { workspace = true, optional = true }
 pingora-http = { workspace = true, optional = true }
-pingora-proxy = { workspace = true, optional = true }
+# `upstream_modules` provides the hook that reports whether the final response
+# head ended the upstream stream.
+pingora-proxy = { workspace = true, optional = true, features = ["upstream_modules"] }
 # The workspace entry carries no defaults: the backend is chosen here, by this
 # crate's `pingora` feature.
 praxis-core = { workspace = true }

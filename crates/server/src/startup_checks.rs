@@ -416,6 +416,7 @@ pub(crate) fn warn_insecure_sink_file_permissions(_config: &Config) {}
 #[cfg(any(test, feature = "experimental"))]
 const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
     ("access-log-syslog", cfg!(feature = "access-log-syslog")),
+    ("bandwidth", cfg!(feature = "bandwidth")),
     ("basic-auth-filter", cfg!(feature = "basic-auth-filter")),
     (
         "bound-upstream-request-body",
@@ -435,6 +436,7 @@ const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
         cfg!(feature = "policy-experimental-ratelimit"),
     ),
     ("router-json-aliases", cfg!(feature = "router-json-aliases")),
+    ("runtime-services", cfg!(feature = "runtime-services")),
     ("slow-start", cfg!(feature = "slow-start")),
     ("spiffe", cfg!(feature = "spiffe")),
     ("tls-health-check", cfg!(feature = "tls-health-check")),

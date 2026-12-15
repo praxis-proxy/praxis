@@ -60,6 +60,7 @@ pub(super) fn context<'request>(
         route_retry_policy: None,
         hedge_policy: None,
         cluster_admission: None,
+        endpoint_lease: None,
         endpoint_reselector: None,
         pinned_endpoint_address: None,
         time_source: pipeline.time_source(),

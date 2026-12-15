@@ -534,6 +534,8 @@ mod tests {
             local_http_valid: true,
             #[cfg(feature = "local-http")]
             nested_local_routes: false,
+            #[cfg(feature = "managed-websocket")]
+            websocket_routes: crate::pipeline::websocket::Routes::default(),
             upgrade_policy: None,
             body_capabilities: BodyCapabilities::default(),
             has_request_completion_observer: false,

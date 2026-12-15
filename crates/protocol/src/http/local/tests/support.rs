@@ -83,6 +83,7 @@ pub(super) enum Behavior {
     ReclaimBody,
     Extensions,
     WaitResponse,
+    WaitResponseBody { end_of_stream: bool },
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HandlerKind {
@@ -267,13 +268,17 @@ impl HttpFilter for Fixture {
             | Behavior::ReclaimBody
             | Behavior::Extensions
             | Behavior::WaitResponse
+            | Behavior::WaitResponseBody { .. }
             | Behavior::PromoteHead => Ok(FilterAction::Continue),
         }
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         self.state.event(format!("response:{}", self.name));
-        if matches!(self.behavior, Behavior::Extensions | Behavior::WaitResponse) {
+        if matches!(
+            self.behavior,
+            Behavior::Extensions | Behavior::WaitResponse | Behavior::WaitResponseBody { .. }
+        ) {
             assert!(ctx.extensions.get::<LocalHttpActive>().is_some());
             ctx.extensions.get_mut::<ExtensionState>().unwrap().0.push("head");
         }
@@ -312,20 +317,25 @@ impl HttpFilter for Fixture {
         })
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
         self.state.event(format!("chunk:{}", self.name));
-        if matches!(self.behavior, Behavior::Extensions) {
+        if matches!(self.behavior, Behavior::Extensions | Behavior::WaitResponseBody { .. }) {
             assert!(ctx.extensions.get::<LocalHttpActive>().is_some());
             ctx.extensions
                 .get_mut::<ExtensionState>()
                 .unwrap()
                 .0
                 .push(if end_of_stream { "eof" } else { "chunk" });
+        }
+        if matches!(self.behavior, Behavior::WaitResponseBody { end_of_stream: at_eof } if at_eof == end_of_stream) {
+            assert!(praxis_filter::access_record_already_emitted(ctx));
+            self.state.event("body:waiting");
+            std::future::pending::<()>().await;
         }
         if matches!(self.behavior, Behavior::ReclaimBody) {
             self.state.reclaim(ctx);

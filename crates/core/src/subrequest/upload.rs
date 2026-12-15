@@ -285,6 +285,10 @@ mod tests {
             Ok(None)
         }
 
+        async fn read_response_trailers(&mut self) -> Result<Option<HeaderMap>, EgressError> {
+            Ok(None)
+        }
+
         fn completion(&mut self) -> Result<Completion, EgressError> {
             Ok(Completion::Finished)
         }

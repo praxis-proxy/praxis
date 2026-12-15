@@ -166,6 +166,8 @@ pub(super) struct BodyFilterOutput {
     pub(super) body_done_indices: Vec<bool>,
     /// Endpoints already attempted for this request (retry exclusion set).
     pub(super) attempted_endpoints: Vec<Arc<str>>,
+    /// Active endpoint reservation, retained across body-filter callbacks.
+    pub(super) endpoint_lease: Option<Arc<praxis_filter::EndpointLease>>,
 }
 
 impl BodyFilterOutput {
@@ -182,6 +184,7 @@ impl BodyFilterOutput {
             executed_filter_indices: std::mem::take(&mut fctx.executed_filter_indices),
             body_done_indices: std::mem::take(&mut fctx.body_done_indices),
             attempted_endpoints: std::mem::take(&mut fctx.attempted_endpoints),
+            endpoint_lease: fctx.endpoint_lease.take(),
         }
     }
 
@@ -196,5 +199,6 @@ impl BodyFilterOutput {
         ctx.cached_executed_filter_indices = self.executed_filter_indices;
         ctx.cached_body_done_indices = self.body_done_indices;
         ctx.attempted_endpoints = self.attempted_endpoints;
+        ctx.endpoint_lease = self.endpoint_lease;
     }
 }

@@ -30,7 +30,7 @@ impl HttpFilter for EmitCompletion {
         crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -63,7 +63,7 @@ impl HttpFilter for HandleTermination {
         crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -86,7 +86,8 @@ impl HttpFilter for HandleTermination {
 }
 
 fn filter(config: &str) -> Box<dyn HttpFilter> {
-    let mut registry = super::test_registry();
+    // Steps use the subrequest executor even when the outer listener can serve HTTP/2.
+    let mut registry = super::test_registry().for_pingora_protocol(praxis_core::config::ProtocolKind::Http);
     registry
         .register(
             "test_emit_completion",

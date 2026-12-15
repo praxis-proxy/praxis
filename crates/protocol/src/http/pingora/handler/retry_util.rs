@@ -9,8 +9,12 @@
 //! endpoint reselection, and budget exhaustion tracking.
 
 use std::sync::Arc;
+#[cfg(feature = "pingora")]
+use std::time::{Duration, Instant};
 
 use praxis_core::{config::RetryPolicy, retry::AdmissionLease};
+#[cfg(feature = "pingora")]
+use praxis_core::{connectivity::dial::MAX_ATTEMPTS_PER_REQUEST, grpc::GrpcDeadline};
 use tracing::{debug, warn};
 
 use super::{metrics, retry};
@@ -23,11 +27,94 @@ pub(super) fn legacy_default_policy() -> Arc<RetryPolicy> {
     Arc::clone(&LEGACY_DEFAULT)
 }
 
+/// Move a failed TCP connect on to the upstream's next checked address,
+/// within the attempt's connect budget and the request's deadline.
+///
+/// Not a retry: no retry count, budget token, backoff, or reselection, and
+/// allowed for any method, since nothing reached the upstream. `false` when
+/// no address or time is left, or a streamed writer's output could not be
+/// replayed. The caller checks that the body's replay copy is intact.
+#[cfg(feature = "pingora")]
+pub(super) fn fall_back_to_next_address(ctx: &mut PingoraRequestCtx) -> bool {
+    if retry::streaming_writer_cannot_replay(ctx) {
+        return false;
+    }
+    let request_deadline = request_deadline(ctx);
+    let Some(plan) = ctx.dial_plan.as_mut() else {
+        return false;
+    };
+    let failed = plan.current();
+    if !plan.fall_back(Instant::now(), request_deadline) {
+        return false;
+    }
+    debug!(
+        upstream = %plan.endpoint(),
+        failed = %failed,
+        next = %plan.current(),
+        "upstream address did not connect; dialing the next address"
+    );
+    let cluster = ctx.metrics_cluster_shared.clone().unwrap_or_else(metrics::cluster_none);
+    if let Some(start) = ctx.upstream_connect_start.take() {
+        metrics::record_upstream_connect_duration(cluster.clone(), start.elapsed().as_secs_f64());
+    }
+    metrics::record_upstream_connect_failure(cluster);
+    true
+}
+
+/// Let `e`'s retry start another attempt only while the request has started
+/// fewer than [`MAX_ATTEMPTS_PER_REQUEST`].
+///
+/// Every retry that starts a new attempt passes through here, whatever
+/// decided it: the retry policy, a stale pooled connection, or Pingora.
+/// Address fallbacks don't, so the proxy loop's turns for fallback dials
+/// never replay a request on stale connections.
+#[cfg(feature = "pingora")]
+pub(super) fn limit_attempts(ctx: &mut PingoraRequestCtx, e: Box<pingora_core::Error>) -> Box<pingora_core::Error> {
+    if !matches!(e.retry, pingora_core::RetryType::Decided(true)) {
+        return e;
+    }
+    if started_last_attempt(ctx) {
+        debug!(
+            attempts = MAX_ATTEMPTS_PER_REQUEST,
+            "not retrying: the request started its last attempt"
+        );
+        let mut e = e;
+        e.set_retry(false);
+        return e;
+    }
+    ctx.retried_attempts = ctx.retried_attempts.saturating_add(1);
+    e
+}
+
+/// Whether the request has started its [`MAX_ATTEMPTS_PER_REQUEST`]th
+/// attempt, so nothing may retry it. The retry policy asks before it takes
+/// a budget token or holds back a response; [`limit_attempts`] asks for
+/// retries that skip the policy.
+#[cfg(feature = "pingora")]
+pub(super) fn started_last_attempt(ctx: &PingoraRequestCtx) -> bool {
+    ctx.retried_attempts.saturating_add(1) >= MAX_ATTEMPTS_PER_REQUEST
+}
+
+/// When the request must be done by: the earlier of the retry policy's
+/// `request_timeout_ms`, counted from the request's start, and the gRPC
+/// deadline. `None` when it has neither.
+#[cfg(feature = "pingora")]
+fn request_deadline(ctx: &PingoraRequestCtx) -> Option<Instant> {
+    let timeout = ctx
+        .retry_policy
+        .as_ref()
+        .and_then(|policy| policy.request_timeout_ms)
+        .and_then(|timeout_ms| ctx.request_start.checked_add(Duration::from_millis(timeout_ms)));
+    let grpc = ctx.extensions.get::<GrpcDeadline>().map(|deadline| deadline.deadline());
+    timeout.into_iter().chain(grpc).min()
+}
+
 /// Handle upstream connect failures with the policy-aware retry engine.
 ///
 /// Retries are skipped when the effective forwarded body size exceeds
 /// the configured replay limit, the method is non-idempotent without
-/// opt-in, the budget is exhausted, or the overall deadline has passed.
+/// opt-in, the budget is exhausted, the overall deadline has passed, or
+/// the request started its last attempt ([`limit_attempts`]).
 #[cfg(feature = "pingora")]
 pub(super) fn handle_connect_failure(
     ctx: &mut PingoraRequestCtx,
@@ -37,7 +124,7 @@ pub(super) fn handle_connect_failure(
     let retry = connect_failure_retry(ctx, outcome);
     let mut e = e;
     e.set_retry(retry);
-    e
+    limit_attempts(ctx, e)
 }
 
 /// Record an upstream failure classified as `outcome` and decide, under the
@@ -182,12 +269,15 @@ pub(in crate::http) fn release_retry_state(ctx: &mut PingoraRequestCtx) {
     if let Some(lease) = ctx.cluster_admission.take()
         && lease.release()
         && ctx.filter_metadata.contains_key("lb.selected")
-        && let (Some(reselector), Some(upstream)) = (
+    {
+        if let Some(endpoint_lease) = ctx.endpoint_lease.take() {
+            endpoint_lease.release();
+        } else if let (Some(reselector), Some(upstream)) = (
             ctx.endpoint_reselector.as_ref(),
             ctx.upstream_for_retry.as_ref().or(ctx.upstream.as_ref()),
-        )
-    {
-        reselector.release(&upstream.address);
+        ) {
+            reselector.release(&upstream.address);
+        }
     }
 }
 
@@ -198,7 +288,9 @@ fn clear_for_reselection(ctx: &mut PingoraRequestCtx) {
     let failed = ctx.upstream_for_retry.take();
     // Body hooks restore a copy here; it must not outlive the attempt's endpoint counter.
     ctx.upstream = None;
-    if let Some(upstream) = failed.as_ref()
+    if let Some(endpoint_lease) = ctx.endpoint_lease.take() {
+        endpoint_lease.release();
+    } else if let Some(upstream) = failed.as_ref()
         && let Some(reselector) = ctx.endpoint_reselector.as_ref()
     {
         reselector.release(&upstream.address);

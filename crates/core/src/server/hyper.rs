@@ -235,13 +235,15 @@ impl HyperRuntime {
         F: FnOnce(ShutdownWatch, Readiness) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let gate = self.lifecycle.runtime_services_gate().clone();
+        let lifecycle = self.lifecycle.clone();
         self.add_required_service(name, move |mut shutdown, ready| async move {
             tokio::select! {
                 biased;
                 () = service::wait_for_backend_shutdown(&mut shutdown) => {},
-                initialized = gate.wait_for_initialization() => {
-                    if initialized {
+                initialized = lifecycle.runtime_services_gate().wait_for_initialization() => {
+                    if initialized
+                        && !matches!(lifecycle.phase(), super::LifecyclePhase::Draining | super::LifecyclePhase::Stopped)
+                    {
                         service(shutdown, ready).await;
                     } else {
                         service::wait_for_backend_shutdown(&mut shutdown).await;

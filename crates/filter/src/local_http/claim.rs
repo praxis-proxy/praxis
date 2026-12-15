@@ -8,8 +8,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use bytes::Bytes;
+
 use super::{LocalCancellation, LocalHttpHandler, LocalRequestBody, LocalResponse, LocalRoute};
-use crate::{AnyFilter, FilterError, FilterPipeline, HttpFilterContext};
+use crate::{AnyFilter, FilterAction, FilterError, FilterPipeline, HttpFilterContext, Response};
 
 /// Immutable ownership. Neither policy rejection nor errors permit dispatch.
 #[derive(Clone)]
@@ -71,6 +73,29 @@ impl LocalClaim {
         };
         ctx.current_filter_id = None;
         replaced
+    }
+
+    /// Filter a chunk or `None` at EOF, returning extension updates to the source on drop.
+    ///
+    /// # Errors
+    /// Returns an error if a response-body policy fails closed or rejects delivery.
+    pub async fn filter_response_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        response: &mut LocalResponse,
+        body: &mut Option<Bytes>,
+        head: &Response,
+    ) -> Result<(), FilterError> {
+        let end_of_stream = body.is_none();
+        let exchange = response.exchange(ctx);
+        let action = self
+            .pipeline
+            .execute_http_response_body_with_response_header(exchange.ctx, body, end_of_stream, Some(head))
+            .await?;
+        if !matches!(action, FilterAction::Continue | FilterAction::BodyDone) {
+            return Err("local response body policy rejected".into());
+        }
+        Ok(())
     }
 
     /// Create the approved request's handler without external service work.

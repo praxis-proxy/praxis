@@ -19,6 +19,8 @@ mod all_examples_validate;
 mod api_key_filter;
 mod authority_from_endpoint;
 mod authority_override;
+#[cfg(feature = "bandwidth")]
+mod bandwidth_limiting;
 mod basic_reverse_proxy;
 #[cfg(feature = "iterative-request-router")]
 mod bound_upstream_dispatch;
@@ -126,6 +128,8 @@ mod policy_llm_input;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
+mod policy_mcp_response;
+#[cfg(feature = "policy-builtins")]
 mod policy_query_credential;
 #[cfg(feature = "policy-builtins")]
 mod policy_rate_limit;
@@ -146,6 +150,8 @@ mod round_robin;
 mod route_on_promoted_header;
 mod route_templates;
 mod routing_health;
+#[cfg(all(feature = "runtime-services", unix))]
+mod runtime_services;
 mod security_examples;
 mod selected_upstream_conditions;
 mod session_affinity;

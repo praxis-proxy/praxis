@@ -925,6 +925,12 @@ impl IterativeRequestRouterFilter {
                             }
                             ctx.extensions = extensions;
                             held.keep();
+                            if response_has_unrelayable_grpc_trailers(&outcome.response) {
+                                // Downstream trailer relay is out of scope for
+                                // #1740; returning HTTP 200 without grpc-status
+                                // would leave the client with an incomplete RPC.
+                                return Ok(FilterAction::TerminalResponse(Box::new(TerminalResponse::new(502))));
+                            }
                             return Ok(FilterAction::TerminalResponse(Box::new(build_terminal_response(
                                 &outcome.response,
                                 current_request.method == http::Method::HEAD,
@@ -1102,6 +1108,16 @@ fn effective_response_limit(configured: usize, parent_mode: crate::body::BodyMod
         } => configured.min(max_bytes),
         crate::body::BodyMode::Stream | crate::body::BodyMode::StreamBuffer { max_bytes: None } => configured,
     }
+}
+
+/// Whether a buffered response carries a gRPC terminal status in trailers
+/// that this router cannot relay to the downstream client.
+fn response_has_unrelayable_grpc_trailers(response: &SubResponse) -> bool {
+    response.trailers.as_ref().is_some_and(|trailers| {
+        trailers
+            .keys()
+            .any(|name| name.as_str().eq_ignore_ascii_case("grpc-status"))
+    })
 }
 
 /// Build a [`TerminalResponse`] carrying the sub-request response.

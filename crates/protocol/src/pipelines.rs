@@ -59,7 +59,7 @@ pub struct ListenerPipelines {
     /// executes only filters of its own protocol. Swaps replace the
     /// pipeline in a slot but never this record, so a reload can tell
     /// whether a rebuilt pipeline still matches the handler it targets.
-    protocols: HashMap<String, ProtocolKind>,
+    protocols: HashMap<String, (ProtocolKind, bool)>,
 }
 
 impl ListenerPipelines {
@@ -102,6 +102,20 @@ impl ListenerPipelines {
         pipelines: HashMap<String, Arc<FilterPipeline>>,
         protocols: HashMap<String, ProtocolKind>,
     ) -> Self {
+        Self::with_bound_protocols(
+            pipelines,
+            protocols
+                .into_iter()
+                .map(|(name, kind)| (name, (kind, false)))
+                .collect(),
+        )
+    }
+
+    /// Keep the startup protocol and HTTP/1 restriction alongside each bound pipeline.
+    pub fn with_bound_protocols(
+        pipelines: HashMap<String, Arc<FilterPipeline>>,
+        protocols: HashMap<String, (ProtocolKind, bool)>,
+    ) -> Self {
         let swappable = pipelines
             .into_iter()
             .map(|(name, p)| (name, Arc::new(ArcSwap::from(p))))
@@ -117,25 +131,30 @@ impl ListenerPipelines {
     ///
     /// Fixed at construction: a swap never changes it.
     pub fn protocol(&self, listener_name: &str) -> Option<ProtocolKind> {
-        self.protocols.get(listener_name).copied()
+        self.protocols.get(listener_name).map(|(kind, _)| *kind)
+    }
+
+    /// Whether this bound listener accepts only HTTP/1.x, if its protocol was recorded.
+    pub fn http1_only(&self, listener_name: &str) -> Option<bool> {
+        self.protocols.get(listener_name).map(|(_, http1_only)| *http1_only)
     }
 
     /// Get the swappable pipeline for a listener by name.
     ///
     /// Called by protocol adapters on every request to access the filter
     /// pipeline. The returned [`ArcSwap`] reference allows protocol adapters
-    /// to load the current pipeline without blocking reload operations.
+    /// to load the current pipeline without blocking reload operations. Publish
+    /// replacements through [`Self::swap`] or validate them before storing directly.
     pub fn get(&self, listener_name: &str) -> Option<&Arc<ArcSwap<FilterPipeline>>> {
         self.pipelines.get(listener_name)
     }
 
     /// Atomically replace the pipeline for a listener.
     ///
-    /// No-op if the listener name is not present.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a live adapter cannot serve the incoming pipeline.
+    /// No-op if the listener name is absent. Unsupported managed WebSocket
+    /// reservations or local HTTP routes retain the installed pipeline and log a
+    /// configuration error.
+    /// Use [`Self::with_protocols`] to record the HTTP protocol for reservation swaps.
     ///
     /// ```
     /// use std::{collections::HashMap, sync::Arc};
@@ -151,25 +170,29 @@ impl ListenerPipelines {
     /// map.insert("web".to_owned(), old);
     /// let pipelines = ListenerPipelines::new(map);
     ///
-    /// pipelines.swap("web", new).unwrap();
-    /// pipelines
-    ///     .swap(
-    ///         "nonexistent",
-    ///         Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()),
-    ///     )
-    ///     .unwrap();
+    /// pipelines.swap("web", new);
+    /// pipelines.swap(
+    ///     "nonexistent",
+    ///     Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()),
+    /// );
     /// ```
-    pub fn swap(
-        &self,
-        listener_name: &str,
-        new_pipeline: Arc<FilterPipeline>,
-    ) -> Result<(), praxis_filter::FilterError> {
+    pub fn swap(&self, listener_name: &str, new_pipeline: Arc<FilterPipeline>) {
         if let Some(slot) = self.pipelines.get(listener_name) {
+            if let Err(error) = crate::http::validate_managed_websocket_support(
+                listener_name,
+                self.protocol(listener_name),
+                &new_pipeline,
+            ) {
+                tracing::warn!(%error, "refusing incompatible listener pipeline");
+                return;
+            }
             #[cfg(feature = "local-http")]
-            crate::http::local::require_supported_adapter(&new_pipeline)?;
+            if let Err(error) = crate::http::local::require_supported_adapter(&new_pipeline) {
+                tracing::warn!(listener = listener_name, %error, "refusing incompatible listener pipeline");
+                return;
+            }
             slot.store(new_pipeline);
         }
-        Ok(())
     }
 
     /// Every filesystem path any filter in any listener's pipeline reads
@@ -235,7 +258,7 @@ mod tests {
 
         let registry = FilterRegistry::with_builtins();
         let new_pipeline = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        pipelines.swap("web", Arc::clone(&new_pipeline)).unwrap();
+        pipelines.swap("web", Arc::clone(&new_pipeline));
 
         let new_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         assert_ne!(old_ptr, new_ptr, "swap should replace the pipeline pointer");
@@ -249,7 +272,7 @@ mod tests {
 
         let registry = FilterRegistry::with_builtins();
         let new_pipeline = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        pipelines.swap("web", new_pipeline).unwrap();
+        pipelines.swap("web", new_pipeline);
 
         let still_old_ptr = Arc::as_ptr(&old_guard);
         assert_eq!(
@@ -263,7 +286,7 @@ mod tests {
         let pipelines = make_pipelines(&["web"]);
         let registry = FilterRegistry::with_builtins();
         let new_pipeline = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        pipelines.swap("nonexistent", new_pipeline).unwrap();
+        pipelines.swap("nonexistent", new_pipeline);
         assert!(pipelines.get("web").is_some(), "existing pipeline should be unaffected");
     }
 
@@ -307,9 +330,7 @@ mod tests {
         protocols.insert("web".to_owned(), ProtocolKind::Http);
         let pipelines = ListenerPipelines::with_protocols(map, protocols);
 
-        pipelines
-            .swap("web", Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()))
-            .unwrap();
+        pipelines.swap("web", Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()));
 
         assert_eq!(
             pipelines.protocol("web"),

@@ -95,6 +95,7 @@ watch exists) is applied on the watcher's first pass.
 
 **Rejected (reload fails, nothing changes):**
 
+- A change to `http1_only` on a bound listener.
 - A protocol change (HTTP to TCP or back) on an existing listener. Its
   handler runs only filters of the protocol it started with, so the reload is
   refused until the change is reverted or the process restarts.
@@ -151,7 +152,8 @@ not listed here return `404 NOT FOUND`. Neither listener has authentication.
   `readiness: upstreams` returns `503 SERVICE UNAVAILABLE` when any checked
   cluster has zero healthy endpoints. Response bodies, including the `503`
   states while initializing, draining, or stopped, are in
-  [Health Checking](health-checking.md#ready-readiness).
+  [Health Checking](health-checking.md#ready-readiness). If a required embedded
+  runtime service exits after startup, `/ready` returns `503`.
 - `/metrics` returns Prometheus text exposition format; see the
   [Metrics Reference](observability.md#metrics-reference).
 - `/api/kv/{store}/{key}` reads and writes entries in configured
@@ -282,6 +284,8 @@ listeners:
 ```
 
 ### Downstream Keep-Alive Timeout
+
+Set `http1_only: true` on an HTTP listener to accept only downstream HTTP/1.x, on cleartext and TLS connections. The default also accepts HTTP/2. Upstream HTTP versions are configured per cluster.
 
 `downstream_keepalive_timeout_ms` closes an idle HTTP/1.x keep-alive client
 connection once it has waited that long for its next request. Without it,
@@ -474,7 +478,7 @@ slots for up to 30 seconds; size for that. A configured
 
 HTTP request metrics are recorded when either admin listener is configured,
 but `/metrics` is exposed only on `admin.metrics_address`. Per-filter hook
-duration histograms are opt-in:
+duration metrics are opt-in:
 
 ```yaml
 metrics:
@@ -483,7 +487,7 @@ metrics:
 
 `filter_duration` defaults to `false`. When enabled, it records wall-clock
 duration for each HTTP filter hook as
-[`praxis_filter_duration_seconds`](observability.md#praxis_filter_duration_seconds-histogram),
+[`praxis_filter_duration_seconds`](observability.md#praxis_filter_duration_seconds-summary),
 which lists its `filter`, `phase`, and `stream` labels. Enabling it without `admin.metrics_address` logs a
 startup warning: metrics are recorded but not exposed.
 

@@ -230,12 +230,37 @@ async fn source_owned_extensions_keep_reentrant_local_claims_fail_closed() {
 }
 
 #[tokio::test]
-async fn cancelled_header_hook_returns_extension_updates_to_the_source() {
+async fn cancelled_response_hooks_return_extension_updates_to_the_source() {
+    for (behavior, waiting, expected, committed) in [
+        (
+            Behavior::WaitResponse,
+            "response:waiting",
+            &["source", "head", "cancel"][..],
+            false,
+        ),
+        (
+            Behavior::WaitResponseBody { end_of_stream: false },
+            "body:waiting",
+            &["source", "head", "pull", "chunk", "cancel"],
+            false,
+        ),
+        (
+            Behavior::WaitResponseBody { end_of_stream: true },
+            "body:waiting",
+            &["source", "head", "pull", "chunk", "pull", "eof", "cancel"],
+            true,
+        ),
+    ] {
+        Box::pin(assert_cancelled_response_hook(behavior, waiting, expected, committed)).await;
+    }
+}
+
+async fn assert_cancelled_response_hook(behavior: Behavior, waiting: &str, expected: &[&str], committed: bool) {
     let state = State::default();
     let mut owner = Fixture::owner(state.clone());
     owner.source_extensions = true;
     let mut policy = Fixture::policy("waiting", state.clone());
-    policy.behavior = Behavior::WaitResponse;
+    policy.behavior = behavior;
     let pipeline = pipeline(vec![owner, policy]);
     let request = praxis_filter::Request {
         method: http::Method::POST,
@@ -257,7 +282,7 @@ async fn cancelled_header_hook_returns_extension_updates_to_the_source() {
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         tokio::join!(exchange.run(&mut ctx, &mut transport), async {
-            while !state.events().iter().any(|event| event == "response:waiting") {
+            while !state.events().iter().any(|event| event == waiting) {
                 tokio::task::yield_now().await;
             }
             cancellation.cancel();
@@ -265,13 +290,16 @@ async fn cancelled_header_hook_returns_extension_updates_to_the_source() {
     })
     .await
     .unwrap();
-    assert_eq!(result.outcome, LocalOutcome::Cancelled);
+    assert_eq!(result.outcome, LocalOutcome::Cancelled, "{behavior:?}");
+    assert_eq!(result.committed, committed, "{behavior:?}");
     assert_eq!(
         state.inner.lock().unwrap().completion_extensions,
-        ["source", "head", "cancel"]
+        expected,
+        "{behavior:?}"
     );
     assert!(ctx.extensions.get::<LocalHttpActive>().is_some());
     assert!(praxis_filter::access_record_already_emitted(&ctx));
+    assert_eq!(ctx.current_filter_id, None);
     assert_complete(&state, 1);
 }
 
@@ -1749,7 +1777,7 @@ fn local_route_swap_preserves_live_pipeline() {
         std::collections::HashMap::from([("web".into(), praxis_core::config::ProtocolKind::Http)]),
     );
 
-    assert!(live.swap("web", replacement).is_err());
+    live.swap("web", replacement);
     assert!(Arc::ptr_eq(&live.get("web").unwrap().load_full(), &original));
 }
 
