@@ -76,18 +76,16 @@ pub(super) fn refuse_fips_blockers(required: bool, host: &super::HostRegistratio
 /// Crypto failures include the failure code and remedy. Secret-resolution
 /// backend text is withheld; other errors keep their message.
 pub(super) fn engine_error(stage: &str, config_path: &str, error: &PluginError) -> FilterError {
-    match error {
+    let detail = match error {
         PluginError::Crypto { source } => format!(
-            "policy: {stage} failed for {config_path}: the Policy crypto backend is unavailable \
-             ({CRYPTO_FAILED_CODE}: {source}); configure the OpenSSL provider, and for FIPS JWT \
+            "the Policy crypto backend is unavailable ({CRYPTO_FAILED_CODE}: {source}); \
+             configure the OpenSSL provider, and for FIPS JWT \
              `default_properties = fips=yes`, before praxis starts"
-        )
-        .into(),
-        PluginError::Config { message } if let Some(message) = withhold_secret_detail(message) => {
-            format!("policy: {stage} failed for {config_path}: {message}").into()
-        },
-        other => format!("policy: {stage} failed for {config_path}: {other}").into(),
-    }
+        ),
+        PluginError::Config { message } => withhold_secret_detail(message).unwrap_or_else(|| error.to_string()),
+        other => other.to_string(),
+    };
+    format!("policy: {stage} failed for {config_path}: {detail}").into()
 }
 
 /// A secret-resolution error with backend text withheld, or `None` if no redaction applies.
@@ -501,7 +499,10 @@ mod tests {
             message: "unknown plugin kind `x`".to_owned(),
         };
         let message = engine_error("load_config_yaml", "/etc/praxis/policy.yaml", &error).to_string();
-        assert!(message.contains("unknown plugin kind `x`"), "the message is kept");
+        assert_eq!(
+            message,
+            format!("policy: load_config_yaml failed for /etc/praxis/policy.yaml: {error}")
+        );
     }
 
     #[test]

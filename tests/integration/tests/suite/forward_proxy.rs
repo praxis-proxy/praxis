@@ -194,6 +194,36 @@ fn absolute_form_request_reaches_a_named_destination() {
 }
 
 #[test]
+fn a_destination_listening_only_on_ipv6_is_reached_through_its_next_address() {
+    if !localhost_is_dual_stack() {
+        eprintln!("skipping: localhost does not resolve to both 127.0.0.1 and ::1 here");
+        return;
+    }
+    let origin_port = praxis_test_utils::start_backend_v6("from-ipv6-origin");
+    let proxy = start_forward_listener(origin_port, 120_000, true);
+
+    let (status, body) = forward_get(proxy.addr(), &format!("http://localhost:{origin_port}/"));
+    assert_eq!(
+        status, 200,
+        "localhost's IPv4 address refuses, so the origin on [::1] is reached only by falling back to the name's next \
+         address, as a CONNECT to the same name does: {body:?}"
+    );
+    assert!(body.ends_with("from-ipv6-origin"), "{body:?}");
+
+    let (status, response) = send_raw(
+        proxy.addr(),
+        &format!(
+            "POST http://localhost:{origin_port}/orders HTTP/1.1\r\nHost: localhost:{origin_port}\r\n\
+             Content-Length: 5\r\nConnection: close\r\n\r\nhello"
+        ),
+    );
+    assert_eq!(
+        status, 200,
+        "a POST is never retried, so only the fallback reaches the origin: {response:?}"
+    );
+}
+
+#[test]
 fn name_answering_with_a_private_address_is_refused() {
     // `localhost` answers with loopback, which the private-address guard
     // refuses without allow_private_upstreams, as it refuses a CONNECT to it.
@@ -711,6 +741,19 @@ insecure_options:
     let proxy = start_full_proxy(&config);
     wait_for_tcp(proxy.addr());
     proxy
+}
+
+/// Whether `localhost` resolves to both 127.0.0.1 and ::1 and IPv6 loopback
+/// can be bound.
+fn localhost_is_dual_stack() -> bool {
+    use std::net::ToSocketAddrs as _;
+    let Ok(addrs) = ("localhost", 0).to_socket_addrs() else {
+        return false;
+    };
+    let addrs: Vec<_> = addrs.collect();
+    praxis_test_utils::ipv6_available()
+        && addrs.iter().any(std::net::SocketAddr::is_ipv4)
+        && addrs.iter().any(std::net::SocketAddr::is_ipv6)
 }
 
 /// Send `GET target` in absolute form, as an `HTTP_PROXY` client does, and

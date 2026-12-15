@@ -75,7 +75,7 @@ async fn keep_terminal_body(
         ctx.response_delivery_complete = true;
         return true;
     }
-    if let Err(rejection) = run_parent_terminal_body_filters(pipeline, ctx, resp, body, true) {
+    if let Err(rejection) = run_parent_terminal_body_filters(pipeline, ctx, resp, body, true).await {
         Box::pin(send_rejection_for(session, rejection, ctx)).await;
         return false;
     }
@@ -206,7 +206,8 @@ impl Drop for TerminalExtensionLoan<'_, '_> {
 }
 
 /// Run one parent response-body filter invocation and persist its state.
-pub(in crate::http) fn run_parent_terminal_body_filters(
+#[expect(clippy::too_many_lines, reason = "loan scope plus one arm per body outcome")]
+pub(in crate::http) async fn run_parent_terminal_body_filters(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
     resp: &praxis_filter::Response,
@@ -218,7 +219,9 @@ pub(in crate::http) fn run_parent_terminal_body_filters(
             warn!("request snapshot not set for terminal response body; sending as-is");
             return Ok(());
         };
-        pipeline.execute_http_response_body_with_response_header(&mut loan.context, body, end_of_stream, Some(resp))
+        pipeline
+            .execute_http_response_body_with_response_header(&mut loan.context, body, end_of_stream, Some(resp))
+            .await
     };
 
     match result {
@@ -338,7 +341,9 @@ pub(in crate::http) async fn run_streaming_terminal_response(
             Ok(Some(chunk)) => {
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut body = Some(chunk);
-                if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut body, false).is_err()
+                if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut body, false)
+                    .await
+                    .is_err()
                     || streaming_size_limit_exceeded(ctx, pipeline)
                 {
                     praxis_filter::settle_download_write(&mut ctx.extensions, false);
@@ -359,7 +364,10 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 session.as_downstream_mut().set_abort_on_close(true);
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut completion_body = None;
-                if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut completion_body, true).is_err() {
+                if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut completion_body, true)
+                    .await
+                    .is_err()
+                {
                     praxis_filter::settle_download_write(&mut ctx.extensions, false);
                     streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
