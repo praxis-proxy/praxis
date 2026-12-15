@@ -99,6 +99,11 @@ impl CredentialContract {
         self.opted_in
     }
 
+    /// Every caller header any level removes, lowercase.
+    pub(super) fn caller_headers(&self) -> &BTreeSet<String> {
+        &self.caller_headers
+    }
+
     /// Whether any level removes this (already lowercased) caller header.
     pub(super) fn strips(&self, lowercase: &str) -> bool {
         self.caller_headers.contains(lowercase)

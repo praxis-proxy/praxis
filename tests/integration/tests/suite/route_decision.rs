@@ -73,9 +73,156 @@ fn the_selected_upstream_body_phase_reads_the_decision() {
     );
 }
 
+#[cfg(feature = "policy-engine")]
+#[test]
+fn a_filter_after_the_binder_may_not_write_its_headers() {
+    let policies = Policies::new();
+    let headers = |names: &[&str]| {
+        let set: Vec<String> = names
+            .iter()
+            .map(|name| format!("{{ name: {name}, value: x }}"))
+            .collect();
+        format!("{{ filter: headers, request_set: [{}] }}", set.join(", "))
+    };
+    for header in ["authorization", "x-api-key", "x-goog-api-key", "x-extra-key"] {
+        let error = load_error(&[&policies.binder(), &headers(&["x-trace", header])]);
+        assert!(
+            error.contains(&format!("filter 'headers' can write `{header}` after 'policy'")),
+            "{header}: {error}"
+        );
+    }
+    assert_loads(&[&headers(&["authorization"]), &policies.binder()]);
+    assert_loads(&[&policies.binder(), &headers(&["x-trace"])]);
+}
+
+#[cfg(feature = "policy-engine")]
+#[test]
+fn a_second_policy_after_the_binder_may_not_assert_its_headers() {
+    let policies = Policies::new();
+    let asserting = |header: &str| {
+        policies.policy(&format!(
+            "global:\n  assertions:\n    request:\n      headers:\n        - {{ name: {header}, from: subject.id }}\n"
+        ))
+    };
+    let error = load_error(&[&policies.binder(), &asserting("x-api-key")]);
+    assert!(
+        error.contains("filter 'policy' can write `x-api-key` after 'policy'"),
+        "{error}"
+    );
+    assert_loads(&[&policies.binder(), &asserting("x-subject")]);
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Policy files for load checks, with the secret mounts their table reads.
+#[cfg(feature = "policy-engine")]
+struct Policies {
+    /// Holds the policies and the mounted secrets.
+    dir: tempfile::TempDir,
+}
+
+#[cfg(feature = "policy-engine")]
+impl Policies {
+    /// A directory with two mounted provider keys.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        for (path, key) in [("openai/token", "sk-openai"), ("google/api-key", "sk-google")] {
+            let file = dir.path().join("mounts").join(path);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("mount dir");
+            std::fs::write(file, key).expect("write the key");
+        }
+        Self { dir }
+    }
+
+    /// A `policy` filter that binds a routed credential on every request.
+    fn binder(&self) -> String {
+        let mounts = self.dir.path().join("mounts");
+        self.policy(&format!(
+            "secrets:
+  providers:
+    mounts: {{ kind: file, base_dir: {mounts} }}
+  values:
+    openai: {{ provider: mounts, ref: openai/token }}
+    google: {{ provider: mounts, ref: google/api-key }}
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - {{ ref: {{ kubernetes_secret: {{ name: openai, namespace: grid, key: token }} }}, secret: openai, clusters: [chosen], present: bearer }}
+          - {{ ref: {{ kubernetes_secret: {{ name: google, namespace: grid, key: api-key }} }}, secret: google, clusters: [chosen], present: {{ api_key: x-goog-api-key }} }}
+        strip: [x-extra-key]
+routes:
+  - http: {{ path_prefix: / }}
+    assertions: {{ request: {{ credential: {{ allow: [openai, google] }} }} }}
+",
+            mounts = mounts.display()
+        ))
+    }
+
+    /// A `policy` filter entry over a new file holding `body`.
+    fn policy(&self, body: &str) -> String {
+        let path = self.dir.path().join(format!("policy-{}.yaml", body_digest(body)));
+        std::fs::write(&path, body).expect("write the policy");
+        format!("{{ filter: policy, config_path: {} }}", path.display())
+    }
+}
+
+/// Build `test_publisher`, the given filters, then a load balancer, and run
+/// the load checks.
+#[cfg(feature = "policy-engine")]
+fn build_chain(filters: &[&str]) -> Result<(), String> {
+    let port = free_port();
+    let filters: String = filters.iter().map(|filter| format!("      - {filter}\n")).collect();
+    let yaml = format!(
+        "listeners:
+  - {{ name: default, address: \"127.0.0.1:{port}\", filter_chains: [main] }}
+filter_chains:
+  - name: main
+    filters:
+      - filter: test_publisher
+{filters}      - filter: load_balancer
+        clusters: [{{ name: chosen, endpoints: [\"127.0.0.1:{port}\"] }}]
+insecure_options:
+  allow_private_endpoints: true
+"
+    );
+    let config = Config::from_yaml(&yaml).map_err(|error| error.to_string())?;
+    let mut entries = config.filter_chains[0].filters.clone();
+    let pipeline =
+        praxis_filter::FilterPipeline::build(&mut entries, &registry()).map_err(|error| error.to_string())?;
+    let errors = pipeline.ordering_errors(&entries, false, &praxis_core::config::SkipPipelineChecks::default());
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Assert the chain loads.
+#[cfg(feature = "policy-engine")]
+fn assert_loads(filters: &[&str]) {
+    if let Err(error) = build_chain(filters) {
+        panic!("the chain must load: {error}");
+    }
+}
+
+/// The reason the chain does not load.
+#[cfg(feature = "policy-engine")]
+fn load_error(filters: &[&str]) -> String {
+    build_chain(filters).expect_err("the chain must not load")
+}
+
+/// A file name that differs for each policy body.
+#[cfg(feature = "policy-engine")]
+fn body_digest(body: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// A proxy with a `chosen` cluster of two endpoints beside an `other` cluster
 /// the router never picks.

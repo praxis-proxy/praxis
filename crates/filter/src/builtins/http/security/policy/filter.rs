@@ -831,6 +831,9 @@ pub struct PolicyFilter {
     http_request_policy: bool,
     /// The policy's routed provider credentials, when it declares any.
     credential: Option<CredentialContract>,
+    /// Whether the policy mints delegated tokens, whose upstream headers are
+    /// known only per request.
+    delegates: bool,
     /// Header names governed by request assertions.
     request_assertions: GovernedNames,
     /// Header names governed by response assertions.
@@ -1052,6 +1055,7 @@ impl PolicyFilter {
         // the whole config through this frame.
         let policy_config = share_config(parsed, &cfg.config_path)?;
         let credential = CredentialContract::from_config(&policy_config)?;
+        let delegates = super::construction::delegates(&policy_config);
 
         // Derive the evaluation shape from the loaded policy so the filter
         // needs no operator-set mode. `has_hooks_for` reports whether a hook
@@ -1186,6 +1190,7 @@ impl PolicyFilter {
             route_judges_identity: blocker.is_some(),
             http_request_policy,
             credential,
+            delegates,
             request_assertions,
             response_assertions,
             response_hook,
@@ -3496,6 +3501,19 @@ impl HttpFilter for PolicyFilter {
 
     fn binds_route_credential(&self) -> bool {
         self.credential.is_some()
+    }
+
+    fn route_credential_headers(&self) -> Vec<String> {
+        self.credential
+            .as_ref()
+            .map(|contract| contract.caller_headers().iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.delegates
+            || self.request_assertions.governs(name)
+            || self.credential.as_ref().is_some_and(|contract| contract.strips(name))
     }
 
     /// Every head mode's work is guarded by request state that `on_request`

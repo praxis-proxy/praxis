@@ -25,9 +25,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   also sets the logical upstream binding in pipelines that read it. Pipelines
   with a filter that binds a routed credential are checked at load: they need
   exactly one publisher ahead of it, and nothing after it may change the
-  cluster. `HttpFilter` adds `route_decision_publisher`,
-  `binds_route_credential` and `injects_upstream_credential`. No built-in
-  router publishes a decision yet.
+  cluster or write a header the binder sets or removes, such as a `headers`
+  filter setting `authorization` or a second `policy` asserting it.
+  `HttpFilter` adds `route_decision_publisher`, `binds_route_credential`,
+  `injects_upstream_credential`, `route_credential_headers` and
+  `may_write_request_header`. No built-in router publishes a decision yet.
 
 - The `policy` filter binds routed provider credentials. After a router
   publishes its decision, the filter removes the caller's credentials and sets

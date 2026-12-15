@@ -12,7 +12,8 @@
 //! - no filter after the binder hands the request to an `iterative_request_router`, whose steps choose their own
 //!   clusters;
 //! - no path runs the binder again, when its credential is already spent;
-//! - no other filter injects an upstream credential.
+//! - no other filter injects an upstream credential;
+//! - no filter after the binder writes a header the binder sets or removes.
 //!
 //! They prove order, not that the binder always runs. Conditions and
 //! `failure_mode: open` on it fall under the general security filter checks.
@@ -159,6 +160,30 @@ fn check_after_binder(filters: &[PipelineFilter], publisher: usize, binder: &Fou
              remove the branch that re-enters at or before it",
             binder.name
         ));
+    }
+    check_header_writers(&later, binder, errors);
+}
+
+/// Refuse a filter after the binder that writes a header the binder owns,
+/// where it would replace or join the bound credential.
+fn check_header_writers(later: &[&PipelineFilter], binder: &Found<'_>, errors: &mut Vec<String>) {
+    let AnyFilter::Http(bound) = &binder.node.filter else {
+        return;
+    };
+    let owned = bound.route_credential_headers();
+    for pf in later.iter().filter(|pf| !std::ptr::eq(**pf, binder.node)) {
+        let AnyFilter::Http(filter) = &pf.filter else {
+            continue;
+        };
+        if let Some(header) = owned.iter().find(|header| filter.may_write_request_header(header)) {
+            errors.push(format!(
+                "filter '{}' can write `{header}` after '{}' bound the upstream credential, which \
+                 would replace or join it; move it ahead of '{}', or leave that header to it",
+                pf.filter.name(),
+                binder.name,
+                binder.name
+            ));
+        }
     }
 }
 

@@ -286,6 +286,27 @@ pub trait HttpFilter: Send + Sync {
         false
     }
 
+    /// The request headers a credential binder sets or removes, lowercase.
+    ///
+    /// Pipeline validation refuses a later filter that writes one of them,
+    /// since it would replace or join the bound credential. Only a filter
+    /// that [`binds_route_credential`] returns any.
+    ///
+    /// [`binds_route_credential`]: HttpFilter::binds_route_credential
+    fn route_credential_headers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether `on_request` may set, add or remove the request header `name`,
+    /// given lowercase.
+    ///
+    /// Read by pipeline validation for filters after a credential binder. A
+    /// filter that rewrites request headers from its configuration should
+    /// override it.
+    fn may_write_request_header(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Claim the request's deferred access record from the logging phase.
     ///
     /// The access log normally emits from its own completion hooks, but

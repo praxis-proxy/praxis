@@ -350,10 +350,7 @@ fn has_external_base_url(issuer: &serde_json::Value) -> bool {
 ///
 /// [`FilterError`]: FilterError
 pub(super) fn refuse_forwarded_query_credentials(policy: &PolicyConfig) -> Result<(), FilterError> {
-    let delegates = policy.plugins.iter().any(|plugin| {
-        plugin.kind.starts_with(DELEGATOR_KIND_PREFIX) || plugin.hooks.iter().any(|hook| hook == HOOK_TOKEN_DELEGATE)
-    });
-    let replacement = if delegates {
+    let replacement = if delegates(policy) {
         "delegates; a delegated token"
     } else if CredentialContract::from_config(policy)?.is_some_and(|contract| contract.opted_in()) {
         "binds routed provider credentials; one"
@@ -370,6 +367,13 @@ pub(super) fn refuse_forwarded_query_credentials(policy: &PolicyConfig) -> Resul
         .into()),
         None => Ok(()),
     }
+}
+
+/// Whether the policy declares a plugin that mints delegated tokens.
+pub(super) fn delegates(policy: &PolicyConfig) -> bool {
+    policy.plugins.iter().any(|plugin| {
+        plugin.kind.starts_with(DELEGATOR_KIND_PREFIX) || plugin.hooks.iter().any(|hook| hook == HOOK_TOKEN_DELEGATE)
+    })
 }
 
 /// Refuse a plugin declaring `ratelimit.llm_input`.
