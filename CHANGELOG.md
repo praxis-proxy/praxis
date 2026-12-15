@@ -71,9 +71,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   deadline, for mid-stream chunks and the end-of-stream pass. A mid-stream
   timeout ends the step like an upstream read deadline, so the recovery pass
   still runs. An end-of-stream timeout ends the stream with `DeadlineExceeded`.
-  Completion after an earlier upstream failure, or for a suppressed body, keeps
-  the step's remaining budget; only recovery after the deadline has fired is
-  unbounded. Output and download charges held by a timed-out pass are discarded,
+  Completion after an earlier upstream or filter failure, or for a suppressed
+  body, keeps the step's remaining budget even once it is spent; only recovery
+  from the deadline itself is unbounded, and a recovery that runs out of budget
+  also ends the stream with `DeadlineExceeded`. Output and download charges held by a timed-out pass are discarded,
   and so are those of a pass whose pull is dropped mid-hook; the next pull then
   cancels the body instead of resuming.
 

@@ -306,9 +306,8 @@ impl FilteredStreamingBody {
 
     /// Run body hooks and report an explicit request to release buffered input.
     ///
-    /// A `bounded` pass ends at the step deadline. A recovery pass after an
-    /// abnormal end is not bounded, so terminal emitters can still format the
-    /// error once the deadline has fired.
+    /// A `bounded` pass ends at the step deadline. Recovery from the deadline
+    /// itself is not bounded, so terminal emitters can still format it.
     async fn run_step_body_filters(
         &mut self,
         body: &mut Option<Bytes>,
@@ -357,27 +356,35 @@ impl FilteredStreamingBody {
             marked.finish();
             pass
         };
-        let pass = pass.unwrap_or_else(|| {
+        let (result, read_timeout, stream_deadline) = pass.unwrap_or_else(|| {
             let expired = praxis_core::subrequest::SubRequestError::DeadlineExceeded;
             (Err(expired.into()), None, None)
         });
-        if pass.0.as_ref().is_err_and(|error| self.step_expired(&**error)) {
-            self.discard_withheld_output();
-        }
-        pass
+        (
+            result.map_err(|error| self.classify_hook_error(error)),
+            read_timeout,
+            stream_deadline,
+        )
     }
 
-    /// Whether the step deadline has fired.
-    fn step_deadline_passed(&self) -> bool {
-        Instant::now() >= self.continuation.step_deadline
-    }
-
-    /// Whether `error` reports a step deadline that has fired.
+    /// Decide once whether a failed pass hit the step deadline.
     ///
-    /// A hook's own nested timeout while the step has time left is an
+    /// Callers then match on the error type alone, so cleanup and dispatch
+    /// cannot disagree when the clock passes the deadline in between. A
+    /// hook's own nested timeout while the step has time left becomes an
     /// ordinary filter failure.
-    fn step_expired(&self, error: &(dyn std::error::Error + 'static)) -> bool {
-        is_step_deadline(error) && self.step_deadline_passed()
+    fn classify_hook_error(&mut self, error: FilterError) -> FilterError {
+        if !is_step_deadline(&*error) {
+            return error;
+        }
+        if Instant::now() < self.continuation.step_deadline {
+            return format!(
+                "filtered_subrequest: response body hook reported a deadline with step time left ({error})"
+            )
+            .into();
+        }
+        self.discard_withheld_output();
+        error
     }
 
     /// Refund the download charges of output the hooks held back and drop
@@ -429,22 +436,31 @@ impl FilteredStreamingBody {
             return Ok(None);
         }
         self.continuation.completed = true;
-        let mut body = self.buffer.take().and_then(|buffer| {
-            if clean_eof {
+        let buffer = self.buffer.take();
+        let mut body = if clean_eof {
+            buffer.and_then(|buffer| {
                 // The pipeline counts the frozen entity at EOF after observing its individual chunks.
                 self.continuation.response_body_bytes = 0;
                 (buffer.total_bytes() != 0).then(|| buffer.freeze())
-            } else {
-                // Only an explicit recovery may emit and charge a new completion body.
-                self.discard_withheld_output();
-                None
-            }
-        });
-        // Recovery runs unbounded only once the deadline has fired, so
-        // terminal emitters can still format it; earlier failures and
-        // suppression keep the step's remaining budget.
-        let bounded = clean_eof || !self.step_deadline_passed();
-        self.run_step_body_filters(&mut body, true, bounded).await?;
+            })
+        } else {
+            // Only an explicit recovery may emit and charge a new completion body.
+            self.discard_withheld_output();
+            None
+        };
+        // Only recovery from the step deadline itself runs unbounded, so
+        // terminal emitters can still format it. Earlier failures and
+        // suppression keep the step's remaining budget, even when it is spent.
+        // An upstream stream deadline can fire before the step's, so the
+        // clock must agree with the termination.
+        let deadline_recovery = !clean_eof
+            && Instant::now() >= self.continuation.step_deadline
+            && self
+                .continuation
+                .extensions
+                .get::<StreamTermination>()
+                .is_some_and(|termination| termination.cause() == StreamTerminationCause::DeadlineExceeded);
+        self.run_step_body_filters(&mut body, true, !deadline_recovery).await?;
         Ok(body)
     }
 
@@ -567,7 +583,7 @@ impl FilteredStreamingBody {
     /// A hook that outlived the step deadline ends the step like an upstream
     /// read deadline, so deadline completion runs instead of filter failure.
     async fn handle_chunk_error(&mut self, error: FilterError) -> Result<Option<Bytes>, FilterError> {
-        if self.step_expired(&*error) {
+        if is_step_deadline(&*error) {
             let deadline = praxis_core::subrequest::SubRequestError::DeadlineExceeded;
             return Box::pin(self.handle_upstream_error(deadline)).await;
         }
@@ -584,15 +600,18 @@ impl FilteredStreamingBody {
             .extensions
             .insert(StreamTermination::new(StreamTerminationCause::Filter));
         crate::cancel_download_pace(&mut self.continuation.extensions);
-        let completion = self
-            .complete_step(false)
-            .await
-            .map_err(|completion_error| -> FilterError {
+        let completion = match self.complete_step(false).await {
+            Err(completion_error) if is_step_deadline(&*completion_error) => {
+                self.record_expired_completion();
+                return Ok(None);
+            },
+            completion => completion.map_err(|completion_error| -> FilterError {
                 format!(
                     "filtered_subrequest: response filter failed ({error}); completion also failed ({completion_error})"
                 )
                 .into()
-            })?;
+            })?,
+        };
         self.finished = true;
         self.deferred_completion_output = self.paced_completion(completion)?;
         Ok(None)
@@ -606,14 +625,14 @@ impl FilteredStreamingBody {
         }
         self.finished = true;
         let completion = match self.complete_step(true).await {
-            Err(error) if self.step_expired(&*error) => return Box::pin(self.expire_completion()).await,
+            Err(error) if is_step_deadline(&*error) => return Box::pin(self.expire_completion()).await,
             completion => completion.inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))?,
         };
         self.deferred_completion_output = self.release_completion(completion)?;
         Ok(None)
     }
 
-    /// End a stream whose clean completion pass outlived the step deadline.
+    /// End a stream whose completion pass outlived the step deadline.
     ///
     /// That pass was the step's one completion, so no recovery pass follows:
     /// the unhandled termination reports the deadline to the caller.
@@ -621,10 +640,18 @@ impl FilteredStreamingBody {
         if let Some(upstream_body) = self.upstream.take() {
             (*upstream_body).cancel().await;
         }
+        self.record_expired_completion();
+        Ok(None)
+    }
+
+    /// Record the deadline as the stream's unhandled termination once the
+    /// upstream is gone.
+    fn record_expired_completion(&mut self) {
+        self.finished = true;
+        crate::cancel_download_pace(&mut self.continuation.extensions);
         self.continuation
             .extensions
             .insert(StreamTermination::new(StreamTerminationCause::DeadlineExceeded));
-        Ok(None)
     }
 
     /// Handle an upstream error.
@@ -647,10 +674,13 @@ impl FilteredStreamingBody {
         self.continuation
             .extensions
             .insert(StreamTermination::new(termination_cause(&e)));
-        let completion = self
-            .complete_step(false)
-            .await
-            .inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))?;
+        let completion = match self.complete_step(false).await {
+            Err(error) if is_step_deadline(&*error) => {
+                self.record_expired_completion();
+                return Ok(None);
+            },
+            completion => completion.inspect_err(|_| crate::cancel_download_pace(&mut self.continuation.extensions))?,
+        };
         self.finished = true;
         self.deferred_completion_output = self.paced_completion(completion)?;
         Ok(None)
@@ -2219,12 +2249,17 @@ pub(crate) mod tests {
         body.continuation.step_deadline = Instant::now() + Duration::from_millis(50);
         let failure = SubRequestError::Io("connection reset".to_owned());
         let recovery = Box::pin(body.handle_upstream_error(failure));
-        let error = tokio::time::timeout(WATCHDOG, recovery)
+        let ended = tokio::time::timeout(WATCHDOG, recovery)
             .await
             .expect("recovery ends at the step deadline")
-            .unwrap_err();
-        assert!(super::is_step_deadline(&*error), "{error}");
-        assert!(!body.filter_in_progress);
+            .unwrap();
+        assert!(ended.is_none());
+        assert_eq!(
+            termination_of(&body),
+            Some((crate::StreamTerminationCause::DeadlineExceeded, false)),
+            "an expired recovery reports the deadline, not the upstream failure"
+        );
+        assert!(body.finished && !body.filter_in_progress);
         assert!(!crate::bandwidth::download_grants_pending(
             &body.continuation.extensions
         ));
@@ -2332,6 +2367,102 @@ pub(crate) mod tests {
             cause,
             Some(crate::StreamTerminationCause::Filter),
             "a nested timeout is not the step deadline"
+        );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn a_hook_deadline_classified_with_time_left_stays_a_filter_failure() {
+        let mut body = paced_pipeline(vec![
+            Box::new(DeadlineCompletionFilter { emit: true }),
+            Box::new(DeadlineReturningFilter),
+            download_limiter(),
+        ]);
+        body.continuation.step_deadline = Instant::now() + Duration::from_secs(60);
+        let error = body
+            .filter_upstream_chunk(Bytes::from(vec![b'x'; 100]))
+            .await
+            .unwrap_err();
+        // The step expires between the hook pass and the error dispatch.
+        body.continuation.step_deadline = Instant::now();
+        assert!(body.handle_chunk_error(error).await.unwrap().is_none());
+        assert_eq!(
+            termination_of(&body).map(|(cause, _)| cause),
+            Some(crate::StreamTerminationCause::Filter),
+            "the pass already classified the error as a hook failure"
+        );
+        let output = body.deferred_completion_output.take().unwrap();
+        drop(body);
+        let chunks: Vec<&[u8]> = output.chunks.iter().map(|chunk| chunk.body.as_ref()).collect();
+        assert_eq!(
+            chunks,
+            [b"timeout completion".as_slice()],
+            "the failed pass's emission is dropped"
+        );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn an_upstream_stream_deadline_with_step_time_left_bounds_recovery() {
+        let (stall, eos_calls) = stalling(Stall::Recovery);
+        let mut body = paced_pipeline(vec![stall]);
+        body.continuation.step_deadline = Instant::now() + Duration::from_millis(50);
+        // `max_stream_duration` or a hook's tighter stream deadline, not the step's.
+        let recovery = Box::pin(body.handle_upstream_error(SubRequestError::DeadlineExceeded));
+        tokio::time::timeout(WATCHDOG, recovery)
+            .await
+            .expect("recovery keeps the step's remaining budget")
+            .unwrap();
+        assert!(body.finished && !body.filter_in_progress);
+        drop(body);
+        assert_eq!(eos_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn suppression_after_the_deadline_stays_bounded() {
+        let (stall, eos_calls) = stalling(Stall::Completion);
+        let mut body = paced_pipeline(vec![stall]);
+        body.continuation.step_deadline = Instant::now();
+        let error = tokio::time::timeout(WATCHDOG, crate::StreamingResponseBody::suppress(&mut body))
+            .await
+            .expect("suppression past the deadline does not wait on its hook")
+            .unwrap_err();
+        assert!(super::is_step_deadline(&*error), "{error}");
+        drop(body);
+        assert_eq!(eos_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the body moves into the callout wrapper, which the test drops explicitly"
+    )]
+    async fn an_expired_recovery_reports_a_typed_deadline_to_the_caller() {
+        let (addr, backend) = spawn_truncating_backend().await;
+        let (stall, _eos_calls) = stalling(Stall::Recovery);
+        let mut inner = paced_pipeline(vec![stall]);
+        inner.upstream = Some(Box::new(open_stream(addr).await));
+        inner.continuation.step_deadline = Instant::now() + Duration::from_millis(200);
+        let mut body = CalloutStreamingBody::new(inner, 10_000);
+        let ended = tokio::time::timeout(WATCHDOG, async {
+            loop {
+                match crate::StreamingResponseBody::next_chunk(&mut body).await {
+                    Ok(Some(_)) => {},
+                    ended => break ended,
+                }
+            }
+        })
+        .await
+        .expect("recovery ends at the step deadline");
+        let error = ended.expect_err("the truncated stream must fail");
+        drop(body);
+        backend.abort();
+        assert_eq!(
+            error.downcast_ref::<crate::StreamTerminationCause>(),
+            Some(&crate::StreamTerminationCause::DeadlineExceeded),
+            "{error}"
         );
     }
 
@@ -2602,6 +2733,26 @@ pub(crate) mod tests {
                 .unwrap();
             socket.flush().await.unwrap();
             tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        (addr, handle)
+    }
+
+    /// Sends one chunk, then closes before the chunked body ends.
+    #[cfg(feature = "bandwidth")]
+    async fn spawn_truncating_backend() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            drop(tokio::io::AsyncReadExt::read(&mut socket, &mut request).await);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
         });
         (addr, handle)
     }
