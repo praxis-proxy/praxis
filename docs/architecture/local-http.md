@@ -155,8 +155,10 @@ terminate only the affected stream and preserve unrelated streams.
 HEAD/bodyless delivery suppresses the response source without pulling it.
 Each response chunk passes through compatible body hooks, including empty
 chunks. Source EOF passes through once, including when a filter drops or
-emits a chunk. The writer skips empty payloads and waits for each write to
-complete before another source pull.
+emits a chunk. Body hook conditions use the final policy headers for every
+chunk and EOF. Framing and sanitation apply to the transmitted headers.
+The writer skips empty payloads and waits for each write to complete before
+another source pull.
 
 Streamed handlers may own request extensions through
 `StreamingResponseBody::swap_extensions`. Paired response-header and chunk

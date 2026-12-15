@@ -185,6 +185,49 @@ async fn claim_policies_and_response_chunks_have_ordered_pairing() {
 }
 
 #[tokio::test]
+async fn response_body_conditions_use_the_same_headers_for_chunks_and_eof() {
+    let state = State::default();
+    let mut owner = Fixture::owner(state.clone());
+    owner.response_bytes = 65_537;
+    owner
+        .response_headers
+        .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("65537"));
+    let mut policy = Fixture::policy("conditional", state.clone());
+    policy.behavior = Behavior::ExpandBody;
+    let registry = registry(vec![owner, policy]);
+    let mut entries = serde_yaml::from_str::<Vec<praxis_filter::FilterEntry>>(
+        "
+- filter: owner
+- filter: conditional
+  response_conditions:
+    - when:
+        headers_present: [content-length]
+",
+    )
+    .unwrap();
+    let pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).unwrap());
+    let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+
+    assert_eq!(result.outcome, LocalOutcome::Completed);
+    assert_eq!(
+        result.response_bytes, 16,
+        "the policy expands both chunks to eight bytes"
+    );
+    assert_eq!(
+        state
+            .events()
+            .iter()
+            .filter(|event| *event == "chunk:conditional")
+            .count(),
+        3,
+        "the policy runs for both chunks and EOF"
+    );
+    let inner = state.inner.lock().unwrap();
+    let (_, headers) = inner.head.as_ref().unwrap();
+    assert!(!headers.contains_key(http::header::CONTENT_LENGTH));
+}
+
+#[tokio::test]
 async fn streamed_source_and_paired_policies_exchange_extensions_through_completion() {
     for (kind, method, behavior, expected) in [
         (

@@ -91,35 +91,35 @@ impl Delivery<'_> {
         ctx: &mut HttpFilterContext<'_>,
         transport: &mut dyn LocalTransport,
         response: &mut LocalResponse,
-        head: &mut Response,
+        wire_head: &mut Response,
         completion: &mut LocalCompletion,
     ) -> Result<(), FilterError> {
         let mut state = DeliveryState {
             counter: LocalByteCounter::new(self.claim.route().response_limit),
             eof: false,
         };
-        let first = match self.first_chunk(ctx, response, head, &mut state, completion).await {
+        let mut pending = match self.first_chunk(ctx, response, wire_head, &mut state, completion).await {
             Ok(chunk) => chunk,
             Err(error) if !self.cancellation.is_cancelled() => {
                 self.record_failure(error.as_ref(), completion);
                 response.cancel().await;
-                return self.precommit_failure(ctx, transport, head, completion).await;
+                return self.precommit_failure(ctx, transport, wire_head, completion).await;
             },
             Err(error) => return Err(error),
         };
-        prepare_response_framing(head, &ctx.request.method);
+        // Keep the preflight headers for body policy checks after wire sanitation.
+        let policy_head = std::mem::replace(wire_head, response.head());
+        prepare_response_framing(wire_head, &ctx.request.method);
         if self.cancellation.is_cancelled() {
             return Err("local delivery cancelled".into());
         }
         completion.committed = true;
-        self.commit_head(transport, head).await?;
-        if let Some(chunk) = first {
+        self.commit_head(transport, wire_head).await?;
+        while let Some(chunk) = pending {
             self.write_chunk(transport, chunk, completion).await?;
-        }
-        if !suppress_body(head.status, &ctx.request.method) && !state.eof {
-            while let Some(chunk) = self.next_filtered(ctx, response, head, &mut state, completion).await? {
-                self.write_chunk(transport, chunk, completion).await?;
-            }
+            pending = self
+                .next_filtered(ctx, response, &policy_head, &mut state, completion)
+                .await?;
         }
         self.cancellable(transport.finish(completion.request_eof)).await
     }
