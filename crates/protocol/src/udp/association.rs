@@ -49,11 +49,30 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    /// Resolve within a deadline and process the bounded mailbox until expiry.
-    pub(super) async fn run(mut self, target: Arc<str>, mut queue: mpsc::Receiver<Packet>) {
+    /// Own the mailbox before spawning so cancellation before the first poll counts queued datagrams.
+    pub(super) fn run(self, target: Arc<str>, queue: mpsc::Receiver<Packet>) -> impl Future<Output = ()> {
+        let mut inbox = Inbox {
+            first: None,
+            queue,
+            reason: "shutdown",
+            settings: Arc::clone(&self.settings),
+        };
+        async move {
+            inbox.first = inbox.queue.recv().await;
+
+            if inbox.first.is_some() {
+                let reason = self.forward(&target, &mut inbox).await;
+                inbox.finish(reason).await;
+            }
+        }
+    }
+
+    /// Open the upstream socket only after the triggering datagram arrives and drive it to completion.
+    async fn forward(mut self, target: &str, inbox: &mut Inbox) -> &'static str {
         let idle = Duration::from_millis(self.settings.limits.idle_timeout_ms.get());
-        let Ok((socket, peer)) = bounded_connect(idle, connect(&target, &self.settings)).await else {
-            return;
+        let (socket, peer) = match bounded_connect(idle, connect(target, &self.settings)).await {
+            Ok(connected) => connected,
+            Err(reason) => return reason,
         };
 
         self.admission.connected(true);
@@ -67,7 +86,8 @@ impl Worker {
             worker: &self,
         };
 
-        summary.run(&socket, &mut queue, idle).await;
+        summary.run(&socket, inbox, idle).await;
+        summary.reason
     }
 
     /// Read one datagram into shared scratch and immediately send or drop it.
@@ -106,6 +126,53 @@ impl Worker {
 // Worker State
 // -----------------------------------------------------------------------------
 
+/// Count datagrams still awaiting a worker when setup fails or the worker is cancelled.
+struct Inbox {
+    /// First packet held while the upstream socket is being created.
+    first: Option<Packet>,
+    /// Bounded upstream queue.
+    queue: mpsc::Receiver<Packet>,
+    /// Why queued sends could not be processed.
+    reason: &'static str,
+    /// Listener drop counters.
+    settings: Arc<Settings>,
+}
+
+impl Inbox {
+    /// Close admission and count every remaining packet, including sends using previously reserved slots.
+    async fn finish(mut self, reason: &'static str) {
+        self.reason = reason;
+        self.queue.close();
+
+        while self.next().await.is_some() {
+            self.settings.discard(reason);
+        }
+    }
+
+    /// Send the triggering packet before receiving the rest of the mailbox.
+    async fn next(&mut self) -> Option<Packet> {
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+
+        self.queue.recv().await
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.queue.close();
+
+        if self.first.is_some() {
+            self.settings.discard(self.reason);
+        }
+
+        while self.queue.try_recv().is_ok() {
+            self.settings.discard(self.reason);
+        }
+    }
+}
+
 /// Lifetime counters and end reason for one established peer.
 struct Summary<'worker> {
     /// Upstream and downstream packet and byte counts.
@@ -132,7 +199,7 @@ impl Summary<'_> {
     }
 
     /// Refresh the idle deadline only when an entire packet was forwarded.
-    async fn run(&mut self, socket: &UdpSocket, queue: &mut mpsc::Receiver<Packet>, idle: Duration) {
+    async fn run(&mut self, socket: &UdpSocket, inbox: &mut Inbox, idle: Duration) {
         let mut activity = Instant::now();
 
         loop {
@@ -141,7 +208,7 @@ impl Summary<'_> {
                     self.reason = "idle";
                     break;
                 }
-                packet = queue.recv() => {
+                packet = inbox.next() => {
                     let Some(Packet(bytes, _budget)) = packet else { break };
                     (true, self.send(socket, &bytes))
                 }
@@ -528,9 +595,79 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the reservation must span receiver closure to exercise a late send"
+    )]
+    async fn udp_first_packet_gets_specific_setup_drop_reason() -> io::Result<()> {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let downstream = UdpSocket::bind("127.0.0.1:0").await?;
+        let flow = Flow {
+            interface: 0,
+            local: downstream.local_addr()?,
+            remote: downstream.local_addr()?,
+        };
+        let permits = Arc::new(Semaphore::new(1));
+        let (sender, queue) = mpsc::channel(2);
+        let reserved = sender.try_reserve().map_err(io::Error::other)?;
+
+        let task = tokio::spawn(worker(flow, downstream, &permits)?.run("127.0.0.1:0".into(), queue));
+        tokio::task::yield_now().await;
+        sender.try_send(queued_packet()?).map_err(io::Error::other)?;
+        timeout(Duration::from_secs(2), sender.closed()).await?;
+        reserved.send(queued_packet()?);
+        timeout(Duration::from_secs(2), task).await??;
+
+        assert_drop_count(&metrics.render(), "upstream_policy", 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_cancelled_before_first_poll_counts_queued_datagram() -> io::Result<()> {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let downstream = UdpSocket::bind("127.0.0.1:0").await?;
+        let flow = Flow {
+            interface: 0,
+            local: downstream.local_addr()?,
+            remote: downstream.local_addr()?,
+        };
+        let permits = Arc::new(Semaphore::new(1));
+        let (sender, queue) = mpsc::channel(1);
+        let work = worker(flow, downstream, &permits)?.run("127.0.0.1:0".into(), queue);
+        sender.try_send(queued_packet()?).map_err(io::Error::other)?;
+
+        drop(work);
+
+        assert!(sender.is_closed());
+        assert_eq!(permits.available_permits(), 1);
+        assert_drop_count(&metrics.render(), "shutdown", 1);
+
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    /// Check listener-local drop accounting independently of metric label order.
+    fn assert_drop_count(rendered: &str, reason: &str, count: usize) {
+        let count = format!(" {count}");
+
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("praxis_udp_dropped_datagrams_total{")
+                    && line.contains(reason)
+                    && line.ends_with(&count)),
+            "{rendered}"
+        );
+    }
 
     /// Observe both directions through the worker's connected upstream peer.
     async fn exchange(backend: &UdpSocket, client: &UdpSocket, local: SocketAddr) -> io::Result<SocketAddr> {
@@ -548,6 +685,15 @@ mod tests {
         }
 
         Ok(peer)
+    }
+
+    /// Build one queued datagram with its listener byte permit.
+    fn queued_packet() -> io::Result<Packet> {
+        let budget = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .map_err(io::Error::other)?;
+
+        Ok(Packet(vec![0], budget))
     }
 
     /// Build one worker without the listener dispatcher, retaining the caller's test permit.
