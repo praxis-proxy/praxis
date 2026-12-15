@@ -174,6 +174,39 @@ fn udp_generations_preserve_associations_and_reject_restart_only_changes() -> Re
 }
 
 #[test]
+fn udp_shutdown_releases_listener_during_traffic() -> Result<(), Box<dyn std::error::Error>> {
+    let addr = listener_addr()?;
+    let backend = Backend::bind("127.0.0.1:0")?;
+
+    let mut process = PraxisProcess::spawn_udp(&config(addr, &backend, "per_session", "", None)?, addr)?;
+
+    let client = socket("127.0.0.1:0")?;
+    client.send_to(b"initial", addr)?;
+
+    assert_eq!(
+        backend.next_packet()?.0,
+        b"initial",
+        "traffic must reach the backend before shutdown"
+    );
+
+    process.signal("TERM");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        client.send_to(b"traffic", addr)?;
+        if let Some(status) = process.wait_for_exit(Duration::from_millis(20)) {
+            assert!(status.success(), "shutdown failed: {}", process.logs());
+            break;
+        }
+        assert!(Instant::now() < deadline, "shutdown timed out: {}", process.logs());
+    }
+    std::net::UdpSocket::bind(addr)?;
+
+    Ok(())
+}
+
+#[test]
 fn udp_metrics_without_listener_labels_aggregate_two_relays() -> Result<(), Box<dyn std::error::Error>> {
     let first = listener_addr()?;
     let second = listener_addr()?;
@@ -273,6 +306,32 @@ fn udp_per_packet_http_only_reload_reuses_sole_association() -> Result<(), Box<d
         receive(&client)?,
         (b"reply".to_vec(), addr),
         "reused association must retain the client return path"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn udp_empty_relay_exits_cleanly_with_positive_drain_delay() -> Result<(), Box<dyn std::error::Error>> {
+    let addr = listener_addr()?;
+    let backend = Backend::bind("127.0.0.1:0")?;
+    let admin = format!("127.0.0.1:{}", free_port());
+    let yaml = config(addr, &backend, "per_session", ", idle_timeout_ms: 100", None)?
+        .replace("shutdown_drain_delay_secs: 0", "shutdown_drain_delay_secs: 1");
+    let mut process = PraxisProcess::spawn(&format!("{yaml}\nadmin: {{metrics_address: '{admin}'}}"), &admin);
+    wait_ready(addr)?;
+    wait_metrics(&admin, |scrape| {
+        scrape
+            .lines()
+            .any(|line| line.starts_with("praxis_udp_active_associations") && line.ends_with(" 0"))
+    });
+
+    process.signal("TERM");
+    let (exit, killed) = process.wait_or_kill(Duration::from_secs(10));
+    assert!(
+        !killed && exit.success(),
+        "idle relay shutdown failed ({exit}): {}",
+        process.logs()
     );
 
     Ok(())
