@@ -21,6 +21,129 @@ const WAIT: Duration = Duration::from_secs(2);
 // Tests
 // -----------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn udp_ipv4_size_failure_preserves_mixed_family_association() -> io::Result<()> {
+    if !socket::tests::ipv6_loopback_available()? {
+        return Ok(());
+    }
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+
+    for (client_bind, upstream_bind) in [("[::1]:0", "127.0.0.1:0"), ("127.0.0.1:0", "[::1]:0")] {
+        check_mixed_family_size(client_bind, upstream_bind).await?;
+    }
+
+    let rendered = metrics.render();
+
+    for reason in ["oversize_upstream", "oversize_downstream"] {
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("praxis_udp_dropped_datagrams_total{")
+                    && line.contains(reason)
+                    && line.ends_with(" 1")),
+            "{rendered}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_connected_return_path_isolates_clients() -> io::Result<()> {
+    let backend = UdpSocket::bind("127.0.0.1:0").await?;
+    let (local, stop, worker) = start("127.0.0.1:0", backend.local_addr()?, UdpConfig::default())?;
+    let first = UdpSocket::bind("127.0.0.1:0").await?;
+    let second = UdpSocket::bind("127.0.0.1:0").await?;
+
+    first.send_to(&[], local).await?;
+    let (empty, first_peer) = receive(&backend).await?;
+
+    assert!(empty.is_empty());
+
+    second.send_to(b"second", local).await?;
+    let (other, second_peer) = receive(&backend).await?;
+
+    assert_ne!(first_peer, second_peer);
+    assert_eq!(other, b"second");
+
+    backend.send_to(b"reply", second_peer).await?;
+    backend.send_to(&[], first_peer).await?;
+
+    assert_eq!(receive(&second).await?, (b"reply".to_vec(), local));
+    assert_eq!(receive(&first).await?, (vec![], local));
+
+    stop.send_replace(true);
+
+    timeout(WAIT, worker).await??;
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn udp_wildcard_replies_from_original_destination() -> io::Result<()> {
+    let backend = UdpSocket::bind("127.0.0.1:0").await?;
+    let (local, stop, worker) = start("0.0.0.0:0", backend.local_addr()?, UdpConfig::default())?;
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    let mut peers = Vec::new();
+
+    for ip in [[127, 0, 0, 1], [127, 0, 0, 2]] {
+        let destination = SocketAddr::from((ip, local.port()));
+
+        client.send_to(&ip, destination).await?;
+        let (payload, peer) = receive(&backend).await?;
+
+        assert_eq!(payload, ip);
+
+        peers.push(peer);
+
+        backend.send_to(&payload, peer).await?;
+
+        assert_eq!(receive(&client).await?, (payload, destination));
+    }
+
+    assert_eq!(peers.len(), 2);
+    assert_ne!(peers.first(), peers.last());
+
+    stop.send_replace(true);
+
+    timeout(WAIT, worker).await??;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_discards_over_limit_in_both_directions() -> io::Result<()> {
+    let backend = UdpSocket::bind("127.0.0.1:0").await?;
+    let limits = UdpConfig {
+        max_datagram_bytes: NonZeroUsize::MIN,
+        ..UdpConfig::default()
+    };
+    let (local, stop, worker) = start("127.0.0.1:0", backend.local_addr()?, limits)?;
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+
+    client.send_to(b"xx", local).await?;
+    client.send_to(b"a", local).await?;
+    let (payload, peer) = receive(&backend).await?;
+
+    assert_eq!(payload, b"a");
+
+    backend.send_to(b"xx", peer).await?;
+    backend.send_to(b"b", peer).await?;
+
+    assert_eq!(receive(&client).await?, (b"b".to_vec(), local));
+
+    stop.send_replace(true);
+
+    timeout(WAIT, worker).await??;
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn udp_idle_expiry_reclaims_both_slots() -> io::Result<()> {
     let backend = UdpSocket::bind("127.0.0.1:0").await?;
@@ -58,9 +181,70 @@ async fn udp_idle_expiry_reclaims_both_slots() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn udp_ipv6_wildcard_preserves_destination() -> io::Result<()> {
+    if !socket::tests::ipv6_loopback_available()? {
+        return Ok(());
+    }
+
+    let backend = UdpSocket::bind("[::1]:0").await?;
+    let (local, stop, worker) = start("[::]:0", backend.local_addr()?, UdpConfig::default())?;
+    let client = UdpSocket::bind("[::1]:0").await?;
+    let dest = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), local.port());
+
+    client.send_to(b"query", dest).await?;
+    let (_, peer) = receive(&backend).await?;
+
+    backend.send_to(b"answer", peer).await?;
+
+    assert_eq!(receive(&client).await?, (b"answer".to_vec(), dest));
+
+    stop.send_replace(true);
+
+    timeout(WAIT, worker).await??;
+
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Send an oversized message toward IPv4 between two valid messages on the same flow.
+#[cfg(target_os = "linux")]
+async fn check_mixed_family_size(client_bind: &str, upstream_bind: &str) -> io::Result<()> {
+    let backend = UdpSocket::bind(upstream_bind).await?;
+    let client = UdpSocket::bind(client_bind).await?;
+    let (local, stop, worker) = start(client_bind, backend.local_addr()?, UdpConfig::default())?;
+
+    client.send_to(b"first", local).await?;
+    let (first, peer) = receive(&backend).await?;
+
+    assert_eq!(first, b"first");
+
+    let oversized = vec![42; 65_508];
+
+    if local.is_ipv6() {
+        client.send_to(&oversized, local).await?;
+    } else {
+        backend.send_to(&oversized, peer).await?;
+    }
+
+    client.send_to(b"next", local).await?;
+
+    assert_eq!(receive(&backend).await?, (b"next".to_vec(), peer));
+
+    backend.send_to(b"late", peer).await?;
+
+    assert_eq!(receive(&client).await?, (b"late".to_vec(), local));
+
+    stop.send_replace(true);
+
+    timeout(WAIT, worker).await??;
+
+    Ok(())
+}
 
 /// Receive a datagram and fail promptly if the socket never receives it.
 async fn receive(socket: &UdpSocket) -> io::Result<(Vec<u8>, SocketAddr)> {
