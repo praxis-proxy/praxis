@@ -101,6 +101,8 @@ An MCP method that names no tool, prompt or resource, such as `initialize`, `too
 
 The caller's credentials are `authorization`, `x-api-key`, every header a mapping presents on, and the header or cookie each credential this policy read arrived in. List any other in `strip:`, such as one an earlier filter checked. A policy that reads a credential from the query string cannot opt in, because the URL is forwarded unchanged.
 
+An `endpoint_selector` in the same chain picks an address without changing the cluster, so the checks above pass and the key goes to that address. Praxis does not check that the address belongs to the decided cluster. Use one beside a routed credential only when every address its source can name is an endpoint of that cluster, and set its `tls:` when the key must not travel in plaintext.
+
 In an `iterative_request_router` step, `policy` runs again each time the step does. Steps after the first start without the caller's headers, so authenticate the caller in a `policy` ahead of the router and keep each step's policy to the provider credential.
 
 The configured policy receives the full parsed inference request. Treat policy documents and custom plugins as trusted: a rule or an explicit outbound call can disclose fields it reads. Review policy authorship and outbound endpoints before enabling structured request input.

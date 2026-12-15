@@ -622,6 +622,13 @@ pub(super) enum ResponseCustomState {
 /// checked. A policy that reads a credential from the query string cannot opt
 /// in, because the URL is forwarded unchanged.
 ///
+/// An `endpoint_selector` in the same chain picks an address without changing
+/// the cluster, so the checks above pass and the key goes to that address.
+/// Praxis does not check that the address belongs to the decided cluster. Use
+/// one beside a routed credential only when every address its source can name
+/// is an endpoint of that cluster, and set its `tls:` when the key must not
+/// travel in plaintext.
+///
 /// In an `iterative_request_router` step, `policy` runs again each time the
 /// step does. Steps after the first start without the caller's headers, so
 /// authenticate the caller in a `policy` ahead of the router and keep each
