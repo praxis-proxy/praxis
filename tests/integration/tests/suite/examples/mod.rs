@@ -19,6 +19,7 @@ mod all_examples_validate;
 mod api_key_filter;
 mod authority_from_endpoint;
 mod authority_override;
+mod background_jobs;
 #[cfg(feature = "bandwidth")]
 mod bandwidth_limiting;
 mod basic_reverse_proxy;
@@ -127,6 +128,8 @@ mod policy_jwt_fips;
 mod policy_llm;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_input;
+#[cfg(feature = "policy-builtins")]
+mod policy_llm_rate_limit;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]

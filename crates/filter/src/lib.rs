@@ -64,6 +64,7 @@ mod factory;
 mod filter;
 mod filtered_subrequest;
 mod grpc_response;
+pub mod jobs;
 pub mod json_ops;
 pub mod json_size;
 pub(crate) mod load_balancing;
@@ -293,6 +294,7 @@ pub(crate) mod test_utils {
             metrics_route: None,
             peer_identity: None,
             subrequest_client: None,
+            job_handle: None,
             subrequest_response_mode: crate::SubRequestResponseMode::Buffered,
             request: req,
             request_body_bytes: 0,

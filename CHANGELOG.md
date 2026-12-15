@@ -24,7 +24,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   distribution bundle fallback YAML. An explicit config file or local
   `praxis.yaml` takes precedence. A broken local symlink now reports a
   configuration error instead of loading the fallback (#1086).
-
+- Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
+  `cmf.llm_input` allows an inference request and before the upstream call,
+  keyed on the resolved model and identity. Denial is HTTP 429 with
+  `Retry-After`; a request the content policy denies is not counted by this
+  stage (`ratelimit.post_identity` may still count it earlier).
+- Background job runtime: filters can submit fire-and-forget async work
+  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
+  bounded channel and fixed worker pool with per-job timeouts, runs on a
+  dedicated thread, and discards queued jobs at shutdown. Running async jobs
+  get until the cleanup deadline. Submission is opt-in per listener via
+  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
+  and job outcome reporting are tracked in #1816 and #1815 (#807).
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it
@@ -33,6 +44,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
 
 ### Changed
+
+- A response body hook that is waiting (`on_response_body`, including the
+  end-of-stream call before trailers or for a response that ended at its
+  head, and the body filters of a terminal response) is cancelled as soon
+  as the client resets the HTTP/2 stream or closes the connection. Before,
+  it ran until it returned. Its pending download allowance is refunded and
+  the request is recorded as ended by the client, and the upstream is not
+  retried. On HTTP/1.x, Pingora notices a close only once the request body
+  has been read in full, and the hyper backend only when a write fails. A
+  client that only closes its write side still gets a terminal response.
+  (#1780)
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
@@ -52,6 +74,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   can move to them then.
 
 ### Fixed
+
+- A `policy` with entity routes (tool, prompt, resource) and no inference
+  routes no longer rejects a request with a zero-byte body, of any method, as
+  `config.missing_protocol_metadata` (#1752). Such a request skips entity
+  routing and runs HTTP admission: identity, then the `global` HTTP rules,
+  delegation and request assertions when the policy declares any. A request
+  with a body and no classification is still rejected, so a `GET` or
+  `DELETE` to the same endpoint no longer needs
+  `require_protocol_metadata: false`.
 
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.

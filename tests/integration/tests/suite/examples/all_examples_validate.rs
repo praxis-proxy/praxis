@@ -22,6 +22,10 @@ fn every_example_resolves_its_pipelines() {
     let mut validated = 0;
     let mut failures = Vec::new();
     for path in yaml_files(&root) {
+        #[cfg(not(feature = "jobs-config"))]
+        if path.file_name().is_some_and(|name| name == "background-jobs.yaml") {
+            continue;
+        }
         #[cfg(not(feature = "policy-builtins"))]
         if let Some(name) = path.file_name().and_then(|name| name.to_str())
             && name.starts_with("policy-")
@@ -694,6 +698,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
         }],
         "security/policy-rate-limit.yaml" => &[ExternalFile {
             path: "/etc/praxis/rate-limit-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-llm-rate-limit.yaml" => &[ExternalFile {
+            path: "/etc/praxis/llm-rate-limit-policy.yaml",
             loader: FileLoader::Policy,
         }],
         "security/policy-query-credential.yaml" => &[ExternalFile {
