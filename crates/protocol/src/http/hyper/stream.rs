@@ -100,8 +100,10 @@ pub(super) enum Start {
         ends: bool,
     },
 
-    /// The body ended before any chunk.
-    Ended,
+    /// The body ended before any chunk; the trailer and end-of-stream
+    /// filters already ran, before the head was committed, and these are
+    /// the frames that finish the client's body.
+    Ended(FinalFrames),
 
     /// Nothing read yet.
     Fresh,
@@ -120,27 +122,24 @@ impl Relaying {
 
     /// The upstream body ended: finish body and trailer filtering, then end
     /// the client's body with both output channels intact.
-    ///
-    /// The shared trailer path dispatches synthetic EOF before trailer
-    /// filters (including gRPC-Web), retaining its output and marking the
-    /// body complete. The check below runs EOF only when that path did not,
-    /// so final bytes are neither discarded nor produced twice.
     async fn deliver_end(&mut self) -> Ended {
         let relay = self.relay.clone();
+        let frames = Box::pin(final_frames(&mut self.flight, &mut self.session));
+        match unless_gone(&relay, frames).await {
+            Some(Ok(frames)) => self.send_final(frames).await,
+            Some(Err(reason)) => Ended::Filter(reason),
+            None => self.client_gone(),
+        }
+    }
+
+    /// Write the final body bytes, then end the client's body with the
+    /// trailers or their replacement.
+    async fn send_final(&mut self, frames: FinalFrames) -> Ended {
         let FinalFrames {
-            mut body,
+            body,
             replacement,
             trailers,
-        } = match unless_gone(&relay, Box::pin(self.take_trailers())).await {
-            Some(Ok(value)) => value,
-            Some(Err(reason)) => return Ended::Filter(reason),
-            None => return self.client_gone(),
-        };
-        if !self.flight.ctx.response_delivery_complete
-            && let Err(ended) = self.filter(&mut body, true).await
-        {
-            return ended;
-        }
+        } = frames;
         if let Some(chunk) = body
             && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
         {
@@ -308,7 +307,7 @@ impl Relaying {
         match std::mem::replace(&mut self.start, Start::Fresh) {
             Start::Fresh => None,
             Start::Chunk { body, ends } => self.send_preread(body, ends).await,
-            Start::Ended => Some(Box::pin(self.deliver_end()).await),
+            Start::Ended(frames) => Some(Box::pin(self.send_final(frames)).await),
         }
     }
 
@@ -385,36 +384,60 @@ impl Relaying {
             UploadStep::Client(frame) => self.forward(frame).await,
         }
     }
+}
 
-    /// Retain final body bytes alongside forwarded trailers, or replace the
-    /// trailers when a filter deliberately converts them into body bytes.
-    async fn take_trailers(&mut self) -> Result<FinalFrames, String> {
-        let Some(mut trailers) = self.session.take_trailers() else {
-            return Ok(FinalFrames::default());
-        };
-        strip_reserved_internal_header_map(&mut trailers);
-        response_trailers::capture(&trailers, &mut self.flight.ctx);
-        if !self.flight.pipeline.needs_response_trailers() {
-            return Ok(FinalFrames {
-                trailers: Some(trailers),
-                ..FinalFrames::default()
-            });
-        }
-        let (body, replacement) =
-            response_trailer_filter::filter_trailers(&self.flight.pipeline, &mut trailers, &mut self.flight.ctx)
-                .await?;
-        strip_reserved_internal_header_map(&mut trailers);
-        Ok(FinalFrames {
-            body,
-            trailers: replacement.is_none().then_some(trailers),
-            replacement,
-        })
+/// Run the trailer filters and, unless they already did, the end-of-stream
+/// body filters of a body that ended; the frames that finish the client's
+/// body.
+///
+/// The shared trailer path dispatches synthetic EOF before trailer filters
+/// (including gRPC-Web), retaining its output and marking the body
+/// complete, so final bytes are neither discarded nor produced twice.
+///
+/// # Errors
+///
+/// Returns why a filter aborted the response.
+pub(super) async fn final_frames(flight: &mut Flight, session: &mut HyperSession) -> Result<FinalFrames, String> {
+    let mut frames = Box::pin(take_trailers(flight, session)).await?;
+    if !flight.ctx.response_delivery_complete {
+        Box::pin(run_response_body(
+            &flight.pipeline,
+            &mut frames.body,
+            true,
+            &mut flight.ctx,
+        ))
+        .await?;
     }
+    Ok(frames)
+}
+
+/// Retain final body bytes alongside forwarded trailers, or replace the
+/// trailers when a filter deliberately converts them into body bytes.
+async fn take_trailers(flight: &mut Flight, session: &mut HyperSession) -> Result<FinalFrames, String> {
+    let Some(mut trailers) = session.take_trailers() else {
+        return Ok(FinalFrames::default());
+    };
+    strip_reserved_internal_header_map(&mut trailers);
+    response_trailers::capture(&trailers, &mut flight.ctx);
+    if !flight.pipeline.needs_response_trailers() {
+        return Ok(FinalFrames {
+            trailers: Some(trailers),
+            ..FinalFrames::default()
+        });
+    }
+    let (body, replacement) =
+        response_trailer_filter::filter_trailers(&flight.pipeline, &mut trailers, &mut flight.ctx).await?;
+    strip_reserved_internal_header_map(&mut trailers);
+    Ok(FinalFrames {
+        body,
+        trailers: replacement.is_none().then_some(trailers),
+        replacement,
+    })
 }
 
 /// Outputs at EOF in delivery order: a paced body, then converted or forwarded trailers.
-#[derive(Default)]
-struct FinalFrames {
+#[derive(Debug, Default)]
+pub(super) struct FinalFrames {
     /// Bytes emitted by the final response-body callback.
     body: Option<Bytes>,
     /// Bytes emitted in place of trailers.
@@ -822,28 +845,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_of_a_body_that_ended_runs_only_the_end() {
+    async fn relay_of_a_body_that_ended_sends_its_final_frames_once() {
         let (_upstream, connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
         let pipeline = scripted_pipeline(Script {
             response_body: Some((
                 BodyMode::Stream,
                 Arc::new(|body, end_of_stream| {
                     if end_of_stream {
-                        *body = Some(Bytes::from_static(b"eos"));
+                        *body = Some(Bytes::from_static(b"again"));
                     }
                     Ok(FilterAction::Continue)
                 }),
             )),
             ..Script::default()
         });
-        let (relaying, body) = relaying(connector, pipeline, session, Start::Ended, true).await;
+        let frames = FinalFrames {
+            body: Some(Bytes::from_static(b"eos")),
+            ..FinalFrames::default()
+        };
+        let (relaying, body) = relaying(connector, pipeline, session, Start::Ended(frames), true).await;
 
         let body = run_and_collect(relaying, body).await;
 
         assert_eq!(
             body.unwrap(),
             "eos",
-            "the end-of-stream filters still run on a body that ended empty"
+            "the frames computed before the commit are sent, and the end-of-stream filters do not run again"
         );
     }
 

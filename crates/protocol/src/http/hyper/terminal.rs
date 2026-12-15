@@ -202,7 +202,7 @@ async fn pump(
         let step = match pulled {
             None => {
                 debug!("downstream disconnected while terminal stream source was pending");
-                flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+                client_left(&mut flight);
                 source.swap_extensions(&mut flight.ctx.extensions);
                 Step::Cancel
             },
@@ -278,7 +278,7 @@ async fn send_chunk(
         .is_ok();
     if !wrote {
         debug!("failed to write streaming terminal response body");
-        flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+        client_left(flight);
         return Step::Cancel;
     }
     source.swap_extensions(&mut flight.ctx.extensions);
@@ -306,10 +306,19 @@ async fn filter_unless_gone(
     ));
     let Some(filtered) = super::stream::unless_gone(relay, hooks).await else {
         praxis_filter::settle_download_write(&mut flight.ctx.extensions, false);
-        flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+        client_left(flight);
         return false;
     };
     filtered.is_ok()
+}
+
+/// Record that the client left: the abort is the client's, for health and
+/// for the error metrics.
+fn client_left(flight: &mut Flight) {
+    flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+    flight
+        .ctx
+        .stamp_error_type(crate::http::pingora::metrics::ERROR_TYPE_DOWNSTREAM);
 }
 
 /// Run the end-of-stream body filters and end the relayed body.
@@ -325,7 +334,7 @@ async fn finish(flight: &mut Flight, relay: &Relay, head: &praxis_filter::Respon
     };
     if !wrote || relay.end().await.is_err() {
         debug!("failed to finish streaming terminal response");
-        flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+        client_left(flight);
         return Step::Cancel;
     }
     Step::Done
@@ -682,8 +691,8 @@ mod tests {
             matches!(
                 flight.error,
                 Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream)
-            ),
-            "failed EOF send must retain downstream origin"
+            ) && flight.ctx.error_type == Some(crate::http::pingora::metrics::ERROR_TYPE_DOWNSTREAM),
+            "failed EOF send must retain downstream origin and count as a downstream error"
         );
         source.cancel().await;
         flight.complete().await;
