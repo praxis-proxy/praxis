@@ -13,7 +13,6 @@ use super::config::{JsonAlias, RouterConfig, RouterRouteConfig};
 use super::{
     ResolvedRoute, RouterFilter,
     matching::{route_matches_request, update_best_match},
-    same_length_suffix,
 };
 use crate::{FilterAction, filter::HttpFilter as _};
 
@@ -2676,7 +2675,7 @@ fn exhaustive_winner<'a>(
 
 #[test]
 fn cutoff_matches_exhaustive_winner() {
-    let mut routes = vec![
+    let mut routes = [
         prefix_route("/api/", "first"),
         prefix_route("/api", "second"),
         Route {
@@ -2760,16 +2759,35 @@ async fn cutoff_still_rejects_ambiguity_on_shorter_route() {
     assert!(ctx.cluster.is_none());
 }
 
+/// Count header predicates so lookup work can be checked without a clock.
+#[derive(Default)]
+struct CountHeaderChecks(std::cell::Cell<usize>);
+
+impl super::matching::RouteHeaderSource for CountHeaderChecks {
+    fn has_value(&self, _name: &str, expected: &str) -> bool {
+        self.0.set(self.0.get().saturating_add(1));
+        expected == "gold"
+    }
+}
+
 #[test]
-fn lookup_window_excludes_every_shorter_route() {
-    let mut routes = vec![
-        prefix_route("/long", "first"),
-        exact_route("/long", "exact"),
-        prefix_route("/long/", "tie"),
-    ];
-    routes.extend((0..4096).map(|_| prefix_route("/", "fallback")));
-    let router = make_router(routes);
-    let peers = same_length_suffix(&router.routes[1..], 5);
-    assert_eq!(peers.len(), 2);
-    assert!(same_length_suffix(&router.routes[3..], 5).is_empty());
+fn lookup_checks_tied_peer_without_visiting_shorter_candidates() {
+    for shorter_count in [1, 4096, 16384] {
+        let mut routes = vec![
+            prefix_route("/long", "first"),
+            Route {
+                path_match: PathMatch::Prefix {
+                    path_prefix: "/long/".to_owned(),
+                },
+                ..header_route(&[("x-tier", "gold")], "tie")
+            },
+        ];
+        routes.extend((0..shorter_count).map(|_| header_route(&[("x-tier", "silver")], "fallback")));
+        let router = make_router(routes);
+        let headers = CountHeaderChecks::default();
+
+        let winner = router.match_route("/long/child", None, &headers).unwrap();
+        assert_eq!(&*winner.route.cluster, "tie");
+        assert_eq!(headers.0.get(), 1, "{shorter_count} shorter routes");
+    }
 }
