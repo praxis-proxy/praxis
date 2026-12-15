@@ -20,7 +20,7 @@ use std::hint::black_box;
 use common::{bench_runtime, make_ctx, make_request};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use praxis_core::config::{PathMatch, Route};
-use praxis_filter::{HttpFilter as _, RouterFilter};
+use praxis_filter::{FilterAction, HttpFilter as _, RouterFilter};
 
 // -----------------------------------------------------------------------------
 // Benchmarks
@@ -130,15 +130,23 @@ fn bench_lookup_scaling(c: &mut Criterion) {
             scaling_prefix("/tied-prefix-two".to_owned()),
         ]);
         let router = RouterFilter::new(routes).expect("valid routes");
-        let late = format!("/svc-{last:05}/data");
-        for (case, path) in [
-            ("early", "/unique-longest-prefix/data"),
-            ("early_tied", "/tied-prefix-one/data"),
-            ("equal_length", "/svc-00000/data"),
-            ("late", late.as_str()),
-            ("miss", "/absent"),
+        let late = format!("/svc-{last:05}");
+        for (case, prefix, hit) in [
+            ("early", "/unique-longest-prefix", true),
+            ("early_tied", "/tied-prefix-one", true),
+            ("equal_length", "/svc-00000", true),
+            ("late", late.as_str(), true),
+            ("miss", "/absent", false),
         ] {
-            let req = make_request(path);
+            let req = make_request(&format!("{prefix}/data"));
+            let mut ctx = make_ctx(&req);
+            let action = rt.block_on(router.on_request(&mut ctx)).unwrap();
+            assert_eq!(ctx.cluster.as_deref(), hit.then_some(prefix));
+            if hit {
+                assert!(matches!(action, FilterAction::Continue));
+            } else {
+                assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 404));
+            }
             group.bench_function(BenchmarkId::new(case, count), |b| {
                 b.to_async(&rt).iter(|| async {
                     let mut ctx = make_ctx(black_box(&req));
@@ -154,10 +162,10 @@ fn bench_lookup_scaling(c: &mut Criterion) {
 /// A prefix route without a catch-all or header constraints.
 fn scaling_prefix(path_prefix: String) -> Route {
     Route {
+        cluster: path_prefix.as_str().into(),
         path_match: PathMatch::Prefix { path_prefix },
         host: None,
         headers: None,
-        cluster: "backend".into(),
         retry_policy: None,
         hedge_policy: None,
     }
