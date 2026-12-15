@@ -22,8 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a
-  dedicated thread, and drains on shutdown. Submission is opt-in per listener
-  via `job_queue` (#807).
+  dedicated thread, and discards queued jobs at shutdown. Running async jobs
+  get until the cleanup deadline. Submission is opt-in per listener via
+  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
+  and job outcome reporting are tracked in #1816 and #1815 (#807).
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it

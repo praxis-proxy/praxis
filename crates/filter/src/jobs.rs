@@ -115,7 +115,8 @@ impl fmt::Debug for JobSpec {
 pub trait JobSubmitter: Send + Sync {
     /// Submit a job for background execution.
     ///
-    /// Returns the assigned [`JobId`] on success.
+    /// Returns the assigned [`JobId`] on success. Submission is fire-and-forget.
+    /// The ID identifies admission and provides no completion status.
     ///
     /// # Errors
     ///

@@ -7,7 +7,8 @@
 //! pool driven by a [`tokio::task::JoinSet`]. Jobs submitted through
 //! the [`JobRuntimeSubmitter`] are executed with per-job timeouts and
 //! panic isolation. The runtime has process lifetime: it is created
-//! once at startup, survives config reloads, and drains on shutdown.
+//! once at startup and survives config reloads. Shutdown discards waiting jobs
+//! and gives running jobs until the cleanup deadline.
 //!
 //! # Panic isolation
 //!
@@ -18,7 +19,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -36,14 +37,14 @@ use tracing::{debug, error, info, warn};
 /// Process-lifetime background job runtime.
 ///
 /// Created once at startup from the `jobs:` config section and stored
-/// in [`ServerBackgroundTasks`]. The runtime outlives config
+/// in `ServerBackgroundTasks`. The runtime outlives config
 /// reloads: filters submit through a [`JobHandle`] that wraps the
 /// runtime's [`JobRuntimeSubmitter`].
-///
-/// [`ServerBackgroundTasks`]: crate::server::ServerBackgroundTasks
 pub(crate) struct JobRuntime {
-    /// Shutdown signal — cancelling this drains the worker pool.
+    /// Shutdown signal that closes admission and starts cleanup.
     shutdown: CancellationToken,
+    /// Deadline published before requesting graceful shutdown.
+    deadline: Arc<OnceLock<Instant>>,
     /// Dedicated thread running the worker loop's Tokio runtime.
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -72,6 +73,8 @@ impl JobRuntime {
         });
 
         let worker_shutdown = shutdown.clone();
+        let deadline = Arc::new(OnceLock::new());
+        let worker_deadline = Arc::clone(&deadline);
         #[cfg(test)]
         let observation = crate::server::background_observation::capture();
         let thread = std::thread::spawn(move || {
@@ -84,23 +87,26 @@ impl JobRuntime {
                     return;
                 },
             };
-            rt.block_on(run_workers(rx, worker_count, default_timeout, worker_shutdown));
+            rt.block_on(run_workers(
+                rx,
+                worker_count,
+                default_timeout,
+                worker_shutdown,
+                worker_deadline,
+            ));
         });
 
         let runtime = Self {
             shutdown,
+            deadline,
             thread: Some(thread),
         };
         let handle = JobHandle::new(submitter);
 
-        let default_bytes = praxis_core::config::JobsConfig::default().max_queued_bytes.get();
-        if config.max_queued_bytes.get() != default_bytes {
-            warn!(
-                max_queued_bytes = config.max_queued_bytes.get(),
-                "max_queued_bytes is configured but not yet enforced; \
-                 the setting will take effect in a future release"
-            );
-        }
+        warn!(
+            max_queued_bytes = config.max_queued_bytes.get(),
+            "the queued job byte budget is not enforced; only queue slots limit admission"
+        );
 
         info!(
             queue_size,
@@ -112,8 +118,9 @@ impl JobRuntime {
         (runtime, handle)
     }
 
-    /// Drain workers and shut down within the given deadline.
+    /// Close admission, discard queued jobs and give running jobs until the deadline.
     pub(crate) fn stop(&mut self, deadline: Instant) {
+        let _existing_deadline = self.deadline.set(deadline);
         self.shutdown.cancel();
         if let Some(thread) = self.thread.take() {
             super::server::join_background_thread(thread, deadline, "job runtime");
@@ -137,6 +144,7 @@ async fn run_workers(
     max_workers: usize,
     default_timeout: Duration,
     shutdown: CancellationToken,
+    deadline: Arc<OnceLock<Instant>>,
 ) {
     let mut tasks = JoinSet::new();
 
@@ -152,8 +160,7 @@ async fn run_workers(
                     None => { debug!("job channel closed, draining workers"); break; }
                     Some(spec) => {
                         let timeout = spec.timeout.unwrap_or(default_timeout);
-                        let label = spec.label.clone();
-                        tasks.spawn(execute_job(label, spec.task, timeout));
+                        tasks.spawn(execute_job(spec.label, spec.task, timeout));
                     }
                 }
             }
@@ -162,7 +169,26 @@ async fn run_workers(
             }
         }
     }
-    drain(&mut tasks).await;
+    finish_shutdown(rx, tasks, deadline.get().copied()).await;
+}
+
+/// Close submission and stop remaining work within the server's cleanup budget.
+async fn finish_shutdown(mut rx: mpsc::Receiver<JobSpec>, mut tasks: JoinSet<()>, deadline: Option<Instant>) {
+    rx.close();
+    debug!(queued = rx.len(), "discarding waiting background jobs");
+    drop(rx);
+    if let Some(deadline) = deadline
+        && tokio::time::timeout_at(deadline.into(), drain(&mut tasks))
+            .await
+            .is_err()
+    {
+        warn!(
+            running = tasks.len(),
+            "cancelling background jobs at the shutdown deadline"
+        );
+    }
+    // Dropping the JoinSet cancels any async jobs still running.
+    drop(tasks);
 }
 
 /// Drain remaining tasks after the main loop exits.
@@ -331,6 +357,43 @@ mod tests {
         let done = tokio::time::timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
         assert!(done);
         shutdown(&mut runtime);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "exercise both queued and running job cancellation")]
+    fn shutdown_cancels_running_and_waiting_jobs() {
+        let config = serde_yaml::from_str("queue_size: 1\nworkers: 1\ntimeout_secs: 30").unwrap();
+        let (mut runtime, submitter) = JobRuntime::start(&config);
+        let (started, running) = std::sync::mpsc::channel();
+        let (active, active_result) = std::sync::mpsc::channel::<()>();
+        let (waiting, waiting_result) = std::sync::mpsc::channel();
+        submitter
+            .submit(JobSpec {
+                label: "active".to_owned(),
+                timeout: None,
+                task: Box::pin(async move {
+                    started.send(())?;
+                    std::future::pending::<()>().await;
+                    active.send(())?;
+                    Ok(())
+                }),
+            })
+            .unwrap();
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        submitter
+            .submit(JobSpec {
+                label: "waiting".to_owned(),
+                timeout: None,
+                task: Box::pin(async move { Ok(waiting.send(())?) }),
+            })
+            .unwrap();
+        runtime.stop(Instant::now().checked_add(Duration::from_millis(100)).unwrap());
+        for result in [active_result, waiting_result] {
+            assert_eq!(
+                result.recv_timeout(Duration::from_secs(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
     }
 
     #[tokio::test]

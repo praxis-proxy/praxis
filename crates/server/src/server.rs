@@ -2261,6 +2261,115 @@ runtime:
         assert_background_tasks_stopped(&events.try_iter().collect::<Vec<_>>(), 1, 0);
     }
 
+    #[cfg(feature = "jobs-config")]
+    struct SubmitExampleJob(std::sync::mpsc::Sender<()>);
+
+    #[cfg(feature = "jobs-config")]
+    #[async_trait::async_trait]
+    impl praxis_filter::HttpFilter for SubmitExampleJob {
+        fn name(&self) -> &'static str {
+            "submit_example_job"
+        }
+
+        async fn on_request(
+            &self,
+            ctx: &mut praxis_filter::HttpFilterContext<'_>,
+        ) -> Result<praxis_filter::FilterAction, praxis_filter::FilterError> {
+            if let Some(handle) = ctx.job_handle {
+                let completed = self.0.clone();
+                handle
+                    .submit(praxis_filter::jobs::JobSpec {
+                        label: "example".to_owned(),
+                        timeout: None,
+                        task: Box::pin(async move { Ok(completed.send(())?) }),
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(praxis_filter::FilterAction::Continue)
+        }
+    }
+
+    #[cfg(feature = "jobs-config")]
+    fn send_job_example_request(address: std::net::SocketAddr) {
+        use std::io::{Read as _, Write as _};
+
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .expect("startup deadline");
+        let mut socket = loop {
+            match std::net::TcpStream::connect(address) {
+                Ok(socket) => break socket,
+                Err(error) => {
+                    assert!(Instant::now() < deadline, "listener did not start: {error}");
+                    std::thread::park_timeout(Duration::from_millis(10));
+                },
+            }
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write request");
+        let mut response = String::new();
+        socket.read_to_string(&mut response).expect("read response");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[cfg(feature = "jobs-config")]
+    #[test]
+    fn background_jobs_example_runs_a_submitted_job() {
+        praxis_tls::provider::install();
+        let sockets = [
+            std::net::TcpListener::bind("127.0.0.1:0").expect("opted-in socket"),
+            std::net::TcpListener::bind("127.0.0.1:0").expect("opted-out socket"),
+        ];
+        let [enabled, disabled] = sockets.each_ref().map(|socket| socket.local_addr().expect("address"));
+        let yaml = include_str!("../../../examples/configs/operations/background-jobs.yaml")
+            .replace("127.0.0.1:8080", &enabled.to_string())
+            .replace("127.0.0.1:8081", &disabled.to_string());
+        let mut config = Config::from_yaml(&yaml).expect("example parses");
+        let stub = Config::from_yaml(&minimal_yaml("static_response").replace(
+            "      - filter: static_response",
+            "      - filter: submit_example_job\n      - filter: static_response",
+        ))
+        .expect("test response chain parses");
+        config.filter_chains = stub.filter_chains;
+        let (completed, completion) = std::sync::mpsc::channel();
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register(
+                "submit_example_job",
+                praxis_filter::FilterFactory::Http(Arc::new(move |_| {
+                    Ok(Box::new(SubmitExampleJob(completed.clone())))
+                })),
+            )
+            .expect("register test filter");
+
+        let shutdown = CancellationToken::new();
+        let _guard = shutdown.clone().drop_guard();
+        let signal = shutdown.clone();
+        drop(sockets);
+        let server = std::thread::spawn(move || {
+            try_run_server_with_composition_and_shutdown(
+                config,
+                ServerComposition::with_registry(registry),
+                None,
+                None,
+                Some(Box::pin(async move { signal.cancelled().await })),
+            )
+            .expect("server run succeeds");
+        });
+        send_job_example_request(disabled);
+        assert!(completion.try_recv().is_err(), "opted-out listener submitted a job");
+        send_job_example_request(enabled);
+        completion
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker executed the submitted job");
+        shutdown.cancel();
+        server.join().expect("server stopped");
+    }
+
     #[cfg(feature = "config-reload")]
     #[test]
     fn sequential_server_runs_release_owned_tasks() {

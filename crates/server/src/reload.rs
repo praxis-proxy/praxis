@@ -2889,6 +2889,16 @@ filter_chains:
         assert_warning(&warnings, "TLS disabled; requires restart", &[("listener", "web")]);
     }
 
+    #[cfg(feature = "jobs-config")]
+    #[test]
+    fn changing_jobs_settings_warns_that_restart_is_required() {
+        let old = valid_config();
+        let mut new = valid_config();
+        new.jobs = Some(praxis_core::config::JobsConfig::default());
+        let warnings = capture_warnings(|| log_restart_required_changes(&old, &new));
+        assert_warning(&warnings, "jobs settings changed; requires restart", &[]);
+    }
+
     #[test]
     fn no_restart_required_no_warnings() {
         let old = valid_config();
