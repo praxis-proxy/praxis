@@ -60,6 +60,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   uses a `praxis-policy` release with praxis-proxy/policy#424, and clients
   can move to them then.
 
+- **Breaking:** Rust embedders that build `UpgradePolicy` with a struct
+  literal must set the new `managed_websocket` field, for example to
+  `ManagedWebSocketLimits::default()`. `ManagedWebSocketContext::new` is no
+  longer `const`, so call it at runtime. (#1812)
+
 ### Fixed
 
 - A managed WebSocket application still running at session expiry, gateway

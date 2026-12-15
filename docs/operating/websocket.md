@@ -125,8 +125,8 @@ upgrade_policy:
 | `session_timeout_secs` | `3600` | 1 to 3600 | Session lifetime, from admission |
 | `operation_timeout_secs` | `300` | 1 to 300 | One application operation, including delivery |
 
-The limits apply only to builds with the `managed-websocket` feature and do
-not affect WebSockets passed through to an upstream. A config
+Without the `managed-websocket` feature, the limits are accepted and have no
+effect. They never affect WebSockets passed through to an upstream. A config
 reload applies new limits to new sessions only.
 
 An application calls `ManagedWebSocketContext::operation_deadline` once when
@@ -134,6 +134,8 @@ an operation starts and uses that deadline for dispatch, streaming, and
 delivery. Session expiry caps it. `session_deadline` returns the expiry itself.
 When racing an operation against `closed`, check `closed` first: both can
 become ready at expiry.
+
+A handshake whose session expires before Praxis accepts it gets a `503`.
 
 At session expiry or gateway shutdown, Praxis sends the client a Close frame
 with code 1001, stops message I/O, and resolves

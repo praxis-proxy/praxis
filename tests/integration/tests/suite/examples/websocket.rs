@@ -251,11 +251,15 @@ mod managed {
                     }
                     Ok(())
                 };
-                tokio::select! {
+                // The deadline can equal session expiry, so the operation may
+                // time out before the close notification arrives.
+                let result = tokio::select! {
                     biased;
-                    () = context.closed() => { self.0.notify_one(); Ok(()) },
-                    result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap().inspect_err(|error| eprintln!("{error}")),
-                }
+                    () = context.closed() => Ok(()),
+                    result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap_or_else(|elapsed| Err(elapsed.into())),
+                };
+                self.0.notify_one();
+                result
             }
         }
 

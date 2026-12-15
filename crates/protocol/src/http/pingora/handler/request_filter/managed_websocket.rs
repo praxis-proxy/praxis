@@ -199,7 +199,8 @@ async fn run_claim(
     if FilterPipeline::required_body_processing_for_response(&ctx.extensions, &response).is_some() {
         return Box::pin(reject(session, ctx, Rejection::status(403))).await;
     }
-    if ctx.lifecycle.as_ref().is_some_and(|handle| is_stopping(handle.phase())) {
+    let stopping = ctx.lifecycle.as_ref().is_some_and(|handle| is_stopping(handle.phase()));
+    if stopping || has_expired(claim.context.session_deadline()) {
         return Box::pin(reject(session, ctx, Rejection::status(503))).await;
     }
     crate::http::pingora::handler::hop_by_hop::strip_reserved_internal_header_map(&mut response.headers);
@@ -216,6 +217,11 @@ async fn run_claim(
         ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
     }
     Ok(true)
+}
+
+/// Check whether a session deadline has passed on the runtime's clock.
+fn has_expired(deadline: std::time::Instant) -> bool {
+    tokio::time::Instant::now().into_std() >= deadline
 }
 
 /// Check whether the runtime has started shutting down.
@@ -275,7 +281,7 @@ async fn drive(
 fn finished_code(result: &Result<(), FilterError>, expires: std::time::Instant) -> CloseCode {
     match result {
         Ok(()) => CloseCode::Normal,
-        Err(_) if tokio::time::Instant::now().into_std() >= expires => CloseCode::Away,
+        Err(_) if has_expired(expires) => CloseCode::Away,
         Err(_) => CloseCode::Error,
     }
 }

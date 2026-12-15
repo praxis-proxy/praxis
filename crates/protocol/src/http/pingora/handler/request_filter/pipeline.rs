@@ -1429,6 +1429,10 @@ mod tests {
                 match context.target().path() {
                     "/pass" => ManagedWebSocketDecision::Pass,
                     "/reject" => ManagedWebSocketDecision::Reject(Rejection::status(403)),
+                    "/slow-claim" => {
+                        tokio::time::sleep_until(context.session_deadline().into()).await;
+                        ManagedWebSocketDecision::Claim(Box::new(Self))
+                    },
                     _ => ManagedWebSocketDecision::Claim(Box::new(Self)),
                 }
             }
@@ -1650,6 +1654,24 @@ mod tests {
             assert!(lifecycle.begin_drain());
             ctx.lifecycle = Some(lifecycle);
             assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+            assert_eq!(
+                session.response_written().unwrap().status,
+                http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn claim_that_outlasts_the_session_is_rejected() {
+            let (mut client, server) = tokio::io::duplex(2048);
+            client.write_all(b"GET /slow-claim HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            assert!(
+                Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                    .await
+                    .unwrap()
+            );
             assert_eq!(
                 session.response_written().unwrap().status,
                 http::StatusCode::SERVICE_UNAVAILABLE
