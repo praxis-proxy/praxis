@@ -173,7 +173,10 @@ filter_chains:
             let error = Config::from_yaml(&yaml)
                 .err()
                 .ok_or("accepted a non-unicast UDP endpoint")?;
-            assert!(error.to_string().contains("unicast"), "{endpoint}: {error}");
+            assert!(
+                error.to_string().contains("unicast"),
+                "expected a unicast error for {endpoint}"
+            );
         }
 
         for endpoint in ["[8.8.8.8]:53", "[fe80::1%1]:53"] {
@@ -226,10 +229,13 @@ filter_chains:
             ),
         ] {
             let Err(crate::errors::ProxyError::Config(reason)) = Config::from_yaml(&invalid) else {
-                return Err(format!("accepted invalid UDP selector: {invalid}").into());
+                return Err(format!("expected UDP selector rejection containing '{expected}'").into());
             };
 
-            assert!(reason.contains(expected), "{invalid}: {reason}");
+            assert!(
+                reason.contains(expected),
+                "expected UDP selector error containing '{expected}'"
+            );
         }
         Ok(())
     }
@@ -259,7 +265,7 @@ filter_chains:
                 return Err(format!("accepted UDP setting {extra}").into());
             };
 
-            assert!(reason.contains(expected), "{extra}: {reason}");
+            assert!(reason.contains(expected), "expected '{expected}' for {extra}");
         }
         Ok(())
     }
@@ -276,7 +282,10 @@ filter_chains:
         ] {
             let config = UDP_POOL.replace("endpoints: [", &format!("{option}, endpoints: ["));
             let error = Config::from_yaml(&config).err().ok_or("accepted a stream setting")?;
-            assert!(error.to_string().contains("do not apply to UDP"), "{option}: {error}");
+            assert!(
+                error.to_string().contains("do not apply to UDP"),
+                "expected a UDP option error for {option}"
+            );
         }
         let divergent = UDP_POOL.replace(
             "clusters: [{name: pool}]",
@@ -285,7 +294,7 @@ filter_chains:
         let error = Config::from_yaml(&divergent)
             .err()
             .ok_or("accepted divergent endpoints")?;
-        assert!(error.to_string().contains("must match the top-level"), "{error}");
+        assert!(error.to_string().contains("must match the top-level"));
         Ok(())
     }
 }

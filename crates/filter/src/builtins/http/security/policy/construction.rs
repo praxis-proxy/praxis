@@ -580,12 +580,12 @@ routes:
             .err()
             .map(|error| error.to_string());
         if cfg!(feature = "policy-experimental-ratelimit") {
-            assert_eq!(error, None, "the registered llm_input limiter must construct");
+            assert!(error.is_none(), "the registered llm_input limiter must construct");
         } else {
             let error = error.expect("an unavailable limiter must fail construction");
             assert!(
                 error.contains("ratelimit/limitador"),
-                "the error must name the missing plugin kind: {error}"
+                "the error must name the missing plugin kind"
             );
         }
     }
