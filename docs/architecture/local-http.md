@@ -151,9 +151,10 @@ In v1, handler request consumption precedes response streaming. Returning
 without observing request EOF makes HTTP/1 non-reusable. HTTP/2 must
 terminate only the affected stream and preserve unrelated streams.
 HEAD/bodyless delivery suppresses the response source without pulling it.
-Each normal response chunk passes through compatible body hooks; source
-EOF passes through once, including when a filter drops or emits a chunk.
-The writer must complete each write before another source pull.
+Each response chunk passes through compatible body hooks, including empty
+chunks. Source EOF passes through once, including when a filter drops or
+emits a chunk. The writer skips empty payloads and waits for each write to
+complete before another source pull.
 
 Streamed handlers may own request extensions through
 `StreamingResponseBody::swap_extensions`. Paired response-header and chunk

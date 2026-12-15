@@ -166,13 +166,16 @@ impl Delivery<'_> {
         self.cancellable(transport.write_head(head)).await
     }
 
-    /// Await a write before allowing another source pull.
+    /// Await nonempty writes before allowing another source pull.
     async fn write_chunk(
         &self,
         transport: &mut dyn LocalTransport,
         chunk: Bytes,
         completion: &mut LocalCompletion,
     ) -> Result<(), FilterError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
         let bytes = u64::try_from(chunk.len())?;
         self.cancellable(transport.write_body(chunk)).await?;
         completion.response_bytes = completion

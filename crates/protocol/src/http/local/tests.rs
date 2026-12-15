@@ -696,6 +696,85 @@ async fn source_failure_before_and_after_commit_has_no_second_head() {
     }
 }
 
+/// An empty payload passes through body hooks without producing a transport write.
+#[tokio::test]
+async fn empty_response_chunk_preserves_later_data_and_eof() {
+    let state = State::default();
+    let mut owner = Fixture::owner(state.clone());
+    owner.handler = HandlerKind::EmptyChunkFirst;
+    owner.behavior = Behavior::Extensions;
+    owner.source_extensions = true;
+    let pipeline = pipeline(vec![owner]);
+    let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+
+    assert_eq!(result.outcome, LocalOutcome::Completed);
+    assert_eq!(result.response_bytes, 4);
+    let events = state.events();
+    assert_eq!(events.iter().filter(|event| *event == "write").count(), 1);
+    assert!(events.contains(&"finish".into()));
+    assert_eq!(
+        state.inner.lock().unwrap().completion_extensions,
+        ["source", "head", "pull", "chunk", "pull", "chunk", "pull", "eof"]
+    );
+    assert_complete(&state, 1);
+}
+
+/// Faults before response preparation and during commitment complete once.
+#[tokio::test]
+async fn transport_failures_finish_once_without_replacing_committed_headers() {
+    for fault in [
+        TransportFailure::AcceptBody,
+        TransportFailure::WriteHead,
+        TransportFailure::Finish,
+    ] {
+        let state = State::default();
+        state.inner.lock().unwrap().transport_failure = Some(fault);
+        let pipeline = pipeline(vec![Fixture::owner(state.clone())]);
+        let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+
+        let request_failed = fault == TransportFailure::AcceptBody;
+        let status = if request_failed { 500 } else { 200 };
+        assert_eq!(result.status, status, "{fault:?}");
+        assert_eq!(result.outcome, LocalOutcome::Failed, "{fault:?}");
+        assert!(result.committed, "{fault:?}");
+        assert_eq!(result.request_eof, !request_failed, "{fault:?}");
+        assert_eq!(
+            result.response_bytes,
+            if fault == TransportFailure::Finish { 4 } else { 0 }
+        );
+        let expected_io: &[&str] = match fault {
+            TransportFailure::AcceptBody => &["accept", "headers", "finish", "finalize", "complete"],
+            TransportFailure::WriteHead => &["accept", "read", "read", "headers", "abort", "finalize", "complete"],
+            TransportFailure::Finish => &[
+                "accept", "read", "read", "headers", "write", "finish", "abort", "finalize", "complete",
+            ],
+        };
+        let events = state.events();
+        let io: Vec<_> = events
+            .iter()
+            .map(String::as_str)
+            .filter(|event| {
+                matches!(
+                    *event,
+                    "accept" | "read" | "headers" | "write" | "finish" | "abort" | "finalize" | "complete"
+                )
+            })
+            .collect();
+        assert_eq!(io, expected_io, "{fault:?}");
+        let inner = state.inner.lock().unwrap();
+        assert_eq!(inner.head.as_ref().unwrap().0, status, "{fault:?}");
+        assert_eq!(inner.reusable, request_failed.then_some(false), "{fault:?}");
+        assert_eq!(
+            inner.source_cancel_completions,
+            usize::from(!request_failed),
+            "{fault:?}"
+        );
+        assert_eq!(inner.finalizations, [LocalOutcome::Failed], "{fault:?}");
+        drop(inner);
+        assert_complete(&state, 1);
+    }
+}
+
 #[tokio::test]
 async fn precommit_failure_retains_only_applied_policy_headers() {
     for kind in [HandlerKind::SourceErrorBefore, HandlerKind::Consume] {
@@ -2456,6 +2535,7 @@ async fn handler_connection_nominations_cannot_remove_response_policy_headers() 
             ("keep-alive", "timeout=5"),
             ("x-frame-options", "SAMEORIGIN"),
             ("x-handler-only", "private"),
+            ("x-praxis-handler-private", "reserved"),
             ("x-end-to-end", "retained"),
         ] {
             owner.response_headers.insert(
@@ -2501,6 +2581,7 @@ async fn handler_connection_nominations_cannot_remove_response_policy_headers() 
         for name in ["connection", "keep-alive", "x-handler-only"] {
             assert!(!headers.contains_key(name), "hop-by-hop header leaked: {name}");
         }
+        assert!(!headers.contains_key("x-praxis-handler-private"), "{kind:?}");
         drop(inner);
         assert_complete(&state, 1);
     }

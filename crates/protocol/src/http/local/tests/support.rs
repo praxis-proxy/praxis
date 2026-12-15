@@ -27,6 +27,18 @@ pub(super) enum WriteMode {
     Disconnected,
     Blocked,
 }
+
+/// An operation that fails while the coordinator drives the fake transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TransportFailure {
+    /// Request-body acceptance fails before reading input.
+    AcceptBody,
+    /// Header output fails after starting commitment.
+    WriteHead,
+    /// Delivery fails while finishing the response.
+    Finish,
+}
+
 #[derive(Default)]
 pub(super) struct Observations {
     pub(super) events: Vec<String>,
@@ -44,6 +56,8 @@ pub(super) struct Observations {
     pub(super) head: Option<(u16, http::HeaderMap)>,
     pub(super) write_mode: WriteMode,
     pub(super) fail_read: bool,
+    /// Fault injected at the selected transport operation.
+    pub(super) transport_failure: Option<TransportFailure>,
     pub(super) cancel_on_write: Option<LocalCancellation>,
     pub(super) completion_extensions: Vec<&'static str>,
 }
@@ -93,6 +107,8 @@ pub(super) enum HandlerKind {
     Early,
     Error,
     FactoryError,
+    /// Stream an empty payload chunk before the generated data.
+    EmptyChunkFirst,
     SourceErrorBefore,
     SourceErrorAfter,
     SuppressWait,
@@ -460,10 +476,14 @@ impl StreamingResponseBody for Source {
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, FilterError> {
         self.state.event("source");
         self.record_extension("pull");
-        if self.kind == HandlerKind::SourceErrorBefore || (self.kind == HandlerKind::SourceErrorAfter && self.pulled) {
+        let already_pulled = std::mem::replace(&mut self.pulled, true);
+        if self.kind == HandlerKind::SourceErrorBefore || (self.kind == HandlerKind::SourceErrorAfter && already_pulled)
+        {
             return Err("source failed".into());
         }
-        self.pulled = true;
+        if self.kind == HandlerKind::EmptyChunkFirst && !already_pulled {
+            return Ok(Some(Bytes::new()));
+        }
         Ok(generated(&mut self.remaining))
     }
 
@@ -525,6 +545,9 @@ pub(super) struct Transport {
 impl LocalTransport for Transport {
     async fn accept_body(&mut self) -> Result<(), FilterError> {
         self.state.event("accept");
+        if self.state.inner.lock().unwrap().transport_failure == Some(TransportFailure::AcceptBody) {
+            return Err("request body acceptance failed".into());
+        }
         Ok(())
     }
 
@@ -542,7 +565,11 @@ impl LocalTransport for Transport {
 
     async fn write_head(&mut self, head: &Response) -> Result<(), FilterError> {
         self.state.event("headers");
-        self.state.inner.lock().unwrap().head = Some((head.status.as_u16(), head.headers.clone()));
+        let mut inner = self.state.inner.lock().unwrap();
+        inner.head = Some((head.status.as_u16(), head.headers.clone()));
+        if inner.transport_failure == Some(TransportFailure::WriteHead) {
+            return Err("response header write failed".into());
+        }
         Ok(())
     }
 
@@ -567,7 +594,11 @@ impl LocalTransport for Transport {
 
     async fn finish(&mut self, request_eof: bool) -> Result<(), FilterError> {
         self.state.event("finish");
-        self.state.inner.lock().unwrap().reusable = Some(request_eof);
+        let mut inner = self.state.inner.lock().unwrap();
+        if inner.transport_failure == Some(TransportFailure::Finish) {
+            return Err("response finish failed".into());
+        }
+        inner.reusable = Some(request_eof);
         Ok(())
     }
 

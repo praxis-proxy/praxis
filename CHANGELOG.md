@@ -25,8 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   removals across replacements using `local_http::record_response_header_effects`.
   Handler hop-by-hop headers are removed before policies run, so `Connection`
   nominations cannot remove policy-set headers. Local request admission returns
-  400 for malformed `Content-Length` and 413 for oversized lengths. See
-  `docs/architecture/local-http.md`.
+  400 for malformed `Content-Length` and 413 for oversized lengths. The local
+  response writer skips empty payload chunks. See `docs/architecture/local-http.md`.
 
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
