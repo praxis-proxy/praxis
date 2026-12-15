@@ -316,6 +316,18 @@ impl<C: Connector> SubResponseBody<C> {
         }
     }
 
+    /// End the stream because the caller's deadline fired.
+    ///
+    /// Records the same termination and CLIENT span error as a read that
+    /// reaches the stream deadline, unlike [`cancel`](Self::cancel). No-op
+    /// if the body is already done.
+    pub async fn expire(mut self) {
+        if !self.done {
+            super::client::record_subrequest_client_error(&self.client_span, "subrequest_body");
+            self.shutdown_and_done("deadline_exceeded").await;
+        }
+    }
+
     /// Record stream termination metrics.
     fn record_stream_metrics(&self, termination: &'static str) {
         let elapsed = self.stream_started_at.elapsed().as_secs_f64();

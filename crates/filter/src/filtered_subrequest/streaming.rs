@@ -337,25 +337,37 @@ impl FilteredStreamingBody {
     /// Run one hook pass, marked so a pull dropped mid-hook cancels the body.
     ///
     /// A pass that ends because the step expired, whether the timer fired or
-    /// a hook reported it, gives up the output it held back.
+    /// a hook reported it, gives up the output it held back. A bounded pass
+    /// that returns after the deadline has expired too: a hook that blocks its
+    /// thread cannot be preempted, and the timer accepts a result that is
+    /// ready when it is polled.
     async fn run_marked_body_hooks(
         &mut self,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         bounded: bool,
     ) -> StepBodyPass {
-        let deadline = std_instant_to_tokio(self.continuation.step_deadline);
+        let step_deadline = self.continuation.step_deadline;
         let pass = {
             let marked = HookPassMark::start(self);
             let pass = marked.body.run_step_body_hooks(body, end_of_stream);
             let pass = if bounded {
-                tokio::time::timeout_at(deadline, pass).await.ok()
+                tokio::time::timeout_at(std_instant_to_tokio(step_deadline), pass)
+                    .await
+                    .ok()
             } else {
                 Some(pass.await)
             };
             marked.finish();
             pass
         };
+        let late = bounded && Instant::now() >= step_deadline;
+        self.settle_hook_pass(pass.filter(|_| !late))
+    }
+
+    /// Turn a pass that did not finish in time into step expiry, and
+    /// classify its error once.
+    fn settle_hook_pass(&mut self, pass: Option<StepBodyPass>) -> StepBodyPass {
         let (result, read_timeout, stream_deadline) = pass.unwrap_or_else(|| {
             let expired = praxis_core::subrequest::SubRequestError::DeadlineExceeded;
             (Err(expired.into()), None, None)
@@ -638,7 +650,7 @@ impl FilteredStreamingBody {
     /// the unhandled termination reports the deadline to the caller.
     async fn expire_completion(&mut self) -> Result<Option<Bytes>, FilterError> {
         if let Some(upstream_body) = self.upstream.take() {
-            (*upstream_body).cancel().await;
+            end_upstream(upstream_body, true).await;
         }
         self.record_expired_completion();
         Ok(None)
@@ -669,7 +681,8 @@ impl FilteredStreamingBody {
             self.transport_overflow_limit = Some(*limit);
         }
         if let Some(upstream_body) = self.upstream.take() {
-            (*upstream_body).cancel().await;
+            let expired = matches!(e, praxis_core::subrequest::SubRequestError::DeadlineExceeded);
+            end_upstream(upstream_body, expired).await;
         }
         self.continuation
             .extensions
@@ -895,6 +908,15 @@ fn leftover_stream_deadline(ctx: &mut crate::filter::HttpFilterContext<'_>) -> O
 /// when Tokio's clock is paused in a test.
 fn std_instant_to_tokio(deadline: Instant) -> tokio::time::Instant {
     tokio::time::Instant::from_std(deadline)
+}
+
+/// Tear down the upstream, recording a step expiry as a deadline, not a cancel.
+fn end_upstream(upstream: Box<SubResponseBody>, expired: bool) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+    if expired {
+        Box::pin(upstream.expire())
+    } else {
+        Box::pin(upstream.cancel())
+    }
 }
 
 /// Apply an absolute stream deadline to the live response body.
@@ -2383,22 +2405,25 @@ pub(crate) mod tests {
             .filter_upstream_chunk(Bytes::from(vec![b'x'; 100]))
             .await
             .unwrap_err();
-        // The step expires between the hook pass and the error dispatch.
+        assert!(!super::is_step_deadline(&*error), "{error}");
+        // The step expires between the hook pass and the error dispatch, so
+        // the bounded recovery that follows has no budget left.
         body.continuation.step_deadline = Instant::now();
         assert!(body.handle_chunk_error(error).await.unwrap().is_none());
-        assert_eq!(
-            termination_of(&body).map(|(cause, _)| cause),
-            Some(crate::StreamTerminationCause::Filter),
-            "the pass already classified the error as a hook failure"
+        assert!(
+            body.deferred_completion_output.is_none(),
+            "neither the failed pass's emission nor a late recovery is delivered"
         );
-        let output = body.deferred_completion_output.take().unwrap();
+        assert!(
+            body.continuation
+                .extensions
+                .get::<crate::context::PendingStreamChunks>()
+                .is_none_or(|pending| pending.len_bytes() == 0)
+        );
+        assert!(!crate::bandwidth::download_grants_pending(
+            &body.continuation.extensions
+        ));
         drop(body);
-        let chunks: Vec<&[u8]> = output.chunks.iter().map(|chunk| chunk.body.as_ref()).collect();
-        assert_eq!(
-            chunks,
-            [b"timeout completion".as_slice()],
-            "the failed pass's emission is dropped"
-        );
     }
 
     #[cfg(feature = "bandwidth")]
@@ -2416,6 +2441,83 @@ pub(crate) mod tests {
         assert!(body.finished && !body.filter_in_progress);
         drop(body);
         assert_eq!(eos_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Emits a chunk after blocking its thread, as a synchronous dispatch does.
+    #[cfg(feature = "bandwidth")]
+    struct BlockingFilter;
+
+    #[cfg(feature = "bandwidth")]
+    #[async_trait]
+    impl crate::HttpFilter for BlockingFilter {
+        fn name(&self) -> &'static str {
+            "blocking_body_test"
+        }
+
+        async fn on_request(
+            &self,
+            _ctx: &mut crate::HttpFilterContext<'_>,
+        ) -> Result<crate::FilterAction, crate::FilterError> {
+            Ok(crate::FilterAction::Continue)
+        }
+
+        fn response_body_access(&self) -> crate::BodyAccess {
+            crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+        }
+
+        async fn on_response_body(
+            &self,
+            ctx: &mut crate::HttpFilterContext<'_>,
+            _body: &mut Option<Bytes>,
+            _end_of_stream: bool,
+        ) -> Result<crate::FilterAction, crate::FilterError> {
+            #[expect(clippy::disallowed_methods, reason = "models a hook that blocks its thread")]
+            std::thread::sleep(Duration::from_millis(60));
+            ctx.emit_stream_chunk(Bytes::from_static(b"late"))?;
+            Ok(crate::FilterAction::Continue)
+        }
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn a_hook_that_returns_after_the_deadline_is_expired() {
+        let mut body = paced_pipeline(vec![Box::new(BlockingFilter)]);
+        body.continuation.step_deadline = Instant::now() + Duration::from_millis(20);
+        let error = body
+            .filter_upstream_chunk(Bytes::from_static(b"chunk"))
+            .await
+            .unwrap_err();
+        assert!(super::is_step_deadline(&*error), "{error}");
+        assert!(
+            body.continuation
+                .extensions
+                .get::<crate::context::PendingStreamChunks>()
+                .is_none_or(|pending| pending.len_bytes() == 0),
+            "the late pass's emission is dropped"
+        );
+        drop(body);
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn a_step_expiry_records_the_upstream_as_deadline_exceeded() {
+        let (addr, backend) = spawn_stalling_backend().await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _local_recorder = metrics::set_default_local_recorder(&recorder);
+        let mut body = paced_pipeline(vec![]);
+        body.upstream = Some(Box::new(open_stream(addr).await));
+        body.continuation.step_deadline = Instant::now();
+        body.handle_upstream_error(SubRequestError::DeadlineExceeded)
+            .await
+            .unwrap();
+        drop(body);
+        backend.abort();
+        let metrics = recorder.handle().render();
+        assert!(
+            metrics.contains(r#"praxis_subrequest_streams_total{termination="deadline_exceeded"} 1"#),
+            "{metrics}"
+        );
+        assert!(!metrics.contains(r#"termination="cancel""#), "{metrics}");
     }
 
     #[cfg(feature = "bandwidth")]

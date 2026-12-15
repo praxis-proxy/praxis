@@ -700,6 +700,25 @@ async fn cancelled_pool_release_records_cancel_and_returns_admission() {
     assert!(!metrics.contains(r#"termination="eof""#), "{metrics}");
 }
 
+/// Expiring a live body records a deadline, not a cancel, and returns its permit.
+#[tokio::test(start_paused = true)]
+async fn expired_stream_records_deadline_and_returns_admission() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let (body, admission, lifecycle) =
+        delayed_release_body(vec![Bytes::from_static(b"last")], Duration::from_millis(25)).await;
+    assert_eq!(admission.available_permits(), 0);
+    body.expire().await;
+    assert_eq!(admission.available_permits(), 1);
+    assert_eq!(lifecycle.reused.load(Ordering::SeqCst), 0);
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.contains(r#"praxis_subrequest_streams_total{termination="deadline_exceeded"} 1"#),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"termination="cancel""#), "{metrics}");
+}
+
 /// The cleanup deadline preserves an error already observed before release.
 #[tokio::test(start_paused = true)]
 async fn stream_deadline_preserves_the_failure_that_started_cleanup() {
