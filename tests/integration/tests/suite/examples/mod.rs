@@ -89,6 +89,7 @@ mod overload_actions;
 mod overload_gauges;
 mod p2c;
 mod path_based_routing;
+mod path_normalization;
 mod path_rewriting;
 mod payload_examples;
 mod payload_processing;

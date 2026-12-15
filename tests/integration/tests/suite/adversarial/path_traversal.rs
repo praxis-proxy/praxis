@@ -123,7 +123,7 @@ fn path_with_null_byte_rejected_or_sanitized() {
 }
 
 #[test]
-fn double_slash_path_forwarded_intact() {
+fn double_slash_path_is_merged_before_forwarding() {
     let backend_port_guard = start_uri_echo_backend();
     let backend_port = backend_port_guard.port();
     let proxy_port = free_port();
@@ -132,10 +132,10 @@ fn double_slash_path_forwarded_intact() {
     let proxy = start_proxy(&config);
 
     let (status, body) = http_get(proxy.addr(), "//etc/passwd", None);
-    assert_eq!(status, 200, "double-slash path should not crash the proxy");
-    assert!(
-        !body.contains("/../"),
-        "double-slash should not introduce traversal (body: {body})"
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "/etc/passwd"),
+        "the upstream receives the canonical path"
     );
 }
 

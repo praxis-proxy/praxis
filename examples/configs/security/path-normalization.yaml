@@ -1,0 +1,61 @@
+# Request Path Normalization
+#
+# Every HTTP listener rewrites request paths into one canonical spelling
+# before routing, so a route on /admin also governs //admin, /./admin and
+# /%61dmin, and the upstream receives the canonical path. Escaped slashes
+# are refused with 400 by default; a listener for an upstream that carries
+# %2F inside one segment sets escaped_slashes: keep.
+#
+# Usage:
+#   cargo run -p praxis-proxy -- -c examples/configs/security/path-normalization.yaml
+#
+# Exercise:
+#   curl --path-as-is http://localhost:8080//admin   # admin backend sees /admin
+#   curl http://localhost:8080/admin%2f              # 400: escaped slash
+#   curl http://localhost:8081/api/v4/projects/group%2fproject
+#                                                    # forwarded as group%2Fproject
+
+listeners:
+  # Defaults: path_normalization: canonical, escaped_slashes: reject.
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+  # Keeps %2F and %5C (with uppercase hex) for an API that puts an escaped
+  # slash inside a path segment, such as GitLab's project paths. Risk: an
+  # upstream that decodes %2F into / sees more segments than the routes
+  # judged, so a route on /a/b does not cover /a%2Fb.
+  - name: projects
+    address: "127.0.0.1:8081"
+    filter_chains: [projects]
+    escaped_slashes: keep
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/admin"
+            cluster: admin
+          - path_prefix: "/"
+            cluster: public
+      - filter: load_balancer
+        clusters:
+          - name: admin
+            endpoints: ["127.0.0.1:3000"]
+          - name: public
+            endpoints: ["127.0.0.1:3001"]
+
+  - name: projects
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/api/v4/projects/"
+            cluster: projects
+      - filter: load_balancer
+        clusters:
+          - name: projects
+            endpoints: ["127.0.0.1:3002"]
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

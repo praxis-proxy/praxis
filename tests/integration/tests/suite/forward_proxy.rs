@@ -194,6 +194,19 @@ fn absolute_form_request_reaches_a_named_destination() {
 }
 
 #[test]
+fn absolute_form_request_egresses_with_the_canonical_path() {
+    let origin = praxis_test_utils::start_uri_echo_backend();
+    let proxy = start_forward_listener(origin.port(), 120_000, true);
+
+    let (status, response) = forward_get(proxy.addr(), &format!("http://localhost:{}//a/./b?q=//", origin.port()));
+    assert_eq!(status, 200, "the request should be forwarded to its origin");
+    assert!(
+        response.ends_with("/a/b?q=//"),
+        "the origin should receive the canonical path and the query as sent: {response:?}"
+    );
+}
+
+#[test]
 fn a_destination_listening_only_on_ipv6_is_reached_through_its_next_address() {
     if !localhost_is_dual_stack() {
         eprintln!("skipping: localhost does not resolve to both 127.0.0.1 and ::1 here");
