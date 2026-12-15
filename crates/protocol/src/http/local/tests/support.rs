@@ -133,6 +133,8 @@ pub(super) struct Fixture {
     pub(super) compatibility: LocalCompatibility,
     pub(super) request_access: BodyAccess,
     pub(super) selected_access: BodyAccess,
+    /// Request body handling advertised by the fixture.
+    pub(super) request_mode: BodyMode,
     pub(super) response_mode: BodyMode,
     pub(super) source_extensions: bool,
     pub(super) stateful: bool,
@@ -153,6 +155,7 @@ impl Fixture {
             compatibility: LocalCompatibility::Policy,
             request_access: BodyAccess::None,
             selected_access: BodyAccess::None,
+            request_mode: BodyMode::Stream,
             response_mode: BodyMode::Stream,
             source_extensions: false,
             stateful: false,
@@ -198,6 +201,10 @@ impl HttpFilter for Fixture {
 
     fn selected_upstream_request_body_access(&self) -> BodyAccess {
         self.selected_access
+    }
+
+    fn request_body_mode(&self) -> BodyMode {
+        self.request_mode
     }
 
     fn response_body_access(&self) -> BodyAccess {

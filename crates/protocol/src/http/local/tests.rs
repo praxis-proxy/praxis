@@ -100,6 +100,34 @@ async fn matching_or_claimed_requests_cannot_enter_ordinary_proxy_processing() {
     }
 }
 
+/// A catch-all local route matches URI paths, including absolute-form paths.
+#[tokio::test]
+async fn root_local_route_leaves_non_path_targets_to_ordinary_processing() {
+    let mut owner = Fixture::owner(State::default());
+    owner.routes.first_mut().unwrap().path = LocalPath::SegmentPrefix("/".into());
+    let pipeline = pipeline(vec![owner]);
+    for (method, target, matches_path) in [
+        (http::Method::OPTIONS, "*", false),
+        (http::Method::CONNECT, "example.test:443", false),
+        (http::Method::OPTIONS, "/", true),
+        (http::Method::GET, "http://example.test/files", true),
+    ] {
+        let request = praxis_filter::Request {
+            method,
+            uri: target.parse().unwrap(),
+            headers: http::HeaderMap::new(),
+        };
+        let mut ctx = context::context(&request, &pipeline);
+        let action = pipeline.execute_http_request_head(&mut ctx).await.unwrap();
+        assert_eq!(matches!(action, praxis_filter::FilterAction::Continue), !matches_path);
+        assert_eq!(
+            LocalExchange::claim(&pipeline, &mut ctx).is_some(),
+            matches_path,
+            "{target}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn claim_policies_and_response_chunks_have_ordered_pairing() {
     let state = State::default();
@@ -1048,57 +1076,99 @@ fn mandatory_build_validation_rejects_all_unsafe_compositions() {
     let mut variants = Vec::new();
     let mut fail = owner.clone();
     fail.routes.get_mut(0).unwrap().body = LocalBodyOwnership::Unspecified;
-    variants.push(fail);
+    variants.push((fail, "body must be exclusive"));
     let mut fail = owner.clone();
     fail.routes.get_mut(0).unwrap().request_limit = 0;
-    variants.push(fail);
+    variants.push((fail, "request_limit must be positive"));
     let mut fail = owner.clone();
     fail.routes.get_mut(0).unwrap().response_limit = 0;
-    variants.push(fail);
+    variants.push((fail, "response_limit must be positive"));
     let mut fail = owner.clone();
     fail.routes.get_mut(0).unwrap().methods = LocalMethods::Explicit(vec![]);
-    variants.push(fail);
+    variants.push((fail, "methods must contain at least one method"));
     let mut fail = owner.clone();
-    fail.routes.get_mut(0).unwrap().path = LocalPath::Exact("/files?query".into());
-    variants.push(fail);
+    fail.routes.get_mut(0).unwrap().id.clear();
+    variants.push((fail, "id must not be empty"));
+    for path in ["/files?query", "files", "/files#fragment"] {
+        let mut fail = owner.clone();
+        fail.routes.get_mut(0).unwrap().path = LocalPath::Exact(path.into());
+        variants.push((fail, "path must be an absolute URI path without a query or fragment"));
+    }
     let mut fail = owner.clone();
     fail.compatibility = LocalCompatibility::Unsupported;
-    variants.push(fail);
+    variants.push((
+        fail,
+        "explicit local policy or upstream-routing-only compatibility required",
+    ));
+    let request_body_error = "request-body consumers are incompatible with exclusive local ownership";
     let mut fail = owner.clone();
     fail.request_access = praxis_filter::BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional);
-    variants.push(fail);
+    variants.push((fail, request_body_error));
     let mut fail = owner.clone();
     fail.selected_access = praxis_filter::BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional);
-    variants.push(fail);
+    variants.push((fail, request_body_error));
+    let mut fail = owner.clone();
+    fail.request_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: Some(1024) };
+    variants.push((fail, request_body_error));
     let mut fail = owner.clone();
     fail.response_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: Some(1024) };
-    variants.push(fail);
-    for fixture in variants {
-        let mut entries = entries(&["owner"]);
-        let registry = registry(vec![fixture]);
-        assert!(FilterPipeline::build(&mut entries, &registry).is_err());
+    variants.push((fail, "full-response buffering is incompatible"));
+    for (fixture, reason) in variants {
+        assert_local_validation_error(&mut entries(&["owner"]), &registry(vec![fixture]), reason);
     }
-    for yaml in [
-        "filter: owner\nfailure_mode: open",
-        "filter: owner\nconditions:\n- when:\n    selected_upstream:\n      application_protocol: test",
-        "filter: owner\nconditions:\n- unless:\n    bound_upstream:\n      application_protocol: test",
+    for (yaml, reason) in [
+        (
+            "filter: owner\nfailure_mode: open",
+            "route owners require failure_mode: closed",
+        ),
+        (
+            "filter: owner\nconditions:\n- when:\n    selected_upstream:\n      application_protocol: test",
+            "local policies cannot depend on upstream conditions",
+        ),
+        (
+            "filter: owner\nconditions:\n- unless:\n    bound_upstream:\n      application_protocol: test",
+            "local policies cannot depend on upstream conditions",
+        ),
     ] {
         let mut entries = vec![serde_yaml::from_str(yaml).unwrap()];
-        assert!(
-            FilterPipeline::build(&mut entries, &registry(vec![owner.clone()])).is_err(),
-            "{yaml}"
-        );
+        assert_local_validation_error(&mut entries, &registry(vec![owner.clone()]), reason);
     }
+    assert_local_validation_error(
+        &mut entries(&["owner", "tcp_access_log"]),
+        &registry(vec![owner.clone()]),
+        "local HTTP filter 'tcp_access_log': incompatible non-HTTP filter",
+    );
     let mut conditional = Fixture::policy("conditional", state);
     conditional.request_access = praxis_filter::BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional);
     let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
         "- filter: owner\n- filter: conditional\n  conditions:\n  - when:\n      path: /unrelated",
     )
     .unwrap();
-    assert!(
-        FilterPipeline::build(&mut entries, &registry(vec![owner, conditional])).is_err(),
-        "conditional consumers are potentially reachable"
+    assert_local_validation_error(&mut entries, &registry(vec![owner, conditional]), request_body_error);
+}
+
+/// Duplicate IDs conflict even when the routes cover disjoint paths.
+#[test]
+fn duplicate_local_route_ids_on_disjoint_paths_are_rejected() {
+    let mut owner = Fixture::owner(State::default());
+    let mut other = owner.routes.first().unwrap().clone();
+    other.path = LocalPath::Exact("/other".into());
+    owner.routes.push(other);
+    assert_local_validation_error(
+        &mut entries(&["owner"]),
+        &registry(vec![owner]),
+        "local routes 'files' and 'files' conflict: IDs and method/path scopes must be disjoint",
     );
+}
+
+/// Require the specific local validation rule to reject a fixture.
+fn assert_local_validation_error(
+    entries: &mut [praxis_filter::FilterEntry],
+    registry: &praxis_filter::FilterRegistry,
+    reason: &str,
+) {
+    let error = FilterPipeline::build(entries, registry).err().unwrap();
+    assert!(error.to_string().contains(reason), "expected {reason:?}, got {error}");
 }
 
 #[test]

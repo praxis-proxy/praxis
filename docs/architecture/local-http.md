@@ -33,9 +33,10 @@ there is no first-match or longest-prefix precedence.
 
 Claiming happens after ingress validation, before head hooks, body
 capability selection, pre-reading, or upstream work. Matching uses the
-original admitted method and URI path, excluding the query. Prefixes use
-Praxis's existing segment-boundary matcher. Rewrites never trigger a new
-match. Explicit method sets do not implicitly add HEAD to GET.
+original admitted method and URI path, excluding the query. `OPTIONS *`
+and authority-form `CONNECT` stay on the ordinary request path. Prefixes
+use Praxis's existing segment-boundary matcher. Rewrites never trigger a
+new match. Explicit method sets do not implicitly add HEAD to GET.
 Filter conditions gate policy hooks; route declarations determine ownership
 independently of those conditions.
 

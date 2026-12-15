@@ -187,9 +187,7 @@ impl LocalExchange {
             completion.outcome = LocalOutcome::PolicyDenied;
             return response;
         }
-        if let Some((status, outcome)) =
-            request::declared_length_rejection(&ctx.request.headers, self.route().request_limit)
-        {
+        if let Some((status, outcome)) = request::length_rejection(&ctx.request.headers, self.route().request_limit) {
             completion.outcome = outcome;
             return LocalResponse::Buffered(praxis_filter::TerminalResponse::new(status));
         }

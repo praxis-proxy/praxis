@@ -15,10 +15,10 @@ use praxis_core::{
 
 use super::{FilterPipeline, check_failure_mode, filter::PipelineFilter, http_utils::skip_by_response_conditions};
 use crate::{
-    AnyFilter, FilterAction, FilterError, HttpFilterContext,
+    AnyFilter, FilterAction, FilterError, HttpFilterContext, Request,
     condition::should_execute_from,
     context::EffectiveHeaders,
-    local_http::{LocalClaim, LocalCompatibility, LocalHttpActive, LocalResponse},
+    local_http::{LocalClaim, LocalCompatibility, LocalHttpActive, LocalResponse, LocalRoute},
 };
 
 /// A local header phase; head hooks precede ordinary request hooks.
@@ -40,9 +40,19 @@ impl FilterPipeline {
     /// Keep matching and already-claimed requests within the local lifecycle.
     pub(super) fn requires_local_http(&self, ctx: &HttpFilterContext<'_>) -> bool {
         ctx.extensions.get::<LocalHttpActive>().is_some()
-            || self.local_routes.iter().any(|(_, route)| {
-                route.methods.matches(&ctx.request.method) && route.path.matches(ctx.request.uri.path())
-            })
+            || (!self.local_routes.is_empty() && self.matching_local_routes(ctx.request).next().is_some())
+    }
+
+    /// Match only path-bearing request targets against local route scopes.
+    fn matching_local_routes<'route>(
+        &'route self,
+        request: &'route Request,
+    ) -> impl Iterator<Item = &'route (usize, LocalRoute)> {
+        let path = request.uri.path();
+        let routes: &[_] = if path.starts_with('/') { &self.local_routes } else { &[] };
+        routes
+            .iter()
+            .filter(move |(_, route)| route.methods.matches(&request.method) && route.path.matches(path))
     }
 
     /// Claim the admitted route once, before hooks, reads, or dispatch.
@@ -51,9 +61,7 @@ impl FilterPipeline {
             active.claim.conflict.store(true, Ordering::Release);
             return Some(active.claim.clone());
         }
-        let mut matches = self.local_routes.iter().filter(|(_, route)| {
-            route.methods.matches(&ctx.request.method) && route.path.matches(ctx.request.uri.path())
-        });
+        let mut matches = self.matching_local_routes(ctx.request);
         let (owner, route) = matches.next()?;
         let conflict = matches.next().is_some()
             || !self.local_http_valid

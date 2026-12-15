@@ -13,7 +13,7 @@ use praxis_filter::{
 use super::LocalTransport;
 
 /// Reject malformed or oversized declared lengths before constructing the handler.
-pub(super) fn declared_length_rejection(headers: &http::HeaderMap, limit: u64) -> Option<(u16, LocalOutcome)> {
+pub(super) fn length_rejection(headers: &http::HeaderMap, limit: u64) -> Option<(u16, LocalOutcome)> {
     let length = headers.get(http::header::CONTENT_LENGTH)?;
     let Some(digits) = length
         .to_str()
