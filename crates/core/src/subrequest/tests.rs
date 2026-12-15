@@ -3702,6 +3702,19 @@ async fn paced_upload_preserves_early_rejection_and_refunds_unaccepted_prefix() 
     }
 }
 
+#[tokio::test]
+async fn time_since_the_dial_is_zero_until_it_starts() {
+    let progress = RequestProgress::default();
+    assert_eq!(progress.since_dial_started(), Duration::ZERO, "nothing was dialed");
+
+    progress.mark_dial_started();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        progress.since_dial_started() >= Duration::from_millis(5),
+        "the clock runs from the dial"
+    );
+}
+
 #[test]
 fn transport_error_keeps_the_http2_class_on_the_attempt() {
     use crate::egress::EgressError;

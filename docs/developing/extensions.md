@@ -608,6 +608,18 @@ What the executor does with a staged cluster:
   have picked headers for the other cluster, such as a `credential_injection`
   secret. Staging `StagedCluster` together with `StagedUpstream` fails the
   callout.
+- **Address fallback.** When the endpoint is a hostname and the TCP connect or
+  TLS handshake fails, the attempt dials the next address the name resolves
+  to, for up to four addresses. They share the attempt's deadline and connect
+  budget (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer). An address whose callout circuit is
+  open is skipped. Every address passes the private-address check, and cloud
+  metadata addresses are never dialed. `Host`, SNI, credentials, and the
+  reported endpoint stay those of the configured endpoint. A fallback is not a
+  retry: it needs no `retry_policy`, takes no retry budget, and applies to
+  non-idempotent methods, since no request was sent. All the addresses count
+  as one attempt for passive health. Set `connection_timeout_ms` on the
+  cluster so an address that never answers leaves time for the next.
 - **Retries.** The cluster's `retry_policy` applies, with the same decision the
   main proxy path makes. A connect error counts as `connect_failure` and an
   I/O error as `reset`. HTTP/2 errors are classified as on the main path:

@@ -447,7 +447,7 @@ impl StagedUpstream {
 /// first address its [`PreparedTarget`] resolved), which closes the
 /// resolve-then-dial SSRF race. When a hostname resolved to several addresses,
 /// staging this alongside it lets the executor advance past a connection
-/// refusal to the next validated address — preserving the DNS fallback the
+/// refusal or an open circuit to the next validated address — preserving the DNS fallback the
 /// low-level transport performs — without ever re-resolving DNS. Every address
 /// was SSRF-validated together by the same preparation hook, and each literal
 /// is re-checked at connect time, so dialing any of them is safe. Absent this

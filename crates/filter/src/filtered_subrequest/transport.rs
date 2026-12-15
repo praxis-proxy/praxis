@@ -3,12 +3,17 @@
 
 //! Transport peer construction and failure classification.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+#[cfg(feature = "chain-binding")]
+use praxis_core::connectivity::classify_ip;
 use praxis_core::{
     connectivity::Upstream,
     egress::{PeerSpec, UpstreamPeerError},
-    subrequest::SubRequestError,
+    subrequest::{RequestProgress, SubRequestError},
 };
 
 use super::TransportFailure;
@@ -29,7 +34,8 @@ pub(super) async fn build_peer(upstream: &Upstream, allow_private: bool) -> Resu
     PeerSpec::from_upstream(upstream, allow_private).await
 }
 
-/// One transport peer paired with the address it dials.
+/// One transport peer paired with the address it is reported as: the address
+/// it dials, or a staged cluster's configured endpoint.
 pub(super) type BuiltPeer = (Arc<str>, Result<PeerSpec, UpstreamPeerError>);
 
 /// Build one peer per staged fallback address, or the single peer for
@@ -77,6 +83,56 @@ where
         built
     };
     tokio::time::timeout_at(attempt_deadline.into(), all).await.ok()
+}
+
+/// Build one peer per address a staged cluster's endpoint resolves to, in
+/// dial order, before `attempt_deadline`.
+///
+/// Every peer is paired with the configured endpoint, not its own address, so
+/// `Host`, credentials, retries, and the reported endpoint stay the same
+/// whichever address answers. Later cloud metadata addresses are dropped; the
+/// caller refuses the callout when the first is one.
+#[cfg(feature = "chain-binding")]
+pub(super) async fn build_cluster_peers(
+    upstream: &Upstream,
+    allow_private: bool,
+    attempt_deadline: Instant,
+) -> Option<Vec<BuiltPeer>> {
+    let resolving = PeerSpec::candidates_from_upstream(upstream, allow_private);
+    let endpoint = || Arc::clone(&upstream.address);
+    match tokio::time::timeout_at(attempt_deadline.into(), resolving).await.ok()? {
+        Ok(peers) => Some(
+            peers
+                .into_iter()
+                .enumerate()
+                .filter(|(index, peer)| *index == 0 || !classify_ip(&peer.address.ip()).is_cloud_metadata())
+                .map(|(_, peer)| (endpoint(), Ok(peer)))
+                .collect(),
+        ),
+        Err(error) => Some(vec![(endpoint(), Err(error))]),
+    }
+}
+
+/// Charge the `previous` failed dial to the attempt's connect `budget`, when
+/// it has one, and bound the next dial, of `peer`, by what is left. `false`
+/// when nothing is left and `peer` must not be dialed.
+///
+/// Only connecting is charged: a wait for local admission says nothing about
+/// the endpoint, and the attempt deadline already bounds it.
+pub(super) fn cap_fallback_connect(
+    peer: &mut Result<PeerSpec, UpstreamPeerError>,
+    budget: &mut Option<Duration>,
+    previous: Option<&RequestProgress>,
+) -> bool {
+    let Some(budget) = budget else {
+        return true;
+    };
+    let spent = previous.map_or(Duration::ZERO, RequestProgress::since_dial_started);
+    *budget = budget.saturating_sub(spent);
+    if let Ok(peer) = peer {
+        Arc::make_mut(&mut peer.connection).limit_connect_to(*budget);
+    }
+    !budget.is_zero()
 }
 
 /// Convert transport failures into a gateway status and error classification.
@@ -138,7 +194,7 @@ pub(super) fn is_step_deadline(error: &(dyn std::error::Error + 'static)) -> boo
 /// Publish only the current attempt's observed forwarding, including cancellation.
 pub(super) fn publish_forwarding(
     ctx: &mut crate::HttpFilterContext<'_>,
-    forwarding: Option<&(Arc<str>, praxis_core::subrequest::RequestProgress)>,
+    forwarding: Option<&(Arc<str>, RequestProgress)>,
 ) {
     ctx.extensions.remove::<crate::UpstreamForwardedEndpoint>();
     if let Some((endpoint, progress)) = forwarding

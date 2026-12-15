@@ -12,10 +12,10 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -52,6 +52,8 @@ struct Witness {
     failure: AtomicU8,
     /// Optional callout-wide counter incremented when dialing starts.
     dial_counter: Option<Arc<AtomicU32>>,
+    /// When dialing started.
+    dial_start: OnceLock<Instant>,
 }
 
 impl RequestProgress {
@@ -80,6 +82,14 @@ impl RequestProgress {
         self.0.stage.load(Ordering::Acquire) != 0
     }
 
+    /// Time since the transport began dialing, zero when it has not.
+    ///
+    /// Waiting for local admission comes before the dial and is not included.
+    #[must_use]
+    pub fn since_dial_started(&self) -> Duration {
+        self.0.dial_start.get().map_or(Duration::ZERO, Instant::elapsed)
+    }
+
     /// How the exchange failed at the HTTP/2 layer, when it did.
     #[must_use]
     pub fn exchange_failure(&self) -> Option<ExchangeFailure> {
@@ -101,6 +111,7 @@ impl RequestProgress {
 
     /// Record the start of the connection attempt.
     pub(super) fn mark_dial_started(&self) {
+        self.0.dial_start.get_or_init(Instant::now);
         if self.0.stage.swap(1, Ordering::AcqRel) == 0
             && let Some(counter) = &self.0.dial_counter
         {
