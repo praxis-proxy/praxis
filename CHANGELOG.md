@@ -22,7 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
   `cmf.llm_input` allows an inference request and before the upstream call,
   keyed on the resolved model and identity. Denial is HTTP 429 with
-  `Retry-After`; a request the content policy denies is never counted.
+  `Retry-After`; a request the content policy denies is not counted by this
+  stage (`ratelimit.post_identity` may still count it earlier).
 
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`

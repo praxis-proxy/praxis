@@ -498,10 +498,11 @@ pub(super) enum ResponseCustomState {
 ///
 /// `ratelimit.llm_input` runs once per inference request, after
 /// `cmf.llm_input` allows it and before the upstream call, on the same LLM
-/// extensions, so a request the content policy denies is never counted. It
-/// does not run for requests that never reach `cmf.llm_input`, such as an
-/// unmatched model or a classified JSON-RPC call. Its denials use the same
-/// surface as the other stages.
+/// extensions, so a request the content policy denies is never counted by
+/// this stage; `ratelimit.post_identity` runs earlier and can still count
+/// it. It does not run for requests that never reach `cmf.llm_input`, such
+/// as an unmatched model or a classified JSON-RPC call. Its denials use the
+/// same surface as the other stages.
 ///
 /// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
 /// endpoint whose scheme, host and port are fixed at load, through the policy
