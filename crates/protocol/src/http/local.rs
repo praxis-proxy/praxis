@@ -74,7 +74,11 @@ pub trait LocalTransport: Send {
     /// retain an error instead of retrying a write with uncertain progress.
     /// Requests without an eligible expectation complete without an interim write.
     async fn accept_body(&mut self) -> Result<(), FilterError>;
-    /// Read one bounded payload chunk; explicit EOF must be sticky.
+    /// Read one bounded payload chunk. Explicit EOF must be sticky.
+    ///
+    /// If a pending read is dropped, retain any bytes already consumed and
+    /// partial read progress in the transport. The next call resumes the read
+    /// so each payload byte is returned exactly once.
     async fn read_body(&mut self) -> Result<Option<Bytes>, FilterError>;
     /// Commit final headers. Any error may mean partial commitment.
     async fn write_head(&mut self, head: &Response) -> Result<(), FilterError>;

@@ -75,6 +75,8 @@ impl LocalCancellation {
 pub trait LocalRequestBody: Send {
     /// Read one bounded chunk. `None` is explicit, sticky EOF.
     ///
+    /// A handler may drop a pending pull and resume reading on the next call.
+    ///
     /// # Errors
     /// Returns transport, cancellation, or route-limit errors.
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, FilterError>;

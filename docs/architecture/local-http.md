@@ -141,6 +141,10 @@ and never queues another `100 Continue`. Success means the write completed;
 an uncertain or failed write stays failed rather than starting over. Later
 body pulls skip acceptance after success. Ineligible expectations are a no-op.
 
+If a handler drops a pending pull during `LocalTransport::read_body`, the
+adapter retains consumed bytes and read progress in its transport state. The
+next pull resumes that read and returns each payload byte exactly once.
+
 Route counters use checked `u64` addition; overflow is a limit violation.
 Request bytes count before handler handoff. Response bytes count after
 response filtering; completion reports successfully written payload.
