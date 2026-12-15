@@ -1458,7 +1458,8 @@ mod tests {
                 io: &mut dyn ManagedWebSocketIo,
             ) -> Result<(), FilterError> {
                 if context.target().path() == "/pending" {
-                    return std::future::pending().await;
+                    context.closed().await;
+                    return Ok(());
                 }
                 if context.target().path() == "/peer-close" {
                     assert!(io.receive().await?.is_none());
