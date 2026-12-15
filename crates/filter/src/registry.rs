@@ -259,6 +259,8 @@ impl FilterRegistry {
         let mut filters = HashMap::new();
         register_http_builtins(&mut filters);
         register_tcp_builtins(&mut filters);
+        #[cfg(feature = "udp-proxy")]
+        register_udp_builtins(&mut filters);
         Self {
             filters,
             policy_connector: None,
@@ -816,6 +818,31 @@ fn insert_registration(
         },
     );
     debug_assert!(prev.is_none(), "duplicate built-in filter name: '{name}'");
+}
+
+/// Register a datagram factory.
+#[cfg(feature = "udp-proxy")]
+fn register_udp(
+    filters: &mut HashMap<String, FilterRegistration>,
+    name: &str,
+    factory: crate::factory::UdpFilterFactoryFn,
+) {
+    insert_registration(
+        filters,
+        name,
+        FilterFactory::Udp(std::sync::Arc::new(factory)),
+        SecurityClass::Standard,
+    );
+}
+
+/// Register UDP-only filters.
+#[cfg(feature = "udp-proxy")]
+fn register_udp_builtins(filters: &mut HashMap<String, FilterRegistration>) {
+    register_udp(
+        filters,
+        "udp_access_log",
+        crate::builtins::UdpAccessLogFilter::from_config,
+    );
 }
 
 // -----------------------------------------------------------------------------

@@ -120,6 +120,10 @@ pub(crate) type HttpFilterFactoryFn = fn(&serde_yaml::Value) -> Result<Box<dyn H
 /// Bare function-pointer factory for a built-in TCP filter.
 pub(crate) type TcpFilterFactoryFn = fn(&serde_yaml::Value) -> Result<Box<dyn TcpFilter>, FilterError>;
 
+/// Bare function-pointer factory for a built-in UDP filter.
+#[cfg(feature = "udp-proxy")]
+pub(crate) type UdpFilterFactoryFn = fn(&serde_yaml::Value) -> Result<Box<dyn crate::UdpFilter>, FilterError>;
+
 // -----------------------------------------------------------------------------
 // FilterFactory
 // -----------------------------------------------------------------------------

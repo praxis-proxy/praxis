@@ -37,7 +37,7 @@ fn udp_custom_selector_can_advertise_and_serve_a_pool() -> Result<(), FilterErro
 fn udp_static_target_and_close_hooks_use_the_creating_pipeline() -> Result<(), FilterError> {
     let packets = Arc::new(AtomicU64::new(0));
     let original = observer_pipeline(Arc::clone(&packets))?;
-    let next = build("[]")?;
+    let next = build("- filter: udp_access_log")?;
     let remote = "127.0.0.1:10000".parse()?;
     let local = "127.0.0.1:5353".parse()?;
     let endpoint = original.select_udp(
