@@ -48,6 +48,8 @@
     reason = "test code"
 )]
 
+#[cfg(any(feature = "pingora", feature = "hyper"))]
+mod address_fallback;
 mod adversarial;
 mod async_response_body;
 #[cfg(feature = "bandwidth")]
