@@ -13,7 +13,13 @@
 //! that closed from one that only finished sending; the HTTP/1.1 case runs on
 //! Pingora only.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use praxis_core::config::Config;
@@ -30,6 +36,9 @@ use tokio::sync::{Notify, mpsc};
 
 /// How long a parked hook waits before resuming on its own.
 const PARK: Duration = Duration::from_secs(20);
+
+/// How long a hook that only yields waits before resuming.
+const YIELD: Duration = Duration::from_millis(100);
 
 /// Bound on each wait for something the proxy should do promptly.
 const PROMPT: Duration = Duration::from_secs(5);
@@ -85,6 +94,9 @@ enum Park {
 
     /// At end of stream, failing after its own timeout instead of parking.
     FailAtEndOfStream,
+
+    /// At end of stream, resuming after [`YIELD`].
+    YieldAtEndOfStream,
 }
 
 /// Parks its response body hook and reports what ended the wait.
@@ -123,7 +135,7 @@ impl HttpFilter for ParkingFilter {
         let parks = ctx.request.uri.path() == PARK_PATH
             && match self.park {
                 Park::LateChunk => body.as_deref() == Some(LATE),
-                Park::EndOfStream | Park::FailAtEndOfStream => end_of_stream,
+                Park::EndOfStream | Park::FailAtEndOfStream | Park::YieldAtEndOfStream => end_of_stream,
             };
         if !parks {
             return Ok(FilterAction::Continue);
@@ -136,7 +148,12 @@ impl HttpFilter for ParkingFilter {
             resumed: false,
         };
         drop(self.events.send(Event::Parked));
-        tokio::time::sleep(PARK).await;
+        let wait = if self.park == Park::YieldAtEndOfStream {
+            YIELD
+        } else {
+            PARK
+        };
+        tokio::time::sleep(wait).await;
         guard.resumed = true;
         Ok(FilterAction::Continue)
     }
@@ -227,8 +244,13 @@ enum Upstream {
     /// [`EARLY`], then [`LATE`] and the end of the body once released.
     Gated,
 
-    /// A head that ends the stream.
+    /// A `Content-Length: 0` head that ends the stream.
     HeadOnly,
+
+    /// A `Content-Length` of [`EARLY`]'s size and [`EARLY`], then, a moment
+    /// later, the end of the stream in its own frame, so the client's
+    /// framing is complete before the end-of-stream hook runs.
+    Sized,
 
     /// [`EARLY`], then trailers.
     Trailers,
@@ -371,6 +393,100 @@ async fn http1_disconnect_cancels_an_end_of_stream_hook() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http1_end_of_stream_hook_finishes_on_an_empty_response() {
+    assert_http1_hook_resumes(Upstream::HeadOnly, b"content-length: 0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http1_end_of_stream_hook_finishes_after_a_fully_framed_body() {
+    assert_http1_hook_resumes(Upstream::Sized, EARLY).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http1_write_half_close_keeps_the_terminal_end_of_stream_hook() {
+    let release = Arc::new(Notify::new());
+    let backend_port = start_h2_backend(Upstream::Gated, release).await;
+    let upstream = Upstream::None { streaming: true };
+    let (proxy, mut events) = start_proxy(Park::YieldAtEndOfStream, "closed", upstream, backend_port);
+    let mut client = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+
+    let response = send_half_closed(&mut client).await;
+
+    assert_eq!(
+        next_event(&mut events).await,
+        Event::Parked,
+        "the hook waits at end of stream"
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        Event::Resumed,
+        "a write half-close is not a disconnect"
+    );
+    assert!(
+        response.ends_with(b"0\r\n\r\n"),
+        "the client still reads the whole chunked response: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+#[cfg(feature = "pingora")]
+#[tokio::test(flavor = "multi_thread")]
+async fn http1_disconnect_during_a_head_only_hook_does_not_retry_upstream() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let backend_port =
+        start_counted_h2_backend(Upstream::HeadOnly, Arc::new(Notify::new()), Arc::clone(&requests)).await;
+    let (proxy, mut events) = start_proxy_with(
+        Park::EndOfStream,
+        "closed",
+        Upstream::HeadOnly,
+        backend_port,
+        RESET_RETRIES,
+    );
+    let mut client = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut client, b"GET /park HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        next_event(&mut events).await,
+        Event::Parked,
+        "the hook waits at end of stream"
+    );
+    drop(client);
+
+    assert_cancelled_with_state(&mut events).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "a client that left is not a reason to ask the upstream again"
+    );
+}
+
+#[cfg(feature = "pingora")]
+#[tokio::test(flavor = "multi_thread")]
+async fn http1_close_during_the_synthetic_end_of_stream_aborts_the_response() {
+    let backend_port = start_h2_backend(Upstream::Trailers, Arc::new(Notify::new())).await;
+    let (proxy, mut events) = start_proxy(Park::EndOfStream, "closed", Upstream::Trailers, backend_port);
+    let mut client = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+    let request = b"GET /park HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    tokio::io::AsyncWriteExt::write_all(&mut client, request).await.unwrap();
+    assert_eq!(
+        next_event(&mut events).await,
+        Event::Parked,
+        "the hook waits at end of stream"
+    );
+    tokio::io::AsyncWriteExt::shutdown(&mut client).await.unwrap();
+
+    let response = read_to_close(&mut client).await;
+
+    assert_cancelled_with_state(&mut events).await;
+    assert!(
+        !response.ends_with(b"0\r\n\r\n"),
+        "a cancelled end-of-stream hook must not end the response cleanly: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn async_hook_failure_under_failure_mode_open_delivers_the_response() {
     let (status, body, ended) = run_failing_hook("open").await;
 
@@ -429,6 +545,58 @@ async fn assert_h2_reset_cancels(scenario: Scenario) {
     upload.send_reset(h2::Reason::CANCEL);
 
     assert_cancelled_with_state(&mut events).await;
+}
+
+/// Run a GET for `upstream` over HTTP/1.1 through a hook that yields at end
+/// of stream, and check that no hook was dropped, the request completed, and
+/// the response carries `expected`.
+///
+/// Pingora makes no end-of-stream call once a `Content-Length` body is
+/// written, so the hook may not run at all; when it does, it must resume.
+async fn assert_http1_hook_resumes(upstream: Upstream, expected: &[u8]) {
+    let backend_port = start_h2_backend(upstream, Arc::new(Notify::new())).await;
+    let (proxy, mut events) = start_proxy(Park::YieldAtEndOfStream, "closed", upstream, backend_port);
+    let mut client = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+    let request = b"GET /park HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    tokio::io::AsyncWriteExt::write_all(&mut client, request).await.unwrap();
+
+    let mut seen = Vec::new();
+    while !matches!(seen.last(), Some(Event::Completed { .. })) {
+        seen.push(next_event(&mut events).await);
+    }
+    assert!(
+        !seen.contains(&Event::Dropped),
+        "a response whose framing is complete is not a client that left: {seen:?}"
+    );
+    let response = read_to_close(&mut client).await.to_ascii_lowercase();
+    assert!(response.starts_with(b"http/1.1 200"), "the response passes through");
+    assert!(
+        response.windows(expected.len()).any(|window| window == expected),
+        "the response carries {:?}: {:?}",
+        String::from_utf8_lossy(expected),
+        String::from_utf8_lossy(&response)
+    );
+}
+
+/// Send `GET /park` over `client`, close its write side, and read the
+/// response until the proxy closes the connection.
+async fn send_half_closed(client: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let request = b"GET /park HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    tokio::io::AsyncWriteExt::write_all(client, request).await.unwrap();
+    tokio::io::AsyncWriteExt::shutdown(client).await.unwrap();
+    read_to_close(client).await
+}
+
+/// Read until the peer closes the connection or resets it, within [`PROMPT`].
+async fn read_to_close(client: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    let read = tokio::io::AsyncReadExt::read_to_end(client, &mut received);
+    drop(
+        tokio::time::timeout(PROMPT, read)
+            .await
+            .expect("the proxy ends the response promptly"),
+    );
+    received
 }
 
 /// Check that the parked hook was dropped, not resumed, and that state set
@@ -519,6 +687,16 @@ async fn h2_client(addr: &str) -> h2::client::SendRequest<Bytes> {
     client.ready().await.unwrap()
 }
 
+/// A cluster retry policy that retries an upstream reset twice.
+#[cfg(feature = "pingora")]
+const RESET_RETRIES: &str = "            retry_policy:
+              max_retries: 2
+              retriable_conditions: [reset]
+              backoff:
+                base_interval_ms: 1
+                max_interval_ms: 5
+";
+
 /// Start the proxy with the parking filter, and a terminal source when
 /// `upstream` is [`Upstream::None`].
 fn start_proxy(
@@ -526,6 +704,17 @@ fn start_proxy(
     failure_mode: &str,
     upstream: Upstream,
     backend_port: u16,
+) -> (ProxyGuard, mpsc::UnboundedReceiver<Event>) {
+    start_proxy_with(park, failure_mode, upstream, backend_port, "")
+}
+
+/// [`start_proxy`] with `cluster_extra` appended to the cluster.
+fn start_proxy_with(
+    park: Park,
+    failure_mode: &str,
+    upstream: Upstream,
+    backend_port: u16,
+    cluster_extra: &str,
 ) -> (ProxyGuard, mpsc::UnboundedReceiver<Event>) {
     let (sender, events) = mpsc::unbounded_channel();
     let mut registry = FilterRegistry::with_builtins();
@@ -548,15 +737,16 @@ fn start_proxy(
                 .unwrap();
             "      - filter: terminal_source\n"
         },
-        Upstream::Gated | Upstream::HeadOnly | Upstream::Trailers | Upstream::Plain => "",
+        Upstream::Gated | Upstream::HeadOnly | Upstream::Sized | Upstream::Trailers | Upstream::Plain => "",
     };
-    let yaml = proxy_yaml(free_port(), backend_port, failure_mode, terminal);
+    let yaml = proxy_yaml(free_port(), backend_port, failure_mode, terminal, cluster_extra);
     let config = Config::from_yaml(&yaml).expect("config should parse");
     (start_proxy_with_registry(&config, &registry), events)
 }
 
-/// A chain of the parking filter, `terminal`, and an HTTP/2 upstream.
-fn proxy_yaml(proxy_port: u16, backend_port: u16, failure_mode: &str, terminal: &str) -> String {
+/// A chain of the parking filter, `terminal`, and an HTTP/2 upstream whose
+/// cluster also carries `cluster_extra`.
+fn proxy_yaml(proxy_port: u16, backend_port: u16, failure_mode: &str, terminal: &str, cluster_extra: &str) -> String {
     format!(
         r#"
 listeners:
@@ -579,7 +769,7 @@ filter_chains:
               - "127.0.0.1:{backend_port}"
             http:
               version: h2
-insecure_options:
+{cluster_extra}insecure_options:
   allow_private_endpoints: true
 "#
     )
@@ -587,23 +777,35 @@ insecure_options:
 
 /// Start an HTTP/2 upstream that answers every request as `upstream` says.
 async fn start_h2_backend(upstream: Upstream, release: Arc<Notify>) -> u16 {
+    start_counted_h2_backend(upstream, release, Arc::default()).await
+}
+
+/// [`start_h2_backend`], counting the requests for [`PARK_PATH`] in
+/// `requests`.
+async fn start_counted_h2_backend(upstream: Upstream, release: Arc<Notify>, requests: Arc<AtomicUsize>) -> u16 {
     let port = free_port();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     drop(tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
-            drop(tokio::spawn(serve_h2(socket, upstream, Arc::clone(&release))));
+            drop(tokio::spawn(serve_h2(
+                socket,
+                upstream,
+                Arc::clone(&release),
+                Arc::clone(&requests),
+            )));
         }
     }));
     port
 }
 
 /// Serve one HTTP/2 connection.
-async fn serve_h2(socket: tokio::net::TcpStream, upstream: Upstream, release: Arc<Notify>) {
+async fn serve_h2(socket: tokio::net::TcpStream, upstream: Upstream, release: Arc<Notify>, requests: Arc<AtomicUsize>) {
     let Ok(mut connection) = h2::server::handshake(socket).await else {
         return;
     };
     while let Some(Ok((request, respond))) = connection.accept().await {
         let upstream = if request.uri().path() == PARK_PATH {
+            requests.fetch_add(1, Ordering::SeqCst);
             upstream
         } else {
             Upstream::Plain
@@ -614,7 +816,16 @@ async fn serve_h2(socket: tokio::net::TcpStream, upstream: Upstream, release: Ar
 
 /// Answer one request as `upstream` says.
 async fn respond_h2(mut respond: h2::server::SendResponse<Bytes>, upstream: Upstream, release: Arc<Notify>) {
-    let head = http::Response::builder().status(200).body(()).unwrap();
+    let length = match upstream {
+        Upstream::HeadOnly => Some(0),
+        Upstream::Sized => Some(EARLY.len()),
+        Upstream::Gated | Upstream::Trailers | Upstream::Plain | Upstream::None { .. } => None,
+    };
+    let mut head = http::Response::builder().status(200);
+    if let Some(length) = length {
+        head = head.header("content-length", length);
+    }
+    let head = head.body(()).unwrap();
     if upstream == Upstream::HeadOnly {
         drop(respond.send_response(head, true));
         return;
@@ -624,6 +835,11 @@ async fn respond_h2(mut respond: h2::server::SendResponse<Bytes>, upstream: Upst
     };
     drop(send.send_data(Bytes::from_static(EARLY), upstream == Upstream::Plain));
     if upstream == Upstream::Plain {
+        return;
+    }
+    if upstream == Upstream::Sized {
+        tokio::time::sleep(YIELD).await;
+        drop(send.send_data(Bytes::new(), true));
         return;
     }
     if upstream == Upstream::Trailers {
