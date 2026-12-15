@@ -133,8 +133,8 @@ impl LocalExchange {
         }
         .deliver(ctx, transport, &mut response, &mut completion)
         .await;
-        response.swap_extensions(&mut ctx.extensions);
         self.cancellation.cancel();
+        response.recover_extensions(&mut ctx.extensions);
         if let Some(handler) = &mut self.handler {
             handler.finalize(completion.outcome).await;
         }
@@ -187,9 +187,11 @@ impl LocalExchange {
             completion.outcome = LocalOutcome::PolicyDenied;
             return response;
         }
-        if request::declared_length_exceeds_limit(&ctx.request.headers, self.route().request_limit) {
-            completion.outcome = LocalOutcome::LimitExceeded;
-            return LocalResponse::Buffered(praxis_filter::TerminalResponse::new(413));
+        if let Some((status, outcome)) =
+            request::declared_length_rejection(&ctx.request.headers, self.route().request_limit)
+        {
+            completion.outcome = outcome;
+            return LocalResponse::Buffered(praxis_filter::TerminalResponse::new(status));
         }
         self.handler = match self.claim.create_handler() {
             Ok(handler) => Some(handler),
@@ -290,7 +292,7 @@ impl LocalExchange {
             () = response.cancel() => {},
             () = cancellation.cancelled() => {},
         }
-        response.swap_extensions(extensions);
+        response.recover_extensions(extensions);
     }
 }
 

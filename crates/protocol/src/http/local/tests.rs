@@ -1072,39 +1072,55 @@ fn exact_prefix_and_method_overlap_has_no_precedence() {
 
 #[tokio::test]
 async fn declared_length_rejection_sends_no_interim_or_service_work() {
-    let state = State::default();
-    let pipeline = pipeline(vec![Fixture::owner(state.clone())]);
-    let mut request = praxis_filter::Request {
-        method: http::Method::POST,
-        uri: "/files".parse().unwrap(),
-        headers: http::HeaderMap::new(),
-    };
-    request
-        .headers
-        .insert("content-length", http::HeaderValue::from_static("536870913"));
-    request
-        .headers
-        .insert("expect", http::HeaderValue::from_static("100-continue"));
-    let mut head = Response {
-        status: http::StatusCode::OK,
-        headers: http::HeaderMap::new(),
-    };
-    let mut ctx = context::context(&request, &pipeline);
-    ctx.response_header = Some(&mut head);
-    let exchange = LocalExchange::claim(&pipeline, &mut ctx).unwrap();
-    let result = exchange
-        .run(
-            &mut ctx,
-            &mut Transport {
-                state: state.clone(),
-                input: Input::bytes(1),
-            },
-        )
-        .await;
-    assert_eq!(result.status, 413);
-    assert!(!state.events().contains(&"factory".into()));
-    assert!(!state.events().contains(&"accept".into()));
-    assert_complete(&state, 0);
+    for (length, behavior, status, outcome) in [
+        ("invalid", Behavior::Pass, 400, LocalOutcome::Failed),
+        ("+1", Behavior::Pass, 400, LocalOutcome::Failed),
+        ("536870913", Behavior::Pass, 413, LocalOutcome::LimitExceeded),
+        ("18446744073709551616", Behavior::Pass, 413, LocalOutcome::LimitExceeded),
+        ("invalid", Behavior::RejectRequest, 403, LocalOutcome::PolicyDenied),
+    ] {
+        let state = State::default();
+        let mut policy = Fixture::policy("admission", state.clone());
+        policy.behavior = behavior;
+        let pipeline = pipeline(vec![Fixture::owner(state.clone()), policy]);
+        let mut request = praxis_filter::Request {
+            method: http::Method::POST,
+            uri: "/files".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+        };
+        request
+            .headers
+            .insert("content-length", http::HeaderValue::from_static(length));
+        request
+            .headers
+            .insert("expect", http::HeaderValue::from_static("100-continue"));
+        let mut head = Response {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+        };
+        let mut ctx = context::context(&request, &pipeline);
+        ctx.response_header = Some(&mut head);
+        let exchange = LocalExchange::claim(&pipeline, &mut ctx).unwrap();
+        let result = exchange
+            .run(
+                &mut ctx,
+                &mut Transport {
+                    state: state.clone(),
+                    input: Input::bytes(1),
+                },
+            )
+            .await;
+        assert_eq!(result.status, status, "{length:?} with {behavior:?}");
+        assert_eq!(result.outcome, outcome);
+        assert_eq!(result.response_bytes, 0);
+        assert!(
+            !state
+                .events()
+                .iter()
+                .any(|event| matches!(event.as_str(), "factory" | "accept" | "read"))
+        );
+        assert_complete(&state, 0);
+    }
 }
 
 #[tokio::test]

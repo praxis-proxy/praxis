@@ -59,12 +59,6 @@ impl LocalResponse {
         Self::Buffered(response)
     }
 
-    /// Terminate the old source before replacing a pending response.
-    pub async fn replace(&mut self, replacement: Self) {
-        self.cancel().await;
-        *self = replacement;
-    }
-
     /// Whether the pending status cannot be sent as a final local response.
     pub fn has_invalid_status(&self) -> bool {
         let status = match self {
@@ -88,9 +82,13 @@ impl LocalResponse {
         }
     }
 
+    /// Return source-owned request extensions after delivery or discard and drop the response.
+    pub fn recover_extensions(mut self, extensions: &mut RequestExtensions) {
+        self.swap_extensions(extensions);
+    }
+
     /// Exchange source-owned policy state while retaining local lifecycle state.
-    #[doc(hidden)]
-    pub fn swap_extensions(&mut self, extensions: &mut RequestExtensions) {
+    fn swap_extensions(&mut self, extensions: &mut RequestExtensions) {
         if let Self::Streamed(response) = self {
             let active = extensions.remove::<super::LocalHttpActive>();
             let edits = extensions.remove::<super::headers::HeaderEdits>();

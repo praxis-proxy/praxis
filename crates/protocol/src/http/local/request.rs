@@ -12,15 +12,21 @@ use praxis_filter::{
 
 use super::LocalTransport;
 
-/// Reject invalid or oversized declared lengths before constructing the handler.
-pub(super) fn declared_length_exceeds_limit(headers: &http::HeaderMap, limit: u64) -> bool {
-    headers.get(http::header::CONTENT_LENGTH).is_some_and(|length| {
-        length
-            .to_str()
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .is_none_or(|length| length > limit)
-    })
+/// Reject malformed or oversized declared lengths before constructing the handler.
+pub(super) fn declared_length_rejection(headers: &http::HeaderMap, limit: u64) -> Option<(u16, LocalOutcome)> {
+    let length = headers.get(http::header::CONTENT_LENGTH)?;
+    let Some(digits) = length
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+    else {
+        return Some((400, LocalOutcome::Failed));
+    };
+    // A syntactically valid length that overflows u64 exceeds any route limit.
+    match digits.parse::<u64>() {
+        Ok(bytes) if bytes <= limit => None,
+        Ok(_) | Err(_) => Some((413, LocalOutcome::LimitExceeded)),
+    }
 }
 
 /// No request read can occur except through this exclusively borrowed stream.

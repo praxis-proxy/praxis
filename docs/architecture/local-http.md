@@ -125,9 +125,10 @@ guard also rejects invalid programmatic pipelines and repeated claims.
 The coordinator owns the I/O implementation and lends that interface
 exclusively to the handler. There is no complete-body convenience API or
 upstream forwarding capability. A read fault is sticky, even if the
-handler catches it. Excess declared Content-Length rejects before handler
-construction. Unknown lengths enforce the same limit before handing each
-chunk to the handler.
+handler catches it. Before constructing the handler, the coordinator returns
+400 for malformed `Content-Length` and 413 for a declared length above the
+route limit. Unknown lengths enforce the same limit before each chunk reaches
+the handler.
 
 On the first approved body pull, the coordinator awaits
 `LocalTransport::accept_body` before reading. Dropping that pull while
@@ -159,7 +160,8 @@ Streamed handlers may own request extensions through
 policies borrow that state and return their updates before the source runs
 again, including when a header hook is cancelled. The local claim, applied
 header edits, and completion marker stay in the coordinator's context.
-Source state is recovered for completion after delivery or replacement.
+After delivery or discard, `LocalResponse::recover_extensions` returns source
+state for completion and consumes the response.
 
 The first `LocalExchange::run` call for a request owns delivery and managed
 completion. Repeated claims share this ownership: subsequent runs return an
