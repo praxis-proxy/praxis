@@ -156,7 +156,9 @@ pub(crate) struct PolicyFilterConfig {
     /// JSON-RPC methods that legitimately carry no entity (e.g.
     /// `tools/list`, `initialize`, `prompts/list`) still pass;
     /// `require_protocol_metadata` only rejects when the metadata is
-    /// missing entirely.
+    /// missing entirely. MCP messages that name no method cannot call a
+    /// tool, so they pass without it: a bodyless `GET` or `DELETE`, and one
+    /// JSON-RPC response that a client posts back.
     #[serde(default = "default_true")]
     pub require_protocol_metadata: bool,
 

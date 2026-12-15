@@ -34,15 +34,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the chosen provider's key, or refuses the request with a `credential.*` code.
   A policy with a `request.credential` block needs a filter ahead of it that
   publishes a route decision, and cannot share a pipeline with
-  `credential_injection`. MCP methods that name no tool, prompt or resource,
-  such as `initialize` and `tools/list`, and bodyless MCP `GET` and `DELETE`
-  requests use the policy's `http:` routes, so an `http:` route on the MCP
-  path opts them in. See
-  `policy-routed-credential.yaml`.
+  `credential_injection`. MCP messages that name no tool, prompt or resource,
+  such as `initialize`, `tools/list`, the server's `GET` stream, a session
+  `DELETE` and a client's response, use the policy's `http:` routes, so an
+  `http:` route on the MCP path opts them in. See
+  `policy-routed-credential.yaml` and `policy-mcp-routed-credential.yaml`.
 
 - The `policy` filter can run in an `iterative_request_router` step. Steps
   after the first carry no caller headers, so authenticate the caller ahead of
   the router.
+
+### Fixed
+
+- A `policy` with MCP routes no longer refuses the MCP messages that carry no
+  method: the bodyless `GET` that opens a server's stream, the bodyless
+  `DELETE` that ends a session, and a client's response to a server request.
+  They pass identity and the policy's HTTP rules. A message with a body and no
+  method is still refused, so a tool call cannot skip its route.
 
 ## [0.9.0-beta] - 2026-12-14
 

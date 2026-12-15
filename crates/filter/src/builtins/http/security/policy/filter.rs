@@ -610,10 +610,11 @@ pub(super) enum ResponseCustomState {
 ///
 /// An MCP method that names no tool, prompt or resource, such as `initialize`,
 /// `tools/list` or a notification, uses the policy's `http:` routes. So do a
-/// bodyless `GET` that opens the server's stream and a bodyless `DELETE` that
-/// ends a session. Give the MCP path an `http:` route that opts in, or a router
-/// that requires a credential refuses these requests with
-/// `credential.route_not_enabled`. Their authorization rules go in `global`.
+/// bodyless `GET` that opens the server's stream, a bodyless `DELETE` that
+/// ends a session, and a client's response to a server request. Give the MCP
+/// path an `http:` route that opts in, or a router that requires a credential
+/// refuses these requests with `credential.route_not_enabled`. Their
+/// authorization rules go in `global`.
 ///
 /// The caller's credentials are `authorization`, `x-api-key`, every header a
 /// mapping presents on, and the header or cookie each credential this policy
@@ -3347,9 +3348,16 @@ fn carries_no_body(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>) -> bool {
     bodyless_method && body.is_none_or(Bytes::is_empty)
 }
 
-/// Whether the request is an MCP `GET` or `DELETE` that carries no body.
-fn is_bodyless_session_request(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>) -> bool {
-    matches!(ctx.request.method, http::Method::GET | http::Method::DELETE) && body.is_none_or(Bytes::is_empty)
+/// Whether the request is an MCP session message that names no method: a
+/// bodyless `GET` or `DELETE`, or a `POST` of one JSON-RPC response.
+fn is_session_message(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>) -> bool {
+    match (&ctx.request.method, body.filter(|body| !body.is_empty())) {
+        (&http::Method::GET | &http::Method::DELETE, None) => true,
+        (&http::Method::POST, Some(body)) => {
+            ParsedLlmRequest::parse(body).is_ok_and(|message| message.is_json_rpc_response())
+        },
+        _ => false,
+    }
 }
 
 /// Build a missing inference model violation.
@@ -3572,12 +3580,12 @@ impl HttpFilter for PolicyFilter {
 
         // MCP routes use classifier metadata; inference routes use the body model.
         let Some(method) = ctx.filter_metadata.get("mcp.method").map(str::to_owned) else {
-            // An MCP `GET` stream or session `DELETE` has no body, so it cannot
-            // be a tool call and needs no classifier.
-            if self.mcp_routes && self.binds_after_body() && is_bodyless_session_request(ctx, body.as_ref()) {
+            // An MCP `GET` stream, a session `DELETE` and a client's response
+            // to a server request name no method, so none can call a tool.
+            if self.mcp_routes && is_session_message(ctx, body.as_ref()) {
                 tracing::trace!(
                     target: "policy.filter",
-                    "bodyless MCP session request; no CMF dispatch",
+                    "MCP session message without a method; no CMF dispatch",
                 );
                 return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::Http)).await;
             }

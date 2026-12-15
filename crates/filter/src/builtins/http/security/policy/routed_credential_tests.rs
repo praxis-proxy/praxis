@@ -76,6 +76,9 @@ const SESSION_METHODS: [(&str, Option<u64>); 3] = [
     ("notifications/initialized", None),
 ];
 
+/// A tool route that does not opt in to a credential.
+const PLAIN_TOOL_ROUTE: &str = "routes:\n  - tool: echo\n    authorization: { pre_invocation: [allow] }\n";
+
 /// One chat completion.
 const COMPLETION: &str = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
 
@@ -503,51 +506,77 @@ async fn an_mcp_session_method_to_a_keyless_upstream_gets_no_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bodyless_session_request_binds_under_an_http_route() {
+async fn a_session_message_without_a_method_binds_under_an_http_route() {
     let policy = session_policy(TOOL_ROUTE);
-    for (method, body) in [
-        (Method::GET, None),
-        (Method::DELETE, None),
-        (Method::DELETE, Some(Bytes::new())),
-    ] {
+    for (method, body) in session_messages() {
         let req = caller_request(method.clone());
         let mut ctx = context(&req);
-        let mut body = body;
-        let action = policy
-            .filter
-            .on_request_body(&mut ctx, &mut body, true)
-            .await
-            .expect("policy must decide");
-        assert!(matches!(action, FilterAction::BodyDone), "{method}: {action:?}");
+        let action = judge(&policy, &mut ctx, body.clone()).await;
+        assert!(
+            matches!(action, FilterAction::BodyDone),
+            "{method} {body:?}: {action:?}"
+        );
         publish(&mut ctx, openai("openai"));
 
         let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
 
-        assert!(matches!(action, FilterAction::Continue), "{method}: {action:?}");
-        assert_eq!(credentials_sent(&ctx), [bearer()], "{method}");
+        assert!(
+            matches!(action, FilterAction::Continue),
+            "{method} {body:?}: {action:?}"
+        );
+        assert_eq!(credentials_sent(&ctx), [bearer()], "{method} {body:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unclassified_request_that_could_be_a_tool_call_is_refused() {
-    let opted_in = session_policy(TOOL_ROUTE);
-    let not_opted_in = policy("routes:\n  - tool: echo\n    authorization: { pre_invocation: [allow] }\n");
-    for (policy, method, body) in [
-        (&opted_in, Method::DELETE, Some(Bytes::from_static(b"{}"))),
-        (&opted_in, Method::POST, None),
-        (&not_opted_in, Method::GET, None),
-    ] {
+async fn a_session_message_without_a_method_needs_no_opt_in() {
+    let policy = policy(PLAIN_TOOL_ROUTE);
+    for (method, body) in session_messages() {
         let req = caller_request(method.clone());
         let mut ctx = context(&req);
-        let mut body = body;
 
-        let action = policy
-            .filter
-            .on_request_body(&mut ctx, &mut body, true)
-            .await
-            .expect("policy must decide");
+        let action = judge(&policy, &mut ctx, body.clone()).await;
 
-        assert!(matches!(action, FilterAction::Reject(_)), "{method}: {action:?}");
+        assert!(
+            matches!(action, FilterAction::BodyDone),
+            "{method} {body:?}: {action:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclassified_message_that_could_call_a_tool_is_refused() {
+    let opted_in = session_policy(TOOL_ROUTE);
+    let not_opted_in = policy(PLAIN_TOOL_ROUTE);
+    for (method, body) in [
+        (Method::DELETE, Some("{}")),
+        (Method::POST, None),
+        (
+            Method::POST,
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#),
+        ),
+        (
+            Method::POST,
+            Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"method":"tools/call"}"#),
+        ),
+        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{}}"#)),
+        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":null,"result":{}}"#)),
+        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":1,"id":2,"result":{}}"#)),
+        (Method::POST, Some(r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#)),
+        (Method::POST, Some(r#"{"jsonrpc":"1.0","id":1,"result":{}}"#)),
+        (Method::PUT, Some(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)),
+    ] {
+        for policy in [&opted_in, &not_opted_in] {
+            let req = caller_request(method.clone());
+            let mut ctx = context(&req);
+
+            let action = judge(policy, &mut ctx, body.map(|body| Bytes::from_static(body.as_bytes()))).await;
+
+            assert!(
+                matches!(action, FilterAction::Reject(_)),
+                "{method} {body:?}: {action:?}"
+            );
+        }
     }
 }
 
@@ -869,6 +898,38 @@ async fn call_tool(policy: &Policy, ctx: &mut HttpFilterContext<'_>, id: &serde_
         "params": { "name": tool, "arguments": {} },
     });
     evaluate(policy, ctx, &call.to_string()).await;
+}
+
+/// MCP messages that name no method: the server's stream, the end of a
+/// session, and a client's result and error for a server request.
+fn session_messages() -> Vec<(Method, Option<Bytes>)> {
+    vec![
+        (Method::GET, None),
+        (Method::DELETE, None),
+        (Method::DELETE, Some(Bytes::new())),
+        (
+            Method::POST,
+            Some(Bytes::from_static(
+                br#"{"jsonrpc":"2.0","id":"s-1","result":{"content":[]}}"#,
+            )),
+        ),
+        (
+            Method::POST,
+            Some(Bytes::from_static(
+                br#"{"jsonrpc":"2.0","id":4,"error":{"code":-1,"message":"no"}}"#,
+            )),
+        ),
+    ]
+}
+
+/// Run the policy's body phase on a classifier-less request carrying `body`.
+async fn judge(policy: &Policy, ctx: &mut HttpFilterContext<'_>, body: Option<Bytes>) -> FilterAction {
+    let mut body = body;
+    policy
+        .filter
+        .on_request_body(ctx, &mut body, true)
+        .await
+        .expect("policy must decide")
 }
 
 /// Evaluate one classified MCP method that names no entity.

@@ -33,6 +33,38 @@ const FIXTURE_SECRET: &str = "REPLACE-WITH-A-PROPERLY-RANDOM-SHARED-SECRET-DO-NO
 /// The key the server's Secret holds.
 const SERVER_KEY: &str = "sk-tools";
 
+/// An MCP policy that binds no credential: the fixture without its table.
+const PLAIN_POLICY: &str = "
+plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      header: Authorization
+      trusted_issuers:
+        - issuer: \"https://idp.example.com\"
+          audiences: [\"praxis-policy-example\"]
+          algorithms: [\"HS256\"]
+          decoding_key: { kind: secret, secret: \"REPLACE-WITH-A-PROPERLY-RANDOM-SHARED-SECRET-DO-NOT-COMMIT\" }
+          leeway_seconds: 60
+      claim_mapper: standard
+global:
+  authentication: [jwt-user]
+  authorization:
+    pre_invocation:
+      - \"require(authenticated)\"
+routes:
+  - tool: search
+    authorization:
+      pre_invocation:
+        - \"require(role.analyst)\"
+";
+
+/// A client's answer to a server request.
+const CLIENT_RESULT: &str = r#"{"jsonrpc":"2.0","id":"s-1","result":{"action":"accept"}}"#;
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -96,8 +128,32 @@ fn the_server_stream_and_the_session_end_get_the_servers_key() {
 
         assert_eq!(parse_status(&raw), 200, "{method} must be forwarded: {raw}");
     }
+    let raw = gateway.send(Some(&token), CLIENT_RESULT);
+    assert_eq!(parse_status(&raw), 200, "a client result must be forwarded: {raw}");
     let bearer = vec![("authorization".to_owned(), format!("Bearer {SERVER_KEY}"))];
-    assert_eq!(gateway.credentials(), vec![bearer; 2]);
+    assert_eq!(gateway.credentials(), vec![bearer; 3]);
+}
+
+#[test]
+fn a_policy_without_credentials_admits_messages_that_name_no_method() {
+    let gateway = Gateway::plain();
+    let token = mint_token(&[]);
+
+    let stream = gateway.bodyless("GET", Some(&token));
+    let end = gateway.bodyless("DELETE", Some(&token));
+    let answer = gateway.send(Some(&token), CLIENT_RESULT);
+    let anonymous = gateway.bodyless("GET", None);
+
+    for (what, raw) in [("GET", &stream), ("DELETE", &end), ("result", &answer)] {
+        assert_eq!(parse_status(raw), 200, "{what} must be forwarded: {raw}");
+    }
+    assert_eq!(parse_status(&anonymous), 401, "{anonymous}");
+    let caller = vec![("authorization".to_owned(), format!("Bearer {token}"))];
+    assert_eq!(
+        gateway.credentials(),
+        vec![caller; 3],
+        "nothing binds, so the caller's token stays"
+    );
 }
 
 #[test]
@@ -153,6 +209,46 @@ impl Gateway {
             &[("127.0.0.1:3000", backend.0.port())].into(),
         );
         let config = Config::from_yaml(&yaml).expect("the example must parse");
+        let proxy = start_full_proxy_with_registry(&config, &registry());
+        Self {
+            backend,
+            proxy,
+            _secrets: secrets,
+        }
+    }
+
+    /// Start a chain whose policy binds no credential and buffers no body.
+    fn plain() -> Self {
+        let secrets = tempfile::tempdir().expect("temporary directory");
+        let policy_path = secrets.path().join("policy.yaml");
+        std::fs::write(&policy_path, PLAIN_POLICY).expect("write the policy");
+        let backend = start_recording_backend(|_request| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+        });
+        let yaml = format!(
+            r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+      - filter: policy
+        config_path: {policy}
+      - filter: router
+        routes: [{{ path_prefix: "/", cluster: tools }}]
+      - filter: load_balancer
+        clusters: [{{ name: tools, endpoints: ["127.0.0.1:{server}"] }}]
+insecure_options:
+  allow_private_endpoints: true
+"#,
+            proxy = free_port(),
+            policy = policy_path.display(),
+            server = backend.0.port(),
+        );
+        let config = Config::from_yaml(&yaml).expect("the chain must parse");
         let proxy = start_full_proxy_with_registry(&config, &registry());
         Self {
             backend,
