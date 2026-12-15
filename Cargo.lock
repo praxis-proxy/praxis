@@ -3790,6 +3790,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
+ "clap",
  "futures",
  "h2",
  "http",

@@ -19,12 +19,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Embedded servers can validate and dump effective configuration through
+  `ServerComposition`. The opt-in `composition-config` feature lets a
+  distribution bundle fallback YAML. An explicit config file or local
+  `praxis.yaml` takes precedence. A broken local symlink now reports a
+  configuration error instead of loading the fallback (#1086).
 - Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
   `cmf.llm_input` allows an inference request and before the upstream call,
   keyed on the resolved model and identity. Denial is HTTP 429 with
   `Retry-After`; a request the content policy denies is not counted by this
   stage (`ratelimit.post_identity` may still count it earlier).
-
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a

@@ -45,6 +45,7 @@ compile_error!(
 #[cfg(all(unix, feature = "overload-actions"))]
 pub mod allocator;
 mod composition;
+mod dump;
 mod fd_limit;
 #[cfg(feature = "jobs-config")]
 pub(crate) mod jobs;

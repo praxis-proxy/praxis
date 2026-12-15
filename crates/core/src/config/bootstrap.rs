@@ -67,6 +67,21 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
+    /// Select the explicit path or local `praxis.yaml`. Only a missing directory
+    /// entry permits fallback. Keep dangling links and inaccessible paths so
+    /// [`Self::read`] reports the operator's configuration error.
+    #[must_use]
+    pub fn resolve_path(explicit: Option<&str>) -> Option<PathBuf> {
+        if let Some(path) = explicit {
+            return Some(PathBuf::from(path));
+        }
+        let local = PathBuf::from("praxis.yaml");
+        match local.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(_) | Err(_) => Some(local),
+        }
+    }
+
     /// Read the config file at `path`.
     ///
     /// Uses the same size-capped reader as the reload path, so a special

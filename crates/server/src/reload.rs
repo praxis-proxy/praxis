@@ -3630,6 +3630,83 @@ filter_chains:
         .expect("reload must reuse the custom registry and resolve the custom filter");
     }
 
+    /// Pingora constructs a serving connector before calling the downstream
+    /// validator. Give it fixture roots even on hosts without keychain access.
+    #[cfg(all(target_os = "macos", feature = "pingora"))]
+    fn run_parity_with_fixture_roots() -> bool {
+        const ROOTS: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tls/tests/fixtures/svid/chain/roots.pem"
+        );
+        if std::env::var("SSL_CERT_FILE").as_deref() == Ok(ROOTS) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reload::tests::downstream_rejection_matches_across_all_four_paths",
+            ])
+            .env("SSL_CERT_FILE", ROOTS)
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        true
+    }
+
+    /// One downstream rule rejects the same input in every command and on reload.
+    #[test]
+    fn downstream_rejection_matches_across_all_four_paths() {
+        #[cfg(all(target_os = "macos", feature = "pingora"))]
+        if run_parity_with_fixture_roots() {
+            return;
+        }
+        let (live, old_config, registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
+        let mut candidate = valid_config();
+        candidate.insecure_options.allow_root = true;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_yaml::to_string(&candidate).unwrap()).unwrap();
+        let explicit = Some(file.path().to_str().unwrap());
+        let composition = || {
+            ServerComposition::standard().add_pipeline_validator(|ctx| {
+                Err(crate::CompositionError::new(format!(
+                    "rejected listener {}",
+                    ctx.listener().name
+                )))
+            })
+        };
+        let (config, baseline, _) = composition().load_config(explicit).unwrap();
+        let startup = crate::try_run_server_with_composition(config, composition(), baseline, None).unwrap_err();
+        let mut output = Vec::new();
+        let dump = composition().dump_config(explicit, &mut output).unwrap_err();
+        let validation = composition().load_and_validate(explicit).unwrap_err();
+        let (_, pipeline) = composition().into_parts();
+        let reload = reload_pipelines(
+            &candidate,
+            &old_config,
+            &registry,
+            &live,
+            &meta,
+            &cluster_meta,
+            &shutdown,
+            None,
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_slow_start_registry(),
+            &empty_subrequest_client(),
+            None,
+            &pipeline,
+        )
+        .unwrap_err();
+        for error in [startup, validation, dump, reload] {
+            assert!(error.to_string().contains("rejected listener web"), "{error}");
+        }
+        assert!(output.is_empty());
+    }
+
     #[test]
     fn reload_preserves_downstream_extensions() {
         let (live, old_config, registry, shutdown, meta, cluster_meta) = setup_live_pipelines();

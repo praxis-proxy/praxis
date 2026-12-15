@@ -5,6 +5,24 @@ Praxis reads one YAML file, passed as a CLI argument or through the
 `examples/configs/`, and each filter's options are in the
 [Filter Reference](../filters/reference.md).
 
+## Embedded configuration sources
+
+With the `composition-config` Cargo feature, an embedding binary can supply
+bundled YAML through `ServerComposition::with_fallback_config`. An explicit
+path takes precedence, followed by `praxis.yaml` in the working directory.
+An unreadable or invalid selected file returns an error. Each file supplies
+the entire configuration.
+
+Use `load_config` to retain the file and its original contents for reload.
+Use `load_and_validate` or `dump_config` to check the same composition
+without starting workers. The bundled fallback has no file to watch.
+
+```console
+cargo run -p praxis-proxy --features composition-config --example composition_config
+cargo run -p praxis-proxy --features composition-config --example composition_config \
+  -- -c examples/configs/operations/runtime-services.yaml
+```
+
 ## Structure
 
 ```yaml

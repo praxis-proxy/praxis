@@ -18,7 +18,6 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod commands;
-mod dump;
 
 use std::process::ExitCode;
 
@@ -115,21 +114,8 @@ fn main() -> ExitCode {
 /// compares against are all the same bytes. Exits on failure: tracing is not
 /// up yet, so there is nothing to flush.
 fn load_serving_config(explicit: Option<&str>) -> (Config, Option<ConfigFile>, DeprecationWarnings) {
-    let config_path = praxis::resolve_config_path(explicit);
-    let config_file = config_path
-        .as_deref()
-        .map(ConfigFile::read)
-        .transpose()
-        .unwrap_or_else(|error| praxis::fatal(&error));
-    // Validation warns before the configured subscriber can exist.
-    let (config, warnings) = praxis::with_bootstrap_logging(|| {
-        let yaml = config_file
-            .as_ref()
-            .map_or(praxis_core::config::DEFAULT_CONFIG, |file| file.content.as_str());
-        Config::from_yaml_with_deprecations(yaml)
-    })
-    .unwrap_or_else(|error| praxis::fatal(&error));
-    (config, config_file, warnings)
+    praxis::with_bootstrap_logging(|| praxis::ServerComposition::standard().load_config(explicit))
+        .unwrap_or_else(|error| praxis::fatal(&error))
 }
 
 // -----------------------------------------------------------------------------

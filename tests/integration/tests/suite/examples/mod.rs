@@ -33,6 +33,8 @@ mod cloud_events;
 mod cluster_base_path;
 mod cluster_max_connections;
 mod cluster_references;
+#[cfg(feature = "composition-config")]
+mod composition_config;
 mod conditional_filters;
 mod credential_injection;
 mod credential_injection_env_vars;
