@@ -20,7 +20,7 @@ use ppe::prelude::{
     PluginFactory, PluginInstance, PluginResult, TypedHandlerAdapter,
 };
 use praxis_core::config::Config;
-use praxis_test_utils::{free_port, start_backend_with_shutdown, start_proxy};
+use praxis_test_utils::{ProxyGuard, free_port, start_backend_with_shutdown, start_proxy};
 use tokio::sync::Notify;
 
 // -----------------------------------------------------------------------------
@@ -58,7 +58,7 @@ async fn a_parked_response_hook_does_not_stall_a_sibling_http2_stream() {
     let policy = dir.path().join("policy.yaml");
     std::fs::write(&policy, policy_yaml()).expect("write policy");
     let backend = start_backend_with_shutdown(COMPLETION);
-    let proxy = start_proxy(&proxy_config(
+    let proxy = start_resident_proxy(&proxy_config(
         free_port(),
         backend.port(),
         policy.to_str().expect("utf8 path"),
@@ -200,6 +200,16 @@ routes:
         - "run(park)"
 "#
     )
+}
+
+/// Start a proxy for `config` that runs until the test process exits.
+///
+/// Pingora's no-steal runtime records each worker's runtime handles in a
+/// process-wide thread-local that outlives the thread. After a stopped
+/// proxy's workers exit, threads that reuse their IDs, such as other tests'
+/// proxy workers, are handed the dead runtime and drop their connections.
+fn start_resident_proxy(config: &Config) -> &'static ProxyGuard {
+    Box::leak(Box::new(start_proxy(config)))
 }
 
 /// A proxy with one runtime thread and work stealing off, running the
