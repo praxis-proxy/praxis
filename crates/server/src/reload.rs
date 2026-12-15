@@ -3699,6 +3699,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &pipeline,
+            None,
         )
         .unwrap_err();
         for error in [startup, validation, dump, reload] {
