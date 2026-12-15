@@ -47,6 +47,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Staged cluster callouts reject cloud metadata addresses in configured endpoints
+  and DNS results, even when private upstreams are allowed.
+
 - HTTP upstreams fall back across the addresses their name resolves to. When
   a TCP connect is refused, has no route, or times out, the next checked
   address is dialed within the attempt's connect budget

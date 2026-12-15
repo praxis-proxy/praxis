@@ -310,6 +310,47 @@ async fn staged_cluster_private_hostname_policy_reaches_peer_resolution() {
 }
 
 #[tokio::test]
+async fn staged_cluster_rejects_dns_resolved_cloud_metadata_with_private_opt_in() {
+    use praxis_core::connectivity::peer::seed_dns;
+
+    // A local refusal must leave the breaker closed for the next call.
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(
+        "- filter: circuit_breaker
+  clusters:
+    - name: metadata-test
+      consecutive_failures: 1
+      recovery_window_secs: 30",
+    )
+    .unwrap();
+    let mut pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).unwrap();
+    pipeline.set_allow_private_upstreams(true);
+    let pipeline = Arc::new(pipeline);
+    let executor = executor(Duration::from_secs(2));
+
+    for (host, ip) in [
+        ("staged-cluster-metadata.invalid", "169.254.169.254"),
+        ("staged-cluster-mapped.invalid", "::ffff:169.254.169.254"),
+    ] {
+        seed_dns(host, &[ip.parse().unwrap()]);
+        let yaml = format!("name: metadata-test\nendpoints: ['{host}:80']");
+        let declared: Cluster = serde_yaml::from_str(&yaml).unwrap();
+        let cluster = ClusterRef::resolve(&declared).unwrap();
+        let dialed = super::DialedEndpoint::default();
+        let mut extensions = staged(&cluster);
+        extensions.insert(dialed.clone());
+
+        let error = run_buffered(&executor, &pipeline, &get(), extensions)
+            .await
+            .expect_err("metadata must be rejected before the dial");
+        assert_eq!(dialed.get(), None, "attempted a dial for {ip}");
+        assert!(
+            error.to_string().contains("resolved to a cloud metadata address"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn staged_cluster_dials_a_cluster_endpoint() {
     let (addr, backend) = spawn_raw_backend(OK).await;

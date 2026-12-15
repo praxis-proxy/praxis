@@ -1372,6 +1372,21 @@ impl FilteredSubrequestExecutor {
                 let built = build_peers(&upstream, &fallback_addresses, pipeline.allow_private_upstreams(), attempt_deadline).await;
                 let peers_timed_out = built.is_none();
                 let peers = built.unwrap_or_default();
+                // Binding checks literal endpoints. Check the actual dial
+                // addresses too, before adding credentials or using a pooled connection.
+                #[cfg(feature = "chain-binding")]
+                if let Some(pinned) = &pinned_cluster
+                    && peers.iter().filter_map(|(_, peer)| peer.as_ref().ok()).any(|peer| {
+                        praxis_core::connectivity::classify_ip(&peer.address.ip()).is_cloud_metadata()
+                    })
+                {
+                    // Release the circuit token neutrally on a local policy refusal.
+                    in_transport_inner.store(false, Ordering::Release);
+                    return Err(format!(
+                        "filtered_subrequest: cluster '{}' resolved to a cloud metadata address",
+                        pinned.cluster.name()
+                    ).into());
+                }
                 filter_ctx.upstream_reached = true;
                 let mut sub_headers = header_base.clone();
                 apply_request_header_mutations(&mut sub_headers, &filter_ctx);
