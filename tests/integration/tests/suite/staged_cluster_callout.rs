@@ -335,6 +335,31 @@ fn cluster_callout_injects_credential_for_staged_cluster() {
 }
 
 #[test]
+fn cluster_callout_runs_the_request_head_phase() {
+    let echo = start_header_echo_backend();
+    let outbound = "\n            - filter: head_classifier\n              rules:\n                \
+                    - path_prefix: /callout\n                  class: lookup\n            \
+                    - filter: headers\n              conditions:\n                - when:\n                    \
+                    headers:\n                      x-praxis-head-class: lookup\n              request_set:\n                \
+                    - name: X-Callout-Class\n                  value: lookup\n";
+    let config = config(free_port(), outbound, &cluster_yaml(&[echo.port()], ""), Mode::Buffered);
+    let proxy = start_full_proxy_with_registry(&config, &registry());
+
+    let (status, body) = http_get(proxy.addr(), "/", None);
+
+    let body = body.to_ascii_lowercase();
+    assert_eq!(status, 200, "the echo backend answered: {body}");
+    assert!(
+        body.contains("x-callout-class: lookup"),
+        "a request filter must see the class the head hook published: {body}"
+    );
+    assert!(
+        !body.contains("x-praxis-head-class"),
+        "the reserved class header must not reach the backend: {body}"
+    );
+}
+
+#[test]
 fn cluster_callout_fails_over_to_second_endpoint() {
     let dead = free_port();
     let live = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive");

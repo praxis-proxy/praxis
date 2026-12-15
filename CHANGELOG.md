@@ -28,6 +28,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Filtered HTTP callouts run the `on_request_head` hooks of their outbound
+  chain, once per callout, before body hooks and routing (#1811). What a head
+  hook publishes is visible to both, and a head rejection ends the callout
+  before the body is processed or an upstream dialed. Before, callouts skipped
+  these hooks, so a `head_classifier` in an outbound chain did nothing. A
+  `policy` there now rate-limits and authenticates at the head where it can,
+  so its denial comes before a 413 for an oversized body.
+  `iterative_request_router` steps are unchanged.
+
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
   `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
