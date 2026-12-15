@@ -548,24 +548,7 @@ async fn a_session_message_without_a_method_needs_no_opt_in() {
 async fn an_unclassified_message_that_could_call_a_tool_is_refused() {
     let opted_in = session_policy(TOOL_ROUTE);
     let not_opted_in = policy(PLAIN_TOOL_ROUTE);
-    for (method, body) in [
-        (Method::DELETE, Some("{}")),
-        (Method::POST, None),
-        (
-            Method::POST,
-            Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#),
-        ),
-        (
-            Method::POST,
-            Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"method":"tools/call"}"#),
-        ),
-        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{}}"#)),
-        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":null,"result":{}}"#)),
-        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":1,"id":2,"result":{}}"#)),
-        (Method::POST, Some(r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#)),
-        (Method::POST, Some(r#"{"jsonrpc":"1.0","id":1,"result":{}}"#)),
-        (Method::PUT, Some(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)),
-    ] {
+    for (method, body) in unclassified_messages() {
         for policy in [&opted_in, &not_opted_in] {
             let req = caller_request(method.clone());
             let mut ctx = context(&req);
@@ -578,6 +561,19 @@ async fn an_unclassified_message_that_could_call_a_tool_is_refused() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_dressed_as_a_response_goes_to_its_inference_route() {
+    let routes = format!("{PLAIN_TOOL_ROUTE}  - llm: \"*\"\n    authorization: {{ pre_invocation: [deny] }}\n");
+    let policy = policy(&routes);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    let body = r#"{"jsonrpc":"2.0","id":1,"result":{},"model":"gpt-4o","messages":[]}"#;
+
+    let action = judge(&policy, &mut ctx, Some(Bytes::from_static(body.as_bytes()))).await;
+
+    assert!(matches!(action, FilterAction::Reject(_)), "{action:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -919,6 +915,40 @@ fn session_messages() -> Vec<(Method, Option<Bytes>)> {
                 br#"{"jsonrpc":"2.0","id":4,"error":{"code":-1,"message":"no"}}"#,
             )),
         ),
+    ]
+}
+
+/// Messages with no classified method that a tool call could hide in.
+fn unclassified_messages() -> Vec<(Method, Option<&'static str>)> {
+    vec![
+        (Method::DELETE, Some("{}")),
+        (Method::POST, None),
+        (
+            Method::POST,
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#),
+        ),
+        (
+            Method::POST,
+            Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"method":"tools/call"}"#),
+        ),
+        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{}}"#)),
+        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":null,"result":{}}"#)),
+        (Method::POST, Some(r#"{"jsonrpc":"2.0","id":1,"id":2,"result":{}}"#)),
+        (Method::POST, Some(r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#)),
+        (Method::POST, Some(r#"{"jsonrpc":"1.0","id":1,"result":{}}"#)),
+        (
+            Method::POST,
+            Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"Method":"tools/call"}"#),
+        ),
+        (
+            Method::POST,
+            Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"params":{"name":"echo"}}"#),
+        ),
+        (
+            Method::POST,
+            Some(r#"{"jsonrpc":"2.0","id":1,"result":{},"model":"gpt-4o","messages":[]}"#),
+        ),
+        (Method::PUT, Some(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)),
     ]
 }
 

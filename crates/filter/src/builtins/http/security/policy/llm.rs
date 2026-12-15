@@ -179,18 +179,20 @@ impl ParsedLlmRequest {
             .any(|key| self.0.get(key).is_some_and(serde_json::Value::is_string))
     }
 
-    /// Whether the body is one JSON-RPC response: version `2.0`, a string or
-    /// number `id`, exactly one of `result` and `error`, and no `method`.
+    /// Whether the body is one JSON-RPC response and nothing else: exactly the
+    /// keys `jsonrpc` (`2.0`), `id` (a string or number), and one of `result`
+    /// and `error`.
     ///
-    /// Such a message answers a server's request, so it cannot call a tool.
+    /// Such a message answers a server's request. With no other key it can
+    /// neither call a tool nor ask a model for anything.
     pub(super) fn is_json_rpc_response(&self) -> bool {
         let Some(message) = self.0.as_object() else {
             return false;
         };
-        message.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
-            && !message.contains_key("method")
+        message.len() == 3
+            && message.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
             && message.get("id").is_some_and(|id| id.is_string() || id.is_number())
-            && message.contains_key("result") != message.contains_key("error")
+            && (message.contains_key("result") || message.contains_key("error"))
     }
 
     /// Whether the body requests a streamed response.
