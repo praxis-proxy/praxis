@@ -608,6 +608,11 @@ pub(super) enum ResponseCustomState {
 /// secret's name and the outcome under the `policy.filter` target, never the value. A response
 /// header that echoes the credential is removed.
 ///
+/// An MCP method that names no tool, prompt or resource, such as `initialize`,
+/// `tools/list` or a notification, is judged by the policy's `http:` routes.
+/// Give the MCP path an `http:` route that opts in, or a router that requires a
+/// credential refuses these methods with `credential.route_not_enabled`.
+///
 /// The caller's credentials are `authorization`, `x-api-key`, every header a
 /// mapping presents on, and the header or cookie each credential this policy
 /// read arrived in. List any other in `strip:`, such as one an earlier filter
@@ -2718,12 +2723,12 @@ impl PolicyFilter {
                 Err(rej) => return Ok(FilterAction::Reject(rej)),
             },
         };
-        Box::pin(self.authorize_http(ctx, &view, identity)).await
+        Box::pin(self.authorize_http(ctx, &view, identity, ReplyFormat::Http)).await
     }
 
     /// Authorize a resolved identity at `http.request`, then attach delegated
     /// tokens and apply request assertions. `Continue` means allowed; the
-    /// caller marks admission.
+    /// caller marks admission. A later credential refusal is rendered as `reply`.
     ///
     /// # Errors
     ///
@@ -2733,8 +2738,9 @@ impl PolicyFilter {
         ctx: &mut HttpFilterContext<'_>,
         view: &RequestView,
         identity: IdentityPayload,
+        reply: ReplyFormat,
     ) -> Result<FilterAction, FilterError> {
-        Self::expect_reply(ctx, ReplyFormat::Http);
+        Self::expect_reply(ctx, reply);
         self.publish_authenticated_identity(ctx, &identity);
         let extensions = Self::extensions_from_identity(view, &identity, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
@@ -2777,15 +2783,19 @@ impl PolicyFilter {
         None
     }
 
-    /// Admit an unclassified HTTP fallback on an inference policy: the gate's identity,
-    /// then HTTP authorization, delegation and assertions when the policy
-    /// installs any; identity alone otherwise.
+    /// Admit a request no entity route judges: the gate's identity, then HTTP
+    /// authorization, delegation and assertions when the policy installs any;
+    /// identity alone otherwise. A later credential refusal is rendered as `reply`.
     ///
     /// # Errors
     ///
     /// Fails when an earlier dispatch lost the context table.
     #[expect(clippy::large_stack_frames, reason = "async handler over large CMF/pipeline types")]
-    async fn admit_http_fallback(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+    async fn admit_http_fallback(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        reply: ReplyFormat,
+    ) -> Result<FilterAction, FilterError> {
         if Self::admission_complete(ctx) {
             return Ok(FilterAction::BodyDone);
         }
@@ -2797,7 +2807,7 @@ impl PolicyFilter {
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
         let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
-        let action = Box::pin(self.authorize_http(ctx, &view, identity)).await?;
+        let action = Box::pin(self.authorize_http(ctx, &view, identity, reply)).await?;
         if !matches!(action, FilterAction::Continue) {
             return Ok(action);
         }
@@ -3565,7 +3575,7 @@ impl HttpFilter for PolicyFilter {
                     target: "policy.filter",
                     "request carries no body; no inference dispatch",
                 );
-                return Box::pin(self.admit_http_fallback(ctx)).await;
+                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::Http)).await;
             }
 
             // A repeated key makes the body mean different things to
@@ -3630,7 +3640,7 @@ impl HttpFilter for PolicyFilter {
             }
             tracing::trace!(target: "policy.filter", "request carries no entity coordinates; no CMF dispatch");
             if self.llm_routes {
-                return Box::pin(self.admit_http_fallback(ctx)).await;
+                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::Http)).await;
             }
             return self.complete_gated_admission(ctx).await;
         };
@@ -3662,6 +3672,12 @@ impl HttpFilter for PolicyFilter {
                 protocol_method = %method,
                 "JSON-RPC method has no entity binding; no CMF dispatch",
             );
+            // Session methods such as `initialize` and `tools/list` name no
+            // entity, so an `http:` route judges them and allows their credential.
+            if self.binds_after_body() {
+                let request_id = ParsedEnvelope::parse(body.as_ref().unwrap_or(&EMPTY_BODY)).id_value();
+                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::JsonRpc(request_id))).await;
+            }
             return self.complete_gated_admission(ctx).await;
         };
         let Some(entity_name) = ctx.filter_metadata.get("mcp.name").map(str::to_owned) else {

@@ -34,7 +34,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the chosen provider's key, or refuses the request with a `credential.*` code.
   A policy with a `request.credential` block needs a filter ahead of it that
   publishes a route decision, and cannot share a pipeline with
-  `credential_injection`. See `policy-routed-credential.yaml`.
+  `credential_injection`. MCP methods that name no tool, prompt or resource,
+  such as `initialize` and `tools/list`, use the policy's `http:` routes, so an
+  `http:` route on the MCP path opts them in. See
+  `policy-routed-credential.yaml`.
 
 - The `policy` filter can run in an `iterative_request_router` step. Steps
   after the first carry no caller headers, so authenticate the caller ahead of

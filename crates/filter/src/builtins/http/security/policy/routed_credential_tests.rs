@@ -69,6 +69,13 @@ const HTTP_ROUTE: &str =
 const TOOL_ROUTE: &str =
     "routes:\n  - tool: echo\n    assertions: { request: { credential: { allow: [openai_secret] } } }\n";
 
+/// MCP methods that name no entity, with their request ids.
+const SESSION_METHODS: [(&str, Option<u64>); 3] = [
+    ("initialize", Some(1)),
+    ("tools/list", Some(2)),
+    ("notifications/initialized", None),
+];
+
 /// One chat completion.
 const COMPLETION: &str = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
 
@@ -431,6 +438,71 @@ async fn a_tool_call_binds_before_it_is_forwarded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_session_method_binds_under_an_http_route() {
+    let policy = session_policy(TOOL_ROUTE);
+    for (method, id) in SESSION_METHODS {
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        let id = id.map(serde_json::Value::from);
+        call_session_method(&policy, &mut ctx, method, id.as_ref()).await;
+        publish(&mut ctx, openai("openai"));
+
+        let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+        assert!(matches!(action, FilterAction::Continue), "{method}: {action:?}");
+        assert_eq!(credentials_sent(&ctx), [bearer()], "{method}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_session_method_needs_an_http_route_that_opts_in() {
+    let policy = policy(TOOL_ROUTE);
+    let id = serde_json::json!("init-1");
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    call_session_method(&policy, &mut ctx, "initialize", Some(&id)).await;
+    publish(&mut ctx, openai("openai"));
+
+    let rejection = refused(&policy, &mut ctx).await;
+
+    assert_refusal(&rejection, "credential.route_not_enabled", 200);
+    let body = parsed_body(&rejection);
+    assert_eq!(body.get("id"), Some(&id));
+    assert_eq!(credentials_sent(&ctx), [], "every caller credential goes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_session_method_refused_at_bind_gets_a_json_rpc_error() {
+    let policy = session_policy(TOOL_ROUTE);
+    let id = serde_json::json!(9);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    call_session_method(&policy, &mut ctx, "tools/list", Some(&id)).await;
+    publish(&mut ctx, anthropic("anthropic"));
+
+    let rejection = refused(&policy, &mut ctx).await;
+
+    assert_refusal(&rejection, "credential.reference_not_allowed", 200);
+    let body = parsed_body(&rejection);
+    assert_eq!(body.get("id"), Some(&id));
+    assert_no_provider_key(&ctx);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_session_method_to_a_keyless_upstream_gets_no_key() {
+    let policy = session_policy(TOOL_ROUTE);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    call_session_method(&policy, &mut ctx, "initialize", Some(&serde_json::json!(1))).await;
+    publish(&mut ctx, keyless("vllm"));
+
+    let rejection = refused(&policy, &mut ctx).await;
+
+    assert_refusal(&rejection, "credential.decision_missing", 200);
+    assert_no_provider_key(&ctx);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_decision_for_another_cluster_binds_nothing() {
     let policy = policy(LLM_ROUTE);
     let req = caller_request(Method::POST);
@@ -642,11 +714,21 @@ struct Policy {
 
 /// Build a filter over [`TABLE`] and `rest`.
 fn policy(rest: &str) -> Policy {
+    policy_over(TABLE, rest)
+}
+
+/// Build a filter over `table` and `rest`.
+fn policy_over(table: &str, rest: &str) -> Policy {
     let dir = secrets_dir();
-    let yaml = format!("{}{rest}", TABLE.replace("{dir}", &dir.path().display().to_string()));
+    let yaml = format!("{}{rest}", table.replace("{dir}", &dir.path().display().to_string()));
     let path = write(&dir, "policy.yaml", &yaml);
     let filter = PolicyFilter::new(filter_config(path), None).expect("the policy must load");
     Policy { _dir: dir, filter }
+}
+
+/// Build a filter over [`TABLE`] whose `http:` route allows the `OpenAI` credential, beside `rest`.
+fn session_policy(rest: &str) -> Policy {
+    policy(&format!("{rest}{}", HTTP_ROUTE.trim_start_matches("routes:\n")))
 }
 
 /// An opted-in policy that reads the caller's API key from `source`.
@@ -738,6 +820,27 @@ async fn call_tool(policy: &Policy, ctx: &mut HttpFilterContext<'_>, id: &serde_
         "params": { "name": tool, "arguments": {} },
     });
     evaluate(policy, ctx, &call.to_string()).await;
+}
+
+/// Evaluate one classified MCP method that names no entity.
+async fn call_session_method(
+    policy: &Policy,
+    ctx: &mut HttpFilterContext<'_>,
+    method: &str,
+    id: Option<&serde_json::Value>,
+) {
+    ctx.filter_metadata
+        .insert("mcp.method", method)
+        .expect("the entry must fit");
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("jsonrpc".to_owned(), "2.0".into());
+    envelope.insert("method".to_owned(), method.into());
+    envelope.insert("params".to_owned(), serde_json::json!({}));
+    if let Some(id) = id {
+        envelope.insert("id".to_owned(), id.clone());
+    }
+    let envelope = serde_json::Value::Object(envelope);
+    evaluate(policy, ctx, &envelope.to_string()).await;
 }
 
 /// The rejection `on_request` must return.

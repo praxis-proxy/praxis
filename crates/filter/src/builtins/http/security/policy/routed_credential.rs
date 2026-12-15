@@ -218,7 +218,7 @@ pub(super) fn bind_unavailable(cause: &str) -> Refusal {
 pub(super) fn route_not_enabled() -> Refusal {
     log_refusal(
         ROUTE_NOT_ENABLED_CODE,
-        "the router requires a credential on a route that does not opt in",
+        "the router requires a credential that no allow covers here; an MCP session method needs an http route that allows one",
     )
 }
 
