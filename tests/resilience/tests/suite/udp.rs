@@ -10,7 +10,7 @@ use std::{
 
 use praxis_test_utils::{
     PraxisProcess, free_port, http_get,
-    udp::{Backend, listener_addr, socket, wait_ready},
+    udp::{Backend, listener_addr, receive, socket, wait_ready},
 };
 
 // -----------------------------------------------------------------------------
@@ -107,6 +107,73 @@ fn udp_idle_one_way_flow_releases_capacity_and_logs_once() -> Result<(), Box<dyn
 }
 
 #[test]
+fn udp_generations_preserve_associations_and_reject_restart_only_changes() -> Result<(), Box<dyn std::error::Error>> {
+    for mode in ["per_session", "per_packet"] {
+        let addr = listener_addr()?;
+        let old = Backend::bind("127.0.0.1:0")?;
+        let new = Backend::bind("127.0.0.1:0")?;
+        let web = addr.to_string();
+        let process = PraxisProcess::spawn_with_env(
+            &config(addr, &old, mode, "", Some("old"))?,
+            &web,
+            &[("RUST_LOG", "info")],
+        );
+
+        let client = socket("127.0.0.1:0")?;
+        client.send_to(b"before", addr)?;
+        let (_, peer) = old.next_packet()?;
+
+        process.write_config(&config(addr, &new, mode, "", Some("new"))?);
+        wait_reload_log(&process, "config reload complete");
+
+        let probe = socket("127.0.0.1:0")?;
+        probe.send_to(b"probe", addr)?;
+
+        assert_eq!(new.next_packet()?.0, b"probe", "new flows must use the new pool");
+        assert_eq!(
+            http_get(&web, "/", None),
+            (200, "new".to_owned()),
+            "HTTP must publish the same reload generation"
+        );
+        old.socket.send_to(b"delayed", peer)?;
+
+        assert_eq!(
+            receive(&client)?,
+            (b"delayed".to_vec(), addr),
+            "pre-reload association must still accept delayed replies"
+        );
+        client.send_to(b"after", addr)?;
+        let selected = if mode == "per_session" { &old } else { &new };
+        let (after, observed_peer) = selected.next_packet()?;
+
+        assert_eq!(after, b"after", "forwarding should continue across reload");
+        if mode == "per_session" {
+            assert_eq!(observed_peer, peer, "per-session flow must retain its upstream socket");
+        }
+
+        process.write_config(&config(addr, &old, mode, ", max_sessions: 7", Some("rejected"))?);
+        wait_reload_log(&process, "config reload rejected");
+
+        assert_eq!(
+            http_get(&web, "/", None),
+            (200, "new".to_owned()),
+            "a rejected UDP change must preserve the HTTP generation"
+        );
+
+        let fresh = socket("127.0.0.1:0")?;
+        fresh.send_to(b"still new", addr)?;
+
+        assert_eq!(
+            new.next_packet()?.0,
+            b"still new",
+            "a rejected reload must preserve the last valid UDP pool"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn udp_metrics_without_listener_labels_aggregate_two_relays() -> Result<(), Box<dyn std::error::Error>> {
     let first = listener_addr()?;
     let second = listener_addr()?;
@@ -165,6 +232,52 @@ listeners:
     Ok(())
 }
 
+#[test]
+fn udp_per_packet_http_only_reload_reuses_sole_association() -> Result<(), Box<dyn std::error::Error>> {
+    let addr = listener_addr()?;
+    let backend = Backend::bind("127.0.0.1:0")?;
+    let limits = ", max_upstream_associations: 1";
+    let web = addr.to_string();
+
+    let process = PraxisProcess::spawn_with_env(
+        &config(addr, &backend, "per_packet", limits, Some("old"))?,
+        &web,
+        &[("RUST_LOG", "info")],
+    );
+
+    let client = socket("127.0.0.1:0")?;
+    client.send_to(b"before", addr)?;
+    let (before, peer) = backend.next_packet()?;
+
+    assert_eq!(before, b"before", "the client must occupy the sole association");
+    process.write_config(&config(addr, &backend, "per_packet", limits, Some("new"))?);
+    wait_reload_log(&process, "config reload complete");
+
+    assert_eq!(
+        http_get(&web, "/", None),
+        (200, "new".to_owned()),
+        "HTTP must serve the new generation"
+    );
+    client.send_to(b"after", addr)?;
+    let (after, same_peer) = backend.next_packet()?;
+
+    assert_eq!(after, b"after", "reload must preserve packet forwarding at capacity");
+    assert_eq!(
+        peer, same_peer,
+        "an HTTP-only reload must reuse the connected UDP socket"
+    );
+
+    backend.socket.send_to(b"reply", same_peer)?;
+
+    assert_eq!(
+        receive(&client)?,
+        (b"reply".to_vec(), addr),
+        "reused association must retain the client return path"
+    );
+
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -207,6 +320,20 @@ shutdown_timeout_secs: 2
 shutdown_drain_delay_secs: 0
 "
     ))
+}
+
+/// A successful reload is logged after all listener pipelines have been swapped.
+fn wait_reload_log(process: &PraxisProcess, message: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+
+    loop {
+        let logs = process.logs();
+        if logs.contains(message) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "missing {message}: {logs}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 /// Scrape until the relay has published the observed transition.
