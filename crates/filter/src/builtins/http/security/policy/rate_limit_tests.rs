@@ -125,7 +125,6 @@ global:
 // -----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "one request sequence")]
 async fn over_the_address_limit_is_429_with_retry_after_and_allowlisted_fields() {
     let (_dir, path, _calls) = l7_address_limit("test/rl-l7", 2);
     let filter = filter(path);
@@ -145,16 +144,9 @@ async fn over_the_address_limit_is_429_with_retry_after_and_allowlisted_fields()
     keys.sort();
     assert_eq!(
         keys,
-        [
-            "code",
-            "limit",
-            "message",
-            "remaining",
-            "retry_after_seconds",
-            "window_seconds"
-        ]
+        ["code", "message", "retry_after_seconds"],
+        "the counter's limit, remaining and window stay out of the body"
     );
-    assert_eq!(json["limit"], 2);
     assert!(
         matches!(header_phase(&filter, Some("alice"), 2).await, FilterAction::Continue),
         "another address has its own counter"
@@ -218,6 +210,9 @@ async fn a_tool_route_counts_each_subject_separately_and_keeps_the_json_rpc_id()
     let json = body(&denied);
     assert_eq!(json["id"], "call-7");
     assert_eq!(json["error"]["data"]["violation"], "ratelimit.exceeded");
+    for key in ["limit", "remaining", "window_seconds"] {
+        assert!(json["error"]["data"].get(key).is_none(), "{key} leaked: {json}");
+    }
     assert!(matches!(tool_call(&filter, "bob").await, FilterAction::BodyDone));
 }
 
