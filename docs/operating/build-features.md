@@ -145,7 +145,7 @@ connection, so lean-build checks work. Library consumers that depend on
 | `bandwidth` | off (experimental) | The `bandwidth_limit` filter, shared byte budgets, and HTTP/TCP pacing. | Enable `praxis-proxy/bandwidth` for the server and listener adapters. |
 | `cloud-events-filter` | off (experimental) | The `cloud_events` filter. | On for event export. Adds `chrono` and `url`. |
 | `upstream-binding` | off (experimental) | Logical upstream binding. | On when a pipeline gates filters on the bound cluster's application metadata or dispatches from the binding. Implied by `iterative-request-router` and `bound-upstream-request-body`. |
-| `candidate-constraints` | off (experimental) | PPE candidate-constraint support: the `policy` filter retains a typed constraint and a `load_balancer` with `cluster_source: policy_candidates` publishes matching logical-cluster names. Requires `policy-engine` and the filter's `candidate-constraints` feature. | On for a downstream router that consumes policy-eligible logical clusters. Publication only: this feature neither selects a cluster nor enforces the downstream choice. |
+| `candidate-constraints` | off (experimental) | Policy-eligible logical-cluster publication. | On for a downstream router that consumes policy-eligible logical clusters. |
 | `iterative-request-router` | off (experimental) | The `iterative_request_router` filter. | On for callout and failover pipelines (the AI gateway relies on it). No extra dependencies; pulls in `upstream-binding`. |
 | `router-json-aliases` | off (experimental) | The `router` filter's JSON-alias body-routing groundwork. | Groundwork only, not wired into routing. |
 | `slow-start` | off (experimental) | Per-cluster `slow_start` config. | The key is rejected unless the feature is on. |
@@ -178,6 +178,12 @@ experimental build in production. Details beyond the table:
 - **`cloud-events-filter`**: serializes a request into a CloudEvent and ships
   it to a configured HTTP receiver. Delivery is best-effort and never changes
   the client response.
+- **`candidate-constraints`**: the `policy` filter retains PPE's typed
+  candidate constraint. A `load_balancer` with
+  `cluster_source: policy_candidates` publishes logical cluster names whose
+  labels match it. This requires `policy-engine` and
+  `candidate-constraints`. It does not select a cluster or enforce the
+  downstream router's choice.
 - **`upstream-binding`**: a `router` in a pipeline that reads the binding
   publishes the matched cluster once per request, `bound_upstream`
   conditions match on that cluster's application metadata, and a

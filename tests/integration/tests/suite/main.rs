@@ -103,6 +103,8 @@ mod pingora_response_trailers;
 mod pipelines_admin;
 #[cfg(feature = "policy-builtins")]
 mod policy_boundary;
+#[cfg(all(feature = "candidate-constraints", feature = "policy-builtins"))]
+mod policy_candidate_constraints;
 #[cfg(feature = "policy-engine")]
 mod policy_limit_headers;
 mod process_logging;
