@@ -44,9 +44,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   deliver: a router `path` or `path_prefix`, a `head_classifier` rule
   `path_prefix`, or a `when`/`unless` path in any chain the listener reaches.
   The error names the listener, the chain, the key path within the chain
-  (such as `filters[1].routes[0].path_prefix`) and the path, and gives the
-  canonical spelling. A reload that adds such a path is refused and the old
-  config keeps serving.
+  (such as `filters[1].routes[0].path_prefix`) and the path. For a path with
+  a canonical spelling, the error gives it. A backslash, a malformed escape, a
+  `..` segment, or an escaped slash under `reject` has none, so the error gives
+  the reason and the fix instead. A reload that adds such a path is refused
+  and the old config keeps serving.
 
   **Migration:** write the path the way the error suggests (`//admin` becomes
   `/admin`, `/a%3ab` becomes `/a%3Ab`, `/%7Euser` becomes `/~user`).
@@ -56,6 +58,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `path_rewrite` or `url_rewrite` earlier in the chain produces the old
   spelling (`/%61dmin`), change its target to the new one (`/admin`) too, or
   the router compares the rewritten path against the new rule and misses.
+
+  Request paths are not canonicalized yet and the router compares them
+  literally, so until admission starts canonicalizing, a request still sent in
+  the old spelling (`/%7Euser`) misses the rewritten rule (`/~user`). Before
+  upgrading, confirm clients send the canonical spelling. If they don't,
+  either set `path_normalization: none` on the listener to keep the existing
+  rule unchecked, or wait for the release that canonicalizes request paths.
 
 ## [0.9.0-beta] - 2026-12-14
 
