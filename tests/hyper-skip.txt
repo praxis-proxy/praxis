@@ -58,6 +58,7 @@ protocol_parsing::request_target_exceeding_parser_limit_rejected
 
 # Hedged requests: the hyper data path does not race hedges.
 examples::hedged_requests::hedged_request_returns_the_faster_endpoint
+route_decision::a_hedged_copy_stays_in_the_decided_cluster
 
 # Interim 1xx responses: hyper's server cannot relay a 103 to the client.
 response_attempt_client_spans_record_final_status_and_actual_close
