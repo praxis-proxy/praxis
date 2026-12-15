@@ -503,6 +503,55 @@ async fn an_mcp_session_method_to_a_keyless_upstream_gets_no_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_bodyless_session_request_binds_under_an_http_route() {
+    let policy = session_policy(TOOL_ROUTE);
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::DELETE, None),
+        (Method::DELETE, Some(Bytes::new())),
+    ] {
+        let req = caller_request(method.clone());
+        let mut ctx = context(&req);
+        let mut body = body;
+        let action = policy
+            .filter
+            .on_request_body(&mut ctx, &mut body, true)
+            .await
+            .expect("policy must decide");
+        assert!(matches!(action, FilterAction::BodyDone), "{method}: {action:?}");
+        publish(&mut ctx, openai("openai"));
+
+        let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+        assert!(matches!(action, FilterAction::Continue), "{method}: {action:?}");
+        assert_eq!(credentials_sent(&ctx), [bearer()], "{method}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclassified_request_that_could_be_a_tool_call_is_refused() {
+    let opted_in = session_policy(TOOL_ROUTE);
+    let not_opted_in = policy("routes:\n  - tool: echo\n    authorization: { pre_invocation: [allow] }\n");
+    for (policy, method, body) in [
+        (&opted_in, Method::DELETE, Some(Bytes::from_static(b"{}"))),
+        (&opted_in, Method::POST, None),
+        (&not_opted_in, Method::GET, None),
+    ] {
+        let req = caller_request(method.clone());
+        let mut ctx = context(&req);
+        let mut body = body;
+
+        let action = policy
+            .filter
+            .on_request_body(&mut ctx, &mut body, true)
+            .await
+            .expect("policy must decide");
+
+        assert!(matches!(action, FilterAction::Reject(_)), "{method}: {action:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_decision_for_another_cluster_binds_nothing() {
     let policy = policy(LLM_ROUTE);
     let req = caller_request(Method::POST);

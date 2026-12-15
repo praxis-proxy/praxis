@@ -609,10 +609,11 @@ pub(super) enum ResponseCustomState {
 /// header that echoes the credential is removed.
 ///
 /// An MCP method that names no tool, prompt or resource, such as `initialize`,
-/// `tools/list` or a notification, uses the policy's `http:` routes. Give the
-/// MCP path an `http:` route that opts in, or a router that requires a
-/// credential refuses these methods with `credential.route_not_enabled`. Their
-/// authorization rules go in `global`.
+/// `tools/list` or a notification, uses the policy's `http:` routes. So do a
+/// bodyless `GET` that opens the server's stream and a bodyless `DELETE` that
+/// ends a session. Give the MCP path an `http:` route that opts in, or a router
+/// that requires a credential refuses these requests with
+/// `credential.route_not_enabled`. Their authorization rules go in `global`.
 ///
 /// The caller's credentials are `authorization`, `x-api-key`, every header a
 /// mapping presents on, and the header or cookie each credential this policy
@@ -3346,6 +3347,11 @@ fn carries_no_body(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>) -> bool {
     bodyless_method && body.is_none_or(Bytes::is_empty)
 }
 
+/// Whether the request is an MCP `GET` or `DELETE` that carries no body.
+fn is_bodyless_session_request(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>) -> bool {
+    matches!(ctx.request.method, http::Method::GET | http::Method::DELETE) && body.is_none_or(Bytes::is_empty)
+}
+
 /// Build a missing inference model violation.
 fn missing_model_violation() -> PluginViolation {
     PluginViolation::new("llm.model_missing", "request body carries no usable top-level `model`")
@@ -3566,6 +3572,15 @@ impl HttpFilter for PolicyFilter {
 
         // MCP routes use classifier metadata; inference routes use the body model.
         let Some(method) = ctx.filter_metadata.get("mcp.method").map(str::to_owned) else {
+            // An MCP `GET` stream or session `DELETE` has no body, so it cannot
+            // be a tool call and needs no classifier.
+            if self.mcp_routes && self.binds_after_body() && is_bodyless_session_request(ctx, body.as_ref()) {
+                tracing::trace!(
+                    target: "policy.filter",
+                    "bodyless MCP session request; no CMF dispatch",
+                );
+                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::Http)).await;
+            }
             if self.llm_routes
                 && let Some(rejection) = self.reject_oversized_inference_body(body.as_ref())
             {

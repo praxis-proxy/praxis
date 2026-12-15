@@ -87,12 +87,28 @@ fn a_tool_call_the_route_denies_never_reaches_the_server() {
 }
 
 #[test]
+fn the_server_stream_and_the_session_end_get_the_servers_key() {
+    let gateway = Gateway::start();
+    let token = mint_token(&[]);
+
+    for method in ["GET", "DELETE"] {
+        let raw = gateway.bodyless(method, Some(&token));
+
+        assert_eq!(parse_status(&raw), 200, "{method} must be forwarded: {raw}");
+    }
+    let bearer = vec![("authorization".to_owned(), format!("Bearer {SERVER_KEY}"))];
+    assert_eq!(gateway.credentials(), vec![bearer; 2]);
+}
+
+#[test]
 fn an_unauthenticated_session_never_reaches_the_server() {
     let gateway = Gateway::start();
 
-    let raw = gateway.send(None, &envelope(Some(1), "initialize", &serde_json::json!({})));
+    let initialize = gateway.send(None, &envelope(Some(1), "initialize", &serde_json::json!({})));
+    let stream = gateway.bodyless("GET", None);
 
-    assert_eq!(parse_status(&raw), 401, "{raw}");
+    assert_eq!(parse_status(&initialize), 401, "{initialize}");
+    assert_eq!(parse_status(&stream), 401, "{stream}");
     assert_eq!(gateway.credentials(), Vec::<Vec<_>>::new());
 }
 
@@ -160,6 +176,22 @@ impl Gateway {
                  \r\n\
                  {body}",
                 body.len(),
+            ),
+        )
+    }
+
+    /// Send a bodyless `method` to `/mcp` in an existing session.
+    fn bodyless(&self, method: &str, token: Option<&str>) -> String {
+        let authorization = token.map_or_else(String::new, |token| format!("Authorization: Bearer {token}\r\n"));
+        http_send(
+            self.proxy.addr(),
+            &format!(
+                "{method} /mcp HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 {authorization}\
+                 Mcp-Session-Id: session-1\r\n\
+                 Connection: close\r\n\
+                 \r\n"
             ),
         )
     }
@@ -276,7 +308,10 @@ impl HttpFilter for McpTagger {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-        let message: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap_or_default())?;
+        let Some(body) = body.as_deref().filter(|body| !body.is_empty()) else {
+            return Ok(FilterAction::BodyDone);
+        };
+        let message: serde_json::Value = serde_json::from_slice(body)?;
         if let Some(method) = message.get("method").and_then(serde_json::Value::as_str) {
             ctx.filter_metadata.insert("mcp.method", method)?;
         }
