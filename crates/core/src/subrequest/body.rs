@@ -89,6 +89,12 @@ impl<C: Connector> SubResponseBody<C> {
         });
     }
 
+    /// The absolute stream deadline this body enforces, after every cap.
+    #[must_use]
+    pub const fn stream_deadline(&self) -> Option<tokio::time::Instant> {
+        self.stream_deadline
+    }
+
     /// Pull the next body chunk from the upstream.
     ///
     /// Returns:

@@ -700,7 +700,6 @@ async fn cancelled_pool_release_records_cancel_and_returns_admission() {
     assert!(!metrics.contains(r#"termination="eof""#), "{metrics}");
 }
 
-/// Expiring a live body records a deadline, not a cancel, and returns its permit.
 #[tokio::test(start_paused = true)]
 async fn expired_stream_records_deadline_and_returns_admission() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
