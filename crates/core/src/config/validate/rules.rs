@@ -113,7 +113,7 @@ impl Config {
         );
 
         for listener in &self.listeners {
-            if listener.protocol != ProtocolKind::Tcp && listener.filter_chains.is_empty() {
+            if listener.protocol == ProtocolKind::Http && listener.filter_chains.is_empty() {
                 return Err(ProxyError::Config(format!(
                     "listener '{}': at least one filter chain required for HTTP listeners",
                     listener.name
@@ -327,6 +327,7 @@ fn parse_listener_addresses(
 ) -> Result<Vec<(&crate::config::Listener, SocketAddr)>, ProxyError> {
     listeners
         .iter()
+        .filter(|listener| !listener.protocol.is_udp())
         .map(|listener| {
             listener
                 .address

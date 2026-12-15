@@ -7,6 +7,9 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "udp-proxy")]
+pub(crate) use crate::connectivity::udp_unicast_ip;
+
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
@@ -58,13 +61,31 @@ impl Default for UdpConfig {
     }
 }
 
-
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn udp_unicast_checks_the_address_reached_after_translation() -> Result<(), std::net::AddrParseError> {
+        for (ip, unicast) in [
+            ("64:ff9b::0.0.0.0", false),
+            ("64:ff9b::224.0.0.1", false),
+            ("64:ff9b::255.255.255.255", false),
+            ("::ffff:224.0.0.1", false),
+            ("ff02::1", false),
+            ("64:ff9b::10.0.0.1", true),
+            ("64:ff9b::8.8.8.8", true),
+            ("2001:db8::1", true),
+        ] {
+            assert_eq!(super::udp_unicast_ip(ip.parse()?), unicast, "{ip}");
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn udp_options_round_trip_and_preserve_defaults() -> Result<(), serde_yaml::Error> {
         let defaults: super::UdpConfig = serde_yaml::from_str("{}")?;

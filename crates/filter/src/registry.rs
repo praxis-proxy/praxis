@@ -227,16 +227,19 @@ impl FilterRegistry {
         #[cfg(feature = "bandwidth")]
         {
             let mut registry = self.clone();
+            if protocol.is_udp() {
+                return registry;
+            }
             for (name, entry) in &mut registry.filters {
                 if let RegisteredFilterFactory::Dual { http, tcp, selected } = &mut entry.factory {
-                    let factory = match (protocol, pingora_http1_only) {
-                        (praxis_core::config::ProtocolKind::Http, Some(http1_only)) if name == "bandwidth_limit" => {
+                    let factory = match (protocol == praxis_core::config::ProtocolKind::Http, pingora_http1_only) {
+                        (true, Some(http1_only)) if name == "bandwidth_limit" => {
                             FilterFactory::Http(std::sync::Arc::new(move |config| {
                                 crate::BandwidthLimitFilter::from_pingora_config(config, http1_only)
                             }))
                         },
-                        (praxis_core::config::ProtocolKind::Http, _) => http_builtin(*http),
-                        (praxis_core::config::ProtocolKind::Tcp, _) => tcp_builtin(*tcp),
+                        (true, _) => http_builtin(*http),
+                        (false, _) => tcp_builtin(*tcp),
                     };
                     *selected = Some(factory);
                 }

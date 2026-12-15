@@ -952,6 +952,11 @@ where
         rollback.senders.extend(shutdowns);
     }
 
+    if config.listeners.iter().any(|listener| listener.protocol.is_udp()) {
+        return Err(praxis_core::errors::ProxyError::Config(
+            "UDP runtime registration is unavailable in this build".to_owned(),
+        ));
+    }
     Ok(rollback.finish())
 }
 
