@@ -37,7 +37,10 @@ use crate::{
     filter::HttpFilter,
 };
 #[cfg(feature = "candidate-constraints")]
-use crate::{builtins::http::LoadBalancerFilter, extensions::PolicyCandidateConstraint};
+use crate::{
+    builtins::http::LoadBalancerFilter,
+    extensions::{PolicyCandidateConstraint, PolicyCandidatePublisherConfigured},
+};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -3851,6 +3854,8 @@ async fn skip_to_excludes_skipped_filters_from_response() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![filter_a, filter_b, filter_c],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -3943,6 +3948,8 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![filter_a, filter_b, filter_c],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -4037,6 +4044,8 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
                 vec![],
             ),
         ],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -4120,6 +4129,8 @@ async fn all_executed_filters_run_on_response() {
                 vec![],
             ),
         ],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -4340,6 +4351,8 @@ async fn skipped_filter_skips_its_branches() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![parent],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -5975,6 +5988,13 @@ impl HttpFilter for StreamBufferBodyDoneFilter {
 /// pipeline literal, mirroring what [`FilterPipeline::build`] does.
 fn with_body_indices(mut pipeline: FilterPipeline) -> FilterPipeline {
     pipeline.has_request_completion_observer = super::pipeline_has_request_completion_observer(&pipeline.filters);
+    #[cfg(feature = "candidate-constraints")]
+    {
+        pipeline.has_policy_candidate_publisher = pipeline
+            .filters
+            .iter()
+            .any(|filter| filter.filter.publishes_policy_candidates());
+    }
     let (request, response) = super::body::body_filter_indices(&pipeline.filters);
     pipeline.request_head_filter_indices = super::body::request_head_filter_indices(&pipeline.filters);
     pipeline.shielded_admitter_indices = super::body::shielded_admitter_indices(&pipeline.filters);
@@ -6002,6 +6022,8 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -6454,6 +6476,8 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -6504,6 +6528,8 @@ fn make_pipeline_with_conditions(
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -6554,6 +6580,8 @@ fn make_pipeline_with_response_conditions(
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -7277,6 +7305,8 @@ fn streaming_capability_detected_when_filter_declares_it() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![streaming_pf],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         health_registry: None,
         id_generator: Arc::new(praxis_core::id::IdGenerator::new()),
         kv_stores: None,
@@ -10961,6 +10991,35 @@ async fn a_held_rejection_past_the_end_of_the_walk_keeps_its_response_hook() {
         vec![true, true],
         "the holder must stay paired with its on_response"
     );
+}
+
+#[cfg(feature = "candidate-constraints")]
+#[tokio::test]
+async fn candidate_publisher_marker_is_cached_and_scoped_to_the_active_pipeline() {
+    let publisher = super::test_filters::policy_candidate_publisher(&["eu"]);
+    let outer_pipeline = FilterPipeline::from_filters(vec![publisher]);
+    let step_pipeline = FilterPipeline::from_filters(vec![named_noop_pf(0, "step_policy")]);
+    assert!(outer_pipeline.has_policy_candidate_publisher);
+    assert!(!step_pipeline.has_policy_candidate_publisher);
+
+    let request = crate::test_utils::make_request(Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let mut body = None;
+    drop(
+        outer_pipeline
+            .execute_http_request_body(&mut ctx, &mut body, true)
+            .await
+            .expect("outer pipeline should run"),
+    );
+    assert!(ctx.extensions.get::<PolicyCandidatePublisherConfigured>().is_some());
+
+    drop(
+        step_pipeline
+            .execute_http_request_body(&mut ctx, &mut body, true)
+            .await
+            .expect("step pipeline should run"),
+    );
+    assert!(ctx.extensions.get::<PolicyCandidatePublisherConfigured>().is_none());
 }
 
 #[cfg(feature = "candidate-constraints")]

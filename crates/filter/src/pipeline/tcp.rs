@@ -533,6 +533,8 @@ mod tests {
             has_request_completion_observer: false,
             compression: None,
             filters,
+            #[cfg(feature = "candidate-constraints")]
+            has_policy_candidate_publisher: false,
             record_filter_duration_metrics: false,
             route_templates: Arc::default(),
             health_registry: None,

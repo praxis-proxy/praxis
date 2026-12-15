@@ -4,6 +4,8 @@
 //! Functional integration tests for traffic-management example configurations.
 
 use std::collections::HashMap;
+#[cfg(feature = "candidate-constraints")]
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "candidate-constraints")]
 use praxis_core::config::{Cluster, Config};
@@ -240,11 +242,37 @@ fn cluster_application_metadata_example_reports_selected_modalities() {
 }
 
 #[cfg(feature = "candidate-constraints")]
+/// Records the policy-eligible candidate names visible after their publisher.
+struct PolicyEligibleCandidatesProbe(Arc<Mutex<Option<Vec<String>>>>);
+
+#[cfg(feature = "candidate-constraints")]
+#[async_trait::async_trait]
+impl praxis_filter::HttpFilter for PolicyEligibleCandidatesProbe {
+    fn name(&self) -> &'static str {
+        "policy_eligible_candidates_probe"
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut praxis_filter::HttpFilterContext<'_>,
+    ) -> Result<praxis_filter::FilterAction, praxis_filter::FilterError> {
+        let candidates = ctx
+            .policy_eligible_clusters()
+            .ok_or("policy_candidates should publish an eligible-cluster list")?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        *self.0.lock().unwrap() = Some(candidates);
+        Ok(praxis_filter::FilterAction::Continue)
+    }
+}
+
+#[cfg(feature = "candidate-constraints")]
 #[test]
 fn cluster_candidate_labels_example_proxies_request() {
     let backend_guard = start_backend_with_shutdown("eu-model");
     let proxy_port = free_port();
-    let config = super::load_example_config(
+    let mut config = super::load_example_config(
         "traffic-management/cluster-candidate-labels.yaml",
         proxy_port,
         HashMap::from([("127.0.0.1:3001", backend_guard.port())]),
@@ -266,7 +294,28 @@ fn cluster_candidate_labels_example_proxies_request() {
         "custom labels should survive parsing on the logical cluster"
     );
 
-    let proxy = start_proxy(&config);
+    config
+        .filter_chains
+        .iter_mut()
+        .find(|chain| chain.name == "main")
+        .unwrap()
+        .filters
+        .insert(
+            1,
+            serde_yaml::from_str("filter: policy_eligible_candidates_probe").unwrap(),
+        );
+    let observed = Arc::new(Mutex::new(None));
+    let probe = Arc::clone(&observed);
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "policy_eligible_candidates_probe",
+            praxis_filter::FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(PolicyEligibleCandidatesProbe(Arc::clone(&probe))))
+            })),
+        )
+        .unwrap();
+    let proxy = praxis_test_utils::start_proxy_with_registry(&config, &registry);
     let response = http_send(
         proxy.addr(),
         "GET /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -281,6 +330,11 @@ fn cluster_candidate_labels_example_proxies_request() {
         praxis_test_utils::parse_body(&response),
         "eu-model",
         "the labelled logical cluster should reach its backend"
+    );
+    assert_eq!(
+        observed.lock().unwrap().clone(),
+        Some(vec!["eu_model".to_owned()]),
+        "the publisher should expose the eligible logical-cluster name to later filters"
     );
 }
 
