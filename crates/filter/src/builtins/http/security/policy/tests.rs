@@ -10957,9 +10957,9 @@ fn an_http_route_beside_entity_routes_is_refused_at_load() {
     let yaml = std::fs::read_to_string(&path).expect("read policy");
 
     let refusal = PolicyFilter::http_route_beside_entity_routes(&yaml, /* mcp_routes= */ true)
-        .expect("an authorizing `http:` route beside entity routes gates nothing");
+        .expect("an authorizing `http:` route beside entity routes never gates a tool call");
     assert!(
-        refusal.contains("`global` block"),
+        refusal.contains("`global` block") && refusal.contains("never gate one"),
         "the refusal has to name the remedy, or an operator has nowhere to go; got {refusal}",
     );
     assert_eq!(

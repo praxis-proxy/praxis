@@ -644,7 +644,8 @@ pub(super) enum ResponseCustomState {
 /// classification checks. MCP-only policies with `require_protocol_metadata:
 /// false` still admit unclassified requests on identity alone and warn when
 /// HTTP rules or request assertions exist. Classified non-entity MCP methods
-/// also retain their identity-only admission.
+/// keep identity-only admission, unless a route opts in to a routed
+/// credential, when they use the `http:` routes as described above.
 ///
 /// On a policy with `llm:` routes, any request body without `mcp.method`
 /// metadata that repeats a key within one JSON object, at any depth,
@@ -1492,11 +1493,12 @@ impl PolicyFilter {
         }
         Some(format!(
             "policy: {offenders} `http:` route(s) declare `authorization:` alongside MCP entity \
-             routes. A classified MCP request is evaluated against its entity route, so those \
-             steps never run for a tool, prompt, or resource call and the route would gate \
-             nothing. Move cross-cutting rules into the `global` block, which is layered into \
-             every entity route, or front non-MCP traffic with a separate listener/filter. A \
-             route-scoped `authentication:` list is unaffected and may stay."
+             routes. A tool, prompt, or resource call is evaluated against its entity route, so \
+             those steps never gate one, though they would gate MCP messages that name no entity, \
+             such as `initialize` or the server's stream. Move rules every MCP message must pass \
+             into the `global` block, which every route layers in, or front non-MCP traffic with \
+             a separate listener/filter. A route-scoped `authentication:` list or \
+             `assertions.request.credential` opt-in is unaffected and may stay."
         ))
     }
 
