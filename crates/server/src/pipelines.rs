@@ -139,6 +139,7 @@ pub(crate) fn resolve_pipeline_candidate(
     slow_start_registry: &Arc<praxis_filter::SlowStartRegistry>,
     subrequest_client: &SubRequestClient,
     composition: &PipelineComposition,
+    job_handle: Option<&praxis_filter::jobs::JobHandle>,
 ) -> Result<PipelineCandidate, crate::StartupError> {
     praxis_protocol::tcp::validate_tcp_groups(config)?;
     let health_registry = praxis_core::health::build_health_registry(&config.clusters);
@@ -151,6 +152,7 @@ pub(crate) fn resolve_pipeline_candidate(
         slow_start_registry,
         subrequest_client,
         composition,
+        job_handle,
     )?;
     Ok(PipelineCandidate {
         pipelines,
@@ -191,6 +193,7 @@ pub fn resolve_pipelines(
         &slow_start_registry,
         subrequest_client,
         &PipelineComposition::default(),
+        None,
     )
 }
 
@@ -242,6 +245,7 @@ pub(crate) fn resolve_pipelines_with_composition(
     slow_start_registry: &Arc<praxis_filter::SlowStartRegistry>,
     subrequest_client: &SubRequestClient,
     composition: &PipelineComposition,
+    job_handle: Option<&praxis_filter::jobs::JobHandle>,
 ) -> Result<ListenerPipelines, Box<dyn std::error::Error + Send + Sync>> {
     let registry = runtime_registry(registry, subrequest_client);
     let expanded_chains = ExpandedFilterChains::new(&config.filter_chains);
@@ -289,6 +293,7 @@ pub(crate) fn resolve_pipelines_with_composition(
         #[cfg(feature = "local-http")]
         praxis_protocol::http::local::require_supported_adapter(&pipeline)
             .map_err(|error| format!("listener '{}': {error}", listener.name))?;
+        let listener_job_handle = if listener.job_queue.is_some() { job_handle } else { None };
         configure_pipeline(
             &mut pipeline,
             config,
@@ -297,6 +302,7 @@ pub(crate) fn resolve_pipelines_with_composition(
             &listener_session_stores,
             slow_start_registry,
             subrequest_client,
+            listener_job_handle,
         )
         .map_err(|error| format!("listener '{}': {error}", listener.name))?;
 
@@ -367,6 +373,7 @@ fn configure_pipeline(
     session_stores: &Arc<praxis_filter::SessionStoreRegistry>,
     slow_start_registry: &Arc<praxis_filter::SlowStartRegistry>,
     subrequest_client: &SubRequestClient,
+    job_handle: Option<&praxis_filter::jobs::JobHandle>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     pipeline.configure_body_limits(&config.body_limits, config.insecure_options.allow_unbounded_body)?;
     pipeline.set_record_filter_duration_metrics(config.metrics.filter_duration);
@@ -392,6 +399,10 @@ fn configure_pipeline(
     pipeline.set_session_stores(Arc::clone(session_stores));
     pipeline.set_slow_start_registry(Arc::clone(slow_start_registry));
     pipeline.set_subrequest_client(subrequest_client.clone());
+
+    if let Some(handle) = job_handle {
+        pipeline.set_job_handle(handle.clone());
+    }
 
     // Runtime SSRF / DNS-rebinding control for the HTTP upstream path: the
     // peer builders read this off the pipeline when they resolve a hostname.
@@ -778,6 +789,7 @@ filter_chains:
             &empty_slow_start_registry(),
             &empty_subrequest_client(),
             &composition,
+            None,
         )
         .unwrap();
 
@@ -1409,6 +1421,7 @@ filter_chains:
             &empty_slow_start_registry(),
             &empty_subrequest_client(),
             &composition,
+            None,
         )
         .unwrap();
 
@@ -1447,6 +1460,7 @@ filter_chains:
             &empty_slow_start_registry(),
             &empty_subrequest_client(),
             &composition,
+            None,
         );
         let err = result
             .err()
@@ -1475,6 +1489,7 @@ filter_chains:
             &empty_slow_start_registry(),
             &empty_subrequest_client(),
             &composition,
+            None,
         );
         let err = result
             .err()
@@ -1510,6 +1525,7 @@ filter_chains:
             &empty_slow_start_registry(),
             &empty_subrequest_client(),
             &composition,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1557,6 +1573,7 @@ filter_chains:
             &empty_slow_start_registry(),
             &empty_subrequest_client(),
             &composition,
+            None,
         )
         .unwrap();
 

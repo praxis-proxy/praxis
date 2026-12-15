@@ -42,6 +42,7 @@ pub(super) fn context<'request>(
         metrics_route: None,
         peer_identity: None,
         subrequest_client: None,
+        job_handle: pipeline.job_handle(),
         subrequest_response_mode: praxis_filter::SubRequestResponseMode::Buffered,
         request: req,
         request_body_bytes: 0,
