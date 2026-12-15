@@ -87,6 +87,11 @@ loop, the replay buffer, and error classification.
 2. **Admission and validation.** Memory, file-descriptor, global and
    per-listener limits, then the request-validation rules (Host, duplicate
    framing headers, obs-fold, reserved headers, `..` paths, `Max-Forwards`).
+   An absolute-form HTTP/1.1 target is reduced to origin form first. The last
+   validation step, before `Max-Forwards`, canonicalizes the path under the
+   listener's `path_normalization` and `escaped_slashes`, replacing the URI
+   path and keeping its query and authority, as on Pingora
+   ([Path canonicalization](../operating/security-hardening.md#path-canonicalization)).
 3. **Request pipeline** in the configured body mode: a `StreamBuffer` filter
    pre-reads the whole body before upstream selection, `SizeLimit` counts and
    rejects, `Stream` forwards chunk by chunk.

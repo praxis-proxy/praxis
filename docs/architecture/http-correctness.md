@@ -48,6 +48,14 @@ The pinned renamed Pingora 0.11.4 fork handles these at the framework level:
   canonicalizes identical duplicates as a defensive
   fallback. Missing `Host` on HTTP/1.1 is rejected per
   [RFC 9112](https://datatracker.ietf.org/doc/html/rfc9112).
+- **Request path**: Pingora forwards the path as parsed. Praxis rewrites
+  each origin-form and absolute-form path into one canonical form at the end
+  of admission, so the router, every filter and the upstream see one
+  spelling (`//admin` and `/%61dmin` become `/admin`). Paths with no
+  canonical form, such as a malformed escape, get 400. The query string,
+  scheme and authority are not changed. Listeners opt out with
+  `path_normalization` and `escaped_slashes`; see
+  [Path canonicalization](../operating/security-hardening.md#path-canonicalization).
 - **Proxy headers**: Pingora adds no `X-Forwarded-For`,
   `X-Forwarded-Proto`, or similar headers. Praxis
   injects these with configurable trust boundaries

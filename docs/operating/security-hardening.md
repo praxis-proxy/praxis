@@ -23,6 +23,9 @@ Praxis fails closed on ambiguous configuration:
 - TLS uses the rustls protocol state machine, with cryptography from the
   system OpenSSL (rustls-openssl provider).
 - TLS certificate, key, and CRL paths reject directory traversal (`..`).
+- HTTP listeners canonicalize request paths before routing, so `//admin`
+  and `/%61dmin` match a rule on `/admin`
+  ([Path canonicalization](#path-canonicalization)).
 - Health check targets reject loopback, link-local, and cloud metadata
   addresses (SSRF protection). Health probes do not run the connect-time
   check below.
@@ -159,20 +162,93 @@ plaintext, and is for development and testing only.
 - **Connection limits**: `max_connections` on a listener caps concurrent
   connections. HTTP listeners reject the excess with 503 and `Retry-After`;
   TCP listeners close immediately.
-- **Path-based gating is not a boundary against normalizing upstreams.**
-  Filter conditions (`when: { path_prefix: … }`) and `router` route matches
-  compare the raw request path. Praxis does not resolve dot-segments (`/./`,
-  `/../`), collapse duplicate slashes (`//`), or percent-decode before
-  matching, and forwards the path verbatim (deliberately, so `%2f` and `//`
-  pass through). The one exception: a path with a
-  `..` segment (including `%2e%2e`) is rejected with 400 before any filter
-  runs, so `/public/../admin` cannot match a `/public` route. A request for
-  `//admin` or `/%2e/admin` will *not* match a `path_prefix: /admin` gate,
-  yet an upstream that normalizes the path may treat it as `/admin`. Don't
-  rely on path-prefix gating of `basic_auth`, `ip_acl`, or `csrf` as the only
-  access control in front of such a backend. Gate on a classifier-promoted
-  `x-praxis-*` header instead (the "classify → route → branch" pattern), or
-  terminate sensitive paths at the proxy.
+- **Path-based gating**: routes, `when`/`unless` conditions and `policy`
+  rules match the canonical path, so one rule covers every spelling Praxis
+  canonicalizes. See [Path canonicalization](#path-canonicalization) for the
+  spellings it does not.
+
+### Path canonicalization
+
+Before routing, every HTTP listener rewrites each origin-form and
+absolute-form request path into one canonical form. `//admin`, `/./admin`
+and `/%61dmin` all reach a route on `/admin`, and the upstream request line
+carries `/admin`. The rules:
+
+- each run of `/` merges into one, keeping the leading root;
+- `.` segments are dropped, including `%2E` and `%2e`; a trailing `/.` leaves
+  a trailing `/`;
+- escapes of the unreserved characters `A-Z a-z 0-9 - . _ ~` are decoded
+  (`/%7Euser` becomes `/~user`); `/%2Eadmin` becomes `/.admin`, a different
+  path from `/admin`;
+- every other escape gets uppercase hex (`/a%3ab` becomes `/a%3Ab`);
+- raw non-ASCII bytes are percent-encoded with uppercase hex;
+- decoding is single-pass: `%252e` stays `%252e`.
+
+These requests get 400:
+
+- a `..` segment in any spelling (checked first, as before);
+- `%2F`, `%2f`, `%5C` or `%5c` under the default `escaped_slashes: reject`;
+- a literal `\`;
+- a malformed escape: `%` not followed by two hex digits (`/a%zz`, `/a%4`,
+  `/a%`);
+- on the Pingora backend, a path that is not valid UTF-8.
+
+Canonicalization never changes the query string (`/a//b?x=%2f//` becomes
+`/a/b?x=%2f//`), path case, `*` (`OPTIONS *`), a CONNECT authority, or an
+empty or query-only target. On HTTP/2 and absolute-form HTTP/1.1 the scheme
+and authority stay as received. It is the last admission step: a request
+refused for another reason logs its path as received, and a canonicalized
+request logs and forwards the canonical path. The router, every filter, the
+access log, retries and hedges, redirects, a cluster `base_path`,
+`path_rewrite`, `url_rewrite` and the upstream request line all see the
+canonical path. Forward-proxy listeners apply it too: `GET http://h//a/b`
+egresses as `http://h/a/b`.
+
+Config load refuses a rule path that a `canonical` listener could never
+deliver: a router `path` or `path_prefix`, a `head_classifier` rule
+`path_prefix`, a `when`/`unless` `path` or `path_prefix`, a managed-WebSocket
+reservation path, or an `exact_paths` or `path_prefix` entry of a `policy`
+filter's `http:` routes. The error names the listener, chain, key path and
+path, and gives the canonical spelling to use. A chain used only by `none`
+listeners is not checked. A reload that adds such a path is refused and the
+old config keeps serving.
+
+Two listener settings weaken this
+([configuration.md](configuration.md#request-paths)):
+
+- `path_normalization: none` keeps only the `..` refusal and forwards the
+  path as received. A rule on `/admin` can then be bypassed with `//admin` or
+  `/%61dmin`.
+- `escaped_slashes: keep` forwards `%2F` and `%5C` with uppercase hex and
+  applies the rest of the canonical form. It refuses with 400 a path where
+  any piece between `/`, `%2F` or `%5C` is `.` or `..` in any spelling, so
+  `/public/..%2Fadmin` is refused. Upstreams known to need it: the GitLab API,
+  npm registries and RabbitMQ management. An upstream that decodes `%2F` into
+  `/` sees more segments than the rules judged, so a route on `/a/b` does not
+  cover `/a%2Fb`. It has no effect under `none`.
+
+Canonicalization has costs:
+
+- A forward proxy rewrites third-party paths, so S3 keys containing `//` and
+  SigV4-signed URLs break. Set `path_normalization: none` on that listener.
+- A `DPoP` proof's `htu` is checked against the canonical URI, so a client
+  that signed a non-canonical `htu` fails verification.
+
+Some spellings stay outside the canonical form. Each can still bypass a rule
+when the upstream treats both spellings as one path:
+
+- `;` path parameters (`/admin;x`);
+- escapes of reserved and other non-unreserved characters (`%3A` for `:`,
+  `%40` for `@`, `%7B` for `{`), which stay distinct from the literal
+  character;
+- a trailing `/` against an exact-path rule;
+- `%00` and double-encoded escapes (`%2561`), against upstreams that stop at
+  NUL or decode twice;
+- upstreams that match paths case-insensitively.
+
+Against such an upstream, gate on a classifier-promoted `x-praxis-*` header
+(the "classify → route → branch" pattern), or terminate sensitive paths at
+the proxy.
 
 ## Resource Limits
 
@@ -218,6 +294,12 @@ Use these only in development:
 - **Binding to `0.0.0.0`** exposes the listener on all interfaces.
 - **Wildcard CORS origins (`"*"`)** allow any origin.
 - **An empty IP ACL allowlist** permits all traffic.
+- **`path_normalization: none`** and **`escaped_slashes: keep`** on a
+  listener let a second spelling of a path bypass rules written for the
+  first ([Path canonicalization](#path-canonicalization)). Startup logs a
+  warning for each listener that sets them, and a reload that weakens a
+  listener's setting logs a warning naming it. They are not
+  `insecure_options`.
 
 [policy-guide]: ../security/policy-enforcement.md
 [policy-filter]: ../filters/http/security/policy.md
