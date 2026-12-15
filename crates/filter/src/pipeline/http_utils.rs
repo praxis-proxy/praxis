@@ -637,7 +637,7 @@ pub(super) async fn run_bound_upstream_request_body_filter(
 
 /// Run a single response body filter hook with tracing and metrics.
 #[expect(clippy::too_many_arguments, reason = "metrics_enabled flag is required per hook")]
-pub(super) fn run_response_body_filter(
+pub(super) async fn run_response_body_filter(
     http_filter: &dyn crate::filter::HttpFilter,
     ctx: &mut HttpFilterContext<'_>,
     body: &mut Option<Bytes>,
@@ -646,29 +646,21 @@ pub(super) fn run_response_body_filter(
     metrics_enabled: bool,
 ) -> Result<BodyFilterOutcome, FilterError> {
     let _activity = crate::metrics::FilterActivity::body(http_filter.name(), ctx);
-    let filter_span = debug_span!(
-        "filter",
-        "otel.name" = %format_args!("filter:{}:response_body", http_filter.name()),
-        "filter.name" = http_filter.name(),
-        "filter.phase" = "response_body",
-        "filter.result" = tracing::field::Empty,
-    );
-    let _entered = filter_span.enter();
-    trace!("on_response_body");
-    let body_result = if metrics_enabled {
-        let start = std::time::Instant::now();
-        let result = http_filter.on_response_body(ctx, body, end_of_stream);
-        record_filter_duration(
+    let filter_span = body_hook_span(http_filter.name(), "response_body");
+    let body_result = async {
+        trace!("on_response_body");
+        let result = timed_body_hook(
+            metrics_enabled,
             http_filter.name(),
             PHASE_RESPONSE,
-            STREAM_BODY,
-            start.elapsed().as_secs_f64(),
-        );
+            http_filter.on_response_body(ctx, body, end_of_stream),
+        )
+        .await;
+        record_filter_result(&filter_span, &result);
         result
-    } else {
-        http_filter.on_response_body(ctx, body, end_of_stream)
-    };
-    record_filter_result(&filter_span, &body_result);
+    }
+    .instrument(filter_span.clone())
+    .await;
     dispatch_body_result(body_result, http_filter.name(), "response body", failure_mode)
 }
 
