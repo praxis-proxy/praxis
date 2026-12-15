@@ -31,8 +31,6 @@ fn policy_llm_rate_limit_enforces_the_model_limit_end_to_end() {
         assert_eq!(parse_status(&raw), 200, "attempt {attempt} is under the limit: {raw}");
     }
 
-    // The harness readiness probe is a non-inference request and reaches the
-    // backend, so compare against the count before the denied request.
     let before_deny = hits.load(Ordering::SeqCst);
     let denied = send(proxy.addr(), "gpt-4o");
     assert_eq!(parse_status(&denied), 429, "the third gpt-4o request is over: {denied}");
@@ -48,7 +46,8 @@ fn policy_llm_rate_limit_enforces_the_model_limit_end_to_end() {
     assert_eq!(
         hits.load(Ordering::SeqCst),
         before_deny,
-        "the denied request never reached the backend"
+        "the denied request never reached the backend; the harness readiness probe is a \
+         non-inference request that does reach it, so the count before the deny is the baseline"
     );
 
     let other = send(proxy.addr(), "gpt-4o-mini");

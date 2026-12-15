@@ -140,7 +140,10 @@ routes:
     rate_limits: [model-limit]
 ";
 
-/// Identity plus an llm-input limiter keyed on subject and model.
+/// Identity plus an llm-input limiter keyed on subject and model. Identity
+/// resolves before the hook, so the extensions the limiter sees carry
+/// `subject.id`; a missing subject denies with 401 `ratelimit.no_identity`
+/// instead of spending a counter.
 const SUBJECT_MODEL_LIMIT: &str = "plugins:
   - name: who
     kind: {kind}
@@ -443,12 +446,18 @@ async fn limit_stages_includes_llm_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limiter_only_policy_takes_the_inference_path_and_counts_by_model() {
-    // No `cmf.*` plugin and no authorization rule: `llm_routes` must still be
-    // true for the limiter to run, and the body must be buffered to read the model.
     let (_dir, path) = write_policy(LLM_INPUT_ONLY);
     let filter = filter(path);
-    assert_eq!(filter.limit_stages(), (false, false, true));
-    assert_eq!(filter.derived_llm_shape(), (true, false));
+    assert_eq!(
+        filter.limit_stages(),
+        (false, false, true),
+        "a policy with no cmf hooks and no authorization still runs the llm_input stage"
+    );
+    assert_eq!(
+        filter.derived_llm_shape(),
+        (true, false),
+        "llm_routes is true without cmf hooks, so the body is buffered to read the model"
+    );
 
     assert!(
         matches!(inference_call(&filter, "m1").await, FilterAction::BodyDone),
@@ -462,9 +471,6 @@ async fn a_limiter_only_policy_takes_the_inference_path_and_counts_by_model() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_llm_input_limit_keyed_on_subject_and_model_counts_each_pair() {
-    // Identity resolves before the hook, so the extensions it sees carry
-    // `subject.id`. A missing subject would deny with 401 `ratelimit.no_identity`
-    // instead of spending a counter.
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-subject", SUBJECT_MODEL_LIMIT);
     let filter = filter(path);
 
@@ -487,22 +493,20 @@ async fn an_llm_input_limit_keyed_on_subject_and_model_counts_each_pair() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn over_the_llm_input_limit_is_429_with_retry_after() {
-    // The recorder is registered as HookHandler<CmfHook>; an HttpHook invocation
-    // would surface as a payload-type mismatch error (503) rather than a 429 here,
-    // so a regression in llm_input_limit's hook type would be immediately visible.
     let deny = "{deny: ratelimit.exceeded}";
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-deny", &LLM_INPUT_LIMITER.replace("{deny}", deny));
     let filter = filter(path);
     let denied = rejection(inference_call(&filter, "m1").await);
-    assert_eq!(denied.status, 429);
+    assert_eq!(
+        denied.status, 429,
+        "429 proves the hook ran as a CmfHook; an HttpHook registration would surface a payload-type mismatch (503)"
+    );
     let retry: u64 = header(&denied, "Retry-After").unwrap().parse().unwrap();
     assert!(retry >= 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ratelimit_llm_input_not_invoked_when_cmf_denies() {
-    // Limiter allows; identity resolves no subject because no x-user header is sent,
-    // so require(authenticated) in cmf.llm_input denies before the limiter runs.
     let (_dir, path, calls) = recorded_policy("test/rl-llm-cmf-deny", &LLM_INPUT_LIMITER.replace("{deny}", "{}"));
     let filter = filter(path);
     let mut req = request(None);
@@ -511,8 +515,11 @@ async fn ratelimit_llm_input_not_invoked_when_cmf_denies() {
     let _action = filter.on_request(&mut ctx).await.unwrap();
     let mut body = Some(Bytes::from(r#"{"model":"m1","messages":[]}"#));
     let denied = rejection(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
-    // 403 is the CMF denial; a rate-limit denial would be 429.
-    assert_eq!(denied.status, 403, "cmf.llm_input denied the request");
+    assert_eq!(
+        denied.status, 403,
+        "cmf.llm_input denied before the limiter ran: no x-user header resolves no subject, so \
+         require(authenticated) fails while the limiter allows; a rate-limit denial would be 429"
+    );
     let calls = plugins(&calls);
     assert!(
         calls.iter().any(|name| name == "who"),
@@ -526,11 +533,13 @@ async fn ratelimit_llm_input_not_invoked_when_cmf_denies() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_llm_input_limiter_runs_inference_without_error() {
-    // MODEL_LIMIT has ratelimit.post_identity only; limit_llm_input is false and
-    // llm_input_limit is never called.
     let (_dir, path, _calls) = recorded_policy("test/rl-no-llm-input", MODEL_LIMIT);
     let filter = filter(path);
-    assert_eq!(filter.limit_stages(), (false, true, false));
+    assert_eq!(
+        filter.limit_stages(),
+        (false, true, false),
+        "MODEL_LIMIT declares only post_identity, so llm_input_limit is never called"
+    );
     assert!(matches!(inference_call(&filter, "m1").await, FilterAction::BodyDone));
 }
 
