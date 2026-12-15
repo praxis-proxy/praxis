@@ -15,6 +15,9 @@ listeners:
       default: deny
       protocols:
         websocket: passthrough
+      managed_websocket:
+        session_timeout_secs: 1800
+        operation_timeout_secs: 60
     filter_chains: [ main ]
 
 filter_chains:

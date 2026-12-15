@@ -18,7 +18,7 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 
-use super::forward_proxy::ForwardProxyConfig;
+use super::{forward_proxy::ForwardProxyConfig, managed_websocket::ManagedWebSocketLimits};
 
 // -----------------------------------------------------------------------------
 // Listener
@@ -236,6 +236,10 @@ pub struct UpgradePolicy {
     /// Action for protocols without an explicit rule. Defaults to `deny`.
     #[serde(default)]
     pub default: UpgradeAction,
+
+    /// Time limits for locally managed WebSocket sessions.
+    #[serde(default)]
+    pub managed_websocket: ManagedWebSocketLimits,
 
     /// Protocol-specific actions. Protocol names are case-insensitive.
     #[serde(default, deserialize_with = "deserialize_upgrade_protocols")]

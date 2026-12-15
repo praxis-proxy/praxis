@@ -106,6 +106,48 @@ the owner, or the owner declines. Exclude the reserved GET from path rewrites.
 Pipeline construction rejects duplicate paths, branch-local reservations,
 and owners configured with `failure_mode: open`.
 
+### Managed session limits
+
+`upgrade_policy.managed_websocket` sets the time limits for managed sessions
+on a listener:
+
+```yaml
+upgrade_policy:
+  protocols:
+    websocket: passthrough
+  managed_websocket:
+    session_timeout_secs: 1800
+    operation_timeout_secs: 60
+```
+
+| Key | Default | Range |
+| --- | ------- | ----- |
+| `session_timeout_secs` | `3600` | 1 to 3600 |
+| `operation_timeout_secs` | `300` | 1 to 300 |
+
+The session limit covers the whole session, starting when Praxis offers the
+handshake to the filter. The operation limit covers one application operation,
+including delivery to the client.
+
+Without the `managed-websocket` feature, the limits are accepted and have no
+effect. They never affect WebSockets passed through to an upstream. A config
+reload applies new limits to new sessions only.
+
+An application calls `ManagedWebSocketContext::operation_deadline` once when
+an operation starts and uses that deadline for dispatch, streaming, and
+delivery. Session expiry caps it. `session_deadline` returns the expiry itself.
+When racing an operation against `closed`, check `closed` first: both can
+become ready at expiry.
+
+A handshake whose session expires before Praxis accepts it gets a `503`.
+
+At session expiry or gateway shutdown, Praxis sends the client a Close frame
+with code 1001, stops message I/O, and resolves
+`ManagedWebSocketContext::closed`. The application then has 5 seconds to cancel
+its upstream work and return before Praxis drops it. The same interval applies
+when the client disconnects or the connection fails. At shutdown it starts on
+SIGTERM, and the process [grace period](configuration.md#graceful-shutdown) can
+end it sooner.
 
 ### Filtered HTTP callouts
 
@@ -113,7 +155,8 @@ With chain binding enabled, a managed WebSocket application can use
 `ManagedWebSocketContext::send_http` to dispatch an operation through the
 claiming filter's configured outbound HTTP chain. Declare streaming support
 on that filter and configure the chain to select the destination. Supply
-finite body budgets and an absolute deadline for each operation.
+finite body budgets and the operation's deadline. `send_http` caps a later
+deadline at the listener's limits.
 
 Consume the filtered response incrementally. Race body reads and WebSocket
 sends against both the operation deadline and
