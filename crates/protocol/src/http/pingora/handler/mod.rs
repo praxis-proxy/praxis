@@ -274,16 +274,15 @@ pub fn load_http_handler_with_options(
     options: &HttpHandlerOptions,
 ) -> Result<(), praxis_core::ProxyError> {
     let config = Arc::clone(&server.configuration);
-    load_http_handler_inner(
+    let service = build_http_proxy_service(
         &config,
         listener,
         pipeline,
         cert_watcher_shutdowns,
         (lifecycle, Arc::default(), options),
-        |service| {
-            server.add_service(service);
-        },
-    )
+    )?;
+    server.add_service(service);
+    Ok(())
 }
 
 /// Register an HTTP proxy on the runtime's embedding-service readiness gate.
@@ -293,19 +292,19 @@ pub(super) fn register_http_handler(
     listener: &praxis_core::config::Listener,
     pipeline: Arc<ArcSwap<FilterPipeline>>,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
-    overload: Arc<praxis_core::overload::Signal>,
-    options: &HttpHandlerOptions,
+    (overload, options): (Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<(), praxis_core::ProxyError> {
     let config = Arc::clone(&runtime.server_mut().configuration);
     let lifecycle = runtime.lifecycle();
-    load_http_handler_inner(
+    let service = build_http_proxy_service(
         &config,
         listener,
         pipeline,
         cert_watcher_shutdowns,
         (lifecycle, overload, options),
-        |service| runtime.add_proxy_service(service),
-    )
+    )?;
+    runtime.add_proxy_service(service);
+    Ok(())
 }
 
 /// Pingora proxy service with overload and initial-header handling.
@@ -313,16 +312,15 @@ pub(super) fn register_http_handler(
 type OverloadProxyService =
     Service<crate::overload::InitialHeader<crate::overload::HttpApp<pingora_proxy::HttpProxy<PingoraHttpHandler>>>>;
 
-/// Construct the service and pass it to the caller's registration path.
+/// Build the service shared by raw-server and readiness-gated registration.
 #[cfg(feature = "pingora")]
-fn load_http_handler_inner(
+fn build_http_proxy_service(
     config: &Arc<pingora_core::server::configuration::ServerConf>,
     listener: &praxis_core::config::Listener,
     pipeline: Arc<ArcSwap<FilterPipeline>>,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
-    register: impl FnOnce(OverloadProxyService),
-) -> Result<(), praxis_core::ProxyError> {
+) -> Result<OverloadProxyService, praxis_core::ProxyError> {
     crate::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline.load())?;
     let downstream_read_timeout = listener.downstream_read_timeout_ms.map(Duration::from_millis);
     let downstream_keepalive_timeout_secs = listener
@@ -364,14 +362,7 @@ fn load_http_handler_inner(
         lifecycle,
     );
     handler.overload = Arc::clone(&overload);
-    register(build_service(
-        config,
-        listener,
-        handler,
-        cert_watcher_shutdowns,
-        overload,
-    )?);
-    Ok(())
+    build_service(config, listener, handler, cert_watcher_shutdowns, overload)
 }
 
 /// Create a Pingora HTTP proxy service and configure its listener.
@@ -465,7 +456,7 @@ mod tests {
         use pingora_proxy::ProxyHttp as _;
 
         let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
-        let mut handler = PingoraHttpHandler::new(
+        let handler = PingoraHttpHandler::new(
             Arc::new(ArcSwap::from_pointee(pipeline)),
             None,
             None,

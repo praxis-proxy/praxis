@@ -106,8 +106,7 @@ impl Protocol for PingoraHttp {
                 listener,
                 pipeline,
                 cert_watcher_shutdowns.senders_mut(),
-                pipelines.overload(),
-                &options,
+                (pipelines.overload(), &options),
             )?;
         }
 
