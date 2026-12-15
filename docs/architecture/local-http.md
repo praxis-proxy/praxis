@@ -63,11 +63,12 @@ Replacement heads have hop-by-hop fields removed before prior policy edits
 are replayed, so their `Connection` nominations cannot erase those edits
 at commitment.
 
-Before response policies run, the coordinator checks the handler's response
-status. A status outside `200..=599` triggers streamed-source cleanup, returns
-source-owned extensions to the request context, and replaces the response
-with an empty 500. Finalization reports `Failed` unless cancellation takes
-precedence during delivery.
+The coordinator checks the handler's response status before response policies
+and validates the final status afterward. A status outside `200..=599` triggers
+streamed-source cleanup, returns source-owned extensions to the request
+context, and replaces the response with an empty 500. A replacement after the
+policy phase retains the applied policy headers. Finalization reports `Failed`
+unless cancellation takes precedence during delivery.
 
 External `Policy` filters use
 `praxis_filter::local_http::record_response_header_effects` from

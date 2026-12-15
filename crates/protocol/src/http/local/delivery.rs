@@ -13,7 +13,7 @@ use praxis_filter::{
     local_http::{LocalByteCounter, LocalCancellation, LocalClaim, LocalOutcome, LocalResponse},
 };
 
-use super::{LocalCompletion, LocalTransport};
+use super::{LocalCompletion, LocalExchange, LocalTransport};
 
 /// Delivery borrows no handler state, keeping its future Send without requiring Sync handlers.
 pub(super) struct Delivery<'exchange> {
@@ -34,9 +34,15 @@ impl Delivery<'_> {
     ) {
         let mut head = response.head();
         completion.status = head.status.as_u16();
-        let result = self
-            .deliver_inner(ctx, transport, response, &mut head, completion)
-            .await;
+        let result = if response.has_invalid_status() {
+            let discarded = std::mem::replace(response, LocalResponse::internal_error());
+            LocalExchange::discard_response(discarded, self.cancellation, &mut ctx.extensions).await;
+            completion.outcome = LocalOutcome::Failed;
+            self.precommit_failure(ctx, transport, &mut head, completion).await
+        } else {
+            self.deliver_inner(ctx, transport, response, &mut head, completion)
+                .await
+        };
         if let Err(error) = result {
             self.record_failure(error.as_ref(), completion);
             self.cancellation.cancel();

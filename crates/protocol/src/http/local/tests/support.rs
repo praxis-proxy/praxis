@@ -92,6 +92,7 @@ pub(super) enum Behavior {
     ErrorRequest,
     TerminalRequest,
     RejectResponse,
+    InvalidResponseStatus,
     RecordResponseHeaders,
     ExpandBody,
     DropBody,
@@ -308,6 +309,7 @@ impl HttpFilter for Fixture {
             Behavior::Pass
             | Behavior::RejectHead
             | Behavior::RejectResponse
+            | Behavior::InvalidResponseStatus
             | Behavior::RecordResponseHeaders
             | Behavior::ExpandBody
             | Behavior::DropBody
@@ -343,6 +345,9 @@ impl HttpFilter for Fixture {
                 http::header::HeaderName::try_from(format!("x-{}", self.name)).unwrap(),
                 http::HeaderValue::from_static("yes"),
             );
+            if matches!(self.behavior, Behavior::InvalidResponseStatus) {
+                head.status = http::StatusCode::from_u16(103).unwrap();
+            }
             if matches!(self.behavior, Behavior::RecordResponseHeaders) {
                 for name in self.response_headers.keys() {
                     head.headers.remove(name);

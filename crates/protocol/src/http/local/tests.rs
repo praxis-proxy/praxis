@@ -1829,6 +1829,48 @@ async fn invalid_streamed_status_cleanup_is_bounded_and_recovers_extensions() {
 }
 
 #[tokio::test]
+async fn invalid_status_from_response_policy_discards_the_stream() {
+    let state = State::default();
+    let mut owner = Fixture::owner(state.clone());
+    owner.source_extensions = true;
+    owner.behavior = Behavior::Extensions;
+    owner
+        .response_headers
+        .insert("x-service-secret", http::HeaderValue::from_static("private"));
+    let mut policy = Fixture::policy("invalid-status", state.clone());
+    policy.behavior = Behavior::InvalidResponseStatus;
+    let pipeline = pipeline(vec![owner, policy]);
+
+    let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+
+    assert_eq!(result.status, 500);
+    assert_eq!(result.outcome, LocalOutcome::Failed);
+    assert_eq!(result.response_bytes, 0);
+    let observed = state.inner.lock().unwrap();
+    let (status, headers) = observed.head.as_ref().unwrap();
+    assert_eq!(*status, 500);
+    assert_eq!(headers.get("x-invalid-status").unwrap(), "yes");
+    assert_eq!(headers.get("x-owner").unwrap(), "yes");
+    assert!(!headers.contains_key("x-service-secret"));
+    assert_eq!(observed.source_cancel_completions, 1);
+    assert_eq!(observed.completion_extensions, ["source", "head", "cancel"]);
+    assert_eq!(observed.finalizations, [LocalOutcome::Failed]);
+    drop(observed);
+    let events = state.events();
+    assert_eq!(
+        events.iter().filter(|event| event.starts_with("response:")).count(),
+        2,
+        "each response header policy must run once"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event == "source" || event == "write" || event.starts_with("chunk:"))
+    );
+    assert_complete(&state, 1);
+}
+
+#[tokio::test]
 async fn repeated_claims_deliver_and_complete_only_one_exchange() {
     for second_first in [false, true] {
         let state = State::default();
