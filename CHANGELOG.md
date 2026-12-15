@@ -59,12 +59,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   spelling (`/%61dmin`), change its target to the new one (`/admin`) too, or
   the router compares the rewritten path against the new rule and misses.
 
-  Request paths are not canonicalized yet and the router compares them
-  literally, so until admission starts canonicalizing, a request still sent in
-  the old spelling (`/%7Euser`) misses the rewritten rule (`/~user`). Before
-  upgrading, confirm clients send the canonical spelling. If they don't,
-  either set `path_normalization: none` on the listener to keep the existing
-  rule unchecked, or wait for the release that canonicalizes request paths.
+  Request paths are not canonicalized yet, and routes and `when`/`unless`
+  conditions compare them literally. Until admission starts canonicalizing, a
+  request still sent in the old spelling (`/%7Euser`) misses the rewritten
+  rule (`/~user`). Before upgrading, confirm clients send the canonical
+  spelling. If they don't, either set `path_normalization: none` on the
+  listener to keep the existing rule unchecked, or wait for the release that
+  canonicalizes request paths.
+
+  For a security filter gated by a `when` path, a miss means the filter is
+  skipped, not refused: after `/%61dmin` becomes `/admin`, a request sent as
+  `/%61dmin` skips the filter and can reach a catch-all route and an
+  upstream that decodes it to `/admin`. Any other spelling could already do
+  this before the change, whatever clients normally send. Until request paths
+  are canonicalized, make such filters fail closed: run them unconditionally,
+  or list the exempt paths with `unless` so an unexpected spelling still gets
+  the filter.
 
 ## [0.9.0-beta] - 2026-12-14
 
