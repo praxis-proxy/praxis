@@ -18,6 +18,7 @@ spiffe = ["praxis-core/spiffe"]
 upstream-binding = ["praxis-core/upstream-binding"]
 slow-start = ["praxis-core/slow-start"]
 forward-proxy = ["praxis-core/forward-proxy"]
+jobs-config = ["praxis-core/jobs-config"]
 cloud-events-filter = ["praxis-filter/cloud-events-filter"]
 
 [lints]
