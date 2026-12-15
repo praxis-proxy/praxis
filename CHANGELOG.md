@@ -67,6 +67,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   would refuse. A TLS handshake that fails or stalls does not fall back. Host
   and SNI are unchanged. Not yet on the hyper backend. (#1599)
 
+- Response-body hooks in streaming filtered sub-requests now stop at the step
+  deadline, for mid-stream chunks and the end-of-stream pass. A hook that
+  blocks its thread past the deadline and then returns counts as timed out
+  too. A mid-stream timeout ends the step like an upstream read deadline, so
+  the recovery pass still runs, and the upstream stream is recorded as
+  `deadline_exceeded` rather than `cancel`. An end-of-stream timeout ends the
+  stream with `DeadlineExceeded`. Completion after an earlier upstream or
+  filter failure, or for a suppressed body, keeps the step's remaining budget
+  even once it is spent; only recovery from the deadline itself is unbounded,
+  and a recovery that runs out of budget also ends the stream with
+  `DeadlineExceeded`. Output and download charges held by a timed-out pass are
+  discarded, and so are those of a pass whose pull is dropped mid-hook; the
+  next pull then cancels the body instead of resuming.
+
 ## [0.9.0-beta] - 2026-12-14
 
 This beta is for testing ahead of 0.9.0. In a same-host benchmark, a request
