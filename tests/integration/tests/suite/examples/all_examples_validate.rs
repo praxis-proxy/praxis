@@ -59,7 +59,10 @@ fn every_example_resolves_its_pipelines() {
             continue;
         }
         #[cfg(not(feature = "udp-proxy"))]
-        if matches!(path.file_name().and_then(|name| name.to_str()), Some("udp-proxy.yaml")) {
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("udp-proxy.yaml" | "udp-dns.yaml")
+        ) {
             continue;
         }
         // The Hyper adapter rejects this Pingora-only passthrough config.

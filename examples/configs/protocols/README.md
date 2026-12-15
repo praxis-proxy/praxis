@@ -31,8 +31,10 @@ streaming gRPC).
 **TCP**: raw TCP proxying with connection metrics and access logging.
 
 **UDP** requires the `udp-proxy` build feature. Forward to a [fixed backend].
+The [DNS example] accepts UDP and TCP on port 1053.
 
 [fixed backend]: udp-proxy.yaml
+[DNS example]: udp-dns.yaml
 
 ## Related Documentation
 

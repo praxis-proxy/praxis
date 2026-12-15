@@ -19,7 +19,10 @@ fn all_example_configs_parse() {
             continue;
         }
         #[cfg(not(feature = "udp-proxy"))]
-        if matches!(entry.file_name().and_then(|name| name.to_str()), Some("udp-proxy.yaml")) {
+        if matches!(
+            entry.file_name().and_then(|name| name.to_str()),
+            Some("udp-proxy.yaml" | "udp-dns.yaml")
+        ) {
             continue;
         }
         #[cfg(not(feature = "spiffe"))]
@@ -74,16 +77,20 @@ fn udp_example_requires_the_core_udp_protocol() -> Result<(), Box<dyn std::error
 #[cfg(feature = "udp-proxy")]
 #[test]
 fn udp_examples_preserve_listener_settings() -> Result<(), Box<dyn std::error::Error>> {
-    let yaml = include_str!("../../../../../examples/configs/protocols/udp-proxy.yaml");
-    let config = Config::from_yaml(yaml)?;
-    let dump = serde_yaml::to_string(&config)?;
-    let restored = Config::from_yaml(&dump)?;
+    for yaml in [
+        include_str!("../../../../../examples/configs/protocols/udp-proxy.yaml"),
+        include_str!("../../../../../examples/configs/protocols/udp-dns.yaml"),
+    ] {
+        let config = Config::from_yaml(yaml)?;
+        let dump = serde_yaml::to_string(&config)?;
+        let restored = Config::from_yaml(&dump)?;
 
-    assert_eq!(
-        serde_yaml::to_value(restored.listeners)?,
-        serde_yaml::to_value(config.listeners)?,
-        "UDP listener settings must survive a config dump"
-    );
+        assert_eq!(
+            serde_yaml::to_value(restored.listeners)?,
+            serde_yaml::to_value(config.listeners)?,
+            "UDP listener settings must survive a config dump"
+        );
+    }
 
     Ok(())
 }

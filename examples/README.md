@@ -155,6 +155,7 @@ Options are in
 | [tls-termination.yaml](configs/protocols/tls-termination.yaml) | HTTPS on the listener; plain HTTP to the backend |
 | [tls-verify-disabled.yaml](configs/protocols/tls-verify-disabled.yaml) | Plain HTTP listener; TLS to the upstream with certificate verification disabled |
 | [tls-version-constraint.yaml](configs/protocols/tls-version-constraint.yaml) | Restrict accepted TLS versions via `min_version` |
+| [udp-dns.yaml](configs/protocols/udp-dns.yaml) | Let DNS clients retry a truncated UDP answer over TCP on the same port |
 | [udp-proxy.yaml](configs/protocols/udp-proxy.yaml) | Relay unicast datagrams and their replies to one backend |
 | [upstream-ca-file.yaml](configs/protocols/upstream-ca-file.yaml) | Sets a trusted CA bundle for all upstream TLS connections via `runtime.upstream_ca_file` |
 | [upstream-tls.yaml](configs/protocols/upstream-tls.yaml) | Plain HTTP on the listener; TLS to the upstream |
