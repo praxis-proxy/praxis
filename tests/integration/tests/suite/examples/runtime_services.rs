@@ -6,7 +6,7 @@
 use std::{
     fs,
     io::{Read as _, Write as _},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -24,6 +24,7 @@ use praxis_core::config::Config;
 use praxis_filter::{
     FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter, HttpFilterContext, TerminalResponse,
 };
+use praxis_test_utils::free_port;
 
 /// Marks the child process that owns the real server runtime.
 const CHILD_ENV: &str = "PRAXIS_RUNTIME_COMPOSITION_CHILD";
@@ -442,15 +443,6 @@ fn test_config(http_port: u16, tcp_port: u16, metrics_port: u16) -> String {
     config.insecure_options.allow_private_upstreams = true;
     config.insecure_options.allow_root = true;
     serde_yaml::to_string(&config).expect("serialize test config")
-}
-
-/// Obtain a currently unused loopback TCP port.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("ephemeral port should bind")
-        .local_addr()
-        .expect("ephemeral listener should have an address")
-        .port()
 }
 
 /// Poll `condition` until it succeeds or [`WAIT_TIMEOUT`] elapses.
