@@ -531,6 +531,7 @@ mod tests {
             #[cfg(feature = "managed-websocket")]
             websocket_routes: crate::pipeline::websocket::Routes::default(),
             upgrade_policy: None,
+            path_handling: praxis_core::config::PathHandling::default(),
             body_capabilities: BodyCapabilities::default(),
             has_request_completion_observer: false,
             compression: None,

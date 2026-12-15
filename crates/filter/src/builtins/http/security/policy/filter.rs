@@ -471,6 +471,14 @@ pub(super) enum ResponseCustomState {
 /// `dpop.external_base_url`, so a proof's `htu` is never checked against the
 /// client-sent `Host`.
 ///
+/// On a listener with `path_normalization: canonical` (the default), the
+/// path is already canonical when this filter sees it: `//admin`, `/./admin`
+/// and `/%61dmin` all arrive as `/admin`, and a `DPoP` proof's `htu` is
+/// checked against the canonical URI. Config load refuses an `http:` route
+/// whose `exact_paths` or `path_prefix` entry such a listener could never
+/// deliver, naming the canonical spelling to use. See
+/// [Path canonicalization].
+///
 /// `http.client_address` is the TCP peer, without a port. When the peer is in
 /// `trusted_proxies`, it is the rightmost `X-Forwarded-For` hop outside those
 /// ranges instead, or the leftmost hop when every hop is trusted; hops left of
@@ -743,6 +751,7 @@ pub(super) enum ResponseCustomState {
 /// [Vault delegation recipes]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential
 /// [Structured request input]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/pdp.md#structured-request-input
 /// [normalized LLM input example]: https://github.com/praxis-proxy/praxis/blob/main/examples/configs/security/policy-llm-input.yaml
+/// [Path canonicalization]: https://github.com/praxis-proxy/praxis/blob/main/docs/operating/security-hardening.md#path-canonicalization
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent facts derived from the policy document; they combine rather than \
@@ -808,6 +817,8 @@ pub struct PolicyFilter {
     response_dispatch_timeout: std::time::Duration,
     /// Proxies trusted to report the client in `X-Forwarded-For`.
     trusted_proxies: Vec<CidrRange>,
+    /// The `exact_paths` and `path_prefix` of the policy's `http:` routes.
+    rule_paths: Vec<String>,
     /// The transport installed on the engine, kept so tests can see which
     /// connector policy calls go through.
     #[cfg(all(test, feature = "policy-builtins"))]
@@ -1124,6 +1135,7 @@ impl PolicyFilter {
             })
             .flatten()
             .map(Box::new);
+        let rule_paths = http_rule_paths(&policy_config);
         let llm_route_table = llm_routes.then_some(policy_config);
         let limit_post = mgr.has_hooks_for(HOOK_RATELIMIT_POST_IDENTITY);
 
@@ -1152,6 +1164,7 @@ impl PolicyFilter {
             llm_response_mutator_warned: AtomicBool::new(false),
             response_dispatch_timeout: dispatch_timeout,
             trusted_proxies,
+            rule_paths,
             #[cfg(all(test, feature = "policy-builtins"))]
             transport,
         })
@@ -3066,6 +3079,23 @@ fn init_panic_error(panic: &(dyn std::any::Any + Send)) -> FilterError {
     format!("policy: PolicyEngine::initialize panicked in init thread: {msg}").into()
 }
 
+/// The exact paths and prefixes the policy's `http:` routes select.
+fn http_rule_paths(config: &ppe::praxis_policy_core::config::PolicyConfig) -> Vec<String> {
+    config
+        .routes
+        .iter()
+        .filter_map(|route| route.http.as_ref())
+        .flat_map(|selector| {
+            selector
+                .exact_paths()
+                .iter()
+                .map(String::as_str)
+                .chain(selector.path_prefix())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Whether an inference selector is the bare `*` catch-all.
 fn selector_matches_any_model(selector: &ppe::praxis_policy_core::config::StringOrList) -> bool {
     matches!(
@@ -3204,6 +3234,10 @@ impl HttpFilter for PolicyFilter {
         // The policy document. Declaring it is what lets an operator edit policy
         // and have it take effect without a restart.
         vec![std::path::PathBuf::from(&self.cfg.config_path)]
+    }
+
+    fn rule_paths(&self) -> Vec<String> {
+        self.rule_paths.clone()
     }
 
     fn name(&self) -> &'static str {

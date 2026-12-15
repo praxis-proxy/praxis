@@ -366,7 +366,7 @@ pub(super) async fn handle(
     }
     // The same admission as every other request: reserved headers and
     // ambiguous framing are refused before any filter can trust them.
-    if let Some(rejection) = admit_inbound_session(session) {
+    if let Some(rejection) = admit_inbound_session(session, pipeline.path_handling()) {
         snapshot_for_early_exit(session, ctx);
         send_rejection_for(session, rejection, ctx).await;
         return Ok(true);

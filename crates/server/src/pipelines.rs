@@ -23,8 +23,9 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use praxis_core::{
+    ProxyError,
     circuit::CircuitBreakerConfig,
-    config::{Config, DEFAULT_SUBREQUEST_POOL_SIZE, ExpandedFilterChains},
+    config::{Config, DEFAULT_SUBREQUEST_POOL_SIZE, ExpandedFilterChains, Listener, PathNormalization, ProtocolKind},
     subrequest::{SubRequestClient, SubRequestConnector, SubRequestConnectorOptions},
 };
 use praxis_filter::{FilterPipeline, FilterRegistry};
@@ -197,6 +198,25 @@ pub fn resolve_pipelines(
     )
 }
 
+/// Refuse a managed WebSocket reservation or filter rule path in a
+/// listener's pipeline that the listener would never deliver after
+/// canonicalizing a request. Route, classifier and condition paths are
+/// checked earlier, by config validation.
+fn validate_pipeline_rule_paths(listener: &Listener, pipeline: &FilterPipeline) -> Result<(), ProxyError> {
+    if listener.protocol != ProtocolKind::Http || listener.path_normalization() == PathNormalization::None {
+        return Ok(());
+    }
+    for (source, path) in pipeline.rule_paths() {
+        if let Some(reason) = praxis_core::path::rule_path_refusal(&path, listener.escaped_slashes()) {
+            return Err(ProxyError::Config(format!(
+                "listener '{}', {source}: rule path '{path}' is not canonical; {reason}",
+                listener.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build a [`FilterPipeline`] for each listener, applying a downstream
 /// [`ServerComposition`]'s pipeline extensions and read-only validators.
 ///
@@ -288,8 +308,10 @@ pub(crate) fn resolve_pipelines_with_composition(
             &config.clusters,
         )?;
         praxis_protocol::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline)?;
+        validate_pipeline_rule_paths(listener, &pipeline)?;
         let listener_session_stores = Arc::new(session_stores.candidate());
         pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
+        pipeline.set_path_handling(listener.path_handling());
         let listener_job_handle = if listener.job_queue.is_some() { job_handle } else { None };
         configure_pipeline(
             &mut pipeline,
@@ -497,6 +519,98 @@ mod tests {
         fn prepare(&self, extensions: &mut RequestExtensions) {
             extensions.insert(self.clone());
         }
+    }
+
+    /// A filter whose own rule matches the request path in its `path` key.
+    struct RulePathProbe(String);
+
+    #[async_trait::async_trait]
+    impl praxis_filter::HttpFilter for RulePathProbe {
+        fn name(&self) -> &'static str {
+            "rule_path_probe"
+        }
+
+        fn rule_paths(&self) -> Vec<String> {
+            vec![self.0.clone()]
+        }
+
+        async fn on_request(
+            &self,
+            _ctx: &mut praxis_filter::HttpFilterContext<'_>,
+        ) -> Result<praxis_filter::FilterAction, praxis_filter::FilterError> {
+            Ok(praxis_filter::FilterAction::Continue)
+        }
+    }
+
+    /// Resolve a config whose one listener (with `settings`) runs a
+    /// [`RulePathProbe`] declaring `path`.
+    fn resolve_with_rule_path(settings: &str, path: &str) -> Result<ListenerPipelines, String> {
+        let config = Config::from_yaml(&format!(
+            "listeners:\n  - name: web\n    address: \"127.0.0.1:8080\"\n    filter_chains: [main]\n{settings}\
+             filter_chains:\n  - name: main\n    filters:\n      - filter: rule_path_probe\n        path: \"{path}\"\n"
+        ))
+        .unwrap();
+        let mut registry = FilterRegistry::with_builtins();
+        let factory = praxis_filter::FilterFactory::Http(Arc::new(|filter_config: &serde_yaml::Value| {
+            let declared = filter_config
+                .get("path")
+                .and_then(serde_yaml::Value::as_str)
+                .unwrap_or_default();
+            let filter: Box<dyn praxis_filter::HttpFilter> = Box::new(RulePathProbe(declared.to_owned()));
+            Ok(filter)
+        }));
+        registry.register("rule_path_probe", factory).unwrap();
+        resolve_pipelines(
+            &config,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_subrequest_client(),
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn non_canonical_filter_rule_path_fails_under_default_listener() {
+        let err = resolve_with_rule_path("", "/caf%c3%a9").err().unwrap();
+        assert!(
+            err.contains("listener 'web', filter 'rule_path_probe'") && err.contains("use '/caf%C3%A9' instead"),
+            "the error names the listener, the filter and the canonical spelling: {err}"
+        );
+        let escaped = resolve_with_rule_path("", "/a%2Fb").err().unwrap();
+        assert!(
+            escaped.contains("can never match"),
+            "an escaped slash is refused: {escaped}"
+        );
+    }
+
+    #[test]
+    fn filter_rule_path_is_checked_under_the_listeners_settings() {
+        resolve_with_rule_path("", "/caf%C3%A9").expect("a canonical rule path loads");
+        resolve_with_rule_path("    path_normalization: none\n", "/caf%c3%a9")
+            .expect("a none listener does not check rule paths");
+        resolve_with_rule_path("    escaped_slashes: keep\n", "/a%2Fb").expect("keep accepts an uppercase %2F");
+    }
+
+    #[test]
+    fn resolve_pipelines_applies_listener_path_handling() {
+        let mut config = valid_config();
+        config.listeners[0].path_normalization = Some(PathNormalization::None);
+        let pipelines = resolve_pipelines(
+            &config,
+            &FilterRegistry::with_builtins(),
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_subrequest_client(),
+        )
+        .unwrap();
+        assert_eq!(
+            pipelines.get("web").unwrap().load().path_handling().normalization,
+            PathNormalization::None,
+            "admission reads the listener's settings from its pipeline"
+        );
     }
 
     /// Explicit denials must reach the pipeline used to admit upgrades.

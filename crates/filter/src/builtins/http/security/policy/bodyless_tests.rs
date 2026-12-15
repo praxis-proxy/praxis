@@ -149,6 +149,11 @@ routes:
     );
     let filter = filter(path);
     assert_eq!(filter.derived_shape(), (true, true));
+    assert_eq!(
+        filter.rule_paths(),
+        ["/v1/admin"],
+        "the http route's path is declared for the per-listener canonical check"
+    );
     for (target, user, expected) in [
         ("/v1/models", "bob", None),
         ("/v1/admin/keys", "bob", Some(403)),

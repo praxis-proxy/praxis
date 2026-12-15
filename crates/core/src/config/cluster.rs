@@ -195,7 +195,7 @@ pub struct ClusterHttpOptions {
     /// follows from the cluster the load balancer selected, so nothing
     /// before selection can know it. Applies to the upstream leg only,
     /// so route matching, access logs and anything else reading the
-    /// request path still see what the client sent.
+    /// request path see the path without the prefix.
     ///
     /// An absolute path of at most 1024 bytes, visible ASCII only, with
     /// no empty, `.` or `..` segment, no query, fragment or
@@ -203,9 +203,11 @@ pub struct ClusterHttpOptions {
     /// treated as unset.
     ///
     /// A routing convenience, not an isolation boundary: do not rely on
-    /// it to confine a request to a subtree, because the proxy forwards
-    /// a percent-encoded separator verbatim and an upstream that decodes
-    /// it before resolving dot segments can leave the prefix.
+    /// it to confine a request to a subtree. A listener with
+    /// `escaped_slashes: keep` forwards `%2F` and `%5C`, and one with
+    /// `path_normalization: none` forwards the path as received, so an
+    /// upstream that decodes them before resolving dot segments can leave
+    /// the prefix.
     ///
     /// Prefixes a target that names a path: origin-form, absolute-form,
     /// and a query-only target, which is anchored at the root first. An

@@ -3,10 +3,7 @@
 
 //! Refuse rule paths that a canonicalizing listener would never deliver.
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-};
+use std::collections::{HashMap, HashSet};
 
 use super::inline_clusters::{STEP_BEARING_FILTER, extract_indexed_step_filters};
 use crate::{
@@ -15,7 +12,7 @@ use crate::{
         ProtocolKind,
     },
     errors::ProxyError,
-    path::{PathCanonError, canonicalize_path},
+    path::rule_path_refusal,
 };
 
 /// A configured rule path and where in its chain it was read from.
@@ -163,23 +160,12 @@ fn condition_paths(at: &str, conditions: &[Condition], paths: &mut Vec<RulePath>
 
 /// Refuse `rule` unless `listener` would deliver its path unchanged.
 fn check_path(listener: &Listener, chain_name: &str, rule: &RulePath) -> Result<(), ProxyError> {
-    let reason = match canonicalize_path(&rule.path, listener.escaped_slashes()) {
-        Ok(Cow::Borrowed(_)) => return Ok(()),
-        Ok(Cow::Owned(canonical)) => format!("use '{canonical}' instead"),
-        Err(err) => {
-            let fix = match err {
-                PathCanonError::EscapedSeparator => "set 'escaped_slashes: keep' on the listener to accept it",
-                PathCanonError::Backslash | PathCanonError::MalformedEscape | PathCanonError::DotDot => {
-                    "write the path without it"
-                },
-            };
-            format!("{err}, which the listener refuses, so this rule can never match; {fix}")
-        },
-    };
-    Err(ProxyError::Config(format!(
-        "listener '{}', chain '{chain_name}', {}: rule path '{}' is not canonical; {reason}",
-        listener.name, rule.key, rule.path
-    )))
+    rule_path_refusal(&rule.path, listener.escaped_slashes()).map_or(Ok(()), |reason| {
+        Err(ProxyError::Config(format!(
+            "listener '{}', chain '{chain_name}', {}: rule path '{}' is not canonical; {reason}",
+            listener.name, rule.key, rule.path
+        )))
+    })
 }
 
 // -----------------------------------------------------------------------------

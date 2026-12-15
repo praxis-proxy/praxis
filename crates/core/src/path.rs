@@ -84,6 +84,39 @@ pub fn canonicalize_path(path: &str, slashes: EscapedSlashes) -> Result<Cow<'_, 
     })
 }
 
+/// Why a configured rule path can never match a request on a listener with
+/// `slashes`, or `None` when the path is canonical.
+///
+/// The reason names the fix: the canonical spelling to write instead, or
+/// what to change when the path has no canonical form.
+///
+/// ```
+/// use praxis_core::{config::EscapedSlashes, path::rule_path_refusal};
+///
+/// assert_eq!(rule_path_refusal("/a/b", EscapedSlashes::Reject), None);
+/// assert_eq!(
+///     rule_path_refusal("//a", EscapedSlashes::Reject).as_deref(),
+///     Some("use '/a' instead")
+/// );
+/// ```
+pub fn rule_path_refusal(path: &str, slashes: EscapedSlashes) -> Option<String> {
+    match canonicalize_path(path, slashes) {
+        Ok(Cow::Borrowed(_)) => None,
+        Ok(Cow::Owned(canonical)) => Some(format!("use '{canonical}' instead")),
+        Err(err) => {
+            let fix = match err {
+                PathCanonError::EscapedSeparator => "set 'escaped_slashes: keep' on the listener to accept it",
+                PathCanonError::Backslash | PathCanonError::MalformedEscape | PathCanonError::DotDot => {
+                    "write the path without it"
+                },
+            };
+            Some(format!(
+                "{err}, which the listener refuses, so this rule can never match; {fix}"
+            ))
+        },
+    }
+}
+
 /// Whether `path` is already canonical and would be admitted unchanged.
 ///
 /// True exactly when [`canonicalize_path`] returns the input borrowed.

@@ -33,14 +33,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   The headers appear once Praxis uses a `praxis-policy` release with
   praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
 
-### Changed
-
 - HTTP listeners take two settings for request paths:
   `path_normalization: canonical | none` (default `canonical`) and
   `escaped_slashes: reject | keep` (default `reject`). They are refused on TCP
-  listeners. Praxis logs a warning at startup and on reload for each listener
-  that sets `none` or `keep`. Request handling does not change yet: admission
-  starts canonicalizing paths in a follow-up release.
+  listeners, and a reload applies them on both backends without a restart.
+  Startup logs a warning for each listener that sets `none` or `keep`, and a
+  reload that weakens a listener's setting logs a warning naming it.
 
   ```yaml
   listeners:
@@ -56,9 +54,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
   segment, or an escaped slash under `reject` has no canonical form.
 
+### Changed
+
+- **Behavior change:** HTTP admission rewrites every origin-form and
+  absolute-form request path into one canonical form before routing, on both
+  backends and on forward-proxy listeners: `/` runs merge, `.` segments are
+  dropped, escapes of unreserved characters are decoded, and other escapes
+  and non-ASCII bytes get uppercase hex. `//admin`, `/./admin` and `/%61dmin`
+  reach a route on `/admin`, and the upstream receives `/admin`. The query
+  string is never changed. A path with `%2F` or `%5C`, a literal `\`, a
+  malformed escape (`/a%zz`), or, on Pingora, invalid UTF-8 now gets 400. Set
+  `escaped_slashes: keep` on a listener whose upstream needs `%2F` inside a
+  segment (GitLab's API, npm registries, RabbitMQ management), or
+  `path_normalization: none` to forward paths as received, as forward proxies
+  in front of S3 or SigV4-signed URLs need. A `DPoP` proof whose `htu` was
+  signed over a non-canonical URI now fails verification. See
+  [Path canonicalization](docs/operating/security-hardening.md#path-canonicalization).
+
 - Config load refuses a rule path that a `canonical` listener could never
   deliver: a router `path` or `path_prefix`, a `head_classifier` rule
-  `path_prefix`, or a `when`/`unless` path in any chain the listener reaches.
+  `path_prefix`, a `when`/`unless` path, a managed-WebSocket reservation path,
+  or an `exact_paths` or `path_prefix` entry of a `policy` filter's `http:`
+  routes (read from its policy file), in any chain the listener reaches.
   The error names the listener, the chain, the key path within the chain
   (such as `filters[1].routes[0].path_prefix`) and the path. For a path with
   a canonical spelling, the error gives it. A backslash, a malformed escape, a
@@ -74,24 +91,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `path_rewrite` or `url_rewrite` earlier in the chain produces the old
   spelling (`/%61dmin`), change its target to the new one (`/admin`) too, or
   the router compares the rewritten path against the new rule and misses.
-
-  Request paths are not canonicalized yet, and routes and `when`/`unless`
-  conditions compare them literally. Until admission starts canonicalizing, a
-  request still sent in the old spelling (`/%7Euser`) misses the rewritten
-  rule (`/~user`). Before upgrading, confirm clients send the canonical
-  spelling. If they don't, either set `path_normalization: none` on the
-  listener to keep the existing rule unchecked, or wait for the release that
-  canonicalizes request paths.
-
-  For a security filter gated by a `when` path, a miss means the filter is
-  skipped, not refused: after `/%61dmin` becomes `/admin`, a request sent as
-  `/%61dmin` skips the filter and can reach a catch-all route and an
-  upstream that decodes it to `/admin`. Any other spelling could already do
-  this before the change, whatever clients normally send. Until request paths
-  are canonicalized, make such filters fail closed: run them unconditionally,
-  or list the exempt paths with `unless` so an unexpected spelling still gets
-  the filter.
-
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
@@ -145,6 +144,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DeadlineExceeded`. Output and download charges held by a timed-out pass are
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
+
+### Security
+
+- A route, filter condition or `policy` rule on a path could be bypassed
+  with a second spelling of that path (`//admin`, `/./admin`, `/%61dmin`)
+  that the upstream treated as the same path. Admission now canonicalizes
+  the path, so every rule and the upstream judge one spelling. Spellings that
+  stay outside the canonical form, such as `;` path parameters, are listed in
+  [Path canonicalization](docs/operating/security-hardening.md#path-canonicalization).
 
 ## [0.9.0-beta] - 2026-12-14
 

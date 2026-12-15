@@ -66,7 +66,7 @@ pub use hedge_policy::{HedgePolicy, MAX_HEDGE_ATTEMPTS};
 pub use insecure_options::{InsecureFlag, InsecureOptions, SkipPipelineChecks};
 pub use jobs::{JobQueueSize, JobQueuedBytes, JobTimeoutSecs, JobWorkers, JobsConfig};
 pub use listener::{
-    EscapedSlashes, Listener, ListenerTls, PathNormalization, ProtocolKind, UpgradeAction, UpgradePolicy,
+    EscapedSlashes, Listener, ListenerTls, PathHandling, PathNormalization, ProtocolKind, UpgradeAction, UpgradePolicy,
 };
 pub use logging::{DEFAULT_BUFFER_SIZE_LINES, LogOutput, LoggingConfig};
 pub use metrics::{MetricLabel, MetricLabelsConfig, MetricsConfig, RouteTemplates};

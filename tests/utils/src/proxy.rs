@@ -511,6 +511,7 @@ fn resolve_listener_pipeline(config: &Config, listener: &Listener, registry: &Fi
     .unwrap();
     configure_test_pipeline(&mut pipeline, config);
     pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
+    pipeline.set_path_handling(listener.path_handling());
     Arc::new(pipeline)
 }
 
