@@ -2606,18 +2606,9 @@ async fn access_logging_preserves_request_eligibility_after_header_removal() {
         );
         assert!(praxis_filter::access_record_already_emitted(&ctx));
         pipeline.complete_local_http(&mut ctx, result.status);
-        let mut records = Vec::<serde_json::Value>::new();
-        for _attempt in 0..20 {
-            records = std::fs::read_to_string(&path)
-                .unwrap_or_default()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            if expected != 0 && !records.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        let records = access_log_records_after_marker(&path).await;
+        let (marker, records) = records.split_last().unwrap();
+        assert_eq!(marker.get("status").unwrap(), "201");
         assert_eq!(
             records.len(),
             expected,
@@ -2629,6 +2620,7 @@ async fn access_logging_preserves_request_eligibility_after_header_removal() {
             assert_eq!(record.get("response_body_bytes").unwrap(), "4");
         }
         assert_complete(&state, 1);
+        drop(pipeline);
     }
 }
 
@@ -2656,24 +2648,7 @@ async fn access_logging_honors_final_response_conditions() {
             assert_complete(&state, 1);
             sink_owner = Some(pipeline);
         }
-        let records = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                let records: Vec<serde_json::Value> = std::fs::read_to_string(&path)
-                    .unwrap_or_default()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                if records
-                    .iter()
-                    .any(|record| record.get("status") == Some(&serde_json::json!("201")))
-                {
-                    break records;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let records = wait_for_access_log_marker(&path).await;
         assert_eq!(
             records
                 .iter()
@@ -2750,42 +2725,7 @@ async fn access_logging_handles_pre_approval_cancellation_with_existing_gates() 
         assert_eq!(state.inner.lock().unwrap().completions, 2);
         assert!(state.inner.lock().unwrap().finalizations.is_empty());
         assert!(!state.events().contains(&"handler".into()));
-        let marker_state = State::default();
-        let mut marker_owner = Fixture::owner(marker_state.clone());
-        marker_owner.response_status = 201;
-        let marker_registry = support::registry(vec![marker_owner]);
-        let mut marker_entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(&format!(
-            "- filter: access_log\n  fields: [status]\n  sink:\n    type: file\n    path: '{}'\n- filter: owner",
-            path.display()
-        ))
-        .unwrap();
-        let marker_pipeline = Arc::new(FilterPipeline::build(&mut marker_entries, &marker_registry).unwrap());
-        run(
-            &marker_pipeline,
-            &marker_state,
-            Input::bytes(1),
-            "/files",
-            http::Method::POST,
-        )
-        .await;
-        let records = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                let records: Vec<serde_json::Value> = std::fs::read_to_string(&path)
-                    .unwrap_or_default()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                if records
-                    .iter()
-                    .any(|record| record.get("status") == Some(&serde_json::json!("201")))
-                {
-                    break records;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let records = access_log_records_after_marker(&path).await;
         assert_eq!(
             records.len(),
             expected + 1,
@@ -2794,6 +2734,7 @@ async fn access_logging_handles_pre_approval_cancellation_with_existing_gates() 
         if expected != 0 {
             assert_eq!(records.first().unwrap().get("status").unwrap(), "500");
         }
+        drop(pipeline);
     }
 }
 
@@ -2813,42 +2754,7 @@ async fn access_logging_is_once_and_honors_scope_and_emit_conditions() {
             serde_yaml::from_str(&format!("- when:\n    path_prefix: {scope}")).unwrap();
         let pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).unwrap());
         run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
-        let marker_state = State::default();
-        let mut marker_owner = Fixture::owner(marker_state.clone());
-        marker_owner.response_status = 201;
-        let marker_registry = support::registry(vec![marker_owner]);
-        let mut marker_entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(&format!(
-            "- filter: access_log\n  fields: [status]\n  sink:\n    type: file\n    path: '{}'\n- filter: owner",
-            path.display()
-        ))
-        .unwrap();
-        let marker_pipeline = Arc::new(FilterPipeline::build(&mut marker_entries, &marker_registry).unwrap());
-        run(
-            &marker_pipeline,
-            &marker_state,
-            Input::bytes(1),
-            "/files",
-            http::Method::POST,
-        )
-        .await;
-        let records = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                let records: Vec<serde_json::Value> = std::fs::read_to_string(&path)
-                    .unwrap_or_default()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                if records
-                    .iter()
-                    .any(|record| record.get("status") == Some(&serde_json::json!("201")))
-                {
-                    break records;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let records = access_log_records_after_marker(&path).await;
         assert_eq!(
             records.len(),
             expected + 1,
@@ -2864,7 +2770,6 @@ async fn access_logging_is_once_and_honors_scope_and_emit_conditions() {
         );
         assert_eq!(records.last().unwrap().get("status").unwrap(), "201");
         assert_complete(&state, 1);
-        assert_complete(&marker_state, 1);
         drop(pipeline);
     }
 }

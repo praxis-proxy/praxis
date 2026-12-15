@@ -4,6 +4,7 @@
 //! Instrumented bounded I/O, handlers, policies, and upstream dispatch spies.
 
 use std::{
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -838,4 +839,46 @@ pub(super) fn assert_complete(state: &State, finalizations: usize) {
         finalizations,
         "managed handlers finalize exactly once"
     );
+}
+
+/// Drain preceding sink records with a 201 response on the same file writer.
+/// The caller retains the original pipeline to keep that writer alive.
+pub(super) async fn access_log_records_after_marker(path: &Path) -> Vec<serde_json::Value> {
+    let state = State::default();
+    let mut owner = Fixture::owner(state.clone());
+    owner.response_status = 201;
+    let registry = registry(vec![owner]);
+    let mut entries = serde_yaml::from_str::<Vec<FilterEntry>>(&format!(
+        "- filter: access_log\n  fields: [status]\n  sink:\n    type: file\n    path: '{}'\n- filter: owner",
+        path.display()
+    ))
+    .unwrap();
+    let pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).unwrap());
+    let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+    assert_eq!(result.status, 201);
+    assert_complete(&state, 1);
+    wait_for_access_log_marker(path).await
+}
+
+/// Wait until the writer has flushed the marker and every preceding record.
+pub(super) async fn wait_for_access_log_marker(path: &Path) -> Vec<serde_json::Value> {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let records: Vec<serde_json::Value> = std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            if records
+                .iter()
+                .any(|record| record.get("status").and_then(serde_json::Value::as_str) == Some("201"))
+            {
+                break records;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
 }
