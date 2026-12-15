@@ -12,7 +12,8 @@ use praxis_core::config::{PathMatch, Route};
 use super::config::{JsonAlias, RouterConfig, RouterRouteConfig};
 use super::{
     ResolvedRoute, RouterFilter,
-    matching::{route_matches_request, should_stop_early, update_best_match},
+    matching::{route_matches_request, update_best_match},
+    same_length_suffix,
 };
 use crate::{FilterAction, filter::HttpFilter as _};
 
@@ -1431,39 +1432,6 @@ fn update_best_match_keeps_current_when_dominated() {
 }
 
 #[test]
-fn should_stop_early_true_when_prefix_shorter_than_best() {
-    let best_route = prefix_route("/api/v2/", "best");
-    let shorter = prefix_route("/api/", "shorter");
-    let best_specificity = crate::path_match::path_prefix_specificity("/api/v2/");
-    let best = Some(((false, best_specificity, 0), &best_route));
-    assert!(
-        should_stop_early(best, &shorter),
-        "should stop when current route prefix is shorter than best"
-    );
-}
-
-#[test]
-fn should_stop_early_false_when_prefix_equal_to_best() {
-    let best_route = prefix_route("/api/", "best");
-    let same = prefix_route("/api/", "same");
-    let best_specificity = crate::path_match::path_prefix_specificity("/api/");
-    let best = Some(((false, best_specificity, 0), &best_route));
-    assert!(
-        !should_stop_early(best, &same),
-        "should not stop when prefix lengths are equal"
-    );
-}
-
-#[test]
-fn should_stop_early_false_when_no_best() {
-    let route = prefix_route("/", "any");
-    assert!(
-        !should_stop_early(None, &route),
-        "should not stop when there is no current best"
-    );
-}
-
-#[test]
 fn empty_route_table_returns_none() {
     let router = make_router(vec![]);
     assert!(
@@ -1515,18 +1483,6 @@ fn update_best_match_exact_beats_longer_prefix() {
         &*best.expect("should have a best match").1.cluster,
         "exact",
         "exact path match should dominate even a longer prefix match"
-    );
-}
-
-#[test]
-fn should_stop_early_true_when_exact_route_already_best() {
-    let exact = exact_route("/api", "exact");
-    let short_prefix = prefix_route("/", "root");
-    let exact_specificity = (true, 4, 0_usize);
-    let best = Some((exact_specificity, &exact));
-    assert!(
-        should_stop_early(best, &short_prefix),
-        "prefix route shorter than exact best should trigger early stop"
     );
 }
 
@@ -2802,4 +2758,18 @@ async fn cutoff_still_rejects_ambiguity_on_shorter_route() {
 
     assert!(err.to_string().contains("ambiguous"), "{err}");
     assert!(ctx.cluster.is_none());
+}
+
+#[test]
+fn lookup_window_excludes_every_shorter_route() {
+    let mut routes = vec![
+        prefix_route("/long", "first"),
+        exact_route("/long", "exact"),
+        prefix_route("/long/", "tie"),
+    ];
+    routes.extend((0..4096).map(|_| prefix_route("/", "fallback")));
+    let router = make_router(routes);
+    let peers = same_length_suffix(&router.routes[1..], 5);
+    assert_eq!(peers.len(), 2);
+    assert!(same_length_suffix(&router.routes[3..], 5).is_empty());
 }
