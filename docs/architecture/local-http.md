@@ -186,6 +186,9 @@ warning and reports the recorded outcome.
 Each streamed-source cancellation attempt has a one-second limit, including
 delivery failures and policy replacements. External cancellation can end
 cleanup earlier when a request fault or invalid status discards the response.
+After a delivery error, the coordinator gives the transport one second to abort
+and logs a warning if the deadline expires. The transport still owns termination
+of the affected stream.
 A factory failure has no handler to finalize. Drop only signals cancellation.
 Services must recover their durable incomplete operations independently
 after forced task or runtime termination.

@@ -82,7 +82,10 @@ pub trait LocalTransport: Send {
     async fn write_body(&mut self, chunk: Bytes) -> Result<(), FilterError>;
     /// Complete delivery; an unread request requires HTTP/1 close or H2 stream termination.
     async fn finish(&mut self, request_eof: bool) -> Result<(), FilterError>;
-    /// Abort delivery/affected stream, preserving unrelated HTTP/2 streams.
+    /// Abort delivery on the affected stream, preserving unrelated HTTP/2 streams.
+    ///
+    /// The coordinator may drop this future after one second. The transport
+    /// remains responsible for terminating the affected stream.
     async fn abort(&mut self);
     /// Record request metrics and adapter completion once. No fallback logging.
     fn complete(&mut self, completion: LocalCompletion, ctx: &HttpFilterContext<'_>);

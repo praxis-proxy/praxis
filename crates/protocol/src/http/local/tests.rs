@@ -803,6 +803,45 @@ async fn transport_failures_finish_once_without_replacing_committed_headers() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn stalled_transport_abort_allows_managed_completion() {
+    use std::time::Duration;
+
+    let state = State::default();
+    {
+        let mut observed = state.inner.lock().unwrap();
+        observed.write_mode = WriteMode::Disconnected;
+        observed.abort_delay = Some(Duration::from_secs(10));
+    }
+    let mut owner = Fixture::owner(state.clone());
+    owner.source_extensions = true;
+    let pipeline = pipeline(vec![owner]);
+
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert_eq!(result.outcome, LocalOutcome::Failed);
+    assert!(result.committed);
+    assert_eq!(result.response_bytes, 0);
+    assert!(
+        state
+            .events()
+            .ends_with(&["write".into(), "abort".into(), "finalize".into(), "complete".into()])
+    );
+    let observed = state.inner.lock().unwrap();
+    assert_eq!(observed.source_cancel_completions, 1);
+    assert_eq!(observed.completion_extensions, ["source", "pull", "cancel"]);
+    assert_eq!(observed.finalizations, [LocalOutcome::Failed]);
+    drop(observed);
+    assert_complete(&state, 1);
+}
+
 #[tokio::test]
 async fn precommit_failure_retains_only_applied_policy_headers() {
     for kind in [HandlerKind::SourceErrorBefore, HandlerKind::Consume] {

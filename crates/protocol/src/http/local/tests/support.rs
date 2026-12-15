@@ -52,6 +52,8 @@ pub(super) struct Observations {
     pub(super) finalizations: Vec<LocalOutcome>,
     /// Delay injected into handler finalization.
     pub(super) finalizer_delay: Option<Duration>,
+    /// Delay injected into transport abort.
+    pub(super) abort_delay: Option<Duration>,
     pub(super) source_cancels: usize,
     pub(super) source_cancel_completions: usize,
     pub(super) block_source_cancel: bool,
@@ -660,6 +662,10 @@ impl LocalTransport for Transport {
 
     async fn abort(&mut self) {
         self.state.event("abort");
+        let delay = self.state.inner.lock().unwrap().abort_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     fn complete(&mut self, _completion: LocalCompletion, ctx: &HttpFilterContext<'_>) {

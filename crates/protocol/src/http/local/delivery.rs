@@ -13,7 +13,7 @@ use praxis_filter::{
     local_http::{LocalByteCounter, LocalCancellation, LocalClaim, LocalOutcome, LocalResponse},
 };
 
-use super::{LocalCompletion, LocalExchange, LocalTransport};
+use super::{LOCAL_CLEANUP_TIMEOUT, LocalCompletion, LocalExchange, LocalTransport};
 
 /// Delivery borrows no handler state, keeping its future Send without requiring Sync handlers.
 pub(super) struct Delivery<'exchange> {
@@ -47,11 +47,21 @@ impl Delivery<'_> {
             self.record_failure(error.as_ref(), completion);
             self.cancellation.cancel();
             response.cancel().await;
-            transport.abort().await;
+            self.abort_transport(transport).await;
         }
         ctx.response_body_bytes = completion.response_bytes;
         if let Some(slot) = ctx.response_header.as_deref_mut() {
             *slot = head;
+        }
+    }
+
+    /// Give the transport time to abort before continuing managed completion.
+    async fn abort_transport(&self, transport: &mut dyn LocalTransport) {
+        if tokio::time::timeout(LOCAL_CLEANUP_TIMEOUT, transport.abort())
+            .await
+            .is_err()
+        {
+            tracing::warn!(route_id = %self.claim.route().id, "local HTTP transport abort timed out");
         }
     }
 
