@@ -43,6 +43,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   The headers appear once Praxis uses a `praxis-policy` release with
   praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
 
+- Experimental `udp-proxy` builds support unicast UDP listeners, bounded
+  per-session or per-packet load balancing, and UDP access logs. Existing Rust
+  `Listener` literals still compile when core UDP is off. If any dependency
+  enables `praxis-core/udp-proxy`, Cargo includes the `Listener.udp` field
+  throughout that dependency graph. Migrate exhaustive literals to
+  `Listener::new(name, address)` with struct update syntax for overrides, such
+  as `Listener { protocol, ..Listener::new(name, address) }`. Enabling UDP on
+  the protocol crate also adds UDP fields to `StatsMetricsSnapshot`. Use
+  `..Default::default()` in snapshot literals shared across feature sets.
+
 ### Changed
 
 - A response body hook that is waiting (`on_response_body`, including the
