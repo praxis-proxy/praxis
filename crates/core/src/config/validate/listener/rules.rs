@@ -256,9 +256,14 @@ fn reject_tcp_only_fields(listener: &Listener) -> Result<(), ProxyError> {
 
 /// Reject HTTP-only fields on a TCP listener instead of silently ignoring them.
 fn reject_http_only_fields(listener: &Listener) -> Result<(), ProxyError> {
-    listener.upgrade_policy.as_ref().map_or(Ok(()), |_| {
+    let http_only = [
+        ("upgrade_policy", listener.upgrade_policy.is_some()),
+        ("path_normalization", listener.path_normalization.is_some()),
+        ("escaped_slashes", listener.escaped_slashes.is_some()),
+    ];
+    http_only.iter().find(|(_, set)| *set).map_or(Ok(()), |(field, _)| {
         Err(ProxyError::Config(format!(
-            "listener '{name}': 'upgrade_policy' only applies to protocol: http",
+            "listener '{name}': '{field}' only applies to protocol: http",
             name = listener.name
         )))
     })
@@ -509,6 +514,23 @@ upgrade_policy:
                 .contains("'upgrade_policy' only applies to protocol: http"),
             "got: {error}"
         );
+    }
+
+    #[test]
+    fn tcp_listener_rejects_path_settings() {
+        for line in ["path_normalization: canonical", "escaped_slashes: keep"] {
+            let yaml =
+                format!("name: db\naddress: \"127.0.0.1:5432\"\nprotocol: tcp\nupstream: \"10.0.0.1:5432\"\n{line}\n");
+            let listener: Listener = serde_yaml::from_str(&yaml).unwrap();
+            let error = validate_listeners(&mut [listener]).unwrap_err();
+            let field = line.split(':').next().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("listener 'db': '{field}' only applies to protocol: http")),
+                "got: {error}"
+            );
+        }
     }
 
     #[test]
@@ -773,6 +795,8 @@ filter_chains:
                 name: format!("l{i}"),
                 protocol: Default::default(),
                 upgrade_policy: None,
+                path_normalization: None,
+                escaped_slashes: None,
                 tcp_session_timeout_ms: None,
                 tcp_max_duration_secs: None,
                 tls: None,

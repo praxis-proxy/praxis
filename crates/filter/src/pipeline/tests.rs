@@ -3666,6 +3666,7 @@ async fn skip_to_excludes_skipped_filters_from_response() {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
         compression: None,
@@ -3758,6 +3759,7 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
         compression: None,
@@ -3833,6 +3835,7 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
         compression: None,
@@ -3916,6 +3919,7 @@ async fn all_executed_filters_run_on_response() {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
         compression: None,
@@ -4155,6 +4159,7 @@ async fn skipped_filter_skips_its_branches() {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
         compression: None,
@@ -5817,6 +5822,7 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities,
         has_request_completion_observer: false,
         compression: None,
@@ -6269,6 +6275,7 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities,
         has_request_completion_observer: false,
         compression: None,
@@ -6319,6 +6326,7 @@ fn make_pipeline_with_conditions(
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities,
         has_request_completion_observer: false,
         compression: None,
@@ -6369,6 +6377,7 @@ fn make_pipeline_with_response_conditions(
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities,
         has_request_completion_observer: false,
         compression: None,
@@ -7080,6 +7089,7 @@ fn streaming_capability_detected_when_filter_declares_it() {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
+        path_handling: praxis_core::config::PathHandling::default(),
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
         compression: None,

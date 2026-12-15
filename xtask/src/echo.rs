@@ -84,6 +84,8 @@ fn build_config(args: &Args) -> Config {
 fn echo_listener(address: &str) -> Listener {
     Listener {
         upgrade_policy: None,
+        path_normalization: None,
+        escaped_slashes: None,
         address: address.into(),
         cluster: None,
         http1_only: false,

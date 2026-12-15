@@ -9,6 +9,8 @@ Routes requests to clusters based on path prefix and host header.
 
 If a preceding filter (such as `path_rewrite` or `url_rewrite`) has set [`rewritten_path`], the router matches against the rewritten path. Otherwise, it uses the original request path.
 
+On a listener with `path_normalization: canonical` (the default), the request path is already canonical when the router sees it: `//admin`, `/./admin` and `/%61dmin` arrive as `/admin`. Config load refuses a route `path` or `path_prefix` that such a listener could never deliver and names the canonical spelling to use. See [Path canonicalization].
+
 Sets `ctx.cluster` for downstream filters but does not pick an endpoint or forward the request. The `load_balancer` filter reads `ctx.cluster` to select an endpoint.
 
 Longest prefix wins. Routes without `host` match any host. Header restrictions use AND semantics with case-sensitive matching.
@@ -61,3 +63,5 @@ routes:
   - path_prefix: "/"
     cluster: default
 ```
+
+[Path canonicalization]: https://github.com/praxis-proxy/praxis/blob/main/docs/operating/security-hardening.md#path-canonicalization

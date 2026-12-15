@@ -89,6 +89,9 @@ Configuration:
 - Listener `address` is required, so a listener binds only where you name it
 - The admin API must bind to loopback unless `allow_public_admin` is set
 - TLS paths reject directory traversal (`..`)
+- Request paths are canonicalized before routing, so `//admin`, `/./admin`
+  and `/%61dmin` match a rule on `/admin`
+  ([details](operating/security-hardening.md#path-canonicalization))
 - Health check targets are checked for SSRF (loopback, link-local, and cloud
   metadata blocked)
 - Upstream TLS verification is on by default

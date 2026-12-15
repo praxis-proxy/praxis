@@ -6,5 +6,6 @@
 mod header_smuggling;
 mod host_header;
 mod ipv6_bypass;
+mod path_canonicalization;
 mod path_traversal;
 mod rate_limit_bypass;

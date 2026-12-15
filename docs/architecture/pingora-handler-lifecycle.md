@@ -113,7 +113,14 @@ and saves state for later hooks.
 3. **Reserved header rejection**: rejects with 400 any request carrying
    client-supplied `x-praxis-*`, `x-ext-protocol-*`, or `x-ext-agent-*`
    headers.
-4. **Max-Forwards handling**: for TRACE or OPTIONS with `Max-Forwards: 0`,
+4. **Path canonicalization**: the last admission step rewrites the path into
+   its canonical form, under the `path_normalization` and `escaped_slashes`
+   settings the listener's pipeline carries. On HTTP/1.1 it rewrites the raw
+   target with `set_raw_path`, keeping the scheme, authority and query bytes
+   as received; on HTTP/2 it rebuilds the URI. A path with no canonical form
+   gets 400. The rules are in
+   [Path canonicalization](../operating/security-hardening.md#path-canonicalization).
+5. **Max-Forwards handling**: for TRACE or OPTIONS with `Max-Forwards: 0`,
    responds directly (TRACE echoes safe headers; OPTIONS returns 200).
    Otherwise it decrements the counter.
 

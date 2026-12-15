@@ -163,6 +163,8 @@ mod tests {
     fn make_listener(name: &str, protocol: ProtocolKind) -> Listener {
         Listener {
             upgrade_policy: None,
+            path_normalization: None,
+            escaped_slashes: None,
             name: name.to_owned(),
             address: "127.0.0.1:8080".to_owned(),
             protocol,

@@ -13,6 +13,7 @@ use tracing::warn;
 
 use super::{
     branch_chain::validate_branch_chains,
+    canonical_paths::validate_canonical_rule_paths,
     cluster::validate_clusters,
     filter_chain::{validate_filter_chains, validate_selected_upstream_matchers},
     forward_proxy::validate_forward_proxy_listeners,
@@ -20,7 +21,10 @@ use super::{
     listener::{addresses_overlap, validate_listener_names, validate_listeners},
 };
 use crate::{
-    config::{BodyLimitsConfig, Config, InsecureOptions, LogOutput, ProtocolKind, SkipPipelineChecks},
+    config::{
+        BodyLimitsConfig, Config, EscapedSlashes, InsecureOptions, LogOutput, PathNormalization, ProtocolKind,
+        SkipPipelineChecks,
+    },
     connectivity::normalize_mapped_ipv4,
     errors::ProxyError,
     logging::validate_log_override_entries,
@@ -83,10 +87,12 @@ impl Config {
         warn_active_insecure_options(&self.insecure_options);
         validate_listeners(&mut self.listeners)?;
         validate_listener_names(&self.listeners)?;
+        warn_weakened_path_handling(&self.listeners);
         #[cfg(feature = "jobs-config")]
         crate::config::jobs::validate_listener_job_queues(&self.listeners, self.jobs.as_ref())?;
         validate_filter_chains(&self.filter_chains, &self.listeners)?;
         validate_branch_chains(&self.filter_chains)?;
+        validate_canonical_rule_paths(&self.filter_chains, &self.listeners)?;
         let metrics_address = self
             .admin
             .metrics_address
@@ -168,6 +174,31 @@ fn warn_active_insecure_options(opts: &InsecureOptions) {
         );
     }
     warn_active_pipeline_checks(&opts.skip_pipeline_checks);
+}
+
+/// Emit one warning per listener whose path settings are weaker than the
+/// default: `path_normalization: none`, or else `escaped_slashes: keep`
+/// (which has no effect under `none`).
+fn warn_weakened_path_handling(listeners: &[crate::config::Listener]) {
+    for listener in listeners {
+        if listener.path_normalization() == PathNormalization::None {
+            warn!(
+                listener = listener.name.as_str(),
+                setting = "path_normalization",
+                "listener '{}' sets path_normalization: none; paths are forwarded as received, \
+                 so a rule written for one spelling of a path can be bypassed with another",
+                listener.name
+            );
+        } else if listener.escaped_slashes() == EscapedSlashes::Keep {
+            warn!(
+                listener = listener.name.as_str(),
+                setting = "escaped_slashes",
+                "listener '{}' sets escaped_slashes: keep; an upstream that decodes %2F into / \
+                 sees more path segments than the rules judged",
+                listener.name
+            );
+        }
+    }
 }
 
 /// Emit a warning for each active granular pipeline check skip flag.
@@ -664,6 +695,54 @@ insecure_options:
             ["allow_root", "csrf_log_only"],
             "validating a config should warn exactly once per active flag"
         );
+    }
+
+    #[test]
+    fn startup_warns_once_per_listener_that_weakens_path_handling() {
+        for (line, setting) in [
+            ("    path_normalization: none\n", "path_normalization"),
+            ("    escaped_slashes: keep\n", "escaped_slashes"),
+            (
+                "    path_normalization: none\n    escaped_slashes: keep\n",
+                "path_normalization",
+            ),
+        ] {
+            let mut config = Config::from_yaml(&two_listener_yaml(line)).unwrap();
+            let listeners = capture_warned_field("listener", || config.validate().unwrap());
+            let settings = capture_warned_field("setting", || config.validate().unwrap());
+            assert_eq!(listeners, ["weak"], "only the weakened listener warns, once: {line:?}");
+            assert_eq!(settings, [setting], "the warning names the setting: {line:?}");
+        }
+    }
+
+    #[test]
+    fn startup_with_default_path_settings_does_not_warn() {
+        let mut config = Config::from_yaml(&two_listener_yaml("")).unwrap();
+        let listeners = capture_warned_field("listener", || config.validate().unwrap());
+        assert!(
+            listeners.is_empty(),
+            "default path settings should not warn: {listeners:?}"
+        );
+    }
+
+    /// Two HTTP listeners; `weak_lines` is appended to the one named `weak`.
+    fn two_listener_yaml(weak_lines: &str) -> String {
+        format!(
+            r#"
+listeners:
+  - name: strict
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+  - name: weak
+    address: "127.0.0.1:8081"
+    filter_chains: [main]
+{weak_lines}filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#
+        )
     }
 
     #[test]
@@ -2035,8 +2114,13 @@ filter_chains:
 
     /// Run `run` and return the `flag` field of every WARN event it emits.
     fn capture_warned_flags(run: impl FnOnce()) -> Vec<String> {
+        capture_warned_field("flag", run)
+    }
+
+    /// Run `run` and return the string field `field` of every WARN event it emits.
+    fn capture_warned_field(field: &'static str, run: impl FnOnce()) -> Vec<String> {
         let flags = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(FlagCapture(Arc::clone(&flags)));
+        let subscriber = tracing_subscriber::registry().with(FlagCapture(field, Arc::clone(&flags)));
         tracing::subscriber::with_default(subscriber, || {
             // Another test in this binary may install a global subscriber
             // concurrently, leaving callsite interest cached without this one.
@@ -2046,24 +2130,24 @@ filter_chains:
         std::mem::take(&mut *flags.lock().unwrap())
     }
 
-    /// Layer recording the `flag` field of WARN events.
-    struct FlagCapture(Arc<Mutex<Vec<String>>>);
+    /// Layer recording one named string field of WARN events.
+    struct FlagCapture(&'static str, Arc<Mutex<Vec<String>>>);
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FlagCapture {
         fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
             if *event.metadata().level() == tracing::Level::WARN {
-                event.record(&mut FlagVisitor(&mut self.0.lock().unwrap()));
+                event.record(&mut FlagVisitor(self.0, &mut self.1.lock().unwrap()));
             }
         }
     }
 
-    /// Field visitor pushing the `flag` field's string value.
-    struct FlagVisitor<'flags>(&'flags mut Vec<String>);
+    /// Field visitor pushing the named field's string value.
+    struct FlagVisitor<'flags>(&'static str, &'flags mut Vec<String>);
 
     impl tracing::field::Visit for FlagVisitor<'_> {
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "flag" {
-                self.0.push(value.to_owned());
+            if field.name() == self.0 {
+                self.1.push(value.to_owned());
             }
         }
 

@@ -26,7 +26,7 @@ use crate::{
     pipelines::{PipelineCandidate, resolve_pipeline_candidate},
     reload_diagnostics::{
         log_config_change_audit, log_restart_required_changes, warn_insecure_option_escalations,
-        warn_stateful_filter_reset,
+        warn_stateful_filter_reset, warn_weakened_path_handling,
     },
     server::HealthTaskLifecycle,
     startup_checks::{
@@ -219,6 +219,7 @@ pub(crate) fn reload_pipelines(
     // mutex so a blocked synchronous log sink cannot hold up watcher shutdown.
     log_restart_required_changes(old_config, new_config);
     warn_insecure_option_escalations(old_config, new_config);
+    warn_weakened_path_handling(old_config, new_config);
     warn_stateful_filter_reset(new_config);
     log_config_change_audit(old_config, new_config);
 
@@ -3699,6 +3700,7 @@ filter_chains:
             &empty_subrequest_client(),
             None,
             &pipeline,
+            None,
         )
         .unwrap_err();
         for error in [startup, validation, dump, reload] {

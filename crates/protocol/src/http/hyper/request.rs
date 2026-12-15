@@ -65,7 +65,7 @@ pub(super) async fn run(
     mut parts: Parts,
     body: &mut DownstreamBody,
 ) -> RequestPhase {
-    if let Some(refusal) = admission::validate(&mut parts) {
+    if let Some(refusal) = admission::validate(&mut parts, flight.pipeline.path_handling()) {
         early_exit(flight, connection, parts);
         return RequestPhase::Reply(reply::rejection(refusal, &flight.ctx, flight.version));
     }

@@ -641,6 +641,16 @@ pub trait HttpFilter: Send + Sync {
         Vec::new()
     }
 
+    /// Request paths this filter's own rules match, as configured, outside
+    /// the router, `head_classifier` and filter conditions.
+    ///
+    /// Each listener whose pipeline holds the filter refuses at load a path
+    /// it would never deliver after canonicalizing a request, so a rule
+    /// never silently stops matching.
+    fn rule_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Apply global [`InsecureOptions`] to this filter.
     ///
     /// Filters that support insecure overrides (e.g. CSRF

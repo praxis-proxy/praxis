@@ -4,14 +4,20 @@
 //! Pre-pipeline inbound HTTP admission per [RFC 9110] and [RFC 9112].
 //!
 //! Rejects or canonicalizes malformed requests before filter execution:
-//! transfer codings, `Host`, path traversal, header normalization, and
-//! reserved internal header names.
+//! transfer codings, `Host`, path traversal, header normalization,
+//! reserved internal header names, and the canonical request path.
 //!
 //! [RFC 9110]: https://datatracker.ietf.org/doc/html/rfc9110
 //! [RFC 9112]: https://datatracker.ietf.org/doc/html/rfc9112
 
+use std::borrow::Cow;
+
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
+use praxis_core::{
+    config::{PathHandling, PathNormalization},
+    path::canonicalize_path,
+};
 use praxis_filter::Rejection;
 use tracing::{debug, warn};
 
@@ -38,6 +44,30 @@ pub(in crate::http) trait AdmissionRequest {
 
     /// Replace all values of a header with a single field value.
     fn set_header(&mut self, name: http::header::HeaderName, value: http::HeaderValue);
+
+    /// The path the request target names, without its query.
+    fn target_path(&self) -> TargetPath<'_>;
+
+    /// Replace the target's path with `canonical`, keeping its scheme,
+    /// authority and query; `false` when the target cannot carry it.
+    fn set_target_path(&mut self, canonical: &str) -> bool;
+}
+
+/// The path a request target names, for canonicalization.
+pub(in crate::http) enum TargetPath<'a> {
+    /// The target names no path: `*`, a CONNECT authority, or an empty or
+    /// query-only target. Left untouched.
+    None,
+
+    /// The path is not valid UTF-8, which only Pingora admits.
+    #[cfg_attr(
+        not(feature = "pingora"),
+        expect(dead_code, reason = "hyper admits only valid UTF-8 targets")
+    )]
+    NotUtf8,
+
+    /// The path, without the query.
+    Path(&'a str),
 }
 
 /// Admission over a Pingora [`Session`] (production path).
@@ -65,24 +95,55 @@ impl AdmissionRequest for SessionAdmission<'_> {
         let _remove = self.session.req_header_mut().remove_header(name.as_str());
         let _insert = self.session.req_header_mut().insert_header(name, value);
     }
+
+    fn target_path(&self) -> TargetPath<'_> {
+        let header = self.session.req_header();
+        // An authority on the URI is the HTTP/2 shape, which has no raw target.
+        if header.uri.authority().is_some() {
+            return uri_target_path(&header.uri);
+        }
+        if header.method == http::Method::CONNECT {
+            return TargetPath::None;
+        }
+        raw_target_path(header.raw_path()).map_or(TargetPath::None, |path| {
+            std::str::from_utf8(path).map_or(TargetPath::NotUtf8, TargetPath::Path)
+        })
+    }
+
+    fn set_target_path(&mut self, canonical: &str) -> bool {
+        let header = self.session.req_header_mut();
+        if header.uri.authority().is_some() {
+            let Some(uri) = uri_with_path(&header.uri, canonical) else {
+                return false;
+            };
+            header.set_uri(uri);
+            return true;
+        }
+        // HTTP/1.1 keeps the target as received in its raw bytes; `set_uri`
+        // would drop them, so rewrite those and let Pingora re-derive the URI.
+        rebuilt_raw_target(header.raw_path(), canonical).is_some_and(|target| header.set_raw_path(&target).is_ok())
+    }
 }
 
-/// Run admission on a Pingora session before the request-phase pipeline.
+/// Run admission on a Pingora session before the request-phase pipeline,
+/// applying the listener's request-path `handling`.
 #[cfg(feature = "pingora")]
-pub(in crate::http) fn admit_inbound_session(session: &mut Session) -> Option<Rejection> {
-    admit_inbound(&mut SessionAdmission { session })
+pub(in crate::http) fn admit_inbound_session(session: &mut Session, handling: PathHandling) -> Option<Rejection> {
+    admit_inbound(&mut SessionAdmission { session }, handling)
 }
 
 /// Admit an inbound request, or return the first rejection.
 ///
-/// `None` means the request may enter the filter pipeline (headers may have
-/// been mutated in place).
-pub(in crate::http) fn admit_inbound(request: &mut impl AdmissionRequest) -> Option<Rejection> {
+/// `None` means the request may enter the filter pipeline (headers and the
+/// path may have been rewritten in place). The path is canonicalized last,
+/// so a request refused for any other reason logs its path as received.
+pub(in crate::http) fn admit_inbound(request: &mut impl AdmissionRequest, handling: PathHandling) -> Option<Rejection> {
     reject_unsupported_transfer_coding(request.headers())
         .or_else(|| validate_host_header(request))
         .or_else(|| reject_dot_dot_path(request.path()))
         .or_else(|| normalize_request_headers(request))
         .or_else(|| reject_reserved_client_headers(request.headers()))
+        .or_else(|| canonicalize_request_path(request, handling))
 }
 
 // -----------------------------------------------------------------------------
@@ -229,6 +290,98 @@ fn reject_dot_dot_path(path: &str) -> Option<Rejection> {
         debug!("rejecting request path with dot-dot segment");
         Rejection::status(400)
     })
+}
+
+/// Rewrite the request path into its canonical form, or refuse a path that
+/// has none. A `none` listener and a target without a path are untouched.
+fn canonicalize_request_path(request: &mut impl AdmissionRequest, handling: PathHandling) -> Option<Rejection> {
+    if handling.normalization == PathNormalization::None {
+        return None;
+    }
+    let canonical = match request.target_path() {
+        TargetPath::None => return None,
+        TargetPath::NotUtf8 => return Some(refuse_path("request path is not valid UTF-8")),
+        TargetPath::Path(path) => match canonicalize_path(path, handling.escaped_slashes) {
+            Ok(Cow::Borrowed(_)) => return None,
+            Ok(Cow::Owned(canonical)) => canonical,
+            Err(err) => {
+                debug!(error = %err, "rejecting request path with no canonical form");
+                return Some(Rejection::status(400));
+            },
+        },
+    };
+    if !request.set_target_path(&canonical) {
+        return Some(refuse_path("request target cannot carry the canonical path"));
+    }
+    debug!("rewrote request path into its canonical form");
+    None
+}
+
+/// Log why a request path is refused and build the `400`.
+fn refuse_path(reason: &'static str) -> Rejection {
+    debug!(reason, "rejecting request path");
+    Rejection::status(400)
+}
+
+/// The path of a URI that names one (it starts with `/`).
+pub(in crate::http) fn uri_target_path(uri: &http::Uri) -> TargetPath<'_> {
+    let path = uri.path();
+    if path.starts_with('/') {
+        TargetPath::Path(path)
+    } else {
+        TargetPath::None
+    }
+}
+
+/// `uri` with its path replaced by `canonical`, keeping scheme, authority
+/// and query.
+pub(in crate::http) fn uri_with_path(uri: &http::Uri, canonical: &str) -> Option<http::Uri> {
+    let target = uri
+        .query()
+        .map_or_else(|| canonical.to_owned(), |query| format!("{canonical}?{query}"));
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(http::uri::PathAndQuery::try_from(target).ok()?);
+    http::Uri::from_parts(parts).ok()
+}
+
+/// The path bytes of an origin-form or absolute-form raw request target,
+/// without the query; `None` for any other form or an absolute target with
+/// no path.
+#[cfg(feature = "pingora")]
+fn raw_target_path(raw: &[u8]) -> Option<&[u8]> {
+    let path_and_query = raw_path_and_query(raw)?;
+    path_and_query
+        .split(|&byte| byte == b'?')
+        .next()
+        .filter(|path| path.starts_with(b"/"))
+}
+
+/// The raw target with its path replaced by `canonical`, keeping the
+/// scheme and authority bytes exactly as Pingora split them, and the query.
+#[cfg(feature = "pingora")]
+fn rebuilt_raw_target(raw: &[u8], canonical: &str) -> Option<Vec<u8>> {
+    let path_and_query = raw_path_and_query(raw)?;
+    let query = path_and_query
+        .iter()
+        .position(|&byte| byte == b'?')
+        .and_then(|at| path_and_query.get(at..))
+        .unwrap_or_default();
+    let prefix = raw.get(..raw.len().checked_sub(path_and_query.len())?)?;
+    Some([prefix, canonical.as_bytes(), query].concat())
+}
+
+/// The path and query of an origin-form or absolute-form raw target, split
+/// with Pingora's own classifier.
+#[cfg(feature = "pingora")]
+fn raw_path_and_query(raw: &[u8]) -> Option<&[u8]> {
+    use pingora_http::authority::{RawTargetAuthority, raw_target_authority};
+    if raw.starts_with(b"/") {
+        return Some(raw);
+    }
+    match raw_target_authority(raw) {
+        RawTargetAuthority::Absolute { path_and_query, .. } => Some(path_and_query),
+        RawTargetAuthority::None | RawTargetAuthority::AmbiguousAuthority => None,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -378,6 +531,8 @@ fn reject_reserved_client_headers(headers: &http::HeaderMap) -> Option<Rejection
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
+    use praxis_core::config::EscapedSlashes;
+
     use super::*;
 
     /// Admission over a [`HeaderMap`] for unit tests.
@@ -387,11 +542,14 @@ mod tests {
         /// Downstream HTTP version.
         version: http::Version,
 
-        /// Request path under test.
-        path: &'a str,
+        /// Request path under test, rewritten in place by canonicalization.
+        path: String,
 
         /// Request headers to validate and canonicalize.
         headers: &'a mut http::HeaderMap,
+
+        /// How many times admission rewrote the path.
+        rewrites: usize,
     }
 
     impl AdmissionRequest for HeaderMapAdmission<'_> {
@@ -400,7 +558,7 @@ mod tests {
         }
 
         fn path(&self) -> &str {
-            self.path
+            &self.path
         }
 
         fn headers(&self) -> &http::HeaderMap {
@@ -411,10 +569,66 @@ mod tests {
             self.headers.remove(&name);
             self.headers.insert(name, value);
         }
+
+        fn target_path(&self) -> TargetPath<'_> {
+            if self.path.starts_with('/') {
+                TargetPath::Path(self.path.split('?').next().unwrap_or_default())
+            } else {
+                TargetPath::None
+            }
+        }
+
+        fn set_target_path(&mut self, canonical: &str) -> bool {
+            let query = self
+                .path
+                .find('?')
+                .and_then(|at| self.path.get(at..))
+                .unwrap_or_default()
+                .to_owned();
+            self.path = format!("{canonical}{query}");
+            self.rewrites += 1;
+            true
+        }
     }
 
     fn admit(version: http::Version, path: &str, headers: &mut http::HeaderMap) -> Option<Rejection> {
-        admit_inbound(&mut HeaderMapAdmission { version, path, headers })
+        let mut request = HeaderMapAdmission {
+            version,
+            path: path.to_owned(),
+            headers,
+            rewrites: 0,
+        };
+        admit_inbound(&mut request, PathHandling::default())
+    }
+
+    /// Admit an HTTP/1.1 `path` under `handling`, returning the status of
+    /// any rejection, the path the request leaves admission with, and how
+    /// many times admission rewrote it.
+    fn admit_with(handling: PathHandling, path: &str) -> (Option<u16>, String, usize) {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::HOST, http::HeaderValue::from_static("a.example"));
+        let mut request = HeaderMapAdmission {
+            version: http::Version::HTTP_11,
+            path: path.to_owned(),
+            headers: &mut headers,
+            rewrites: 0,
+        };
+        let rejection = admit_inbound(&mut request, handling);
+        (rejection.map(|r| r.status), request.path, request.rewrites)
+    }
+
+    /// Admit `path` under the default (canonical, reject) handling.
+    fn admit_default(path: &str) -> (Option<u16>, String) {
+        let (status, path, _) = admit_with(PathHandling::default(), path);
+        (status, path)
+    }
+
+    /// Handling with `normalization` and `escaped_slashes` set.
+    fn handling(normalization: PathNormalization, escaped_slashes: EscapedSlashes) -> PathHandling {
+        PathHandling {
+            normalization,
+            escaped_slashes,
+        }
     }
 
     fn te_headers(values: &[&'static str]) -> http::HeaderMap {
@@ -439,7 +653,7 @@ mod tests {
 
     #[cfg(feature = "pingora")]
     fn admit_session(session: &mut Session) -> Option<Rejection> {
-        admit_inbound_session(session)
+        admit_inbound_session(session, PathHandling::default())
     }
 
     // -------------------------------------------------------------------------
@@ -658,16 +872,187 @@ mod tests {
     }
 
     #[test]
-    fn plain_and_double_slash_paths_accepted() {
+    fn double_slash_and_dot_segments_are_merged_not_refused() {
         assert!(
             reject_dot_dot_path("/a/b..c/d").is_none(),
             "dots inside a segment are allowed"
         );
         assert!(
             reject_dot_dot_path("//etc/passwd").is_none(),
-            "double slash is left to routing"
+            "the dot-dot check leaves a double slash to canonicalization"
         );
-        assert!(reject_dot_dot_path("/a/./b").is_none(), "single-dot segment is allowed");
+        assert_eq!(admit_default("//etc/passwd"), (None, "/etc/passwd".to_owned()));
+        assert_eq!(admit_default("/a/./b"), (None, "/a/b".to_owned()));
+    }
+
+    // -------------------------------------------------------------------------
+    // Canonical request path
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn harmless_spellings_are_rewritten_into_the_canonical_path() {
+        for (received, canonical) in [
+            ("//admin", "/admin"),
+            ("/./admin", "/admin"),
+            ("/%61dmin", "/admin"),
+            ("/%2Eadmin", "/.admin"),
+            ("/a/%2E/b", "/a/b"),
+            ("/x/.", "/x/"),
+            ("/caf%c3%a9", "/caf%C3%A9"),
+            ("/a%3ab", "/a%3Ab"),
+            ("/a/%252e/b", "/a/%252e/b"),
+        ] {
+            assert_eq!(
+                admit_default(received),
+                (None, canonical.to_owned()),
+                "{received} is admitted as {canonical}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_is_kept_byte_for_byte() {
+        assert_eq!(admit_default("/a//b?x=%2f//"), (None, "/a/b?x=%2f//".to_owned()));
+        assert_eq!(admit_default("/a//b?"), (None, "/a/b?".to_owned()));
+    }
+
+    #[test]
+    fn canonical_path_is_not_rewritten() {
+        let (status, path, rewrites) = admit_with(PathHandling::default(), "/a/b?q=1");
+        assert_eq!((status, path.as_str(), rewrites), (None, "/a/b?q=1", 0));
+    }
+
+    #[test]
+    fn targets_without_a_path_are_untouched() {
+        for target in ["*", "", "?q"] {
+            let (status, path, rewrites) = admit_with(PathHandling::default(), target);
+            assert_eq!((status, path.as_str(), rewrites), (None, target, 0), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn escaped_slash_is_refused_by_default() {
+        for path in ["/step2/admin%2f", "/a%2Fb", "/a%5cb", "/a%5Cb"] {
+            assert_eq!(admit_default(path).0, Some(400), "{path} is refused");
+        }
+    }
+
+    #[test]
+    fn keep_forwards_escaped_slash_with_uppercase_hex() {
+        let keep = handling(PathNormalization::Canonical, EscapedSlashes::Keep);
+        let (status, path, _) = admit_with(keep, "/api/v4/projects/group%2fproject//x");
+        assert_eq!((status, path.as_str()), (None, "/api/v4/projects/group%2Fproject/x"));
+        assert_eq!(
+            admit_with(keep, "/public/..%2Fadmin").0,
+            Some(400),
+            "a dot piece is refused"
+        );
+    }
+
+    #[test]
+    fn paths_with_no_canonical_form_are_refused() {
+        for path in ["/a\\b", "/a%zz", "/a%4", "/a%"] {
+            assert_eq!(admit_default(path).0, Some(400), "{path} is refused");
+        }
+    }
+
+    #[test]
+    fn dot_dot_refusal_wins_over_escaped_slash() {
+        assert!(
+            reject_dot_dot_path("/a/%2e%2e/b%2f").is_some(),
+            "the dot-dot check, which runs first, refuses it"
+        );
+        assert_eq!(admit_default("/a/%2e%2e/b%2f").0, Some(400));
+    }
+
+    #[test]
+    fn none_forwards_every_spelling_but_dot_dot() {
+        let none = handling(PathNormalization::None, EscapedSlashes::Reject);
+        for path in ["//admin", "/%61dmin", "/step2/admin%2f", "/a\\b"] {
+            let (status, admitted, rewrites) = admit_with(none, path);
+            assert_eq!(
+                (status, admitted.as_str(), rewrites),
+                (None, path, 0),
+                "{path} is untouched"
+            );
+        }
+        assert_eq!(admit_with(none, "/a/../b").0, Some(400), "dot-dot is still refused");
+    }
+
+    #[test]
+    fn earlier_refusal_leaves_the_path_as_received() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::HOST, http::HeaderValue::from_static("a.example"));
+        headers.insert("x-praxis-internal", http::HeaderValue::from_static("1"));
+        let mut request = HeaderMapAdmission {
+            version: http::Version::HTTP_11,
+            path: "//admin".to_owned(),
+            headers: &mut headers,
+            rewrites: 0,
+        };
+        assert!(admit_inbound(&mut request, PathHandling::default()).is_some());
+        assert_eq!(
+            request.path, "//admin",
+            "the refused request keeps its path for the log"
+        );
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn session_origin_form_raw_target_and_uri_agree() {
+        let mut session = session_for("GET //a/./b?x=%2f// HTTP/1.1\r\nHost: h\r\n\r\n").await;
+        assert!(admit_session(&mut session).is_none());
+        let header = session.req_header();
+        assert_eq!(header.raw_path(), b"/a/b?x=%2f//");
+        assert_eq!(header.uri.path(), "/a/b");
+        assert_eq!(header.uri.query(), Some("x=%2f//"));
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn session_absolute_form_keeps_scheme_and_authority_bytes() {
+        let mut session = session_for("GET http://H.Example:80//a/b?q HTTP/1.1\r\nHost: H.Example:80\r\n\r\n").await;
+        assert!(admit_session(&mut session).is_none());
+        let header = session.req_header();
+        assert_eq!(header.raw_path(), b"http://H.Example:80/a/b?q");
+        assert_eq!(header.uri.path(), "/a/b");
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn session_non_utf8_path_is_refused_only_when_canonical() {
+        // The HTTP/1.1 parser refuses such a target itself; a raw target set
+        // afterwards is how one reaches admission.
+        async fn non_utf8_session() -> Session {
+            let mut session = session_for("GET / HTTP/1.1\r\nHost: h\r\n\r\n").await;
+            session.req_header_mut().set_raw_path(b"/caf\xe9").unwrap();
+            assert!(!session.req_header().raw_path_is_utf8());
+            session
+        }
+        let mut session = non_utf8_session().await;
+        assert_eq!(admit_session(&mut session).map(|r| r.status), Some(400));
+        let mut session = non_utf8_session().await;
+        let none = handling(PathNormalization::None, EscapedSlashes::Reject);
+        assert!(admit_inbound_session(&mut session, none).is_none());
+        assert_eq!(session.req_header().raw_path(), b"/caf\xe9");
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn session_connect_and_asterisk_targets_are_untouched() {
+        for raw in [
+            "CONNECT h.example:443 HTTP/1.1\r\nHost: h.example:443\r\n\r\n",
+            "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n",
+        ] {
+            let mut session = session_for(raw).await;
+            let before = session.req_header().raw_path().to_vec();
+            assert!(admit_session(&mut session).is_none(), "{raw:?} is admitted");
+            assert_eq!(
+                session.req_header().raw_path(),
+                before.as_slice(),
+                "{raw:?} is untouched"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

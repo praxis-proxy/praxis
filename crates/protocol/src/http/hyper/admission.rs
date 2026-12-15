@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use http::{HeaderValue, Method, request::Parts};
+use praxis_core::config::PathHandling;
 use praxis_filter::Rejection;
 use tracing::{debug, warn};
 
@@ -20,7 +21,7 @@ use super::{listener::ListenerShared, reply::LocalReply};
 use crate::http::pingora::{
     context::PingoraRequestCtx,
     handler::{
-        inbound_admission::{AdmissionRequest, admit_inbound},
+        inbound_admission::{AdmissionRequest, TargetPath, admit_inbound, uri_target_path, uri_with_path},
         request_filter::{stream_buffer::trace_response_for, validation::parse_max_forwards_header},
     },
     metrics,
@@ -120,10 +121,11 @@ fn refuse(reason_label: &'static str, retry_after: &'static str, reason: &'stati
 /// 3.2]) whose authority is not exactly the `Host` header; and a repeated
 /// `Host`, even when the values agree. An absolute-form target that passes
 /// is reduced to its origin form, so the request routes by the configured
-/// pipeline and never by the authority a client named.
+/// pipeline and never by the authority a client named. The path is then
+/// canonicalized under the listener's `handling`.
 ///
 /// [RFC 9112 Section 3.2]: https://datatracker.ietf.org/doc/html/rfc9112#section-3.2
-pub(super) fn validate(parts: &mut Parts) -> Option<Rejection> {
+pub(super) fn validate(parts: &mut Parts, handling: PathHandling) -> Option<Rejection> {
     if let Some(reason) = refused_head(parts) {
         debug!(reason, "rejecting request before admission");
         return Some(Rejection::status(400));
@@ -131,7 +133,7 @@ pub(super) fn validate(parts: &mut Parts) -> Option<Rejection> {
     if is_http1(parts) && parts.uri.authority().is_some() {
         parts.uri = origin_form(&parts.uri);
     }
-    admit_inbound(&mut PartsAdmission { parts })
+    admit_inbound(&mut PartsAdmission { parts }, handling)
 }
 
 /// Handle `Max-Forwards` on `TRACE` and `OPTIONS` ([RFC 9110 Section
@@ -231,6 +233,20 @@ impl AdmissionRequest for PartsAdmission<'_> {
         self.parts.headers.remove(&name);
         self.parts.headers.insert(name, value);
     }
+
+    fn target_path(&self) -> TargetPath<'_> {
+        // hyper admits only valid UTF-8 targets, and `CONNECT` is refused
+        // before admission.
+        uri_target_path(&self.parts.uri)
+    }
+
+    fn set_target_path(&mut self, canonical: &str) -> bool {
+        let Some(uri) = uri_with_path(&self.parts.uri, canonical) else {
+            return false;
+        };
+        self.parts.uri = uri;
+        true
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -254,7 +270,7 @@ mod tests {
         let mut parts = head(Method::GET, &[("host", "a.example"), ("host", "a.example")]);
 
         assert_eq!(
-            validate(&mut parts).map(|rejection| rejection.status),
+            validate(&mut parts, PathHandling::default()).map(|rejection| rejection.status),
             Some(400),
             "a repeated Host is refused like Pingora's parser refuses it"
         );
@@ -265,7 +281,7 @@ mod tests {
         let mut parts = head(Method::CONNECT, &[("host", "a.example:443")]);
 
         assert_eq!(
-            validate(&mut parts).map(|rejection| rejection.status),
+            validate(&mut parts, PathHandling::default()).map(|rejection| rejection.status),
             Some(400),
             "a reverse proxy does not tunnel CONNECT"
         );
@@ -277,7 +293,7 @@ mod tests {
         parts.uri = "http://a.example/path".parse().unwrap();
 
         assert_eq!(
-            validate(&mut parts).map(|rejection| rejection.status),
+            validate(&mut parts, PathHandling::default()).map(|rejection| rejection.status),
             Some(400),
             "an authority that differs from Host is refused"
         );
@@ -289,7 +305,7 @@ mod tests {
         parts.uri = "http://user@a.example/path".parse().unwrap();
 
         assert_eq!(
-            validate(&mut parts).map(|rejection| rejection.status),
+            validate(&mut parts, PathHandling::default()).map(|rejection| rejection.status),
             Some(400),
             "userinfo in the request target is refused"
         );
@@ -301,7 +317,7 @@ mod tests {
         parts.uri = "http://a.example:8080/path?q=1".parse().unwrap();
 
         assert!(
-            validate(&mut parts).is_none(),
+            validate(&mut parts, PathHandling::default()).is_none(),
             "an authority equal to Host is accepted, as Pingora accepts it"
         );
         assert_eq!(parts.uri, "/path?q=1", "the target is reduced to its origin form");
@@ -319,7 +335,7 @@ mod tests {
         parts.version = http::Version::HTTP_2;
 
         assert!(
-            validate(&mut parts).is_none(),
+            validate(&mut parts, PathHandling::default()).is_none(),
             "an HTTP/2 request's :scheme and :authority are not proxy form"
         );
     }
@@ -332,7 +348,7 @@ mod tests {
         );
 
         assert!(
-            validate(&mut parts).is_none(),
+            validate(&mut parts, PathHandling::default()).is_none(),
             "identical duplicate lengths are admitted"
         );
         assert_eq!(
@@ -347,7 +363,7 @@ mod tests {
         let mut parts = head(Method::GET, &[("host", "a"), ("x-praxis-route", "1")]);
 
         assert_eq!(
-            validate(&mut parts).map(|rejection| rejection.status),
+            validate(&mut parts, PathHandling::default()).map(|rejection| rejection.status),
             Some(400),
             "a client-supplied reserved header must be refused"
         );
@@ -400,6 +416,56 @@ mod tests {
     // -------------------------------------------------------------------------
 
     /// A request head with `method`, target `/`, and `headers`.
+    #[test]
+    fn http2_path_is_canonical_and_authority_is_kept() {
+        let mut parts = head(Method::GET, &[]);
+        parts.version = http::Version::HTTP_2;
+        parts.uri = http::Uri::from_static("https://a.example//x/./y?q=%2f//");
+
+        assert!(validate(&mut parts, PathHandling::default()).is_none());
+        assert_eq!(parts.uri.to_string(), "https://a.example/x/y?q=%2f//");
+    }
+
+    #[test]
+    fn absolute_form_is_reduced_then_canonicalized() {
+        let mut parts = head(Method::GET, &[("host", "a.example")]);
+        parts.uri = http::Uri::from_static("http://a.example//%61dmin");
+
+        assert!(validate(&mut parts, PathHandling::default()).is_none());
+        assert_eq!(parts.uri.to_string(), "/admin");
+    }
+
+    #[test]
+    fn escaped_slash_is_refused_by_default_and_kept_on_request() {
+        let mut parts = head(Method::GET, &[("host", "a.example")]);
+        parts.uri = http::Uri::from_static("/a%2fb");
+        assert_eq!(
+            validate(&mut parts, PathHandling::default()).map(|r| r.status),
+            Some(400)
+        );
+
+        let mut parts = head(Method::GET, &[("host", "a.example")]);
+        parts.uri = http::Uri::from_static("/a%2fb");
+        let keep = PathHandling {
+            escaped_slashes: praxis_core::config::EscapedSlashes::Keep,
+            ..PathHandling::default()
+        };
+        assert!(validate(&mut parts, keep).is_none());
+        assert_eq!(parts.uri.path(), "/a%2Fb");
+    }
+
+    #[test]
+    fn none_leaves_the_path_as_received() {
+        let mut parts = head(Method::GET, &[("host", "a.example")]);
+        parts.uri = http::Uri::from_static("//admin");
+        let none = PathHandling {
+            normalization: praxis_core::config::PathNormalization::None,
+            ..PathHandling::default()
+        };
+        assert!(validate(&mut parts, none).is_none());
+        assert_eq!(parts.uri.path(), "//admin");
+    }
+
     fn head(method: Method, headers: &[(&'static str, &'static str)]) -> Parts {
         let mut builder = http::Request::builder().method(method).uri("/");
         for (name, value) in headers {

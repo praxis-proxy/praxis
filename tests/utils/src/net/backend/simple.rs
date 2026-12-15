@@ -471,6 +471,8 @@ fn build_config(address: &str, clusters: Vec<Cluster>, filters: Vec<FilterEntry>
 fn backend_listener(address: &str) -> Listener {
     Listener {
         upgrade_policy: None,
+        path_normalization: None,
+        escaped_slashes: None,
         address: address.to_owned(),
         cluster: None,
         http1_only: false,

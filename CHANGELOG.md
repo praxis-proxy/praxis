@@ -43,7 +43,64 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   The headers appear once Praxis uses a `praxis-policy` release with
   praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
 
+- HTTP listeners take two settings for request paths:
+  `path_normalization: canonical | none` (default `canonical`) and
+  `escaped_slashes: reject | keep` (default `reject`). They are refused on TCP
+  listeners, and a reload applies them on both backends without a restart.
+  Startup logs a warning for each listener that sets `none` or `keep`, and a
+  reload that weakens a listener's setting logs a warning naming it.
+
+  ```yaml
+  listeners:
+    - name: api
+      address: "0.0.0.0:8080"
+      filter_chains: [main]
+      escaped_slashes: keep   # forward /group%2Fproject unchanged
+  ```
+
+- `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
+  canonical form of a request path: `/` runs merged, `.` segments dropped,
+  escapes of unreserved characters decoded, other escapes in uppercase hex,
+  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
+  segment, or an escaped slash under `reject` has no canonical form.
+
 ### Changed
+
+- **Behavior change:** HTTP admission rewrites every origin-form and
+  absolute-form request path into one canonical form before routing, on both
+  backends and on forward-proxy listeners: `/` runs merge, `.` segments are
+  dropped, escapes of unreserved characters are decoded, and other escapes
+  and non-ASCII bytes get uppercase hex. `//admin`, `/./admin` and `/%61dmin`
+  reach a route on `/admin`, and the upstream receives `/admin`. The query
+  string is never changed. A path with `%2F` or `%5C`, a literal `\`, a
+  malformed escape (`/a%zz`), or, on Pingora, invalid UTF-8 now gets 400. Set
+  `escaped_slashes: keep` on a listener whose upstream needs `%2F` inside a
+  segment (GitLab's API, npm registries, RabbitMQ management), or
+  `path_normalization: none` to forward paths as received, as forward proxies
+  in front of S3 or SigV4-signed URLs need. A `DPoP` proof whose `htu` was
+  signed over a non-canonical URI now fails verification. See
+  [Path canonicalization](docs/operating/security-hardening.md#path-canonicalization).
+
+- Config load refuses a rule path that a `canonical` listener could never
+  deliver: a router `path` or `path_prefix`, a `head_classifier` rule
+  `path_prefix`, a `when`/`unless` path, a managed-WebSocket reservation path,
+  or an `exact_paths` or `path_prefix` entry of a `policy` filter's `http:`
+  routes (read from its policy file), in any chain the listener reaches.
+  The error names the listener, the chain, the key path within the chain
+  (such as `filters[1].routes[0].path_prefix`) and the path. For a path with
+  a canonical spelling, the error gives it. A backslash, a malformed escape, a
+  `..` segment, or an escaped slash under `reject` has none, so the error gives
+  the reason and the fix instead. A reload that adds such a path is refused
+  and the old config keeps serving.
+
+  **Migration:** write the path the way the error suggests (`//admin` becomes
+  `/admin`, `/a%3ab` becomes `/a%3Ab`, `/%7Euser` becomes `/~user`).
+  A path with `%2F` or `%5C` needs `escaped_slashes: keep` on the listener
+  and uppercase hex. A chain used only by `path_normalization: none`
+  listeners is not checked. Rewrite targets are not checked: if a
+  `path_rewrite` or `url_rewrite` earlier in the chain produces the old
+  spelling (`/%61dmin`), change its target to the new one (`/admin`) too, or
+  the router compares the rewritten path against the new rule and misses.
 
 - A response body hook that is waiting (`on_response_body`, including the
   end-of-stream call before trailers or for a response that ended at its
@@ -117,6 +174,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DeadlineExceeded`. Output and download charges held by a timed-out pass are
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
+
+### Security
+
+- A route, filter condition or `policy` rule on a path could be bypassed
+  with a second spelling of that path (`//admin`, `/./admin`, `/%61dmin`)
+  that the upstream treated as the same path. Admission now canonicalizes
+  the path, so every rule and the upstream judge one spelling. Spellings that
+  stay outside the canonical form, such as `;` path parameters, are listed in
+  [Path canonicalization](docs/operating/security-hardening.md#path-canonicalization).
 
 ## [0.9.0-beta] - 2026-12-14
 
@@ -224,6 +290,8 @@ pipeline that routes and adds one header took about 360 ns, up from about
   Each assertion reads the current value, so one request can see the old
   value in one assertion and the new in another when a refresh lands between
   them (praxis-proxy/policy#425).
+
+
 
 - The `policy` filter registers Policy's `file` secret provider (#1409). It
   requires `base_dir`: a reference is opened beneath that directory in one

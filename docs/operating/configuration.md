@@ -264,6 +264,33 @@ listeners:
 `127.0.0.1` for local development, and specific internal IPs with firewall
 rules in production. The default configuration binds to `127.0.0.1:8080`.
 
+### Request Paths
+
+Two HTTP listener fields control how request paths are rewritten before
+routing. TCP listeners refuse both. A reload applies a change without a
+restart.
+
+- `path_normalization`: `canonical` (default) or `none`. `canonical` rewrites
+  each path into one canonical form, so `//admin` and `/%61dmin` reach a
+  route on `/admin`. `none` forwards the path as received, refusing only
+  `..` segments.
+- `escaped_slashes`: `reject` (default) or `keep`. `reject` answers 400 to a
+  path containing `%2F` or `%5C`. `keep` forwards them with uppercase hex,
+  for upstreams such as the GitLab API that put an escaped slash inside one
+  segment. No effect under `none`.
+
+```yaml
+listeners:
+  - name: gitlab
+    address: "127.0.0.1:8081"
+    filter_chains: [gitlab]
+    escaped_slashes: keep   # forward /api/v4/projects/group%2Fproject
+```
+
+Startup logs a warning for each listener set to `none` or `keep`. The
+canonical form, the refusals and the risks of each setting are in
+[Path canonicalization](security-hardening.md#path-canonicalization).
+
 ### TCP Listeners
 
 TCP listeners set `protocol: tcp` and exactly one of `upstream` (a static

@@ -34,6 +34,12 @@ A destination rule can also list one IP address and port, such as a service
 on the proxy's own host; see
 [forward-proxy-local-service.yaml](forward-proxy-local-service.yaml).
 
+**Path normalization**: not a filter but listener settings. Every HTTP
+listener rewrites the request path into one canonical spelling before routing
+and refuses `%2F` by default; `escaped_slashes: keep` and
+`path_normalization: none` opt out per listener. See
+[path-normalization.yaml](path-normalization.yaml).
+
 The category also holds `basic_auth`, `csrf`, `ip_acl`, `credential_injection`,
 `forwarded_headers`, and `peer_identity_trust`.
 

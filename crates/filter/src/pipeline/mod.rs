@@ -75,7 +75,7 @@ use std::sync::Arc;
 
 pub use extension::PipelineExtension;
 use praxis_core::{
-    config::{BodyLimitsConfig, FailureMode, InsecureOptions, UpgradeAction, UpgradePolicy},
+    config::{BodyLimitsConfig, FailureMode, InsecureOptions, PathHandling, UpgradeAction, UpgradePolicy},
     health::HealthRegistry,
     id::IdGenerator,
     kv::KvStoreRegistry,
@@ -117,6 +117,9 @@ pub struct FilterPipeline {
 
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
+
+    /// Listener-scoped request-path handling pinned with this pipeline generation.
+    path_handling: PathHandling,
 
     /// Pre-computed, conservative body capabilities for the entire pipeline.
     ///
@@ -300,6 +303,17 @@ impl FilterPipeline {
     /// Attach the listener's upgrade policy to this immutable pipeline generation.
     pub fn set_upgrade_policy(&mut self, policy: Option<UpgradePolicy>) {
         self.upgrade_policy = policy;
+    }
+
+    /// Attach the listener's request-path handling to this pipeline generation.
+    pub fn set_path_handling(&mut self, handling: PathHandling) {
+        self.path_handling = handling;
+    }
+
+    /// How request admission treats paths on this pipeline's listener.
+    #[must_use]
+    pub fn path_handling(&self) -> PathHandling {
+        self.path_handling
     }
 
     /// Whether a protocol upgrade is allowed by this pipeline's listener policy.
@@ -1000,6 +1014,29 @@ impl FilterPipeline {
             }
         });
         files
+    }
+
+    /// Each configured request path a rule in this pipeline matches outside
+    /// the router, `head_classifier` and filter conditions, with what
+    /// declares it: a managed WebSocket reservation or a filter's own rule.
+    #[must_use]
+    pub fn rule_paths(&self) -> Vec<(String, String)> {
+        let mut paths = Vec::new();
+        #[cfg(feature = "managed-websocket")]
+        paths.extend(
+            self.websocket_routes
+                .owners
+                .keys()
+                .map(|path| ("managed WebSocket reservation".to_owned(), path.clone())),
+        );
+        for_each_pipeline_filter(&self.filters, &mut |pf| {
+            if let AnyFilter::Http(f) = &pf.filter {
+                let source = format!("filter '{}'", f.name());
+                paths.extend(f.rule_paths().into_iter().map(|path| (source.clone(), path)));
+            }
+        });
+        paths.sort();
+        paths
     }
 
     /// Whether upstream hostnames are allowed to resolve to private or

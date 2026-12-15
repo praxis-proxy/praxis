@@ -116,7 +116,7 @@ pub(in crate::http) async fn execute(
     // Stale upstream-contact state from a prior keep-alive request is cleared in
     // early_request_filter (the first per-request hook), before any rejection
     // path, so it cannot leak into this request's passive-health attribution.
-    if run_early_http_admission(session, ctx).await? {
+    if run_early_http_admission(pipeline, session, ctx).await? {
         return Ok(true);
     }
 
@@ -325,8 +325,12 @@ async fn reject_mutated_websocket(session: &mut Session, ctx: &mut PingoraReques
 
 /// Handle session-wide refusals and `Max-Forwards` before request processing.
 #[cfg(feature = "pingora")]
-async fn run_early_http_admission(session: &mut Session, ctx: &mut PingoraRequestCtx) -> pingora_core::Result<bool> {
-    if let Some(rejection) = super::super::inbound_admission::admit_inbound_session(session) {
+async fn run_early_http_admission(
+    pipeline: &FilterPipeline,
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+) -> pingora_core::Result<bool> {
+    if let Some(rejection) = super::super::inbound_admission::admit_inbound_session(session, pipeline.path_handling()) {
         snapshot_for_early_exit(session, ctx);
         send_rejection_for(session, rejection, ctx).await;
         return Ok(true);
