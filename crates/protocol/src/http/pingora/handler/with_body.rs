@@ -668,6 +668,10 @@ impl ProxyHttp for PingoraHttpHandler {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-header-phase composition spans logging, Via, compression, and the body-mode hold"
+    )]
     async fn response_filter(
         &self,
         session: &mut Session,
@@ -703,6 +707,7 @@ impl ProxyHttp for PingoraHttpHandler {
             if ctx.connection_upgraded {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
             }
+            arm_response_header_hold(session, ctx);
             if ended_at_head {
                 response_body_filter::end_at_head(&pipeline, upstream_response.status, ctx).await?;
             }
@@ -787,6 +792,21 @@ pub(super) fn close_keepalive_under_overload(session: &mut Session, signal: Opti
     if !session.is_http2() && signal.is_some_and(praxis_core::overload::Signal::should_disable_keepalive) {
         session.set_keepalive(None);
     }
+}
+
+/// Arm the downstream response-header hold for bounded buffered responses.
+///
+/// A bounded `StreamBuffer` response can still reject at or after end of
+/// stream, after the pipeline has translated the full body. Holding the
+/// header until the body is safe to commit lets such a rejection replace
+/// the whole response instead of truncating an already-committed one.
+/// Re-armed per attempt so a retry that streams does not inherit a stale
+/// hold.
+pub(super) fn arm_response_header_hold(session: &mut Session, ctx: &PingoraRequestCtx) {
+    session.set_response_header_hold(matches!(
+        ctx.response_body_mode,
+        BodyMode::StreamBuffer { max_bytes: Some(_) }
+    ));
 }
 
 /// Run the response-body hooks and the body prefixes for one chunk.

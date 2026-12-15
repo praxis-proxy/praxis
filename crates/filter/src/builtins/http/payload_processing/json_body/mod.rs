@@ -396,7 +396,14 @@ fn apply_rewrite(
             apply_fitted_body(body, original_len, outcome.output.unwrap_or_default(), fit);
             Ok(FilterAction::BodyDone)
         },
-        Err(err) => handle_invalid(on_invalid, err.as_str()),
+        Err(err) => handle_invalid(
+            on_invalid,
+            err.as_str(),
+            match fit {
+                FitMode::Request => 400,
+                FitMode::Response => 500,
+            },
+        ),
     }
 }
 
@@ -428,13 +435,17 @@ fn direction_access(op_set: &JsonOps) -> BodyAccess {
 }
 
 /// Map a parse/rewrite failure to `on_invalid`.
-fn handle_invalid(on_invalid: OnInvalidBehavior, reason: &str) -> Result<FilterAction, FilterError> {
+///
+/// The rejection status blames the party whose body failed validation:
+/// 400 for a malformed request the client sent, 500 for a malformed
+/// upstream response the proxy could not process.
+fn handle_invalid(on_invalid: OnInvalidBehavior, reason: &str, status: u16) -> Result<FilterAction, FilterError> {
     match on_invalid {
         OnInvalidBehavior::Continue => {
             warn!(reason, "json_body: leaving body unchanged");
             Ok(FilterAction::Continue)
         },
-        OnInvalidBehavior::Reject => Ok(FilterAction::Reject(Rejection::status(400))),
+        OnInvalidBehavior::Reject => Ok(FilterAction::Reject(Rejection::status(status))),
         OnInvalidBehavior::Error => Err(format!("json_body: {reason}").into()),
     }
 }

@@ -129,6 +129,7 @@ mod stats_admin;
 mod stdout_sink;
 mod stream_buffer_adapter;
 mod stream_buffer_disconnect;
+mod stream_buffer_response_reject;
 mod streaming_terminal_response;
 #[cfg(feature = "spiffe")]
 mod svid_differential;

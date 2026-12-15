@@ -323,13 +323,12 @@ fn truncated_fixed_length_upstream_is_not_completed_as_chunked_success() {
     let proxy = start_proxy_with_registry(&config, &registry);
 
     let raw = read_raw_response(proxy.addr(), "/truncated");
+    // The buffered rewrite holds the downstream header until the body
+    // completes, so truncation surfaces as an explicit transport failure
+    // instead of a committed 200 that dies mid-body.
     assert!(
-        raw.starts_with("HTTP/1.1 200"),
-        "upstream headers were committed before truncation: {raw:?}"
-    );
-    assert!(
-        raw.to_ascii_lowercase().contains("transfer-encoding: chunked"),
-        "the client must have explicit chunked framing to detect truncation: {raw:?}"
+        raw.starts_with("HTTP/1.1 502"),
+        "truncated upstream must surface as an explicit error: {raw:?}"
     );
     assert!(
         !raw.ends_with("0\r\n\r\n"),
