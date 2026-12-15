@@ -717,7 +717,7 @@ filter_chains:
             #[cfg(not(feature = "udp-proxy"))]
             if matches!(
                 entry.file_name().and_then(std::ffi::OsStr::to_str),
-                Some("udp-proxy.yaml" | "udp-session-affinity.yaml" | "udp-dns.yaml")
+                Some("udp-proxy.yaml" | "udp-session-affinity.yaml" | "udp-per-packet.yaml" | "udp-dns.yaml")
             ) {
                 let Err(error) = Config::from_file(&entry) else {
                     return Err(format!("{} parsed without udp-proxy", entry.display()).into());

@@ -180,6 +180,8 @@ mod trusted_private_endpoints;
 #[cfg(feature = "udp-proxy")]
 mod udp_dns;
 #[cfg(feature = "udp-proxy")]
+mod udp_per_packet;
+#[cfg(feature = "udp-proxy")]
 mod udp_proxy;
 #[cfg(feature = "udp-proxy")]
 mod udp_session_affinity;
