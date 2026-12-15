@@ -40,7 +40,8 @@ use super::{
     metrics_util::emit_request_metrics,
     request_body_filter, request_filter, response_body_filter, response_filter, response_trailer_filter,
     response_trailers,
-    retry_util::{handle_connect_failure, release_retry_state},
+    retry::is_dial_failure,
+    retry_util::{fall_back_to_next_address, handle_connect_failure, limit_attempts, release_retry_state},
     span_util::record_response_span_attributes,
     upstream_peer, upstream_request, via,
 };
@@ -514,6 +515,17 @@ impl ProxyHttp for PingoraHttpHandler {
             e.set_retry(false);
             return e;
         }
+        // A refused address is not the endpoint's verdict when its name has
+        // other addresses: dial the next one before the retry policy decides.
+        let tcp_connected = ctx
+            .tcp_connect_probe
+            .as_ref()
+            .is_some_and(super::retry::TcpConnectProbe::connected);
+        if is_dial_failure(&e, tcp_connected) && fall_back_to_next_address(ctx) {
+            let mut e = e;
+            e.set_retry(true);
+            return e;
+        }
         handle_connect_failure(ctx, e)
     }
 
@@ -560,13 +572,13 @@ impl ProxyHttp for PingoraHttpHandler {
                 e.set_retry(false);
                 return e;
             }
-            return e;
+            return limit_attempts(ctx, e);
         }
         // Stale-connection (ReusedOnly) errors skip the retry budget but still
         // require replay safety; see resolve_reused_only_retry.
         // See docs/architecture/http-correctness.md.
         if matches!(e.retry, pingora_core::RetryType::ReusedOnly) {
-            return resolve_reused_only_retry(session, client_reused, e);
+            return limit_attempts(ctx, resolve_reused_only_retry(session, client_reused, e));
         }
         let e = e.more_context(format!("Peer: {peer}"));
         if truncated {

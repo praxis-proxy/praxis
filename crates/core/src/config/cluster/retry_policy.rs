@@ -14,11 +14,11 @@ fn configured_true() -> bool {
 /// Default max retries matching the legacy hardcoded behavior.
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 
-/// Ceiling on effective retries.
+/// Ceiling on effective retries, so at most 16 attempts per request.
 ///
-/// Pingora's proxy loop caps total attempts per request at 16
-/// (`ServerConf::max_retries`), so configured values above 15 retries
-/// cannot take effect and are clamped.
+/// Configured values above 15 are clamped. Each attempt may dial several
+/// addresses of its upstream's name, and the proxy loop is sized for that
+/// ([`MAX_UPSTREAM_ATTEMPTS`](crate::connectivity::dial::MAX_UPSTREAM_ATTEMPTS)).
 pub const MAX_EFFECTIVE_RETRIES: u32 = 15;
 
 /// Default body replay limit matching Pingora's fixed retry buffer (64 `KiB`).
@@ -401,8 +401,10 @@ impl RetryPolicy {
 
     /// Effective max retries (falls back to the legacy default of 3).
     ///
-    /// Clamped to [`MAX_EFFECTIVE_RETRIES`]: Pingora's proxy loop stops
-    /// re-attempting past its own per-request cap regardless of policy.
+    /// Clamped to [`MAX_EFFECTIVE_RETRIES`]: a request starts at most
+    /// [`MAX_ATTEMPTS_PER_REQUEST`] attempts regardless of policy.
+    ///
+    /// [`MAX_ATTEMPTS_PER_REQUEST`]: crate::connectivity::dial::MAX_ATTEMPTS_PER_REQUEST
     #[must_use]
     pub fn effective_max_retries(&self) -> u32 {
         self.max_retries
