@@ -1486,7 +1486,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 4 };
         let mut body = Some(Bytes::from_static(b"exceeds the limit"));
 
-        let result = response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).await;
+        let result = response_body_filter::run_response_body(&pipeline, &mut body, true, &mut ctx).await;
         assert!(result.is_err(), "over-limit body must abort");
         assert!(
             !ctx.response_delivery_complete,
@@ -1501,7 +1501,7 @@ mod tests {
         let mut ctx = PingoraRequestCtx::default();
         let mut body: Option<Bytes> = None;
 
-        response_body_filter::execute(&pipeline, &mut body, false, &mut ctx)
+        response_body_filter::run_response_body(&pipeline, &mut body, false, &mut ctx)
             .await
             .unwrap();
         assert!(
@@ -1509,7 +1509,7 @@ mod tests {
             "mid-stream chunks must not mark delivery complete"
         );
 
-        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx)
+        response_body_filter::run_response_body(&pipeline, &mut body, true, &mut ctx)
             .await
             .unwrap();
         assert!(ctx.response_delivery_complete, "end-of-stream marks delivery complete");
