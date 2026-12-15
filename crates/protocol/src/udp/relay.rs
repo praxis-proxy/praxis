@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use praxis_core::config::UdpRoutingMode;
+use praxis_core::{config::UdpRoutingMode, server::LifecyclePhase};
 use praxis_filter::FilterPipeline;
 use tokio::{
     net::UdpSocket,
@@ -37,7 +37,7 @@ const QUEUE_BYTES: usize = 1_048_576; // 1 MiB
 // Datagram Relay
 // -----------------------------------------------------------------------------
 
-/// Serve one gated UDP listener until the backend stops.
+/// Serve one gated UDP listener until shutdown, then drain reply readers.
 pub(super) async fn run(socket: UdpSocket, settings: Arc<Settings>, mut shutdown: watch::Receiver<bool>) {
     let Ok(local) = socket.local_addr() else { return };
 
@@ -46,6 +46,7 @@ pub(super) async fn run(socket: UdpSocket, settings: Arc<Settings>, mut shutdown
     let size = 65_535;
     #[cfg(not(windows))]
     let size = settings.limits.max_datagram_bytes.get().saturating_add(1);
+    let mut lifecycle = settings.lifecycle.subscribe();
     let mut downstream = Arc::new(socket);
     let mut relay = Relay::new(Arc::clone(&downstream), settings, size);
     let mut buffer = vec![0; size];
@@ -53,6 +54,11 @@ pub(super) async fn run(socket: UdpSocket, settings: Arc<Settings>, mut shutdown
     loop {
         tokio::select! {
             biased;
+            () = async {
+                drop(lifecycle
+                    .wait_for(|phase| matches!(phase, LifecyclePhase::Draining | LifecyclePhase::Stopped))
+                    .await);
+            } => break,
             () = backend_stop(&mut shutdown) => break,
             Some(done) = relay.tasks.join_next_with_id(), if !relay.tasks.is_empty() => {
                 relay.remove(done.map_or_else(|err| err.id(), |(id, ())| id));
@@ -61,7 +67,12 @@ pub(super) async fn run(socket: UdpSocket, settings: Arc<Settings>, mut shutdown
         }
     }
 
-    relay.tasks.shutdown().await;
+    relay.drain(&mut shutdown).await;
+
+    drop(relay);
+
+    // Required services must remain alive until the backend starts stopping.
+    backend_stop(&mut shutdown).await;
 }
 
 // -----------------------------------------------------------------------------
@@ -188,6 +199,24 @@ impl Relay {
         if let Err(reason) = self.enqueue(flow, bytes) {
             self.settings.discard(reason);
         }
+    }
+
+    /// Stop admission and allow late replies within the configured grace interval.
+    async fn drain(&mut self, shutdown: &mut watch::Receiver<bool>) {
+        let deadline = tokio::time::sleep(self.settings.drain);
+        tokio::pin!(deadline);
+
+        while !self.tasks.is_empty() {
+            tokio::select! {
+                () = &mut deadline => break,
+                () = backend_stop(shutdown) => break,
+                Some(done) = self.tasks.join_next_with_id() => {
+                    self.remove(done.map_or_else(|err| err.id(), |(id, ())| id));
+                }
+            }
+        }
+
+        self.tasks.shutdown().await;
     }
 
     /// Reserve slots and bytes before copying a payload into the worker mailbox.

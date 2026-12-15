@@ -5,10 +5,10 @@
 
 #![cfg(test)]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
-use praxis_core::config::UdpConfig;
+use praxis_core::{config::UdpConfig, server::LifecycleHandle};
 use praxis_filter::FilterPipeline;
 
 mod association;
@@ -27,8 +27,12 @@ struct Settings {
     name: Arc<str>,
     /// Optional named upstream pool.
     cluster: Option<Arc<str>>,
+    /// Maximum time for late replies after drain.
+    drain: Duration,
     /// Numeric fixed target.
     fallback: Option<Arc<str>>,
+    /// Process drain begins before delayed backend shutdown notifications.
+    lifecycle: LifecycleHandle,
     /// Operator limits and selection mode.
     limits: UdpConfig,
     /// Server-scoped admission gate for new upstream associations.
@@ -83,7 +87,7 @@ impl Settings {
 /// Test utilities shared by the UDP listener and association suites.
 #[cfg(test)]
 mod test_utilities {
-    use super::{Arc, ArcSwap, FilterPipeline, Settings, UdpConfig};
+    use super::{Arc, ArcSwap, Duration, FilterPipeline, LifecycleHandle, Settings, UdpConfig};
 
     /// Construct local-only settings for isolated association and relay tests.
     pub(super) fn settings() -> std::io::Result<Settings> {
@@ -93,7 +97,9 @@ mod test_utilities {
         Ok(Settings {
             name: "test".into(),
             cluster: None,
+            drain: Duration::ZERO,
             fallback: None,
+            lifecycle: LifecycleHandle::new(),
             limits: UdpConfig::default(),
             overload: Arc::default(),
             pipeline: Arc::new(ArcSwap::from_pointee(pipeline)),

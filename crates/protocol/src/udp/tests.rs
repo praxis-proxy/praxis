@@ -207,6 +207,65 @@ async fn udp_ipv6_wildcard_preserves_destination() -> io::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn udp_draining_idle_listener_waits_for_backend_stop() -> io::Result<()> {
+    let backend = UdpSocket::bind("127.0.0.1:0").await?;
+    let mut settings = test_utilities::settings()?;
+    settings.drain = WAIT;
+    settings.fallback = Some(backend.local_addr()?.to_string().into());
+    let lifecycle = settings.lifecycle.clone();
+    let (local, stop, mut service) = start_with("127.0.0.1:0", settings)?;
+
+    lifecycle.begin_drain();
+
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+
+    client.send_to(b"new flow", local).await?;
+    let mut packet = [0; 8];
+
+    tokio::select! {
+        _ = &mut service => return Err(io::Error::other("required UDP service exited before backend shutdown")),
+        _ = backend.recv_from(&mut packet) => return Err(io::Error::other("admitted UDP flow during drain")),
+        () = tokio::time::sleep(Duration::from_millis(25)) => {}
+    }
+
+    stop.send_replace(true);
+
+    timeout(WAIT, service).await??;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_backend_stop_joins_workers_before_grace_expires() -> io::Result<()> {
+    let backend = UdpSocket::bind("127.0.0.1:0").await?;
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    let mut settings = test_utilities::settings()?;
+    settings.drain = Duration::from_secs(30);
+    settings.fallback = Some(backend.local_addr()?.to_string().into());
+    let lifecycle = settings.lifecycle.clone();
+    let (local, stop, service) = start_with("127.0.0.1:0", settings)?;
+
+    client.send_to(b"request", local).await?;
+    let (_, peer) = receive(&backend).await?;
+
+    lifecycle.begin_drain();
+
+    tokio::task::yield_now().await;
+
+    backend.send_to(b"late", peer).await?;
+
+    assert_eq!(receive(&client).await?, (b"late".to_vec(), local));
+
+    stop.send_replace(true);
+
+    timeout(WAIT, service).await??;
+
+    let _released = UdpSocket::bind(peer).await?;
+
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
