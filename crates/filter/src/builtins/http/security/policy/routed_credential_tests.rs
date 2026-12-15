@@ -262,7 +262,7 @@ async fn a_query_credential_beside_a_routed_one_is_refused_at_construction() {
         .to_string();
     assert!(
         error.contains("'api-keys'") && error.contains("routed provider credentials"),
-        "{error}"
+        "the refusal must name the plugin and the reason"
     );
 }
 
@@ -563,7 +563,7 @@ async fn a_credential_may_not_use_a_reserved_header() {
             .err()
             .unwrap_or_else(|| panic!("{header} must be refused"));
 
-        assert!(error.to_string().contains(header), "{error}");
+        assert!(error.to_string().contains(header), "the refusal must name {header}");
     }
 }
 
