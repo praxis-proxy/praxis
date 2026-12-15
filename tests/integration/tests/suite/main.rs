@@ -48,7 +48,10 @@
     reason = "test code"
 )]
 
+#[cfg(any(feature = "pingora", feature = "hyper"))]
+mod address_fallback;
 mod adversarial;
+mod async_response_body;
 #[cfg(feature = "bandwidth")]
 mod bandwidth_limit;
 mod body;
@@ -100,12 +103,15 @@ mod pingora_response_trailers;
 mod pipelines_admin;
 #[cfg(feature = "policy-builtins")]
 mod policy_boundary;
+#[cfg(feature = "policy-engine")]
+mod policy_limit_headers;
 mod process_logging;
 mod prometheus_metrics;
 mod query;
 mod rate_limit;
 #[cfg(feature = "pingora")]
 mod rejection_lifecycle;
+mod request_header_change;
 mod response_body_end_of_stream;
 mod response_framing;
 mod retry;

@@ -1268,6 +1268,10 @@ impl FilteredSubrequestExecutor {
             #[cfg(feature = "chain-binding")]
             let pending_credentials = filter_ctx.extensions.remove::<PendingCredentials>();
             #[cfg(feature = "chain-binding")]
+            if let Some(pending) = &pending_credentials {
+                pending.validate_staged_cluster(pinned_cluster.as_ref().map(|pinned| &pinned.cluster))?;
+            }
+            #[cfg(feature = "chain-binding")]
             let mut first_injected: Option<InjectedSet> = None;
             #[cfg(feature = "chain-binding")]
             let mut retries: u32 = 0;
@@ -1368,6 +1372,21 @@ impl FilteredSubrequestExecutor {
                 let built = build_peers(&upstream, &fallback_addresses, pipeline.allow_private_upstreams(), attempt_deadline).await;
                 let peers_timed_out = built.is_none();
                 let peers = built.unwrap_or_default();
+                // Binding checks literal endpoints. Check the actual dial
+                // addresses too, before adding credentials or using a pooled connection.
+                #[cfg(feature = "chain-binding")]
+                if let Some(pinned) = &pinned_cluster
+                    && peers.iter().filter_map(|(_, peer)| peer.as_ref().ok()).any(|peer| {
+                        praxis_core::connectivity::classify_ip(&peer.address.ip()).is_cloud_metadata()
+                    })
+                {
+                    // Release the circuit token neutrally on a local policy refusal.
+                    in_transport_inner.store(false, Ordering::Release);
+                    return Err(format!(
+                        "filtered_subrequest: cluster '{}' resolved to a cloud metadata address",
+                        pinned.cluster.name()
+                    ).into());
+                }
                 filter_ctx.upstream_reached = true;
                 let mut sub_headers = header_base.clone();
                 apply_request_header_mutations(&mut sub_headers, &filter_ctx);
@@ -1390,6 +1409,7 @@ impl FilteredSubrequestExecutor {
                     let destination = ResolvedDestination {
                         authority: &logical_authority,
                         transport: &destination_authority,
+                        staged_cluster: pinned_cluster.as_ref().map(|pinned| &pinned.cluster),
                     };
                     let injected = pending.inject_matching(&destination, &mut sub_headers);
                     if injected.len() > 0 {
@@ -1731,7 +1751,7 @@ impl FilteredSubrequestExecutor {
                             message: "filtered_subrequest: step response exceeds configured body limit",
                         });
                     }
-                    let body_action = pipeline.execute_http_response_body(&mut filter_ctx, &mut body, true)?;
+                    let body_action = Box::pin(pipeline.execute_http_response_body(&mut filter_ctx, &mut body, true)).await?;
                     if let FilterAction::Reject(rejection) = body_action {
                         return Ok(RawResponse::Rejected(rejection));
                     }
@@ -1817,19 +1837,38 @@ impl FilteredSubrequestExecutor {
                 .transport_error
                 .map_or(StreamTerminationCause::Io, stream_termination_cause);
             filter_ctx.extensions.insert(StreamTermination::new(cause));
-            let response_snapshot = crate::Response {
-                status: http::StatusCode::from_u16(outcome.response.status).unwrap_or(http::StatusCode::BAD_GATEWAY),
-                headers: outcome.response.headers.clone(),
-            };
             let mut completion_body = None;
-            let completion_action = pipeline
-                .execute_http_response_body_with_response_header(
-                    &mut filter_ctx,
-                    &mut completion_body,
-                    true,
-                    Some(&response_snapshot),
-                )
-                .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
+            // Boxed with its snapshot so the hooks' state stays off this frame.
+            // An early transport failure leaves step budget, which the hooks
+            // must not outlive. Once the deadline has fired, the recovery pass
+            // runs unbounded so terminal emitters can still format the error.
+            let completion = Box::pin(async {
+                let response_snapshot = crate::Response {
+                    status: http::StatusCode::from_u16(outcome.response.status)
+                        .unwrap_or(http::StatusCode::BAD_GATEWAY),
+                    headers: outcome.response.headers.clone(),
+                };
+                pipeline
+                    .execute_http_response_body_with_response_header(
+                        &mut filter_ctx,
+                        &mut completion_body,
+                        true,
+                        Some(&response_snapshot),
+                    )
+                    .await
+            });
+            let completion_action = if outer_deadline {
+                completion.await
+            } else {
+                tokio::time::timeout_at(step_deadline.into(), completion)
+                    .await
+                    .unwrap_or_else(|_elapsed| {
+                        Err("filtered_subrequest: step deadline exceeded during stream completion"
+                            .to_owned()
+                            .into())
+                    })
+            }
+            .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
             if let FilterAction::Reject(_) = completion_action {
                 let error = "filtered_subrequest: step completion filter rejected an abnormal stream"
                     .to_owned()

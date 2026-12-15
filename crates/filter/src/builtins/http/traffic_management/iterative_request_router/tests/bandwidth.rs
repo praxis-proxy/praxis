@@ -30,7 +30,7 @@ impl HttpFilter for EmitCompletion {
         crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -63,7 +63,7 @@ impl HttpFilter for HandleTermination {
         crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,

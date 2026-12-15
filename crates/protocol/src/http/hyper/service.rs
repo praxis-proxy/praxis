@@ -347,13 +347,13 @@ mod tests {
         .unwrap();
         let pipeline = FilterPipeline::build(&mut entries, &praxis_filter::FilterRegistry::with_builtins()).unwrap();
         let pipelines = ArcSwap::from_pointee(pipeline);
-        let first = reserved_flight(&pipelines);
+        let first = reserved_flight(&pipelines).await;
         assert!(
             praxis_filter::download_pace_delay(&first.ctx.extensions).unwrap() > Duration::from_secs(900),
             "the first request must hold a reservation"
         );
         drop(first);
-        let second = reserved_flight(&pipelines);
+        let second = reserved_flight(&pipelines).await;
         assert!(
             praxis_filter::download_pace_delay(&second.ctx.extensions).unwrap() < Duration::from_secs(1100),
             "unsent bytes must be refunded before completion is polled"
@@ -362,7 +362,7 @@ mod tests {
 
     /// Hold one download reservation on a shared source-IP budget.
     #[cfg(feature = "bandwidth")]
-    fn reserved_flight(pipelines: &ArcSwap<FilterPipeline>) -> Flight {
+    async fn reserved_flight(pipelines: &ArcSwap<FilterPipeline>) -> Flight {
         let mut flight = Flight::new(
             pipelines,
             Method::GET,
@@ -383,6 +383,7 @@ mod tests {
             false,
             &mut flight.ctx,
         )
+        .await
         .unwrap();
         flight
     }

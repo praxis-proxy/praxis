@@ -202,7 +202,7 @@ pub(super) async fn supervise(services: Vec<RuntimeServiceRegistration>, lifecyc
                     },
                 };
                 if let Some(name) = names.remove(&id)
-                    && !draining
+                    && !shutdown.is_requested()
                 {
                     service_failed(gate, &name);
                 }
@@ -214,7 +214,11 @@ pub(super) async fn supervise(services: Vec<RuntimeServiceRegistration>, lifecyc
                         gate.0.send_replace(RuntimeServicesStatus::Ready);
                     }
                 },
-                ServiceEvent::Abandoned(name) => service_failed(gate, &name),
+                ServiceEvent::Abandoned(name) => {
+                    if !shutdown.is_requested() {
+                        service_failed(gate, &name);
+                    }
+                },
             },
         }
     }
