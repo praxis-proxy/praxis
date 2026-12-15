@@ -19,6 +19,7 @@ mod all_examples_validate;
 mod api_key_filter;
 mod authority_from_endpoint;
 mod authority_override;
+mod background_jobs;
 #[cfg(feature = "bandwidth")]
 mod bandwidth_limiting;
 mod basic_reverse_proxy;
@@ -152,6 +153,8 @@ mod round_robin;
 mod route_on_promoted_header;
 mod route_templates;
 mod routing_health;
+#[cfg(all(feature = "runtime-services", unix))]
+mod runtime_services;
 mod security_examples;
 mod selected_upstream_conditions;
 mod session_affinity;

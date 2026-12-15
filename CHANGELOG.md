@@ -25,6 +25,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `Retry-After`; a request the content policy denies is not counted by this
   stage (`ratelimit.post_identity` may still count it earlier).
 
+- Background job runtime: filters can submit fire-and-forget async work
+  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
+  bounded channel and fixed worker pool with per-job timeouts, runs on a
+  dedicated thread, and discards queued jobs at shutdown. Running async jobs
+  get until the cleanup deadline. Submission is opt-in per listener via
+  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
+  and job outcome reporting are tracked in #1816 and #1815 (#807).
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it
@@ -72,6 +79,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   them. A fallback never dials an answer the private-address check
   would refuse. A TLS handshake that fails or stalls does not fall back. Host
   and SNI are unchanged. Not yet on the hyper backend. (#1599)
+
+- Response-body hooks in streaming filtered sub-requests now stop at the step
+  deadline, for mid-stream chunks and the end-of-stream pass. A hook that
+  blocks its thread past the deadline and then returns counts as timed out
+  too. A mid-stream timeout ends the step like an upstream read deadline, so
+  the recovery pass still runs, and the upstream stream is recorded as
+  `deadline_exceeded` rather than `cancel`. An end-of-stream timeout ends the
+  stream with `DeadlineExceeded`. Completion after an earlier upstream or
+  filter failure, or for a suppressed body, keeps the step's remaining budget
+  even once it is spent; only recovery from the deadline itself is unbounded,
+  and a recovery that runs out of budget also ends the stream with
+  `DeadlineExceeded`. Output and download charges held by a timed-out pass are
+  discarded, and so are those of a pass whose pull is dropped mid-hook; the
+  next pull then cancels the body instead of resuming.
 
 ## [0.9.0-beta] - 2026-12-14
 
@@ -129,6 +150,13 @@ pipeline that routes and adds one header took about 360 ns, up from about
 
 - Experimental managed WebSocket applications can stream filtered HTTP
   callouts through the claiming filter's configured outbound chain.
+
+- `HttpFilterContext::request_header_change` reports what earlier filters
+  did to a request header (`Value`, `Removed`, or `Absent` for unchanged),
+  including changes made on earlier body pre-read passes, which
+  `pending_header_value` does not see. A filter that copies request headers
+  onto its own outbound calls reads it to forward what the upstream will
+  receive (praxis-proxy/ai#2385).
 
 - Buffered sub-responses expose terminal HTTP/2 trailers as
   `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
@@ -231,6 +259,11 @@ pipeline that routes and adds one header took about 360 ns, up from about
   configuration dump share the same pipeline candidate builder. Validation and
   dump compile built-in policy configuration without initializing plugins and
   check access-log configuration without opening sinks.
+- Embedders can register required process-lifetime services with
+  `ServerComposition::add_runtime_service` behind the experimental
+  `runtime-services` Cargo feature. HTTP and TCP listeners wait for these services
+  on Pingora and Hyper. The metrics listener reports initialization and returns
+  `503` if a required service later exits.
 
 - Config loading warns when a deprecated filter or field is configured, naming
   its location, affected listener, and replacement when one is available.

@@ -229,6 +229,7 @@ impl FilterPipeline {
             record_filter_duration_metrics: false,
             route_templates: Arc::default(),
             subrequest_client: None,
+            job_handle: None,
             may_select_streaming_subrequest_response,
             trace_context_filter_indices,
             time_source: Arc::clone(&time_source),
