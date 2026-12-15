@@ -2782,7 +2782,10 @@ fn lookup_checks_tied_peer_without_visiting_shorter_candidates() {
                 ..header_route(&[("x-tier", "gold")], "tie")
             },
         ];
-        routes.extend((0..shorter_count).map(|_| header_route(&[("x-tier", "silver")], "fallback")));
+        routes.extend(std::iter::repeat_n(
+            header_route(&[("x-tier", "silver")], "fallback"),
+            shorter_count,
+        ));
         let router = make_router(routes);
         let headers = CountHeaderChecks::default();
 

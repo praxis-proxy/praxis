@@ -139,13 +139,23 @@ fn bench_lookup_scaling(c: &mut Criterion) {
             ("miss", "/absent", false),
         ] {
             let req = make_request(&format!("{prefix}/data"));
-            let mut ctx = make_ctx(&req);
-            let action = rt.block_on(router.on_request(&mut ctx)).unwrap();
-            assert_eq!(ctx.cluster.as_deref(), hit.then_some(prefix));
+            let mut preflight_ctx = make_ctx(&req);
+            let preflight_action = rt.block_on(router.on_request(&mut preflight_ctx)).unwrap();
+            assert_eq!(
+                preflight_ctx.cluster.as_deref(),
+                hit.then_some(prefix),
+                "{case} selected an unexpected cluster with {count} routes"
+            );
             if hit {
-                assert!(matches!(action, FilterAction::Continue));
+                assert!(
+                    matches!(preflight_action, FilterAction::Continue),
+                    "{case} should continue with {count} routes"
+                );
             } else {
-                assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 404));
+                assert!(
+                    matches!(preflight_action, FilterAction::Reject(rejection) if rejection.status == 404),
+                    "{case} should return 404 with {count} routes"
+                );
             }
             group.bench_function(BenchmarkId::new(case, count), |b| {
                 b.to_async(&rt).iter(|| async {
