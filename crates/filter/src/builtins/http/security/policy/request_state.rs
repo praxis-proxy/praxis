@@ -44,6 +44,9 @@ pub(super) struct RequestState {
     pub(super) metadata_response_dispatch: MetadataResponseDispatch,
     /// Which rate-limit stages have run.
     pub(super) limits: LimitStages,
+    /// Whether any request body chunk delivered to this instance carried
+    /// bytes. A streamed body's end-of-stream call may carry none.
+    pub(super) request_body_seen: bool,
     /// The context table between hook invocations.
     table: TableSlot,
 }

@@ -309,11 +309,7 @@ impl Config {
     ///
     /// [`ProxyError::Config`]: crate::errors::ProxyError::Config
     pub fn load(explicit_path: Option<&str>, fallback_yaml: &str) -> Result<Self, crate::errors::ProxyError> {
-        let default_path = Path::new("praxis.yaml");
-        let resolved = explicit_path
-            .map(Path::new)
-            .or_else(|| default_path.exists().then_some(default_path));
-        Self::load_from(resolved, fallback_yaml)
+        Self::load_from(ConfigFile::resolve_path(explicit_path).as_deref(), fallback_yaml)
     }
 
     /// Load from an already-resolved source: the file at `path`, or
