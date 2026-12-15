@@ -28,6 +28,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- A response body hook that is waiting (`on_response_body`, including the
+  end-of-stream call before trailers or for a response that ended at its
+  head, and the body filters of a terminal response) is cancelled as soon
+  as the client resets the HTTP/2 stream or closes the connection. Before,
+  it ran until it returned. Its pending download allowance is refunded and
+  the request is recorded as ended by the client. On the hyper backend an
+  HTTP/1.1 close is still noticed only when a write fails. (#1780)
+
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
   `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
