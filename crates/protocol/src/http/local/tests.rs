@@ -1946,6 +1946,62 @@ fn local_route_swap_preserves_live_pipeline() {
     assert!(Arc::ptr_eq(&live.get("web").unwrap().load_full(), &original));
 }
 
+/// A configured HTTP listener for direct adapter registration tests.
+#[cfg(any(feature = "pingora", feature = "hyper"))]
+fn local_adapter_config() -> praxis_core::config::Config {
+    praxis_core::config::Config::from_yaml(
+        r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:0"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: owner
+"#,
+    )
+    .unwrap()
+}
+
+/// An embedder cannot install a local-route pipeline through the raw Pingora server.
+#[cfg(feature = "pingora")]
+#[test]
+fn pingora_adapter_gate_rejects_local_routes() {
+    use crate::http::{HttpHandlerOptions, load_http_handler_with_options};
+
+    let config = local_adapter_config();
+    let pipeline = pipeline(vec![Fixture::owner(State::default())]);
+    let mut server = pingora_core::server::Server::new(None).unwrap();
+    let result = load_http_handler_with_options(
+        &mut server,
+        config.listeners.first().unwrap(),
+        Arc::new(arc_swap::ArcSwap::from(pipeline)),
+        &mut Vec::new(),
+        praxis_core::server::LifecycleHandle::new(),
+        &HttpHandlerOptions::default(),
+    );
+    assert!(
+        matches!(&result, Err(praxis_core::ProxyError::Config(message)) if message.contains("local HTTP serving is unsupported by this adapter")),
+        "{result:?}"
+    );
+}
+
+/// An embedder cannot register a local-route pipeline on the Hyper runtime.
+#[cfg(feature = "hyper")]
+#[test]
+fn hyper_adapter_gate_rejects_local_routes() {
+    let config = local_adapter_config();
+    let pipeline = pipeline(vec![Fixture::owner(State::default())]);
+    let pipelines = crate::ListenerPipelines::new(std::collections::HashMap::from([("web".into(), pipeline)]));
+    let mut runtime = praxis_core::server::HyperRuntime::new(&config);
+    let result = crate::http::HyperHttp::register_on(&mut runtime, &config, &pipelines);
+    assert!(
+        matches!(&result, Err(praxis_core::ProxyError::Config(message)) if message.contains("local HTTP serving is unsupported by this adapter")),
+        "{result:?}"
+    );
+}
+
 #[tokio::test]
 async fn cors_and_configured_security_headers_cover_success_denial_and_handler_error() {
     for (behavior, handler, status, outcome) in [

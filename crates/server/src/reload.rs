@@ -731,15 +731,30 @@ fn spawn_health_worker(
     reason = "tests"
 )]
 mod tests {
+    /// An unsupported local candidate rejects the reload for every listener.
     #[cfg(feature = "local-http")]
     #[test]
     fn local_http_reload_rejection_preserves_live_generation_despite_overrides() {
-        let (live, old_config, mut registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
+        let with_api = |mut config: Config, status| {
+            config.listeners.insert(
+                0,
+                serde_yaml::from_str("name: api\naddress: '127.0.0.1:8081'\nfilter_chains: [api]").unwrap(),
+            );
+            config.filter_chains.push(
+                serde_yaml::from_str(&format!(
+                    "name: api\nfilters:\n  - filter: static_response\n    status: {status}"
+                ))
+                .unwrap(),
+            );
+            config
+        };
+        let (live, old_config, mut registry, shutdown, meta, cluster_meta) =
+            setup_live_pipelines_from(with_api(valid_config(), 200));
         crate::local_http_tests::register(&mut registry);
-        let old = live.get("web").unwrap().load_full();
+        let originals = ["web", "api"].map(|name| (name, live.get(name).unwrap().load_full()));
         for open in [false, true] {
             let result = reload_pipelines(
-                &crate::local_http_tests::config(open),
+                &with_api(crate::local_http_tests::config(open), 201),
                 &old_config,
                 &registry,
                 &live,
@@ -754,8 +769,19 @@ mod tests {
                 None,
                 &PipelineComposition::default(),
             );
-            assert!(result.is_err());
-            assert!(Arc::ptr_eq(&old, &live.get("web").unwrap().load_full()));
+            let error = result.unwrap_err().to_string();
+            let expected = if open {
+                "route owners require failure_mode: closed"
+            } else {
+                "listener 'web': local HTTP serving is unsupported by this adapter"
+            };
+            assert!(error.contains(expected), "{error}");
+            for (name, original) in &originals {
+                assert!(
+                    Arc::ptr_eq(original, &live.get(name).unwrap().load_full()),
+                    "{name} must keep its installed pipeline"
+                );
+            }
             assert!(!shutdown.lock().unwrap().is_cancelled());
         }
     }
