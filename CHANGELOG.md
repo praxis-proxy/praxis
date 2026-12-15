@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
+  `cmf.llm_input` allows an inference request and before the upstream call,
+  keyed on the resolved model and identity. Denial is HTTP 429 with
+  `Retry-After`; a request the content policy denies is not counted by this
+  stage (`ratelimit.post_identity` may still count it earlier).
+
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a
@@ -91,6 +97,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `path_rewrite` or `url_rewrite` earlier in the chain produces the old
   spelling (`/%61dmin`), change its target to the new one (`/admin`) too, or
   the router compares the rewritten path against the new rule and misses.
+
+- A response body hook that is waiting (`on_response_body`, including the
+  end-of-stream call before trailers or for a response that ended at its
+  head, and the body filters of a terminal response) is cancelled as soon
+  as the client resets the HTTP/2 stream or closes the connection. Before,
+  it ran until it returned. Its pending download allowance is refunded and
+  the request is recorded as ended by the client, and the upstream is not
+  retried. On HTTP/1.x, Pingora notices a close only once the request body
+  has been read in full, and the hyper backend only when a write fails. A
+  client that only closes its write side still gets a terminal response.
+  (#1780)
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:

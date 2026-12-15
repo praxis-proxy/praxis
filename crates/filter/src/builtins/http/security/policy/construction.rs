@@ -13,7 +13,6 @@ use ppe::praxis_policy_core::{
     delegation::HOOK_TOKEN_DELEGATE,
     error::PluginError,
     identity::RouteIdentityConfig,
-    ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT,
 };
 use praxis_core::connectivity::CidrRange;
 
@@ -373,33 +372,6 @@ pub(super) fn refuse_query_credentials_with_delegation(policy: &PolicyConfig) ->
     }
 }
 
-/// Refuse a plugin declaring `ratelimit.llm_input`.
-///
-/// The filter never dispatches that hook, so such a limiter would never count
-/// and the policy would fail open on it.
-///
-/// # Errors
-///
-/// Returns a [`FilterError`] naming the plugin and the hook.
-///
-/// [`FilterError`]: FilterError
-pub(super) fn refuse_llm_input_limiters(policy: &PolicyConfig) -> Result<(), FilterError> {
-    let Some(plugin) = policy
-        .plugins
-        .iter()
-        .find(|plugin| plugin.hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_INPUT))
-    else {
-        return Ok(());
-    };
-    Err(format!(
-        "policy: plugin '{}' declares `{HOOK_RATELIMIT_LLM_INPUT}`, which this filter does not \
-         dispatch, so the limiter would never count; use `ratelimit.post_identity` on the `llm:` \
-         route instead (its bindings can read `llm.model_id`)",
-        plugin.name
-    )
-    .into())
-}
-
 /// Refuse a bundled `file` secret provider without `base_dir`, which would
 /// read any path; `base_dir: /` opts in to that. A host `file` factory
 /// (`host_file`) defines `base_dir` itself, so it is exempt.
@@ -573,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn construction_refuses_an_llm_input_limiter_by_hook() {
+    fn construction_accepts_an_llm_input_limiter_by_hook() {
         let yaml = "plugins:
   - name: per-model
     kind: ratelimit/limitador
@@ -594,14 +566,9 @@ routes:
         - \"require(authenticated)\"
 ";
         let (_dir, path) = write_policy(yaml);
-        let Err(error) = PolicyFilter::new(filter_config(path), None) else {
-            panic!("an llm_input limiter must fail construction");
+        let Ok(_filter) = PolicyFilter::new(filter_config(path), None) else {
+            panic!("an llm_input limiter must pass construction");
         };
-        let error = error.to_string();
-        assert!(
-            error.contains("'per-model'") && error.contains("ratelimit.llm_input"),
-            "the refusal must name the plugin and the hook"
-        );
     }
 
     #[test]
