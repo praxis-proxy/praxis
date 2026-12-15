@@ -61,7 +61,7 @@ fn every_example_resolves_its_pipelines() {
         #[cfg(not(feature = "udp-proxy"))]
         if matches!(
             path.file_name().and_then(|name| name.to_str()),
-            Some("udp-proxy.yaml" | "udp-dns.yaml")
+            Some("udp-proxy.yaml" | "udp-session-affinity.yaml" | "udp-dns.yaml")
         ) {
             continue;
         }

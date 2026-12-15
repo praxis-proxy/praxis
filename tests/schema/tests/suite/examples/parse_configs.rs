@@ -21,7 +21,7 @@ fn all_example_configs_parse() {
         #[cfg(not(feature = "udp-proxy"))]
         if matches!(
             entry.file_name().and_then(|name| name.to_str()),
-            Some("udp-proxy.yaml" | "udp-dns.yaml")
+            Some("udp-proxy.yaml" | "udp-session-affinity.yaml" | "udp-dns.yaml")
         ) {
             continue;
         }
@@ -79,6 +79,7 @@ fn udp_example_requires_the_core_udp_protocol() -> Result<(), Box<dyn std::error
 fn udp_examples_preserve_listener_settings() -> Result<(), Box<dyn std::error::Error>> {
     for yaml in [
         include_str!("../../../../../examples/configs/protocols/udp-proxy.yaml"),
+        include_str!("../../../../../examples/configs/protocols/udp-session-affinity.yaml"),
         include_str!("../../../../../examples/configs/protocols/udp-dns.yaml"),
     ] {
         let config = Config::from_yaml(yaml)?;

@@ -181,6 +181,8 @@ mod trusted_private_endpoints;
 mod udp_dns;
 #[cfg(feature = "udp-proxy")]
 mod udp_proxy;
+#[cfg(feature = "udp-proxy")]
+mod udp_session_affinity;
 mod upstream_requests_total;
 mod url_rewriting;
 mod virtual_hosts;
