@@ -1565,6 +1565,42 @@ async fn cancellation_interrupts_blocked_handler_and_drop_only_signals() {
 }
 
 #[tokio::test]
+async fn dropping_pending_run_restores_the_adapter_response_slot() {
+    let state = State::default();
+    let mut owner = Fixture::owner(state.clone());
+    owner.handler = HandlerKind::Wait;
+    let pipeline = pipeline(vec![owner]);
+    let request = praxis_filter::Request {
+        method: http::Method::POST,
+        uri: "/files".parse().unwrap(),
+        headers: http::HeaderMap::new(),
+    };
+    let mut head = Response {
+        status: http::StatusCode::ACCEPTED,
+        headers: http::HeaderMap::new(),
+    };
+    let mut ctx = context::context(&request, &pipeline);
+    ctx.response_header = Some(&mut head);
+    let exchange = LocalExchange::claim(&pipeline, &mut ctx).unwrap();
+    let signal = exchange.cancellation();
+    let mut transport = Transport {
+        state: state.clone(),
+        input: Input::bytes(1),
+    };
+    let mut running = Box::pin(exchange.run(&mut ctx, &mut transport));
+    assert!(matches!(futures::poll!(running.as_mut()), std::task::Poll::Pending));
+    assert!(state.events().iter().any(|event| event == "handler"));
+    drop(running);
+
+    let restored = ctx.response_header.as_deref_mut().unwrap();
+    assert_eq!(restored.status, http::StatusCode::ACCEPTED);
+    restored.status = http::StatusCode::CREATED;
+    assert_eq!(head.status, http::StatusCode::CREATED);
+    assert!(signal.is_cancelled());
+    assert_eq!(state.inner.lock().unwrap().completions, 0);
+}
+
+#[tokio::test]
 async fn swallowed_request_fault_still_fails_closed_and_dropped_chunks_are_not_eof() {
     let state = State::default();
     let mut owner = Fixture::owner(state.clone());

@@ -168,9 +168,9 @@ state for completion and consumes the response.
 The first `LocalExchange::run` call for a request owns delivery and managed
 completion. Repeated claims share this ownership: subsequent runs return an
 uncommitted failure without transport I/O or another completion callback. The
-context borrows an adapter-owned response slot through `response_header`;
-request approval temporarily hides this slot. The coordinator defers
-access-log emission to completion, preserving request conditions,
+context borrows an adapter-owned response slot through `response_header`.
+Preparation hides this slot and restores it on return or drop. The coordinator
+defers access-log emission to completion, preserving request conditions,
 sampling, and emit conditions, and marks fallback logging handled. Its
 single `LocalTransport::complete` callback owns adapter request metrics.
 Neither logging nor metrics may be repeated by a transport fallback.

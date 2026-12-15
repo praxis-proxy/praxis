@@ -162,9 +162,10 @@ impl LocalExchange {
         transport: &mut dyn LocalTransport,
         completion: &mut LocalCompletion,
     ) -> LocalResponse {
-        let response_slot = ctx.response_header.take();
-        let mut response = self.prepare(ctx, transport, completion).await;
-        ctx.response_header = response_slot;
+        let mut response = {
+            let loan = ResponseSlotLoan::new(ctx);
+            self.prepare(loan.context, transport, completion).await
+        };
         let invalid_status = response.has_invalid_status();
         if invalid_status {
             Self::discard_response(response, &self.cancellation, &mut ctx.extensions).await;
@@ -309,5 +310,27 @@ impl LocalExchange {
 impl Drop for LocalExchange {
     fn drop(&mut self) {
         self.cancellation.cancel();
+    }
+}
+
+/// Keep the adapter response slot hidden during request preparation.
+struct ResponseSlotLoan<'scope, 'request> {
+    /// Context available to the request policies and handler.
+    context: &'scope mut HttpFilterContext<'request>,
+    /// Adapter slot restored before response policies or on cancellation.
+    slot: Option<&'request mut Response>,
+}
+
+impl<'scope, 'request> ResponseSlotLoan<'scope, 'request> {
+    /// Take the adapter slot until this scope drops.
+    fn new(context: &'scope mut HttpFilterContext<'request>) -> Self {
+        let slot = context.response_header.take();
+        Self { context, slot }
+    }
+}
+
+impl Drop for ResponseSlotLoan<'_, '_> {
+    fn drop(&mut self) {
+        self.context.response_header = self.slot.take();
     }
 }

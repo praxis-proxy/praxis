@@ -441,6 +441,10 @@ impl LocalHttpHandler for Handler {
             self.state.reclaim(ctx);
         }
         if self.kind == HandlerKind::Wait {
+            assert!(
+                ctx.response_header.is_none(),
+                "preparation must hide the adapter response slot"
+            );
             std::future::pending::<()>().await;
         }
         if self.kind == HandlerKind::Error {
