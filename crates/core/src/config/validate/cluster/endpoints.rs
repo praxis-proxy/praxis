@@ -18,14 +18,21 @@ use crate::{
 // Endpoint Validation
 // -----------------------------------------------------------------------------
 
-/// Validate endpoint count, per-endpoint weights, and SSRF safety.
+/// Validate the endpoint definitions and apply the configured address policy.
 pub(super) fn validate_endpoints(cluster: &Cluster, insecure_options: &InsecureOptions) -> Result<(), ProxyError> {
+    validate_endpoint_definitions(cluster)?;
+    validate_endpoint_ssrf(cluster, insecure_options)
+}
+
+/// Check the number, addresses and weights of the endpoints before building the strategy.
+pub(super) fn validate_endpoint_definitions(cluster: &Cluster) -> Result<(), ProxyError> {
     if cluster.endpoints.is_empty() {
         return Err(ProxyError::Config(format!(
             "cluster '{}' has no endpoints",
             cluster.name
         )));
     }
+
     if cluster.endpoints.len() > MAX_ENDPOINTS {
         return Err(ProxyError::Config(format!(
             "cluster '{}' has too many endpoints ({}, max {MAX_ENDPOINTS})",
@@ -33,6 +40,7 @@ pub(super) fn validate_endpoints(cluster: &Cluster, insecure_options: &InsecureO
             cluster.endpoints.len()
         )));
     }
+
     let mut seen = std::collections::HashSet::with_capacity(cluster.endpoints.len());
     for ep in &cluster.endpoints {
         validate_endpoint_address(ep.address(), &cluster.name)?;
@@ -48,7 +56,8 @@ pub(super) fn validate_endpoints(cluster: &Cluster, insecure_options: &InsecureO
             )));
         }
     }
-    validate_endpoint_ssrf(cluster, insecure_options)
+
+    Ok(())
 }
 
 /// Validate an endpoint address is well-formed `host:port`.

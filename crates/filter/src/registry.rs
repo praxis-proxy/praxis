@@ -843,6 +843,11 @@ fn register_udp_builtins(filters: &mut HashMap<String, FilterRegistration>) {
         "udp_access_log",
         crate::builtins::UdpAccessLogFilter::from_config,
     );
+    register_udp(
+        filters,
+        "udp_load_balancer",
+        crate::builtins::UdpLoadBalancerFilter::from_config,
+    );
 }
 
 // -----------------------------------------------------------------------------

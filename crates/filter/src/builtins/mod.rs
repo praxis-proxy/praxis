@@ -36,3 +36,5 @@ pub use http::{
 pub use tcp::{SniRouterFilter, TcpAccessLogFilter, TcpLoadBalancerFilter};
 #[cfg(feature = "udp-proxy")]
 pub use udp::observability::udp_access_log::UdpAccessLogFilter;
+#[cfg(feature = "udp-proxy")]
+pub use udp::traffic_management::udp_load_balancer::UdpLoadBalancerFilter;

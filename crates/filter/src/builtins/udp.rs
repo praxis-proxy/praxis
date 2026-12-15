@@ -4,3 +4,4 @@
 //! Built-in UDP filters.
 
 pub(super) mod observability;
+pub(super) mod traffic_management;
