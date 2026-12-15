@@ -324,6 +324,7 @@ fn check_modes_use_builtin_defaults_in_an_empty_directory() -> Result<(), praxis
         let output = Command::new(env!("CARGO_BIN_EXE_praxis"))
             .current_dir(dir.path())
             .env_remove("PRAXIS_CONFIG")
+            .env_remove("PRAXIS_REQUIRE_FIPS")
             .arg(flag)
             .output()?;
         assert!(output.status.success(), "{flag} failed: {output:?}");
