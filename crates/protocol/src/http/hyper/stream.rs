@@ -111,9 +111,7 @@ impl Relaying {
     /// Filter one upstream chunk and hand it to the client.
     async fn deliver(&mut self, chunk: Bytes) -> Result<(), Ended> {
         let mut body = Some(chunk);
-        run_response_body(&self.flight.pipeline, &mut body, false, &mut self.flight.ctx)
-            .await
-            .map_err(Ended::Filter)?;
+        self.filter(&mut body, false).await?;
         match body {
             Some(chunk) => self.write_during_upload(chunk).await,
             None => Ok(()),
@@ -128,24 +126,20 @@ impl Relaying {
     /// body complete. The check below runs EOF only when that path did not,
     /// so final bytes are neither discarded nor produced twice.
     async fn deliver_end(&mut self) -> Ended {
+        let relay = self.relay.clone();
         let FinalFrames {
             mut body,
             replacement,
             trailers,
-        } = match Box::pin(self.take_trailers()).await {
-            Ok(value) => value,
-            Err(reason) => return Ended::Filter(reason),
+        } = match unless_gone(&relay, Box::pin(self.take_trailers())).await {
+            Some(Ok(value)) => value,
+            Some(Err(reason)) => return Ended::Filter(reason),
+            None => return self.client_gone(),
         };
         if !self.flight.ctx.response_delivery_complete
-            && let Err(reason) = Box::pin(run_response_body(
-                &self.flight.pipeline,
-                &mut body,
-                true,
-                &mut self.flight.ctx,
-            ))
-            .await
+            && let Err(ended) = self.filter(&mut body, true).await
         {
-            return Ended::Filter(reason);
+            return ended;
         }
         if let Some(chunk) = body
             && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
@@ -159,8 +153,8 @@ impl Relaying {
     /// filters over it and end the client's body.
     async fn deliver_last(&mut self, last: Bytes) -> Ended {
         let mut body = Some(last);
-        if let Err(reason) = run_response_body(&self.flight.pipeline, &mut body, true, &mut self.flight.ctx).await {
-            return Ended::Filter(reason);
+        if let Err(ended) = self.filter(&mut body, true).await {
+            return ended;
         }
         if let Some(chunk) = body
             && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
@@ -168,6 +162,27 @@ impl Relaying {
             return ended;
         }
         end_with(&self.relay, None, None).await
+    }
+
+    /// Run the response body filters on `body` unless the client leaves first.
+    async fn filter(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> Result<(), Ended> {
+        let hooks = Box::pin(run_response_body(
+            &self.flight.pipeline,
+            body,
+            end_of_stream,
+            &mut self.flight.ctx,
+        ));
+        match unless_gone(&self.relay, hooks).await {
+            Some(filtered) => filtered.map_err(Ended::Filter),
+            None => Err(self.client_gone()),
+        }
+    }
+
+    /// The client left while a response hook was pending: refund the hook's
+    /// uncommitted download grant.
+    fn client_gone(&mut self) -> Ended {
+        praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
+        Ended::ClientGone
     }
 
     /// Filter and queue one more frame of the client's body.
@@ -555,6 +570,16 @@ async fn end_with(relay: &Relay, last: Option<Bytes>, trailers: Option<http::Hea
         None => relay.end().await,
     };
     sent.map_or(Ended::ClientGone, |()| Ended::Finished)
+}
+
+/// Run a response hook unless the client leaves first; `None` when it left
+/// and the hook was dropped.
+pub(super) async fn unless_gone<T>(relay: &Relay, hook: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        result = hook => Some(result),
+        () = relay.closed() => None,
+    }
 }
 
 /// Resolves with the read timeout once `due` passes; never without one.

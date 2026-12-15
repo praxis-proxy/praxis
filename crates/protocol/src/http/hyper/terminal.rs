@@ -268,9 +268,7 @@ async fn send_chunk(
     chunk: bytes::Bytes,
 ) -> Step {
     let mut body = Some(chunk);
-    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut body, false)
-        .await
-        .is_err()
+    if !filter_unless_gone(flight, relay, head, &mut body, false).await
         || streaming_size_limit_exceeded(&flight.ctx, &flight.pipeline)
     {
         return Step::Cancel;
@@ -287,13 +285,37 @@ async fn send_chunk(
     Step::Next
 }
 
+/// Run the parent's body filters unless the client leaves first; `false`
+/// when the stream must be cancelled.
+///
+/// A client that left refunds the hook's uncommitted download grant and
+/// marks the abort as the client's.
+async fn filter_unless_gone(
+    flight: &mut Flight,
+    relay: &Relay,
+    head: &praxis_filter::Response,
+    body: &mut Option<bytes::Bytes>,
+    end_of_stream: bool,
+) -> bool {
+    let hooks = Box::pin(run_parent_terminal_body_filters(
+        &flight.pipeline,
+        &mut flight.ctx,
+        head,
+        body,
+        end_of_stream,
+    ));
+    let Some(filtered) = super::stream::unless_gone(relay, hooks).await else {
+        praxis_filter::settle_download_write(&mut flight.ctx.extensions, false);
+        flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+        return false;
+    };
+    filtered.is_ok()
+}
+
 /// Run the end-of-stream body filters and end the relayed body.
 async fn finish(flight: &mut Flight, relay: &Relay, head: &praxis_filter::Response) -> Step {
     let mut last = None;
-    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut last, true)
-        .await
-        .is_err()
-    {
+    if !filter_unless_gone(flight, relay, head, &mut last, true).await {
         return Step::Cancel;
     }
     let wrote = if let Some(chunk) = last {
