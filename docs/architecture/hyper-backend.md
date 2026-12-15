@@ -186,6 +186,10 @@ integration and resilience suites to pass on hyper.
   `101` is answered with a 502.
 - **Hedged requests.** The `hedged-requests` feature compiles, but the hyper
   data path does not race hedges.
+- **Address fallback.** An endpoint name with several addresses is dialed at
+  its first IPv4 address only; a refused connection goes to the retry policy,
+  which dials the same address again. Pingora dials the name's next address
+  first (see [the handler lifecycle](pingora-handler-lifecycle.md#upstream_peer)).
 - **TLS health probes.** The `tls-health-check` feature selects Pingora's TLS
   transport, so it can't be combined with `hyper`. TLS and HTTPS probe tests
   run only in the Pingora suite.

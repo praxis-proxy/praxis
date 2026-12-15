@@ -23,7 +23,7 @@ pingora = ["praxis-test-utils/pingora", "praxis/pingora"]
 hyper = ["praxis-test-utils/hyper", "praxis/hyper"]
 # Policy selections, forwarded to the in-process proxy and to the harness so a
 # subprocess proxy it builds carries the same selection.
-policy-engine = ["praxis/policy-engine", "praxis-filter/policy-engine", "praxis-test-utils/policy-engine"]
+policy-engine = ["dep:ppe", "praxis/policy-engine", "praxis-filter/policy-engine", "praxis-test-utils/policy-engine"]
 policy-builtins = [
     "policy-engine",
     "policy-experimental-ratelimit",
@@ -71,6 +71,11 @@ otel = ["praxis/otel"]
 
 [lints]
 workspace = true
+
+[dependencies]
+# Plugin traits for host plugins the suite registers with the `policy` filter.
+# Optional, so builds without the policy engine (FIPS) leave it out.
+ppe = { workspace = true, optional = true }
 
 [dev-dependencies]
 arc-swap = { workspace = true }

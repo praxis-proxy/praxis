@@ -483,11 +483,13 @@ pub(super) enum ResponseCustomState {
 /// `ratelimit.post_identity` runs once after the last, on the final route
 /// and the resolved identity, before authorization and forwarding. A
 /// rate-limit plugin declares exactly one stage, and two `policy` filters in
-/// one chain each run every stage their limiters declare. A denial ends the
-/// request with its declared status (429, 400, 401 or 503), fixed text per
-/// code, and only the `limit`, `remaining`, `retry_after_seconds` and
-/// `window_seconds` details; a positive `retry_after_seconds` sets
-/// `Retry-After`. The plugin's reason is never sent. On a classified
+/// one chain each run every stage their limiters declare. A denial ends the request with
+/// its declared status (429, 400, 401 or 503), fixed text per code, and only
+/// the `retry_after_seconds` detail; a positive `retry_after_seconds` sets
+/// `Retry-After`. A 429 also carries the engine's `X-RateLimit-Limit`,
+/// `X-RateLimit-Remaining` and `X-RateLimit-Reset` (draft-03, Reset in
+/// seconds) when it supplies them; the counter's limit, remaining budget and
+/// window never appear in the body. The plugin's reason is never sent. On a classified
 /// JSON-RPC call the body is a JSON-RPC error carrying the request `id`,
 /// under the same status. Counters belong to each limiter instance: they are
 /// not shared between replicas and reset when the configuration reloads.
