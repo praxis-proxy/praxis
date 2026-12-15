@@ -4950,8 +4950,6 @@ fn assert_published_candidate_regions(ctx: &crate::HttpFilterContext<'_>, expect
     );
 }
 
-/// The generic HTTP authorization dispatch must carry PPE's `restrict`
-/// extension into the request context for a later candidate publisher.
 #[tokio::test(flavor = "multi_thread")]
 async fn http_authz_dispatch_publishes_candidate_constraint() {
     let (_dir, path) = write_l7_global_config();
@@ -4970,8 +4968,6 @@ async fn http_authz_dispatch_publishes_candidate_constraint() {
     assert_published_candidate_regions(&ctx, &["eu"]);
 }
 
-/// The JSON-RPC CMF dispatch must carry PPE's `restrict` extension into the
-/// request context after it authorizes a tool call.
 #[tokio::test(flavor = "multi_thread")]
 async fn json_rpc_dispatch_publishes_candidate_constraint() {
     let (_dir, path) = write_tool_route_config();
@@ -5001,8 +4997,6 @@ async fn json_rpc_dispatch_publishes_candidate_constraint() {
     assert_published_candidate_regions(&ctx, &["eu"]);
 }
 
-/// The LLM CMF dispatch must carry PPE's `restrict` extension into the
-/// request context after it authorizes an inference request.
 #[tokio::test(flavor = "multi_thread")]
 async fn llm_dispatch_publishes_candidate_constraint() {
     let (_dir, path) = write_llm_route_config();
@@ -5129,8 +5123,6 @@ fn replacement_constraint_clears_an_earlier_eligible_list() {
     );
 }
 
-/// An IRR step must not receive candidate names that an outer publisher
-/// computed before the step's policy evaluation replaced the restriction.
 #[cfg(all(feature = "candidate-constraints", feature = "iterative-request-router"))]
 #[tokio::test]
 #[expect(
