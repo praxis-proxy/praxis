@@ -3,19 +3,170 @@
 
 //! Supervised unicast UDP forwarding with one connected socket per return association.
 
-#![cfg(test)]
-
 use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
-use praxis_core::{config::UdpConfig, server::LifecycleHandle};
+use praxis_core::{
+    ProxyError,
+    backend::Runtime,
+    config::{Config, Listener, ProtocolKind, UdpConfig},
+    server::{LifecycleHandle, ServerRuntime as _},
+};
 use praxis_filter::FilterPipeline;
+use tokio::sync::watch;
+
+use crate::{ListenerPipelines, Protocol};
 
 mod association;
 #[cfg(target_os = "linux")]
 mod pktinfo;
 mod relay;
 mod socket;
+
+// -----------------------------------------------------------------------------
+// UDP Protocol
+// -----------------------------------------------------------------------------
+
+/// Raw datagram listener adapter for either network backend.
+pub struct Udp;
+
+impl Protocol for Udp {
+    fn register(
+        self: Box<Self>,
+        server: &mut Runtime,
+        config: &Config,
+        pipelines: &ListenerPipelines,
+    ) -> Result<Vec<watch::Sender<bool>>, ProxyError> {
+        let mut services = Vec::new();
+
+        for listener in config
+            .listeners
+            .iter()
+            .filter(|listener| listener.protocol == ProtocolKind::Udp)
+        {
+            services.push(Service::bind(listener, config, pipelines, server.lifecycle())?);
+        }
+
+        for service in services {
+            service.register(server);
+        }
+
+        Ok(Vec::new())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Listener Service
+// -----------------------------------------------------------------------------
+
+/// Bound socket held until the backend gate starts this listener.
+struct Service {
+    /// Shared immutable listener settings.
+    settings: Arc<Settings>,
+    /// Nonblocking OS socket bound synchronously during registration.
+    socket: Option<std::net::UdpSocket>,
+}
+
+impl Service {
+    /// Bind this socket during startup, before any listener is registered.
+    fn bind(
+        listener: &Listener,
+        config: &Config,
+        pipelines: &ListenerPipelines,
+        lifecycle: LifecycleHandle,
+    ) -> Result<Self, ProxyError> {
+        let pipeline = validated_pipeline(listener, pipelines)?;
+
+        let socket = socket::bind(&listener.address).map_err(|error| {
+            ProxyError::Config(format!(
+                "UDP listener {} at {}: {error}",
+                listener.name, listener.address
+            ))
+        })?;
+
+        Ok(Self {
+            settings: Arc::new(Settings {
+                name: Arc::from(listener.name.as_str()),
+                cluster: listener.cluster.as_deref().map(Arc::from),
+                drain: Duration::from_secs(config.shutdown_drain_delay_secs.min(config.shutdown_timeout_secs)),
+                fallback: listener.upstream.as_deref().map(Arc::from),
+                lifecycle,
+                limits: listener.udp.unwrap_or_default(),
+                overload: pipelines.overload(),
+                pipeline,
+                private: config.insecure_options.allow_private_upstreams,
+                restrict_endpoints: listener.cluster.is_some() && !config.insecure_options.allow_private_endpoints,
+                traffic: std::sync::OnceLock::new(),
+            }),
+            socket: Some(socket),
+        })
+    }
+
+    /// Register behind the backend's required-service readiness gate.
+    fn register(self, runtime: &mut Runtime) {
+        #[cfg(feature = "pingora")]
+        runtime.add_required_proxy_service(self);
+        #[cfg(feature = "hyper")]
+        runtime.add_proxy_service(&Arc::clone(&self.settings.name), move |shutdown, ready| async move {
+            let mut service = self;
+            service.serve(shutdown, move || ready.ready()).await;
+        });
+    }
+
+    /// Transfer the prebound socket onto its owning reactor before signalling readiness.
+    async fn serve<Ready>(&mut self, mut shutdown: watch::Receiver<bool>, ready: Ready)
+    where
+        Ready: FnOnce() + Send,
+    {
+        let socket = self
+            .socket
+            .take()
+            .ok_or_else(|| std::io::Error::other("UDP socket already taken"));
+
+        match socket.and_then(tokio::net::UdpSocket::from_std) {
+            Ok(socket) => {
+                ready();
+                relay::run(socket, Arc::clone(&self.settings), shutdown).await;
+            },
+            Err(error) => {
+                tracing::error!(%error, listener = %self.settings.name, "failed to activate UDP socket");
+                self.settings
+                    .lifecycle
+                    .listener_startup_failed(Arc::clone(&self.settings.name));
+                // Hold the notifier until shutdown: Pingora signals ready on drop, and
+                // Hyper can now return this named startup failure through the server API.
+                drop(shutdown.wait_for(|requested| *requested).await);
+                drop(ready);
+            },
+        }
+    }
+}
+
+#[cfg(feature = "pingora")]
+#[async_trait::async_trait]
+impl pingora_core::services::ServiceWithDependents for Service {
+    fn name(&self) -> &str {
+        &self.settings.name
+    }
+
+    fn is_listening(&self) -> bool {
+        true
+    }
+
+    fn listen_addresses(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+
+    async fn start_service(
+        &mut self,
+        #[cfg(unix)] _fds: Option<pingora_core::server::ListenFds>,
+        shutdown: pingora_core::server::ShutdownWatch,
+        _listeners_per_fd: usize,
+        ready_notifier: pingora_core::services::ServiceReadyNotifier,
+    ) {
+        self.serve(shutdown, move || ready_notifier.notify_ready()).await;
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Listener Settings
@@ -81,6 +232,35 @@ impl Settings {
 }
 
 // -----------------------------------------------------------------------------
+// Utilities
+// -----------------------------------------------------------------------------
+
+/// Check the configured socket and pipeline before the runtime binds or registers a listener.
+fn validated_pipeline(
+    listener: &Listener,
+    pipelines: &ListenerPipelines,
+) -> Result<Arc<ArcSwap<FilterPipeline>>, ProxyError> {
+    listener.validate_udp_options()?;
+
+    let pipeline = pipelines
+        .get(&listener.name)
+        .ok_or_else(|| ProxyError::Config(format!("missing pipeline for UDP listener {}", listener.name)))?;
+
+    let current = pipeline.load();
+    let unsupported = current.filters_unsupported_by(ProtocolKind::Udp);
+    if !unsupported.is_empty() {
+        return Err(ProxyError::Config(format!(
+            "UDP listener '{}': unsupported filters: {}",
+            listener.name,
+            unsupported.join(", ")
+        )));
+    }
+
+    current.validate_udp_target(listener)?;
+    Ok(Arc::clone(pipeline))
+}
+
+// -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
 
@@ -114,5 +294,7 @@ mod test_utilities {
 // Tests
 // -----------------------------------------------------------------------------
 
+#[cfg(test)]
+mod activation_tests;
 #[cfg(test)]
 mod tests;
