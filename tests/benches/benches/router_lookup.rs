@@ -26,7 +26,7 @@ use praxis_filter::{HttpFilter as _, RouterFilter};
 // Benchmarks
 // -----------------------------------------------------------------------------
 
-criterion_group!(benches, bench_router_lookup);
+criterion_group!(benches, bench_router_lookup, bench_lookup_scaling);
 criterion_main!(benches);
 
 /// Benchmark router lookup with varying table sizes and hit positions.
@@ -111,4 +111,54 @@ fn make_routes(n: usize) -> Vec<Route> {
     });
 
     routes
+}
+
+/// Exercise the production request hook with table construction and URI parsing outside the timer.
+fn bench_lookup_scaling(c: &mut Criterion) {
+    let rt = bench_runtime();
+    let mut group = c.benchmark_group("router_lookup_scaling");
+    for count in [4_usize, 4096, 16384] {
+        let cohort = count.saturating_sub(3);
+        let last = cohort.saturating_sub(1);
+        let mut routes: Vec<_> = (0..cohort)
+            .map(|index| scaling_prefix(format!("/svc-{index:05}")))
+            .collect();
+        // The sorted table has one longest route, two tied routes, then a fixed-width cohort.
+        routes.extend([
+            scaling_prefix("/unique-longest-prefix".to_owned()),
+            scaling_prefix("/tied-prefix-one".to_owned()),
+            scaling_prefix("/tied-prefix-two".to_owned()),
+        ]);
+        let router = RouterFilter::new(routes).expect("valid routes");
+        let late = format!("/svc-{last:05}/data");
+        for (case, path) in [
+            ("early", "/unique-longest-prefix/data"),
+            ("early_tied", "/tied-prefix-one/data"),
+            ("equal_length", "/svc-00000/data"),
+            ("late", late.as_str()),
+            ("miss", "/absent"),
+        ] {
+            let req = make_request(path);
+            group.bench_function(BenchmarkId::new(case, count), |b| {
+                b.to_async(&rt).iter(|| async {
+                    let mut ctx = make_ctx(black_box(&req));
+                    let action = router.on_request(&mut ctx).await.unwrap();
+                    black_box((action, ctx.cluster))
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+/// A prefix route without a catch-all or header constraints.
+fn scaling_prefix(path_prefix: String) -> Route {
+    Route {
+        path_match: PathMatch::Prefix { path_prefix },
+        host: None,
+        headers: None,
+        cluster: "backend".into(),
+        retry_policy: None,
+        hedge_policy: None,
+    }
 }

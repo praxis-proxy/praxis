@@ -2690,3 +2690,116 @@ fn json_alias_route(prefix: &str, cluster: &str, aliases: Vec<(&str, &str, Optio
         ),
     )
 }
+
+/// Exhaustive route selection independently ranks every route that matches.
+fn exhaustive_winner<'a>(
+    router: &'a RouterFilter,
+    path: &str,
+    host: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<&'a ResolvedRoute> {
+    router
+        .routes
+        .iter()
+        .enumerate()
+        .filter(|(_, route)| route_matches_request(route, path, host, headers, false))
+        .max_by_key(|(ordinal, resolved)| {
+            let route = &resolved.route;
+            let (exact, len) = match &route.path_match {
+                PathMatch::Exact { path } => (true, path.len()),
+                PathMatch::Prefix { path_prefix } => {
+                    let normalized = path_prefix.strip_suffix('/').unwrap_or(path_prefix);
+                    (false, normalized.len().max(1))
+                },
+            };
+            let constraints = usize::from(route.host.is_some()) + route.headers.as_ref().map_or(0, HashMap::len);
+            (exact, len, constraints, std::cmp::Reverse(*ordinal))
+        })
+        .map(|(_, route)| route)
+}
+
+#[test]
+fn cutoff_matches_exhaustive_winner() {
+    let mut routes = vec![
+        prefix_route("/api/", "first"),
+        prefix_route("/api", "second"),
+        Route {
+            host: Some("example.com".to_owned()),
+            ..prefix_route("/api", "host")
+        },
+        Route {
+            headers: Some(HashMap::from([("x-tier".to_owned(), "gold".to_owned())])),
+            ..prefix_route("/api/", "header")
+        },
+        Route {
+            host: Some("*.example.com".to_owned()),
+            headers: Some(HashMap::from([("x-tier".to_owned(), "gold".to_owned())])),
+            ..prefix_route("/api", "wildcard-and-header")
+        },
+        exact_route("/api", "exact"),
+        Route {
+            host: Some("example.com".to_owned()),
+            ..exact_route("/api", "exact-host")
+        },
+        prefix_route("/api//", "double-trailing-slash"),
+        prefix_route("/á", "multibyte"),
+        prefix_route("/api/users", "deep"),
+        prefix_route("/z", "unrelated"),
+        exact_route("", "exact-empty"),
+        prefix_route("/", "root"),
+        prefix_route("", "empty-prefix"),
+        prefix_route("//", "double-slash"),
+    ];
+    let gold = HeaderMap::from_iter([(HeaderName::from_static("x-tier"), HeaderValue::from_static("gold"))]);
+    let empty = HeaderMap::new();
+    let paths = [
+        "",
+        "/",
+        "//x",
+        "/api",
+        "/api/",
+        "/api//x",
+        "/api/users/1",
+        "/á/b",
+        "/apikey",
+        "/unrelated",
+    ];
+    for _ in 0..routes.len() {
+        for size in [0, 1, 4, routes.len()] {
+            let router = make_router(routes[..size].to_vec());
+            for path in paths {
+                for host in [None, Some("EXAMPLE.com.:80"), Some("one.example.com")] {
+                    for headers in [&empty, &gold] {
+                        let expected = exhaustive_winner(&router, path, host, headers);
+                        let actual = router.match_route(path, host, headers);
+                        assert_eq!(
+                            actual.map(std::ptr::from_ref),
+                            expected.map(std::ptr::from_ref),
+                            "size={size}, path={path:?}, host={host:?}, headers={headers:?}",
+                        );
+                    }
+                }
+            }
+        }
+        routes.rotate_left(1);
+    }
+}
+
+#[tokio::test]
+async fn cutoff_still_rejects_ambiguity_on_shorter_route() {
+    let router = make_router(vec![
+        prefix_route("/api", "api"),
+        header_route(&[("x-tier", "gold")], "fallback"),
+    ]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/api/v1");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extra_request_headers
+        .push((Cow::Borrowed("x-tier"), "gold".to_owned()));
+    ctx.extra_request_headers
+        .push((Cow::Borrowed("x-tier"), "silver".to_owned()));
+
+    let err = router.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(err.to_string().contains("ambiguous"), "{err}");
+    assert!(ctx.cluster.is_none());
+}
