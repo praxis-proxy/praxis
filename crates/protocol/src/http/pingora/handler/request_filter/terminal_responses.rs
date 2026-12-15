@@ -75,7 +75,12 @@ async fn keep_terminal_body(
         ctx.response_delivery_complete = true;
         return true;
     }
-    match filter_terminal_body(pipeline, session, ctx, resp, body, true).await {
+    // As on the streaming path, a client that only closed its write side
+    // still reads the response; a reset or read error still cancels.
+    session.as_downstream_mut().set_abort_on_close(false);
+    let filtered = filter_terminal_body(pipeline, session, ctx, resp, body, true).await;
+    session.as_downstream_mut().set_abort_on_close(true);
+    match filtered {
         Some(Ok(())) => true,
         Some(Err(rejection)) => {
             Box::pin(send_rejection_for(session, rejection, ctx)).await;

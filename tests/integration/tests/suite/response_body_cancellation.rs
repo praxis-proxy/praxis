@@ -429,6 +429,39 @@ async fn http1_write_half_close_keeps_the_terminal_end_of_stream_hook() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn http1_write_half_close_keeps_the_buffered_terminal_hook() {
+    let backend_port = start_h2_backend(Upstream::Gated, Arc::new(Notify::new())).await;
+    let upstream = Upstream::None { streaming: false };
+    let (proxy, mut events) = start_proxy(Park::YieldAtEndOfStream, "closed", upstream, backend_port);
+    let mut client = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+    let request = b"GET /park HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    tokio::io::AsyncWriteExt::write_all(&mut client, request).await.unwrap();
+    assert_eq!(
+        next_event(&mut events).await,
+        Event::Parked,
+        "the hook waits at end of stream"
+    );
+    tokio::io::AsyncWriteExt::shutdown(&mut client).await.unwrap();
+
+    let response = read_to_close(&mut client).await;
+
+    assert_eq!(
+        next_event(&mut events).await,
+        Event::Resumed,
+        "a write half-close is not a disconnect"
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "the client still reads the response"
+    );
+    assert!(
+        response.ends_with(EARLY),
+        "the response carries its body: {:?}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
 #[cfg(feature = "pingora")]
 #[tokio::test(flavor = "multi_thread")]
 async fn http1_disconnect_during_a_head_only_hook_does_not_retry_upstream() {
