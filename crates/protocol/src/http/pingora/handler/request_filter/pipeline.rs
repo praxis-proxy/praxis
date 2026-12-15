@@ -1429,6 +1429,7 @@ mod tests {
                 match context.target().path() {
                     "/pass" => ManagedWebSocketDecision::Pass,
                     "/reject" => ManagedWebSocketDecision::Reject(Rejection::status(403)),
+                    "/stuck-claim" => std::future::pending().await,
                     "/slow-claim" => {
                         tokio::time::sleep_until(context.session_deadline().into()).await;
                         ManagedWebSocketDecision::Claim(Box::new(Self))
@@ -1662,20 +1663,28 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn claim_that_outlasts_the_session_is_rejected() {
-            let (mut client, server) = tokio::io::duplex(2048);
-            client.write_all(b"GET /slow-claim HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
-            let mut session = Session::new_h1(Box::new(server));
-            assert!(session.read_request().await.unwrap());
             let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
-            assert!(
-                Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(
-                session.response_written().unwrap().status,
-                http::StatusCode::SERVICE_UNAVAILABLE
-            );
+            for path in ["/slow-claim", "/stuck-claim"] {
+                let (mut client, server) = tokio::io::duplex(2048);
+                let head = format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                );
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                let started = tokio::time::Instant::now();
+                assert!(
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(started.elapsed().as_secs(), 3600, "{path}");
+                assert_eq!(
+                    session.response_written().unwrap().status,
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "{path}"
+                );
+            }
         }
 
         #[tokio::test]

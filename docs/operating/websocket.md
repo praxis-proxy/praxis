@@ -120,10 +120,14 @@ upgrade_policy:
     operation_timeout_secs: 60
 ```
 
-| Key | Default | Range | Limits |
-| --- | ------- | ----- | ------ |
-| `session_timeout_secs` | `3600` | 1 to 3600 | Session lifetime, from admission |
-| `operation_timeout_secs` | `300` | 1 to 300 | One application operation, including delivery |
+| Key | Default | Range |
+| --- | ------- | ----- |
+| `session_timeout_secs` | `3600` | 1 to 3600 |
+| `operation_timeout_secs` | `300` | 1 to 300 |
+
+The session limit covers the whole session, starting when Praxis offers the
+handshake to the filter. The operation limit covers one application operation,
+including delivery to the client.
 
 Without the `managed-websocket` feature, the limits are accepted and have no
 effect. They never affect WebSockets passed through to an upstream. A config
