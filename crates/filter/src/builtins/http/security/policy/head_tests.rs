@@ -422,6 +422,35 @@ async fn the_pipeline_runs_each_stage_once_across_the_head_and_request_phases() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_outbound_chain_policy_admits_at_the_callout_head() {
+    for (deny, body, status, stages) in [
+        ("{deny: ratelimit.exceeded}", "over four bytes", 429, vec!["pre"]),
+        ("{}", "ok", 201, vec!["pre", "who", "post"]),
+    ] {
+        let (_dir, path, calls) = recorded_policy("test/head-callout", &HOST_LIMITERS.replace("{deny}", deny));
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register(
+                "test_small_buffer",
+                crate::FilterFactory::Http(std::sync::Arc::new(|_| Ok(Box::new(SmallBuffer)))),
+            )
+            .unwrap();
+        let yaml = format!(
+            "- filter: policy\n  config_path: {path}\n- filter: test_small_buffer\n- filter: static_response\n  status: 201\n"
+        );
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).unwrap();
+        let pipeline = std::sync::Arc::new(FilterPipeline::build(&mut entries, &registry).unwrap());
+
+        assert_eq!(
+            callout_status(&pipeline, body).await,
+            status,
+            "{deny}: the head answers before the 4-byte body limit"
+        );
+        assert_eq!(plugins(&calls), stages, "{deny}: each stage runs once per callout");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_an_earlier_filter_that_can_end_the_request_moves_admission_out_of_the_head() {
     let (_dir, path, _calls) = recorded_policy("test/head-ordering", &HOST_LIMITERS.replace("{deny}", "{}"));
     let cases = [
@@ -617,4 +646,55 @@ fn set(name: &HeaderName) -> TrustedHeaderMutation {
 /// The sanitized user.
 fn value() -> HeaderValue {
     HeaderValue::from_static("carol")
+}
+
+/// Buffers at most four body bytes, so a longer body is a 413 unless the head
+/// phase answers first.
+struct SmallBuffer;
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for SmallBuffer {
+    fn name(&self) -> &'static str {
+        "test_small_buffer"
+    }
+
+    async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn request_body_access(&self) -> crate::BodyAccess {
+        crate::BodyAccess::ReadOnly(crate::BodyRequirement::Required)
+    }
+
+    fn request_body_mode(&self) -> BodyMode {
+        BodyMode::StreamBuffer { max_bytes: Some(4) }
+    }
+}
+
+/// Send `body` through `pipeline` as a callout from `alice`.
+async fn callout_status(pipeline: &std::sync::Arc<FilterPipeline>, body: &'static str) -> u16 {
+    use std::time::{Duration, Instant};
+
+    let inbound = request(Some("alice"));
+    let executor = crate::FilteredSubrequestExecutor::for_callout(
+        praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(1, None)),
+        crate::SubrequestRuntime::new(None, false, None, Instant::now()),
+        0,
+        1024,
+        Duration::from_secs(5),
+    );
+    let callout = crate::SubRequest {
+        method: http::Method::POST,
+        uri: inbound.uri.clone(),
+        headers: inbound.headers.clone(),
+        body: Bytes::from_static(body.as_bytes()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    match Box::pin(executor.run(pipeline, &callout, crate::RequestExtensions::default(), deadline))
+        .await
+        .unwrap()
+    {
+        crate::CalloutResponse::Buffered(response) => response.status,
+        crate::CalloutResponse::Streaming { .. } => panic!("the chain answers locally"),
+    }
 }

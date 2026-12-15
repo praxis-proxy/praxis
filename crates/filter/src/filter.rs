@@ -122,9 +122,10 @@ pub trait HttpFilter: Send + Sync {
     /// Called for each incoming request, in pipeline order.
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError>;
 
-    /// Called once per request during the request-head phase, before any
-    /// optional `StreamBuffer` request-body pre-read and before the main
-    /// request phase, for filters that declare [`runs_request_head`].
+    /// Called once per listener request, and once per filtered callout through
+    /// an outbound chain, during the request-head phase: before any optional
+    /// `StreamBuffer` request-body pre-read and before the main request phase,
+    /// for filters that declare [`runs_request_head`].
     ///
     /// The head phase runs after ingress normalization and reserved-header
     /// validation but before a body is read, giving a filter a supported point
