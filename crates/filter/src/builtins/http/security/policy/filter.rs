@@ -46,7 +46,6 @@ use super::{
         refuse_query_credentials_with_delegation, require_dpop_external_base_url, require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
-    dispatch::{block_on_bounded, ensure_dispatch_runtime, response_dispatch_timeout},
     error::{
         VIOLATION_HEADER, auth_rejection, deny_with_body, json_rpc_error_envelope_bytes, json_rpc_error_rejection,
         llm_deny_rejection, llm_error_envelope_bytes_within, rate_limit_json_rpc_rejection, rate_limit_rejection,
@@ -89,6 +88,15 @@ const MAX_UNFINISHED_INITS: usize = 4;
 /// many distinct stalled policies can leave behind.
 const MAX_UNFINISHED_INITS_TOTAL: usize = 32;
 
+/// Engine handler budgets one response dispatch may use. The engine bounds
+/// each handler by `engine_settings.plugin_timeout`, so a single budget would
+/// cut short a hook that runs a second handler after the first.
+const HANDLER_BUDGETS_PER_DISPATCH: u32 = 2;
+
+/// Floor for the dispatch bound, so a `plugin_timeout` of zero leaves the
+/// engine time to report its own timeout instead of failing every response.
+const MIN_RESPONSE_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1); // 1 s
+
 /// Detached initialization threads that have not exited, in total and per
 /// policy key.
 struct InitCounts {
@@ -110,6 +118,14 @@ impl InitCounts {
 
 /// Detached initialization counts across policies and engines.
 static UNFINISHED_INITS: std::sync::Mutex<InitCounts> = std::sync::Mutex::new(InitCounts::new());
+
+/// The bound for one response-phase dispatch, given the engine's per-handler
+/// timeout in seconds.
+fn response_dispatch_timeout(plugin_timeout_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(plugin_timeout_secs)
+        .saturating_mul(HANDLER_BUDGETS_PER_DISPATCH)
+        .max(MIN_RESPONSE_DISPATCH_TIMEOUT)
+}
 
 /// Initialization admission key for a policy's source, original contents and engine.
 fn init_key(source: &str, yaml: &str, engine: &str) -> u64 {
@@ -700,17 +716,15 @@ pub(super) enum ResponseCustomState {
 /// `http:` route. Use `global` for shared authorization; route-scoped
 /// `authentication:` remains supported.
 ///
-/// Response-body hooks run on a small dedicated runtime while the worker
-/// waits, for at most twice the engine's per-plugin timeout
-/// (`engine_settings.plugin_timeout`, so 60 seconds by default). A hook
-/// that does not finish in time is aborted and the response fails under
-/// the filter's `failure_mode`: `closed` truncates the response, `open`
+/// Response-body hooks are awaited on the worker, for at most twice the
+/// engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60
+/// seconds by default); other requests on the worker keep running meanwhile.
+/// A hook that does not finish in time is cancelled and the response fails
+/// under the filter's `failure_mode`: `closed` truncates the response, `open`
 /// passes the body through unfiltered.
 ///
 /// Outbound policy calls share the proxy's sub-request limits and circuit
-/// breaker, use HTTP/1.1, and keep a separate 1 MiB response ceiling. Calls
-/// made by response-body hooks use their own pool on the dispatch runtime,
-/// under the same connection limit and circuit breaker. TLS uses the
+/// breaker, use HTTP/1.1, and keep a separate 1 MiB response ceiling. TLS uses the
 /// platform trust store; cluster private CAs and client
 /// certificates do not apply. A private destination requires
 /// `trusted_private_endpoints` for a specific host, or `allow_private_idp`
@@ -1074,10 +1088,6 @@ impl PolicyFilter {
         } else {
             None
         };
-        if entity_routes && !validation_only {
-            ensure_dispatch_runtime()
-                .map_err(|e| -> FilterError { format!("policy: response hooks cannot run: {e}").into() })?;
-        }
         let request_assertions = GovernedNames::from_config(&policy_config, Direction::Request);
         let response_assertions = GovernedNames::from_config(&policy_config, Direction::Response);
         let http_request_policy = http_global || !request_assertions.is_empty();
@@ -2371,7 +2381,7 @@ impl PolicyFilter {
         clippy::too_many_lines,
         reason = "linear response-phase flow (skip checks, rebuild identity, dispatch, deny); splitting obscures it"
     )]
-    fn dispatch_llm_response(
+    async fn dispatch_llm_response(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -2385,7 +2395,7 @@ impl PolicyFilter {
         let parsed = ParsedLlmResponse::parse(&body_bytes);
         if !parsed.is_object() {
             if ctx.extensions.get::<PolicyResponseContext>().is_some() {
-                return self.dispatch_llm_response_context(ctx);
+                return Box::pin(self.dispatch_llm_response_context(ctx)).await;
             }
             if !body_bytes.is_empty()
                 && state(ctx).is_some_and(|state| state.inference_response_kind == InferenceResponseKind::DeclaredJson)
@@ -2446,7 +2456,7 @@ impl PolicyFilter {
         let payload = MessagePayload {
             message: response_message(&parsed),
         };
-        let cmf_result = match self.dispatch_response_cmf(ctx, hook_name, payload, extensions) {
+        let cmf_result = match Box::pin(self.dispatch_response_cmf(ctx, hook_name, payload, extensions)).await {
             Ok(result) => result,
             Err(error) if response_context.is_some() => {
                 let violation = PluginViolation::new("llm.response_context_unavailable", error.to_string());
@@ -2510,11 +2520,10 @@ impl PolicyFilter {
         clippy::too_many_lines,
         reason = "linear trusted-context construction, dispatch, and output publication"
     )]
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "response-phase dispatch shares the fallible hook signature with content evaluation"
-    )]
-    fn dispatch_llm_response_context(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+    async fn dispatch_llm_response_context(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
         let Some(host_custom) = ctx
             .extensions
             .get::<PolicyResponseContext>()
@@ -2568,7 +2577,7 @@ impl PolicyFilter {
         let payload = MessagePayload {
             message: Message::with_content(Role::Assistant, Vec::new()),
         };
-        let result = match self.dispatch_metadata_response_cmf(ctx, payload, extensions) {
+        let result = match Box::pin(self.dispatch_metadata_response_cmf(ctx, payload, extensions)).await {
             Ok(result) => result,
             Err(error) => {
                 let violation = PluginViolation::new("llm.response_context_unavailable", error.to_string());
@@ -2858,17 +2867,17 @@ impl PolicyFilter {
         }
     }
 
-    /// Dispatch a CMF hook from the synchronous response-body phase, blocking
-    /// for at most the filter's response dispatch bound.
+    /// Dispatch a CMF hook from the response-body phase, waiting for at most
+    /// the filter's response dispatch bound.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] when the hook times out or yields no result,
-    /// so the response fails under the filter's `failure_mode`. The context
-    /// table moved into the hook is then lost, and later hooks refuse to run.
+    /// Returns [`FilterError`] when the hook times out, so the response fails
+    /// under the filter's `failure_mode`. The context table moved into the
+    /// hook is then lost, and later hooks refuse to run.
     ///
     /// [`FilterError`]: FilterError
-    fn dispatch_response_cmf(
+    async fn dispatch_response_cmf(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         hook: &'static str,
@@ -2881,14 +2890,21 @@ impl PolicyFilter {
             let (result, _background) = Box::pin(mgr.invoke_named::<CmfHook>(hook, payload, extensions, table)).await;
             result
         };
-        let mut result = block_on_bounded(invoke, self.response_dispatch_timeout)
-            .map_err(|e| -> FilterError { format!("policy: {hook} dispatch failed: {e}").into() })?;
+        let mut result = tokio::time::timeout(self.response_dispatch_timeout, invoke)
+            .await
+            .map_err(|_elapsed| -> FilterError {
+                format!(
+                    "policy: {hook} dispatch failed: hook did not finish within {:?}",
+                    self.response_dispatch_timeout
+                )
+                .into()
+            })?;
         state_mut(ctx).restore_table(std::mem::take(&mut result.context_table));
         Ok(result)
     }
 
     /// Dispatch against the independent metadata-only policy engine.
-    fn dispatch_metadata_response_cmf(
+    async fn dispatch_metadata_response_cmf(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         payload: MessagePayload,
@@ -2909,12 +2925,132 @@ impl PolicyFilter {
                     .await;
             result
         };
-        let mut result = block_on_bounded(invoke, self.response_dispatch_timeout).map_err(|error| -> FilterError {
-            format!("policy: metadata-only response dispatch failed: {error}").into()
-        })?;
+        let mut result = tokio::time::timeout(self.response_dispatch_timeout, invoke)
+            .await
+            .map_err(|_elapsed| -> FilterError {
+                format!(
+                    "policy: metadata-only response dispatch failed: hook did not finish within {:?}",
+                    self.response_dispatch_timeout
+                )
+                .into()
+            })?;
         Self::remap_plugin_local_states(manager, &self.mgr, &mut result.context_table);
         state_mut(ctx).restore_table(std::mem::take(&mut result.context_table));
         Ok(result)
+    }
+
+    /// Apply an MCP response hook's verdict to the still-unchanged upstream
+    /// `body`: a deny or an unwritable rewrite becomes a JSON-RPC error
+    /// envelope, an accepted rewrite replaces the body. Every replacement fits
+    /// the original length, which is the committed Content-Length.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear deny/rewrite flow with its overflow and unmappable fail-closed arms"
+    )]
+    fn apply_mcp_response_verdict(
+        cmf_result: &PipelineResult,
+        parsed: ParsedEnvelope,
+        method: &str,
+        entity_name: &str,
+        body: &mut Option<Bytes>,
+    ) {
+        let original_len = body.as_ref().map_or(0, Bytes::len);
+        // Post-phase deny — the upstream's response carries something
+        // the operator wants suppressed (output PII, late policy
+        // violation, etc.). We can't change the HTTP status or
+        // headers from `on_response_body`, but we CAN replace the
+        // body bytes with a JSON-RPC error envelope so the client
+        // sees a structured deny instead of the upstream's payload.
+        // Fits within the original Content-Length via the same
+        // pad-with-trailing-spaces trick used for ReadWrite rewrites
+        // (the envelope is almost always shorter than a real
+        // response body, so padding is the common case).
+        if !cmf_result.continue_processing {
+            tracing::warn!(
+                target: "policy.filter",
+                method = %method,
+                entity = %entity_name,
+                violation = ?cmf_result.violation,
+                "post-phase deny — replacing response body with JSON-RPC error envelope",
+            );
+            let request_id = parsed.id_value();
+            let envelope = json_rpc_error_envelope_bytes(cmf_result.violation.as_ref(), &request_id);
+            *body = Some(fit_to_original_length(
+                envelope,
+                original_len,
+                method,
+                "post-phase deny",
+            ));
+            return;
+        }
+
+        // PPE carries the original payload in every allowed result. Only an
+        // accepted plugin mutation warrants replacing the JSON-RPC body.
+        if cmf_result.payload_modified
+            && let Some(mp) = cmf_result.modified_payload.as_ref()
+            && let Some(updated) = mp.as_any().downcast_ref::<MessagePayload>()
+        {
+            // Capture the id before the rewrite consumes the parsed DOM
+            // (handing the DOM over avoids a second O(body) parse); only
+            // the overflow and unmappable arms below still need it.
+            let request_id = parsed.id_value();
+            if let Some(new_bytes) = reserialize_json_rpc_response_body(parsed.into_value(), method, &updated.message) {
+                let final_bytes = if new_bytes.len() > original_len {
+                    // The rewrite grew the body past the committed
+                    // response Content-Length. We can't enlarge the
+                    // response, and truncating the redacted payload would
+                    // ship corrupt JSON. Fail closed: replace it with a
+                    // structured deny envelope fitted to length, so the
+                    // client gets a clean error rather than a mangled
+                    // (and potentially under-redacted) body.
+                    tracing::warn!(
+                        target: "policy.filter",
+                        method = %method,
+                        new_len = new_bytes.len(),
+                        original_len,
+                        "response rewrite exceeds committed Content-Length; \
+                         failing closed with deny envelope",
+                    );
+                    let violation = PluginViolation::new(
+                        "gateway.response_rewrite_overflow",
+                        "response rewrite exceeded the committed response length",
+                    );
+                    let envelope = json_rpc_error_envelope_bytes(Some(&violation), &request_id);
+                    fit_to_original_length(envelope, original_len, method, "response rewrite overflow")
+                } else {
+                    fit_to_original_length(new_bytes, original_len, method, "response-side rewrite")
+                };
+                tracing::debug!(
+                    target: "policy.filter",
+                    method = %method,
+                    new_len = final_bytes.len(),
+                    original_len,
+                    "rewriting downstream response body from mutated MessagePayload",
+                );
+                *body = Some(final_bytes);
+            } else {
+                // Policy changed the payload, but the change cannot be
+                // written back (a part was removed, added or no longer maps
+                // to its entry). Sending the original body would undo the
+                // policy's decision, so fail closed with a deny envelope.
+                tracing::warn!(
+                    target: "policy.filter",
+                    method = %method,
+                    "vetted response cannot be written back; failing closed with deny envelope",
+                );
+                let violation = PluginViolation::new(
+                    "gateway.response_rewrite_unmappable",
+                    "the vetted response could not be written back",
+                );
+                let envelope = json_rpc_error_envelope_bytes(Some(&violation), &request_id);
+                *body = Some(fit_to_original_length(
+                    envelope,
+                    original_len,
+                    method,
+                    "response rewrite unmappable",
+                ));
+            }
+        }
     }
 
     /// Re-key private state for same-named plugin instances in two engines.
@@ -3692,7 +3828,7 @@ impl HttpFilter for PolicyFilter {
         }
         Self::snapshot_response_context(ctx);
         if Self::response_ends_at_headers(ctx) && self.entity_routes && self.llm_post {
-            return self.dispatch_llm_response_context(ctx);
+            return Box::pin(self.dispatch_llm_response_context(ctx)).await;
         }
         Ok(FilterAction::Continue)
     }
@@ -3727,7 +3863,7 @@ impl HttpFilter for PolicyFilter {
             && ctx.extensions.get::<PolicyResponseContext>().is_some()
             && (matches!(self.cfg.body_access, BodyAccessMode::ReadOnly) || self.inference_response_is_streamed(ctx))
         {
-            return self.dispatch_llm_response_context(ctx);
+            return Box::pin(self.dispatch_llm_response_context(ctx)).await;
         }
         // Response hooks require the buffering enabled by `read_write`.
         if !matches!(self.cfg.body_access, BodyAccessMode::ReadWrite) {
@@ -3735,7 +3871,7 @@ impl HttpFilter for PolicyFilter {
         }
 
         if self.llm_post && state(ctx).is_some_and(|state| state.inference_model.is_some()) {
-            return self.dispatch_llm_response(ctx, body);
+            return Box::pin(self.dispatch_llm_response(ctx, body)).await;
         }
 
         // The protocol classifier filter stashes method/name during the request
@@ -3821,107 +3957,8 @@ impl HttpFilter for PolicyFilter {
         let payload = MessagePayload {
             message: Message::with_content(Role::Assistant, content),
         };
-        let cmf_result = self.dispatch_response_cmf(ctx, hook_name, payload, extensions)?;
-
-        // Post-phase deny — the upstream's response carries something
-        // the operator wants suppressed (output PII, late policy
-        // violation, etc.). We can't change the HTTP status or
-        // headers from `on_response_body`, but we CAN replace the
-        // body bytes with a JSON-RPC error envelope so the client
-        // sees a structured deny instead of the upstream's payload.
-        // Fits within the original Content-Length via the same
-        // pad-with-trailing-spaces trick used for ReadWrite rewrites
-        // (the envelope is almost always shorter than a real
-        // response body, so padding is the common case).
-        if !cmf_result.continue_processing {
-            tracing::warn!(
-                target: "policy.filter",
-                method = %method,
-                entity = %entity_name,
-                violation = ?cmf_result.violation,
-                "post-phase deny — replacing response body with JSON-RPC error envelope",
-            );
-            // Reuse `body_bytes` (the original response body cloned above);
-            // it has not been reassigned on this path.
-            let request_id = parsed.id_value();
-            let envelope = json_rpc_error_envelope_bytes(cmf_result.violation.as_ref(), &request_id);
-            *body = Some(fit_to_original_length(
-                envelope,
-                body_bytes.len(),
-                method.as_str(),
-                "post-phase deny",
-            ));
-            return Ok(FilterAction::Continue);
-        }
-
-        // PPE carries the original payload in every allowed result. Only an
-        // accepted plugin mutation warrants replacing the JSON-RPC body.
-        if cmf_result.payload_modified
-            && let Some(mp) = cmf_result.modified_payload.as_ref()
-            && let Some(updated) = mp.as_any().downcast_ref::<MessagePayload>()
-        {
-            // Capture the id before the rewrite consumes the parsed DOM
-            // (handing the DOM over avoids a second O(body) parse); only
-            // the overflow and unmappable arms below still need it.
-            let request_id = parsed.id_value();
-            if let Some(new_bytes) = reserialize_json_rpc_response_body(parsed.into_value(), &method, &updated.message)
-            {
-                let final_bytes = if new_bytes.len() > body_bytes.len() {
-                    // The rewrite grew the body past the committed
-                    // response Content-Length. We can't enlarge the
-                    // response, and truncating the redacted payload would
-                    // ship corrupt JSON. Fail closed: replace it with a
-                    // structured deny envelope fitted to length, so the
-                    // client gets a clean error rather than a mangled
-                    // (and potentially under-redacted) body.
-                    tracing::warn!(
-                        target: "policy.filter",
-                        method = %method,
-                        new_len = new_bytes.len(),
-                        original_len = body_bytes.len(),
-                        "response rewrite exceeds committed Content-Length; \
-                         failing closed with deny envelope",
-                    );
-                    let violation = PluginViolation::new(
-                        "gateway.response_rewrite_overflow",
-                        "response rewrite exceeded the committed response length",
-                    );
-                    let envelope = json_rpc_error_envelope_bytes(Some(&violation), &request_id);
-                    fit_to_original_length(envelope, body_bytes.len(), method.as_str(), "response rewrite overflow")
-                } else {
-                    fit_to_original_length(new_bytes, body_bytes.len(), method.as_str(), "response-side rewrite")
-                };
-                tracing::debug!(
-                    target: "policy.filter",
-                    method = %method,
-                    new_len = final_bytes.len(),
-                    original_len = body_bytes.len(),
-                    "rewriting downstream response body from mutated MessagePayload",
-                );
-                *body = Some(final_bytes);
-            } else {
-                // Policy changed the payload, but the change cannot be
-                // written back (a part was removed, added or no longer maps
-                // to its entry). Sending the original body would undo the
-                // policy's decision, so fail closed with a deny envelope.
-                tracing::warn!(
-                    target: "policy.filter",
-                    method = %method,
-                    "vetted response cannot be written back; failing closed with deny envelope",
-                );
-                let violation = PluginViolation::new(
-                    "gateway.response_rewrite_unmappable",
-                    "the vetted response could not be written back",
-                );
-                let envelope = json_rpc_error_envelope_bytes(Some(&violation), &request_id);
-                *body = Some(fit_to_original_length(
-                    envelope,
-                    body_bytes.len(),
-                    method.as_str(),
-                    "response rewrite unmappable",
-                ));
-            }
-        }
+        let cmf_result = Box::pin(self.dispatch_response_cmf(ctx, hook_name, payload, extensions)).await?;
+        Self::apply_mcp_response_verdict(&cmf_result, parsed, &method, &entity_name, body);
         Ok(FilterAction::Continue)
     }
 }
@@ -4248,7 +4285,26 @@ fn inbound_source_header(source: &Credential) -> Option<&str> {
 mod tests {
     use std::sync::Mutex;
 
-    use super::{InitCounts, InitTicket, PolicyFilter, await_init, init_key};
+    use super::{InitCounts, InitTicket, PolicyFilter, await_init, init_key, response_dispatch_timeout};
+
+    #[test]
+    fn the_bound_covers_two_handler_budgets() {
+        assert_eq!(
+            response_dispatch_timeout(30),
+            std::time::Duration::from_secs(60),
+            "a dispatch must outlast two engine handler budgets"
+        );
+        assert_eq!(
+            response_dispatch_timeout(0),
+            std::time::Duration::from_secs(1),
+            "a zero plugin timeout must still leave the engine time to answer"
+        );
+        assert_eq!(
+            response_dispatch_timeout(u64::MAX),
+            std::time::Duration::MAX,
+            "an extreme plugin timeout must saturate, not overflow"
+        );
+    }
 
     #[test]
     fn each_engine_is_keyed_on_the_policy_as_written() {

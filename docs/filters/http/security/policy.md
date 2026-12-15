@@ -121,9 +121,9 @@ When a method has a response hook, a nonempty response that is malformed or cont
 
 Policies with MCP entity routes cannot declare `authorization:` on an `http:` route. Use `global` for shared authorization; route-scoped `authentication:` remains supported.
 
-Response-body hooks run on a small dedicated runtime while the worker waits, for at most twice the engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60 seconds by default). A hook that does not finish in time is aborted and the response fails under the filter's `failure_mode`: `closed` truncates the response, `open` passes the body through unfiltered.
+Response-body hooks are awaited on the worker, for at most twice the engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60 seconds by default); other requests on the worker keep running meanwhile. A hook that does not finish in time is cancelled and the response fails under the filter's `failure_mode`: `closed` truncates the response, `open` passes the body through unfiltered.
 
-Outbound policy calls share the proxy's sub-request limits and circuit breaker, use HTTP/1.1, and keep a separate 1 MiB response ceiling. Calls made by response-body hooks use their own pool on the dispatch runtime, under the same connection limit and circuit breaker. TLS uses the platform trust store; cluster private CAs and client certificates do not apply. A private destination requires `trusted_private_endpoints` for a specific host, or `allow_private_idp` to relax every callout.
+Outbound policy calls share the proxy's sub-request limits and circuit breaker, use HTTP/1.1, and keep a separate 1 MiB response ceiling. TLS uses the platform trust store; cluster private CAs and client certificates do not apply. A private destination requires `trusted_private_endpoints` for a specific host, or `allow_private_idp` to relax every callout.
 
 An endpoint URL may name an IP address over `http`, but not over `https`: an IP carries no SNI, and Pingora peers skip certificate verification entirely when SNI is empty. Use a hostname for `https`.
 
