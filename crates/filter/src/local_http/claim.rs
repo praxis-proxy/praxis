@@ -66,13 +66,11 @@ impl LocalClaim {
         response: &mut LocalResponse,
         cancellation: &LocalCancellation,
     ) -> bool {
-        let replaced = tokio::select! {
+        tokio::select! {
             biased;
             () = cancellation.cancelled() => false,
             replaced = self.pipeline.filter_local_http_response(ctx, response) => replaced,
-        };
-        ctx.current_filter_id = None;
-        replaced
+        }
     }
 
     /// Filter a chunk or `None` at EOF, returning extension updates to the source on drop.
@@ -113,7 +111,7 @@ impl LocalClaim {
         }
     }
 
-    /// Execute under the declaring filter's identity, restoring it on every exit.
+    /// Execute under the declaring filter's identity and outbound binding.
     ///
     /// # Errors
     /// Returns missing-owner or handler execution errors.
@@ -125,22 +123,7 @@ impl LocalClaim {
         cancellation: &LocalCancellation,
     ) -> Result<LocalResponse, FilterError> {
         let filter = self.pipeline.filters.get(self.owner).ok_or("missing local owner")?;
-        let previous = ctx.current_filter_id.replace(filter.filter_id);
-        let identity = HandlerIdentity { ctx, previous };
-        handler.execute(identity.ctx, body, cancellation).await
-    }
-}
-
-/// A handler retains its owner's state scope until execution returns or drops.
-struct HandlerIdentity<'context, 'request> {
-    /// Context whose per-filter state belongs to the admitted owner.
-    ctx: &'context mut HttpFilterContext<'request>,
-    /// Invocation identity to restore after the handler is released.
-    previous: Option<usize>,
-}
-
-impl Drop for HandlerIdentity<'_, '_> {
-    fn drop(&mut self) {
-        self.ctx.current_filter_id = self.previous;
+        let mut invocation = filter.enter(ctx);
+        handler.execute(&mut invocation, body, cancellation).await
     }
 }

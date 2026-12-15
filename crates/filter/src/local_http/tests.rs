@@ -455,3 +455,184 @@ impl LocalRequestBody for EmptyBody {
         Ok(None)
     }
 }
+
+/// Tests for handlers and policies invoking an outbound chain.
+#[cfg(feature = "chain-binding")]
+mod outbound {
+    use super::*;
+    use crate::{OutboundHttpRequirements, outbound_http::BoundOutboundHttp};
+
+    #[tokio::test]
+    async fn handler_binding_is_scoped_on_completion_and_drop() -> Result<(), FilterError> {
+        let client = praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(1, None));
+        let request = crate::test_utils::make_request(http::Method::POST, "/files");
+        for blocked in [false, true] {
+            let mut ctx = caller_context(&request, &client);
+            let pipeline = pipeline_with_binding(blocked);
+            let claim = pipeline.claim_local_http(&mut ctx).ok_or("missing claim")?;
+            let cancellation = LocalCancellation::default();
+            let mut handler = OutboundProbe {
+                blocked,
+                routes: vec![],
+            };
+            let mut body = EmptyBody;
+            tokio::select! {
+                biased;
+                result = claim.execute_handler(&mut handler, &mut ctx, &mut body, &cancellation) => {
+                    assert_eq!(result?.head().status, http::StatusCode::OK);
+                    assert!(!blocked, "the blocked handler must stay pending");
+                },
+                () = std::future::ready(()) => assert!(blocked, "the handler must complete"),
+            }
+            assert_caller_scope(&ctx);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn header_policy_binding_is_scoped_on_completion_and_drop() -> Result<(), FilterError> {
+        let client = praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(1, None));
+        let request = crate::test_utils::make_request(http::Method::POST, "/files");
+        for blocked in [false, true] {
+            let mut response = LocalResponse::Buffered(crate::TerminalResponse::new(200));
+            let mut head = response.head();
+            let mut ctx = caller_context(&request, &client);
+            ctx.response_header = Some(&mut head);
+            let pipeline = pipeline_with_binding(blocked);
+            let claim = pipeline.claim_local_http(&mut ctx).ok_or("missing claim")?;
+            assert!(claim.approve(&mut ctx).await.is_none());
+            assert_caller_scope(&ctx);
+
+            let cancellation = LocalCancellation::default();
+            tokio::select! {
+                biased;
+                replaced = claim.filter_response(&mut ctx, &mut response, &cancellation) => {
+                    assert!(!replaced);
+                    assert!(!blocked, "the blocked response policy must stay pending");
+                },
+                () = std::future::ready(()) => assert!(blocked, "the response policy must complete"),
+            }
+            assert_caller_scope(&ctx);
+        }
+        Ok(())
+    }
+
+    /// Local owner whose request, response, and handler stages observe the chain.
+    struct OutboundProbe {
+        /// Keep the handler and response hook pending until dropped.
+        blocked: bool,
+        /// Route to admit through the pipeline.
+        routes: Vec<LocalRoute>,
+    }
+
+    #[async_trait]
+    impl HttpFilter for OutboundProbe {
+        fn name(&self) -> &'static str {
+            "outbound_probe"
+        }
+
+        fn local_http_compatibility(&self) -> LocalCompatibility {
+            LocalCompatibility::Policy
+        }
+
+        fn local_http_routes(&self) -> &[LocalRoute] {
+            &self.routes
+        }
+
+        fn runs_request_head(&self) -> bool {
+            true
+        }
+
+        async fn on_request_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            self.on_request(ctx).await
+        }
+
+        async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            assert_owner_scope(ctx)?;
+            Ok(FilterAction::Continue)
+        }
+
+        async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            assert_owner_scope(ctx)?;
+            if self.blocked {
+                std::future::pending().await
+            } else {
+                Ok(FilterAction::Continue)
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LocalHttpHandler for OutboundProbe {
+        async fn execute(
+            &mut self,
+            ctx: &mut HttpFilterContext<'_>,
+            _body: &mut dyn LocalRequestBody,
+            _cancellation: &LocalCancellation,
+        ) -> Result<LocalResponse, FilterError> {
+            assert_owner_scope(ctx)?;
+            if self.blocked {
+                std::future::pending().await
+            } else {
+                Ok(LocalResponse::Buffered(crate::TerminalResponse::new(200)))
+            }
+        }
+
+        async fn finalize(&mut self, _outcome: LocalOutcome) {}
+    }
+
+    /// Create distinct bindings for the outer caller and the local owner.
+    fn binding(caller_stages_destination: bool) -> BoundOutboundHttp {
+        BoundOutboundHttp {
+            pipeline: Arc::new(FilterPipeline::from_filters(vec![])),
+            requirements: OutboundHttpRequirements {
+                caller_stages_destination,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Install the probe as a local owner with its own outbound binding.
+    fn pipeline_with_binding(blocked: bool) -> Arc<FilterPipeline> {
+        let owner = OutboundProbe {
+            blocked,
+            routes: vec![test_route()],
+        };
+        let mut filter = PipelineFilter::new(41, AnyFilter::Http(Box::new(owner)), vec![], vec![]);
+        filter.outbound_http = Some(binding(true));
+        Arc::new(FilterPipeline::from_filters(vec![filter]))
+    }
+
+    /// Request context that already has an outer invocation scope.
+    fn caller_context<'request>(
+        request: &'request crate::Request,
+        client: &'request praxis_core::subrequest::SubRequestClient,
+    ) -> HttpFilterContext<'request> {
+        let mut ctx = crate::test_utils::make_filter_context(request);
+        ctx.subrequest_client = Some(client);
+        ctx.current_filter_id = Some(99);
+        ctx.extensions.outbound.binding = Some(binding(false));
+        ctx
+    }
+
+    /// Verify the local filter can acquire a client for its own chain.
+    fn assert_owner_scope(ctx: &HttpFilterContext<'_>) -> Result<(), FilterError> {
+        assert_eq!(ctx.current_filter_id, Some(41));
+        let binding = ctx.extensions.outbound.binding.as_ref().ok_or("no active binding")?;
+        assert!(binding.requirements.caller_stages_destination);
+        assert!(ctx.outbound_http().is_some());
+        Ok(())
+    }
+
+    /// Verify the caller regains both parts of its scope after an invocation.
+    fn assert_caller_scope(ctx: &HttpFilterContext<'_>) {
+        assert_eq!(ctx.current_filter_id, Some(99));
+        assert!(
+            ctx.extensions
+                .outbound
+                .binding
+                .as_ref()
+                .is_some_and(|binding| !binding.requirements.caller_stages_destination)
+        );
+    }
+}

@@ -259,14 +259,14 @@ async fn run_hook(
     let AnyFilter::Http(http) = &filter.filter else {
         return Err("incompatible local filter".into());
     };
-    ctx.current_filter_id = Some(filter.filter_id);
+    let mut invocation = filter.enter(ctx);
     let started = std::time::Instant::now();
     let (result, label) = match phase {
-        Phase::Head => (http.on_request_head(ctx).await, "request_head"),
-        Phase::Request => (http.on_request(ctx).await, "request"),
-        Phase::Response => (http.on_response(ctx).await, "response"),
+        Phase::Head => (http.on_request_head(&mut invocation).await, "request_head"),
+        Phase::Request => (http.on_request(&mut invocation).await, "request"),
+        Phase::Response => (http.on_response(&mut invocation).await, "response"),
     };
-    ctx.current_filter_id = None;
+    drop(invocation);
     if metrics {
         crate::metrics::record_filter_duration(http.name(), label, "headers", started.elapsed().as_secs_f64());
     }
