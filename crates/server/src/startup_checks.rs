@@ -440,6 +440,7 @@ const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
     ("slow-start", cfg!(feature = "slow-start")),
     ("spiffe", cfg!(feature = "spiffe")),
     ("tls-health-check", cfg!(feature = "tls-health-check")),
+    ("udp-proxy", cfg!(feature = "udp-proxy")),
     ("upstream-binding", cfg!(feature = "upstream-binding")),
 ];
 
