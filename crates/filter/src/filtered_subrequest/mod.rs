@@ -65,6 +65,20 @@ mod staged_cluster;
     clippy::large_stack_frames,
     reason = "tests"
 )]
+mod staged_cluster_fallback_tests;
+#[cfg(test)]
+#[cfg(feature = "chain-binding")]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::large_futures,
+    clippy::large_stack_frames,
+    reason = "tests"
+)]
 mod staged_cluster_pin_tests;
 #[cfg(test)]
 #[cfg(feature = "chain-binding")]
@@ -1363,15 +1377,23 @@ impl FilteredSubrequestExecutor {
                     .checked_add(per_try_cap)
                     .map_or(step_deadline, |cap| cap.min(step_deadline));
                 // Build one transport peer per validated address so a connection
-                // refusal can fall back to the next. With no staged fallback set (or
-                // a single address) this is exactly the prior single-peer dial: the
-                // seeded upstream address — a pinned literal on the staged path, or a
-                // cluster-resolved hostname on the non-staged path — resolved once.
+                // refusal can fall back to the next: every address a staged
+                // cluster's endpoint resolves to, or the staged fallback set. With
+                // neither (or a single address) this is a single-peer dial of the
+                // seeded upstream address, resolved once.
                 // A construction still pending at the attempt deadline dials nothing
                 // and ends the attempt as a timeout.
-                let built = build_peers(&upstream, &fallback_addresses, pipeline.allow_private_upstreams(), attempt_deadline).await;
+                let allow_private = pipeline.allow_private_upstreams();
+                #[cfg(feature = "chain-binding")]
+                let built = if pinned_cluster.is_some() {
+                    transport::build_cluster_peers(&upstream, allow_private, attempt_deadline).await
+                } else {
+                    build_peers(&upstream, &fallback_addresses, allow_private, attempt_deadline).await
+                };
+                #[cfg(not(feature = "chain-binding"))]
+                let built = build_peers(&upstream, &fallback_addresses, allow_private, attempt_deadline).await;
                 let peers_timed_out = built.is_none();
-                let peers = built.unwrap_or_default();
+                let mut peers = built.unwrap_or_default();
                 // Binding checks literal endpoints. Check the actual dial
                 // addresses too, before adding credentials or using a pooled connection.
                 #[cfg(feature = "chain-binding")]
@@ -1448,13 +1470,26 @@ impl FilteredSubrequestExecutor {
                 {
                     outstanding = true;
                 }
+                #[cfg(feature = "chain-binding")]
+                let dials_before = dial_attempts.load(Ordering::Acquire);
+                // A cluster's connect budget covers all of its endpoint's addresses.
+                #[cfg(feature = "chain-binding")]
+                let connect_deadline = pinned_cluster
+                    .as_ref()
+                    .and_then(|_| Instant::now().checked_add(upstream.connection.connect_budget()));
+                #[cfg(not(feature = "chain-binding"))]
+                let connect_deadline = None;
                 let result = if streaming {
+                    let mut refused = false;
                     let mut response = if peers_timed_out {
                         Err(SubRequestError::DeadlineExceeded)
                     } else {
                         Err(SubRequestError::Connect("filtered_subrequest: no addresses to dial".to_owned()))
                     };
-                    for (address, peer) in &peers {
+                    for (index, (address, peer)) in peers.iter_mut().enumerate() {
+                        if index > 0 && !transport::cap_fallback_connect(peer, connect_deadline) {
+                            break;
+                        }
                         // Recompute the remaining budget before every fallback
                         // attempt so a slow-but-not-refused earlier address cannot
                         // hand each later attempt the full step budget again; the
@@ -1473,10 +1508,10 @@ impl FilteredSubrequestExecutor {
                             selected.address = Arc::clone(address);
                         }
                         #[cfg(feature = "chain-binding")]
-                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), &*peer) {
                             dialed.set(Arc::clone(address));
                         }
-                        response = match peer {
+                        let outcome = match &*peer {
                             Ok(peer) => {
                                 request_client
                                     .send_streaming_with_progress(peer, &request, attempt_budget, limits.clone(), Some(&framework_headers), Some(&progress))
@@ -1484,18 +1519,30 @@ impl FilteredSubrequestExecutor {
                             },
                             Err(error) => Err(SubRequestError::Connect(error.to_string())),
                         };
-                        // Advance to the next validated address only on a
-                        // connection refusal; any other outcome (a response, or a
-                        // substantive transport error) is final.
-                        if matches!(response, Err(SubRequestError::Connect(_))) {
-                            continue;
+                        // Advance to the next validated address only when nothing
+                        // was sent: a connection refusal, or an open circuit, which
+                        // is kept per address. An open circuit never hides an
+                        // earlier refusal. Any other outcome is final.
+                        match outcome {
+                            Err(SubRequestError::Connect(_)) => {
+                                refused = true;
+                                response = outcome;
+                            },
+                            Err(SubRequestError::CircuitOpen { .. }) if refused => {},
+                            Err(SubRequestError::CircuitOpen { .. }) => response = outcome,
+                            _ => {
+                                response = outcome;
+                                break;
+                            },
                         }
-                        break;
                     }
                     AttemptResult::Streaming(Box::new(response))
                 } else {
                     let mut attempt = None;
-                    for (address, peer) in &peers {
+                    for (index, (address, peer)) in peers.iter_mut().enumerate() {
+                        if index > 0 && !transport::cap_fallback_connect(peer, connect_deadline) {
+                            break;
+                        }
                         // Recompute the remaining budget before every fallback
                         // attempt (see the streaming arm). If the step deadline is
                         // already reached, stop dialing and fall through to the
@@ -1513,10 +1560,10 @@ impl FilteredSubrequestExecutor {
                             selected.address = Arc::clone(address);
                         }
                         #[cfg(feature = "chain-binding")]
-                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), peer) {
+                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), &*peer) {
                             dialed.set(Arc::clone(address));
                         }
-                        let outcome = match peer {
+                        let outcome = match &*peer {
                             Ok(peer) => {
                                 match request_client
                                     .execute_with_progress(peer, &request, self.max_response_bytes.min(pipeline.response_buffer_limit()), attempt_budget, Some(&framework_headers), &progress)
@@ -1532,6 +1579,12 @@ impl FilteredSubrequestExecutor {
                                             // Connection refused/unreachable: remember
                                             // it and try the next validated address.
                                             attempt = Some((response, ResponseOrigin::Transport, Some(kind)));
+                                            continue;
+                                        }
+                                        if matches!(error, SubRequestError::CircuitOpen { .. }) {
+                                            // Circuits are per address: try the next one,
+                                            // without hiding an earlier refusal.
+                                            attempt = attempt.or(Some((response, ResponseOrigin::Transport, Some(kind))));
                                             continue;
                                         }
                                         (response, ResponseOrigin::Transport, Some(kind))
@@ -1590,7 +1643,8 @@ impl FilteredSubrequestExecutor {
                 if let Some(pinned) = pinned_cluster.as_mut() {
                     outstanding = false;
                     let progress = forwarding.as_ref().map(|(_, progress)| progress);
-                    let contacted = progress.is_some_and(RequestProgress::dial_started);
+                    // Any of the attempt's addresses counts, not just the last.
+                    let contacted = dial_attempts.load(Ordering::Acquire) > dials_before;
                     let exchange = progress.and_then(RequestProgress::exchange_failure);
                     let facts = attempt::facts(&result, contacted, exchange);
                     if matches!(&result, AttemptResult::Streaming(_)) && facts.contacted && !facts.failure {

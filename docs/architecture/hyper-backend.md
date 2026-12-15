@@ -190,6 +190,8 @@ integration and resilience suites to pass on hyper.
   its first IPv4 address only; a refused connection goes to the retry policy,
   which dials the same address again. Pingora dials the name's next address
   first (see [the handler lifecycle](pingora-handler-lifecycle.md#upstream_peer)).
+  [Staged cluster callouts](../developing/extensions.md#advanced-callouts-to-a-named-cluster)
+  fall back on both backends.
 - **TLS health probes.** The `tls-health-check` feature selects Pingora's TLS
   transport, so it can't be combined with `hyper`. TLS and HTTPS probe tests
   run only in the Pingora suite.
