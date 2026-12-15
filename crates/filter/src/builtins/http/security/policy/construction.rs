@@ -438,6 +438,35 @@ mod tests {
         PluginError, engine_error, refuse_fips_blockers, require_dpop_external_base_url, require_file_secret_base_dir,
     };
 
+    // -----------------------------------------------------------------------------
+    // Constants
+    // -----------------------------------------------------------------------------
+
+    /// Policy requiring the optional model-scoped rate limiter.
+    const LLM_INPUT_LIMITER_POLICY: &str = "plugins:
+  - name: per-model
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    config:
+      namespace: per-model
+      bindings:
+        model: llm.model_id
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [model]
+routes:
+  - llm: \"*\"
+    rate_limits: [per-model]
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+
+    // -----------------------------------------------------------------------------
+    // Tests
+    // -----------------------------------------------------------------------------
+
     #[test]
     fn a_secret_failure_keeps_the_names_and_withholds_the_providers_text() {
         let error = PluginError::Config {
@@ -545,30 +574,20 @@ mod tests {
     }
 
     #[test]
-    fn construction_accepts_an_llm_input_limiter_by_hook() {
-        let yaml = "plugins:
-  - name: per-model
-    kind: ratelimit/limitador
-    hooks: [ratelimit.llm_input]
-    config:
-      namespace: per-model
-      bindings:
-        model: llm.model_id
-      limits:
-        - max: 1
-          seconds: 60
-          variables: [model]
-routes:
-  - llm: \"*\"
-    rate_limits: [per-model]
-    authorization:
-      pre_invocation:
-        - \"require(authenticated)\"
-";
-        let (_dir, path) = write_policy(yaml);
-        let Ok(_filter) = PolicyFilter::new(filter_config(path), None) else {
-            panic!("an llm_input limiter must pass construction");
-        };
+    fn llm_input_limiter_construction_matches_the_registered_feature() {
+        let (_dir, path) = write_policy(LLM_INPUT_LIMITER_POLICY);
+        let error = PolicyFilter::new(filter_config(path), None)
+            .err()
+            .map(|error| error.to_string());
+        if cfg!(feature = "policy-experimental-ratelimit") {
+            assert_eq!(error, None, "the registered llm_input limiter must construct");
+        } else {
+            let error = error.expect("an unavailable limiter must fail construction");
+            assert!(
+                error.contains("ratelimit/limitador"),
+                "the error must name the missing plugin kind: {error}"
+            );
+        }
     }
 
     #[test]
