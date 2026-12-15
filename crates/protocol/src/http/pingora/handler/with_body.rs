@@ -447,8 +447,11 @@ impl ProxyHttp for PingoraHttpHandler {
             let produced = match request_filter::run_response_until_downstream_closes(session, hooks).await {
                 Ok(Ok(produced)) => produced,
                 Err(closed) => {
+                    // Pingora logs an error from this hook and forwards the
+                    // trailers anyway, so end the response here instead.
                     request_filter::record_downstream_close(ctx, &closed);
-                    return Err(closed);
+                    session.as_downstream_mut().shutdown().await;
+                    return Ok(None);
                 },
                 Ok(Err(error)) => {
                     debug!(%error, "synthetic response EOF failed; aborting downstream");
@@ -536,20 +539,7 @@ impl ProxyHttp for PingoraHttpHandler {
         client_reused: bool,
     ) -> Box<pingora_core::Error> {
         connected_to_upstream::record_attempt_failure(e.as_ref(), ctx);
-        // Local rejections remain final even before fail_to_proxy writes them.
-        // A committed final response also cannot be replaced; informational
-        // responses do not commit it and must not block an upstream retry.
-        // Even ReusedOnly errors bypassing the policy engine must not replay
-        // an oversized original or final body. An empty retained adaptation
-        // can be just a phase marker when its output exceeded the buffer cap.
-        // Invalid upgrades also remain final because Pingora may already have
-        // switched the downstream to opaque tunnel mode after a 101.
-        if ctx.upgrade_failure.is_some()
-            || ctx.pending_rejection.is_some()
-            || super::retry::streaming_writer_cannot_replay(ctx)
-            || super::retry::replay_body_size(ctx) > praxis_core::config::MAX_RETRY_BODY_LIMIT_BYTES
-            || session.response_written().is_some_and(fail_to_proxy::is_final_response)
-        {
+        if retry_is_final(session, &e, ctx) {
             let mut e = e;
             e.set_retry(false);
             return e;
@@ -801,6 +791,26 @@ async fn filter_response_body(
     #[cfg(feature = "bandwidth")]
     super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
     Ok(None)
+}
+
+/// Whether a mid-proxy error must not be retried, whatever the policy says.
+///
+/// Local rejections remain final even before `fail_to_proxy` writes them.
+/// A committed final response also cannot be replaced; informational
+/// responses do not commit it and must not block an upstream retry. Even
+/// `ReusedOnly` errors bypassing the policy engine must not replay an
+/// oversized original or final body. An empty retained adaptation can be
+/// just a phase marker when its output exceeded the buffer cap. Invalid
+/// upgrades also remain final because Pingora may already have switched
+/// the downstream to opaque tunnel mode after a 101. A downstream that left
+/// is not a reason to ask the upstream again.
+fn retry_is_final(session: &Session, error: &pingora_core::Error, ctx: &PingoraRequestCtx) -> bool {
+    matches!(error.esource(), pingora_core::ErrorSource::Downstream)
+        || ctx.upgrade_failure.is_some()
+        || ctx.pending_rejection.is_some()
+        || super::retry::streaming_writer_cannot_replay(ctx)
+        || super::retry::replay_body_size(ctx) > praxis_core::config::MAX_RETRY_BODY_LIMIT_BYTES
+        || session.response_written().is_some_and(fail_to_proxy::is_final_response)
 }
 
 /// Run the trailer filters, or only the synthetic end of stream when no

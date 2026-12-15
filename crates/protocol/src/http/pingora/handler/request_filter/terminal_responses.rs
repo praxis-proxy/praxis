@@ -397,7 +397,6 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 }
             },
             Ok(None) => {
-                session.as_downstream_mut().set_abort_on_close(true);
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut completion_body = None;
                 let filtered = filter_terminal_body(pipeline, session, ctx, &resp, &mut completion_body, true).await;
@@ -411,6 +410,9 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 if !write_paced_terminal_chunk(session, ctx, completion_body, true).await {
                     session.as_downstream_mut().shutdown().await;
                 }
+                // A client that only closed its write side still reads the
+                // final bytes, so close tolerance ends after delivery.
+                session.as_downstream_mut().set_abort_on_close(true);
                 close_keepalive_under_overload(session, ctx.overload.as_deref());
                 return;
             },
