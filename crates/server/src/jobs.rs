@@ -8,6 +8,13 @@
 //! the [`JobRuntimeSubmitter`] are executed with per-job timeouts and
 //! panic isolation. The runtime has process lifetime: it is created
 //! once at startup, survives config reloads, and drains on shutdown.
+//!
+//! # Panic isolation
+//!
+//! Worker panics are caught by `JoinSet` and logged without taking
+//! down the process. This relies on the default `panic = "unwind"`
+//! strategy; a profile compiled with `panic = "abort"` will abort the
+//! process on any panic before the `JoinError` path is reached.
 
 use std::{
     sync::{
