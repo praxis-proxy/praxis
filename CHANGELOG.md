@@ -17,6 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Staged cluster callouts reject cloud metadata addresses in configured endpoints
+  and DNS results, even when private upstreams are allowed.
+
 ## [0.9.0-beta] - 2026-12-14
 
 This beta is for testing ahead of 0.9.0. In a same-host benchmark, a request
