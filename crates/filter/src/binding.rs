@@ -501,6 +501,8 @@ impl<'a> ChainBindingContext<'a> {
         let requirements = match &filter {
             crate::AnyFilter::Http(http) => http.outbound_http_requirements(),
             crate::AnyFilter::Tcp(_) => None,
+            #[cfg(feature = "udp-proxy")]
+            crate::AnyFilter::Udp(_) => None,
         }
         .ok_or_else(|| -> FilterError { format!("filter '{name}' does not support outbound_chain").into() })?;
         let reference = serde_yaml::from_value(outbound.clone())
