@@ -1229,8 +1229,11 @@ impl StreamingResponseBody for CalloutStreamingBody {
         self.pending.clear();
         self.pending_completion = None;
         self.deferred_error = None;
-        if let Some(mut inner) = self.inner.take() {
+        // The caller can stop waiting for cleanup and then recover extensions.
+        if let Some(inner) = self.inner.as_mut() {
             inner.cancel().await;
+        }
+        if let Some(inner) = self.inner.take() {
             self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
         }
         self.finished = true;
