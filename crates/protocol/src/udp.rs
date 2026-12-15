@@ -14,6 +14,7 @@ use praxis_filter::FilterPipeline;
 mod association;
 #[cfg(target_os = "linux")]
 mod pktinfo;
+mod relay;
 mod socket;
 
 // -----------------------------------------------------------------------------
@@ -26,8 +27,12 @@ struct Settings {
     name: Arc<str>,
     /// Optional named upstream pool.
     cluster: Option<Arc<str>>,
+    /// Numeric fixed target.
+    fallback: Option<Arc<str>>,
     /// Operator limits and selection mode.
     limits: UdpConfig,
+    /// Server-scoped admission gate for new upstream associations.
+    overload: Arc<praxis_core::overload::Signal>,
     /// Current selector generation.
     pipeline: Arc<ArcSwap<FilterPipeline>>,
     /// Allow private and reserved destinations.
@@ -88,7 +93,9 @@ mod test_utilities {
         Ok(Settings {
             name: "test".into(),
             cluster: None,
+            fallback: None,
             limits: UdpConfig::default(),
+            overload: Arc::default(),
             pipeline: Arc::new(ArcSwap::from_pointee(pipeline)),
             private: true,
             restrict_endpoints: false,
@@ -96,3 +103,10 @@ mod test_utilities {
         })
     }
 }
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests;
