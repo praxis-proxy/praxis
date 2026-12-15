@@ -1391,6 +1391,47 @@ async fn disconnect_and_external_cancellation_finalize_once() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn handler_finalization_finishes_or_expires_before_managed_completion() {
+    use std::time::Duration;
+
+    for (delay, elapsed, expected) in [
+        (
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            vec!["finish", "finalize", "finalize-finished", "complete"],
+        ),
+        (
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            vec!["finish", "finalize", "complete"],
+        ),
+    ] {
+        let state = State::default();
+        state.inner.lock().unwrap().finalizer_delay = Some(delay);
+        let pipeline = pipeline(vec![Fixture::owner(state.clone())]);
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), elapsed);
+        assert_eq!(result.outcome, LocalOutcome::Completed);
+        assert_eq!(result.status, 200);
+        let events = state.events();
+        let observed: Vec<_> = events
+            .iter()
+            .map(String::as_str)
+            .filter(|event| matches!(*event, "finish" | "finalize" | "finalize-finished" | "complete"))
+            .collect();
+        assert_eq!(observed, expected);
+        assert_eq!(state.inner.lock().unwrap().finalizations, [result.outcome]);
+        assert_complete(&state, 1);
+    }
+}
+
 #[tokio::test]
 async fn handler_reads_owners_isolated_request_filter_state() {
     let state = State::default();

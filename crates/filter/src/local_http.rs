@@ -114,7 +114,8 @@ pub trait LocalHttpHandler: Send {
         cancellation: &LocalCancellation,
     ) -> Result<LocalResponse, FilterError>;
 
-    /// Await once on every managed exit after construction, including failures.
+    /// Run once on every managed exit after construction, including failures.
+    /// The coordinator allows one second for finalization before reporting completion.
     /// Forced task/runtime termination cannot guarantee async cleanup.
     async fn finalize(&mut self, outcome: LocalOutcome);
 }

@@ -176,9 +176,12 @@ single `LocalTransport::complete` callback owns adapter request metrics.
 Neither logging nor metrics may be repeated by a transport fallback.
 
 `LocalCancellation::cancel` is synchronous and idempotent. Blocked handler
-execution and delivery observe cancellation. Managed exits signal it,
-terminate the response source as appropriate, and explicitly await the
-constructed handler's `finalize` once with its terminal outcome.
+execution and delivery observe cancellation. Managed exits signal it and
+terminate the response source as appropriate. The coordinator starts the
+constructed handler's `finalize` once with its terminal outcome and gives it
+one second to finish before emitting the access record and calling
+`LocalTransport::complete`. If the deadline expires, the coordinator logs a
+warning and reports the recorded outcome.
 Each streamed-source cancellation attempt has a one-second limit, including
 delivery failures and policy replacements. External cancellation can end
 cleanup earlier when a request fault or invalid status discards the response.

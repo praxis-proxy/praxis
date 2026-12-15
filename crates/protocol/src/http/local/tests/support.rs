@@ -3,7 +3,10 @@
 
 //! Instrumented bounded I/O, handlers, policies, and upstream dispatch spies.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -47,6 +50,8 @@ pub(super) struct Observations {
     pub(super) forwarded_bytes: u64,
     pub(super) completions: usize,
     pub(super) finalizations: Vec<LocalOutcome>,
+    /// Delay injected into handler finalization.
+    pub(super) finalizer_delay: Option<Duration>,
     pub(super) source_cancels: usize,
     pub(super) source_cancel_completions: usize,
     pub(super) block_source_cancel: bool,
@@ -485,7 +490,15 @@ impl LocalHttpHandler for Handler {
 
     async fn finalize(&mut self, outcome: LocalOutcome) {
         self.state.event("finalize");
-        self.state.inner.lock().unwrap().finalizations.push(outcome);
+        let delay = {
+            let mut inner = self.state.inner.lock().unwrap();
+            inner.finalizations.push(outcome);
+            inner.finalizer_delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+            self.state.event("finalize-finished");
+        }
     }
 }
 struct Source {

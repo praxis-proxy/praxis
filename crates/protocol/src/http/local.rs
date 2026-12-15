@@ -17,6 +17,9 @@ use praxis_filter::{
     local_http::{LocalCancellation, LocalClaim, LocalHttpHandler, LocalOutcome, LocalResponse},
 };
 
+/// Time to await local cleanup before continuing managed completion.
+const LOCAL_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Live adapters currently cannot install local-handler pipelines.
 ///
 /// # Errors
@@ -135,12 +138,21 @@ impl LocalExchange {
         .await;
         self.cancellation.cancel();
         response.recover_extensions(&mut ctx.extensions);
-        if let Some(handler) = &mut self.handler {
-            handler.finalize(completion.outcome).await;
-        }
+        self.finalize_handler(completion.outcome).await;
         self.claim.pipeline().complete_local_http(ctx, completion.status);
         transport.complete(completion, ctx);
         completion
+    }
+
+    /// Give the handler time to clean up before reporting completion.
+    async fn finalize_handler(&mut self, outcome: LocalOutcome) {
+        if let Some(handler) = &mut self.handler
+            && tokio::time::timeout(LOCAL_CLEANUP_TIMEOUT, handler.finalize(outcome))
+                .await
+                .is_err()
+        {
+            tracing::warn!(route_id = %self.claim.route().id, ?outcome, "local HTTP handler finalization timed out");
+        }
     }
 
     /// Prepare a valid pending response and apply paired policies once.
