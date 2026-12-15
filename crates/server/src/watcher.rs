@@ -1188,6 +1188,7 @@ mod tests {
                 &subrequest_client,
                 None,
                 &PipelineComposition::default(),
+                None,
             )
         };
 
