@@ -913,7 +913,7 @@ test-harness-hyper: ## shared test utility self-checks on hyper
 
 test-schema-hyper: ## config parsing + example validation suite on hyper
 	$(call require-features,$(call hyper-suite-features,praxis-tests-schema))
-	$(call build-test-binary,$(HYPER_CARGO_ARGS)) \
+	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy) \
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-tests-schema --features $(call hyper-suite-features,praxis-tests-schema) $(HYPER_TEST_ARGS)
 
@@ -931,7 +931,7 @@ test-resilience-hyper: ## resilience suite on hyper
 
 test-conformance-hyper: $(H2SPEC) ## RFC conformance suite on hyper (fetches h2spec)
 	$(call require-features,$(call hyper-suite-features,praxis-tests-conformance))
-	$(call build-test-binary,$(HYPER_CARGO_ARGS)) \
+	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy) \
 	PATH="$(BINUTILS_PATH):$(PATH)" cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-tests-conformance --features $(call hyper-suite-features,praxis-tests-conformance) $(HYPER_TEST_ARGS)
 
@@ -1042,7 +1042,8 @@ test-integration: ## schema, security, resilience and integration suites
 		$(_NOCAPTURE)
 
 test-conformance: $(H2SPEC) ## RFC conformance suite (fetches h2spec)
-	PATH="$(BINUTILS_PATH):$(PATH)" cargo test -p praxis-tests-conformance $(_NOCAPTURE)
+	$(call require-features,$(call package-features,praxis-tests-conformance))
+	PATH="$(BINUTILS_PATH):$(PATH)" cargo test -p praxis-tests-conformance --features $(call package-features,praxis-tests-conformance) $(_NOCAPTURE)
 
 test-security-suite: ## security suite
 	$(call require-features,$(call package-features,praxis-tests-security))
