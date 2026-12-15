@@ -13,7 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_filter::{
-    FilterError, FilterPipeline, HttpFilterContext, Response,
+    FilterError, FilterPipeline, HttpFilterContext, RequestExtensions, Response,
     local_http::{LocalCancellation, LocalClaim, LocalHttpHandler, LocalOutcome, LocalResponse},
 };
 
@@ -155,8 +155,7 @@ impl LocalExchange {
         ctx.response_header = response_slot;
         let invalid_status = response.has_invalid_status();
         if invalid_status {
-            Self::cancel_discarded_response(&mut response, &self.cancellation).await;
-            response.swap_extensions(&mut ctx.extensions);
+            Self::discard_response(response, &self.cancellation, &mut ctx.extensions).await;
             response = LocalResponse::internal_error();
             completion.outcome = LocalOutcome::Failed;
         }
@@ -232,16 +231,29 @@ impl LocalExchange {
         let fault = body
             .fault
             .or_else(|| self.claim.is_conflicted().then_some(LocalOutcome::Failed));
-        Self::resolve_result(&route.id, &self.cancellation, result, fault, completion).await
+        Self::resolve_result(
+            &route.id,
+            &self.cancellation,
+            result,
+            fault,
+            completion,
+            &mut ctx.extensions,
+        )
+        .await
     }
 
     /// Preserve sticky read failures and terminate discarded response sources.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "result resolution borrows cancellation, completion, and extensions independently"
+    )]
     async fn resolve_result(
         route_id: &str,
         cancellation: &LocalCancellation,
         result: Result<LocalResponse, FilterError>,
         fault: Option<LocalOutcome>,
         completion: &mut LocalCompletion,
+        extensions: &mut RequestExtensions,
     ) -> LocalResponse {
         if let Some(outcome) = fault {
             completion.outcome = outcome;
@@ -251,8 +263,8 @@ impl LocalExchange {
             completion.outcome = LocalOutcome::Failed;
         }
         match result {
-            Ok(mut response) if fault.is_some() || cancellation.is_cancelled() => {
-                Self::cancel_discarded_response(&mut response, cancellation).await;
+            Ok(response) if fault.is_some() || cancellation.is_cancelled() => {
+                Self::discard_response(response, cancellation, extensions).await;
             },
             Ok(response) => return response,
             Err(error) => {
@@ -267,13 +279,18 @@ impl LocalExchange {
         LocalResponse::Buffered(praxis_filter::TerminalResponse::new(status))
     }
 
-    /// Attempt source cleanup before completion, bounded by cancellation or time.
-    async fn cancel_discarded_response(response: &mut LocalResponse, cancellation: &LocalCancellation) {
+    /// Recover source extensions after cleanup, even if cancellation or timeout interrupts it.
+    async fn discard_response(
+        mut response: LocalResponse,
+        cancellation: &LocalCancellation,
+        extensions: &mut RequestExtensions,
+    ) {
         tokio::select! {
             biased;
             () = response.cancel() => {},
             () = cancellation.cancelled() => {},
         }
+        response.swap_extensions(extensions);
     }
 }
 

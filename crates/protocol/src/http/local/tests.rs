@@ -1357,17 +1357,25 @@ async fn swallowed_request_fault_still_fails_closed_and_dropped_chunks_are_not_e
 }
 
 #[tokio::test(start_paused = true)]
-async fn discarded_response_cleanup_is_bounded_and_cancellable() {
+async fn discarded_response_cleanup_is_bounded_and_recovers_extensions() {
+    use std::time::Duration;
+
     for limit_fault in [false, true] {
-        for external_cancel in [false, true] {
+        for (block_cleanup, external_cancel, cleanup_duration) in [
+            (false, false, Duration::ZERO),
+            (true, false, Duration::from_secs(1)),
+            (true, true, Duration::ZERO),
+        ] {
             let state = State::default();
             let mut owner = Fixture::owner(state.clone());
             owner.handler = HandlerKind::SwallowRead;
+            owner.source_extensions = true;
+            owner.behavior = Behavior::Extensions;
             owner.routes.first_mut().unwrap().request_limit = 1;
             {
                 let mut inner = state.inner.lock().unwrap();
                 inner.fail_read = !limit_fault;
-                inner.block_source_cancel = true;
+                inner.block_source_cancel = block_cleanup;
             }
             let pipeline = pipeline(vec![owner]);
             let request = praxis_filter::Request {
@@ -1395,12 +1403,13 @@ async fn discarded_response_cleanup_is_bounded_and_cancellable() {
                 }
             };
             let started = tokio::time::Instant::now();
-            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::join!(exchange.run(&mut ctx, &mut transport), cancel)
             })
             .await
             .unwrap();
-            assert_eq!(result.status, if limit_fault { 413 } else { 500 });
+            let status = if limit_fault { 413 } else { 500 };
+            assert_eq!(result.status, status);
             assert_eq!(
                 result.outcome,
                 if external_cancel {
@@ -1411,13 +1420,19 @@ async fn discarded_response_cleanup_is_bounded_and_cancellable() {
                     LocalOutcome::Failed
                 }
             );
-            if external_cancel {
-                assert_eq!(started.elapsed(), std::time::Duration::ZERO);
-            } else {
-                assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
-            }
-            assert_eq!(state.inner.lock().unwrap().source_cancels, 1);
-            assert_eq!(state.inner.lock().unwrap().source_cancel_completions, 0);
+            assert_eq!(started.elapsed(), cleanup_duration);
+            let recovered = &ctx.extensions.get::<ExtensionState>().unwrap().0;
+            assert!(recovered.starts_with(&["source", "cancel"]), "{recovered:?}");
+            assert_eq!(recovered.contains(&"head"), !external_cancel);
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(&inner.completion_extensions, recovered);
+            assert_eq!(inner.source_cancels, 1);
+            assert_eq!(inner.source_cancel_completions, usize::from(!block_cleanup));
+            assert_eq!(
+                inner.head.as_ref().map(|(status, _)| *status),
+                (!external_cancel).then_some(status)
+            );
+            drop(inner);
             assert!(praxis_filter::access_record_already_emitted(&ctx));
             assert!(!state.events().contains(&"source".into()));
             assert_complete(&state, 1);
@@ -1430,6 +1445,7 @@ async fn discarded_response_cleanup_is_attempted_after_cancellation() {
     let state = State::default();
     let mut owner = Fixture::owner(state.clone());
     owner.handler = HandlerKind::Early;
+    owner.source_extensions = true;
     state.inner.lock().unwrap().block_source_cancel = true;
     let pipeline = pipeline(vec![owner]);
     let request = praxis_filter::Request {
@@ -1445,20 +1461,21 @@ async fn discarded_response_cleanup_is_attempted_after_cancellation() {
         state: state.clone(),
         input: Input::bytes(1),
     };
-    let mut response = exchange
+    let response = exchange
         .execute_handler(&mut ctx, &mut transport, &mut LocalCompletion::pending())
         .await;
     signal.cancel();
     let started = tokio::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        LocalExchange::cancel_discarded_response(&mut response, &signal),
+        LocalExchange::discard_response(response, &signal, &mut ctx.extensions),
     )
     .await
     .unwrap();
     assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     assert_eq!(state.inner.lock().unwrap().source_cancels, 1);
     assert_eq!(state.inner.lock().unwrap().source_cancel_completions, 0);
+    assert_eq!(ctx.extensions.get::<ExtensionState>().unwrap().0, ["source", "cancel"]);
 }
 
 #[tokio::test(start_paused = true)]
