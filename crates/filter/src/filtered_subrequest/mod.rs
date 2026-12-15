@@ -1474,11 +1474,9 @@ impl FilteredSubrequestExecutor {
                 let dials_before = dial_attempts.load(Ordering::Acquire);
                 // A cluster's connect budget covers all of its endpoint's addresses.
                 #[cfg(feature = "chain-binding")]
-                let connect_deadline = pinned_cluster
-                    .as_ref()
-                    .and_then(|_| Instant::now().checked_add(upstream.connection.connect_budget()));
+                let mut connect_budget = pinned_cluster.as_ref().map(|_| upstream.connection.connect_budget());
                 #[cfg(not(feature = "chain-binding"))]
-                let connect_deadline = None;
+                let mut connect_budget = None;
                 let result = if streaming {
                     let mut refused = false;
                     let mut response = if peers_timed_out {
@@ -1487,7 +1485,8 @@ impl FilteredSubrequestExecutor {
                         Err(SubRequestError::Connect("filtered_subrequest: no addresses to dial".to_owned()))
                     };
                     for (index, (address, peer)) in peers.iter_mut().enumerate() {
-                        if index > 0 && !transport::cap_fallback_connect(peer, connect_deadline) {
+                        let previous = forwarding.as_ref().map(|(_, progress)| progress);
+                        if index > 0 && !transport::cap_fallback_connect(peer, &mut connect_budget, previous) {
                             break;
                         }
                         // Recompute the remaining budget before every fallback
@@ -1540,7 +1539,8 @@ impl FilteredSubrequestExecutor {
                 } else {
                     let mut attempt = None;
                     for (index, (address, peer)) in peers.iter_mut().enumerate() {
-                        if index > 0 && !transport::cap_fallback_connect(peer, connect_deadline) {
+                        let previous = forwarding.as_ref().map(|(_, progress)| progress);
+                        if index > 0 && !transport::cap_fallback_connect(peer, &mut connect_budget, previous) {
                             break;
                         }
                         // Recompute the remaining budget before every fallback

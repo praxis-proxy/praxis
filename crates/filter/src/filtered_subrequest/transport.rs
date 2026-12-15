@@ -3,14 +3,17 @@
 
 //! Transport peer construction and failure classification.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[cfg(feature = "chain-binding")]
 use praxis_core::connectivity::classify_ip;
 use praxis_core::{
     connectivity::Upstream,
     egress::{PeerSpec, UpstreamPeerError},
-    subrequest::SubRequestError,
+    subrequest::{RequestProgress, SubRequestError},
 };
 
 use super::TransportFailure;
@@ -110,21 +113,26 @@ pub(super) async fn build_cluster_peers(
     }
 }
 
-/// Bound a fallback dial of `peer` by the attempt's `connect_deadline`, when
-/// it has one. `false` when the deadline has passed and `peer` must not be
-/// dialed.
+/// Charge the `previous` failed dial to the attempt's connect `budget`, when
+/// it has one, and bound the next dial, of `peer`, by what is left. `false`
+/// when nothing is left and `peer` must not be dialed.
+///
+/// Only connecting is charged: a wait for local admission says nothing about
+/// the endpoint, and the attempt deadline already bounds it.
 pub(super) fn cap_fallback_connect(
     peer: &mut Result<PeerSpec, UpstreamPeerError>,
-    connect_deadline: Option<Instant>,
+    budget: &mut Option<Duration>,
+    previous: Option<&RequestProgress>,
 ) -> bool {
-    let Some(deadline) = connect_deadline else {
+    let Some(budget) = budget else {
         return true;
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let spent = previous.map_or(Duration::ZERO, RequestProgress::since_dial_started);
+    *budget = budget.saturating_sub(spent);
     if let Ok(peer) = peer {
-        Arc::make_mut(&mut peer.connection).limit_connect_to(remaining);
+        Arc::make_mut(&mut peer.connection).limit_connect_to(*budget);
     }
-    !remaining.is_zero()
+    !budget.is_zero()
 }
 
 /// Convert transport failures into a gateway status and error classification.
@@ -186,7 +194,7 @@ pub(super) fn is_step_deadline(error: &(dyn std::error::Error + 'static)) -> boo
 /// Publish only the current attempt's observed forwarding, including cancellation.
 pub(super) fn publish_forwarding(
     ctx: &mut crate::HttpFilterContext<'_>,
-    forwarding: Option<&(Arc<str>, praxis_core::subrequest::RequestProgress)>,
+    forwarding: Option<&(Arc<str>, RequestProgress)>,
 ) {
     ctx.extensions.remove::<crate::UpstreamForwardedEndpoint>();
     if let Some((endpoint, progress)) = forwarding

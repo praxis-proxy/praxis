@@ -55,29 +55,46 @@ struct SplitPort {
     port: u16,
 }
 
+/// Whether this host has an IPv6 loopback, saying so when it does not.
+async fn ipv6_available() -> bool {
+    let available = TcpListener::bind(SocketAddr::new(SERVING, 0)).await.is_ok();
+    if !available {
+        tracing::warn!("skipping: no IPv6 loopback in this environment");
+    }
+    available
+}
+
 /// Reserve a [`SplitPort`], trying another when IPv6 has the port in use.
-async fn split_port() -> SplitPort {
+/// `None` without an IPv6 loopback.
+async fn split_port() -> Option<SplitPort> {
+    if !ipv6_available().await {
+        return None;
+    }
     for _ in 0..20 {
         let (refusing, addr) = crate::test_support::refusing_addr();
         let port = addr.port();
         if let Ok(listener) = TcpListener::bind(SocketAddr::new(SERVING, port)).await {
-            return SplitPort {
+            return Some(SplitPort {
                 _refusing: refusing,
                 listener,
                 port,
-            };
+            });
         }
     }
     panic!("no port was free on both loopback addresses");
 }
 
 /// Listeners for one port on both loopback addresses, neither accepting.
-async fn listening_port() -> (TcpListener, TcpListener) {
+/// `None` without an IPv6 loopback.
+async fn listening_port() -> Option<(TcpListener, TcpListener)> {
+    if !ipv6_available().await {
+        return None;
+    }
     for _ in 0..20 {
         let first = TcpListener::bind(SocketAddr::new(REFUSING, 0)).await.unwrap();
         let port = first.local_addr().unwrap().port();
         if let Ok(next) = TcpListener::bind(SocketAddr::new(SERVING, port)).await {
-            return (first, next);
+            return Some((first, next));
         }
     }
     panic!("no port was free on both loopback addresses");
@@ -122,6 +139,11 @@ fn breaking_executor() -> FilteredSubrequestExecutor {
         keepalive_pool_size: 4,
         max_connections: None,
     }));
+    executor_over(client)
+}
+
+/// A callout executor sending through `client`.
+fn executor_over(client: SubRequestClient) -> FilteredSubrequestExecutor {
     let downstream = SubrequestRuntime::new(None, false, None, Instant::now());
     FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5))
 }
@@ -141,7 +163,7 @@ fn reported(cluster: &ClusterRef) -> (RequestExtensions, DialedEndpoint) {
 #[tokio::test]
 async fn refused_address_falls_back_to_the_names_next_address() {
     let host = "staged-fallback.invalid";
-    let split = split_port().await;
+    let Some(split) = split_port().await else { return };
     seed_dns(host, &[REFUSING, SERVING]);
     let policy = "retry_policy:\n  max_retries: 0\n";
     let declared = named(
@@ -180,7 +202,7 @@ async fn refused_address_falls_back_to_the_names_next_address() {
 #[tokio::test]
 async fn streaming_callout_falls_back_to_the_names_next_address() {
     let host = "staged-fallback-streaming.invalid";
-    let split = split_port().await;
+    let Some(split) = split_port().await else { return };
     seed_dns(host, &[REFUSING, SERVING]);
     let declared = named(host, split.port, "retry_policy:\n  max_retries: 0\n");
     let target = ClusterRef::resolve(&declared).unwrap();
@@ -211,7 +233,7 @@ async fn streaming_callout_falls_back_to_the_names_next_address() {
 #[tokio::test]
 async fn open_circuit_on_one_address_does_not_block_the_next() {
     let host = "staged-fallback-circuit.invalid";
-    let split = split_port().await;
+    let Some(split) = split_port().await else { return };
     seed_dns(host, &[REFUSING, SERVING]);
     let declared = named(host, split.port, "retry_policy:\n  max_retries: 0\n");
     let target = ClusterRef::resolve(&declared).unwrap();
@@ -239,7 +261,7 @@ async fn open_circuit_on_one_address_does_not_block_the_next() {
 #[tokio::test]
 async fn endpoint_refusing_on_every_address_is_one_failed_attempt() {
     let host = "staged-fallback-refused.invalid";
-    let split = split_port().await;
+    let Some(split) = split_port().await else { return };
     drop(split.listener);
     seed_dns(host, &[REFUSING, SERVING]);
     let declared = named(
@@ -271,7 +293,9 @@ async fn endpoint_refusing_on_every_address_is_one_failed_attempt() {
 #[tokio::test]
 async fn stalled_address_spends_the_connect_budget_of_the_next() {
     let host = "staged-fallback-budget.invalid";
-    let (stalled, next) = listening_port().await;
+    let Some((stalled, next)) = listening_port().await else {
+        return;
+    };
     let port = stalled.local_addr().unwrap().port();
     seed_dns(host, &[REFUSING, SERVING]);
     let declared = named(
@@ -303,36 +327,67 @@ async fn stalled_address_spends_the_connect_budget_of_the_next() {
     );
 }
 
+#[tokio::test]
+async fn admission_wait_does_not_spend_the_connect_budget() {
+    let host = "staged-fallback-admission.invalid";
+    let Some(split) = split_port().await else { return };
+    seed_dns(host, &[REFUSING, SERVING]);
+    let declared = named(
+        host,
+        split.port,
+        "total_connection_timeout_ms: 300\nretry_policy:\n  max_retries: 0\n",
+    );
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline(&[declared]);
+    let _heads = serve(split.listener);
+    let client = SubRequestClient::new(crate::test_support::connector(4, Some(1)));
+    let silent = TcpListener::bind(SocketAddr::new(REFUSING, 0)).await.unwrap();
+    let occupied = praxis_core::egress::PeerSpec::plain(silent.local_addr().unwrap());
+    let holder = client.clone();
+    let held = tokio::spawn(async move {
+        holder
+            .execute(&occupied, &get(), 1024, Duration::from_millis(800), None)
+            .await
+    });
+    let _slot_taken = silent.accept().await.unwrap();
+    let started = Instant::now();
+
+    let response = run_buffered(&executor_over(client), &pipeline, &get(), staged(&target))
+        .await
+        .unwrap();
+
+    held.await.unwrap().expect_err("the slot holder is never answered");
+    assert!(
+        started.elapsed() > Duration::from_millis(300),
+        "the callout queued for longer than its connect budget"
+    );
+    assert_eq!(
+        response.status, 200,
+        "queueing for a slot leaves the budget for the next address"
+    );
+}
+
 #[test]
 fn fallback_connect_timeouts_shrink_to_the_remaining_budget() {
     let spec = || Ok(praxis_core::egress::PeerSpec::plain(SocketAddr::new(SERVING, 80)));
-    let now = Instant::now();
+    let undialed = praxis_core::subrequest::RequestProgress::default();
+    let budget = Duration::from_secs(2);
 
-    let mut capped = spec();
-    assert!(
-        super::transport::cap_fallback_connect(&mut capped, Some(now + Duration::from_secs(2))),
-        "budget is left"
-    );
-    let timeout = capped.unwrap().connection.total_connection_timeout;
-    assert!(
-        timeout.is_some_and(|timeout| timeout <= Duration::from_secs(2)),
-        "the dial gets only what is left: {timeout:?}"
-    );
-    assert!(
-        !super::transport::cap_fallback_connect(&mut spec(), Some(now)),
-        "a spent budget stops the fallback"
-    );
-
-    let mut unbounded = spec();
-    assert!(
-        super::transport::cap_fallback_connect(&mut unbounded, None),
-        "no budget, no limit"
-    );
-    assert_eq!(
-        unbounded.unwrap().connection.total_connection_timeout,
-        None,
-        "timeouts are untouched without a budget"
-    );
+    for (left, dialed) in [(Some(budget), true), (Some(Duration::ZERO), false), (None, true)] {
+        let mut peer = spec();
+        let mut remaining = left;
+        assert_eq!(
+            super::transport::cap_fallback_connect(&mut peer, &mut remaining, Some(&undialed)),
+            dialed,
+            "a fallback with {left:?} left"
+        );
+        assert_eq!(remaining, left, "an address that was never dialed costs nothing");
+        assert_eq!(
+            peer.unwrap().connection.total_connection_timeout,
+            left,
+            "the dial is bounded by what is left"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------
