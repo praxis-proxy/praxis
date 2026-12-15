@@ -142,9 +142,7 @@ pub struct Listener {
     /// Requires the `jobs-config` Cargo feature, which is off by default:
     /// without it the key is unknown. The reference is validated at config
     /// load — it must name a configured queue, today the built-in `default`,
-    /// and the `jobs` section must be present. Nothing executes it yet: the
-    /// job runtime that consumes it is still pending, so a validated
-    /// `job_queue` has no effect today.
+    /// and the `jobs` section must be present.
     ///
     /// ```
     /// use praxis_core::config::Listener;

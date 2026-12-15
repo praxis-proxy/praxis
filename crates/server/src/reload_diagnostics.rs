@@ -27,6 +27,10 @@ pub(crate) fn log_restart_required_changes(old: &Config, new: &Config) {
     detect_admin_changes(old, new);
     detect_logging_change(old, new);
     detect_metrics_labels_change(old, new);
+    #[cfg(feature = "jobs-config")]
+    if old.jobs != new.jobs {
+        warn!("jobs settings changed; requires restart");
+    }
 }
 
 /// Index a config's listeners by name for O(1) old/new pairing.
