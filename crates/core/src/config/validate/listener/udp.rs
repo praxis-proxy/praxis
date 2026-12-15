@@ -60,6 +60,22 @@ impl Listener {
 
         validate_limits(self.udp.unwrap_or_default()).map_err(error)
     }
+
+    /// Check that a fixed listener has no cluster selectors and a pooled listener has exactly one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error if the number of selectors conflicts with the listener target.
+    pub fn validate_udp_selector_count(&self, count: usize) -> Result<(), ProxyError> {
+        if count == usize::from(self.cluster.is_some()) {
+            return Ok(());
+        }
+
+        Err(ProxyError::Config(format!(
+            "UDP listener '{}': cluster routing requires one udp_load_balancer naming its cluster, and a fixed upstream requires none",
+            self.name
+        )))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -114,6 +130,24 @@ fn validate_limits(options: crate::config::UdpConfig) -> Result<(), &'static str
 mod tests {
     use crate::config::{Config, UdpRoutingMode};
 
+    // -----------------------------------------------------------------------------
+    // Constants
+    // -----------------------------------------------------------------------------
+
+    /// A cluster reference with non-default selection for UDP validation tests.
+    const UDP_POOL: &str = "listeners:
+  - {name: dns, address: '127.0.0.1:1053', protocol: udp, cluster: pool, filter_chains: [balance]}
+clusters:
+  - {name: pool, endpoints: ['8.8.8.8:53'], load_balancer_strategy: {consistent_hash: {}}}
+filter_chains:
+  - name: balance
+    filters:
+      - {filter: udp_load_balancer, clusters: [{name: pool}]}";
+
+    // -----------------------------------------------------------------------------
+    // Tests
+    // -----------------------------------------------------------------------------
+
     #[test]
     fn udp_listener_defaults_and_transport_namespaces() -> Result<(), Box<dyn std::error::Error>> {
         let config = Config::from_yaml(
@@ -127,6 +161,76 @@ mod tests {
         assert_eq!(opts.routing_mode, UdpRoutingMode::PerSession);
         assert_eq!(opts.max_datagram_bytes.get(), 65_527);
         assert_eq!(opts.idle_timeout_ms.get(), 60_000);
+        Ok(())
+    }
+
+    #[test]
+    fn udp_bracketed_ipv4_pool_endpoints_must_be_unicast() -> Result<(), Box<dyn std::error::Error>> {
+        let pool =
+            format!("{UDP_POOL}\ninsecure_options: {{allow_private_endpoints: true, allow_private_upstreams: true}}");
+        for endpoint in ["[224.0.0.1]:53", "[255.255.255.255]:53", "[0.0.0.0]:53"] {
+            let yaml = pool.replace("8.8.8.8:53", endpoint);
+            let error = Config::from_yaml(&yaml)
+                .err()
+                .ok_or("accepted a non-unicast UDP endpoint")?;
+            assert!(error.to_string().contains("unicast"), "{endpoint}: {error}");
+        }
+
+        for endpoint in ["[8.8.8.8]:53", "[fe80::1%1]:53"] {
+            Config::from_yaml(&pool.replace("8.8.8.8:53", endpoint))?;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn udp_pool_resolution_inherits_the_declared_strategy() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = Config::from_yaml(UDP_POOL)?;
+        config.validate()?;
+        let entry = config
+            .filter_chains
+            .first()
+            .and_then(|chain| chain.filters.first())
+            .ok_or("missing selector")?;
+        let expanded = entry
+            .config
+            .get("clusters")
+            .and_then(|pools| pools.get(0))
+            .ok_or("missing cluster")?;
+        let expanded: crate::config::Cluster = serde_yaml::from_value(expanded.clone())?;
+        let declared = config.clusters.first().ok_or("missing pool")?;
+        assert_eq!(expanded.load_balancer_strategy, declared.load_balancer_strategy);
+        assert_eq!(expanded.endpoints.len(), declared.endpoints.len());
+        Ok(())
+    }
+
+    #[test]
+    fn udp_pool_rejects_unusable_addresses_and_selectors() -> Result<(), Box<dyn std::error::Error>> {
+        for (invalid, expected) in [
+            (
+                UDP_POOL.replace("consistent_hash: {}", "consistent_hash: {header: host}"),
+                "requires round_robin",
+            ),
+            (
+                UDP_POOL.replace("cluster: pool", "cluster: missing"),
+                "requires one udp_load_balancer",
+            ),
+            (UDP_POOL.replace("8.8.8.8:53", "224.0.0.1:53"), "unicast"),
+            (UDP_POOL.replace("8.8.8.8:53", "[ff02::1%1]:53"), "unicast"),
+            (UDP_POOL.replace("8.8.8.8:53", "resolver.example:0"), "nonzero"),
+            (UDP_POOL.replace("8.8.8.8:53", "[::ffff:255.255.255.255]:53"), "unicast"),
+            (UDP_POOL.replace("127.0.0.1:1053", "224.0.0.1:1053"), "bind address"),
+            (
+                UDP_POOL.replace("filter: udp_load_balancer", "filter: udp_access_log"),
+                "requires one udp_load_balancer",
+            ),
+        ] {
+            let Err(crate::errors::ProxyError::Config(reason)) = Config::from_yaml(&invalid) else {
+                return Err(format!("accepted invalid UDP selector: {invalid}").into());
+            };
+
+            assert!(reason.contains(expected), "{invalid}: {reason}");
+        }
         Ok(())
     }
 
@@ -157,6 +261,31 @@ mod tests {
 
             assert!(reason.contains(expected), "{extra}: {reason}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn udp_pool_rejects_stream_options_and_divergent_endpoints() -> Result<(), Box<dyn std::error::Error>> {
+        for option in [
+            "connection_timeout_ms: 500",
+            "read_timeout_ms: 500",
+            "write_timeout_ms: 500",
+            "idle_timeout_ms: 500",
+            "total_connection_timeout_ms: 500",
+            "max_connections: 5",
+        ] {
+            let config = UDP_POOL.replace("endpoints: [", &format!("{option}, endpoints: ["));
+            let error = Config::from_yaml(&config).err().ok_or("accepted a stream setting")?;
+            assert!(error.to_string().contains("do not apply to UDP"), "{option}: {error}");
+        }
+        let divergent = UDP_POOL.replace(
+            "clusters: [{name: pool}]",
+            "clusters: [{name: pool, endpoints: ['8.8.4.4:53']}]",
+        );
+        let error = Config::from_yaml(&divergent)
+            .err()
+            .ok_or("accepted divergent endpoints")?;
+        assert!(error.to_string().contains("must match the top-level"), "{error}");
         Ok(())
     }
 }
