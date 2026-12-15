@@ -681,7 +681,7 @@ filter_chains:
     }
 
     #[test]
-    fn all_example_configs_parse() {
+    fn all_example_configs_parse() -> Result<(), Box<dyn std::error::Error>> {
         let root = format!("{}/../../examples/configs", env!("CARGO_MANIFEST_DIR"));
         let mut count = 0;
         for entry in walkdir(&root) {
@@ -714,10 +714,27 @@ filter_chains:
             if entry.file_name().is_some_and(|n| n == "background-jobs.yaml") {
                 continue;
             }
-            Config::from_file(&entry).unwrap_or_else(|err| panic!("{}: {err}", entry.display()));
+            #[cfg(not(feature = "udp-proxy"))]
+            if matches!(
+                entry.file_name().and_then(std::ffi::OsStr::to_str),
+                Some("udp-proxy.yaml")
+            ) {
+                let Err(error) = Config::from_file(&entry) else {
+                    return Err(format!("{} parsed without udp-proxy", entry.display()).into());
+                };
+
+                assert!(
+                    error.to_string().contains("unknown variant `udp`"),
+                    "{}: {error}",
+                    entry.display()
+                );
+                continue;
+            }
+            Config::from_file(&entry).map_err(|error| format!("{}: {error}", entry.display()))?;
             count += 1;
         }
         assert!(count > 0, "no YAML files found in {root}");
+        Ok(())
     }
 
     #[test]
