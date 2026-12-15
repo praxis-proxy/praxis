@@ -71,6 +71,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- A `policy` with entity routes (tool, prompt, resource) and no inference
+  routes no longer rejects a request with a zero-byte body, of any method, as
+  `config.missing_protocol_metadata` (#1752). Such a request skips entity
+  routing and runs HTTP admission: identity, then the `global` HTTP rules,
+  delegation and request assertions when the policy declares any. A request
+  with a body and no classification is still rejected, so a `GET` or
+  `DELETE` to the same endpoint no longer needs
+  `require_protocol_metadata: false`.
+
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
 
