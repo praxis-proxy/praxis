@@ -138,7 +138,7 @@ tracing-opentelemetry = { workspace = true, optional = true }
 
 tungstenite = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 nix = { workspace = true, optional = true, features = ["net", "socket", "uio"] }
 
 [dev-dependencies]

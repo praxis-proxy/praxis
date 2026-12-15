@@ -6,13 +6,193 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use praxis_core::connectivity::{classify_ip, normalize_mapped_socket_addr, udp_unicast_ip};
-use tokio::{net::UdpSocket, time::timeout};
+use praxis_filter::{FilterPipeline, UdpCloseEvent};
+use tokio::{
+    net::UdpSocket,
+    sync::{OwnedSemaphorePermit, mpsc},
+    time::{Instant, timeout},
+};
 
-use super::Settings;
+use super::{
+    Settings,
+    socket::{self, Flow},
+};
+
+// -----------------------------------------------------------------------------
+// Associations
+// -----------------------------------------------------------------------------
+
+/// A queued datagram owns its share of the listener's byte budget.
+pub(super) struct Packet(pub Vec<u8>, pub OwnedSemaphorePermit);
+
+/// State owned by a single connected socket worker.
+pub(super) struct Worker {
+    /// Pending process descriptor admission.
+    pub admission: praxis_core::fd::Admission<'static>,
+    /// Listener socket used for replies.
+    pub downstream: Arc<UdpSocket>,
+    /// Captured downstream route.
+    pub flow: Flow,
+    /// Process connection permit for this upstream socket.
+    pub global: Option<OwnedSemaphorePermit>,
+    /// The selecting generation receives the close event.
+    pub pipeline: Arc<FilterPipeline>,
+    /// Shared response scratch space, held only for nonblocking syscalls.
+    pub scratch: Arc<Mutex<Vec<u8>>>,
+    /// Stable settings.
+    pub settings: Arc<Settings>,
+}
+
+impl Worker {
+    /// Resolve within a deadline and process the bounded mailbox until expiry.
+    pub(super) async fn run(mut self, target: Arc<str>, mut queue: mpsc::Receiver<Packet>) {
+        let idle = Duration::from_millis(self.settings.limits.idle_timeout_ms.get());
+        let Ok((socket, peer)) = bounded_connect(idle, connect(&target, &self.settings)).await else {
+            return;
+        };
+
+        self.admission.connected(true);
+        let _global_permit = self.global.take();
+
+        let mut summary = Summary {
+            counts: [[0; 2]; 2],
+            peer,
+            reason: "shutdown",
+            start: Instant::now(),
+            worker: &self,
+        };
+
+        summary.run(&socket, &mut queue, idle).await;
+    }
+
+    /// Read one datagram into shared scratch and immediately send or drop it.
+    async fn forward_reply(&self, upstream: &UdpSocket) -> io::Result<Option<usize>> {
+        // Cached readiness can complete immediately on each packet; give other workers their turn.
+        tokio::task::coop::cooperative(upstream.readable()).await?;
+
+        let mut bytes = self.scratch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let size = match upstream.try_recv(&mut bytes) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            other => other?,
+        };
+
+        if size > self.settings.limits.max_datagram_bytes.get() {
+            self.settings.discard("oversize_downstream");
+            return Ok(None);
+        }
+
+        let packet = bytes.get(..size).ok_or(io::ErrorKind::InvalidData)?;
+        let sent = socket::reply(&self.downstream, self.flow, packet);
+        drop(bytes);
+
+        if let Err(error) = &sent {
+            self.settings.discard(if message_too_large(error) {
+                "oversize_downstream"
+            } else {
+                "downstream_io"
+            });
+        }
+
+        Ok(sent.ok())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Worker State
+// -----------------------------------------------------------------------------
+
+/// Lifetime counters and end reason for one established peer.
+struct Summary<'worker> {
+    /// Upstream and downstream packet and byte counts.
+    counts: [[u64; 2]; 2],
+    /// Connected return socket peer.
+    peer: SocketAddr,
+    /// Final close reason, including cancellation during shutdown.
+    reason: &'static str,
+    /// Time of socket creation.
+    start: Instant,
+    /// Worker whose socket is closing.
+    worker: &'worker Worker,
+}
+
+impl Summary<'_> {
+    /// Record successful traffic in this association and listener.
+    fn progress(&mut self, upstream: bool, size: usize) {
+        let [up, down] = &mut self.counts;
+        let [packets, bytes] = if upstream { up } else { down };
+        let size = u64::try_from(size).unwrap_or(u64::MAX);
+        *packets = packets.saturating_add(1);
+        *bytes = bytes.saturating_add(size);
+        self.worker.settings.forwarded(upstream, size);
+    }
+
+    /// Refresh the idle deadline only when an entire packet was forwarded.
+    async fn run(&mut self, socket: &UdpSocket, queue: &mut mpsc::Receiver<Packet>, idle: Duration) {
+        let mut activity = Instant::now();
+
+        loop {
+            let (upstream, result) = tokio::select! {
+                () = tokio::time::sleep_until(activity + idle) => {
+                    self.reason = "idle";
+                    break;
+                }
+                packet = queue.recv() => {
+                    let Some(Packet(bytes, _budget)) = packet else { break };
+                    (true, self.send(socket, &bytes))
+                }
+                reply = self.worker.forward_reply(socket) => (false, reply),
+            };
+
+            match transfer_result(&self.worker.settings, upstream, result) {
+                Ok(Some(sent)) => {
+                    self.progress(upstream, sent);
+                    activity = Instant::now();
+                },
+                Ok(None) => {},
+                Err(reason) => {
+                    self.reason = reason;
+                    break;
+                },
+            }
+        }
+    }
+
+    /// Drop a congested upstream send instead of replaying a queued datagram.
+    fn send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<Option<usize>> {
+        match socket.try_send(bytes) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.worker.settings.discard("upstream_congestion");
+
+                Ok(None)
+            },
+            result => result.map(Some),
+        }
+    }
+}
+
+impl Drop for Summary<'_> {
+    fn drop(&mut self) {
+        let [[packets_up, bytes_up], [packets_down, bytes_down]] = self.counts;
+        self.worker.pipeline.close_udp(&UdpCloseEvent {
+            bytes_down,
+            bytes_up,
+            cluster: self.worker.settings.cluster.as_deref(),
+            duration: self.start.elapsed(),
+            listener: &self.worker.settings.name,
+            local: self.worker.flow.local,
+            packets_down,
+            packets_up,
+            reason: self.reason,
+            remote: self.worker.flow.remote,
+            upstream: self.peer,
+        });
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Utilities
@@ -68,6 +248,18 @@ async fn connect_resolved(addrs: &[SocketAddr], settings: &Settings) -> Result<(
     Err("upstream_setup")
 }
 
+/// The kernel rejected one datagram for the outbound address family or path MTU.
+fn message_too_large(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(nix::libc::EMSGSIZE)
+    }
+    #[cfg(not(unix))]
+    {
+        cfg!(windows) && error.raw_os_error() == Some(10_040) // WSAEMSGSIZE
+    }
+}
+
 /// Open one return association with an ephemeral port in the peer's address family.
 async fn open_socket(peer: SocketAddr) -> io::Result<UdpSocket> {
     let any = if peer.is_ipv4() {
@@ -82,24 +274,54 @@ async fn open_socket(peer: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+/// A failed send discarded a known datagram. A receive error can report an earlier asynchronous ICMP error.
+fn transfer_result(
+    settings: &Settings,
+    sending: bool,
+    result: io::Result<Option<usize>>,
+) -> Result<Option<usize>, &'static str> {
+    match result {
+        Ok(sent) => Ok(sent),
+        Err(error) if sending && message_too_large(&error) => {
+            settings.discard("oversize_upstream");
+
+            Ok(None)
+        },
+        Err(_) => {
+            if sending {
+                settings.discard("upstream_io");
+            }
+
+            Err("upstream_io")
+        },
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    use std::{io, net::SocketAddr, time::Duration};
+    use std::{
+        io,
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use tokio::net::UdpSocket;
+    use tokio::{
+        net::UdpSocket,
+        sync::{Semaphore, mpsc},
+        time::timeout,
+    };
 
-    use super::{Settings, bounded_connect, check_peers, connect};
+    use super::{Flow, Packet, Worker, bounded_connect, check_peers, connect};
+    use crate::udp::test_utilities;
 
     #[tokio::test]
     async fn udp_mapped_peer_opens_an_ipv4_socket() -> io::Result<()> {
-        let settings = Settings {
-            private: true,
-            restrict_endpoints: false,
-        };
+        let settings = test_utilities::settings()?;
         let backend = UdpSocket::bind("127.0.0.1:0").await?;
         let target = backend.local_addr()?;
         let mapped = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), target.port());
@@ -119,6 +341,69 @@ mod tests {
         let original = SocketAddr::V6(scoped);
 
         assert_eq!(super::normalize_mapped_socket_addr(original), original);
+    }
+
+    #[tokio::test]
+    async fn udp_ready_reply_yields_when_its_worker_has_spent_its_budget() -> io::Result<()> {
+        let downstream = UdpSocket::bind("127.0.0.1:0").await?;
+        downstream.writable().await?;
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+        let flow = Flow {
+            interface: 0,
+            local: downstream.local_addr()?,
+            remote: peer.local_addr()?,
+        };
+        let worker = worker(flow, downstream, &Arc::new(Semaphore::new(1)))?;
+
+        peer.send_to(b"r", upstream.local_addr()?).await?;
+        upstream.readable().await?;
+
+        let result = tokio::spawn(async move {
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+
+            let mut reply = std::pin::pin!(worker.forward_reply(&upstream));
+            assert!(
+                futures::poll!(reply.as_mut()).is_pending(),
+                "cached readiness must yield"
+            );
+            reply.await
+        })
+        .await??;
+
+        assert_eq!(result, Some(1), "the pending reply must resume on the next poll");
+
+        Ok(())
+    }
+
+    #[test]
+    fn udp_socket_error_counts_only_a_discarded_send() -> io::Result<()> {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let settings = test_utilities::settings()?;
+
+        let refused = || Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert_eq!(super::transfer_result(&settings, false, refused()), Err("upstream_io"));
+        assert!(
+            !metrics.render().contains("upstream_io"),
+            "a receive error does not identify a discarded datagram"
+        );
+
+        assert_eq!(super::transfer_result(&settings, true, refused()), Err("upstream_io"));
+        let rendered = metrics.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("praxis_udp_dropped_datagrams_total{")
+                    && line.contains("upstream_io")
+                    && line.ends_with(" 1")),
+            "only the failed send discarded a datagram: {rendered}"
+        );
+
+        Ok(())
     }
 
     #[test]
@@ -166,10 +451,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn udp_setup_preserves_failure_reasons() -> io::Result<()> {
-        let settings = Settings {
-            private: true,
-            restrict_endpoints: false,
-        };
+        let settings = test_utilities::settings()?;
 
         assert_eq!(connect("missing-port", &settings).await.err(), Some("upstream_dns"));
         assert_eq!(connect("127.0.0.1:0", &settings).await.err(), Some("upstream_policy"));
@@ -191,10 +473,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn udp_tries_next_validated_address_before_sending() -> io::Result<()> {
-        let settings = Settings {
-            private: true,
-            restrict_endpoints: false,
-        };
+        let settings = test_utilities::settings()?;
         let backend = UdpSocket::bind("127.0.0.1:0").await?;
         let unusable = "[fe80::1%4294967295]:53"
             .parse::<SocketAddr>()
@@ -212,5 +491,77 @@ mod tests {
         assert_eq!(peer, backend.local_addr()?);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_association_expires_and_releases_return_socket() -> io::Result<()> {
+        let downstream = UdpSocket::bind("127.0.0.1:0").await?;
+        downstream.writable().await?;
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let backend = UdpSocket::bind("127.0.0.1:0").await?;
+        let permits = Arc::new(Semaphore::new(1));
+        let flow = Flow {
+            interface: 0,
+            local: downstream.local_addr()?,
+            remote: client.local_addr()?,
+        };
+        let (sender, queue) = mpsc::channel(1);
+        let budget = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .map_err(io::Error::other)?;
+        sender.try_send(Packet(vec![42], budget)).map_err(io::Error::other)?;
+        let task =
+            tokio::spawn(worker(flow, downstream, &permits)?.run(backend.local_addr()?.to_string().into(), queue));
+
+        let peer = timeout(Duration::from_secs(2), exchange(&backend, &client, flow.local)).await??;
+
+        tokio::time::pause();
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        timeout(Duration::from_secs(2), task).await??;
+
+        assert!(sender.is_closed());
+        assert_eq!(permits.available_permits(), 1);
+
+        let _released = UdpSocket::bind(peer).await?;
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    /// Observe both directions through the worker's connected upstream peer.
+    async fn exchange(backend: &UdpSocket, client: &UdpSocket, local: SocketAddr) -> io::Result<SocketAddr> {
+        let mut buffer = [0; 16];
+        let (size, peer) = backend.recv_from(&mut buffer).await?;
+
+        assert_eq!(buffer.get(..size), Some([42].as_slice()));
+
+        for reply in [b"".as_slice(), b"next".as_slice()] {
+            backend.send_to(reply, peer).await?;
+            let (length, address) = client.recv_from(&mut buffer).await?;
+
+            assert_eq!(address, local);
+            assert_eq!(buffer.get(..length), Some(reply));
+        }
+
+        Ok(peer)
+    }
+
+    /// Build one worker without the listener dispatcher, retaining the caller's test permit.
+    fn worker(flow: Flow, downstream: UdpSocket, permits: &Arc<Semaphore>) -> io::Result<Worker> {
+        let settings = test_utilities::settings()?;
+
+        Ok(Worker {
+            admission: praxis_core::fd::try_admit().ok_or_else(|| io::Error::other("descriptor admission"))?,
+            downstream: Arc::new(downstream),
+            flow,
+            global: Some(Arc::clone(permits).try_acquire_owned().map_err(io::Error::other)?),
+            pipeline: settings.pipeline.load_full(),
+            scratch: Arc::new(Mutex::new(vec![0; 32])),
+            settings: Arc::new(settings),
+        })
     }
 }
