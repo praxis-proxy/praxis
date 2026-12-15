@@ -275,14 +275,19 @@ async fn run_hook(
         .get::<LocalHttpActive>()
         .is_some_and(|active| active.claim.is_conflicted())
     {
+        cancel_discarded_stream(result).await;
         return Err("conflicting local HTTP claim".into());
     }
-    match result {
-        Err(error) => {
-            check_failure_mode(http.name(), error, label, filter.failure_mode)?;
-            Ok(FilterAction::Continue)
-        },
-        other => other,
+    result.or_else(|error| {
+        check_failure_mode(http.name(), error, label, filter.failure_mode)?;
+        Ok(FilterAction::Continue)
+    })
+}
+
+/// Apply the local source cleanup deadline to an action that cannot be delivered.
+pub(super) async fn cancel_discarded_stream(action: Result<FilterAction, FilterError>) {
+    if let Ok(FilterAction::StreamingTerminalResponse(response)) = action {
+        LocalResponse::Streamed(*response).cancel().await;
     }
 }
 
@@ -293,8 +298,8 @@ async fn local_action(action: Result<FilterAction, FilterError>) -> Option<Local
         Ok(FilterAction::Reject(rejection)) => {
             Some(LocalResponse::rejection(rejection).unwrap_or_else(|_| LocalResponse::internal_error()))
         },
-        Ok(FilterAction::StreamingTerminalResponse(response)) => {
-            LocalResponse::Streamed(*response).cancel().await;
+        streaming @ Ok(FilterAction::StreamingTerminalResponse(_)) => {
+            cancel_discarded_stream(streaming).await;
             Some(LocalResponse::internal_error())
         },
         Ok(FilterAction::TerminalResponse(_) | FilterAction::Release | FilterAction::BodyDone) | Err(_) => {

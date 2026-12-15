@@ -2895,6 +2895,44 @@ async fn unexpected_body_terminal_fails_after_commit_even_for_open_policies() {
     assert_complete(&state, 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn discarded_policy_streams_are_cancelled_with_a_deadline() {
+    use std::time::Duration;
+
+    for behavior in [
+        Behavior::ReclaimStreamRequest,
+        Behavior::StreamTerminalBody { reclaim: false },
+        Behavior::StreamTerminalBody { reclaim: true },
+    ] {
+        let state = State::default();
+        let stream = State::default();
+        let mut policy = Fixture::policy("stream_policy", stream.clone());
+        policy.behavior = behavior;
+        let registry = registry(vec![Fixture::owner(state.clone()), policy]);
+        let mut entries = entries(&["owner", "stream_policy"]);
+        entries.get_mut(1).unwrap().failure_mode = praxis_filter::FailureMode::Open;
+        let pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).unwrap());
+        {
+            let mut observed = stream.inner.lock().unwrap();
+            observed.block_source_cancel = true;
+            observed.pipeline = Some(Arc::downgrade(&pipeline));
+        }
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, 500, "{behavior:?}");
+        assert_eq!(result.response_bytes, 0, "{behavior:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(1), "{behavior:?}");
+        assert_eq!(stream.inner.lock().unwrap().source_cancels, 1, "{behavior:?}");
+        assert!(!stream.events().contains(&"source".into()), "{behavior:?}");
+        assert_complete(&state, usize::from(!matches!(behavior, Behavior::ReclaimStreamRequest)));
+    }
+}
+
 #[tokio::test]
 async fn header_policies_see_facts_promoted_by_earlier_head_hooks() {
     let state = State::default();

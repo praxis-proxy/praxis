@@ -662,7 +662,11 @@ pub(super) async fn run_response_body_filter(
     .instrument(filter_span.clone())
     .await;
     #[cfg(feature = "local-http")]
-    reject_local_body_control(ctx, &body_result)?;
+    if let Err(error) = reject_local_body_control(ctx, &body_result) {
+        // Keep cleanup state out of the per-chunk hook future.
+        Box::pin(super::local_http::cancel_discarded_stream(body_result)).await;
+        return Err(error);
+    }
     dispatch_body_result(body_result, http_filter.name(), "response body", failure_mode)
 }
 

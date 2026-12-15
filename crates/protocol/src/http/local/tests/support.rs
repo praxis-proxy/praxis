@@ -91,8 +91,10 @@ pub(super) enum Behavior {
     ExpandBody,
     DropBody,
     TerminalBody,
+    StreamTerminalBody { reclaim: bool },
     PromoteHead,
     ReclaimRequest,
+    ReclaimStreamRequest,
     ReclaimResponse,
     ReclaimBody,
     Extensions,
@@ -179,6 +181,20 @@ impl Fixture {
         let mut routing = Self::policy("routing", state);
         routing.compatibility = LocalCompatibility::UpstreamRoutingOnly;
         routing
+    }
+
+    /// Supply a distinct stream for a policy action that will be discarded.
+    fn streaming_terminal_action(&self) -> FilterAction {
+        FilterAction::StreamingTerminalResponse(Box::new(StreamingTerminalResponse::new(
+            200,
+            Box::new(Source {
+                state: self.state.clone(),
+                kind: HandlerKind::Consume,
+                remaining: 0,
+                pulled: false,
+                extensions: None,
+            }),
+        )))
     }
 }
 #[async_trait]
@@ -276,6 +292,10 @@ impl HttpFilter for Fixture {
                 self.state.reclaim(ctx);
                 Ok(FilterAction::Continue)
             },
+            Behavior::ReclaimStreamRequest => {
+                self.state.reclaim(ctx);
+                Ok(self.streaming_terminal_action())
+            },
             Behavior::ErrorRequest => Err("policy failed".into()),
             Behavior::TerminalRequest => Ok(FilterAction::TerminalResponse(Box::new(
                 praxis_filter::TerminalResponse::new(200),
@@ -287,6 +307,7 @@ impl HttpFilter for Fixture {
             | Behavior::ExpandBody
             | Behavior::DropBody
             | Behavior::TerminalBody
+            | Behavior::StreamTerminalBody { .. }
             | Behavior::ReclaimResponse
             | Behavior::ReclaimBody
             | Behavior::Extensions
@@ -362,6 +383,12 @@ impl HttpFilter for Fixture {
         }
         if matches!(self.behavior, Behavior::ReclaimBody) {
             self.state.reclaim(ctx);
+        }
+        if let Behavior::StreamTerminalBody { reclaim } = self.behavior {
+            if reclaim {
+                self.state.reclaim(ctx);
+            }
+            return Ok(self.streaming_terminal_action());
         }
         if matches!(self.behavior, Behavior::TerminalBody) && ctx.response_body_bytes > 65_536 {
             return Ok(FilterAction::TerminalResponse(Box::new(
