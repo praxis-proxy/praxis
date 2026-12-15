@@ -90,10 +90,11 @@ fn every_example_resolves_its_pipelines() {
 }
 
 /// Examples that need a filter only their functional test registers: the
-/// managed callout bridge and the provider router.
+/// managed callout bridge, the MCP classifier and the routers.
 fn requires_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
     [
         "protocols/managed-websocket-callout.yaml",
+        "security/policy-mcp-routed-credential.yaml",
         "security/policy-routed-credential.yaml",
     ]
     .iter()

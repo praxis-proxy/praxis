@@ -609,9 +609,10 @@ pub(super) enum ResponseCustomState {
 /// header that echoes the credential is removed.
 ///
 /// An MCP method that names no tool, prompt or resource, such as `initialize`,
-/// `tools/list` or a notification, is judged by the policy's `http:` routes.
-/// Give the MCP path an `http:` route that opts in, or a router that requires a
-/// credential refuses these methods with `credential.route_not_enabled`.
+/// `tools/list` or a notification, uses the policy's `http:` routes. Give the
+/// MCP path an `http:` route that opts in, or a router that requires a
+/// credential refuses these methods with `credential.route_not_enabled`. Their
+/// authorization rules go in `global`.
 ///
 /// The caller's credentials are `authorization`, `x-api-key`, every header a
 /// mapping presents on, and the header or cookie each credential this policy
