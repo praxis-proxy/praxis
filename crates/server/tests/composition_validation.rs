@@ -118,3 +118,42 @@ filter_chains:
     }
     Ok(())
 }
+
+/// Reject candidates after checking the host tracing context.
+fn rejecting_composition() -> ServerComposition {
+    ServerComposition::standard().add_pipeline_validator(|_| {
+        tracing::dispatcher::get_default(|dispatch| {
+            assert!(
+                dispatch.is::<tracing_subscriber::Registry>(),
+                "validator lost the host subscriber"
+            );
+        });
+        Err(CompositionError::new("downstream validator rejected candidate"))
+    })
+}
+
+/// Check modes reject the same downstream candidate before emitting any YAML.
+#[test]
+fn offline_modes_apply_the_same_downstream_validator() -> Result<(), praxis::StartupError> {
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), DEFAULT_CONFIG)?;
+    let explicit = Some(file.path().to_str().ok_or("non-UTF8 config path")?);
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
+    let mut output = Vec::new();
+    let validation = rejecting_composition()
+        .load_and_validate(explicit)
+        .err()
+        .ok_or("accepted invalid candidate")?;
+    let dump = rejecting_composition()
+        .dump_config(explicit, &mut output)
+        .err()
+        .ok_or("dumped invalid candidate")?;
+    assert!(
+        validation
+            .to_string()
+            .contains("downstream validator rejected candidate")
+    );
+    assert_eq!(dump.to_string(), validation.to_string());
+    assert!(output.is_empty());
+    Ok(())
+}

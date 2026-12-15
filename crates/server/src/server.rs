@@ -201,12 +201,7 @@ fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
 /// // Returns None if ./praxis.yaml doesn't exist.
 /// ```
 pub fn resolve_config_path(explicit: Option<&str>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return Some(PathBuf::from(path));
-    }
-
-    let default_path = PathBuf::from("praxis.yaml");
-    default_path.exists().then_some(default_path)
+    ConfigFile::resolve_path(explicit)
 }
 
 // -----------------------------------------------------------------------------
@@ -1707,7 +1702,10 @@ mod tests {
     #[test]
     fn resolve_config_path_none_no_file() {
         let path = resolve_config_path(None);
-        if !std::path::Path::new("praxis.yaml").exists() {
+        if std::path::Path::new("praxis.yaml")
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
             assert!(path.is_none(), "should return None when praxis.yaml does not exist");
         }
     }

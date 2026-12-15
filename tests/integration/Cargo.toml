@@ -7,6 +7,13 @@ license.workspace = true
 readme.workspace = true
 publish = false
 
+# Compile the shipped example against the same backend as the suite.
+[[bin]]
+name = "composition-config-example"
+path = "../../crates/server/examples/composition_config.rs"
+required-features = ["composition-config"]
+test = false
+
 [features]
 # Exercise embedded managed WebSocket filters on Pingora.
 managed-websocket = ["pingora", "praxis-protocol/managed-websocket"]
@@ -68,6 +75,8 @@ bandwidth = ["praxis/bandwidth"]
 forward-proxy = ["praxis/forward-proxy"]
 # Functional coverage for the embedded runtime-services example.
 runtime-services = ["praxis/runtime-services"]
+# Offline fallback selection and downstream validation.
+composition-config = ["dep:clap", "praxis/composition-config"]
 no-mac-cert-rotation-tests = []
 otel = ["praxis/otel"]
 
@@ -75,6 +84,8 @@ otel = ["praxis/otel"]
 workspace = true
 
 [dependencies]
+clap = { workspace = true, optional = true }
+praxis = { workspace = true }
 # Plugin traits for host plugins the suite registers with the `policy` filter.
 # Optional, so builds without the policy engine (FIPS) leave it out.
 ppe = { workspace = true, optional = true }
@@ -93,7 +104,6 @@ http = { workspace = true }
 openssl = { workspace = true }
 # Used by TLS target tests and compression codec round-trip tests.
 pingora-core = { workspace = true }
-praxis = { workspace = true }
 praxis-core = { workspace = true, features = ["test-support"] }
 praxis-filter = { workspace = true }
 praxis-protocol = { workspace = true, features = ["test-support"] }

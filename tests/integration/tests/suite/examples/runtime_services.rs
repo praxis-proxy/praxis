@@ -185,6 +185,20 @@ fn validation_does_not_start_embedding_services() {
     assert!(!started.load(Ordering::Acquire));
 }
 
+/// Dump resolves the example while keeping runtime contributions dormant.
+#[test]
+fn dump_does_not_start_embedding_services() {
+    let started = Arc::new(AtomicBool::new(false));
+    let path = praxis_test_utils::example_config_path("operations/runtime-services.yaml");
+    let mut output = Vec::new();
+    ServerComposition::standard()
+        .add_runtime_service("validation-worker", ValidationWorker(Arc::clone(&started)))
+        .dump_config(Some(&path), &mut output)
+        .expect("dump embedded configuration");
+    assert!(!output.is_empty());
+    assert!(!started.load(Ordering::Acquire));
+}
+
 /// Child process killed on panic unless explicitly terminated.
 struct ChildGuard {
     /// Running test child.
