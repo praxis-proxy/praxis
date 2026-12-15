@@ -57,10 +57,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Local HTTP response-source cancellation is limited to one second per attempt.
-  Cancelling an async response-body policy returns its extension updates to the
-  source before cleanup and managed completion.
-
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
 
