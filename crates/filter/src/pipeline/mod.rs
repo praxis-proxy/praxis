@@ -135,6 +135,14 @@ pub struct FilterPipeline {
     /// Ordered list of filters with their conditions and branches.
     pub(crate) filters: Vec<PipelineFilter>,
 
+    /// Whether this pipeline has a top-level policy-candidate publisher.
+    ///
+    /// The value is fixed when the pipeline is built. Request phases still
+    /// install the corresponding request marker so it remains scoped to the
+    /// active pipeline, including iterative-request-router steps.
+    #[cfg(feature = "candidate-constraints")]
+    has_policy_candidate_publisher: bool,
+
     /// Whether per-filter duration metrics are recorded.
     record_filter_duration_metrics: bool,
 

@@ -131,11 +131,7 @@ impl FilterPipeline {
     #[cfg(feature = "candidate-constraints")]
     fn mark_policy_candidate_publisher(&self, ctx: &mut HttpFilterContext<'_>) {
         ctx.extensions.remove::<PolicyCandidatePublisherConfigured>();
-        if self
-            .filters
-            .iter()
-            .any(|filter| filter.filter.publishes_policy_candidates())
-        {
+        if self.has_policy_candidate_publisher {
             ctx.extensions.insert(PolicyCandidatePublisherConfigured);
         }
     }
