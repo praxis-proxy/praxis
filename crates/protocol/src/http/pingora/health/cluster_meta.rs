@@ -88,6 +88,7 @@ fn cluster_meta_from_cluster(cluster: &Cluster) -> ClusterMeta {
 fn collect_clusters_from_entry(entry: &FilterEntry, scope: &str, meta: &mut HashMap<String, ClusterMeta>) {
     let source = format!("{scope}/filter:{}", entry.name.as_deref().unwrap_or(&entry.filter_type));
     if CLUSTER_BEARING_FILTERS.contains(&entry.filter_type.as_str())
+        && !is_policy_candidate_publisher(entry)
         && let Some(clusters) = inline_clusters_from_entry(entry)
     {
         for cluster in clusters {
@@ -110,6 +111,19 @@ fn collect_clusters_from_entry(entry: &FilterEntry, scope: &str, meta: &mut Hash
             collect_clusters_from_entry(&nested, &format!("{source}/step:{step}"), meta);
         }
     }
+}
+
+/// Return whether this entry publishes logical candidates instead of routing endpoints.
+fn is_policy_candidate_publisher(entry: &FilterEntry) -> bool {
+    entry.filter_type == "load_balancer"
+        && matches!(
+            &entry.config,
+            serde_yaml::Value::Mapping(mapping)
+                if mapping
+                    .get("cluster_source")
+                    .and_then(serde_yaml::Value::as_str)
+                    == Some("policy_candidates")
+        )
 }
 
 /// Preserve the health view while recording every routed declaration.
@@ -236,6 +250,52 @@ filter_chains:
             backend.endpoints,
             vec!["127.0.0.1:9100".to_owned()],
             "inline load_balancer cluster should appear in stats metadata"
+        );
+    }
+
+    #[test]
+    fn cluster_meta_excludes_policy_candidate_publisher_endpoints() {
+        let config = Config::from_yaml(
+            r#"
+insecure_options:
+  allow_private_endpoints: true
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+clusters:
+  - name: shared
+    endpoints:
+      - address: "127.0.0.1:9000"
+filter_chains:
+  - name: main
+    filters:
+      - filter: load_balancer
+        cluster_source: policy_candidates
+        clusters:
+          - name: shared
+            endpoints:
+              - address: "127.0.0.1:9100"
+      - filter: load_balancer
+        clusters:
+          - name: shared
+            endpoints:
+              - address: "127.0.0.1:9200"
+"#,
+        )
+        .expect("config should parse");
+        let meta = cluster_meta_from_config(&config);
+        let shared = meta.get("shared").expect("top-level cluster");
+
+        assert_eq!(shared.endpoints, vec!["127.0.0.1:9000".to_owned()]);
+        assert_eq!(shared.routed_definitions.len(), 1);
+        assert_eq!(
+            shared
+                .routed_definitions
+                .first()
+                .expect("one routed declaration")
+                .endpoints,
+            vec!["127.0.0.1:9200".to_owned()]
         );
     }
 
