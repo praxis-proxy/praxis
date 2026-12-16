@@ -76,7 +76,7 @@ mod iterative_request_router_origin_failover;
 mod iterative_request_router_sequence;
 mod json_rpc;
 #[cfg(any(feature = "policy-builtins", feature = "policy-jwt-openssl-fips"))]
-mod jwt;
+pub(crate) mod jwt;
 mod least_connections;
 mod logging;
 mod maglev;

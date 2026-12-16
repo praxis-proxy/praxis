@@ -505,6 +505,12 @@ fn repin_staged_upstream(ctx: &mut crate::HttpFilterContext<'_>, pinned_upstream
     }
 }
 
+/// A hook can block its thread past the deadline and return a ready result
+/// before Tokio polls the timer. Treat that result as a timeout too.
+fn on_time<T>(result: Result<T, tokio::time::error::Elapsed>, deadline: Instant) -> Option<T> {
+    result.ok().filter(|_| Instant::now() < deadline)
+}
+
 /// Executes exactly one filtered sub-request and returns owned continuation state.
 pub struct FilteredSubrequestExecutor {
     /// Caller-supplied retained-state ceiling accounting.
@@ -1684,6 +1690,11 @@ impl FilteredSubrequestExecutor {
                 }
                 break result;
             };
+            // A transport timeout can beat the outer timer on the same poll.
+            // Keep its origin for failover and skip hooks with no budget left.
+            if Instant::now() >= step_deadline {
+                return Err(SubRequestError::DeadlineExceeded.into());
+            }
             in_transport_inner.store(false, Ordering::Release);
             transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
 
@@ -1821,8 +1832,9 @@ impl FilteredSubrequestExecutor {
             .instrument(step_span))
             .await;
 
+        let result = on_time(timed, step_deadline);
         transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
-        let outer_deadline = timed.is_err();
+        let outer_deadline = result.is_none();
         // The deadline cancelled an attempt before it was reported: count it
         // against its endpoint, once. Cancellation during DNS, admission or a
         // backoff leaves nothing outstanding.
@@ -1835,10 +1847,10 @@ impl FilteredSubrequestExecutor {
         {
             attempt::record_passive(&filter_ctx, &pinned.cluster, &attempt::AttemptFacts::cancelled());
         }
-        let mut raw = match timed {
-            Ok(Ok(raw)) => raw,
-            Ok(Err(error)) => return Err(FilteredSubrequestError::capture(error, &mut filter_ctx)),
-            Err(_) if in_transport.load(Ordering::Acquire) => RawResponse::Complete(SubrequestOutcome {
+        let mut raw = match result {
+            Some(Ok(raw)) => raw,
+            Some(Err(error)) => return Err(FilteredSubrequestError::capture(error, &mut filter_ctx)),
+            None if in_transport.load(Ordering::Acquire) => RawResponse::Complete(SubrequestOutcome {
                 response: SubResponse {
                     version: http::Version::HTTP_11,
                     status: 504,
@@ -1852,7 +1864,7 @@ impl FilteredSubrequestExecutor {
             // Pre-dial / post-dial filter-phase outer deadline: keep a buffered
             // 504 and expose DeadlineExceeded so callout metrics do not treat it
             // as a genuine upstream HTTP status.
-            Err(_) => RawResponse::Complete(SubrequestOutcome {
+            None => RawResponse::Complete(SubrequestOutcome {
                 response: SubResponse {
                     version: http::Version::HTTP_11,
                     status: 504,
@@ -1897,13 +1909,12 @@ impl FilteredSubrequestExecutor {
             let completion_action = if outer_deadline {
                 completion.await
             } else {
-                tokio::time::timeout_at(step_deadline.into(), completion)
-                    .await
-                    .unwrap_or_else(|_elapsed| {
-                        Err("filtered_subrequest: step deadline exceeded during stream completion"
-                            .to_owned()
-                            .into())
-                    })
+                let timed = tokio::time::timeout_at(step_deadline.into(), completion).await;
+                on_time(timed, step_deadline).unwrap_or_else(|| {
+                    Err("filtered_subrequest: step deadline exceeded during stream completion"
+                        .to_owned()
+                        .into())
+                })
             }
             .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
             if let FilterAction::Reject(_) = completion_action {

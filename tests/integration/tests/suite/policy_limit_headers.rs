@@ -117,7 +117,18 @@ fn assert_limiter_headers_on_the_wire(
     let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
     let mut keys: Vec<&str> = json.as_object().expect("object").keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["code", "message", "retry_after_seconds"], "{hook}: {json}");
+    assert_eq!(
+        keys,
+        [
+            "code",
+            "limit",
+            "message",
+            "remaining",
+            "retry_after_seconds",
+            "window_seconds"
+        ],
+        "{hook}: {json}"
+    );
     assert!(
         !format!("{response:?}").contains("SENTINEL") && !json.to_string().contains("SENTINEL"),
         "{hook}: plugin text leaked"

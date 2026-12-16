@@ -41,7 +41,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A compact-serialized HS256 JWT over `claims`, with `kid` in the header when
 /// given, signed with `secret`.
-pub(super) fn hs256(claims: &Value, kid: Option<&str>, secret: &[u8]) -> String {
+pub(crate) fn hs256(claims: &Value, kid: Option<&str>, secret: &[u8]) -> String {
     let key = PKey::hmac(secret).expect("HMAC key");
     sign(&header("HS256", "JWT", kid), claims, |input| sign_with(&key, input))
 }
