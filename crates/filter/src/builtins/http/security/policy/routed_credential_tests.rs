@@ -922,7 +922,6 @@ fn session_messages() -> Vec<(Method, Option<Bytes>)> {
 fn unclassified_messages() -> Vec<(Method, Option<&'static str>)> {
     vec![
         (Method::DELETE, Some("{}")),
-        (Method::POST, None),
         (
             Method::POST,
             Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#),

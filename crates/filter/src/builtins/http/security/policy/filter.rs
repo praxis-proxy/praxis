@@ -3665,7 +3665,10 @@ impl HttpFilter for PolicyFilter {
         let Some(method) = ctx.filter_metadata.get("mcp.method").map(str::to_owned) else {
             // An MCP `GET` stream, a session `DELETE` and a client's response
             // to a server request name no method, so none can call a tool.
-            if self.mcp_routes && is_session_message(ctx, body.as_ref()) {
+            // Beside inference routes, a bodyless request keeps their model
+            // requirement, so only a response is admitted here.
+            let has_body = body.as_ref().is_some_and(|body| !body.is_empty());
+            if self.mcp_routes && (has_body || !self.llm_routes) && is_session_message(ctx, body.as_ref()) {
                 tracing::trace!(
                     target: "policy.filter",
                     "MCP session message without a method; no CMF dispatch",
