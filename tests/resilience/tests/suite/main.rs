@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-//! Resilience, fault-tolerance, and throughput test suite for Praxis.
+//! Resilience and fault-tolerance test suite for Praxis.
 
 #![allow(
     clippy::allow_attributes_without_reason,
@@ -67,12 +67,6 @@ mod rate_limit_burst;
 mod reload_under_load;
 mod retry;
 mod slow_client;
-mod throughput_body;
-mod throughput_filter_chain;
-mod throughput_production;
-mod throughput_simple;
-mod throughput_tcp;
-mod throughput_utils;
 #[cfg(feature = "udp-proxy")]
 mod udp;
 mod upstream_tls_failure;
