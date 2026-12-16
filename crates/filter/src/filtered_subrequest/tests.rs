@@ -3976,13 +3976,23 @@ impl crate::HttpFilter for PendOnSuppressionFilter {
     }
 }
 
-/// Suspends forever in any end-of-stream hook.
-struct PendAtEndOfStreamFilter;
+/// Simulate a hook that either yields to the timer or blocks until it is too late.
+#[derive(Clone)]
+enum SlowCompletionFilter {
+    Pending,
+    Blocking(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl SlowCompletionFilter {
+    fn blocking() -> Self {
+        Self::Blocking(std::sync::Arc::default())
+    }
+}
 
 #[async_trait::async_trait]
-impl crate::HttpFilter for PendAtEndOfStreamFilter {
+impl crate::HttpFilter for SlowCompletionFilter {
     fn name(&self) -> &'static str {
-        "test_pend_at_end_of_stream"
+        "test_slow_completion"
     }
 
     async fn on_request(
@@ -4003,7 +4013,14 @@ impl crate::HttpFilter for PendAtEndOfStreamFilter {
         end_of_stream: bool,
     ) -> Result<crate::FilterAction, crate::FilterError> {
         if end_of_stream {
-            std::future::pending::<()>().await;
+            match self {
+                Self::Pending => std::future::pending::<()>().await,
+                Self::Blocking(returned) => {
+                    #[expect(clippy::disallowed_methods, reason = "simulate a non-yielding hook")]
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    returned.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            }
         }
         Ok(crate::FilterAction::Continue)
     }
@@ -6006,23 +6023,55 @@ async fn run_classified_executor_side_body_overflow_returns_typed_response_too_l
 }
 
 #[tokio::test]
-#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn late_buffered_body_is_discarded() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let chain = buffered_chain_yaml(addr, "- filter: test_slow_completion\n");
+    let result = run_slow_completion(&chain, SlowCompletionFilter::blocking())
+        .await
+        .unwrap();
+    backend.abort();
+    let crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) = result.outcome else {
+        panic!("expected a buffered timeout response");
+    };
+    assert_eq!(response.status, 504);
+    assert_eq!(
+        result.transport_failure,
+        Some(super::TransportFailure::DeadlineExceeded)
+    );
+    assert!(response.body.is_empty());
+}
+
+#[tokio::test]
 async fn abnormal_completion_hook_is_bounded_by_the_step_deadline() {
+    let (addr, backend) = spawn_request_dropping_backend().await;
+    let chain = routed_chain_yaml(addr, "- filter: test_slow_completion\n");
+    for hook in [SlowCompletionFilter::Pending, SlowCompletionFilter::blocking()] {
+        let Err(error) = run_slow_completion(&chain, hook).await else {
+            panic!("accepted a late recovery");
+        };
+        assert!(error.to_string().contains("step deadline exceeded"));
+    }
+    backend.abort();
+}
+
+async fn run_slow_completion(
+    yaml: &str,
+    hook: SlowCompletionFilter,
+) -> Result<super::ClassifiedCallout, crate::FilterError> {
     use std::{
         sync::Arc,
         time::{Duration, Instant},
     };
 
-    let (addr, backend) = spawn_request_dropping_backend().await;
     let mut registry = callout_registry();
+    let filter = hook.clone();
     registry
         .register(
-            "test_pend_at_end_of_stream",
-            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(PendAtEndOfStreamFilter)))),
+            "test_slow_completion",
+            crate::FilterFactory::Http(Arc::new(move |_| Ok(Box::new(filter.clone())))),
         )
         .unwrap();
-    let mut entries: Vec<crate::FilterEntry> =
-        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_pend_at_end_of_stream\n")).unwrap();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(yaml).unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let request = crate::SubRequest {
         method: http::Method::GET,
@@ -6031,24 +6080,25 @@ async fn abnormal_completion_hook_is_bounded_by_the_step_deadline() {
         body: bytes::Bytes::new(),
     };
 
+    let executor = buffered_executor(1_048_576);
     let started = Instant::now();
     let deadline = started + Duration::from_millis(150);
-    let executor = streaming_executor(1_048_576);
-    let run = executor.run(&pipeline, &request, crate::RequestExtensions::default(), deadline);
-    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+    let run = executor.run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), Box::pin(run))
         .await
         .expect("a pending completion hook must not outlive the step deadline");
-    backend.abort();
-
-    assert!(
-        outcome.is_err(),
-        "a completion hook cut off by the deadline must fail the callout"
-    );
+    if let SlowCompletionFilter::Blocking(returned) = hook {
+        assert!(
+            returned.load(std::sync::atomic::Ordering::SeqCst),
+            "the blocking hook must have returned"
+        );
+    }
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "the callout must end near its 150 ms deadline, took {:?}",
         started.elapsed()
     );
+    outcome
 }
 
 #[tokio::test]
