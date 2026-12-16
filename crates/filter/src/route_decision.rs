@@ -350,6 +350,10 @@ pub(crate) struct PublishedRouteDecision {
     decision: RouteDecision,
 
     /// Whether publishing it bound the logical upstream.
+    #[cfg_attr(
+        not(feature = "policy-engine"),
+        expect(dead_code, reason = "read only by the policy filter")
+    )]
     binds: bool,
 }
 
@@ -363,6 +367,7 @@ pub(crate) fn published(extensions: &RequestExtensions) -> Option<&RouteDecision
 /// Whether the stored decision bound the logical upstream. A decision that
 /// did not, such as one in an `iterative_request_router` step, may leave an
 /// inherited binding.
+#[cfg(feature = "policy-engine")]
 pub(crate) fn published_binds(extensions: &RequestExtensions) -> bool {
     extensions
         .get::<PublishedRouteDecision>()
