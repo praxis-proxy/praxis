@@ -227,16 +227,19 @@ impl FilterRegistry {
         #[cfg(feature = "bandwidth")]
         {
             let mut registry = self.clone();
+            if protocol.is_udp() {
+                return registry;
+            }
             for (name, entry) in &mut registry.filters {
                 if let RegisteredFilterFactory::Dual { http, tcp, selected } = &mut entry.factory {
-                    let factory = match (protocol, pingora_http1_only) {
-                        (praxis_core::config::ProtocolKind::Http, Some(http1_only)) if name == "bandwidth_limit" => {
+                    let factory = match (protocol == praxis_core::config::ProtocolKind::Http, pingora_http1_only) {
+                        (true, Some(http1_only)) if name == "bandwidth_limit" => {
                             FilterFactory::Http(std::sync::Arc::new(move |config| {
                                 crate::BandwidthLimitFilter::from_pingora_config(config, http1_only)
                             }))
                         },
-                        (praxis_core::config::ProtocolKind::Http, _) => http_builtin(*http),
-                        (praxis_core::config::ProtocolKind::Tcp, _) => tcp_builtin(*tcp),
+                        (true, _) => http_builtin(*http),
+                        (false, _) => tcp_builtin(*tcp),
                     };
                     *selected = Some(factory);
                 }
@@ -256,6 +259,8 @@ impl FilterRegistry {
         let mut filters = HashMap::new();
         register_http_builtins(&mut filters);
         register_tcp_builtins(&mut filters);
+        #[cfg(feature = "udp-proxy")]
+        register_udp_builtins(&mut filters);
         Self {
             filters,
             policy_connector: None,
@@ -813,6 +818,36 @@ fn insert_registration(
         },
     );
     debug_assert!(prev.is_none(), "duplicate built-in filter name: '{name}'");
+}
+
+/// Register a datagram factory.
+#[cfg(feature = "udp-proxy")]
+fn register_udp(
+    filters: &mut HashMap<String, FilterRegistration>,
+    name: &str,
+    factory: crate::factory::UdpFilterFactoryFn,
+) {
+    insert_registration(
+        filters,
+        name,
+        FilterFactory::Udp(std::sync::Arc::new(factory)),
+        SecurityClass::Standard,
+    );
+}
+
+/// Register UDP-only filters.
+#[cfg(feature = "udp-proxy")]
+fn register_udp_builtins(filters: &mut HashMap<String, FilterRegistration>) {
+    register_udp(
+        filters,
+        "udp_access_log",
+        crate::builtins::UdpAccessLogFilter::from_config,
+    );
+    register_udp(
+        filters,
+        "udp_load_balancer",
+        crate::builtins::UdpLoadBalancerFilter::from_config,
+    );
 }
 
 // -----------------------------------------------------------------------------

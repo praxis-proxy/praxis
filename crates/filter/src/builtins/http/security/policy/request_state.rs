@@ -46,6 +46,9 @@ pub(super) struct RequestState {
     pub(super) metadata_response_dispatch: MetadataResponseDispatch,
     /// Which rate-limit stages have run.
     pub(super) limits: LimitStages,
+    /// Whether any request body chunk delivered to this instance carried
+    /// bytes. A streamed body's end-of-stream call may carry none.
+    pub(super) request_body_seen: bool,
     /// The context table between hook invocations.
     table: TableSlot,
 }
@@ -91,11 +94,18 @@ enum Admission {
 
 /// The rate-limit stages that have run for this instance, each at most once.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent fact per stage; they are set and read individually, \
+              and several can be true for one request"
+)]
 pub(super) struct LimitStages {
     /// `ratelimit.pre_identity` ran.
     pub(super) pre_identity: bool,
     /// `ratelimit.post_identity` ran.
     pub(super) post_identity: bool,
+    /// `ratelimit.llm_input` ran.
+    pub(super) llm_input: bool,
 }
 
 /// Where the context table is between invocations.

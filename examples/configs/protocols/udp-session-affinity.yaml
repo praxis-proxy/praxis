@@ -1,0 +1,34 @@
+# UDP source-IP affinity
+#
+# Pin clients sharing a source IP to the same upstream.
+#
+# Usage:
+#   cargo run -p praxis-proxy --features udp-proxy -- -c examples/configs/protocols/udp-session-affinity.yaml
+
+listeners:
+  - name: relay
+    address: "127.0.0.1:1053"
+    protocol: udp
+    cluster: pool
+    udp:
+      routing_mode: per_session
+      idle_timeout_ms: 60000
+      max_sessions: 1024
+    filter_chains: [udp_pool]
+
+clusters:
+  - name: pool
+    endpoints: ["127.0.0.1:11053", "127.0.0.1:12053"]
+    load_balancer_strategy:
+      consistent_hash: {}
+
+filter_chains:
+  - name: udp_pool
+    filters:
+      - filter: udp_load_balancer
+        clusters: [{name: pool}]
+      - filter: udp_access_log
+
+insecure_options:
+  allow_private_upstreams: true
+  allow_private_endpoints: true

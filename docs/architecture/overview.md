@@ -37,6 +37,7 @@ Where it can, Praxis leaves protocol logic to the upstream library.
 ```text
 HTTP  --> praxis-protocol/http  --> Pingora
 TCP   --> praxis-protocol/tcp   --> Pingora
+UDP   --> praxis-protocol/udp   --> Tokio + Cloudflare datagram-socket (experimental)
 QUIC  --> praxis-protocol/http3 --> Quiche  (planned, not yet implemented)
 ```
 
@@ -118,20 +119,22 @@ flowchart LR
 
 #### Protocol-Aware Filters
 
-HTTP filters implement `HttpFilter` (`on_request`, `on_response`, body
-hooks); TCP filters implement `TcpFilter` (`on_connect`, `on_disconnect`).
-The `AnyFilter` enum wraps both so one pipeline can hold either.
-`ProtocolKind::stack()` and `supports()` enforce compatibility: an HTTP
-listener accepts HTTP and TCP filters, a TCP listener only TCP filters.
+`AnyFilter` wraps the filter traits for each protocol. HTTP filters handle
+requests, responses, and bodies. TCP filters receive `on_connect` and
+`on_disconnect`. Experimental UDP filters select upstreams in `on_select`
+and observe association closure in `on_close`. `ProtocolKind::supports()`
+checks which filters each listener can run.
 
 ```mermaid
 flowchart TD
     AnyFilter --> HttpFilter
     AnyFilter --> TcpFilter
+    AnyFilter --> UdpFilter
 
     HttpListener["HTTP Listener"] -->|supports| HttpFilter
     HttpListener -->|supports| TcpFilter
     TcpListener["TCP Listener"] -->|supports| TcpFilter
+    UdpListener["UDP Listener"] -->|supports| UdpFilter
 ```
 
 ### What Stays Outside Filters
@@ -164,6 +167,7 @@ lists are in [Dynamic Configuration Reload](../operating/configuration.md#dynami
 - [Pipeline Concepts](pipeline-concepts.md)
 - [Life of a Request](life-of-a-request.md)
 - [Connection Lifecycle](connection-lifecycle.md)
+- [UDP Proxy](udp-proxy.md)
 - [Payload Processing](payload-processing.md)
 - [Crate Layout](crate-layout.md)
 - [HTTP Correctness](http-correctness.md)

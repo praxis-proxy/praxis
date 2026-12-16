@@ -3831,6 +3831,7 @@ async fn skip_to_excludes_skipped_filters_from_response() {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -3924,6 +3925,7 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         pipeline_extensions: Vec::new(),
         time_source: Arc::new(praxis_core::time::SystemTimeSource),
         buffer_cap: praxis_core::config::DEFAULT_MAX_BUFFER_BYTES,
@@ -4017,6 +4019,7 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         pipeline_extensions: Vec::new(),
         time_source: Arc::new(praxis_core::time::SystemTimeSource),
         buffer_cap: praxis_core::config::DEFAULT_MAX_BUFFER_BYTES,
@@ -4097,6 +4100,7 @@ async fn all_executed_filters_run_on_response() {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -4316,6 +4320,7 @@ async fn skipped_filter_skips_its_branches() {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -5977,6 +5982,7 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -6428,6 +6434,7 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -6477,6 +6484,7 @@ fn make_pipeline_with_conditions(
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -6526,6 +6534,7 @@ fn make_pipeline_with_response_conditions(
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -7249,6 +7258,7 @@ fn streaming_capability_detected_when_filter_declares_it() {
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: true,
         trace_context_filter_indices: Vec::new(),
         time_source: Arc::new(praxis_core::time::SystemTimeSource),

@@ -41,16 +41,20 @@ const SHUTDOWN_GRACE_CAP_SECS: u64 = 5; // 5 s pre-drain grace before runtime sh
 /// Wraps the Pingora server lifecycle. Protocols register
 /// services onto the runtime, then `run()` starts all services.
 pub struct PingoraServerRuntime {
-    /// The underlying Pingora server instance.
-    server: Server,
+    /// Embedding services installed once when the runtime starts.
+    embedding_services: Vec<RuntimeServiceRegistration>,
 
     /// Shared lifecycle state for management services and handlers.
     lifecycle: LifecycleHandle,
 
+    /// Required data-plane listeners whose activation precedes process readiness.
+    required_listeners: Vec<pingora_core::services::ServiceHandle>,
+
+    /// The underlying Pingora server instance.
+    server: Server,
+
     /// Readiness-first handoff delay before Pingora begins graceful shutdown.
     shutdown_drain_delay: Duration,
-    /// Embedding services installed once when the runtime starts.
-    embedding_services: Vec<RuntimeServiceRegistration>,
 }
 
 impl std::fmt::Debug for PingoraServerRuntime {
@@ -70,31 +74,15 @@ impl PingoraServerRuntime {
         let shutdown_budget = config
             .shutdown_timeout_secs
             .saturating_sub(config.shutdown_drain_delay_secs);
-        let mut server = build_http_server(shutdown_budget, &opts);
+        let server = build_http_server(shutdown_budget, &opts);
         let lifecycle = LifecycleHandle::new();
-        let phases = server.watch_execution_phase();
-        server.add_service(background_service(
-            "lifecycle monitor",
-            LifecycleMonitor::new(phases, lifecycle.clone()),
-        ));
+
         Self {
-            server,
-            lifecycle,
-            shutdown_drain_delay: Duration::from_secs(config.shutdown_drain_delay_secs),
             embedding_services: Vec::new(),
-        }
-    }
-
-    /// Access Pingora directly. Raw registrations bypass embedding-service readiness.
-    pub fn server_mut(&mut self) -> &mut Server {
-        &mut self.server
-    }
-
-    /// Install embedding services on the serving backend.
-    pub fn add_runtime_services(&mut self, services: Vec<RuntimeServiceRegistration>) {
-        if !services.is_empty() {
-            service::prepare(&self.lifecycle);
-            self.embedding_services.extend(services);
+            lifecycle,
+            required_listeners: Vec::new(),
+            server,
+            shutdown_drain_delay: Duration::from_secs(config.shutdown_drain_delay_secs),
         }
     }
 
@@ -103,10 +91,28 @@ impl PingoraServerRuntime {
     where
         S: pingora_core::services::ServiceWithDependents + 'static,
     {
-        self.server.add_service(GatedService {
-            inner: service,
-            lifecycle: self.lifecycle.clone(),
-        });
+        self.register_proxy_service(service);
+    }
+
+    /// Publish process readiness only after this listener signals successful activation.
+    ///
+    /// The listener can start as soon as its required embedding services are ready.
+    /// Pingora signals dependents when the listener drops its notifier. A listener that
+    /// fails to activate must report startup failure and hold its notifier until shutdown.
+    pub fn add_required_proxy_service<S>(&mut self, service: S)
+    where
+        S: pingora_core::services::ServiceWithDependents + 'static,
+    {
+        let listener = self.register_proxy_service(service);
+        self.required_listeners.push(listener);
+    }
+
+    /// Install embedding services on the serving backend.
+    pub fn add_runtime_services(&mut self, services: Vec<RuntimeServiceRegistration>) {
+        if !services.is_empty() {
+            service::prepare(&self.lifecycle);
+            self.embedding_services.extend(services);
+        }
     }
 
     /// Start all registered services. Blocks forever.
@@ -135,6 +141,7 @@ impl PingoraServerRuntime {
     /// [`RunArgs`]: pingora_core::server::RunArgs
     pub fn run_with_args(mut self, args: RunArgs) {
         ensure_sighup_ignored();
+        self.register_lifecycle_monitor();
         let has_embedding_services = !self.embedding_services.is_empty();
         if has_embedding_services {
             self.server.add_service(background_service(
@@ -146,11 +153,14 @@ impl PingoraServerRuntime {
             ));
         }
         #[cfg(unix)]
-        let args = if has_embedding_services {
+        let supervise_drain = has_embedding_services || !self.required_listeners.is_empty();
+        #[cfg(unix)]
+        let args = if supervise_drain || cfg!(feature = "udp-proxy") {
             RunArgs {
                 shutdown_signal: Box::new(StartupShutdownWatch {
-                    original: args.shutdown_signal,
                     lifecycle: self.lifecycle.clone(),
+                    original: args.shutdown_signal,
+                    supervise_drain,
                 }),
             }
         } else {
@@ -159,6 +169,11 @@ impl PingoraServerRuntime {
         self.server.run(args);
         self.lifecycle.begin_drain();
         self.lifecycle.mark_stopped();
+    }
+
+    /// Access Pingora directly. Raw registrations bypass embedding-service readiness.
+    pub fn server_mut(&mut self) -> &mut Server {
+        &mut self.server
     }
 
     /// Build Pingora's signal arguments with readiness-first handoff.
@@ -176,6 +191,28 @@ impl PingoraServerRuntime {
     #[cfg(not(unix))]
     fn delayed_run_args(&self) -> RunArgs {
         RunArgs::default()
+    }
+
+    /// Keep the phase stream subscribed while Pingora awaits every listener's native notifier.
+    fn register_lifecycle_monitor(&mut self) {
+        let phases = self.server.watch_execution_phase();
+        self.server
+            .add_service(background_service(
+                "lifecycle monitor",
+                LifecycleMonitor::new(phases, self.lifecycle.clone()),
+            ))
+            .add_dependencies(&self.required_listeners);
+    }
+
+    /// Register a gated listener and retain Pingora's native readiness dependency handle.
+    fn register_proxy_service<S>(&mut self, service: S) -> pingora_core::services::ServiceHandle
+    where
+        S: pingora_core::services::ServiceWithDependents + 'static,
+    {
+        self.server.add_service(GatedService {
+            inner: service,
+            lifecycle: self.lifecycle.clone(),
+        })
     }
 }
 
@@ -206,10 +243,12 @@ impl BackgroundService for EmbeddingServices {
 /// Observe external shutdown and supervised errors using Pingora's shutdown path.
 #[cfg(unix)]
 struct StartupShutdownWatch {
-    /// The runtime's original shutdown signal.
-    original: Box<dyn ShutdownSignalWatch>,
     /// Service readiness and drain state.
     lifecycle: LifecycleHandle,
+    /// The runtime's original shutdown signal.
+    original: Box<dyn ShutdownSignalWatch>,
+    /// Wake workers and pending listener activations when an external signal wins.
+    supervise_drain: bool,
 }
 
 #[cfg(unix)]
@@ -221,13 +260,16 @@ impl ShutdownSignalWatch for StartupShutdownWatch {
     {
         let original = self.original.recv();
         let lifecycle = self.lifecycle.clone();
+        let supervise_drain = self.supervise_drain;
         Box::pin(async move {
             let failure = lifecycle.runtime_services_gate().startup_failed();
             let signal = tokio::select! {
                 signal = original => signal,
                 () = failure => ShutdownSignal::GracefulTerminate,
             };
-            lifecycle.begin_drain();
+            if supervise_drain {
+                lifecycle.begin_drain();
+            }
             signal
         })
     }
@@ -273,6 +315,9 @@ impl<S: pingora_core::services::ServiceWithDependents> pingora_core::services::S
                     ready_notifier,
                 )
                 .await;
+        } else {
+            // Pingora wakes dependent services when the unused notifier is dropped.
+            self.lifecycle.begin_drain();
         }
     }
 
@@ -325,7 +370,11 @@ impl LifecycleMonitor {
 #[async_trait]
 impl BackgroundService for LifecycleMonitor {
     /// Start the monitor thread in the process Pingora runs services in.
-    async fn start(&self, _shutdown: ShutdownWatch) {
+    async fn start(&self, shutdown: ShutdownWatch) {
+        if *shutdown.borrow() {
+            self.lifecycle.begin_drain();
+        }
+
         let Some(phases) = self.phases.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             return;
         };
@@ -588,6 +637,10 @@ fn build_server_conf(shutdown_timeout_secs: u64, threads: usize, runtime: &Runti
     let mut conf = ServerConf {
         grace_period_seconds: Some(grace),
         graceful_shutdown_timeout_seconds: Some(drain),
+        // Every dial is one turn of Pingora's proxy loop, so the loop is
+        // sized for the address fallbacks within each allowed attempt. The
+        // handler still starts at most `MAX_ATTEMPTS_PER_REQUEST` attempts.
+        max_retries: usize::try_from(crate::connectivity::dial::MAX_UPSTREAM_ATTEMPTS).unwrap_or(usize::MAX),
         threads,
         work_stealing: runtime.work_stealing,
         ..ServerConf::default()
@@ -648,6 +701,9 @@ mod tests {
 
     use super::*;
     use crate::server::LifecyclePhase;
+
+    /// Window for the native scheduler to expose a premature readiness transition.
+    const PENDING_ACTIVATION_WINDOW: Duration = Duration::from_millis(200); // 200 ms
 
     /// How long a test waits for the lifecycle to reach a phase.
     const PHASE_DEADLINE: Duration = Duration::from_secs(10); // 10 s
@@ -775,6 +831,97 @@ mod tests {
             self.0.send(()).expect("listener probe receiver");
             service::wait_for_backend_shutdown(&mut shutdown).await;
         }
+    }
+
+    #[test]
+    fn pingora_readiness_waits_for_every_required_listener() {
+        let config = Config::from_yaml(crate::config::DEFAULT_CONFIG).unwrap();
+        for reverse in [false, true] {
+            let mut runtime = PingoraServerRuntime::new(&config);
+            let mut phases = runtime.lifecycle().subscribe();
+            let dns = register_activation_probe(&mut runtime, "dns");
+            let telemetry = register_activation_probe(&mut runtime, "telemetry");
+            let (mut first, mut last) = if reverse { (telemetry, dns) } else { (dns, telemetry) };
+
+            runtime.run_with_shutdown(Box::pin(async move {
+                tokio::time::timeout(PHASE_DEADLINE, async {
+                    let first = first.recv().await.expect("first listener must start");
+                    let last = last.recv().await.expect("last listener must start");
+                    first.notify_ready();
+
+                    assert!(
+                        tokio::time::timeout(PENDING_ACTIVATION_WINDOW, phases.changed())
+                            .await
+                            .is_err(),
+                        "a single activation changed process readiness to {:?}",
+                        *phases.borrow()
+                    );
+
+                    last.notify_ready();
+                    let serving = phases.wait_for(|phase| *phase == LifecyclePhase::Serving);
+                    drop(serving.await.unwrap());
+                })
+                .await
+                .expect("all activated listeners must publish readiness");
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_embedding_gate_starts_drain_before_listener_notifies_its_dependents() {
+        use pingora_core::services::{ServiceReadyNotifier, ServiceWithDependents as _};
+
+        let lifecycle = failed_embedding_lifecycle().await;
+        assert_eq!(lifecycle.phase(), LifecyclePhase::Initializing);
+
+        let (started, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut gated = GatedService {
+            inner: background_service("listener", ListenerProbe(started)),
+            lifecycle: lifecycle.clone(),
+        };
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (notifier, native_ready) = tokio::sync::watch::channel(false);
+        let activation = gated.start_service(
+            #[cfg(unix)]
+            None,
+            shutdown,
+            1,
+            ServiceReadyNotifier::new(notifier),
+        );
+        tokio::time::timeout(PHASE_DEADLINE, activation).await.unwrap();
+
+        assert!(
+            *native_ready.borrow(),
+            "Pingora must have released the dependent monitor"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            lifecycle.mark_serving(),
+            Err(crate::server::LifecycleError::ShutdownStarted)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_wakes_subscribers_before_required_listener_activation() {
+        let lifecycle = LifecycleHandle::new();
+        let mut phases = lifecycle.subscribe();
+        let shutdown = StartupShutdownWatch {
+            lifecycle: lifecycle.clone(),
+            original: Box::new(ImmediateShutdown),
+            supervise_drain: true,
+        };
+
+        assert!(matches!(shutdown.recv().await, ShutdownSignal::FastShutdown));
+        assert!(phases.has_changed().unwrap());
+        assert_eq!(*phases.borrow_and_update(), LifecyclePhase::Draining);
+        assert_eq!(
+            lifecycle.mark_serving(),
+            Err(crate::server::LifecycleError::ShutdownStarted)
+        );
     }
 
     /// Exercise the actual Pingora runtime with both readiness outcomes.
@@ -911,6 +1058,43 @@ mod tests {
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// Start an embedding service that abandons readiness before the gated listener is polled.
+    async fn failed_embedding_lifecycle() -> LifecycleHandle {
+        let lifecycle = LifecycleHandle::new();
+        service::prepare(&lifecycle);
+        service::supervise(
+            vec![(Arc::from("worker"), Arc::new(TestWorker(false)))],
+            lifecycle.clone(),
+        )
+        .await;
+        lifecycle
+    }
+
+    /// Hand the native notifier to the test so it controls the activation point.
+    struct ActivationProbe(tokio::sync::mpsc::UnboundedSender<pingora_core::services::ServiceReadyNotifier>);
+
+    #[async_trait]
+    impl BackgroundService for ActivationProbe {
+        async fn start_with_ready_notifier(
+            &self,
+            mut shutdown: ShutdownWatch,
+            ready_notifier: pingora_core::services::ServiceReadyNotifier,
+        ) {
+            self.0.send(ready_notifier).expect("activation probe receiver");
+            service::wait_for_backend_shutdown(&mut shutdown).await;
+        }
+    }
+
+    /// Register one required listener and give the test sole control of its native notifier.
+    fn register_activation_probe(
+        runtime: &mut PingoraServerRuntime,
+        name: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<pingora_core::services::ServiceReadyNotifier> {
+        let (started, listener) = tokio::sync::mpsc::unbounded_channel();
+        runtime.add_required_proxy_service(background_service(name, ActivationProbe(started)));
+        listener
+    }
 
     /// Shutdown watch that requests a fast shutdown as soon as it is polled.
     struct ImmediateShutdown;

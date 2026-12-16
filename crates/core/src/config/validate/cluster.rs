@@ -41,17 +41,42 @@ pub(crate) const MAX_ENDPOINT_WEIGHT: u32 = 1_000;
 // Cluster Validation
 // -----------------------------------------------------------------------------
 
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "configuration and standalone filter factories share load-balancer validation"
+)]
+impl crate::config::Cluster {
+    /// Bound the number of declared pools before constructing their load-balancing strategies.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when the pool list exceeds the configured maximum.
+    pub fn validate_count(count: usize) -> Result<(), ProxyError> {
+        if count > MAX_CLUSTERS {
+            return Err(ProxyError::Config(format!(
+                "too many clusters ({count}, max {MAX_CLUSTERS})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate endpoint definitions and strategy allocation bounds for a resolved load-balancer pool.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid endpoint addresses, counts and weights, as well as unsupported strategy parameters and sizes.
+    pub fn validate_load_balancer_inputs(&self) -> Result<(), ProxyError> {
+        endpoints::validate_endpoint_definitions(self)?;
+        load_balancer::validate_lb_strategy(self)
+    }
+}
+
 /// Validate endpoint counts, weights, SNI hostnames, and timeout consistency.
 pub(in crate::config::validate) fn validate_clusters(
     clusters: &[crate::config::Cluster],
     insecure_options: &InsecureOptions,
 ) -> Result<(), ProxyError> {
-    if clusters.len() > MAX_CLUSTERS {
-        return Err(ProxyError::Config(format!(
-            "too many clusters ({}, max {MAX_CLUSTERS})",
-            clusters.len()
-        )));
-    }
+    crate::config::Cluster::validate_count(clusters.len())?;
     for cluster in clusters {
         if cluster.name.is_empty() {
             return Err(ProxyError::Config("cluster name must not be empty".into()));

@@ -129,13 +129,18 @@ pub(super) fn route_matches_request<S: RouteHeaderSource>(
 /// Match specificity: `(is_exact, path_len, constraint_count)`.
 pub(super) type Specificity = (bool, usize, usize);
 
+/// Effective byte length used to order routes and bound lookup.
+pub(super) fn route_path_len(route: &Route) -> usize {
+    match &route.path_match {
+        PathMatch::Exact { path } => path.len(),
+        PathMatch::Prefix { path_prefix } => crate::path_match::path_prefix_specificity(path_prefix),
+    }
+}
+
 /// Computes the specificity of a route for comparison.
 fn route_specificity(route: &Route) -> Specificity {
     let is_exact = route.path_match.is_exact();
-    let path_len = match &route.path_match {
-        PathMatch::Exact { path } => path.len(),
-        PathMatch::Prefix { path_prefix } => crate::path_match::path_prefix_specificity(path_prefix),
-    };
+    let path_len = route_path_len(route);
     let constraints = usize::from(route.host.is_some()) + route.headers.as_ref().map_or(0, HashMap::len);
     (is_exact, path_len, constraints)
 }
@@ -151,15 +156,6 @@ pub(super) fn update_best_match<'a>(
     let spec = route_specificity(route);
     let dominated = best.is_some_and(|(bs, _)| spec <= bs);
     if dominated { best } else { Some((spec, route)) }
-}
-
-/// Return `true` if shorter prefixes cannot improve on the current best.
-pub(super) fn should_stop_early(best: Option<(Specificity, &Route)>, route: &Route) -> bool {
-    let route_len = match &route.path_match {
-        PathMatch::Exact { path } => path.len(),
-        PathMatch::Prefix { path_prefix } => crate::path_match::path_prefix_specificity(path_prefix),
-    };
-    best.is_some_and(|((_, bp, _), _)| route_len < bp)
 }
 
 // -----------------------------------------------------------------------------

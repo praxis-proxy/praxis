@@ -50,6 +50,8 @@ pub(crate) mod subrequest;
 mod tcp;
 #[cfg(test)]
 mod test_filters;
+#[cfg(feature = "udp-proxy")]
+mod udp;
 mod upgrade;
 #[cfg(feature = "managed-websocket")]
 mod websocket;
@@ -163,6 +165,9 @@ pub struct FilterPipeline {
 
     /// Shared sub-request client for iterative sub-requests.
     subrequest_client: Option<praxis_core::subrequest::SubRequestClient>,
+
+    /// Background job submission handle, shared across reloads.
+    job_handle: Option<crate::jobs::JobHandle>,
 
     /// Whether any filter, including branch filters, may select a streaming
     /// sub-request response.
@@ -671,11 +676,13 @@ impl FilterPipeline {
     /// HTTP security filter placed on a TCP listener would never run. This
     /// surfaces that mismatch at build time.
     pub fn filters_unsupported_by(&self, listener_protocol: praxis_core::config::ProtocolKind) -> Vec<&'static str> {
-        self.filters
-            .iter()
-            .filter(|pf| !listener_protocol.supports(pf.filter.protocol_level()))
-            .map(|pf| pf.filter.name())
-            .collect()
+        let mut names = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |pf| {
+            if !listener_protocol.supports(pf.filter.protocol_level()) {
+                names.push(pf.filter.name());
+            }
+        });
+        names
     }
 
     /// Names of filters in this pipeline that operate below the HTTP layer.
@@ -937,6 +944,19 @@ impl FilterPipeline {
     pub fn set_subrequest_client(&mut self, client: praxis_core::subrequest::SubRequestClient) {
         self.visit_nested_pipelines(&mut |pipeline| pipeline.set_subrequest_client(client.clone()));
         self.subrequest_client = Some(client);
+    }
+
+    /// The shared job submission handle, if set.
+    pub fn job_handle(&self) -> Option<&crate::jobs::JobHandle> {
+        self.job_handle.as_ref()
+    }
+
+    /// Set the shared [`JobHandle`] for this pipeline.
+    ///
+    /// [`JobHandle`]: crate::jobs::JobHandle
+    pub fn set_job_handle(&mut self, handle: crate::jobs::JobHandle) {
+        self.visit_nested_pipelines(&mut |pipeline| pipeline.set_job_handle(handle.clone()));
+        self.job_handle = Some(handle);
     }
 
     /// Register an external pipeline extension.

@@ -19,6 +19,7 @@ mod all_examples_validate;
 mod api_key_filter;
 mod authority_from_endpoint;
 mod authority_override;
+mod background_jobs;
 #[cfg(feature = "bandwidth")]
 mod bandwidth_limiting;
 mod basic_reverse_proxy;
@@ -32,6 +33,8 @@ mod cloud_events;
 mod cluster_base_path;
 mod cluster_max_connections;
 mod cluster_references;
+#[cfg(feature = "composition-config")]
+mod composition_config;
 mod conditional_filters;
 mod credential_injection;
 mod credential_injection_env_vars;
@@ -126,6 +129,8 @@ mod policy_llm;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_input;
 #[cfg(feature = "policy-builtins")]
+mod policy_llm_rate_limit;
+#[cfg(feature = "policy-builtins")]
 mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
 mod policy_mcp_response;
@@ -154,6 +159,8 @@ mod round_robin;
 mod route_on_promoted_header;
 mod route_templates;
 mod routing_health;
+#[cfg(all(feature = "runtime-services", unix))]
+mod runtime_services;
 mod security_examples;
 mod selected_upstream_conditions;
 mod session_affinity;
@@ -174,6 +181,14 @@ mod trace_context;
 mod tracing_otlp;
 mod traffic_management_examples;
 mod trusted_private_endpoints;
+#[cfg(feature = "udp-proxy")]
+mod udp_dns;
+#[cfg(feature = "udp-proxy")]
+mod udp_per_packet;
+#[cfg(feature = "udp-proxy")]
+mod udp_proxy;
+#[cfg(feature = "udp-proxy")]
+mod udp_session_affinity;
 mod upstream_requests_total;
 mod url_rewriting;
 mod virtual_hosts;

@@ -8,6 +8,7 @@ readme.workspace = true
 publish = false
 
 [features]
+udp-proxy = ["praxis-test-utils/udp-proxy"]
 # Matches the binary's default; see tests/integration/Cargo.toml.
 default = ["pingora", "policy-builtins"]
 pingora = ["praxis-test-utils/pingora", "praxis/pingora"]

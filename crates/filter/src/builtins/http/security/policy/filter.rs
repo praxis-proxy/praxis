@@ -33,7 +33,7 @@ use ppe::{
         hooks::{Extensions, HookTypeDef},
         http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
         identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
-        ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
+        ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
     },
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
@@ -47,8 +47,7 @@ use super::{
     config::{BodyAccessMode, PolicyFilterConfig},
     construction::{
         FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
-        refuse_forwarded_query_credentials, refuse_llm_input_limiters, require_dpop_external_base_url,
-        require_file_secret_base_dir,
+        refuse_forwarded_query_credentials, require_dpop_external_base_url, require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
     dispatch::{block_on_bounded, ensure_dispatch_runtime, response_dispatch_timeout},
@@ -483,23 +482,32 @@ pub(super) enum ResponseCustomState {
 /// address. RFC 7239 `Forwarded` is not supported. Only
 /// policy input changes: `ip_acl` and `forwarded_headers` still see the peer.
 ///
-/// A policy with `rate_limits:` runs `ratelimit.pre_identity` once per
-/// request before the first identity resolution, on the HTTP coordinates
-/// (`http`, `*`) and the request as first received, and
-/// `ratelimit.post_identity` once after the last, on the final route and the
-/// resolved identity, before authorization and forwarding. Two `policy`
-/// filters in one chain each run both stages. A denial ends the request with
+/// A limiter declared at `ratelimit.pre_identity` runs once per request
+/// before the first identity resolution, on the HTTP coordinates (`http`,
+/// `*`) and the request as first received; one declared at
+/// `ratelimit.post_identity` runs once after the last, on the final route
+/// and the resolved identity, before authorization and forwarding. A
+/// rate-limit plugin declares exactly one stage, and two `policy` filters in
+/// one chain each run every stage their limiters declare. A denial ends the request with
 /// its declared status (429, 400, 401 or 503), fixed text per code, and only
-/// the `limit`, `remaining`, `retry_after_seconds` and `window_seconds`
-/// details; a positive `retry_after_seconds` sets `Retry-After`. The
-/// plugin's reason is never sent. On a classified JSON-RPC call the body is a
-/// JSON-RPC error carrying the request `id`, under the same status. Counters
-/// belong to each limiter instance: they are not shared between replicas and
-/// reset when the configuration reloads. Each IPv6 /64 is one address key,
-/// so pair a per-address limit with a coarser one. The filter does not
-/// dispatch `ratelimit.llm_input`, so a plugin declaring that hook is refused
-/// at load; limit inference with `ratelimit.post_identity` on the `llm:`
-/// route, binding `llm.model_id`.
+/// the `retry_after_seconds` detail; a positive `retry_after_seconds` sets
+/// `Retry-After`. A 429 also carries the engine's `X-RateLimit-Limit`,
+/// `X-RateLimit-Remaining` and `X-RateLimit-Reset` (draft-03, Reset in
+/// seconds) when it supplies them; the counter's limit, remaining budget and
+/// window never appear in the body. The plugin's reason is never sent. On a classified
+/// JSON-RPC call the body is a JSON-RPC error carrying the request `id`,
+/// under the same status. Counters belong to each limiter instance: they are
+/// not shared between replicas and reset when the configuration reloads.
+/// Each IPv6 /64 is one address key, so pair a per-address limit with a
+/// coarser one.
+///
+/// `ratelimit.llm_input` runs once per inference request, after
+/// `cmf.llm_input` allows it and before the upstream call, on the same LLM
+/// extensions, so a request the content policy denies is never counted by
+/// this stage; `ratelimit.post_identity` runs earlier and can still count
+/// it. It does not run for requests that never reach `cmf.llm_input`, such
+/// as an unmatched model or a classified JSON-RPC call. Its denials use the
+/// same surface as the other stages.
 ///
 /// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
 /// endpoint whose scheme, host and port are fixed at load, through the policy
@@ -648,10 +656,13 @@ pub(super) enum ResponseCustomState {
 /// `global.defaults.llm`. A policy with neither HTTP rules nor request
 /// assertions admits it on identity. A body with no usable `model` under
 /// `llm.require_model: false` runs the same HTTP admission after parsing and
-/// classification checks. MCP-only policies with `require_protocol_metadata:
-/// false` still admit unclassified requests on identity alone and warn when
-/// HTTP rules or request assertions exist. Classified non-entity MCP methods
-/// keep identity-only admission, unless a route opts in to a routed
+/// classification checks. On a policy with MCP entity routes, no inference routes and
+/// `require_protocol_metadata: true`, a request of any method whose body is
+/// zero bytes, such as a `GET` or `DELETE`, runs the same HTTP admission
+/// instead of being rejected for missing classification. MCP-only policies
+/// with `require_protocol_metadata: false` still admit unclassified requests
+/// on identity alone and warn when HTTP rules or request assertions exist. Classified non-entity MCP methods
+/// also retain their identity-only admission, unless a route opts in to a routed
 /// credential, when they use the `http:` routes as described above.
 ///
 /// On a policy with `llm:` routes, any request body without `mcp.method`
@@ -828,6 +839,8 @@ pub struct PolicyFilter {
     limit_pre: bool,
     /// Whether a limiter runs at `ratelimit.post_identity`.
     limit_post: bool,
+    /// Whether a limiter runs at `ratelimit.llm_input`.
+    limit_llm_input: bool,
     /// Request-head admission mode.
     head: HeadAdmission,
     /// Whether identity resolution requires the matched route.
@@ -1033,7 +1046,6 @@ impl PolicyFilter {
         if let Ok(document) = &parsed {
             require_dpop_external_base_url(document)?;
             refuse_forwarded_query_credentials(document)?;
-            refuse_llm_input_limiters(document)?;
             let host_file = host.secret_providers.iter().any(|(kind, _)| kind == FILE_SECRET_KIND);
             require_file_secret_base_dir(document, host_file)?;
             if validation_only {
@@ -1090,9 +1102,12 @@ impl PolicyFilter {
         let opted_in = credential.as_ref().is_some_and(CredentialContract::opted_in);
         let mcp_routes = mcp_pre || mcp_post || (opted_in && policy_config.routes.iter().any(selects_mcp_entity));
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
+        let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
+        // A limiter-only policy must still take the inference path or it never runs.
         // A post-only route still needs request state for response dispatch.
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
             || llm_post
+            || limit_llm_input
             || (opted_in && policy_config.routes.iter().any(|route| route.llm.is_some()));
         let entity_routes = mcp_routes || llm_routes;
 
@@ -1194,6 +1209,7 @@ impl PolicyFilter {
             llm_post,
             limit_pre,
             limit_post,
+            limit_llm_input,
             head,
             route_judges_identity: blocker.is_some(),
             http_request_policy,
@@ -1388,10 +1404,10 @@ impl PolicyFilter {
         (self.http_request_policy, self.entity_routes)
     }
 
-    /// Return `(limit_pre, limit_post)` for tests.
+    /// Return `(limit_pre, limit_post, limit_llm_input)` for tests.
     #[cfg(all(test, feature = "policy-builtins"))]
-    pub(super) fn limit_stages(&self) -> (bool, bool) {
-        (self.limit_pre, self.limit_post)
+    pub(super) fn limit_stages(&self) -> (bool, bool, bool) {
+        (self.limit_pre, self.limit_post, self.limit_llm_input)
     }
 
     /// Return `(llm_routes, llm_post)` for tests.
@@ -1762,6 +1778,32 @@ impl PolicyFilter {
             return Ok(None);
         }
         tracing::debug!(target: "policy.filter", "rate limit deny (post-identity)");
+        Ok(Some(LimitDenied(result.violation)))
+    }
+
+    /// Run `ratelimit.llm_input` once per LLM request, after `cmf.llm_input`
+    /// returns allow and before the upstream call, on the full LLM extensions.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an earlier dispatch lost the context table.
+    async fn llm_input_limit(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        payload: MessagePayload,
+        extensions: &Extensions,
+    ) -> Result<Option<LimitDenied>, FilterError> {
+        if state(ctx).is_some_and(|s| s.limits.llm_input) {
+            return Ok(None);
+        }
+        state_mut(ctx).limits.llm_input = true;
+        let result = self
+            .invoke::<CmfHook>(ctx, HOOK_RATELIMIT_LLM_INPUT, payload, extensions.clone())
+            .await?;
+        if result.continue_processing {
+            return Ok(None);
+        }
+        tracing::debug!(target: "policy.filter", "rate limit deny (llm-input)");
         Ok(Some(LimitDenied(result.violation)))
     }
 
@@ -2274,11 +2316,19 @@ impl PolicyFilter {
         Self::store_identity(ctx, identity);
         state_mut(ctx).inference_model = Some(model.clone());
 
+        // Moved into CmfHook below; keep them only when a limiter will reuse them.
+        let llm_input = self.limit_llm_input.then(|| (payload.clone(), extensions.clone()));
         let mut cmf_result = self.invoke::<CmfHook>(ctx, hook_name, payload, extensions).await?;
 
         if !cmf_result.continue_processing {
             tracing::debug!(target: "policy.filter", model = %model, "inference deny");
             return Ok(FilterAction::Reject(llm_deny_rejection(cmf_result.violation.as_ref())));
+        }
+
+        if let Some((payload, extensions)) = llm_input
+            && let Some(denied) = self.llm_input_limit(ctx, payload, &extensions).await?
+        {
+            return Ok(FilterAction::Reject(denied.http()));
         }
 
         let attached = match attach_delegated_tokens(ctx, cmf_result.modified_extensions.as_ref()) {
@@ -2800,7 +2850,8 @@ impl PolicyFilter {
         None
     }
 
-    /// Admit a request no entity route judges: the gate's identity, then HTTP
+    /// Admit a request no entity route judges, such as a bodyless request or an
+    /// inference body without a model: the gate's identity, then HTTP
     /// authorization, delegation and assertions when the policy installs any;
     /// identity alone otherwise. A later credential refusal is rendered as `reply`.
     ///
@@ -3599,6 +3650,11 @@ impl HttpFilter for PolicyFilter {
             return Ok(action);
         }
 
+        // A streamed body arrives in chunks, so remember whether any carried bytes.
+        if body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+            state_mut(ctx).request_body_seen = true;
+        }
+
         // Entity CMF dispatch waits for the full body so the protocol
         // classifier has finished writing route metadata.
         if !end_of_stream {
@@ -3669,6 +3725,11 @@ impl HttpFilter for PolicyFilter {
 
             // Report missing classification before a missing inference model.
             if self.mcp_routes && (!self.llm_routes || carries_envelope) && self.cfg.require_protocol_metadata {
+                // No body bytes means nothing a classifier could have read.
+                if !state(ctx).is_some_and(|request| request.request_body_seen) {
+                    tracing::trace!(target: "policy.filter", "request carries no body; no entity dispatch");
+                    return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::Http)).await;
+                }
                 tracing::error!(
                     target: "policy.filter",
                     "policy declares entity routes (tool/prompt/resource) which require a protocol \

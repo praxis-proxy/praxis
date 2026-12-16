@@ -2649,8 +2649,8 @@ fn config_init_timeout_honors_override() {
 // -----------------------------------------------------------------------------
 
 /// For an entity-aware policy (declares tool/prompt/resource routes) with
-/// `require_protocol_metadata: true` (default), a request that reaches the
-/// body phase without `mcp.method` is rejected with
+/// `require_protocol_metadata: true` (default), a request with a body that
+/// reaches the body phase without `mcp.method` is rejected with
 /// HTTP 500 + `X-Policy-Violation: config.missing_protocol_metadata`. This
 /// catches a misconfigured chain (protocol classifier filter missing or ordered
 /// after policy) loudly at the first body-phase request.
@@ -2668,7 +2668,7 @@ async fn missing_protocol_metadata_rejects_when_required() {
     let mut ctx = make_filter_context(&req);
 
     let action = filter
-        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::new()), true)
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(b"{}")), true)
         .await
         .expect("filter ran");
     match action {
@@ -2686,6 +2686,38 @@ async fn missing_protocol_metadata_rejects_when_required() {
             );
         },
         other => panic!("expected Reject(500); got {other:?}"),
+    }
+}
+
+/// A bodyless request is exempt from the classification gate, not from
+/// identity: an unauthenticated `GET` or `DELETE` on an entity-aware policy
+/// is still denied.
+#[tokio::test(flavor = "multi_thread")]
+async fn bodyless_request_without_credentials_is_denied_on_entity_policy() {
+    let (_dir, path) = write_tool_route_config();
+    let filter = build_filter(path);
+    for method in [Method::GET, Method::DELETE] {
+        for header_first in [false, true] {
+            let req = make_request(method.clone(), "/mcp");
+            let mut ctx = make_filter_context(&req);
+            let gate = if header_first {
+                filter.on_request(&mut ctx).await.expect("identity gate ran")
+            } else {
+                FilterAction::Continue
+            };
+            let action = match gate {
+                FilterAction::Continue => filter
+                    .on_request_body(&mut ctx, &mut None, true)
+                    .await
+                    .expect("body policy ran"),
+                rejected => rejected,
+            };
+            assert!(
+                matches!(&action, FilterAction::Reject(rejection) if rejection.status == 401),
+                "{method} header_first={header_first}: expected 401, got {action:?}",
+            );
+            assert!(ctx.extensions.get::<AuthenticatedIdentity>().is_none(), "{method}");
+        }
     }
 }
 

@@ -46,6 +46,7 @@ cargo_metadata = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.8", features = ["derive"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
+datagram-socket = "0.8.1"
 dhat = "0.3.3"
 governor = "0.10.4"
 dashmap = "6.2.1"

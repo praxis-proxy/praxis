@@ -64,6 +64,7 @@ mod factory;
 mod filter;
 mod filtered_subrequest;
 mod grpc_response;
+pub mod jobs;
 pub mod json_ops;
 pub mod json_size;
 pub(crate) mod load_balancing;
@@ -82,6 +83,8 @@ mod route_decision;
 pub mod sse;
 mod tcp_filter;
 mod trace_context;
+#[cfg(feature = "udp-proxy")]
+mod udp_filter;
 
 /// Test-only helpers.
 #[cfg(test)]
@@ -188,6 +191,8 @@ pub use extensions::{
     AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId, RequestExtensions,
     ResponseTrailersPending, UpstreamForwardedEndpoint,
 };
+#[cfg(feature = "udp-proxy")]
+pub use factory::UdpFilterFactory;
 pub use factory::{
     EmptyFilterConfig, FilterFactory, HttpFilterFactory, TcpFilterFactory, http_builtin, parse_filter_config,
     tcp_builtin,
@@ -224,6 +229,8 @@ pub use route_decision::{
 pub use tcp_filter::TcpConnectState;
 pub use tcp_filter::{TcpFilter, TcpFilterContext, TcpLbSelection};
 pub use trace_context::TraceContext;
+#[cfg(feature = "udp-proxy")]
+pub use udp_filter::{UdpCloseEvent, UdpFilter, UdpFilterContext};
 
 // -----------------------------------------------------------------------------
 // Custom Filter Registration
@@ -298,6 +305,7 @@ pub(crate) mod test_utils {
             metrics_route: None,
             peer_identity: None,
             subrequest_client: None,
+            job_handle: None,
             subrequest_response_mode: crate::SubRequestResponseMode::Buffered,
             request: req,
             request_body_bytes: 0,

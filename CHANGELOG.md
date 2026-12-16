@@ -48,6 +48,72 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   after the first carry no caller headers, so authenticate the caller ahead of
   the router.
 
+- Embedded servers can validate and dump effective configuration through
+  `ServerComposition`. The opt-in `composition-config` feature lets a
+  distribution bundle fallback YAML. An explicit config file or local
+  `praxis.yaml` takes precedence. A broken local symlink now reports a
+  configuration error instead of loading the fallback (#1086).
+- Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
+  `cmf.llm_input` allows an inference request and before the upstream call,
+  keyed on the resolved model and identity. Denial is HTTP 429 with
+  `Retry-After`; a request the content policy denies is not counted by this
+  stage (`ratelimit.post_identity` may still count it earlier).
+- Background job runtime: filters can submit fire-and-forget async work
+  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
+  bounded channel and fixed worker pool with per-job timeouts, runs on a
+  dedicated thread, and discards queued jobs at shutdown. Running async jobs
+  get until the cleanup deadline. Submission is opt-in per listener via
+  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
+  and job outcome reporting are tracked in #1816 and #1815 (#807).
+- A `policy` filter rate-limit 429 forwards the engine's draft-03
+  `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
+  headers, with Reset in seconds and only when the engine supplies it
+  (#1758). Header names outside these three and invalid values are dropped.
+  The headers appear once Praxis uses a `praxis-policy` release with
+  praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
+
+- Experimental `udp-proxy` builds support unicast UDP listeners, bounded
+  per-session or per-packet load balancing, and UDP access logs. Existing Rust
+  `Listener` literals still compile when core UDP is off. If any dependency
+  enables `praxis-core/udp-proxy`, Cargo includes the `Listener.udp` field
+  throughout that dependency graph. Migrate exhaustive literals to
+  `Listener::new(name, address)` with struct update syntax for overrides, such
+  as `Listener { protocol, ..Listener::new(name, address) }`. Enabling UDP on
+  the protocol crate also adds UDP fields to `StatsMetricsSnapshot`. Use
+  `..Default::default()` in snapshot literals shared across feature sets.
+
+### Changed
+
+- The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
+- A response body hook that is waiting (`on_response_body`, including the
+  end-of-stream call before trailers or for a response that ended at its
+  head, and the body filters of a terminal response) is cancelled as soon
+  as the client resets the HTTP/2 stream or closes the connection. Before,
+  it ran until it returned. Its pending download allowance is refunded and
+  the request is recorded as ended by the client, and the upstream is not
+  retried. On HTTP/1.x, Pingora notices a close only once the request body
+  has been read in full, and the hyper backend only when a write fails. A
+  client that only closes its write side still gets a terminal response.
+  (#1780)
+
+- On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
+  TLS handshake) is bounded by the connect budget:
+  `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer, scaled down under overload. Before, an upstream with
+  neither timeout set waited for the operating system's TCP connect timeout
+  (often over a minute), and one with only `connection_timeout_ms` set had
+  no limit on the TLS handshake. The hyper backend already applied this
+  budget. (#1599)
+
+- **Breaking:** a `policy` filter rate-limit denial no longer includes
+  `limit`, `remaining` or `window_seconds` in the HTTP body or in the JSON-RPC
+  `error.data` (#1758). `code`, `message`, `retry_after_seconds` and
+  `Retry-After` are unchanged. With `praxis-policy` 0.8.0 nothing replaces
+  them: the `X-RateLimit-*` headers under Added appear only once Praxis
+  uses a `praxis-policy` release with praxis-proxy/policy#424, and clients
+  can move to them then.
+
 ### Fixed
 
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
@@ -55,6 +121,49 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DELETE` that ends a session, and a client's response to a server request.
   They pass identity and the policy's HTTP rules. A message with a body and no
   method is still refused, so a tool call cannot skip its route.
+
+- A `policy` with entity routes (tool, prompt, resource) and no inference
+  routes no longer rejects a request with a zero-byte body, of any method, as
+  `config.missing_protocol_metadata` (#1752). Such a request skips entity
+  routing and runs HTTP admission: identity, then the `global` HTTP rules,
+  delegation and request assertions when the policy declares any. A request
+  with a body and no classification is still rejected, so a `GET` or
+  `DELETE` to the same endpoint no longer needs
+  `require_protocol_metadata: false`.
+
+- Staged cluster callouts reject cloud metadata addresses in configured endpoints
+  and DNS results, even when private upstreams are allowed.
+
+- HTTP upstreams fall back across the addresses their name resolves to. When
+  a TCP connect is refused, has no route, or times out, the next checked
+  address is dialed within the attempt's connect budget
+  (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer), for up to four addresses, without resolving the name
+  again. Before, only the first IPv4 address was dialed, so a name whose
+  IPv4 address refused (a backend listening on `::1` only, say) failed even
+  when another address answered, and retries dialed the same address. This
+  applies to configured endpoints and to forward-proxy destinations. A
+  fallback is not a retry: it works with `max_retries: 0`, takes no retry
+  budget, and is allowed for non-idempotent methods, since nothing reached
+  the upstream. No fallback starts after the retry policy's
+  `request_timeout_ms` or the gRPC deadline, and a fallback dial ends by
+  them. A fallback never dials an answer the private-address check
+  would refuse. A TLS handshake that fails or stalls does not fall back. Host
+  and SNI are unchanged. Not yet on the hyper backend. (#1599)
+
+- Response-body hooks in streaming filtered sub-requests now stop at the step
+  deadline, for mid-stream chunks and the end-of-stream pass. A hook that
+  blocks its thread past the deadline and then returns counts as timed out
+  too. A mid-stream timeout ends the step like an upstream read deadline, so
+  the recovery pass still runs, and the upstream stream is recorded as
+  `deadline_exceeded` rather than `cancel`. An end-of-stream timeout ends the
+  stream with `DeadlineExceeded`. Completion after an earlier upstream or
+  filter failure, or for a suppressed body, keeps the step's remaining budget
+  even once it is spent; only recovery from the deadline itself is unbounded,
+  and a recovery that runs out of budget also ends the stream with
+  `DeadlineExceeded`. Output and download charges held by a timed-out pass are
+  discarded, and so are those of a pass whose pull is dropped mid-hook; the
+  next pull then cancels the body instead of resuming.
 
 ## [0.9.0-beta] - 2026-12-14
 
@@ -112,6 +221,13 @@ pipeline that routes and adds one header took about 360 ns, up from about
 
 - Experimental managed WebSocket applications can stream filtered HTTP
   callouts through the claiming filter's configured outbound chain.
+
+- `HttpFilterContext::request_header_change` reports what earlier filters
+  did to a request header (`Value`, `Removed`, or `Absent` for unchanged),
+  including changes made on earlier body pre-read passes, which
+  `pending_header_value` does not see. A filter that copies request headers
+  onto its own outbound calls reads it to forward what the upstream will
+  receive (praxis-proxy/ai#2385).
 
 - Buffered sub-responses expose terminal HTTP/2 trailers as
   `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
@@ -214,6 +330,11 @@ pipeline that routes and adds one header took about 360 ns, up from about
   configuration dump share the same pipeline candidate builder. Validation and
   dump compile built-in policy configuration without initializing plugins and
   check access-log configuration without opening sinks.
+- Embedders can register required process-lifetime services with
+  `ServerComposition::add_runtime_service` behind the experimental
+  `runtime-services` Cargo feature. HTTP and TCP listeners wait for these services
+  on Pingora and Hyper. The metrics listener reports initialization and returns
+  `503` if a required service later exits.
 
 - Config loading warns when a deprecated filter or field is configured, naming
   its location, affected listener, and replacement when one is available.
