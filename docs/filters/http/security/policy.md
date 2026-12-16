@@ -121,7 +121,9 @@ When a method has a response hook, a nonempty response that is malformed or cont
 
 Policies with MCP entity routes cannot declare `authorization:` on an `http:` route. Use `global` for shared authorization; route-scoped `authentication:` remains supported.
 
-Response-body hooks are awaited on the worker, for at most twice the engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60 seconds by default); other requests on the worker keep running meanwhile. A hook that does not finish in time is cancelled and the response fails under the filter's `failure_mode`: `closed` truncates the response, `open` passes the body through unfiltered.
+Response-body hooks are awaited on the worker, for at most twice the engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60 seconds by default); other requests on the worker keep running while a hook waits on I/O. A hook that does not finish in time is cancelled and the response fails under the filter's `failure_mode`: `closed` truncates the response, `open` passes the body through unfiltered. A hook over `PolicyResponseContext` alone is the exception: the response content has already been released, so the response continues under either mode and the host reads an `llm.response_context_unavailable` violation from `PolicyResponseOutput`.
+
+The bound is checked only when the hook yields. A policy evaluator that computes without yielding holds its worker thread, so with `runtime.work_stealing: false` or one runtime thread other requests wait for it, and if it returns past the bound its verdict still applies.
 
 Outbound policy calls share the proxy's sub-request limits and circuit breaker, use HTTP/1.1, and keep a separate 1 MiB response ceiling. TLS uses the platform trust store; cluster private CAs and client certificates do not apply. A private destination requires `trusted_private_endpoints` for a specific host, or `allow_private_idp` to relax every callout.
 
