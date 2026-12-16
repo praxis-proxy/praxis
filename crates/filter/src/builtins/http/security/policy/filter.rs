@@ -26,6 +26,7 @@ use ppe::{
             },
         },
         config::{PolicyConfig, RouteEntry},
+        delegation::HOOK_TOKEN_DELEGATE,
         engine::PolicyEngine,
         error::{PluginError, PluginViolation},
         executor::PipelineResult,
@@ -1075,7 +1076,7 @@ impl PolicyFilter {
         // the whole config through this frame.
         let policy_config = share_config(parsed, &cfg.config_path)?;
         let credential = CredentialContract::from_config(&policy_config)?;
-        let delegates = super::construction::delegates(&policy_config);
+        let delegates = mgr.has_hooks_for(HOOK_TOKEN_DELEGATE);
 
         // Derive the evaluation shape from the loaded policy so the filter
         // needs no operator-set mode. `has_hooks_for` reports whether a hook

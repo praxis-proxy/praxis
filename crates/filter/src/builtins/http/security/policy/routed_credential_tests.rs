@@ -10,6 +10,7 @@ use http::{HeaderName, HeaderValue, Method};
 use ppe::{
     praxis_policy_core::{
         credential_plan::{CredentialBindHook, CredentialBindRequest, HOOK_CREDENTIAL_BIND},
+        delegation::{DelegationPayload, HOOK_TOKEN_DELEGATE, TokenDelegateHook},
         error::PluginViolation,
     },
     prelude::{
@@ -795,6 +796,16 @@ async fn a_bind_step_loads_beside_metadata_only_response_rules() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegator_registered_in_rust_may_write_any_header() {
+    register_policy_plugin_factory("test/host-delegate", Arc::new(|| Box::new(DelegatorFactory)));
+    let policy = policy(&format!(
+        "plugins:\n  - {{ name: exchanger, kind: test/host-delegate }}\n{LLM_ROUTE}    authorization: {{ pre_invocation: [\"run(exchanger)\"] }}\n"
+    ));
+
+    assert!(policy.filter.may_write_request_header("x-delegated-token"));
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -1203,5 +1214,43 @@ impl HookHandler<CredentialBindHook> for Quota {
         }
         let details = [("http.status".to_owned(), serde_json::json!(429))].into();
         PluginResult::deny(PluginViolation::new("quota.exceeded", "openai_secret is used up").with_details(details))
+    }
+}
+
+/// Builds a [`Delegator`] that registers its hook in Rust, with no `hooks:`.
+struct DelegatorFactory;
+
+impl PluginFactory for DelegatorFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(Delegator { cfg: config.clone() });
+        let handler: Arc<dyn AnyHookHandler> =
+            Arc::new(TypedHandlerAdapter::<TokenDelegateHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![(HOOK_TOKEN_DELEGATE, handler)],
+        })
+    }
+}
+
+/// A delegator that mints nothing.
+struct Delegator {
+    /// Plugin config.
+    cfg: PluginConfig,
+}
+
+impl Plugin for Delegator {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<TokenDelegateHook> for Delegator {
+    async fn handle(
+        &self,
+        _payload: &DelegationPayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<DelegationPayload> {
+        PluginResult::allow()
     }
 }
