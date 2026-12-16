@@ -62,9 +62,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   runtime. Other connections and HTTP/2 streams on that worker, including
   with `runtime.work_stealing: false`, no longer wait while a hook awaits
   I/O. The bound is unchanged (twice `engine_settings.plugin_timeout`, at
-  least 1 s), but it is now checked only when the hook yields, so a policy
-  evaluator that computes synchronously past it finishes and its verdict
-  applies (#1781).
+  least 1 s). A policy evaluator that computes synchronously past it on the
+  waiting worker's thread holds the check until it returns, and its verdict
+  applies. On another thread the bound still fires, and the response fails
+  under the filter's `failure_mode` (#1781).
 
 - A response body hook that is waiting (`on_response_body`, including the
   end-of-stream call before trailers or for a response that ended at its
