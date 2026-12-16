@@ -55,6 +55,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
 - A response body hook that is waiting (`on_response_body`, including the
   end-of-stream call before trailers or for a response that ended at its
   head, and the body filters of a terminal response) is cancelled as soon
