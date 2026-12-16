@@ -487,4 +487,4 @@ missing_crate_level_docs = "deny"
 private_doc_tests = "allow"
 
 [patch.crates-io]
-praxis-policy = { git = "https://github.com/araujof/praxis-policy", branch = "feat/credential_injection" }
+praxis-policy = { git = "https://github.com/praxis-proxy/policy", branch = "main" }
