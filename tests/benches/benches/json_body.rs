@@ -14,8 +14,8 @@
 //!
 //! Request cases apply several tokenizer operations to chat completion bodies.
 //! Response cases time the filter's end-of-stream hook on a buffered 64 KiB
-//! body dominated by one long string. Both inputs yield the same padded
-//! response with `/tag` absent.
+//! body with one long string or 900 records. Both inputs for each shape yield
+//! the same padded response with `/tag` absent.
 
 #![allow(
     clippy::as_conversions,
@@ -98,29 +98,30 @@ fn bench_response_remove(criterion: &mut Criterion) {
     let filter = filter.as_ref();
     let mut group = criterion.benchmark_group("json_body_response_remove");
 
-    let shape = "string_64KiB";
-    let (tagged, redacted) = response_bodies();
-    for (case, input) in [("present", &tagged), ("absent", &redacted)] {
-        let setup = || (make_ctx(&request), Some(input.clone()));
-        let remove = |(mut ctx, mut body)| async move {
-            let action = filter
-                .on_response_body(&mut ctx, &mut body, true)
-                .await
-                .expect("valid JSON");
-            // Criterion drops the context and output after stopping the timer.
-            (action, body, ctx)
-        };
+    for (shape, count) in [("string_64KiB", 0), ("records_900_64KiB", 900)] {
+        let (tagged, redacted) = response_bodies(count);
+        for (case, input) in [("present", &tagged), ("absent", &redacted)] {
+            let setup = || (make_ctx(&request), Some(input.clone()));
+            let remove = |(mut ctx, mut body)| async move {
+                let action = filter
+                    .on_response_body(&mut ctx, &mut body, true)
+                    .await
+                    .expect("valid JSON");
+                // Criterion drops the context and output after stopping the timer.
+                (action, body, ctx)
+            };
 
-        let (action, body, _ctx) = runtime.block_on(remove(setup()));
-        assert!(matches!(action, FilterAction::BodyDone), "{shape}/{case} skipped");
-        assert!(body.as_ref() == Some(&redacted), "{shape}/{case} wrong bytes");
+            let (action, body, _ctx) = runtime.block_on(remove(setup()));
+            assert!(matches!(action, FilterAction::BodyDone), "{shape}/{case} skipped");
+            assert!(body.as_ref() == Some(&redacted), "{shape}/{case} wrong bytes");
 
-        group.throughput(Throughput::Bytes(u64::try_from(input.len()).expect("size fits u64")));
-        group.bench_function(BenchmarkId::new(shape, case), |bencher| {
-            bencher
-                .to_async(&runtime)
-                .iter_batched(setup, remove, BatchSize::PerIteration);
-        });
+            group.throughput(Throughput::Bytes(u64::try_from(input.len()).expect("size fits u64")));
+            group.bench_function(BenchmarkId::new(shape, case), |bencher| {
+                bencher
+                    .to_async(&runtime)
+                    .iter_batched(setup, remove, BatchSize::PerIteration);
+            });
+        }
     }
     group.finish();
 }
@@ -134,12 +135,19 @@ fn bench_response_remove(criterion: &mut Criterion) {
     clippy::expect_used,
     reason = "the fixture must contain a padding field and fit in 64 KiB"
 )]
-fn response_bodies() -> (Bytes, Bytes) {
-    let mut response = json!({"pad": "", "tag": "private-fixture"});
+fn response_bodies(record_count: usize) -> (Bytes, Bytes) {
+    let mut response = if record_count == 0 {
+        json!({"pad": "", "tag": "private-fixture"})
+    } else {
+        let records: Vec<_> = (0..record_count)
+            .map(|id| json!({"active": id.is_multiple_of(2), "id": id, "value": "a\"é".repeat(3)}))
+            .collect();
+        json!({"pad": "", "records": records, "tag": "private-fixture"})
+    };
 
     let pad = RESPONSE_BYTES
         .checked_sub(response.to_string().len())
-        .expect("fields fit");
+        .expect("records fit");
     *response.get_mut("pad").expect("pad field") = json!("k".repeat(pad));
     let tagged = Bytes::from(response.to_string());
     assert_eq!(tagged.len(), RESPONSE_BYTES, "tagged response must be 64 KiB");
