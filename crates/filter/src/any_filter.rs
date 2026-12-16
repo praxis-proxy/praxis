@@ -13,32 +13,34 @@ use crate::{filter::HttpFilter, tcp_filter::TcpFilter};
 
 /// A filter of any protocol level, for storage in a pipeline.
 ///
-/// Wraps either an [`HttpFilter`] or a [`TcpFilter`], preserving its
-/// protocol level for compatibility checks during pipeline construction.
-///
-/// [`HttpFilter`]: crate::HttpFilter
-/// [`TcpFilter`]: crate::TcpFilter
+/// Preserves the filter protocol for compatibility checks during pipeline construction.
 pub enum AnyFilter {
     /// An HTTP-level filter.
     Http(Box<dyn HttpFilter>),
 
     /// A TCP-level filter.
     Tcp(Box<dyn TcpFilter>),
+
+    /// A datagram filter.
+    #[cfg(feature = "udp-proxy")]
+    Udp(Box<dyn crate::UdpFilter>),
 }
 
 impl AnyFilter {
-    /// Bind a built-in HTTP filter to a candidate session-store generation.
-    pub(crate) fn bind_session_stores(&self, registry: &std::sync::Arc<crate::SessionStoreRegistry>) {
-        if let Self::Http(filter) = self {
-            filter.bind_session_stores(registry);
-        }
-    }
-
     /// The filter's name.
     pub fn name(&self) -> &'static str {
         match self {
             Self::Http(f) => f.name(),
             Self::Tcp(f) => f.name(),
+            #[cfg(feature = "udp-proxy")]
+            Self::Udp(f) => f.name(),
+        }
+    }
+
+    /// Bind a built-in HTTP filter to a candidate session-store generation.
+    pub(crate) fn bind_session_stores(&self, registry: &std::sync::Arc<crate::SessionStoreRegistry>) {
+        if let Self::Http(filter) = self {
+            filter.bind_session_stores(registry);
         }
     }
 
@@ -48,48 +50,24 @@ impl AnyFilter {
         match self {
             Self::Http(f) => f.bind_slow_start(registry),
             Self::Tcp(f) => f.bind_slow_start(registry),
+            #[cfg(feature = "udp-proxy")]
+            Self::Udp(_) => (),
         }
     }
 
-    /// Filesystem paths this filter reads configuration from, beyond the main
-    /// Praxis config. Empty for TCP filters, which have no such surface.
-    pub fn referenced_files(&self) -> Vec<std::path::PathBuf> {
-        match self {
-            Self::Http(f) => f.referenced_files(),
-            Self::Tcp(_) => Vec::new(),
-        }
+    /// Cluster names this filter can load balance from the frozen logical
+    /// binding. Transport filters never consume HTTP request bindings.
+    #[cfg(feature = "upstream-binding")]
+    pub fn bound_upstream_clusters(&self) -> Vec<String> {
+        self.http().map_or_else(Vec::new, HttpFilter::bound_upstream_clusters)
     }
 
-    /// The protocol level this filter operates at.
-    pub fn protocol_level(&self) -> ProtocolKind {
-        match self {
-            Self::Http(_) => ProtocolKind::Http,
-            Self::Tcp(_) => ProtocolKind::Tcp,
-        }
-    }
-
-    /// Whether the filter can assign an upstream cluster.
-    pub fn selects_cluster(&self) -> bool {
-        match self {
-            Self::Http(f) => f.selects_cluster(),
-            Self::Tcp(_) => false,
-        }
-    }
-
-    /// Whether this filter can assign an upstream endpoint address.
-    pub fn selects_upstream_endpoint(&self) -> bool {
-        match self {
-            Self::Http(f) => f.selects_upstream_endpoint(),
-            Self::Tcp(_) => false,
-        }
-    }
-
-    /// Cluster names this filter may assign.
-    pub fn selected_clusters(&self) -> Vec<String> {
-        match self {
-            Self::Http(f) => f.selected_clusters(),
-            Self::Tcp(_) => Vec::new(),
-        }
+    /// Whether the filter selects its target cluster from the frozen logical
+    /// binding rather than a preceding router (a `cluster_source:
+    /// bound_upstream` load balancer). Transport filters never do.
+    #[cfg(feature = "upstream-binding")]
+    pub fn consumes_bound_upstream(&self) -> bool {
+        self.http().is_some_and(HttpFilter::consumes_bound_upstream)
     }
 
     /// Forward a deferred access-record claim to the selected HTTP filter.
@@ -100,12 +78,20 @@ impl AnyFilter {
     /// eligible filters or bind their identity itself.
     ///
     /// Returns whether the access record was claimed, even if sampling or
-    /// emit conditions suppress it. TCP filters cannot claim an HTTP record.
+    /// emit conditions suppress it. Transport filters cannot claim an HTTP record.
     pub fn emit_deferred_record(&self, ctx: &crate::HttpFilterContext<'_>, status: u16) -> bool {
-        match self {
-            Self::Http(f) => f.emit_deferred_record(ctx, status),
-            Self::Tcp(_) => false,
-        }
+        self.http()
+            .is_some_and(|filter| filter.emit_deferred_record(ctx, status))
+    }
+
+    /// Cluster names this filter can load balance.
+    pub fn load_balancer_clusters(&self) -> Vec<String> {
+        self.http().map_or_else(Vec::new, HttpFilter::load_balancer_clusters)
+    }
+
+    /// Whether the HTTP filter needs the terminal completion hook.
+    pub fn observes_request_completion(&self) -> bool {
+        self.http().is_some_and(HttpFilter::observes_request_completion)
     }
 
     /// Forward terminal request completion to an HTTP filter.
@@ -115,40 +101,43 @@ impl AnyFilter {
         }
     }
 
-    /// Whether the HTTP filter needs the terminal completion hook.
-    pub fn observes_request_completion(&self) -> bool {
+    /// The protocol level this filter operates at.
+    pub fn protocol_level(&self) -> ProtocolKind {
         match self {
-            Self::Http(filter) => filter.observes_request_completion(),
-            Self::Tcp(_) => false,
+            Self::Http(_) => ProtocolKind::Http,
+            Self::Tcp(_) => ProtocolKind::Tcp,
+            #[cfg(feature = "udp-proxy")]
+            Self::Udp(_) => ProtocolKind::Udp,
         }
     }
 
-    /// Cluster names this filter can load balance.
-    pub fn load_balancer_clusters(&self) -> Vec<String> {
-        match self {
-            Self::Http(f) => f.load_balancer_clusters(),
-            Self::Tcp(_) => Vec::new(),
-        }
+    /// Filesystem paths this filter reads configuration from, beyond the main
+    /// Praxis config. Empty for transport filters.
+    pub fn referenced_files(&self) -> Vec<std::path::PathBuf> {
+        self.http().map_or_else(Vec::new, HttpFilter::referenced_files)
     }
 
-    /// Whether the filter selects its target cluster from the frozen logical
-    /// binding rather than a preceding router (a `cluster_source:
-    /// bound_upstream` load balancer). TCP filters never do.
-    #[cfg(feature = "upstream-binding")]
-    pub fn consumes_bound_upstream(&self) -> bool {
-        match self {
-            Self::Http(f) => f.consumes_bound_upstream(),
-            Self::Tcp(_) => false,
-        }
+    /// Cluster names this filter may assign.
+    pub fn selected_clusters(&self) -> Vec<String> {
+        self.http().map_or_else(Vec::new, HttpFilter::selected_clusters)
     }
 
-    /// Cluster names this filter can load balance from the frozen logical
-    /// binding. TCP filters never consume HTTP request bindings.
-    #[cfg(feature = "upstream-binding")]
-    pub fn bound_upstream_clusters(&self) -> Vec<String> {
-        match self {
-            Self::Http(f) => f.bound_upstream_clusters(),
-            Self::Tcp(_) => Vec::new(),
+    /// Whether the filter can assign an upstream cluster.
+    pub fn selects_cluster(&self) -> bool {
+        self.http().is_some_and(HttpFilter::selects_cluster)
+    }
+
+    /// Whether this filter can assign an upstream endpoint address.
+    pub fn selects_upstream_endpoint(&self) -> bool {
+        self.http().is_some_and(HttpFilter::selects_upstream_endpoint)
+    }
+
+    /// HTTP-only capabilities are absent on transport filters.
+    fn http(&self) -> Option<&dyn HttpFilter> {
+        if let Self::Http(filter) = self {
+            Some(filter.as_ref())
+        } else {
+            None
         }
     }
 }

@@ -16,7 +16,9 @@ use super::{
     cluster::validate_clusters,
     filter_chain::{validate_filter_chains, validate_selected_upstream_matchers},
     forward_proxy::validate_forward_proxy_listeners,
-    inline_clusters::{resolve_inline_cluster_references, validate_inline_clusters, validate_tcp_listener_clusters},
+    inline_clusters::{
+        resolve_inline_cluster_references, validate_inline_clusters, validate_listener_cluster_selectors,
+    },
     listener::{addresses_overlap, validate_listener_names, validate_listeners},
 };
 use crate::{
@@ -113,7 +115,7 @@ impl Config {
         );
 
         for listener in &self.listeners {
-            if listener.protocol != ProtocolKind::Tcp && listener.filter_chains.is_empty() {
+            if listener.protocol == ProtocolKind::Http && listener.filter_chains.is_empty() {
                 return Err(ProxyError::Config(format!(
                     "listener '{}': at least one filter chain required for HTTP listeners",
                     listener.name
@@ -127,7 +129,9 @@ impl Config {
         validate_clusters(&self.clusters, &self.insecure_options)?;
         resolve_inline_cluster_references(&mut self.filter_chains, &self.clusters)?;
         validate_inline_clusters(&self.filter_chains, &self.insecure_options)?;
-        validate_tcp_listener_clusters(&self.listeners, &self.filter_chains)?;
+        validate_listener_cluster_selectors(&self.listeners, &self.filter_chains)?;
+        #[cfg(feature = "udp-proxy")]
+        crate::config::udp::validate_pool_permissions(self)?;
         validate_selected_upstream_matchers(&self.filter_chains, &self.clusters)?;
         self.validate_runtime()?;
         validate_shutdown_drain_delay(self.shutdown_drain_delay_secs, self.shutdown_timeout_secs)?;
@@ -327,6 +331,7 @@ fn parse_listener_addresses(
 ) -> Result<Vec<(&crate::config::Listener, SocketAddr)>, ProxyError> {
     listeners
         .iter()
+        .filter(|listener| !listener.protocol.is_udp())
         .map(|listener| {
             listener
                 .address

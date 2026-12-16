@@ -8,6 +8,7 @@ readme.workspace = true
 publish = false
 
 [features]
+udp-proxy = ["praxis/udp-proxy"]
 # The network backend the proxies the harness starts run on. Each suite crate
 # depends on the harness without defaults and forwards exactly one of these:
 # `pingora` in its own default set, `hyper` as the opt-in that
