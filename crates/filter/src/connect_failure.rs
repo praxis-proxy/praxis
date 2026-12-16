@@ -123,11 +123,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_handler_can_be_consumed_only_once() {
+    fn a_handler_can_be_consumed_only_once() -> Result<(), FilterError> {
         let mut extensions = RequestExtensions::new();
         extensions.insert(ConnectFailureHandlerHandle::new(Decline));
-        assert!(ConnectFailureHandlerHandle::take_from(&mut extensions).is_some());
+        let handler = ConnectFailureHandlerHandle::take_from(&mut extensions).ok_or("installed handler")?;
+        let request = Request {
+            method: http::Method::GET,
+            uri: http::Uri::from_static("/"),
+            headers: HeaderMap::new(),
+        };
+        let upstream = Upstream {
+            address: Arc::from("primary:443"),
+            authority: None,
+            base_path: None,
+            tls: None,
+            connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        };
+        assert!(
+            handler
+                .reselect(&ConnectFailureContext {
+                    request: &request,
+                    cluster: Some("primary"),
+                    upstream: &upstream,
+                    retry: 1
+                })?
+                .is_none()
+        );
         assert!(ConnectFailureHandlerHandle::take_from(&mut extensions).is_none());
+        Ok(())
     }
 
     #[test]

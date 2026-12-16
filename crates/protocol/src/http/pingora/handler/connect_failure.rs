@@ -240,6 +240,84 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_failure_context_aborts_without_calling_the_handler() {
+        for missing_request in [false, true] {
+            let (mut ctx, calls) = context(1);
+            if missing_request {
+                ctx.request_snapshot = None;
+            } else {
+                ctx.upstream_for_retry = None;
+            }
+            let (error, target) = admit_reselection(
+                &mut ctx,
+                pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused),
+            );
+            assert!(target.is_none());
+            assert!(matches!(error.retry, pingora_core::RetryType::Decided(false)));
+            assert_eq!(error.etype(), &pingora_core::ErrorType::InternalError);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(ctx.cluster.as_deref(), Some("east"));
+        }
+    }
+
+    #[test]
+    fn a_replacement_requires_both_cluster_identity_and_transport_address() {
+        for (cluster, address) in [("", "west:443"), ("west", "")] {
+            assert!(validate(&ConnectFailureTarget::new(cluster, upstream(address))).is_err());
+        }
+    }
+
+    #[test]
+    fn replacement_headers_and_explicit_path_rewrite_agree_in_replay_and_snapshot() {
+        let (mut ctx, _) = context(1);
+        let mut wire = pingora_http::RequestHeader::build("GET", b"/", None).expect("request head");
+        wire.insert_header("authorization", "primary-only")
+            .expect("primary credential");
+        let mut target = ConnectFailureTarget::new("west", upstream("west:443"));
+        target.headers_to_remove.push(http::header::AUTHORIZATION);
+        target
+            .headers_to_set
+            .append("x-destination", http::HeaderValue::from_static("west"));
+        target
+            .headers_to_set
+            .append("x-destination", http::HeaderValue::from_static("backup"));
+        target.rewritten_path = Some("/backup?model=public".to_owned());
+        apply_headers(&mut wire, &target).expect("replacement headers");
+        install(&mut ctx, target);
+        let snapshot = ctx.request_snapshot.as_ref().expect("request snapshot");
+        assert!(!wire.headers.contains_key(http::header::AUTHORIZATION));
+        assert_eq!(
+            wire.headers.get_all("x-destination"),
+            snapshot.headers.get_all("x-destination")
+        );
+        assert_eq!(wire.headers.get_all("x-destination").iter().count(), 2);
+        assert_eq!(ctx.rewritten_path.as_deref(), Some("/backup?model=public"));
+    }
+
+    #[tokio::test]
+    async fn replacement_returns_the_failed_endpoints_reservation_exactly_once() {
+        let config =
+            serde_yaml::from_str("clusters: [{name: east, endpoints: ['127.0.0.1:8081']}]").expect("load balancer");
+        let filter = praxis_filter::LoadBalancerFilter::from_config(&config).expect("load balancer filter");
+        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins())
+            .expect("pipeline");
+        let (mut ctx, _) = context(1);
+        let request = ctx.request_snapshot.clone().expect("request");
+        let mut filter_ctx = ctx.build_filter_context(&pipeline, &request, None);
+        filter_ctx.upstream = None;
+        drop(filter.on_request(&mut filter_ctx).await.expect("primary selection"));
+        let lease = filter_ctx.endpoint_lease.take().expect("endpoint lease");
+        ctx.endpoint_lease = Some(Arc::clone(&lease));
+        install(&mut ctx, ConnectFailureTarget::new("west", upstream("west:443")));
+        assert!(
+            !lease.release(),
+            "install already returned the failed endpoint's reservation"
+        );
+        assert!(ctx.endpoint_lease.is_none());
+        assert!(ctx.endpoint_reselector.is_none());
+    }
+
+    #[test]
     fn a_declined_reselection_keeps_transport_retry_but_an_error_aborts_it() {
         for abort in [false, true] {
             let (mut ctx, _) = context(1);
