@@ -173,6 +173,8 @@ pub(crate) fn reload_pipelines(
     live.with_live(|live| {
         reject_protocol_changes(new_config, live)?;
         reject_tcp_group_changes(new_config, old_config)?;
+        #[cfg(feature = "udp-proxy")]
+        reject_udp_changes(new_config, old_config, live)?;
         reject_forward_proxy_changes(new_config, old_config, live)?;
         Ok(())
     })
@@ -359,6 +361,39 @@ fn reject_protocol_changes(
     let name = &listener.name;
     let requested = listener.protocol;
     Err(format!("listener '{name}' protocol changed from {bound:?} to {requested:?}; a bound handler cannot switch protocols without a restart").into())
+}
+
+/// UDP associations retain their peer, source socket and listener admission policy.
+#[cfg(feature = "udp-proxy")]
+fn reject_udp_changes(
+    new_config: &Config,
+    old_config: &Config,
+    live: &ListenerPipelines,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for old in &old_config.listeners {
+        if !old.protocol.is_udp() || live.protocol(&old.name) != Some(old.protocol) {
+            continue;
+        }
+        let Some(new) = new_config.listeners.iter().find(|candidate| candidate.name == old.name) else {
+            return Err(format!("UDP listener '{}' removed; requires restart", old.name).into());
+        };
+        if new.address != old.address
+            || new.upstream != old.upstream
+            || new.cluster != old.cluster
+            || new.udp.unwrap_or_default() != old.udp.unwrap_or_default()
+            || new_config.insecure_options.allow_private_upstreams
+                != old_config.insecure_options.allow_private_upstreams
+            || new_config.insecure_options.allow_private_endpoints
+                != old_config.insecure_options.allow_private_endpoints
+        {
+            return Err(format!(
+                "UDP listener '{}' changed its bound address, target, limits or upstream permissions; requires restart",
+                old.name
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Reject reloads that change what a bound TCP listener captured at startup.
@@ -1445,6 +1480,34 @@ filter_chains:
             db1_ptr,
             "rejected reload must not swap the slot"
         );
+    }
+
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn udp_reload_rejects_captured_settings_atomically() -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "listeners:\n  - {name: dns, protocol: udp, address: '127.0.0.1:1053', upstream: '8.8.8.8:53'}";
+        let (live, old, registry, shutdown, meta, cluster_meta) = setup_live_pipelines_from(Config::from_yaml(yaml)?);
+        let initial = meta.load_full();
+        for config in [
+            yaml.replace("1053", "1054"),
+            yaml.replace("8.8.8.8", "8.8.4.4"),
+            yaml.replace("dns", "other"),
+            format!("insecure_options: {{allow_private_upstreams: true}}\n{yaml}"),
+            yaml.replace("protocol: udp", "protocol: udp, udp: {idle_timeout_ms: 500}"),
+        ] {
+            let new = Config::from_yaml(&config)?;
+            let Err(error) = reload_tcp(&new, &old, &registry, &live, &meta, &cluster_meta, &shutdown, None) else {
+                return Err(format!("accepted a restart-only change: {config}").into());
+            };
+
+            assert!(error.to_string().contains("requires restart"), "{error}");
+            assert!(
+                Arc::ptr_eq(&meta.load_full(), &initial),
+                "rejected reload replaced listener metadata"
+            );
+        }
+
+        Ok(())
     }
 
     #[test]

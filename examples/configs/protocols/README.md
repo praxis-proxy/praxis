@@ -1,6 +1,6 @@
 # Protocol Examples
 
-Configs for HTTP/1.1, HTTP/2, gRPC, WebSocket, TCP, and mixed HTTP and TCP
+Configs for HTTP/1.1, HTTP/2, gRPC, WebSocket, TCP, and experimental UDP
 listeners. The `tls-*` and `tcp-tls-*` configs cover TLS termination, mTLS,
 SNI, and upstream TLS.
 
@@ -29,6 +29,15 @@ HTTP body filters. Set timeouts for long-lived connections (WebSocket,
 streaming gRPC).
 
 **TCP**: raw TCP proxying with connection metrics and access logging.
+
+**UDP** requires the `udp-proxy` build feature. Forward to a [fixed backend],
+select a backend by [client IP], or distribute [individual datagrams] across
+collectors. The [DNS example] accepts UDP and TCP on port 1053.
+
+[fixed backend]: udp-proxy.yaml
+[client IP]: udp-session-affinity.yaml
+[individual datagrams]: udp-per-packet.yaml
+[DNS example]: udp-dns.yaml
 
 ## Related Documentation
 

@@ -355,10 +355,7 @@ fn try_run_server_with_composition_and_shutdown(
     info!(backend = praxis_core::backend::NAME, "initializing server");
     let mut server = Runtime::from_config(&config);
     #[cfg(feature = "runtime-services")]
-    let lifecycle = {
-        server.add_runtime_services(runtime_services);
-        server.lifecycle()
-    };
+    server.add_runtime_services(runtime_services);
     let cert_shutdowns = register_protocols(&mut server, &config, &state.pipelines)?;
     #[cfg(feature = "admin-api")]
     register_admin_endpoints(
@@ -380,6 +377,8 @@ fn try_run_server_with_composition_and_shutdown(
     drop((config_file, config, registry, state));
 
     info!("starting server");
+    #[cfg(any(feature = "runtime-services", feature = "udp-proxy"))]
+    let lifecycle = server.lifecycle();
     match shutdown {
         Some(signal) => server.run_with_shutdown(signal),
         None => server.run_until_shutdown(),
@@ -391,7 +390,7 @@ fn try_run_server_with_composition_and_shutdown(
     // bounded window to flush records still queued for their writer threads
     // before the process exits.
     praxis_filter::shutdown_access_log_sinks(ACCESS_LOG_SINK_DRAIN_TIMEOUT);
-    #[cfg(feature = "runtime-services")]
+    #[cfg(any(feature = "runtime-services", feature = "udp-proxy"))]
     if let praxis_core::server::RuntimeServicesStatus::StartupFailed(name) = lifecycle.runtime_services_status() {
         return Err(format!("required runtime service '{name}' failed before startup completed").into());
     }
@@ -952,6 +951,12 @@ where
         rollback.senders.extend(shutdowns);
     }
 
+    #[cfg(feature = "udp-proxy")]
+    if config.listeners.iter().any(|listener| listener.protocol.is_udp()) {
+        rollback
+            .senders
+            .extend(Box::new(praxis_protocol::udp::Udp).register(server, config, pipelines)?);
+    }
     Ok(rollback.finish())
 }
 
@@ -3090,7 +3095,7 @@ filter_chains:
             r#"
 listeners:
   - name: tls
-    address: "127.0.0.1:8443"
+    address: "127.0.0.1:0"
     filter_chains: [main]
     tls:
       certificates:

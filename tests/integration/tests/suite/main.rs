@@ -143,6 +143,8 @@ mod tcp_load_balancer;
 mod tls;
 mod tls_handshake_logging;
 mod trace_context_propagation;
+#[cfg(feature = "udp-proxy")]
+mod udp;
 mod upstream_http2;
 mod upstream_requests_total;
 mod url_rewrite;

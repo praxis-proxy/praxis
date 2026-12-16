@@ -73,4 +73,6 @@ mod throughput_production;
 mod throughput_simple;
 mod throughput_tcp;
 mod throughput_utils;
+#[cfg(feature = "udp-proxy")]
+mod udp;
 mod upstream_tls_failure;

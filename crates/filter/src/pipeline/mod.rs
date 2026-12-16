@@ -50,6 +50,8 @@ pub(crate) mod subrequest;
 mod tcp;
 #[cfg(test)]
 mod test_filters;
+#[cfg(feature = "udp-proxy")]
+mod udp;
 mod upgrade;
 #[cfg(feature = "managed-websocket")]
 mod websocket;
@@ -664,11 +666,13 @@ impl FilterPipeline {
     /// HTTP security filter placed on a TCP listener would never run. This
     /// surfaces that mismatch at build time.
     pub fn filters_unsupported_by(&self, listener_protocol: praxis_core::config::ProtocolKind) -> Vec<&'static str> {
-        self.filters
-            .iter()
-            .filter(|pf| !listener_protocol.supports(pf.filter.protocol_level()))
-            .map(|pf| pf.filter.name())
-            .collect()
+        let mut names = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |pf| {
+            if !listener_protocol.supports(pf.filter.protocol_level()) {
+                names.push(pf.filter.name());
+            }
+        });
+        names
     }
 
     /// Names of filters in this pipeline that operate below the HTTP layer.

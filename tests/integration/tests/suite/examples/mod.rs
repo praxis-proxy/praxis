@@ -177,6 +177,14 @@ mod trace_context;
 mod tracing_otlp;
 mod traffic_management_examples;
 mod trusted_private_endpoints;
+#[cfg(feature = "udp-proxy")]
+mod udp_dns;
+#[cfg(feature = "udp-proxy")]
+mod udp_per_packet;
+#[cfg(feature = "udp-proxy")]
+mod udp_proxy;
+#[cfg(feature = "udp-proxy")]
+mod udp_session_affinity;
 mod upstream_requests_total;
 mod url_rewriting;
 mod virtual_hosts;

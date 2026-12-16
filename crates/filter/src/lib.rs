@@ -82,6 +82,8 @@ mod results;
 pub mod sse;
 mod tcp_filter;
 mod trace_context;
+#[cfg(feature = "udp-proxy")]
+mod udp_filter;
 
 /// Test-only helpers.
 #[cfg(test)]
@@ -188,6 +190,8 @@ pub use extensions::{
     AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId, RequestExtensions,
     ResponseTrailersPending, UpstreamForwardedEndpoint,
 };
+#[cfg(feature = "udp-proxy")]
+pub use factory::UdpFilterFactory;
 pub use factory::{
     EmptyFilterConfig, FilterFactory, HttpFilterFactory, TcpFilterFactory, http_builtin, parse_filter_config,
     tcp_builtin,
@@ -220,6 +224,8 @@ pub use results::{FilterResultSet, matches_filter_result};
 pub use tcp_filter::TcpConnectState;
 pub use tcp_filter::{TcpFilter, TcpFilterContext, TcpLbSelection};
 pub use trace_context::TraceContext;
+#[cfg(feature = "udp-proxy")]
+pub use udp_filter::{UdpCloseEvent, UdpFilter, UdpFilterContext};
 
 // -----------------------------------------------------------------------------
 // Custom Filter Registration

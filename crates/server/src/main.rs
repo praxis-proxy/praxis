@@ -38,6 +38,8 @@ use tracing::info;
         env!("PRAXIS_VERSION"),
         "\nnetwork backend: ",
         env!("PRAXIS_NETWORK_BACKEND"),
+        "\nudp proxy: ",
+        env!("PRAXIS_UDP_PROXY"),
         "\npolicy features: ",
         env!("PRAXIS_POLICY_FEATURES")
     )

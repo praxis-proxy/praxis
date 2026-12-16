@@ -113,6 +113,8 @@ impl FilterPipeline {
             .filter_map(|&index| match &self.filters.get(index)?.filter {
                 AnyFilter::Http(filter) if filter.can_claim_managed_websocket() => Some((index, filter.as_ref())),
                 AnyFilter::Http(_) | AnyFilter::Tcp(_) => None,
+                #[cfg(feature = "udp-proxy")]
+                AnyFilter::Udp(_) => None,
             })
     }
 }
