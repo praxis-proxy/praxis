@@ -300,7 +300,7 @@ impl RouteDecisionPublisher {
             });
         }
         #[cfg(feature = "upstream-binding")]
-        if let Some(catalog) = self.catalog.get() {
+        let binds = if let Some(catalog) = self.catalog.get() {
             if let Some(bound) = ctx.bound_cluster().filter(|bound| *bound != decision.cluster()) {
                 return Err(RouteDecisionError::BindingConflict {
                     attempted: Arc::clone(&decision.cluster),
@@ -312,9 +312,14 @@ impl RouteDecisionPublisher {
                     attempted: frozen.attempted,
                     bound: frozen.frozen,
                 })?;
-        }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "upstream-binding"))]
+        let binds = false;
         ctx.cluster = Some(Arc::clone(&decision.cluster));
-        ctx.extensions.insert(PublishedRouteDecision(decision));
+        ctx.extensions.insert(PublishedRouteDecision { decision, binds });
         Ok(())
     }
 
@@ -340,11 +345,28 @@ impl RouteDecisionPublisher {
 /// The request's decision. Crate-private, so only [`RouteDecisionPublisher`]
 /// can store one.
 #[derive(Clone, Debug)]
-pub(crate) struct PublishedRouteDecision(RouteDecision);
+pub(crate) struct PublishedRouteDecision {
+    /// The decision.
+    decision: RouteDecision,
+
+    /// Whether publishing it bound the logical upstream.
+    binds: bool,
+}
 
 /// The decision stored for the current pipeline run.
 pub(crate) fn published(extensions: &RequestExtensions) -> Option<&RouteDecision> {
-    extensions.get::<PublishedRouteDecision>().map(|stored| &stored.0)
+    extensions
+        .get::<PublishedRouteDecision>()
+        .map(|stored| &stored.decision)
+}
+
+/// Whether the stored decision bound the logical upstream. A decision that
+/// did not, such as one in an `iterative_request_router` step, may leave an
+/// inherited binding.
+pub(crate) fn published_binds(extensions: &RequestExtensions) -> bool {
+    extensions
+        .get::<PublishedRouteDecision>()
+        .is_some_and(|stored| stored.binds)
 }
 
 /// Decisions set aside while nested pipelines run, outermost first.
@@ -600,7 +622,10 @@ mod tests {
     #[test]
     fn nested_scopes_hide_and_restore_the_parent_decision() {
         let mut extensions = RequestExtensions::default();
-        extensions.insert(PublishedRouteDecision(required("parent")));
+        extensions.insert(PublishedRouteDecision {
+            decision: required("parent"),
+            binds: false,
+        });
 
         enter_nested_scope(&mut extensions);
         assert_eq!(
@@ -608,7 +633,10 @@ mod tests {
             None,
             "a nested pipeline must start undecided"
         );
-        extensions.insert(PublishedRouteDecision(required("child")));
+        extensions.insert(PublishedRouteDecision {
+            decision: required("child"),
+            binds: false,
+        });
         enter_nested_scope(&mut extensions);
         assert_eq!(stored_cluster(&extensions), None, "so must one nested inside it");
 
@@ -714,7 +742,7 @@ mod tests {
     fn stored_cluster(extensions: &RequestExtensions) -> Option<&str> {
         extensions
             .get::<PublishedRouteDecision>()
-            .map(|published| published.0.cluster())
+            .map(|published| published.decision.cluster())
     }
 
     #[cfg(feature = "upstream-binding")]

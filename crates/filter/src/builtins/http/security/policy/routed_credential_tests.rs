@@ -598,7 +598,11 @@ async fn a_logical_binding_to_another_cluster_binds_nothing() {
     let req = caller_request(Method::POST);
     let mut ctx = context(&req);
     evaluate(&policy, &mut ctx, COMPLETION).await;
-    publish(&mut ctx, openai("openai"));
+    let publisher = RouteDecisionPublisher::new();
+    publisher.enable_upstream_binding(Arc::default());
+    publisher
+        .publish(&mut ctx, openai("openai"))
+        .expect("one publication per request");
     ctx.extensions.insert(crate::extensions::BoundUpstream::new(
         Arc::from("anthropic"),
         None,
@@ -609,6 +613,24 @@ async fn a_logical_binding_to_another_cluster_binds_nothing() {
 
     assert_refusal(&rejection, "credential.cluster_mismatch", 503);
     assert_no_provider_key(&ctx);
+}
+
+#[cfg(feature = "upstream-binding")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_step_binds_its_own_provider_under_an_inherited_binding() {
+    let policy = policy(LLM_ROUTE);
+    let req = caller_request(Method::POST);
+    let mut ctx = context(&req);
+    evaluate(&policy, &mut ctx, COMPLETION).await;
+    ctx.publish_bound_upstream(Arc::from("primary"), None, None)
+        .expect("the parent binds");
+    ctx.freeze_bound_upstream();
+    publish(&mut ctx, openai("openai"));
+
+    let action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert_eq!(credentials_sent(&ctx), [bearer()]);
 }
 
 // -----------------------------------------------------------------------------

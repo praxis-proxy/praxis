@@ -189,12 +189,15 @@ pub(super) fn requires_credential(decision: Option<&RouteDecision>) -> bool {
     )
 }
 
-/// Refuse a decision that no longer names where the request goes.
+/// Refuse a decision that no longer names where the request goes. The
+/// logical binding counts only when the decision set it.
 pub(super) fn check_cluster(ctx: &HttpFilterContext<'_>) -> Result<(), Refusal> {
     let Some(decided) = ctx.route_decision().map(RouteDecision::cluster) else {
         return Ok(());
     };
-    let bound = ctx.bound_cluster();
+    let bound = ctx
+        .bound_cluster()
+        .filter(|_| crate::route_decision::published_binds(&ctx.extensions));
     if ctx.cluster.as_deref() == Some(decided) && bound.is_none_or(|cluster| cluster == decided) {
         return Ok(());
     }
