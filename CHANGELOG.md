@@ -87,14 +87,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no limit on the TLS handshake. The hyper backend already applied this
   budget. (#1599)
 
-- **Breaking:** a `policy` filter rate-limit denial no longer includes
-  `limit`, `remaining` or `window_seconds` in the HTTP body or in the JSON-RPC
-  `error.data` (#1758). `code`, `message`, `retry_after_seconds` and
-  `Retry-After` are unchanged. With `praxis-policy` 0.8.0 nothing replaces
-  them: the `X-RateLimit-*` headers under Added appear only once Praxis
-  uses a `praxis-policy` release with praxis-proxy/policy#424, and clients
-  can move to them then.
-
 ### Fixed
 
 - Filtered sub-requests now discard late hook results when a buffered step

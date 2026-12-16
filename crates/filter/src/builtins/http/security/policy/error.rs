@@ -425,10 +425,8 @@ fn header_is_safe(s: &str) -> bool {
 /// Statuses a limiter denial may carry; anything else falls back.
 const RATE_LIMIT_STATUSES: [u16; 4] = [400, 401, 429, 503];
 
-/// `details` keys a limiter denial may show the client. The counter's
-/// `limit`, `remaining` and `window_seconds` stay out of the body: a 429
-/// reports the budget through [`RATE_LIMIT_HEADERS`] instead.
-const RATE_LIMIT_DETAILS: [&str; 1] = ["retry_after_seconds"];
+/// `details` keys a limiter denial may show the client.
+const RATE_LIMIT_DETAILS: [&str; 4] = ["limit", "remaining", "retry_after_seconds", "window_seconds"];
 
 /// A check a forwarded header value must pass.
 type ValueCheck = fn(&str) -> bool;
@@ -869,7 +867,18 @@ mod tests {
         let body = body_json(&rejection);
         let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["code", "message", "retry_after_seconds"]);
+        assert_eq!(
+            keys,
+            [
+                "code",
+                "limit",
+                "message",
+                "remaining",
+                "retry_after_seconds",
+                "window_seconds"
+            ]
+        );
+        assert_eq!(body["limit"], 2);
         let wire = format!("{:?} {}", rejection.headers, body);
         assert!(!wire.contains("SENTINEL"), "plugin text leaked: {wire}");
     }
@@ -1081,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn denial_bodies_never_carry_the_counter_details() {
+    fn denial_bodies_carry_the_counter_details() {
         let without_headers = limit_violation(
             "ratelimit.exceeded",
             Some(429),
@@ -1093,10 +1102,10 @@ mod tests {
             let data =
                 body_json(&rate_limit_json_rpc_rejection(Some(&v), &serde_json::json!(1)))["error"]["data"].clone();
             for body in [&http, &data] {
-                for key in ["limit", "remaining", "window_seconds"] {
-                    assert!(body.get(key).is_none(), "{key} leaked: {body}");
-                }
-                assert_eq!(body["retry_after_seconds"], 7, "retry metadata stays: {body}");
+                assert_eq!(body["limit"], 2, "{body}");
+                assert_eq!(body["remaining"], 0, "{body}");
+                assert_eq!(body["window_seconds"], 60, "{body}");
+                assert_eq!(body["retry_after_seconds"], 7, "{body}");
             }
         }
     }
