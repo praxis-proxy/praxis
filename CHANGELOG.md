@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Experimental `connect-failure-reselection` API: embedded routers can replace
+  one application destination after an admitted connection retry, before any
+  upstream request forwarding. Replacement keeps the original retry policy,
+  budget and deadline, and carries its own transport and header changes.
 - Embedded servers can validate and dump effective configuration through
   `ServerComposition`. The opt-in `composition-config` feature lets a
   distribution bundle fallback YAML. An explicit config file or local

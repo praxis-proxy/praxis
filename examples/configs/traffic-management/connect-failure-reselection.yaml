@@ -1,0 +1,20 @@
+# Connection-failure destination replacement
+#
+# An embedded router retries one compatible backup after a connection failure.
+# Requires the example binary and experimental connect-failure-reselection feature.
+#
+# Usage:
+#   cargo run -p praxis-proxy --no-default-features --features pingora,connect-failure-reselection --example connect_failure
+
+insecure_options:
+  allow_private_endpoints: true
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: example_connect_failover
+        primary: "127.0.0.1:8081"
+        backup: "127.0.0.1:8082"

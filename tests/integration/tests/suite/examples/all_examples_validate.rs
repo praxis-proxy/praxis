@@ -6,6 +6,7 @@
 //! Examples that need a build feature this binary lacks, or deployment files
 //! and environment variables that only exist on a real host, are skipped
 //! rather than failed.
+//! Embedded-router examples use their own registries in dedicated functional tests.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -56,6 +57,12 @@ fn every_example_resolves_its_pipelines() {
             }
         }
         if requires_managed_websocket_embedder(&path, &root) {
+            continue;
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name == "connect-failure-reselection.yaml")
+        {
             continue;
         }
         #[cfg(not(feature = "udp-proxy"))]
