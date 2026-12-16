@@ -17,6 +17,7 @@ failed cluster and transport, and admitted retry number. Return:
 
 The handle is consumed on its first invocation. A failed backup can use the
 remaining transport retries, but cannot trigger another application selection.
+Configured connection and HTTP-status retries retain that backup transport.
 The original retry count, policy, admission budget and request deadline persist;
 reselection does not create a fresh retry budget. The originating cluster's
 admission lease remains held until request completion.
@@ -35,6 +36,8 @@ only at the original destination. Share request-specific state with the callback
 when the filter needs to update affinity accounting, newly created stored-state
 IDs or response attribution. The protocol's cluster metrics and response context
 name the replacement; application-specific bookkeeping remains the router's job.
+For an endpoint in the pinned pipeline's health registry, passive feedback follows
+the replacement once its own upstream attempt starts.
 
 The hook never runs for HTTP responses or read/write failures, or after an
 upstream forwarding marker exists. Bound application routing, selected-upstream

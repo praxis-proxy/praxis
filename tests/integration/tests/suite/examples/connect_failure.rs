@@ -58,6 +58,23 @@ fn example_replaces_destination_headers_before_forwarding() {
 }
 
 #[test]
+fn example_client_nominations_cannot_remove_the_backups_routing_header() {
+    let backend = start_header_echo_backend();
+    let config = configuration(free_port(), backend.port());
+    let proxy = start_proxy_with_registry(&config, &router::registry().unwrap());
+    let response = http_send(
+        proxy.addr(),
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close, x-example-destination\r\n\r\n",
+    );
+    assert_eq!(parse_status(&response), 200);
+    assert!(
+        parse_body(&response)
+            .to_ascii_lowercase()
+            .contains("x-example-destination: backup")
+    );
+}
+
+#[test]
 fn example_does_not_retry_an_http_error_on_the_backup() {
     let backend = praxis_test_utils::Backend::status(503, "busy").start();
     let config = configuration(backend, free_port());
@@ -133,9 +150,9 @@ fn example_exhausts_its_original_retry_limit_when_both_destinations_are_down() {
 
 /// Load the checked-in example with isolated primary, backup and listener ports.
 fn configuration(primary: u16, backup: u16) -> Config {
-    let yaml = include_str!("../../../../../examples/configs/traffic-management/connect-failure-reselection.yaml")
-        .replace("127.0.0.1:8080", &format!("127.0.0.1:{}", free_port()))
-        .replace("127.0.0.1:8081", &format!("127.0.0.1:{primary}"))
-        .replace("127.0.0.1:8082", &format!("127.0.0.1:{backup}"));
-    Config::from_yaml(&yaml).unwrap()
+    praxis_test_utils::load_example_config(
+        "traffic-management/connect-failure-reselection.yaml",
+        free_port(),
+        [("127.0.0.1:8081", primary), ("127.0.0.1:8082", backup)].into(),
+    )
 }

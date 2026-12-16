@@ -6,10 +6,27 @@
 use std::sync::Arc;
 
 use pingora_proxy::Session;
+use praxis_core::{
+    connectivity::Upstream,
+    next_hop_headers::HopByHopTarget,
+    reserved_headers::{connection_tokens, is_connection_token_protected},
+};
 use praxis_filter::{ConnectFailureContext, ConnectFailureHandlerHandle, ConnectFailureTarget};
 
 use super::{retry, retry_util};
 use crate::http::pingora::context::PingoraRequestCtx;
+
+/// The replacement transport remains available after configured retry admission clears the attempt.
+#[derive(Clone)]
+struct RetainedDestination(Upstream);
+
+/// Recover the replacement for an admitted transport retry without another application choice.
+pub(super) fn retry_target(ctx: &PingoraRequestCtx) -> Option<Upstream> {
+    ctx.extensions
+        .get::<RetainedDestination>()
+        .filter(|_| ctx.reselect_on_retry && ctx.endpoint_reselector.is_none())
+        .map(|target| target.0.clone())
+}
 
 /// Admit the existing transport retry before consulting a request's optional handler.
 pub(super) fn handle(
@@ -50,10 +67,7 @@ fn admit_reselection(
 }
 
 /// Ask once for an alternative; adapted bodies and parallel attempts cannot change application.
-fn reselect(
-    ctx: &mut PingoraRequestCtx,
-    failed: Option<&praxis_core::connectivity::Upstream>,
-) -> Result<Option<ConnectFailureTarget>, String> {
+fn reselect(ctx: &mut PingoraRequestCtx, failed: Option<&Upstream>) -> Result<Option<ConnectFailureTarget>, String> {
     if ctx.adapted_request_body_len.is_some() || ctx.hedge_policy.is_some() || ctx.ended_by_client {
         return Ok(None);
     }
@@ -91,24 +105,28 @@ fn validate(target: &ConnectFailureTarget) -> Result<(), String> {
 
 /// Replace routing and transport state while retaining the original retry policy and admission budget.
 fn install(ctx: &mut PingoraRequestCtx, target: ConnectFailureTarget) {
+    ctx.selected_endpoint_index = ctx
+        .pinned_pipeline
+        .as_ref()
+        .and_then(|pipeline| pipeline.health_registry())
+        .and_then(|registry| registry.get(&target.cluster))
+        .and_then(|health| health.endpoint_index(&target.upstream.address));
     if let Some(lease) = ctx.endpoint_lease.take() {
         lease.release();
     } else if let (Some(selector), Some(upstream)) = (&ctx.endpoint_reselector, &ctx.upstream_for_retry) {
         selector.release(&upstream.address);
     }
     if let Some(request) = ctx.request_snapshot.as_mut() {
-        for name in &target.headers_to_remove {
-            request.headers.remove(name);
-        }
-        request.headers.extend(target.headers_to_set);
+        replace_snapshot_headers(&mut request.headers, &target.headers_to_remove, target.headers_to_set);
     }
     ctx.metrics_cluster_shared = Some(::metrics::SharedString::from(Arc::clone(&target.cluster)));
     ctx.metrics_cluster = Some(Arc::clone(&target.cluster));
     ctx.cluster = Some(target.cluster);
+    ctx.extensions.insert(RetainedDestination(target.upstream.clone()));
     ctx.upstream = Some(target.upstream);
     ctx.upstream_for_retry = None;
+    ctx.upstream_contacted = false;
     ctx.endpoint_reselector = None;
-    ctx.selected_endpoint_index = None;
     ctx.reselect_on_retry = false;
     ctx.prior_attempt_sni = None;
     ctx.dial_plan = None;
@@ -119,6 +137,9 @@ fn install(ctx: &mut PingoraRequestCtx, target: ConnectFailureTarget) {
 
 /// Apply the same credential and hop-header replacement to Pingora's replay source.
 fn apply_headers(request: &mut pingora_http::RequestHeader, target: &ConnectFailureTarget) -> pingora_core::Result<()> {
+    if let Some(connection) = consume_client_nominations(&mut super::hop_by_hop::RequestHop(request)) {
+        request.insert_header(http::header::CONNECTION, connection)?;
+    }
     for name in &target.headers_to_remove {
         request.remove_header(name);
     }
@@ -131,6 +152,58 @@ fn apply_headers(request: &mut pingora_http::RequestHeader, target: &ConnectFail
     Ok(())
 }
 
+/// Keep the response snapshot consistent with credential and hop-header changes in the replay source.
+fn replace_snapshot_headers(headers: &mut http::HeaderMap, remove: &[http::HeaderName], replacement: http::HeaderMap) {
+    if let Some(connection) = consume_client_nominations(headers) {
+        headers.insert(http::header::CONNECTION, connection);
+    }
+    for name in remove {
+        headers.remove(name);
+    }
+    headers.extend(replacement);
+}
+
+/// Consume caller nominations before trusted headers, retaining replay framing and clean upgrade/close semantics.
+fn consume_client_nominations<T: HopByHopTarget>(target: &mut T) -> Option<http::HeaderValue> {
+    let values: Vec<_> = target
+        .headers()
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .cloned()
+        .collect();
+    let connection = replay_connection(&values, target.headers());
+    for value in &values {
+        for name in connection_tokens(value) {
+            if super::hop_by_hop::REQUEST_HOP_BY_HOP
+                .iter()
+                .any(|static_name| name.eq_ignore_ascii_case(static_name))
+                || is_connection_token_protected(name)
+            {
+                continue;
+            }
+            target.remove_by_name(name);
+        }
+    }
+    target.remove_by_name("connection");
+    connection
+}
+
+/// Preserve downstream close behavior or a clean WebSocket upgrade without caller extension nominations.
+fn replay_connection(values: &[http::HeaderValue], headers: &http::HeaderMap) -> Option<http::HeaderValue> {
+    let has_token = |token: &str| {
+        values
+            .iter()
+            .any(|value| connection_tokens(value).any(|name| name.eq_ignore_ascii_case(token)))
+    };
+    if has_token("upgrade") && praxis_core::next_hop_headers::has_websocket_upgrade(headers) {
+        Some(http::HeaderValue::from_static("upgrade"))
+    } else if has_token("close") {
+        Some(http::HeaderValue::from_static("close"))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "test setup and assertions require valid fixtures")]
 mod tests {
@@ -139,10 +212,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use praxis_core::{
-        config::RetryPolicy,
-        connectivity::{ConnectionOptions, Upstream},
-    };
+    use praxis_core::{config::RetryPolicy, connectivity::ConnectionOptions};
     use praxis_filter::{ConnectFailureHandler, FilterError, Request, UpstreamForwardedEndpoint};
 
     use super::*;
@@ -215,6 +285,148 @@ mod tests {
         assert_eq!(ctx.retries, 2, "transport retries retain their original budget");
     }
 
+    #[tokio::test]
+    async fn configured_retries_keep_the_backup_for_connect_and_status_failures() {
+        for status_failure in [false, true] {
+            let (mut ctx, calls) = configured_context();
+            let (_, target) = admit_reselection(
+                &mut ctx,
+                pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused),
+            );
+            install(&mut ctx, target.expect("backup"));
+            let attempt = super::super::upstream_peer::prepare_attempt(&mut ctx)
+                .await
+                .expect("first backup attempt");
+            assert_eq!(&*attempt.upstream.address, "west:443");
+            let admitted = if status_failure {
+                retry_util::response_status_retry(&mut ctx, 503)
+            } else {
+                retry_util::connect_failure_retry(&mut ctx, retry::RetryOutcome::ConnectFailure)
+            };
+            assert!(admitted);
+            let attempt = super::super::upstream_peer::prepare_attempt(&mut ctx)
+                .await
+                .expect("remaining retry must dial backup");
+            assert_eq!(&*attempt.upstream.address, "west:443");
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "application selection runs once");
+            assert_eq!(ctx.retries, 2);
+            assert!(
+                ctx.endpoint_reselector.is_none(),
+                "the original cluster cannot regain selection"
+            );
+        }
+    }
+
+    #[test]
+    fn client_connection_nominations_cannot_strip_replacement_credentials() {
+        for nominated in [false, true] {
+            let (mut ctx, _) = context(1);
+            let mut wire = pingora_http::RequestHeader::build("GET", b"/", None).expect("request head");
+            wire.insert_header("authorization", "primary-only").expect("credential");
+            wire.insert_header("connection", if nominated { "authorization" } else { "close" })
+                .expect("connection");
+            ctx.request_snapshot.as_mut().expect("snapshot").headers = wire.headers.clone();
+            let mut target = ConnectFailureTarget::new("west", upstream("west:443"));
+            target.headers_to_set.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer backup-only"),
+            );
+            apply_headers(&mut wire, &target).expect("trusted replacement credential");
+            install(&mut ctx, target);
+            super::super::upstream_request::strip_hop_by_hop(&mut wire, false);
+            assert_eq!(
+                wire.headers.get(http::header::AUTHORIZATION),
+                Some(&http::HeaderValue::from_static("Bearer backup-only"))
+            );
+            assert_eq!(
+                wire.headers.get(http::header::AUTHORIZATION),
+                ctx.request_snapshot
+                    .as_ref()
+                    .expect("snapshot")
+                    .headers
+                    .get(http::header::AUTHORIZATION)
+            );
+        }
+    }
+
+    #[test]
+    fn consuming_nominations_preserves_replay_framing() {
+        let mut wire = nominated_request(false);
+        apply_headers(&mut wire, &credential_target()).expect("replacement");
+        assert_eq!(
+            wire.headers.get(http::header::CONNECTION).expect("clean connection"),
+            "close"
+        );
+        assert_eq!(
+            wire.headers.get(http::header::TE).expect("trailer capability"),
+            "trailers"
+        );
+        assert_eq!(
+            wire.headers.get(http::header::TRANSFER_ENCODING).expect("framing"),
+            "chunked"
+        );
+        super::super::upstream_request::strip_hop_by_hop(&mut wire, false);
+        assert_eq!(
+            wire.headers
+                .get(http::header::AUTHORIZATION)
+                .expect("trusted credential"),
+            "backup-only"
+        );
+    }
+
+    #[test]
+    fn consuming_nominations_preserves_websocket_upgrade() {
+        let mut wire = nominated_request(true);
+        apply_headers(&mut wire, &credential_target()).expect("replacement");
+        assert_eq!(
+            wire.headers.get(http::header::CONNECTION).expect("clean connection"),
+            "upgrade"
+        );
+        super::super::upstream_request::strip_hop_by_hop(&mut wire, true);
+        assert_eq!(
+            wire.headers
+                .get(http::header::AUTHORIZATION)
+                .expect("trusted credential"),
+            "backup-only"
+        );
+        assert_eq!(
+            wire.headers.get(http::header::UPGRADE).expect("websocket upgrade"),
+            "websocket"
+        );
+    }
+
+    #[test]
+    fn replacement_feedback_names_only_the_registered_backup_endpoint() {
+        for address in ["west:443", "unregistered:443"] {
+            let (mut ctx, pipeline, registry) = monitored_context();
+            install(&mut ctx, ConnectFailureTarget::new("west", upstream(address)));
+            assert!(
+                !ctx.upstream_contacted,
+                "the first site's attempt cannot count as contacting the backup"
+            );
+            super::super::health_util::record_passive_health_outcome(&pipeline, None, &ctx);
+            assert!(
+                registry
+                    .get("west")
+                    .expect("backup cluster")
+                    .endpoints()
+                    .iter()
+                    .all(praxis_core::health::EndpointHealth::is_healthy)
+            );
+            ctx.upstream_contacted = true;
+            super::super::health_util::record_passive_health_outcome(&pipeline, None, &ctx);
+            let health = registry.get("west").expect("backup cluster");
+            assert!(health.endpoints().first().expect("other endpoint").is_healthy());
+            assert_eq!(
+                health.endpoints().get(1).expect("backup endpoint").is_healthy(),
+                address != "west:443"
+            );
+            ctx.upstream_response_status = Some(200);
+            super::super::health_util::record_passive_health_outcome(&pipeline, None, &ctx);
+            assert!(health.endpoints().get(1).expect("backup endpoint").is_healthy());
+        }
+    }
+
     #[test]
     fn adapted_requests_never_change_application_destination() {
         let (mut ctx, calls) = context(1);
@@ -273,6 +485,7 @@ mod tests {
         let mut wire = pingora_http::RequestHeader::build("GET", b"/", None).expect("request head");
         wire.insert_header("authorization", "primary-only")
             .expect("primary credential");
+        ctx.request_snapshot.as_mut().expect("snapshot").headers = wire.headers.clone();
         let mut target = ConnectFailureTarget::new("west", upstream("west:443"));
         target.headers_to_remove.push(http::header::AUTHORIZATION);
         target
@@ -286,6 +499,7 @@ mod tests {
         install(&mut ctx, target);
         let snapshot = ctx.request_snapshot.as_ref().expect("request snapshot");
         assert!(!wire.headers.contains_key(http::header::AUTHORIZATION));
+        assert!(!snapshot.headers.contains_key(http::header::AUTHORIZATION));
         assert_eq!(
             wire.headers.get_all("x-destination"),
             snapshot.headers.get_all("x-destination")
@@ -400,6 +614,71 @@ mod tests {
                 Ok(None)
             }
         }
+    }
+
+    /// A retry policy that exercises the configured transport-reselection path.
+    fn configured_context() -> (PingoraRequestCtx, Arc<AtomicUsize>) {
+        let (mut ctx, calls) = context(3);
+        ctx.retry_policy = Some(Arc::new(RetryPolicy {
+            configured: true,
+            max_retries: Some(3),
+            retriable_conditions: vec![
+                praxis_core::config::RetriableCondition::ConnectFailure,
+                praxis_core::config::RetriableCondition::Status5xx,
+            ],
+            ..RetryPolicy::legacy_default()
+        }));
+        (ctx, calls)
+    }
+
+    /// Client nominations alongside framing or WebSocket upgrade metadata.
+    fn nominated_request(upgrade: bool) -> pingora_http::RequestHeader {
+        let mut wire = pingora_http::RequestHeader::build("GET", b"/", None).expect("request head");
+        let connection = if upgrade {
+            "upgrade, authorization"
+        } else {
+            "close, authorization, te, transfer-encoding"
+        };
+        wire.insert_header("connection", connection).expect("connection");
+        if upgrade {
+            wire.insert_header("upgrade", "websocket").expect("upgrade");
+        }
+        wire.insert_header("te", "trailers").expect("trailers");
+        if !upgrade {
+            wire.insert_header("transfer-encoding", "chunked").expect("framing");
+        }
+        wire
+    }
+
+    /// A replacement that provides its own upstream credential.
+    fn credential_target() -> ConnectFailureTarget {
+        let mut target = ConnectFailureTarget::new("west", upstream("west:443"));
+        target.headers_to_set.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("backup-only"),
+        );
+        target
+    }
+
+    /// A failed primary and a backup registry whose endpoints have independent passive health.
+    fn monitored_context() -> (
+        PingoraRequestCtx,
+        Arc<praxis_filter::FilterPipeline>,
+        praxis_core::health::HealthRegistry,
+    ) {
+        let clusters: Vec<praxis_core::config::Cluster> = serde_yaml::from_str("[{name: west, endpoints: ['other:443', 'west:443'], health_check: {type: tcp, passive_unhealthy_threshold: 1, passive_healthy_threshold: 1}}]").expect("health config");
+        let registry = praxis_core::health::build_health_registry(&clusters);
+        let mut pipeline =
+            praxis_filter::FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins())
+                .expect("pipeline");
+        pipeline.set_health_registry(Arc::clone(&registry));
+        let pipeline = Arc::new(pipeline);
+        let (mut ctx, _) = context(1);
+        ctx.pinned_pipeline = Some(Arc::clone(&pipeline));
+        ctx.selected_endpoint_index = Some(0);
+        ctx.upstream_contacted = true;
+        ctx.upstream_response_status = Some(503);
+        (ctx, pipeline, registry)
     }
 
     /// Count calls and supply a deterministic alternative.
