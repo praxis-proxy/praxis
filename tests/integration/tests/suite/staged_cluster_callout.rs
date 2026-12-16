@@ -484,12 +484,20 @@ fn unknown_cluster_fails_config_load() {
 
 #[test]
 fn cluster_callout_pinned_to_the_first_dialed_endpoint_stays_there() {
-    let first = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst");
-    let second = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond");
+    let first = start_raw_backend("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nfirst");
+    let second = start_raw_backend("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nsecond");
     let cluster = cluster_yaml(&[first.port(), second.port()], "");
     let unpinned = start_full_proxy_with_registry(&config(free_port(), "[]", &cluster, Mode::Buffered), &registry());
-    let rotating: Vec<String> = (0..2).map(|_| http_get(unpinned.addr(), "/", None).1).collect();
-    assert_ne!(rotating[0], rotating[1], "without a pin, round robin spreads callouts");
+    let mut replies = [
+        http_get(unpinned.addr(), "/", None),
+        http_get(unpinned.addr(), "/", None),
+    ];
+    replies.sort();
+    assert_eq!(
+        replies,
+        [(200, "first".to_owned()), (200, "second".to_owned())],
+        "without a pin both endpoints must answer"
+    );
 
     let proxy = start_full_proxy_with_registry(&config(free_port(), "[]", &cluster, Mode::Sticky), &registry());
     let (status, chosen) = http_get(proxy.addr(), "/", None);
