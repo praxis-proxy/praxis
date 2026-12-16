@@ -694,8 +694,8 @@ fips-signature-store: $(_FIPS_CHECK_DEP) ## point podman at Red Hat's signature 
 	$(FIPS_CHECK) signature-store --install
 
 fips-verify-image: $(_FIPS_CHECK_DEP) | require-podman ## verify the pinned UBI 9 base images (digest + signature)
-	$(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_IMAGE)
-	$(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_MINIMAL_IMAGE)
+	sh xtask/assets/fips/verify-image.sh $(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_IMAGE)
+	sh xtask/assets/fips/verify-image.sh $(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_MINIMAL_IMAGE)
 
 # The two base images, one per line: what the FIPS workflow hands the
 # cargo-fips-check action, so the digests live only here and in
@@ -1155,7 +1155,7 @@ lint-containers: ## builder and runtime Alpine releases match
 lint-extra: check-prereqs-extra ## typos + taplo + shellcheck + actionlint
 	typos
 	taplo fmt --check
-	shellcheck .hooks/pre-commit
+	shellcheck .hooks/pre-commit xtask/assets/fips/verify-image.sh
 	actionlint
 
 generate-filter-docs: ## regenerate the per-filter docs under docs/filters/
