@@ -6,7 +6,7 @@
 use clap::Parser;
 use praxis_core::config::{
     AdminConfig, BodyLimitsConfig, Config, FailureMode, FilterChainConfig, FilterEntry, InsecureOptions, Listener,
-    MetricsConfig, ProtocolKind, RuntimeConfig, TelemetryConfig,
+    MetricsConfig, RuntimeConfig, TelemetryConfig,
 };
 
 // -----------------------------------------------------------------------------
@@ -92,15 +92,7 @@ fn echo_listener(address: &str) -> Listener {
         downstream_keepalive_timeout_ms: None,
         downstream_read_timeout_ms: None,
         filter_chains: vec!["echo".into()],
-        forward_proxy: None,
-        job_queue: None,
-        max_connections: None,
-        name: "echo".into(),
-        protocol: ProtocolKind::default(),
-        tcp_session_timeout_ms: None,
-        tcp_max_duration_secs: None,
-        tls: None,
-        upstream: None,
+        ..Listener::new("echo", address)
     }
 }
 

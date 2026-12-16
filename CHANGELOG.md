@@ -19,6 +19,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Embedded servers can validate and dump effective configuration through
+  `ServerComposition`. The opt-in `composition-config` feature lets a
+  distribution bundle fallback YAML. An explicit config file or local
+  `praxis.yaml` takes precedence. A broken local symlink now reports a
+  configuration error instead of loading the fallback (#1086).
+- Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
+  `cmf.llm_input` allows an inference request and before the upstream call,
+  keyed on the resolved model and identity. Denial is HTTP 429 with
+  `Retry-After`; a request the content policy denies is not counted by this
+  stage (`ratelimit.post_identity` may still count it earlier).
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a
@@ -33,12 +43,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   The headers appear once Praxis uses a `praxis-policy` release with
   praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
 
+- Experimental `udp-proxy` builds support unicast UDP listeners, bounded
+  per-session or per-packet load balancing, and UDP access logs. Existing Rust
+  `Listener` literals still compile when core UDP is off. If any dependency
+  enables `praxis-core/udp-proxy`, Cargo includes the `Listener.udp` field
+  throughout that dependency graph. Migrate exhaustive literals to
+  `Listener::new(name, address)` with struct update syntax for overrides, such
+  as `Listener { protocol, ..Listener::new(name, address) }`. Enabling UDP on
+  the protocol crate also adds UDP fields to `StatsMetricsSnapshot`. Use
+  `..Default::default()` in snapshot literals shared across feature sets.
+
 ### Changed
 
 - HTTP listeners take two settings for request paths:
   `path_normalization: canonical | none` (default `canonical`) and
   `escaped_slashes: reject | keep` (default `reject`). They are refused on TCP
-  listeners. Praxis logs a warning at startup and on reload for each listener
+  and UDP listeners. Praxis logs a warning at startup and on reload for each listener
   that sets `none` or `keep`. Request handling does not change yet: admission
   starts canonicalizing paths in a follow-up release.
 
@@ -92,6 +112,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   or list the exempt paths with `unless` so an unexpected spelling still gets
   the filter.
 
+- The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
+- The `policy` filter awaits its response-body hooks on the worker instead
+  of blocking the worker thread on a separate `praxis-policy-dispatch`
+  runtime. Other connections and HTTP/2 streams on that worker, including
+  with `runtime.work_stealing: false`, no longer wait while a hook awaits
+  I/O. The bound is unchanged (twice `engine_settings.plugin_timeout`, at
+  least 1 s). A policy evaluator that computes synchronously past it on the
+  waiting worker's thread holds the check until it returns, and its verdict
+  applies. On another thread the bound still fires, and the response fails
+  under the filter's `failure_mode` (#1781).
+
+- A response body hook that is waiting (`on_response_body`, including the
+  end-of-stream call before trailers or for a response that ended at its
+  head, and the body filters of a terminal response) is cancelled as soon
+  as the client resets the HTTP/2 stream or closes the connection. Before,
+  it ran until it returned. Its pending download allowance is refunded and
+  the request is recorded as ended by the client, and the upstream is not
+  retried. On HTTP/1.x, Pingora notices a close only once the request body
+  has been read in full, and the hyper backend only when a write fails. A
+  client that only closes its write side still gets a terminal response.
+  (#1780)
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
@@ -111,6 +153,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   can move to them then.
 
 ### Fixed
+
+- Filtered sub-requests now discard late hook results when a buffered step
+  or recovery from an early transport failure exceeds its deadline (#1807).
+
+- A `policy` with entity routes (tool, prompt, resource) and no inference
+  routes no longer rejects a request with a zero-byte body, of any method, as
+  `config.missing_protocol_metadata` (#1752). Such a request skips entity
+  routing and runs HTTP admission: identity, then the `global` HTTP rules,
+  delegation and request assertions when the policy declares any. A request
+  with a body and no classification is still rejected, so a `GET` or
+  `DELETE` to the same endpoint no longer needs
+  `require_protocol_metadata: false`.
 
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
@@ -252,8 +306,6 @@ pipeline that routes and adds one header took about 360 ns, up from about
   Each assertion reads the current value, so one request can see the old
   value in one assertion and the new in another when a refresh lands between
   them (praxis-proxy/policy#425).
-
-
 
 - The `policy` filter registers Policy's `file` secret provider (#1409). It
   requires `base_dir`: a reference is opened beneath that directory in one

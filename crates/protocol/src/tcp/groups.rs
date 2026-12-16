@@ -443,24 +443,8 @@ insecure_options:
     /// A TCP listener with no upstream, for configs validation would reject.
     fn orphan_tcp_listener() -> Listener {
         Listener {
-            name: "orphan".to_owned(),
-            address: "0.0.0.0:9999".to_owned(),
-            upgrade_policy: None,
-            path_normalization: None,
-            escaped_slashes: None,
-            cluster: None,
-            http1_only: false,
-            downstream_keepalive_timeout_ms: None,
-            downstream_read_timeout_ms: None,
-            filter_chains: vec![],
-            forward_proxy: None,
-            job_queue: None,
-            max_connections: None,
             protocol: ProtocolKind::Tcp,
-            tcp_session_timeout_ms: None,
-            tcp_max_duration_secs: None,
-            tls: None,
-            upstream: None,
+            ..Listener::new("orphan", "0.0.0.0:9999")
         }
     }
 
@@ -513,24 +497,9 @@ insecure_options:
     /// Build a TCP listener with the given name and address.
     fn make_tcp_listener(name: &str, address: &str) -> Listener {
         Listener {
-            name: name.to_owned(),
-            address: address.to_owned(),
-            cluster: None,
-            http1_only: false,
-            downstream_keepalive_timeout_ms: None,
-            downstream_read_timeout_ms: None,
-            filter_chains: vec![],
-            forward_proxy: None,
-            job_queue: None,
-            max_connections: None,
             protocol: ProtocolKind::Tcp,
-            upgrade_policy: None,
-            path_normalization: None,
-            escaped_slashes: None,
-            tcp_session_timeout_ms: None,
-            tcp_max_duration_secs: None,
-            tls: None,
             upstream: Some("10.0.0.1:5432".to_owned()),
+            ..Listener::new(name, address)
         }
     }
 

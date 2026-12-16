@@ -33,6 +33,8 @@ mod cloud_events;
 mod cluster_base_path;
 mod cluster_max_connections;
 mod cluster_references;
+#[cfg(feature = "composition-config")]
+mod composition_config;
 mod conditional_filters;
 mod credential_injection;
 mod credential_injection_env_vars;
@@ -74,7 +76,7 @@ mod iterative_request_router_origin_failover;
 mod iterative_request_router_sequence;
 mod json_rpc;
 #[cfg(any(feature = "policy-builtins", feature = "policy-jwt-openssl-fips"))]
-mod jwt;
+pub(crate) mod jwt;
 mod least_connections;
 mod logging;
 mod maglev;
@@ -127,6 +129,8 @@ mod policy_llm;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_input;
 #[cfg(feature = "policy-builtins")]
+mod policy_llm_rate_limit;
+#[cfg(feature = "policy-builtins")]
 mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
 mod policy_mcp_response;
@@ -173,6 +177,14 @@ mod trace_context;
 mod tracing_otlp;
 mod traffic_management_examples;
 mod trusted_private_endpoints;
+#[cfg(feature = "udp-proxy")]
+mod udp_dns;
+#[cfg(feature = "udp-proxy")]
+mod udp_per_packet;
+#[cfg(feature = "udp-proxy")]
+mod udp_proxy;
+#[cfg(feature = "udp-proxy")]
+mod udp_session_affinity;
 mod upstream_requests_total;
 mod url_rewriting;
 mod virtual_hosts;

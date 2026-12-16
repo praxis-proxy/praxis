@@ -162,24 +162,8 @@ mod tests {
     /// Build a Listener with the given name and protocol.
     fn make_listener(name: &str, protocol: ProtocolKind) -> Listener {
         Listener {
-            upgrade_policy: None,
-            path_normalization: None,
-            escaped_slashes: None,
-            name: name.to_owned(),
-            address: "127.0.0.1:8080".to_owned(),
             protocol,
-            cluster: None,
-            http1_only: false,
-            downstream_keepalive_timeout_ms: None,
-            downstream_read_timeout_ms: None,
-            filter_chains: vec![],
-            forward_proxy: None,
-            job_queue: None,
-            max_connections: None,
-            tcp_max_duration_secs: None,
-            tcp_session_timeout_ms: None,
-            tls: None,
-            upstream: None,
+            ..Listener::new(name, "127.0.0.1:8080")
         }
     }
 

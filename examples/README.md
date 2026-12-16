@@ -86,6 +86,7 @@ Options are in
 | [admin-interface.yaml](configs/operations/admin-interface.yaml) | Exposes separate admin API and health/metrics listeners |
 | [admin-kv-store.yaml](configs/operations/admin-kv-store.yaml) | Serves runtime key-value stores on the admin API for an application that embeds Praxis and registers the stores in code |
 | [background-jobs.yaml](configs/operations/background-jobs.yaml) | Enable the background job runtime so filters can submit fire-and-forget async work (response storage, deferred webhooks) without blocking the request path |
+| [composition-config.yaml](configs/operations/composition-config.yaml) | Bundles a listener as the distribution default for offline configuration dumps |
 | [container-default.yaml](configs/operations/container-default.yaml) | Default config for containerized deployments |
 | [drain-handoff.yaml](configs/operations/drain-handoff.yaml) | Readiness-first SIGTERM handoff: `/ready` reports draining immediately while the listener keeps accepting for `shutdown_drain_delay_secs`, then closes existing HTTP/1 connections cleanly |
 | [file-descriptor-limits.yaml](configs/operations/file-descriptor-limits.yaml) | Size and protect the proxy's open file descriptor budget: pin the process limit, shed requests with 503 before descriptors run out, and close idle keep-alive clients and pooled upstream connections so they cannot pin descriptors |
@@ -154,6 +155,10 @@ Options are in
 | [tls-termination.yaml](configs/protocols/tls-termination.yaml) | HTTPS on the listener; plain HTTP to the backend |
 | [tls-verify-disabled.yaml](configs/protocols/tls-verify-disabled.yaml) | Plain HTTP listener; TLS to the upstream with certificate verification disabled |
 | [tls-version-constraint.yaml](configs/protocols/tls-version-constraint.yaml) | Restrict accepted TLS versions via `min_version` |
+| [udp-dns.yaml](configs/protocols/udp-dns.yaml) | Let DNS clients retry a truncated UDP answer over TCP on the same port |
+| [udp-per-packet.yaml](configs/protocols/udp-per-packet.yaml) | Distribute datagrams from a telemetry sender across two collectors |
+| [udp-proxy.yaml](configs/protocols/udp-proxy.yaml) | Relay unicast datagrams and their replies to one backend |
+| [udp-session-affinity.yaml](configs/protocols/udp-session-affinity.yaml) | Pin clients sharing a source IP to the same upstream |
 | [upstream-ca-file.yaml](configs/protocols/upstream-ca-file.yaml) | Sets a trusted CA bundle for all upstream TLS connections via `runtime.upstream_ca_file` |
 | [upstream-tls.yaml](configs/protocols/upstream-tls.yaml) | Plain HTTP on the listener; TLS to the upstream |
 | [websocket.yaml](configs/protocols/websocket.yaml) | HTTP listener that explicitly permits opaque WebSocket passthrough |
@@ -185,6 +190,7 @@ Options are in
 | [policy-http.yaml](configs/security/policy-http.yaml) | Generic-HTTP authorization for non-MCP traffic using the Praxis Policy Engine |
 | [policy-jwt-fips.yaml](configs/security/policy-jwt-fips.yaml) | Authenticates generic HTTP traffic with asymmetric JWTs, verified through the system OpenSSL FIPS provider |
 | [policy-llm-input.yaml](configs/security/policy-llm-input.yaml) | Denies inference requests by what they ask of the model, using the normalized `llm.input.*` facts the proxy derives from the request body: offered tools, tool choice, completion cap, and ordered instructions |
+| [policy-llm-rate-limit.yaml](configs/security/policy-llm-rate-limit.yaml) | Rate limits inference requests per model at the `ratelimit.llm_input` stage with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador`, experimental) |
 | [policy-llm.yaml](configs/security/policy-llm.yaml) | Authorizes body-addressed inference requests against `llm:` policy routes |
 | [policy-mcp-response.yaml](configs/security/policy-mcp-response.yaml) | Inspects `resources/read` and `prompts/get` responses with `resource:` and `prompt:` policy routes, so `result.*` rules can redact or deny resource and prompt text before it reaches the client |
 | [policy-query-credential.yaml](configs/security/policy-query-credential.yaml) | Authenticates requests whose API key arrives in the query string, as WebSocket and SSE clients that cannot set headers send it |

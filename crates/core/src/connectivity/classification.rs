@@ -94,7 +94,7 @@ const LOCAL_USE_NAT64: V6Block = V6Block::new(Ipv6Addr::new(0x0064, 0xFF9B, 0x00
 
 /// IPv6 special-purpose blocks that are not globally reachable and not covered
 /// by loopback / unspecified / unique-local / link-local / multicast. The
-/// NAT64 well-known prefix `64:ff9b::/96` is handled by recursion, not here.
+/// NAT64 well-known prefix `64:ff9b::/96` is normalized to IPv4 before this lookup.
 const V6_SPECIAL_USE: &[V6Block] = &[
     V6Block::new(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23), /* IETF Protocol Assignments: TEREDO,
                                                                    * benchmarking, deprecated ORCHID, unallocated
@@ -277,7 +277,7 @@ impl IpClassification {
 ///
 /// The address is normalized first (IPv4-mapped IPv6 to plain IPv4), and an
 /// address in the NAT64 well-known prefix `64:ff9b::/96` is classified by
-/// recursing on the IPv4 address it embeds — so a NAT64-wrapped private or
+/// classifying the IPv4 address it embeds — so a NAT64-wrapped private or
 /// metadata target is recognized as such.
 ///
 /// ```
@@ -292,22 +292,20 @@ impl IpClassification {
 /// ```
 #[must_use]
 pub fn classify_ip(ip: &IpAddr) -> IpClassification {
-    let normalized = normalize_mapped_ipv4(*ip);
+    classify_normalized(normalize_translated_ip(*ip))
+}
 
-    // A NAT64 well-known-prefix address embeds an IPv4 target; classify that
-    // instead so the wrapper cannot hide a private or metadata destination.
-    if let IpAddr::V6(v6) = normalized
-        && let Some(embedded) = nat64_embedded_ipv4(v6)
-    {
-        return classify_ip(&IpAddr::V4(embedded));
-    }
-
-    classify_normalized(normalized)
+/// Whether a UDP listener or endpoint identifies one host, including the destination reached through NAT64.
+#[cfg(feature = "udp-proxy")]
+#[must_use]
+pub fn udp_unicast_ip(ip: IpAddr) -> bool {
+    let target = normalize_translated_ip(ip);
+    !target.is_multicast() && !target.is_unspecified() && target != IpAddr::V4(Ipv4Addr::BROADCAST)
 }
 
 /// Classify an address without unwrapping NAT64 (`64:ff9b::/96`) embeddings.
 ///
-/// [`classify_ip`] recurses into a NAT64-wrapped IPv4 target so the canonical
+/// [`classify_ip`] unwraps a NAT64-wrapped IPv4 target so the canonical
 /// classification reflects the address a translator actually reaches. The
 /// legacy [`is_private_ip`] and health-check SSRF helpers predate that behavior
 /// and must preserve their historical result set (issue #1279): they only ever
@@ -420,6 +418,15 @@ const fn is_link_local_v6(v6: Ipv6Addr) -> bool {
 /// `true` for deprecated IPv6 site-local addresses `fec0::/10` (RFC 3879).
 const fn is_site_local_v6(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xFFC0) == 0xFEC0
+}
+
+/// Normalize mapped IPv4 and the IPv4 target embedded in the NAT64 well-known prefix.
+fn normalize_translated_ip(ip: IpAddr) -> IpAddr {
+    let native = normalize_mapped_ipv4(ip);
+    match native {
+        IpAddr::V6(ipv6) => nat64_embedded_ipv4(ipv6).map_or(native, IpAddr::V4),
+        IpAddr::V4(_) => native,
+    }
 }
 
 /// Extract the IPv4 address embedded in a NAT64 well-known-prefix address.

@@ -5,7 +5,8 @@
 
 pub mod http;
 mod tcp;
-
+#[cfg(feature = "udp-proxy")]
+mod udp;
 #[cfg(feature = "basic-auth-filter")]
 pub use http::BasicAuthFilter;
 #[cfg(feature = "cloud-events-filter")]
@@ -33,3 +34,7 @@ pub use http::{
     fips_crypto_blocker, register_policy_plugin_factory, register_secret_provider_factory,
 };
 pub use tcp::{SniRouterFilter, TcpAccessLogFilter, TcpLoadBalancerFilter};
+#[cfg(feature = "udp-proxy")]
+pub use udp::observability::udp_access_log::UdpAccessLogFilter;
+#[cfg(feature = "udp-proxy")]
+pub use udp::traffic_management::udp_load_balancer::UdpLoadBalancerFilter;

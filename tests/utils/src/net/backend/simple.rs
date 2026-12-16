@@ -11,7 +11,7 @@ use std::{
 
 use praxis_core::config::{
     AdminConfig, BodyLimitsConfig, Cluster, Config, Endpoint, FailureMode, FilterChainConfig, FilterEntry,
-    InsecureOptions, Listener, MetricsConfig, ProtocolKind, RuntimeConfig, TelemetryConfig,
+    InsecureOptions, Listener, MetricsConfig, RuntimeConfig, TelemetryConfig,
 };
 
 use super::specialized::{
@@ -479,15 +479,7 @@ fn backend_listener(address: &str) -> Listener {
         downstream_keepalive_timeout_ms: None,
         downstream_read_timeout_ms: None,
         filter_chains: vec!["backend".to_owned()],
-        forward_proxy: None,
-        job_queue: None,
-        max_connections: None,
-        name: "backend".to_owned(),
-        protocol: ProtocolKind::default(),
-        tcp_session_timeout_ms: None,
-        tcp_max_duration_secs: None,
-        tls: None,
-        upstream: None,
+        ..Listener::new("backend", address)
     }
 }
 

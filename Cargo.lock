@@ -1259,6 +1259,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "datagram-socket"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "532e26edbe1cbfcc6a94ecf2e339cc727cc245fc63ff1f831acd07e27d7a94e1"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "libc",
+ "smallvec",
+ "tokio",
+]
+
+[[package]]
 name = "deadpool"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2787,6 +2800,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -3664,6 +3678,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
+ "datagram-socket",
  "futures",
  "h2",
  "http",
@@ -3672,6 +3687,7 @@ dependencies = [
  "hyper-util",
  "metrics 0.25.1",
  "metrics-exporter-prometheus",
+ "nix 0.32.0",
  "openssl",
  "opentelemetry",
  "praxis-proxy-core",
@@ -3791,6 +3807,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
+ "clap",
  "futures",
  "h2",
  "http",
