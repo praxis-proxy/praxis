@@ -91,6 +91,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Filtered sub-requests now discard late hook results when a buffered step
+  or recovery from an early transport failure exceeds its deadline (#1807).
+
 - A `policy` with entity routes (tool, prompt, resource) and no inference
   routes no longer rejects a request with a zero-byte body, of any method, as
   `config.missing_protocol_metadata` (#1752). Such a request skips entity
