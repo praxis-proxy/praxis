@@ -42,6 +42,14 @@ fn parse_multi_field_config() {
 }
 
 #[test]
+fn declares_the_headers_it_promotes_into() {
+    let yaml: serde_yaml::Value = serde_yaml::from_str("fields: [{ field: key, header: Authorization }]").unwrap();
+    let filter = JsonBodyFieldFilter::from_config(&yaml).unwrap();
+    assert!(filter.may_write_request_header("authorization"));
+    assert!(!filter.may_write_request_header("x-api-key"));
+}
+
+#[test]
 fn reject_both_syntaxes() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"

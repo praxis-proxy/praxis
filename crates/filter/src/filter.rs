@@ -297,8 +297,8 @@ pub trait HttpFilter: Send + Sync {
         Vec::new()
     }
 
-    /// Whether `on_request` may set, add or remove the request header `name`,
-    /// given lowercase.
+    /// Whether the filter may set, add or remove the request header `name`,
+    /// given lowercase, in any request phase.
     ///
     /// Read by pipeline validation for filters after a credential binder. A
     /// filter that rewrites request headers from its configuration should

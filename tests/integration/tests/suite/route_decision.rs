@@ -93,6 +93,19 @@ fn a_filter_after_the_binder_may_not_write_its_headers() {
     }
     assert_loads(&[&headers(&["authorization"]), &policies.binder()]);
     assert_loads(&[&policies.binder(), &headers(&["x-trace"])]);
+    for (filter, promoter) in [
+        (
+            "json_body_field",
+            "{ filter: json_body_field, field: key, header: Authorization }",
+        ),
+        ("json_rpc", "{ filter: json_rpc, headers: { method: Authorization } }"),
+    ] {
+        let error = load_error(&[&policies.binder(), promoter]);
+        assert!(
+            error.contains(&format!("filter '{filter}' can write `authorization` after 'policy'")),
+            "{filter}: {error}"
+        );
+    }
 }
 
 #[cfg(feature = "policy-engine")]
