@@ -18,7 +18,8 @@ use ppe::{
         assertions::Direction,
         config::PolicyConfig,
         credential_plan::{
-            CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_REFERENCE_UNDECLARED_CODE, CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+            CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_CLUSTER_MISMATCH_CODE, CREDENTIAL_REFERENCE_UNDECLARED_CODE,
+            CREDENTIAL_ROUTE_NOT_ENABLED_CODE, CREDENTIAL_SECRET_UNAVAILABLE_CODE,
         },
         error::PluginViolation,
     },
@@ -39,12 +40,6 @@ use crate::{
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
-
-/// The router, the request and the logical binding disagree on the cluster.
-const CLUSTER_MISMATCH_CODE: &str = "credential.cluster_mismatch";
-
-/// The router needs a credential on a route that did not opt in.
-const ROUTE_NOT_ENABLED_CODE: &str = "credential.route_not_enabled";
 
 /// Fixed client text: a credential denial never says which credential.
 const REFUSED_REASON: &str = "the provider credential could not be used";
@@ -205,13 +200,13 @@ pub(super) fn check_cluster(ctx: &HttpFilterContext<'_>) -> Result<(), Refusal> 
     }
     tracing::warn!(
         target: "policy.filter",
-        outcome = CLUSTER_MISMATCH_CODE,
+        outcome = CREDENTIAL_CLUSTER_MISMATCH_CODE,
         decided,
         selected = ctx.cluster.as_deref(),
         bound,
         "the router's decision does not match the request's cluster; refusing its credential"
     );
-    Err(refused(CLUSTER_MISMATCH_CODE))
+    Err(refused(CREDENTIAL_CLUSTER_MISMATCH_CODE))
 }
 
 /// The denial for a bind this filter could not prepare.
@@ -222,7 +217,7 @@ pub(super) fn bind_unavailable(cause: &str) -> Refusal {
 /// The denial for a router that needs a credential where no route allows one.
 pub(super) fn route_not_enabled() -> Refusal {
     log_refusal(
-        ROUTE_NOT_ENABLED_CODE,
+        CREDENTIAL_ROUTE_NOT_ENABLED_CODE,
         "the router requires a credential that no allow covers here; an MCP session method needs an http route that allows one",
     )
 }
