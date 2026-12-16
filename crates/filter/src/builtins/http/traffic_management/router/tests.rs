@@ -2673,9 +2673,9 @@ fn exhaustive_winner<'a>(
         .map(|(_, route)| route)
 }
 
-#[test]
-fn cutoff_matches_exhaustive_winner() {
-    let mut routes = [
+/// Route shapes that can compete for the same request.
+fn cutoff_route_cases() -> Vec<Route> {
+    vec![
         prefix_route("/api/", "first"),
         prefix_route("/api", "second"),
         Route {
@@ -2704,7 +2704,12 @@ fn cutoff_matches_exhaustive_winner() {
         prefix_route("/", "root"),
         prefix_route("", "empty-prefix"),
         prefix_route("//", "double-slash"),
-    ];
+    ]
+}
+
+#[test]
+fn cutoff_matches_exhaustive_winner() {
+    let mut routes = cutoff_route_cases();
     let gold = HeaderMap::from_iter([(HeaderName::from_static("x-tier"), HeaderValue::from_static("gold"))]);
     let empty = HeaderMap::new();
     let paths = [
@@ -2792,5 +2797,35 @@ fn lookup_checks_tied_peer_without_visiting_shorter_candidates() {
         let winner = router.match_route("/long/child", None, &headers).unwrap();
         assert_eq!(&*winner.route.cluster, "tie");
         assert_eq!(headers.0.get(), 1, "{shorter_count} shorter routes");
+    }
+}
+
+mod properties {
+    use proptest::{collection::vec, prelude::*, sample::select};
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn generated_lookup_matches_exhaustive_winner(
+            routes in vec(select(cutoff_route_cases()), 0..=24),
+            path in select(vec!["", "/", "/api", "/api/", "/api/users/1", "/api//x", "/á/b", "/absent"]),
+            host in select(vec![None, Some("EXAMPLE.com.:80"), Some("one.example.com"), Some("other.net")]),
+            gold in any::<bool>(),
+        ) {
+            let router = make_router(routes);
+            let mut headers = HeaderMap::new();
+            if gold {
+                headers.insert("x-tier", HeaderValue::from_static("gold"));
+            }
+
+            let actual = router.match_route(path, host, &headers);
+            let expected = exhaustive_winner(&router, path, host, &headers);
+            prop_assert_eq!(
+                actual.map(std::ptr::from_ref),
+                expected.map(std::ptr::from_ref),
+                "path={:?}, host={:?}, gold={}", path, host, gold,
+            );
+        }
     }
 }
