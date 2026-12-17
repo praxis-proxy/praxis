@@ -36,6 +36,7 @@ jobs:
     env:
       # 0.10.1 uses a Path API unavailable on our pinned Rust toolchain.
       CARGO_MACHETE_VERSION: "0.9.2"
+      TYPOS_VERSION: "1.53.0"
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -73,17 +74,18 @@ jobs:
             ~/.cargo/bin/typos
             ~/.cargo/bin/taplo
             ~/go/bin/actionlint
-          key: lint-extra-${{ runner.os }}-typos1.51.1-taplo0.10.0-actionlint1.7.12
+          key: lint-extra-${{ runner.os }}-typos${{ env.TYPOS_VERSION }}-taplo0.10.0-actionlint1.7.12
 
       - name: Install lint-extra tools
         env:
-          TYPOS_VERSION: "1.51.1"
           TAPLO_VERSION: "0.10.0"
           ACTIONLINT_VERSION: "v1.7.12"
         run: |
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/go/bin:$PATH"
-          command -v typos > /dev/null || cargo install typos-cli --locked --version "$TYPOS_VERSION"
+          if [ "$(typos --version 2>/dev/null || true)" != "typos-cli $TYPOS_VERSION" ]; then
+            cargo install typos-cli --locked --version "$TYPOS_VERSION" --force
+          fi
           command -v taplo > /dev/null || cargo install taplo-cli --locked --version "$TAPLO_VERSION"
           command -v actionlint > /dev/null || go install "github.com/rhysd/actionlint/cmd/actionlint@$ACTIONLINT_VERSION"
 

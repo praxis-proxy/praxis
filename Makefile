@@ -225,7 +225,7 @@ BINUTILS_PATH  := $(abspath $(BINUTILS_DIR))
 
 H2SPEC_VERSION := 2.6.0
 VEGETA_VERSION := 12.13.0
-FORTIO_VERSION := 1.75.1
+FORTIO_VERSION := 1.77.0
 
 H2SPEC := $(BINUTILS_DIR)/h2spec
 VEGETA := $(BINUTILS_DIR)/vegeta
@@ -283,16 +283,24 @@ $(VEGETA): | $(BINUTILS_DIR)
 	tar xz -C $(BINUTILS_DIR) -f $(BINUTILS_DIR)/vegeta.tar.gz vegeta
 	rm -f $(BINUTILS_DIR)/vegeta.tar.gz
 
-FORTIO_SHA256_linux_amd64  := 92da34238dee258191a9dc6691c8bc75305b308951e934e2c3b4e658db0d77d1
-FORTIO_SHA256_linux_arm64  := f66275a56ef41e9a5afb2ea8181eb53ca36b34c6d19a201b58aec17dbe95a853
+FORTIO_SHA256_linux_amd64  := 30f126c7107efe90056b8343bf1db1e32e59c8fcd982e0383605e2fdf6de98d7
+FORTIO_SHA256_linux_arm64  := ee441a3e9070db49e8bab6416f87a1030fe4f2d267ea2dc0eae4c2a7345bb4a1
 FORTIO_SHA256 := $(FORTIO_SHA256_$(UNAME_S)_$(ARCH_GO))
+
+# The executable has no version in its name. Refresh an older installation
+# when the pinned archive changes, including across architecture switches.
+ifneq ($(shell cat "$(FORTIO).sha256" 2>/dev/null),$(FORTIO_SHA256))
+.PHONY: $(FORTIO)
+endif
 
 $(FORTIO): | $(BINUTILS_DIR)
 	curl -sSfL -o $(BINUTILS_DIR)/fortio.tgz \
 		https://github.com/fortio/fortio/releases/download/v$(FORTIO_VERSION)/fortio-$(UNAME_S)_$(ARCH_GO)-$(FORTIO_VERSION).tgz
 	$(if $(FORTIO_SHA256),echo "$(FORTIO_SHA256)  $(BINUTILS_DIR)/fortio.tgz" | $(SHA256SUM) -c,$(error no pinned SHA256 for fortio on $(UNAME_S)/$(ARCH_GO); refusing to use an unverified download))
+	rm -f "$@.sha256"
 	tar xz -C $(BINUTILS_DIR) -f $(BINUTILS_DIR)/fortio.tgz usr/bin/fortio --strip-components=2
 	rm -f $(BINUTILS_DIR)/fortio.tgz
+	echo "$(FORTIO_SHA256)" > "$@.sha256"
 
 # Fortio builds are not available on GitHub for Darwin (Mac OSX).
 # On Mac, use `brew install fortio` so it is on $PATH at bench time.
@@ -435,7 +443,7 @@ FIPS_HOST_THROUGHPUT_SCALE ?= 0.5
 # Red Hat's scanner reads the crate list that `cargo auditable` embeds in the
 # binary (the .dep-v0 section); without it a binary is graded inconclusive.
 # `make release-fips` embeds it when cargo-auditable is installed (`cargo
-# install cargo-auditable --version 0.7.6 --locked`); the report says so when
+# install cargo-auditable --version 0.7.8 --locked`); the report says so when
 # it was not.
 #
 # The list must be exactly the crates compiled in. On a stable toolchain
@@ -521,7 +529,7 @@ ifeq ($(CARGO_AUDITABLE),cargo auditable)
 	cargo clean --release -p praxis-proxy --target-dir "$(FIPS_TARGET_DIR)"
 	$(FIPS_SBOM_ENV) cargo auditable $(FIPS_SBOM_ARGS) build --release $(FIPS_CARGO_ARGS)
 else
-	@echo "warning: cargo-auditable is not installed; no crate manifest will be embedded (cargo install cargo-auditable --version 0.7.6 --locked)"
+	@echo "warning: cargo-auditable is not installed; no crate manifest will be embedded (cargo install cargo-auditable --version 0.7.8 --locked)"
 	cargo build --release $(FIPS_CARGO_ARGS)
 endif
 
