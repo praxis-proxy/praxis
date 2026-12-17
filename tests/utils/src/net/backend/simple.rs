@@ -470,14 +470,6 @@ fn build_config(address: &str, clusters: Vec<Cluster>, filters: Vec<FilterEntry>
 /// Build the HTTP listener for the test backend chain.
 fn backend_listener(address: &str) -> Listener {
     Listener {
-        upgrade_policy: None,
-        path_normalization: None,
-        escaped_slashes: None,
-        address: address.to_owned(),
-        cluster: None,
-        http1_only: false,
-        downstream_keepalive_timeout_ms: None,
-        downstream_read_timeout_ms: None,
         filter_chains: vec!["backend".to_owned()],
         ..Listener::new("backend", address)
     }

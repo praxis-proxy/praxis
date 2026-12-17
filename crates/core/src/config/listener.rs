@@ -87,39 +87,6 @@ pub struct Listener {
     #[serde(default)]
     pub downstream_read_timeout_ms: Option<u64>,
 
-    /// What this listener does with escaped path separators (`%2F`, `%5C`):
-    /// `reject` (the default) refuses the request with 400, `keep` forwards
-    /// them with uppercase hex while the rest of the canonical form still
-    /// applies. `keep` has no effect under `path_normalization: none`.
-    ///
-    /// Use `keep` only for upstreams that carry an escaped slash inside one
-    /// path segment, such as GitLab's API, npm registries and `RabbitMQ`
-    /// management. Only applies to `protocol: http` listeners; rejected on
-    /// TCP and UDP listeners. Read the resolved value with
-    /// [`Listener::escaped_slashes`]; startup logs a warning for a listener
-    /// set to `keep`.
-    ///
-    /// Not enforced on requests yet: in this release the setting drives
-    /// config validation (rule paths are checked against it) and startup
-    /// and reload warnings only. Request admission starts applying it in a
-    /// follow-up release.
-    ///
-    /// ```
-    /// use praxis_core::config::{EscapedSlashes, Listener};
-    ///
-    /// let listener: Listener = serde_yaml::from_str(
-    ///     r#"
-    /// name: gitlab
-    /// address: "0.0.0.0:8080"
-    /// escaped_slashes: keep
-    /// "#,
-    /// )
-    /// .unwrap();
-    /// assert_eq!(listener.escaped_slashes(), EscapedSlashes::Keep);
-    /// ```
-    #[serde(default)]
-    pub escaped_slashes: Option<EscapedSlashes>,
-
     /// Accept only HTTP/1.x on this listener, including over TLS. Changing this requires a restart.
     #[serde(default)]
     pub http1_only: bool,
@@ -220,38 +187,6 @@ pub struct Listener {
     #[serde(default)]
     pub max_connections: Option<u32>,
 
-    /// Whether this listener rewrites each request path into one canonical
-    /// form before routing: `canonical` (the default) or `none`, which
-    /// forwards the path as received and refuses only `..`.
-    ///
-    /// Under `none`, a route, filter condition or policy rule written for
-    /// one spelling of a path can be bypassed with another, such as
-    /// `//admin` or `/%61dmin`. Only applies to `protocol: http` listeners;
-    /// rejected on TCP and UDP listeners. Read the resolved value with
-    /// [`Listener::path_normalization`]; startup logs a warning for a
-    /// listener set to `none`.
-    ///
-    /// Not enforced on requests yet: in this release the setting drives
-    /// config validation (rule paths are checked against it) and startup
-    /// and reload warnings only. Request admission starts applying it in a
-    /// follow-up release.
-    ///
-    /// ```
-    /// use praxis_core::config::{Listener, PathNormalization};
-    ///
-    /// let listener: Listener = serde_yaml::from_str(
-    ///     r#"
-    /// name: legacy
-    /// address: "0.0.0.0:8080"
-    /// path_normalization: none
-    /// "#,
-    /// )
-    /// .unwrap();
-    /// assert_eq!(listener.path_normalization(), PathNormalization::None);
-    /// ```
-    #[serde(default)]
-    pub path_normalization: Option<PathNormalization>,
-
     /// Protocol this listener handles. Default: `http`.
     #[serde(default)]
     pub protocol: ProtocolKind,
@@ -300,20 +235,6 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// The path normalization this listener is configured with, `canonical`
-    /// when unset. Config validation reads it; request admission does not
-    /// apply it yet.
-    pub fn path_normalization(&self) -> PathNormalization {
-        self.path_normalization.unwrap_or_default()
-    }
-
-    /// What this listener is configured to do with escaped slashes, `reject`
-    /// when unset. Config validation reads it; request admission does not
-    /// apply it yet.
-    pub fn escaped_slashes(&self) -> EscapedSlashes {
-        self.escaped_slashes.unwrap_or_default()
-    }
-
     /// Build an HTTP listener with the same settings as a YAML entry containing only its name and address.
     #[must_use]
     pub fn new<Name, Address>(name: Name, address: Address) -> Self
@@ -327,13 +248,11 @@ impl Listener {
             cluster: None,
             downstream_keepalive_timeout_ms: None,
             downstream_read_timeout_ms: None,
-            escaped_slashes: None,
             filter_chains: Vec::new(),
             forward_proxy: None,
             http1_only: false,
             job_queue: None,
             max_connections: None,
-            path_normalization: None,
             protocol: ProtocolKind::default(),
             tcp_max_duration_secs: None,
             tcp_session_timeout_ms: None,
@@ -446,62 +365,6 @@ pub enum UpgradeAction {
 
     /// Allow the adapter to transparently forward the upgraded connection.
     Passthrough,
-}
-
-/// Whether a listener rewrites request paths into one canonical form.
-///
-/// Request admission does not apply this yet; in this release it drives
-/// config validation and startup and reload warnings only.
-///
-/// ```
-/// use praxis_core::config::PathNormalization;
-///
-/// let mode: PathNormalization = serde_yaml::from_str("none").unwrap();
-/// assert_eq!(mode, PathNormalization::None);
-/// assert_eq!(PathNormalization::default(), PathNormalization::Canonical);
-/// ```
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PathNormalization {
-    /// Rewrite each path into its canonical form before routing and refuse
-    /// spellings that have no safe canonical form. Risk: an upstream that
-    /// treats `//a` or `/%61` differently from `/a` receives only the
-    /// canonical spelling.
-    #[default]
-    Canonical,
-
-    /// Forward the path as received, refusing only `..`. Risk: a route,
-    /// condition or policy rule written for `/admin` can be bypassed with a
-    /// second spelling such as `//admin` or `/%61dmin`.
-    None,
-}
-
-/// What a listener does with escaped path separators (`%2F`, `%5C`).
-///
-/// Request admission does not apply this yet; in this release it drives
-/// config validation and startup and reload warnings only.
-///
-/// ```
-/// use praxis_core::config::EscapedSlashes;
-///
-/// let mode: EscapedSlashes = serde_yaml::from_str("keep").unwrap();
-/// assert_eq!(mode, EscapedSlashes::Keep);
-/// assert_eq!(EscapedSlashes::default(), EscapedSlashes::Reject);
-/// ```
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EscapedSlashes {
-    /// Refuse a path containing `%2F` or `%5C`. Risk: upstreams that carry
-    /// an escaped slash inside one segment (such as project names in an API
-    /// path) cannot be reached.
-    #[default]
-    Reject,
-
-    /// Forward `%2F` and `%5C` with uppercase hex, refusing a path in which
-    /// any piece between separators is `.` or `..`. Risk: an upstream that
-    /// decodes `%2F` into `/` sees more segments than the rules judged, so a
-    /// rule on `/a/b` does not cover `/a%2Fb`.
-    Keep,
 }
 
 /// Normalize an HTTP Upgrade protocol identifier as an RFC token or token/version.
@@ -858,38 +721,6 @@ cluster: db_pool
             listener.upstream.is_none(),
             "upstream should be None when cluster is set"
         );
-    }
-
-    #[test]
-    fn path_settings_default_to_canonical_and_reject() {
-        let listener: Listener = serde_yaml::from_str("name: test\naddress: \"0.0.0.0:8080\"").unwrap();
-        assert_eq!(listener.path_normalization(), PathNormalization::Canonical);
-        assert_eq!(listener.escaped_slashes(), EscapedSlashes::Reject);
-    }
-
-    #[test]
-    fn path_settings_parse_the_weaker_values() {
-        let yaml = "name: test\naddress: \"0.0.0.0:8080\"\npath_normalization: none\nescaped_slashes: keep\n";
-        let listener: Listener = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(listener.path_normalization(), PathNormalization::None);
-        assert_eq!(listener.escaped_slashes(), EscapedSlashes::Keep);
-    }
-
-    #[test]
-    fn path_settings_reject_unknown_values_naming_the_accepted_ones() {
-        for (field, accepted) in [
-            ("path_normalization", ["`canonical`", "`none`"]),
-            ("escaped_slashes", ["`reject`", "`keep`"]),
-        ] {
-            for value in ["Canonical", "strict", "true"] {
-                let yaml = format!("name: test\naddress: \"0.0.0.0:8080\"\n{field}: {value}\n");
-                let error = serde_yaml::from_str::<Listener>(&yaml).unwrap_err().to_string();
-                assert!(
-                    accepted.iter().all(|name| error.contains(name)),
-                    "{field}: {value} should fail naming {accepted:?}: {error}"
-                );
-            }
-        }
     }
 
     #[test]

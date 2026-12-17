@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
+  canonical form of a request path: `/` runs merged, `.` segments dropped,
+  escapes of unreserved characters decoded, other escapes in uppercase hex,
+  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
+  segment, or an escaped slash under `EscapedSlashes::Reject` has no
+  canonical form. Nothing calls them yet, so request handling and config
+  loading are unchanged.
+
 - `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
   build, so a policy can `fetch` metadata without the whole `policy-builtins`
   bundle.
@@ -94,63 +102,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `..Default::default()` in snapshot literals shared across feature sets.
 
 ### Changed
-
-- HTTP listeners take two settings for request paths:
-  `path_normalization: canonical | none` (default `canonical`) and
-  `escaped_slashes: reject | keep` (default `reject`). They are refused on TCP
-  and UDP listeners. Praxis logs a warning at startup and on reload for each listener
-  that sets `none` or `keep`. Request handling does not change yet: admission
-  starts canonicalizing paths in a follow-up release.
-
-  ```yaml
-  listeners:
-    - name: api
-      address: "0.0.0.0:8080"
-      filter_chains: [main]
-      escaped_slashes: keep   # forward /group%2Fproject unchanged
-  ```
-
-- `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
-  canonical form of a request path: `/` runs merged, `.` segments dropped,
-  escapes of unreserved characters decoded, other escapes in uppercase hex,
-  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
-  segment, or an escaped slash under `reject` has no canonical form.
-
-- Config load refuses a rule path that a `canonical` listener could never
-  deliver: a router `path` or `path_prefix`, a `head_classifier` rule
-  `path_prefix`, or a `when`/`unless` path in any chain the listener reaches.
-  The error names the listener, the chain, the key path within the chain
-  (such as `filters[1].routes[0].path_prefix`) and the path. For a path with
-  a canonical spelling, the error gives it. A backslash, a malformed escape, a
-  `..` segment, or an escaped slash under `reject` has none, so the error gives
-  the reason and the fix instead. A reload that adds such a path is refused
-  and the old config keeps serving.
-
-  **Migration:** write the path the way the error suggests (`//admin` becomes
-  `/admin`, `/a%3ab` becomes `/a%3Ab`, `/%7Euser` becomes `/~user`).
-  A path with `%2F` or `%5C` needs `escaped_slashes: keep` on the listener
-  and uppercase hex. A chain used only by `path_normalization: none`
-  listeners is not checked. Rewrite targets are not checked: if a
-  `path_rewrite` or `url_rewrite` earlier in the chain produces the old
-  spelling (`/%61dmin`), change its target to the new one (`/admin`) too, or
-  the router compares the rewritten path against the new rule and misses.
-
-  Request paths are not canonicalized yet, and routes and `when`/`unless`
-  conditions compare them literally. Until admission starts canonicalizing, a
-  request still sent in the old spelling (`/%7Euser`) misses the rewritten
-  rule (`/~user`). Before upgrading, confirm clients send the canonical
-  spelling. If they don't, either set `path_normalization: none` on the
-  listener to keep the existing rule unchecked, or wait for the release that
-  canonicalizes request paths.
-
-  For a security filter gated by a `when` path, a miss means the filter is
-  skipped, not refused: after `/%61dmin` becomes `/admin`, a request sent as
-  `/%61dmin` skips the filter and can reach a catch-all route and an
-  upstream that decodes it to `/admin`. Any other spelling could already do
-  this before the change, whatever clients normally send. Until request paths
-  are canonicalized, make such filters fail closed: run them unconditionally,
-  or list the exempt paths with `unless` so an unexpected spelling still gets
-  the filter.
 
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 

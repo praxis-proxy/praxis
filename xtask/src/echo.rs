@@ -83,14 +83,6 @@ fn build_config(args: &Args) -> Config {
 /// Build the echo listener bound to `address`.
 fn echo_listener(address: &str) -> Listener {
     Listener {
-        upgrade_policy: None,
-        path_normalization: None,
-        escaped_slashes: None,
-        address: address.into(),
-        cluster: None,
-        http1_only: false,
-        downstream_keepalive_timeout_ms: None,
-        downstream_read_timeout_ms: None,
         filter_chains: vec!["echo".into()],
         ..Listener::new("echo", address)
     }

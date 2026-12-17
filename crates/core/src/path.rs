@@ -5,11 +5,29 @@
 
 use std::borrow::Cow;
 
-use crate::config::EscapedSlashes;
+// -----------------------------------------------------------------------------
+// Types
+// -----------------------------------------------------------------------------
 
-// -----------------------------------------------------------------------------
-// Errors
-// -----------------------------------------------------------------------------
+/// What canonicalization does with escaped path separators (`%2F`, `%5C`).
+///
+/// ```
+/// use praxis_core::path::EscapedSlashes;
+///
+/// assert_eq!(EscapedSlashes::default(), EscapedSlashes::Reject);
+/// ```
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EscapedSlashes {
+    /// Refuse a path containing `%2F` or `%5C`.
+    #[default]
+    Reject,
+
+    /// Keep `%2F` and `%5C` with uppercase hex, refusing a path in which any
+    /// piece between separators is `.` or `..`. An upstream that decodes
+    /// `%2F` into `/` sees more segments than a rule on the canonical path
+    /// judged, so a rule on `/a/b` does not cover `/a%2Fb`.
+    Keep,
+}
 
 /// Why a path has no safe canonical form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -53,9 +71,12 @@ pub enum PathCanonError {
 /// refuse (`..`, `%2E%2E`, `.%2e`, `%2e.`), so a configured path checked here is
 /// held to the same rule as a request. Returns [`Cow::Borrowed`] exactly
 /// when the path is already canonical; the empty string is returned as is.
+/// Only a plain ASCII path with no `%`, `\`, `//` or dot segment skips
+/// allocation; any other path is rebuilt before it is compared, even when
+/// the result is borrowed.
 ///
 /// ```
-/// use praxis_core::{config::EscapedSlashes, path::canonicalize_path};
+/// use praxis_core::path::{EscapedSlashes, canonicalize_path};
 ///
 /// let out = canonicalize_path("//a/./%62/caf%c3%a9", EscapedSlashes::Reject).unwrap();
 /// assert_eq!(out, "/a/b/caf%C3%A9");
@@ -89,7 +110,7 @@ pub fn canonicalize_path(path: &str, slashes: EscapedSlashes) -> Result<Cow<'_, 
 /// True exactly when [`canonicalize_path`] returns the input borrowed.
 ///
 /// ```
-/// use praxis_core::{config::EscapedSlashes, path::is_canonical_path};
+/// use praxis_core::path::{EscapedSlashes, is_canonical_path};
 ///
 /// assert!(is_canonical_path("/a/b", EscapedSlashes::Reject));
 /// assert!(!is_canonical_path("/a//b", EscapedSlashes::Reject));
@@ -97,6 +118,10 @@ pub fn canonicalize_path(path: &str, slashes: EscapedSlashes) -> Result<Cow<'_, 
 pub fn is_canonical_path(path: &str, slashes: EscapedSlashes) -> bool {
     matches!(canonicalize_path(path, slashes), Ok(Cow::Borrowed(_)))
 }
+
+// -----------------------------------------------------------------------------
+// Utilities
+// -----------------------------------------------------------------------------
 
 /// Fast path: plain ASCII with no escape, backslash, `//` or dot segment.
 fn needs_no_rewrite(path: &str) -> bool {
@@ -201,63 +226,12 @@ fn push_encoded(out: &mut String, byte: u8) {
 mod tests {
     use std::borrow::Cow;
 
-    use super::{PathCanonError, canonicalize_path, is_canonical_path};
-    use crate::config::EscapedSlashes::{self, Keep, Reject};
+    use proptest::prelude::*;
 
-    const REWRITES: &[(&str, &str)] = &[
-        ("/a/%2E/b", "/a/b"),
-        ("/a/%2e/b", "/a/b"),
-        ("/x/.", "/x/"),
-        ("/caf%c3%a9", "/caf%C3%A9"),
-        ("/café", "/caf%C3%A9"),
-        ("/a%3ab", "/a%3Ab"),
-        ("/%7Euser", "/~user"),
-        ("/%61dmin", "/admin"),
-        ("/%2Eadmin", "/.admin"),
-        ("/a%2b", "/a%2B"),
-        ("//", "/"),
-        ("//admin", "/admin"),
-        ("///a", "/a"),
-        ("/a//", "/a/"),
-        ("/./", "/"),
-        ("/.", "/"),
-        ("/./admin", "/admin"),
-        ("/a/.", "/a/"),
-        ("/a/./.", "/a/"),
-    ];
-
-    const UNCHANGED: &[&str] = &["", "/", "/a/", "/a/b", "/a%20b", "/a%3Ab", "/caf%C3%A9", "/a/%252e/b"];
-
-    const SEPARATORS: &[(&str, &str)] = &[
-        ("/a%2fb", "/a%2Fb"),
-        ("/a%2Fb", "/a%2Fb"),
-        ("/a%5cb", "/a%5Cb"),
-        ("/a%5Cb", "/a%5Cb"),
-        ("/step2/admin%2f", "/step2/admin%2F"),
-        ("/group%2fproject", "/group%2Fproject"),
-        (
-            "/api/v4/projects/group%2fproject//x",
-            "/api/v4/projects/group%2Fproject/x",
-        ),
-    ];
-
-    const KEEP_DOT_PIECES: &[&str] = &["/a/..%2Fb", "/a/.%2Fb", "/a/%2e%2e%5Cb", "/a/b%2F."];
-
-    const ERRORS: &[(&str, PathCanonError)] = &[
-        ("/a\\b", PathCanonError::Backslash),
-        ("\\", PathCanonError::Backslash),
-        ("%", PathCanonError::MalformedEscape),
-        ("/a%", PathCanonError::MalformedEscape),
-        ("/a%4", PathCanonError::MalformedEscape),
-        ("/a%zz", PathCanonError::MalformedEscape),
-        ("/a%g0", PathCanonError::MalformedEscape),
-        ("/a/../b", PathCanonError::DotDot),
-        ("/a/%2e%2e/b", PathCanonError::DotDot),
-        ("/a/%2e%2e/b%2f", PathCanonError::DotDot),
-        ("/..", PathCanonError::DotDot),
-        ("/a/.%2e/b", PathCanonError::DotDot),
-        ("/a/%2E./b", PathCanonError::DotDot),
-    ];
+    use super::{
+        EscapedSlashes::{self, Keep, Reject},
+        PathCanonError, canonicalize_path, is_canonical_path,
+    };
 
     #[test]
     fn rewrites_into_canonical_form() -> Result<(), PathCanonError> {
@@ -379,72 +353,122 @@ mod tests {
         Ok(())
     }
 
-    // -------------------------------------------------------------------------
-    // Properties
-    // -------------------------------------------------------------------------
-
-    mod properties {
-        use proptest::prelude::*;
-
-        use super::*;
-
-        /// One path segment: ordinary text, a dot segment in any spelling,
-        /// an empty segment (a repeated `/`), an escape of any byte in
-        /// either hex case, an escaped separator, raw or escaped UTF-8, or a
-        /// malformed escape.
-        fn segment() -> impl Strategy<Value = String> {
-            prop_oneof![
-                "[a-zA-Z0-9_~-]{1,4}",
-                prop::sample::select(vec![".", "..", "%2e", "%2E", ".%2e", "%2e."]).prop_map(str::to_owned),
-                Just(String::new()),
-                any::<u8>().prop_map(|byte| format!("%{byte:02x}")),
-                any::<u8>().prop_map(|byte| format!("%{byte:02X}")),
-                prop::sample::select(vec!["%2f", "%2F", "%5c", "%5C"]).prop_map(str::to_owned),
-                prop::sample::select(vec!["é", "caf%c3%a9", "日本", "%e2%82%ac"]).prop_map(str::to_owned),
-                prop::sample::select(vec!["%", "%g1", "%4"]).prop_map(str::to_owned),
-            ]
-        }
-
-        /// An absolute path of up to eight generated segments.
-        fn path() -> impl Strategy<Value = String> {
-            prop::collection::vec(segment(), 0..=8).prop_map(|segments| format!("/{}", segments.join("/")))
-        }
-
-        /// Either escaped-slash mode.
-        fn mode() -> impl Strategy<Value = EscapedSlashes> {
-            prop_oneof![Just(Reject), Just(Keep)]
-        }
-
-        proptest! {
-            #[test]
-            fn canonical_output_is_a_borrowed_fixed_point(input in path(), slashes in mode()) {
-                if let Ok(out) = canonicalize_path(&input, slashes) {
-                    let again = canonicalize_path(&out, slashes);
-                    prop_assert!(
-                        matches!(again, Ok(Cow::Borrowed(same)) if same == &*out),
-                        "{out:?} from {input:?} under {slashes:?} must canonicalize to itself, borrowed: {again:?}"
-                    );
-                    assert_canonical_shape(&out, slashes);
-                }
-            }
-
-            #[test]
-            fn borrowed_exactly_when_canonical(input in path(), slashes in mode()) {
-                let borrowed = matches!(canonicalize_path(&input, slashes), Ok(Cow::Borrowed(_)));
-                prop_assert_eq!(
-                    borrowed,
-                    is_canonical_path(&input, slashes),
-                    "is_canonical_path must agree with a borrowed result for {:?} under {:?}",
-                    input,
-                    slashes
+    proptest! {
+        #[test]
+        fn canonical_output_is_a_borrowed_fixed_point(input in path(), slashes in mode()) {
+            if let Ok(out) = canonicalize_path(&input, slashes) {
+                let again = canonicalize_path(&out, slashes);
+                prop_assert!(
+                    matches!(again, Ok(Cow::Borrowed(same)) if same == &*out),
+                    "{out:?} from {input:?} under {slashes:?} must canonicalize to itself, borrowed: {again:?}"
                 );
+                assert_canonical_shape(&out, slashes);
             }
+        }
+
+        #[test]
+        fn borrowed_exactly_when_canonical(input in path(), slashes in mode()) {
+            let borrowed = matches!(canonicalize_path(&input, slashes), Ok(Cow::Borrowed(_)));
+            prop_assert_eq!(
+                borrowed,
+                is_canonical_path(&input, slashes),
+                "is_canonical_path must agree with a borrowed result for {:?} under {:?}",
+                input,
+                slashes
+            );
         }
     }
 
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// Paths that canonicalize to a different spelling, with that spelling.
+    const REWRITES: &[(&str, &str)] = &[
+        ("/a/%2E/b", "/a/b"),
+        ("/a/%2e/b", "/a/b"),
+        ("/x/.", "/x/"),
+        ("/caf%c3%a9", "/caf%C3%A9"),
+        ("/café", "/caf%C3%A9"),
+        ("/a%3ab", "/a%3Ab"),
+        ("/%7Euser", "/~user"),
+        ("/%61dmin", "/admin"),
+        ("/%2Eadmin", "/.admin"),
+        ("/a%2b", "/a%2B"),
+        ("//", "/"),
+        ("//admin", "/admin"),
+        ("///a", "/a"),
+        ("/a//", "/a/"),
+        ("/./", "/"),
+        ("/.", "/"),
+        ("/./admin", "/admin"),
+        ("/a/.", "/a/"),
+        ("/a/./.", "/a/"),
+    ];
+
+    /// Paths that are already canonical under either mode.
+    const UNCHANGED: &[&str] = &["", "/", "/a/", "/a/b", "/a%20b", "/a%3Ab", "/caf%C3%A9", "/a/%252e/b"];
+
+    /// Paths holding an escaped separator, with their `keep` spelling.
+    const SEPARATORS: &[(&str, &str)] = &[
+        ("/a%2fb", "/a%2Fb"),
+        ("/a%2Fb", "/a%2Fb"),
+        ("/a%5cb", "/a%5Cb"),
+        ("/a%5Cb", "/a%5Cb"),
+        ("/step2/admin%2f", "/step2/admin%2F"),
+        ("/group%2fproject", "/group%2Fproject"),
+        (
+            "/api/v4/projects/group%2fproject//x",
+            "/api/v4/projects/group%2Fproject/x",
+        ),
+    ];
+
+    /// Paths with a dot piece between escaped separators.
+    const KEEP_DOT_PIECES: &[&str] = &["/a/..%2Fb", "/a/.%2Fb", "/a/%2e%2e%5Cb", "/a/b%2F."];
+
+    /// Paths with no canonical form under either mode, with the refusal.
+    const ERRORS: &[(&str, PathCanonError)] = &[
+        ("/a\\b", PathCanonError::Backslash),
+        ("\\", PathCanonError::Backslash),
+        ("%", PathCanonError::MalformedEscape),
+        ("/a%", PathCanonError::MalformedEscape),
+        ("/a%4", PathCanonError::MalformedEscape),
+        ("/a%zz", PathCanonError::MalformedEscape),
+        ("/a%g0", PathCanonError::MalformedEscape),
+        ("/a/../b", PathCanonError::DotDot),
+        ("/a/%2e%2e/b", PathCanonError::DotDot),
+        ("/a/%2e%2e/b%2f", PathCanonError::DotDot),
+        ("/..", PathCanonError::DotDot),
+        ("/a/.%2e/b", PathCanonError::DotDot),
+        ("/a/%2E./b", PathCanonError::DotDot),
+    ];
+
+    /// One path segment: ordinary text, a dot segment in any spelling,
+    /// an empty segment (a repeated `/`), an escape of any byte in
+    /// either hex case, an escaped separator, raw or escaped UTF-8, or a
+    /// malformed escape.
+    fn segment() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[a-zA-Z0-9_~-]{1,4}",
+            prop::sample::select(vec![".", "..", "%2e", "%2E", ".%2e", "%2e."]).prop_map(str::to_owned),
+            Just(String::new()),
+            any::<u8>().prop_map(|byte| format!("%{byte:02x}")),
+            any::<u8>().prop_map(|byte| format!("%{byte:02X}")),
+            prop::sample::select(vec!["%2f", "%2F", "%5c", "%5C"]).prop_map(str::to_owned),
+            prop::sample::select(vec!["é", "caf%c3%a9", "日本", "%e2%82%ac"]).prop_map(str::to_owned),
+            prop::sample::select(vec!["%", "%g1", "%4"]).prop_map(str::to_owned),
+        ]
+    }
+
+    /// An absolute path of up to eight generated segments.
+    fn path() -> impl Strategy<Value = String> {
+        prop::collection::vec(segment(), 0..=8).prop_map(|segments| format!("/{}", segments.join("/")))
+    }
+
+    /// Either escaped-slash mode.
+    fn mode() -> impl Strategy<Value = EscapedSlashes> {
+        prop_oneof![Just(Reject), Just(Keep)]
+    }
 
     /// Assert `out` is a fixed point with no merged-away or decodable spelling.
     fn assert_canonical_shape(out: &str, slashes: EscapedSlashes) {
