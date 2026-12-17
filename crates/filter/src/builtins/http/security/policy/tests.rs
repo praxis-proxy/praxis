@@ -7994,10 +7994,13 @@ fn the_lower_ceiling_binds_when_both_apply() {
     )
     .expect("filter should construct");
 
-    assert!(matches!(
-        filter.request_body_mode(),
-        BodyMode::StreamBuffer { max_bytes: Some(4096) }
-    ));
+    assert!(
+        matches!(
+            filter.request_body_mode(),
+            BodyMode::StreamBuffer { max_bytes: Some(4096) }
+        ),
+        "the smaller of the two ceilings must win",
+    );
 }
 
 #[test]
