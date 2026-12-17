@@ -3225,10 +3225,11 @@ async fn a_routed_credential_never_goes_to_a_staged_url() {
 
     let unbound = run("- filter: test_requiring_router").await;
     staged_backend.abort();
-    assert!(
-        unbound.is_ok(),
-        "with no binder in the chain, the staged URL is dialed as before"
-    );
+    let Ok(crate::CalloutResponse::Buffered(response)) = unbound else {
+        panic!("with no binder in the chain, the staged URL is dialed as before");
+    };
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, bytes::Bytes::from_static(b"staged"));
 }
 
 #[tokio::test]
