@@ -41,14 +41,17 @@ pub type FilterContext<'a> = HttpFilterContext<'a>;
 /// filters still enforce each stage's outcome on the individual request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestPolicyStage {
-    /// Admit a caller before any protected resource lookup.
-    Authenticate,
-    /// Resolve a resource without performing the protected action.
+    /// Resolve a body-dependent target without performing the protected
+    /// action. Requires authentication to have already happened before this
+    /// stage's body-dependent work (e.g. discovery) runs, so a chain with
+    /// this stage needs an unconditional [`Authorize`](Self::Authorize)
+    /// stage that authenticates at the request head.
     Resolve,
-    /// Authorize the request using verified identity and resource facts.
+    /// Authenticate at the request head when the filter needs to, then
+    /// authorize the request using verified identity and the facts every
+    /// preceding [`Resolve`](Self::Resolve) stage published, once the body
+    /// phase completes.
     Authorize,
-    /// Perform the authorized action on the resolved resource.
-    Dispatch,
 }
 
 /// A filter that participates in HTTP request/response processing.
@@ -94,10 +97,6 @@ pub trait HttpFilter: Send + Sync {
     fn request_policy_stage(&self) -> Option<RequestPolicyStage> {
         None
     }
-
-    /// Enable request identity handoff for a validated split policy chain.
-    #[doc(hidden)]
-    fn enable_request_policy_identity_handoff(&mut self) {}
 
     /// Bind state shared by identical sticky-session configurations in this
     /// candidate pipeline generation. Called during pipeline construction,

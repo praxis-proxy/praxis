@@ -206,11 +206,97 @@ fn validate_jwks_key(key: &serde_json::Value, name: &str, can_fetch: bool) -> Re
     Ok(())
 }
 
+// -----------------------------------------------------------------------------
+// Global tool wildcard synthesis
+// -----------------------------------------------------------------------------
+
+/// Literal wildcard pattern PPE's route matcher treats as "every tool".
+const TOOL_WILDCARD: &str = "*";
+
+/// For `authenticate_at_head: required`, add an internal `tool: "*"` route so
+/// a `global:` block that declares `authorization.pre_invocation` also runs
+/// against a resolved MCP `tools/call` with real CMF arguments and the
+/// trusted facts a resolver stage published, instead of only the
+/// entity-less `http.request` hook the `global:` visitor installs on its
+/// own (which carries no `args.*`).
+///
+/// A no-op when the document already declares no
+/// `global.authorization.pre_invocation` (nothing to extend), or already
+/// matches every tool name itself (an explicit route, including the
+/// operator's own wildcard, always keeps its standard precedence over this
+/// internal one, so adding a second wildcard would only be redundant).
+///
+/// # Errors
+///
+/// Returns [`FilterError`] when `yaml` cannot be parsed or the synthesized
+/// document cannot be rendered back to YAML.
+pub(super) fn synthesize_global_tool_wildcard(yaml: &str) -> Result<String, FilterError> {
+    let mut document: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|error| -> FilterError {
+        format!("policy: authenticate_at_head: required could not parse the policy document: {error}").into()
+    })?;
+    if !declares_global_pre_invocation(&document) || declares_tool_wildcard_route(&document) {
+        return Ok(yaml.to_owned());
+    }
+    let Some(root) = document.as_mapping_mut() else {
+        return Ok(yaml.to_owned());
+    };
+    let routes = root
+        .entry(serde_yaml::Value::String("routes".to_owned()))
+        .or_insert_with(|| serde_yaml::Value::Sequence(Vec::new()));
+    let Some(routes) = routes.as_sequence_mut() else {
+        return Ok(yaml.to_owned());
+    };
+    let mut route = serde_yaml::Mapping::new();
+    route.insert(
+        serde_yaml::Value::String("tool".to_owned()),
+        serde_yaml::Value::String(TOOL_WILDCARD.to_owned()),
+    );
+    routes.push(serde_yaml::Value::Mapping(route));
+    serde_yaml::to_string(&document).map_err(|error| {
+        format!("policy: authenticate_at_head: required could not render the synthesized tool wildcard route: {error}")
+            .into()
+    })
+}
+
+/// Whether `global.authorization.pre_invocation` declares at least one step.
+fn declares_global_pre_invocation(document: &serde_yaml::Value) -> bool {
+    document
+        .get("global")
+        .and_then(|global| global.get("authorization"))
+        .and_then(|authorization| authorization.get("pre_invocation"))
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|steps| !steps.is_empty())
+}
+
+/// Whether any declared `routes[].tool` already matches every tool name.
+fn declares_tool_wildcard_route(document: &serde_yaml::Value) -> bool {
+    document
+        .get("routes")
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|routes| routes.iter().any(|route| tool_matches_wildcard(route.get("tool"))))
+}
+
+/// Whether a route's `tool:` selector is the wildcard itself, as a scalar or
+/// a member of a list of patterns.
+fn tool_matches_wildcard(tool: Option<&serde_yaml::Value>) -> bool {
+    match tool {
+        Some(serde_yaml::Value::String(pattern)) => pattern == TOOL_WILDCARD,
+        Some(serde_yaml::Value::Sequence(patterns)) => {
+            patterns.iter().any(|pattern| pattern.as_str() == Some(TOOL_WILDCARD))
+        },
+        _ => false,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Head identity blocker
+// -----------------------------------------------------------------------------
+
 /// Return a section-specific reason to defer identity resolution to the route.
 ///
 /// Assumes inherited authentication steps decide consistently across HTTP and
 /// entity routes.
-pub(super) fn head_identity_blocker(policy: &PolicyConfig) -> Option<String> {
+pub(super) fn head_identity_blocker(policy: &PolicyConfig, global_only: bool) -> Option<String> {
     let global = &policy.global;
     let sections = sorted(&global.defaults, "global.defaults")
         .chain(sorted(&global.bundles, "groups"))
@@ -225,7 +311,9 @@ pub(super) fn head_identity_blocker(policy: &PolicyConfig) -> Option<String> {
     sections
         .chain(routes)
         .find_map(|(section, auth, http_route)| {
-            if http_route || section == "global.defaults.http" {
+            if global_only {
+                Some(format!("`{section}` declares route-dependent authentication"))
+            } else if http_route || section == "global.defaults.http" {
                 Some(format!("`{section}` adds authentication on the http coordinates"))
             } else {
                 auth.replace_inherited
