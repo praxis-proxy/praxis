@@ -9,7 +9,7 @@ use http::{HeaderMap, Method};
 use http_body_util::{BodyExt as _, Empty};
 use praxis_core::{
     config::Cluster, connectivity::peer::AddressResolutionError, egress::UpstreamPeerError,
-    health::build_health_registry,
+    health::build_health_registry, subrequest::SubRequestClient,
 };
 use praxis_tls::{
     CaConfig, ClientCertMode, ListenerTls,
@@ -92,7 +92,7 @@ async fn callout_identity_never_comes_from_the_inference_client() -> Result<(), 
         let mut request = make_request(Method::GET, "https://attacker.example/inference");
         request.headers.insert(HOST, "attacker.example".parse()?);
         let call = cluster.prepare(&make_filter_context(&request))?;
-        let (upstream, _) = call.selected.ok_or("missing selection")?;
+        let upstream = call.selected.ok_or("missing selection")?.upstream;
         let tls = upstream.tls.as_ref().ok_or("missing TLS")?;
         assert_eq!(
             praxis_core::connectivity::peer::tls_server_name(tls, &upstream.address)?,
@@ -108,7 +108,7 @@ async fn callout_identity_never_comes_from_the_inference_client() -> Result<(), 
 }
 
 #[tokio::test]
-async fn bidirectional_tonic_rpc_responds_before_upload_eof_and_reuses_connection() -> Result<(), FilterError> {
+async fn bidirectional_tonic_rpc_responds_before_upload_eof_without_reusing_upload_data() -> Result<(), FilterError> {
     let server = Server::start(None, false).await?;
     let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "max_connections: 1")?)?;
     let client = GrpcCluster::new(cluster.clone())?;
@@ -129,8 +129,8 @@ async fn bidirectional_tonic_rpc_responds_before_upload_eof_and_reuses_connectio
     }
     assert_eq!(
         server.accepted.load(Ordering::SeqCst),
-        1,
-        "sequential RPCs share one connection"
+        2,
+        "a DATA-bearing RPC closes because Hyper exposes no final-write drain signal"
     );
     Ok(())
 }
@@ -205,7 +205,7 @@ async fn cluster_setup_timeout_bounds_a_stalled_tls_handshake() -> Result<(), Fi
 
 #[tokio::test]
 async fn cancellation_releases_an_upload_blocked_by_http2_flow_control() -> Result<(), FilterError> {
-    let server = Server::start_with_window(None, false, 0).await?;
+    let server = Server::start_with_window(None, false, 0, false).await?;
     let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "max_connections: 1")?)?;
     let client = GrpcCluster::new(cluster.clone())?;
     let (sender, replies) = open(&client).await?;
@@ -266,6 +266,89 @@ async fn server_trust_hostname_and_h2_alpn_fail_closed() -> Result<(), FilterErr
 }
 
 #[tokio::test]
+async fn runtime_ca_applies_without_overriding_a_cluster_ca() -> Result<(), FilterError> {
+    praxis_tls::provider::install();
+    let certs = gen_test_certs();
+    let stranger = gen_test_certs();
+    let server = Server::start(Some(acceptor(&certs, false, true)?), false).await?;
+    let runtime_ca = Arc::new(CachedCaCerts::from_pem_file(
+        certs.ca_cert_path.to_str().ok_or("CA path")?,
+    )?);
+    let transport = SubRequestClient::new(crate::test_support::connector(1, None)).with_upstream_ca(runtime_ca);
+    let runtime_cluster = GrpcCluster::new(ClusterRef::resolve(&config(
+        &server.address.to_string(),
+        "tls: {sni: localhost}",
+    )?)?)?;
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.subrequest_client = Some(&transport);
+    let (sender, mut replies) = open_with_context(&runtime_cluster, &ctx).await?;
+    sender.send("runtime CA".to_owned()).await?;
+    assert_eq!(next(&mut replies).await?, Some("runtime CA".to_owned()));
+    drop(sender);
+    assert_eq!(next(&mut replies).await?, None);
+
+    let cluster_ca = GrpcCluster::new(ClusterRef::resolve(&config(
+        &server.address.to_string(),
+        &tls_config(&stranger, None, "localhost"),
+    )?)?)?;
+    assert!(
+        open_with_context(&cluster_ca, &ctx).await.is_err(),
+        "the cluster CA takes precedence over runtime trust"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn trailers_only_reply_reports_health_and_reuses_an_empty_upload() -> Result<(), FilterError> {
+    let server = Server::start_trailers_only().await?;
+    let config = config(
+        &server.address.to_string(),
+        "health_check:\n  type: tcp\n  passive_healthy_threshold: 1",
+    )?;
+    let registry = build_health_registry(std::slice::from_ref(&config));
+    let cluster = ClusterRef::resolve(&config)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.health_registry = Some(&registry);
+    let health = registry.get("rpc").ok_or("missing health")?;
+    let endpoint = health.endpoints().first().ok_or("missing health endpoint")?;
+
+    for _round in 0..2 {
+        trailers_only_call(&client, &ctx, &cluster, endpoint).await?;
+    }
+    assert_eq!(
+        server.accepted.load(Ordering::SeqCst),
+        1,
+        "empty uploads can reuse a connection"
+    );
+    Ok(())
+}
+
+/// Verify a trailers-only RPC restores passive health before Tonic reads its body.
+async fn trailers_only_call(
+    client: &GrpcCluster,
+    ctx: &HttpFilterContext<'_>,
+    cluster: &ClusterRef,
+    endpoint: &praxis_core::health::EndpointHealth,
+) -> Result<(), FilterError> {
+    endpoint.mark_unhealthy();
+    let mut call = client.prepare(ctx)?;
+    let response = call
+        .call(Request::builder().uri("/test.Echo/Chat").body(Empty::<Bytes>::new())?)
+        .await?;
+    assert!(
+        response.body().is_end_stream(),
+        "the response ends in its initial headers"
+    );
+    drop(response);
+    released(cluster).await?;
+    assert!(endpoint.is_healthy(), "transport success restores passive health");
+    Ok(())
+}
+
+#[tokio::test]
 async fn checked_dns_rejects_rebinding_even_for_a_trusted_private_service() -> Result<(), FilterError> {
     let hostname = "grpc-policy-test.example";
     let config = config(
@@ -275,7 +358,7 @@ async fn checked_dns_rejects_rebinding_even_for_a_trusted_private_service() -> R
     let client = GrpcCluster::new(ClusterRef::resolve(&config)?)?;
     let request = make_request(Method::GET, "/");
     let call = client.prepare(&make_filter_context(&request))?;
-    let (upstream, _) = call.selected.ok_or("missing selection")?;
+    let upstream = call.selected.ok_or("missing selection")?.upstream;
     praxis_core::connectivity::peer::seed_dns(hostname, &["10.20.30.40".parse()?]);
     assert_eq!(
         PeerSpec::from_upstream(&upstream, false).await?.address.ip(),
@@ -370,7 +453,15 @@ fn config(address: &str, extra: &str) -> Result<Cluster, FilterError> {
 /// Open a real tonic streaming RPC without sending its first message yet.
 async fn open(client: &GrpcCluster) -> Result<(mpsc::Sender<String>, tonic::Streaming<String>), FilterError> {
     let request = make_request(Method::GET, "/");
-    let call = client.prepare(&make_filter_context(&request))?;
+    open_with_context(client, &make_filter_context(&request)).await
+}
+
+/// Open the RPC using the policy captured in an existing filter context.
+async fn open_with_context(
+    client: &GrpcCluster,
+    ctx: &HttpFilterContext<'_>,
+) -> Result<(mpsc::Sender<String>, tonic::Streaming<String>), FilterError> {
+    let call = client.prepare(ctx)?;
     let mut grpc = tonic::client::Grpc::new(call);
     let (sender, receiver) = mpsc::channel(1);
     let response = tokio::time::timeout(
@@ -462,7 +553,12 @@ struct Server {
 impl Server {
     /// Start an echo/reset service over plaintext or TLS.
     async fn start(tls: Option<tokio_rustls::TlsAcceptor>, reset: bool) -> Result<Self, FilterError> {
-        Self::start_with_window(tls, reset, 65_535).await
+        Self::start_with_window(tls, reset, 65_535, false).await
+    }
+
+    /// Start a server that returns gRPC status in its initial terminal headers.
+    async fn start_trailers_only() -> Result<Self, FilterError> {
+        Self::start_with_window(None, false, 65_535, true).await
     }
 
     /// A zero receive window leaves the client's upload waiting for H2 capacity.
@@ -474,6 +570,7 @@ impl Server {
         tls: Option<tokio_rustls::TlsAcceptor>,
         reset: bool,
         window: u32,
+        trailers_only: bool,
     ) -> Result<Self, FilterError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -490,10 +587,10 @@ impl Server {
                 connections.spawn(async move {
                     if let Some(tls) = tls {
                         if let Ok(stream) = tls.accept(socket).await {
-                            let _result = Box::pin(serve(stream, reset, requests, window)).await;
+                            let _result = Box::pin(serve(stream, reset, requests, window, trailers_only)).await;
                         }
                     } else {
-                        let _result = serve(socket, reset, requests, window).await;
+                        let _result = serve(socket, reset, requests, window, trailers_only).await;
                     }
                 });
             }
@@ -523,6 +620,7 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
     reset: bool,
     requests: Arc<AtomicUsize>,
     window: u32,
+    trailers_only: bool,
 ) -> Result<(), FilterError> {
     let mut connection = h2::server::Builder::new()
         .initial_window_size(window)
@@ -534,6 +632,14 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
         requests.fetch_add(1, Ordering::SeqCst);
         if reset {
             respond.send_reset(h2::Reason::INTERNAL_ERROR);
+            continue;
+        }
+        if trailers_only {
+            let response = Response::builder()
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "0")
+                .body(())?;
+            respond.send_response(response, true)?;
             continue;
         }
         let response = Response::builder()

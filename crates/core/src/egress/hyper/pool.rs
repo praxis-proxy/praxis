@@ -175,7 +175,7 @@ impl Pool {
     /// eviction order; one that is not takes the key's slot unless another
     /// usable HTTP/2 connection holds it.
     pub(super) fn put(&mut self, key: PoolKey, connection: Connection) {
-        if connection.protocol() == Protocol::Http2 && !self.take_shared_slot(&key, &connection) {
+        if connection.protocol() == Protocol::Http2 && !key.exclusive && !self.take_shared_slot(&key, &connection) {
             return;
         }
 
@@ -490,6 +490,28 @@ mod tests {
         assert!(
             checked_out.is_same(&first_handle),
             "the usable connection already pooled keeps the slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn exclusive_http2_connections_keep_their_individual_pool_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = http2_peer(&listener);
+        let key = PoolKey::exclusive(&peer);
+        let mut pool = Pool::new(4);
+        let first = http2_connection(&peer, &listener).await;
+        let second = http2_connection(&peer, &listener).await;
+
+        pool.put(key.clone(), first);
+        pool.put(key.clone(), second);
+        let pooled = pool.len();
+        let newest = pool.checkout_exclusive(&key, Instant::now()).unwrap();
+        let oldest = pool.checkout_exclusive(&key, Instant::now()).unwrap();
+
+        assert_eq!(pooled, 2, "each exclusive connection keeps an idle slot");
+        assert!(
+            !newest.is_same(&oldest),
+            "exclusive checkouts receive distinct connections"
         );
     }
 

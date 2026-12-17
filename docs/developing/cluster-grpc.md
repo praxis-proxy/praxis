@@ -29,9 +29,10 @@ does not install a local timer in this transport.
   ALPN `h2` and cannot fall back to HTTP/1.1 or plaintext.
 - Use the existing `tls.ca`, `tls.sni` and `tls.client_cert` fields for private
   trust and mTLS. Verification is required when TLS is configured. Without
-  `tls.ca`, this connector uses system roots, not the proxy's runtime
-  `upstream_ca_file`. TLS files are cached when the cluster is resolved;
-  rebuild the pipeline to rotate them.
+  `tls.ca`, this connector uses the runtime `upstream_ca_file` captured from
+  the filter context; a cluster CA takes precedence. It uses system roots only
+  when neither is configured. TLS files are cached when the cluster is
+  resolved; rebuild the pipeline to rotate them.
 - Authority comes from `http.authority` or the selected endpoint. TLS identity
   comes from explicit `tls.sni`, configured authority, or the endpoint. The
   triggering request's `Host` and URI cannot choose either identity.
@@ -51,19 +52,20 @@ does not install a local timer in this transport.
 Unsupported settings fail construction: `http.base_path`, read/write timeouts,
 `tls.verify: false`, and explicit retry policies other than `max_retries: 0`.
 No RPC is replayed, including a refused stream or failed connection. Start a
-new RPC to select again; a compatible pooled connection may be reused.
+new RPC to select again.
 
 Each active RPC reserves one HTTP/2 connection. Cleanly completed connections
-are pooled for subsequent RPCs, but concurrent RPCs do not multiplex. This
-allows cancellation to close an upload even while its peer withholds HTTP/2
-flow-control credit, without cancelling another call. Multiplexed duplex
-cancellation requires transport support beyond the current hyper API.
-An early response closes the connection if the upload body or any queued
-request data is still held by the transport, even after the body reports EOF.
+with an empty upload are pooled for subsequent RPCs, and the exclusive pool
+may retain more than one idle connection for a peer. A DATA-bearing upload
+closes its connection after the RPC: Hyper does not expose proof that h2's last
+socket write drained, so reusing it could let cancellation abort an earlier
+upload. Concurrent RPCs never multiplex. Multiplexed duplex cancellation and
+write-drain observation require transport support beyond the current Hyper API.
 
 Transport errors count toward passive health when the endpoint was contacted;
-clean response completion counts as transport success. gRPC application status
-codes are not endpoint-health signals. DNS/policy refusal and caller
+clean response completion, including trailers-only status in the initial
+headers, counts as transport success. gRPC application status codes are not
+endpoint-health signals. DNS/policy refusal and caller
 cancellation do not penalize endpoint health. Active probes remain separate:
 this API does not add TLS support to the existing gRPC health probe.
 

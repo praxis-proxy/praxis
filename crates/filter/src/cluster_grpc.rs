@@ -36,6 +36,7 @@ use praxis_core::{
     },
     health::ClusterHealthState,
 };
+use praxis_tls::CachedCaCerts;
 use tower_service::Service;
 
 use crate::{ClusterRef, FilterError, HttpFilterContext, cluster_ref::ClusterLease};
@@ -87,16 +88,20 @@ impl GrpcCluster {
             .health_registry
             .and_then(|registry| registry.get(self.cluster.name()))
             .cloned();
+        let trust_anchors = ctx
+            .subrequest_client
+            .and_then(praxis_core::subrequest::SubRequestClient::upstream_ca);
         Ok(GrpcCall {
             connector: self.connector.clone(),
-            selected: Some((
+            selected: Some(SelectedCall {
                 upstream,
-                Arc::new(RpcLease {
+                trust_anchors,
+                lease: Arc::new(RpcLease {
                     lease,
                     health,
                     reported: AtomicBool::new(false),
                 }),
-            )),
+            }),
         })
     }
 }
@@ -106,7 +111,17 @@ pub struct GrpcCall {
     /// The shared pool, independent of the downstream proxy backend.
     connector: HyperConnector,
     /// Consumed at dispatch; a second call is rejected rather than replayed.
-    selected: Option<(Upstream, Arc<RpcLease>)>,
+    selected: Option<SelectedCall>,
+}
+
+/// Selected destination and policy retained until its one service call starts.
+struct SelectedCall {
+    /// Destination fixed by the named cluster's selection.
+    upstream: Upstream,
+    /// Runtime roots used only when the cluster has no CA of its own.
+    trust_anchors: Option<Arc<CachedCaCerts>>,
+    /// Admission, endpoint load, and passive-health ownership.
+    lease: Arc<RpcLease>,
 }
 
 impl<B> Service<Request<B>> for GrpcCall
@@ -130,8 +145,8 @@ where
         let selected = self.selected.take();
         let connector = self.connector.clone();
         Box::pin(async move {
-            let (upstream, lease) = selected.ok_or("gRPC service already used; prepare a new RPC")?;
-            dispatch(&connector, upstream, lease, req).await
+            let selected = selected.ok_or("gRPC service already used; prepare a new RPC")?;
+            dispatch(&connector, selected, req).await
         })
     }
 }
@@ -206,41 +221,81 @@ impl RpcLease {
 /// Resolve policy before dialing, preserving a fixed destination for this RPC.
 async fn dispatch<B>(
     connector: &HyperConnector,
-    upstream: Upstream,
-    lease: Arc<RpcLease>,
-    mut request: Request<B>,
+    selected: SelectedCall,
+    request: Request<B>,
 ) -> Result<Response<RpcBody<DuplexBody>>, FilterError>
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let SelectedCall {
+        upstream,
+        trust_anchors,
+        lease,
+    } = selected;
     let budget = upstream.connection.connect_budget();
     let started = tokio::time::Instant::now();
-    let peer = tokio::time::timeout(budget, PeerSpec::from_upstream(&upstream, false)).await??;
-    *request.uri_mut() = rpc_uri(&upstream, request.uri())?;
-    request.headers_mut().remove(HOST);
-    let request = request.map(|body| RpcBody {
-        body: Box::pin(body),
-        lease: Some(Arc::clone(&lease)),
-        observe: false,
-    });
+    let peer = peer_for_call(&upstream, trust_anchors, budget).await?;
+    let request = rpc_request(request, &upstream, &lease)?;
     let remaining = budget.saturating_sub(started.elapsed());
-    let result = connector.send_duplex(&peer, request, remaining).await;
-    match result {
-        Ok(response) => Ok(response.map(|body| RpcBody {
-            body: Box::pin(body),
-            lease: Some(lease),
-            observe: true,
-        })),
+    match connector.send_duplex(&peer, request, remaining).await {
+        Ok(response) => Ok(finish_response(response, lease)),
         Err(error) => {
-            if matches!(
-                error,
-                EgressError::Connect(_) | EgressError::Io(_) | EgressError::Aborted(_) | EgressError::Refused(_)
-            ) {
-                lease.report(true);
-            }
+            report_transport_error(&lease, &error);
             Err(error.into())
         },
+    }
+}
+
+/// Resolve the selected cluster endpoint and attach the runtime trust policy.
+async fn peer_for_call(
+    upstream: &Upstream,
+    trust_anchors: Option<Arc<CachedCaCerts>>,
+    budget: std::time::Duration,
+) -> Result<PeerSpec, FilterError> {
+    let mut peer = tokio::time::timeout(budget, PeerSpec::from_upstream(upstream, false)).await??;
+    peer.trust_anchors = trust_anchors;
+    Ok(peer)
+}
+
+/// Preserve the cluster-owned destination while attaching RPC-lifetime state.
+fn rpc_request<B>(
+    mut request: Request<B>,
+    upstream: &Upstream,
+    lease: &Arc<RpcLease>,
+) -> Result<Request<RpcBody<B>>, FilterError>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+{
+    *request.uri_mut() = rpc_uri(upstream, request.uri())?;
+    request.headers_mut().remove(HOST);
+    Ok(request.map(|body| RpcBody {
+        body: Box::pin(body),
+        lease: Some(Arc::clone(lease)),
+        observe: false,
+    }))
+}
+
+/// Finish an already-ended response before Tonic can discard its body.
+fn finish_response(response: Response<DuplexBody>, lease: Arc<RpcLease>) -> Response<RpcBody<DuplexBody>> {
+    let ended = response.body().is_end_stream();
+    if ended {
+        lease.report(false);
+    }
+    response.map(|body| RpcBody {
+        body: Box::pin(body),
+        lease: (!ended).then_some(lease),
+        observe: true,
+    })
+}
+
+/// Count only a contacted peer's transport failure toward passive health.
+fn report_transport_error(lease: &RpcLease, error: &EgressError) {
+    if matches!(
+        error,
+        EgressError::Connect(_) | EgressError::Io(_) | EgressError::Aborted(_) | EgressError::Refused(_)
+    ) {
+        lease.report(true);
     }
 }
 

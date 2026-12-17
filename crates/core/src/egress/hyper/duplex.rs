@@ -51,6 +51,7 @@ where
             Upload {
                 body: Box::pin(body),
                 complete: Arc::clone(&guard.uploaded),
+                has_data: Arc::clone(&guard.has_data),
             }
             .boxed_unsync(),
         )
@@ -60,9 +61,13 @@ where
         .send(request)
         .await
         .map_err(|error| EgressError::Io(describe(&error)))?;
-    Ok(response.map(|body| DuplexBody {
-        body,
-        guard: Some(guard),
+    Ok(response.map(|body| {
+        let mut body = DuplexBody {
+            body,
+            guard: Some(guard),
+        };
+        body.finish_if_ended();
+        body
     }))
 }
 
@@ -98,6 +103,17 @@ impl Body for DuplexBody {
     }
 }
 
+impl DuplexBody {
+    /// Release an already-ended response before a caller can discard its body.
+    fn finish_if_ended(&mut self) {
+        if self.body.is_end_stream()
+            && let Some(guard) = self.guard.take()
+        {
+            guard.finish(true);
+        }
+    }
+}
+
 /// One exclusively checked-out connection, reclaimed on every exit path.
 struct Lease {
     /// Taken only when both bodies ended cleanly and the connection is pooled.
@@ -108,16 +124,18 @@ struct Lease {
     key: PoolKey,
     /// Pool and TLS cache shared with this client's other calls.
     pool: Arc<Shared>,
-    /// EOF observed by hyper; the body and queued data also retain this handle.
+    /// EOF observed by hyper's request-body consumer.
     uploaded: Arc<AtomicBool>,
+    /// Any DATA frame makes transport-level write completion unobservable to hyper.
+    has_data: Arc<AtomicBool>,
 }
 
 impl Lease {
-    /// Reuse only a completely finished exchange; close early responses too.
+    /// Reuse only an empty, completely finished exchange; close all DATA uploads.
     fn finish(mut self, clean: bool) {
         if clean
             && self.uploaded.load(Ordering::Acquire)
-            && Arc::strong_count(&self.uploaded) == 1
+            && !self.has_data.load(Ordering::Acquire)
             && let Some(connection) = self.connection.take()
         {
             self.exchange.take();
@@ -140,6 +158,8 @@ struct Upload<B> {
     body: Pin<Box<B>>,
     /// Shared with the response's connection lease.
     complete: Arc<AtomicBool>,
+    /// DATA may remain in h2's copied write buffer after its source is dropped.
+    has_data: Arc<AtomicBool>,
 }
 
 impl<B> Body for Upload<B>
@@ -162,10 +182,8 @@ where
             next.map(|item| {
                 item.map(|frame| {
                     frame.map_data(|bytes| {
-                        Bytes::from_owner(UploadChunk {
-                            bytes,
-                            _upload: Arc::clone(&this.complete),
-                        })
+                        this.has_data.store(true, Ordering::Release);
+                        bytes
                     })
                 })
                 .map_err(Into::into)
@@ -186,20 +204,6 @@ where
     }
 }
 
-/// Retain upload ownership until hyper/h2 releases every slice of this chunk.
-struct UploadChunk {
-    /// The original payload; wrapping it does not copy bytes.
-    bytes: Bytes,
-    /// Prevent pooling while flow control or a transport buffer holds the data.
-    _upload: Arc<AtomicBool>,
-}
-
-impl AsRef<[u8]> for UploadChunk {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 /// Reserve a connection before waiting on HTTP/2 readiness, so cancellation closes it.
 async fn acquire(connector: &HyperConnector, peer: &PeerSpec, timeout: Duration) -> Result<Lease, EgressError> {
     let pool = Arc::clone(connector.shared.as_ref().ok_or(EgressError::Unavailable)?);
@@ -216,6 +220,7 @@ async fn acquire(connector: &HyperConnector, peer: &PeerSpec, timeout: Duration)
         key,
         pool,
         uploaded: Arc::new(AtomicBool::new(false)),
+        has_data: Arc::new(AtomicBool::new(false)),
     };
     lease
         .connection

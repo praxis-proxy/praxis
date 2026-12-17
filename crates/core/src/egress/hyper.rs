@@ -83,10 +83,11 @@ impl HyperConnector {
     ///
     /// Supply a checked, resolved peer and sanitized request. No retries,
     /// redirects or filter chain run here. An active RPC exclusively leases
-    /// its connection, which returns to the pool only after both halves finish.
-    /// Cancellation closes that connection, including flow-control-blocked
-    /// uploads, without affecting other RPCs. `timeout` bounds setup; the
-    /// caller owns RPC deadlines.
+    /// its connection. An empty upload can return to the pool after both halves
+    /// finish; a DATA-bearing upload closes because Hyper exposes no proof that
+    /// its final socket write drained. Cancellation closes that connection,
+    /// including flow-control-blocked uploads, without affecting other RPCs.
+    /// `timeout` bounds setup; the caller owns RPC deadlines.
     ///
     /// # Errors
     ///
