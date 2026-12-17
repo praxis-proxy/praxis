@@ -314,6 +314,7 @@ pub(crate) fn subresponse_from_rejection(rejection: Rejection) -> SubResponse {
         version: http::Version::HTTP_11,
         headers,
         body: rejection.body.unwrap_or_default(),
+        trailers: None,
     };
     sanitize_subresponse_headers(&mut response.headers);
     response

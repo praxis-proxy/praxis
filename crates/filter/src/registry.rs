@@ -71,6 +71,8 @@ enum RegisteredFilterFactory {
         http: HttpFilterFactoryFn,
         /// TCP constructor.
         tcp: TcpFilterFactoryFn,
+        /// Constructor selected for the current listener.
+        selected: Option<FilterFactory>,
     },
 
     /// A built-in HTTP factory that resolves nested filters.
@@ -119,7 +121,9 @@ impl RegisteredFilterFactory {
         match self {
             Self::Standard(factory) => factory.create(config),
             #[cfg(feature = "bandwidth")]
-            Self::Dual { http, .. } => http(config).map(AnyFilter::Http),
+            Self::Dual { http, selected, .. } => selected
+                .as_ref()
+                .map_or_else(|| http(config).map(AnyFilter::Http), |factory| factory.create(config)),
             Self::AccessLog => registry.build_access_log(config),
             // No containing build here, so there is no named-chain table, no
             // shared budgets, and no operator posture: build with a standalone
@@ -157,7 +161,7 @@ impl RegisteredFilterFactory {
         match self {
             Self::Standard(factory) => factory.create(config),
             #[cfg(feature = "bandwidth")]
-            Self::Dual { http, .. } => http(config).map(AnyFilter::Http),
+            Self::Dual { .. } => self.create(config, ctx.registry()),
             Self::AccessLog => ctx.registry().build_access_log(config),
             #[cfg(feature = "iterative-request-router")]
             Self::HttpWithRegistry(factory) => Ok(AnyFilter::Http(factory(config, ctx)?)),
@@ -203,23 +207,48 @@ impl FilterRegistry {
     /// Select dual built-ins for a listener, preserving custom registrations.
     #[must_use]
     pub fn for_protocol(&self, protocol: praxis_core::config::ProtocolKind) -> Self {
+        self.for_transport(protocol, None)
+    }
+
+    /// Select constructors compatible with the published Pingora HTTP and TCP writers.
+    #[must_use]
+    pub fn for_pingora_protocol(&self, protocol: praxis_core::config::ProtocolKind) -> Self {
+        self.for_transport(protocol, Some(false))
+    }
+
+    /// Bind filter factories to the protocols this Pingora listener can actually serve.
+    #[must_use]
+    pub fn for_pingora_listener(&self, listener: &praxis_core::config::Listener) -> Self {
+        self.for_transport(listener.protocol, Some(listener.http1_only))
+    }
+
+    /// Bind built-in factories at configuration time, including those used in branch chains.
+    fn for_transport(&self, protocol: praxis_core::config::ProtocolKind, pingora_http1_only: Option<bool>) -> Self {
         #[cfg(feature = "bandwidth")]
         {
             let mut registry = self.clone();
-            for entry in registry.filters.values_mut() {
-                if let RegisteredFilterFactory::Dual { http, tcp } = &entry.factory {
-                    let factory = match protocol {
-                        praxis_core::config::ProtocolKind::Http => http_builtin(*http),
-                        praxis_core::config::ProtocolKind::Tcp => tcp_builtin(*tcp),
+            if protocol.is_udp() {
+                return registry;
+            }
+            for (name, entry) in &mut registry.filters {
+                if let RegisteredFilterFactory::Dual { http, tcp, selected } = &mut entry.factory {
+                    let factory = match (protocol == praxis_core::config::ProtocolKind::Http, pingora_http1_only) {
+                        (true, Some(http1_only)) if name == "bandwidth_limit" => {
+                            FilterFactory::Http(std::sync::Arc::new(move |config| {
+                                crate::BandwidthLimitFilter::from_pingora_config(config, http1_only)
+                            }))
+                        },
+                        (true, _) => http_builtin(*http),
+                        (false, _) => tcp_builtin(*tcp),
                     };
-                    entry.factory = RegisteredFilterFactory::Standard(factory);
+                    *selected = Some(factory);
                 }
             }
             registry
         }
         #[cfg(not(feature = "bandwidth"))]
         {
-            let _ = protocol;
+            let _ = (protocol, pingora_http1_only);
             self.clone()
         }
     }
@@ -230,6 +259,8 @@ impl FilterRegistry {
         let mut filters = HashMap::new();
         register_http_builtins(&mut filters);
         register_tcp_builtins(&mut filters);
+        #[cfg(feature = "udp-proxy")]
+        register_udp_builtins(&mut filters);
         Self {
             filters,
             policy_connector: None,
@@ -756,7 +787,11 @@ fn register_dual_security(
     let previous = filters.insert(
         name.to_owned(),
         FilterRegistration {
-            factory: RegisteredFilterFactory::Dual { http, tcp },
+            factory: RegisteredFilterFactory::Dual {
+                http,
+                tcp,
+                selected: None,
+            },
             security_class: SecurityClass::Security,
         },
     );
@@ -783,6 +818,36 @@ fn insert_registration(
         },
     );
     debug_assert!(prev.is_none(), "duplicate built-in filter name: '{name}'");
+}
+
+/// Register a datagram factory.
+#[cfg(feature = "udp-proxy")]
+fn register_udp(
+    filters: &mut HashMap<String, FilterRegistration>,
+    name: &str,
+    factory: crate::factory::UdpFilterFactoryFn,
+) {
+    insert_registration(
+        filters,
+        name,
+        FilterFactory::Udp(std::sync::Arc::new(factory)),
+        SecurityClass::Standard,
+    );
+}
+
+/// Register UDP-only filters.
+#[cfg(feature = "udp-proxy")]
+fn register_udp_builtins(filters: &mut HashMap<String, FilterRegistration>) {
+    register_udp(
+        filters,
+        "udp_access_log",
+        crate::builtins::UdpAccessLogFilter::from_config,
+    );
+    register_udp(
+        filters,
+        "udp_load_balancer",
+        crate::builtins::UdpLoadBalancerFilter::from_config,
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -827,6 +892,28 @@ mod tests {
             matches!(tcp.create("custom", &serde_yaml::Value::Null), Ok(AnyFilter::Http(_))),
             "protocol selection must preserve custom registrations"
         );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[test]
+    fn reselecting_http_applies_pingora_bandwidth_validation() {
+        use praxis_core::config::ProtocolKind;
+
+        let config = serde_yaml::from_str("mode: per_connection\nupload_bytes_per_sec: 100").unwrap();
+        let generic = FilterRegistry::with_builtins().for_protocol(ProtocolKind::Http);
+        assert!(matches!(
+            generic.create("bandwidth_limit", &config),
+            Ok(AnyFilter::Http(_))
+        ));
+        let pingora = generic.for_pingora_protocol(ProtocolKind::Http);
+        assert!(
+            matches!(pingora.create("bandwidth_limit", &config), Err(error) if error.to_string().contains("Pingora"))
+        );
+        let generic = pingora.for_protocol(ProtocolKind::Http);
+        assert!(matches!(
+            generic.create("bandwidth_limit", &config),
+            Ok(AnyFilter::Http(_))
+        ));
     }
 
     use super::*;

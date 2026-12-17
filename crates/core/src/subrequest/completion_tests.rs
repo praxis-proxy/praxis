@@ -239,6 +239,10 @@ impl Session for FakeSession {
         Ok((previous == 0).then(|| Bytes::from_static(b"partial")))
     }
 
+    async fn read_response_trailers(&mut self) -> Result<Option<HeaderMap>, EgressError> {
+        Ok(None)
+    }
+
     fn completion(&mut self) -> Result<Completion, EgressError> {
         match self.connector.end_state {
             EndState::Finished => Ok(Completion::Finished),
@@ -606,6 +610,10 @@ impl Session for ChunkSession {
         Ok(chunk)
     }
 
+    async fn read_response_trailers(&mut self) -> Result<Option<HeaderMap>, EgressError> {
+        Ok(None)
+    }
+
     fn completion(&mut self) -> Result<Completion, EgressError> {
         Ok(if self.position >= self.connector.chunks.len() {
             Completion::Finished
@@ -690,6 +698,24 @@ async fn cancelled_pool_release_records_cancel_and_returns_admission() {
         "{metrics}"
     );
     assert!(!metrics.contains(r#"termination="eof""#), "{metrics}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_stream_records_deadline_and_returns_admission() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let (body, admission, lifecycle) =
+        delayed_release_body(vec![Bytes::from_static(b"last")], Duration::from_millis(25)).await;
+    assert_eq!(admission.available_permits(), 0);
+    body.expire().await;
+    assert_eq!(admission.available_permits(), 1);
+    assert_eq!(lifecycle.reused.load(Ordering::SeqCst), 0);
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.contains(r#"praxis_subrequest_streams_total{termination="deadline_exceeded"} 1"#),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"termination="cancel""#), "{metrics}");
 }
 
 /// The cleanup deadline preserves an error already observed before release.

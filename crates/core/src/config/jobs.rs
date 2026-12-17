@@ -225,14 +225,13 @@ impl TryFrom<u64> for JobQueuedBytes {
 /// is valid and yields the defaults below. Use `jobs: {}` to select all
 /// defaults; a bare `jobs:` parses as null and is treated as absent.
 ///
-/// The bounds are instance-wide: one queue, one worker pool, one shared byte
-/// budget, regardless of how many listeners a deployment serves. Job
+/// The bounds are instance-wide: one queue and one worker pool, regardless
+/// of how many listeners a deployment serves. Job
 /// submission is opt-in per listener through [`Listener::job_queue`](crate::config::Listener::job_queue), which
 /// names the queue that listener may submit to, so listeners sharing a chain
 /// can differ in whether they can enqueue. The reference is validated at
 /// config load — it must name a configured queue, today the built-in
-/// `default`, and the `jobs` section must be present; the runtime that
-/// executes it is still pending.
+/// `default`, and the `jobs` section must be present.
 ///
 /// What each bound counts:
 ///
@@ -240,9 +239,8 @@ impl TryFrom<u64> for JobQueuedBytes {
 /// - `workers` bounds *concurrent executions*. It does not limit how many jobs may be waiting; `queue_size` does that.
 /// - `timeout_secs` starts when *execution begins*, not when the job is submitted. A job may wait in the queue
 ///   arbitrarily long without consuming any of its timeout.
-/// - `max_queued_bytes` is the shared ceiling on the payloads of *waiting* jobs; running jobs hold no budget. With the
-///   100-slot default, payloads above roughly 41 KiB on average exhaust the 4 `MiB` budget before the slot count: the
-///   byte limit, not the slot count, is the binding constraint for large payloads.
+/// - `max_queued_bytes` is reserved for a future shared byte limit on waiting jobs. The runtime currently enforces
+///   queue slots only, even when the default byte limit is selected.
 ///
 /// ```
 /// use praxis_core::config::JobsConfig;
@@ -261,7 +259,7 @@ impl TryFrom<u64> for JobQueuedBytes {
 /// // untouched fields keep their defaults
 /// assert_eq!(jobs.max_queued_bytes.get(), 4_194_304);
 /// ```
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JobsConfig {
     /// How many jobs may wait in the queue; a job being executed no longer
@@ -275,8 +273,7 @@ pub struct JobsConfig {
     /// rather than from submission. Defaults to 300 seconds.
     pub timeout_secs: JobTimeoutSecs,
 
-    /// Shared ceiling on the bytes held by waiting job payloads; running jobs
-    /// hold no budget. Defaults to 4 `MiB`.
+    /// Reserved byte limit for waiting job payloads. Defaults to 4 MiB and is currently unenforced.
     pub max_queued_bytes: JobQueuedBytes,
 }
 

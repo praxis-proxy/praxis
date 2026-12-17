@@ -88,7 +88,9 @@
 //! matching policy route. With `require_protocol_metadata: true` (the
 //! default), a request that reaches `policy` without `mcp.method` is
 //! rejected — catching a chain that is missing the protocol classifier filter or has
-//! it ordered after `policy`.
+//! it ordered after `policy`. A request with a zero-byte body has nothing to
+//! classify: on a policy without inference routes it skips entity routing and
+//! runs HTTP admission, including global authorization and request assertions.
 //!
 //! # Inference calls
 //!
@@ -241,10 +243,8 @@
 //!   On allow, delegated tokens are attached upstream and (under `read_write`) mutated arguments are written back into
 //!   the body.
 //! - Response phase: with `body_access: read_write`, the filter dispatches post hooks for `tool:`, `prompt:`, and
-//!   `resource:` routes. Attribute-only `post_invocation` rules run for all three entity types; `result.<field>`
-//!   redactions currently work only for tools. A deny replaces the body with a JSON-RPC error envelope fitted to the
-//!   committed Content-Length. Prompt and resource results are not projected into field pipelines. `result:` field
-//!   pipelines on prompt/resource routes are rejected at load, including inherited pipelines.
+//!   `resource:` routes. See the [Policy filter documentation] for result fields, supported response shapes, and
+//!   failure behavior.
 //!
 //! `read_only` skips MCP entity response rules and content-based inference
 //! response rules. Metadata-only inference response rules can still run when a
@@ -271,14 +271,22 @@
 //!
 //! # Runtime compatibility
 //!
-//! The sync `on_response_body` trait method dispatches async CMF hooks on a
-//! small dedicated runtime and blocks for at most twice the engine's
-//! per-plugin timeout (`engine_settings.plugin_timeout`), so a hook cannot
-//! deadlock a current-thread (`runtime.work_stealing: false`) or single-worker
-//! proxy. Calls made from that runtime use their own connection pool, since a
-//! pooled connection belongs to the worker runtime that opened it. A dispatch
-//! that times out fails under the filter's `failure_mode`: closed truncates
-//! the response, open passes the body through unfiltered.
+//! `on_response_body` awaits CMF hooks on the worker runtime, for at most
+//! twice the engine's per-plugin timeout (`engine_settings.plugin_timeout`,
+//! with a 1 s floor), so a hook waiting on I/O never blocks other requests on
+//! a current-thread (`runtime.work_stealing: false`) or single-worker proxy.
+//! Their outbound calls use the shared connection pool. A dispatch that times
+//! out is cancelled and fails under the filter's `failure_mode`: closed
+//! truncates the response, open passes the body through unfiltered. A
+//! metadata-only dispatch (over [`PolicyResponseContext`] alone) instead
+//! continues under either mode, because the response content has already been
+//! released; the host reads an `llm.response_context_unavailable` violation
+//! from [`PolicyResponseOutput`].
+//!
+//! The timeout is polled by the worker, so it fires only when the hook
+//! yields. An evaluator that computes without yielding (CEL does) holds its
+//! thread: on a current-thread or single-worker proxy other requests wait for
+//! it, and a verdict it returns past the bound still applies.
 //!
 //! # See also
 //!
@@ -291,13 +299,13 @@
 //! [`PolicyResponseContext`]: PolicyResponseContext
 //! [`PolicyResponseOutput`]: PolicyResponseOutput
 //! [`register_secret_provider_factory`]: register_secret_provider_factory
+//! [Policy filter documentation]: https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md
 
 mod assertions;
 mod common_message_format;
 mod config;
 mod construction;
 mod context;
-mod dispatch;
 mod error;
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
@@ -312,6 +320,7 @@ mod request_facts;
 mod request_headers;
 mod request_state;
 mod response_rules;
+mod routed_credential;
 mod secret_providers;
 mod secret_refresh;
 mod transport;
@@ -467,6 +476,11 @@ mod bodyless_tests;
 #[cfg(feature = "policy-builtins")]
 #[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod head_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::expect_used, clippy::panic, reason = "tests")]
+mod routed_credential_tests;
 
 #[cfg(test)]
 #[cfg(feature = "policy-builtins")]

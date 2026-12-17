@@ -22,6 +22,9 @@ Sections follow the order of a first deployment.
 
 ## Operating Praxis
 
+- [Production-Readiness Checklist](operating/production-readiness.md):
+  pre-launch checklist across build, security, traffic, observability, and
+  capacity
 - [Configuration](operating/configuration.md):
   YAML config, listeners, chains, runtime
 - [Rehearse a Reload](operating/reload.md):

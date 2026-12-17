@@ -294,6 +294,46 @@ fn chunked_body_limit_rejection_bypasses_compression() {
     );
 }
 
+#[cfg(all(feature = "bandwidth", feature = "pingora"))]
+#[test]
+fn chunked_body_limit_rejection_is_paced_without_compression() {
+    let backend = start_echo_backend();
+    let yaml = simple_proxy_yaml(free_port(), backend.port()).replacen(
+        "    filter_chains: [main]",
+        "    http1_only: true\n    filter_chains: [main]",
+        1,
+    );
+    let yaml = yaml.replacen(
+        "      - filter: router",
+        "      - filter: compression
+        min_size_bytes: 1
+      - filter: bandwidth_limit
+        mode: per_connection
+        download_bytes_per_sec: 100
+        burst_bytes: 0
+      - filter: router",
+        1,
+    );
+    let config = Config::from_yaml(&format!("body_limits:\n  max_request_bytes: 1024\n{yaml}")).unwrap();
+    let proxy = start_proxy(&config);
+    let request =
+        oversized_chunked_upload().replacen("Connection: close", "Accept-Encoding: gzip\r\nConnection: close", 1);
+    let started = std::time::Instant::now();
+    let raw = http_send(proxy.addr(), &request);
+    let elapsed = started.elapsed();
+
+    assert_default_body_limit_response(&raw);
+    assert!(
+        parse_header(&raw, "content-encoding").is_none(),
+        "413 must stay uncompressed"
+    );
+    assert_eq!(parse_header(&raw, "transfer-encoding").as_deref(), Some("chunked"));
+    assert!(
+        elapsed >= std::time::Duration::from_millis(500),
+        "413 bypassed pacing: {elapsed:?}"
+    );
+}
+
 #[test]
 fn error_response_bypasses_compression_module() {
     let dead_port = free_port();

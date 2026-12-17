@@ -3,21 +3,10 @@
 
 //! Check-mode command utilities shared by `--validate` and `--dump`.
 //!
-//! This module provides the entry points for Praxis's non-server CLI modes:
-//! configuration validation (`--validate`) and effective-config dumping
-//! (`--dump`). Both modes load and fully validate the configuration using
-//! the same validation pipeline that runs at server startup, ensuring that
-//! `--validate` catches errors before deployment and `--dump` only outputs
-//! configurations that would actually start.
-//!
-//! The validation pipeline instantiates filter factories, expands chains,
-//! applies ordering and body-limit checks, and validates logging configuration.
-//! This catches both parse errors and semantic issues like undefined chain
-//! references or invalid filter configurations.
+//! Both commands build an offline pipeline candidate. Resource availability
+//! and listener binding are checked when the server starts.
 
 use praxis_core::config::Config;
-
-use crate::dump;
 
 // -----------------------------------------------------------------------------
 // Shared Validation
@@ -25,51 +14,16 @@ use crate::dump;
 
 /// Load and fully validate configuration without starting the server.
 ///
-/// Shared by `--validate` and `--dump`. Runs the same validation pipeline
-/// used during server startup, ensuring that configuration accepted by these
-/// CLI modes will start successfully. This includes log override validation,
-/// filter factory instantiation, chain expansion, ordering checks, and
-/// body-limit application.
-///
-/// No global subscriber exists in these modes, so warnings raised along the
-/// way (insecure overrides, filter-key typos, degraded TLS) are written to
-/// stderr, keeping `--dump`'s stdout clean YAML.
+/// Bootstrap logging sends warnings to stderr during offline checks.
 ///
 /// # Errors
 ///
-/// Returns an error if loading or validation fails. Any error returned here
-/// would also prevent server startup.
+/// Returns an error if loading or pipeline validation fails.
 pub(crate) fn load_and_validate_for_cli(
     explicit: Option<&str>,
 ) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
-    praxis::with_bootstrap_logging(|| {
-        let config = praxis::load_config(explicit)?;
-        validate_config_for_startup(&config)?;
-        Ok(config)
-    })
-}
-
-/// Validate a parsed configuration by building filter pipelines.
-///
-/// Runs the full validation suite that server startup performs:
-/// - Instantiates filter factories from the registry
-/// - Resolves and expands filter chains
-/// - Applies ordering and body-limit checks to pipelines
-/// - Checks that grouped TCP listeners agree on chains and connection limits
-///
-/// This catches semantic errors (undefined chains, invalid filter configs,
-/// incompatible filter ordering) that pure schema validation cannot detect.
-/// It does not load TLS certificates or bind sockets, so missing or
-/// unreadable certificate files and address conflicts are only detected at
-/// startup.
-///
-/// # Errors
-///
-/// Returns an error if any validation step fails: unknown filter types,
-/// undefined chain references, filter instantiation errors, or inconsistent
-/// TCP listener groups.
-pub(crate) fn validate_config_for_startup(config: &Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    praxis::validate_parsed_config_pipelines(config, praxis::ServerComposition::standard())
+    praxis::with_bootstrap_logging(|| praxis::ServerComposition::standard().load_and_validate(explicit))
+        .map(|(config, _)| config)
 }
 
 // -----------------------------------------------------------------------------
@@ -87,21 +41,9 @@ pub(crate) fn validate_config_for_startup(config: &Config) -> Result<(), Box<dyn
 ///
 /// Returns an error if loading, validation, or serialization fails.
 pub(crate) fn run_dump(explicit: Option<&str>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = load_and_validate_for_cli(explicit)?;
-    let source = match explicit {
-        Some(path) => path.to_owned(),
-        None => default_config_source(),
-    };
-    let dump_model = dump::build_dump(&config, &source)?;
-    dump::write_dump(&dump_model, &mut std::io::stdout().lock())
-}
-
-/// Determine the human-readable label for implicit config sources.
-fn default_config_source() -> String {
-    if std::path::Path::new("praxis.yaml").exists() {
-        return "praxis.yaml".to_owned();
-    }
-    "<built-in default>".to_owned()
+    praxis::with_bootstrap_logging(|| {
+        praxis::ServerComposition::standard().dump_config(explicit, &mut std::io::stdout())
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -133,24 +75,6 @@ mod tests {
     fn load_and_validate_for_cli_with_missing_file() {
         let result = load_and_validate_for_cli(Some("/nonexistent/praxis.yaml"));
         assert!(result.is_err(), "missing config file should fail");
-    }
-
-    #[test]
-    fn load_and_validate_for_cli_with_none_uses_default() {
-        // These call the CLI helpers directly, so they miss main()'s install.
-        praxis_tls::provider::install();
-        let result = load_and_validate_for_cli(None);
-        assert!(
-            result.is_ok(),
-            "None should fall back to built-in default: {}",
-            result.unwrap_err()
-        );
-    }
-
-    #[test]
-    fn default_config_source_fallback() {
-        let source = default_config_source();
-        assert_eq!(source, "<built-in default>", "no praxis.yaml in test cwd");
     }
 
     #[test]
@@ -214,7 +138,7 @@ filter_chains:
 "#,
         )
         .unwrap();
-        let result = validate_config_for_startup(&config);
+        let result = praxis::validate_parsed_config_pipelines(&config, praxis::ServerComposition::standard());
         assert!(result.is_err(), "unknown filter type should fail validation");
     }
 

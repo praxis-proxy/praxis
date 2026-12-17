@@ -24,9 +24,12 @@ members = [
     # Praxis Microbenchmarks
     "tests/benches",
 ]
+# Fuzz targets carry their own Cargo.lock (cargo-fuzz's nightly-only
+# dependency tree must not leak into the main workspace lockfile).
+exclude = ["tests/fuzz"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0-beta"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Shane Utt <shaneutt@linux.com>"]
@@ -43,6 +46,7 @@ cargo_metadata = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.8", features = ["derive"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
+datagram-socket = "0.8.1"
 dhat = "0.3.3"
 governor = "0.10.4"
 dashmap = "6.2.1"
@@ -56,8 +60,8 @@ http-body-util = "0.1.5"
 hyper = { version = "1.12.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 loom = "0.7.3"
-metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 nix = { version = "0.32.0", default-features = false, features = ["process", "resource", "signal", "user"] }
 notify = "9.0.0"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
@@ -89,19 +93,19 @@ praxis = { path = "crates/server", package = "praxis-proxy", default-features = 
 # the `praxis-proxy` binary's own `pingora` feature, which forwards it here
 # through praxis-protocol. A member that inherits this entry gets the backend
 # through that chain, never by accident.
-praxis-core = { version = "0.8.0", path = "crates/core", package = "praxis-proxy-core", default-features = false }
+praxis-core = { version = "0.9.0-beta", path = "crates/core", package = "praxis-proxy-core", default-features = false }
 # default-features = false: the filter crate's own default (`policy-builtins`)
 # must not leak in through this dependency edge, or a build that turns the
 # policy engine off at the binary (`--no-default-features`, the FIPS build), or
 # narrows its Policy selection, would still link the full bundle. The
 # `praxis-proxy` binary's default feature set forwards `policy-builtins`
 # explicitly, so the standard build is unchanged.
-praxis-filter = { version = "0.8.0", path = "crates/filter", package = "praxis-proxy-filter", default-features = false }
+praxis-filter = { version = "0.9.0-beta", path = "crates/filter", package = "praxis-proxy-filter", default-features = false }
 # default-features = false: the harness's default is the Pingora backend, and
 # a suite crate that runs on hyper must be able to leave it off, so each suite
 # forwards the backend it wants (`pingora` in its own default set).
-praxis-protocol = { version = "0.8.0", path = "crates/protocol", package = "praxis-proxy-protocol", default-features = false }
-praxis-tls = { version = "0.8.0", path = "crates/tls", package = "praxis-proxy-tls" }
+praxis-protocol = { version = "0.9.0-beta", path = "crates/protocol", package = "praxis-proxy-protocol", default-features = false }
+praxis-tls = { version = "0.9.0-beta", path = "crates/tls", package = "praxis-proxy-tls" }
 praxis-tests-rollout = { path = "tests/rollout" }
 praxis-test-utils = { path = "tests/utils", default-features = false }
 praxis-proxy-benchmarks = "0.2.2"
@@ -118,7 +122,7 @@ smallvec = "1.16.6"
 # Bind-before-connect for test sockets (praxis-test-utils). Already in the
 # lock through Pingora, tokio and redis.
 socket2 = "0.6.5"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 subtle = "2.6.1"
 rcgen = "0.14.10"
 regex = "1.13.2"
@@ -192,9 +196,11 @@ opt-level = 2
 debug = "line-tables-only"
 
 [workspace.lints.rust]
-# `coverage` is set by cargo-llvm-cov; declare it so `#[cfg(coverage)]` gates
-# don't trip the unexpected_cfgs lint under `-D warnings`.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+# `coverage` is set by cargo-llvm-cov; `fuzzing` is set by cargo-fuzz across
+# the whole dependency graph it builds. Declare both so `#[cfg(coverage)]`
+# and `#[cfg(fuzzing)]` gates don't trip the unexpected_cfgs lint under
+# `-D warnings`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(fuzzing)'] }
 dead_code = "deny"
 # Default is "deny" rather than "forbid" so `praxis-proxy-filter` can inherit
 # this whole lint set while letting its `json_ops::simd_scan` SIMD intrinsics
@@ -480,3 +486,6 @@ bare_urls = "deny"
 invalid_html_tags = "deny"
 missing_crate_level_docs = "deny"
 private_doc_tests = "allow"
+
+[patch.crates-io]
+praxis-policy = { git = "https://github.com/praxis-proxy/policy", branch = "main" }

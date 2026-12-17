@@ -34,7 +34,8 @@ use crate::{
     pipeline::{
         body::{RequestBodyPhase, effective_request_body_phase},
         branch::{RejoinTarget, ResolvedBranch},
-        filter::{ANSWERING_FILTERS, PipelineFilter},
+        checks::control_flow::{always_answers, reachable_from},
+        filter::PipelineFilter,
     },
 };
 
@@ -181,35 +182,6 @@ fn binding_router_index(filters: &[PipelineFilter]) -> Option<usize> {
         .map(|&(idx, _)| idx)
 }
 
-/// Top-level filters reachable from the filter at `start`.
-///
-/// With a `binding_router`, the walk stops at that router, so from the pipeline
-/// entry the result is the set of filters some path reaches before anything is
-/// bound. A conditional router still lets control fall through to its
-/// successor, since skipping it binds nothing; its branch edges only run once
-/// it has bound.
-fn reachable_from(filters: &[PipelineFilter], start: usize, binding_router: Option<usize>) -> Vec<bool> {
-    let mut successors = vec![Vec::new(); filters.len()];
-    for (from, to) in binding_control_flow_edges(filters) {
-        let crosses_router = Some(from) == binding_router
-            && !(to == from + 1 && filters.get(from).is_some_and(|pf| !pf.conditions.is_empty()));
-        if !crosses_router && let Some(next) = successors.get_mut(from) {
-            next.push(to);
-        }
-    }
-    let mut reached = vec![false; filters.len()];
-    let mut pending = vec![start];
-    while let Some(idx) = pending.pop() {
-        if let Some(slot) = reached.get_mut(idx)
-            && !*slot
-        {
-            *slot = true;
-            pending.extend(successors.get(idx).into_iter().flatten().copied());
-        }
-    }
-    reached
-}
-
 /// Whether this pipeline or one of its branches observes or consumes the
 /// logical upstream binding.
 ///
@@ -225,36 +197,6 @@ pub(in crate::pipeline) fn uses_bound_upstream(filters: &[PipelineFilter]) -> bo
                     || !nested_bound_upstream_readers(filter.as_ref()).is_empty())
             || pf.branches.iter().any(|branch| uses_bound_upstream(&branch.filters))
     })
-}
-
-/// Control-flow edges `(from, to)` over the top-level pipeline: the
-/// fall-through `i -> i+1`, plus each `SkipTo`/`ReEnter` branch rejoin that
-/// transfers control to another in-range filter. `Next` is the fall-through
-/// already modeled and `Terminal` reaches no later filter, so neither adds an
-/// edge. A filter that always ends the request, or always leaves through an
-/// unconditional `SkipTo`/`Terminal` branch, has no fall-through.
-fn binding_control_flow_edges(filters: &[PipelineFilter]) -> Vec<(usize, usize)> {
-    let len = filters.len();
-    let mut edges = Vec::new();
-    for (idx, pf) in filters.iter().enumerate() {
-        let unconditional_terminal = pf.conditions.is_empty() && always_answers(pf);
-        let unconditional_skip = pf.conditions.is_empty()
-            && pf.branches.iter().any(|branch| {
-                branch.condition.is_none() && matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal)
-            });
-        if idx + 1 < len && !unconditional_terminal && !unconditional_skip {
-            edges.push((idx, idx + 1));
-        }
-        for branch in &pf.branches {
-            match branch.rejoin {
-                RejoinTarget::SkipTo(target) | RejoinTarget::ReEnter(target) if target < len => {
-                    edges.push((idx, target));
-                },
-                RejoinTarget::SkipTo(_) | RejoinTarget::ReEnter(_) | RejoinTarget::Terminal | RejoinTarget::Next => {},
-            }
-        }
-    }
-    edges
 }
 
 /// `iterative_request_router` coexisting with a top-level `router` or
@@ -1094,16 +1036,6 @@ fn hosts_bound_consumer(pf: &PipelineFilter) -> bool {
 // Utilities
 // -----------------------------------------------------------------------------
 
-/// Whether the filter answers every request itself, so nothing after it runs
-/// and a bound request that reaches it needs no load balancer.
-///
-/// Only the built-in filters in [`ANSWERING_FILTERS`] qualify. Declaring
-/// terminal responses (see [`may_answer`]) says a filter *may* answer, which is
-/// not enough to drop the path past it.
-fn always_answers(pf: &PipelineFilter) -> bool {
-    ANSWERING_FILTERS.contains(&pf.filter.name())
-}
-
 /// Whether the filter declares that it sometimes answers the request itself
 /// (a cache, say) without being one of the built-ins that always do. Coverage
 /// counts both outcomes: the answered path is served, and the continuing path
@@ -1218,10 +1150,13 @@ mod tests {
         test_filters::{bound_body_filter, dual_phase_body_filter},
     };
     use crate::pipeline::{
-        checks::tests::{
-            body_filter, bound_condition, conditional_branch, conditional_host_with_branch, host_with_branch,
-            host_with_named_branch, make_branch_with_filters, make_condition, make_skip_branch, make_terminal_branch,
-            named_noop_filter,
+        checks::{
+            control_flow::control_flow_edges,
+            tests::{
+                body_filter, bound_condition, conditional_branch, conditional_host_with_branch, host_with_branch,
+                host_with_named_branch, make_branch_with_filters, make_condition, make_skip_branch,
+                make_terminal_branch, named_noop_filter,
+            },
         },
         test_filters::{
             binding_router, bound_lb, lb_filter, metadata_filter, noop_filter_with_conditions, selector_filter,
@@ -2775,7 +2710,7 @@ mod tests {
         let filters = vec![named_noop_filter("a", vec![]), named_noop_filter("b", vec![])];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1)],
             "a filter without branches only falls through to the next filter"
         );
@@ -2792,7 +2727,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 2), (1, 2)],
             "an unconditional SkipTo replaces the host's fall-through edge"
         );
@@ -2809,7 +2744,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (0, 2), (1, 2)],
             "a conditional SkipTo keeps the fall-through edge alongside the jump"
         );
@@ -2826,7 +2761,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (0, 2), (1, 2)],
             "a SkipTo on a conditional host keeps the fall-through, since the host may not run"
         );
@@ -2837,7 +2772,7 @@ mod tests {
         let filters = vec![terminal_filter("redirect"), named_noop_filter("unreachable", vec![])];
 
         assert!(
-            binding_control_flow_edges(&filters).is_empty(),
+            control_flow_edges(&filters).is_empty(),
             "a filter that always answers has no fall-through edge"
         );
     }
@@ -2849,7 +2784,7 @@ mod tests {
         let filters = vec![host, named_noop_filter("later", vec![])];
 
         assert!(
-            binding_control_flow_edges(&filters).is_empty(),
+            control_flow_edges(&filters).is_empty(),
             "an out-of-range SkipTo adds no edge and still replaces the fall-through"
         );
     }
@@ -3274,7 +3209,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (1, 2), (1, 0)],
             "a ReEnter adds a back edge and a Next rejoin adds nothing beyond the fall-through"
         );
@@ -3287,7 +3222,7 @@ mod tests {
         let filters = vec![host, named_noop_filter("after", vec![])];
 
         assert!(
-            binding_control_flow_edges(&filters).is_empty(),
+            control_flow_edges(&filters).is_empty(),
             "an unconditional terminal branch always ends the request at its host"
         );
     }
@@ -3359,7 +3294,7 @@ mod tests {
             "a cache that may answer still lets a miss reach the bound load balancer: {errors:?}"
         );
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (1, 2)],
             "only the built-in answering filters drop their fall-through edge"
         );
@@ -3464,7 +3399,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (1, 2), (1, 0)],
             "a bounded ReEnter loop still exits through the fall-through, so both edges stay"
         );

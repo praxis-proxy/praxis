@@ -198,6 +198,11 @@ fn default_strip_header() -> bool {
 /// cluster's application metadata for it; the preset address is assumed
 /// to belong to that cluster.
 ///
+/// A credential bound for that cluster, such as a `policy` routed provider
+/// credential or a `credential_injection` key, is sent to the preset address
+/// too. Nothing checks that the address is one of the cluster's endpoints, so
+/// the source that writes it must only name the cluster's own endpoints.
+///
 /// # YAML configuration
 ///
 /// ```yaml
@@ -386,6 +391,10 @@ impl HttpFilter for EndpointSelectorFilter {
 
     fn selects_upstream_endpoint(&self) -> bool {
         true
+    }
+
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.strip_header && self.source_header.as_str() == name
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
@@ -1029,6 +1038,13 @@ mod tests {
             err.to_string().contains("label exceeds 63 characters"),
             "should reject overlong DNS label: {err}"
         );
+    }
+
+    #[test]
+    fn declares_the_source_header_it_strips() {
+        assert!(make_filter("authorization", true).may_write_request_header("authorization"));
+        assert!(!make_filter("authorization", false).may_write_request_header("authorization"));
+        assert!(!make_filter("x-dest", true).may_write_request_header("authorization"));
     }
 
     // -------------------------------------------------------------------------

@@ -35,7 +35,7 @@ use tracing::debug;
 use self::entry::{ClusterEntry, build_cluster_entry};
 #[cfg(feature = "chain-binding")]
 pub(crate) use self::entry::{ClusterEntry, build_cluster_entry};
-pub use self::reselector::EndpointReselector;
+pub use self::reselector::{EndpointLease, EndpointReselector};
 #[cfg(feature = "upstream-binding")]
 use crate::pipeline::catalog::{ClusterApplicationMetadata, ClusterMetadataDeclaration};
 use crate::{
@@ -545,6 +545,9 @@ impl HttpFilter for LoadBalancerFilter {
                 })
             },
         );
+        if let Some(reselector) = ctx.endpoint_reselector.clone() {
+            ctx.endpoint_lease = Some(Arc::new(EndpointLease::new(reselector, Arc::clone(&addr))));
+        }
         ctx.attempted_endpoints.push(Arc::clone(&addr));
         ctx.upstream = Some(entry.build_upstream(addr, ctx));
         entry.publish_application(ctx);

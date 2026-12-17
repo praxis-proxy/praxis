@@ -307,16 +307,16 @@ pub struct Rejection {
     /// Response body.
     pub body: Option<Bytes>,
 
-    /// Opt a finalized error into Pingora's direct writer, bypassing response modules.
+    /// Send a finalized error without Pingora response compression.
     ///
-    /// Only a plain HTTP response on the Pingora backend uses the direct
-    /// writer, and only when a body is present. The flag has no effect when:
+    /// Applies to plain HTTP responses on Pingora with a body. The flag
+    /// has no effect on compression when:
     ///
     /// - `preserve_keepalive` is `true`: the direct writer closes the connection, so response modules (such as
     ///   compression) still apply.
     /// - The rejection becomes a gRPC response: the body is not used as the `grpc-message`, which falls back to the
     ///   status reason phrase.
-    /// - The backend is Hyper, which ignores the flag.
+    /// - The backend is Hyper, where the flag does not affect compression.
     ///
     /// Prefer [`with_finalized_envelope`](Self::with_finalized_envelope).
     pub finalized_error_envelope: bool,
@@ -377,9 +377,8 @@ impl Rejection {
 
     /// Mark the body as a finalized error envelope.
     ///
-    /// Pingora then writes it through the direct writer, bypassing response
-    /// modules. See [`Rejection::finalized_error_envelope`] for when the flag
-    /// has no effect.
+    /// Pingora then sends it without response compression. See
+    /// [`Rejection::finalized_error_envelope`] for exceptions.
     pub fn with_finalized_envelope(mut self) -> Self {
         self.finalized_error_envelope = true;
         self

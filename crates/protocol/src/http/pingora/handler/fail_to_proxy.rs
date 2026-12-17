@@ -218,6 +218,10 @@ async fn handle_pending_rejection(
     ctx: &mut PingoraRequestCtx,
 ) -> FailToProxy {
     let code = rejection.status;
+    if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
+        warn!(%reason, "closing connection without a rejection response");
+        return done(code);
+    }
     if final_response_written(session) {
         return done(code);
     }
@@ -275,7 +279,7 @@ async fn handle_downstream(
 fn is_connection_dead(etype: &ErrorType) -> bool {
     matches!(
         etype,
-        ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed
+        ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed | ErrorType::H2Error
     )
 }
 
@@ -767,6 +771,11 @@ mod tests {
     #[test]
     fn connection_closed_is_dead() {
         assert!(is_connection_dead(&ErrorType::ConnectionClosed));
+    }
+
+    #[test]
+    fn h2_reset_is_dead() {
+        assert!(is_connection_dead(&ErrorType::H2Error));
     }
 
     #[test]

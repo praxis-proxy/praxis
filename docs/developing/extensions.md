@@ -450,6 +450,34 @@ Promote values extracted from the body, or derived data, to a request header
 through `ctx.extra_request_headers`. Later filters such as the router can
 then read it without depending on your filter.
 
+### Read request headers with earlier filters' changes
+
+`ctx.request.headers` is the request as it arrived. A header an earlier filter
+set, replaced or removed is a pending change until the request is forwarded,
+so it is not there. When your filter copies a request header somewhere, such
+as onto its own outbound call, read it through `ctx.request_header_change`,
+which applies those changes in order, including ones made during the body
+pre-read:
+
+```rust
+let value = match ctx.request_header_change(&name)? {
+    PendingHeaderResult::Value(value) => Some(value),
+    PendingHeaderResult::Removed => None,
+    PendingHeaderResult::Absent => ctx.request.headers.get(&name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned),
+};
+```
+
+`Absent` means no earlier filter changed the header. The call returns an
+error, rather than choosing, when the changes leave several distinct values
+or a value that is not text.
+
+With a `StreamBuffer` request body, the pre-read runs every filter's body hook
+before any filter's `on_request`. A header an earlier filter sets only in
+`on_request` is therefore not visible from your body hook; set it in
+`on_request_head` or the body hook instead.
+
 ### Access KV stores for runtime mappings
 
 `ctx.kv_stores` gives access to key-value data that changes at runtime
@@ -572,7 +600,7 @@ What the executor does with a staged cluster:
 - **Admission.** Staging a callout claims one of the cluster's
   `max_connections` slots, held across retries until its response ends (for
   a streaming callout, until the body finishes or is dropped). A callout
-  staged at a cluster at its ceiling fails without dialing.
+  that needs a fresh slot fails without dialing when the cluster is full.
 - **Pinning.** `ctx.upstream` is re-pinned after the request phase and after
   the selected-upstream body phase, so a chain filter cannot retarget the
   callout. If a chain filter changes `ctx.cluster` (a `router`, say), the
@@ -647,7 +675,13 @@ A pinned callout differs from the rules above in four ways:
 - Like a `load_balancer` session-affinity pin, it doesn't count toward the
   in-flight load that strategies such as `least_connections` and `p2c` track.
 
-Admission, passive health, credentials, and the cluster's TLS, authority, and
+An address pin claims its own `max_connections` slot. To reply to an open
+cluster stream, insert the destination returned by `dialed.follow_up()` into
+the reply's extensions. It targets the stream's resolved cluster and endpoint
+and shares its admission, so the reply can proceed when the cluster is full.
+Once the shared slot is released, staging that destination claims a fresh slot.
+
+Passive health, credentials, and the cluster's TLS, authority, and
 connection options apply as for any staged callout. The executor removes
 `DialedEndpoint` from the extensions before the outbound chain runs, so chain
 filters cannot read or replace it.

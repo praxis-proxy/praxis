@@ -167,6 +167,7 @@ impl FilteredSubrequestContinuation {
     ///
     /// Keep the response snapshot separate from the context so callbacks can
     /// use response evidence without exposing headers to completion observers.
+    #[cfg(test)]
     pub(super) fn with_response_context<T>(
         &mut self,
         run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
@@ -174,17 +175,34 @@ impl FilteredSubrequestContinuation {
         self.with_retained_context(None, run)
     }
 
-    /// Rebuild the context with optional resources retained for completion.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the response context borrows snapshots and moves the retained state in and out"
-    )]
+    /// Lend the retained child context, with the pipeline and response
+    /// snapshot beside it, until the loan drops.
+    ///
+    /// The loan may be held across an `.await`: dropping it on return,
+    /// unwind, or cancellation returns every field to the continuation.
+    pub(super) fn lend_response_context(&mut self) -> RetainedLoan<'_> {
+        self.lend_retained_context(None)
+    }
+
+    /// Run `run` with the retained context and optional completion resources.
     fn with_retained_context<T>(
         &mut self,
         completion: Option<&CompletionContext>,
         run: impl FnOnce(&FilterPipeline, &mut crate::HttpFilterContext<'_>, &crate::Response) -> T,
     ) -> T {
-        let mut ctx = crate::filter::HttpFilterContext {
+        let mut loan = self.lend_retained_context(completion);
+        run(loan.pipeline, &mut loan.context, loan.response)
+    }
+
+    /// Rebuild the context with optional resources retained for completion.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the response context borrows snapshots and moves the retained state in and out"
+    )]
+    fn lend_retained_context<'a>(&'a mut self, completion: Option<&'a CompletionContext>) -> RetainedLoan<'a> {
+        #[cfg(feature = "chain-binding")]
+        let caller_scope = self.extensions.outbound.enter(self.outbound_depth);
+        let context = crate::filter::HttpFilterContext {
             grpc_completion: None,
             buffered_request_body: None,
             body_done_indices: std::mem::take(&mut self.body_done_indices),
@@ -229,6 +247,7 @@ impl FilteredSubrequestContinuation {
             route_retry_policy: None,
             hedge_policy: None,
             cluster_admission: None,
+            endpoint_lease: None,
             endpoint_reselector: None,
             pinned_endpoint_address: None,
             session_stores: self.pipeline.session_stores(),
@@ -236,6 +255,7 @@ impl FilteredSubrequestContinuation {
             subrequest_client: completion
                 .and_then(|snapshot| snapshot.client.as_ref())
                 .or_else(|| self.pipeline.subrequest_client()),
+            job_handle: self.pipeline.job_handle(),
             subrequest_response_mode: completion.map_or(crate::SubRequestResponseMode::Streaming, |snapshot| {
                 snapshot.response_mode
             }),
@@ -243,23 +263,22 @@ impl FilteredSubrequestContinuation {
             upstream: completion.and_then(|snapshot| snapshot.upstream.clone()),
         };
 
-        #[cfg(feature = "chain-binding")]
-        let caller_scope = ctx.extensions.outbound.enter(self.outbound_depth);
-        let result = run(&self.pipeline, &mut ctx, &self.response_snapshot);
-        #[cfg(feature = "chain-binding")]
-        {
-            ctx.extensions.outbound = caller_scope;
+        RetainedLoan {
+            pipeline: &self.pipeline,
+            response: &self.response_snapshot,
+            context,
+            #[cfg(feature = "chain-binding")]
+            caller_scope,
+            body_done_indices: &mut self.body_done_indices,
+            executed_branch_filters: &mut self.executed_branch_filters,
+            executed_filter_indices: &mut self.executed_filter_indices,
+            extensions: &mut self.extensions,
+            filter_metadata: &mut self.filter_metadata,
+            filter_results: &mut self.filter_results,
+            filter_state: &mut self.filter_state,
+            response_body_bytes: &mut self.response_body_bytes,
+            structured_metadata: &mut self.structured_metadata,
         }
-        self.body_done_indices = ctx.body_done_indices;
-        self.executed_branch_filters = ctx.executed_branch_filters;
-        self.executed_filter_indices = ctx.executed_filter_indices;
-        self.extensions = ctx.extensions;
-        self.filter_metadata = ctx.filter_metadata;
-        self.filter_results = ctx.filter_results;
-        self.filter_state = ctx.filter_state;
-        self.response_body_bytes = ctx.response_body_bytes;
-        self.structured_metadata = ctx.structured_metadata;
-        result
     }
 
     /// Settle the logical callout while the continuation still owns its state.
@@ -287,6 +306,7 @@ impl FilteredSubrequestContinuation {
         self.extensions.remove::<PendingStreamChunks>();
         self.extensions.remove::<RetainedFilterResults>();
         self.extensions.remove::<StreamTermination>();
+        self.extensions.remove::<super::StreamBodySuppressed>();
         self.extensions.remove::<StreamReadTimeoutCap>();
         self.extensions.remove::<StreamDeadlineCap>();
         std::mem::take(&mut self.extensions)
@@ -305,6 +325,7 @@ impl FilteredSubrequestContinuation {
             .remove::<PendingStreamChunks>()
             .map_or_else(VecDeque::new, PendingStreamChunks::into_chunks);
         let termination = self.extensions.remove::<StreamTermination>();
+        self.extensions.remove::<super::StreamBodySuppressed>();
         self.extensions.remove::<StreamReadTimeoutCap>();
         self.extensions.remove::<StreamDeadlineCap>();
         let mut filter_results = self.extensions.remove::<RetainedFilterResults>().unwrap_or_default().0;
@@ -345,5 +366,61 @@ impl FilteredSubrequestContinuation {
 impl Drop for FilteredSubrequestContinuation {
     fn drop(&mut self) {
         self.finish_request_completion();
+    }
+}
+
+/// Retained continuation state lent to one rebuilt filter context.
+///
+/// The context borrows the continuation's request snapshot, so the
+/// retained fields are borrowed one by one beside it. `Drop` is the only
+/// write-back: a callback that unwinds or a cancelled body hook still
+/// returns every field to the continuation, so the completion that
+/// `Drop for FilteredSubrequestContinuation` runs sees it.
+pub(super) struct RetainedLoan<'a> {
+    /// The step pipeline whose hooks run against `context`.
+    pub(super) pipeline: &'a FilterPipeline,
+    /// The response snapshot, kept out of `context` for completion observers.
+    pub(super) response: &'a crate::Response,
+    /// The rebuilt context holding the retained state while hooks run.
+    pub(super) context: crate::HttpFilterContext<'a>,
+    /// The caller's outbound scope, reinstated before `extensions` return.
+    #[cfg(feature = "chain-binding")]
+    caller_scope: crate::extensions::OutboundScope,
+    /// Home of the filters whose body hooks are done.
+    body_done_indices: &'a mut Vec<bool>,
+    /// Home of the branch filters that ran during the request phase.
+    executed_branch_filters: &'a mut Vec<bool>,
+    /// Home of the filters that ran during the request phase.
+    executed_filter_indices: &'a mut Vec<bool>,
+    /// Home of the request extensions.
+    extensions: &'a mut RequestExtensions,
+    /// Home of the filter metadata.
+    filter_metadata: &'a mut crate::FilterMetadata,
+    /// Home of the filter results.
+    filter_results: &'a mut HashMap<&'static str, FilterResultSet>,
+    /// Home of the per-filter state.
+    filter_state: &'a mut HashMap<usize, Box<dyn Any + Send + Sync>>,
+    /// Home of the response body byte count.
+    response_body_bytes: &'a mut u64,
+    /// Home of the structured metadata.
+    structured_metadata: &'a mut HashMap<String, serde_json::Value>,
+}
+
+impl Drop for RetainedLoan<'_> {
+    fn drop(&mut self) {
+        let context = &mut self.context;
+        #[cfg(feature = "chain-binding")]
+        {
+            context.extensions.outbound = std::mem::take(&mut self.caller_scope);
+        }
+        *self.body_done_indices = std::mem::take(&mut context.body_done_indices);
+        *self.executed_branch_filters = std::mem::take(&mut context.executed_branch_filters);
+        *self.executed_filter_indices = std::mem::take(&mut context.executed_filter_indices);
+        *self.extensions = std::mem::take(&mut context.extensions);
+        *self.filter_metadata = std::mem::take(&mut context.filter_metadata);
+        *self.filter_results = std::mem::take(&mut context.filter_results);
+        *self.filter_state = std::mem::take(&mut context.filter_state);
+        *self.response_body_bytes = context.response_body_bytes;
+        *self.structured_metadata = std::mem::take(&mut context.structured_metadata);
     }
 }

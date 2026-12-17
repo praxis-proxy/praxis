@@ -13,6 +13,9 @@ readme.workspace = true
 name = "praxis_protocol"
 
 [features]
+chain-binding = ["praxis-filter/chain-binding"]
+# Experimental unicast UDP listeners. Off by default.
+udp-proxy = ["praxis-filter/udp-proxy", "dep:datagram-socket", "dep:nix", "tokio/net", "tokio/rt"]
 # Shared byte-budget types used by protocol adapters. Off by default.
 bandwidth = ["praxis-filter/bandwidth"]
 # TLS and HTTPS active probes. Off by default.
@@ -96,6 +99,7 @@ policy-experimental-ratelimit = ["policy-engine", "praxis-filter/policy-experime
 workspace = true
 
 [dependencies]
+datagram-socket = { workspace = true, optional = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
@@ -112,7 +116,9 @@ metrics-exporter-prometheus = { workspace = true }
 opentelemetry = { workspace = true, optional = true }
 pingora-core = { workspace = true, optional = true }
 pingora-http = { workspace = true, optional = true }
-pingora-proxy = { workspace = true, optional = true }
+# `upstream_modules` provides the hook that reports whether the final response
+# head ended the upstream stream.
+pingora-proxy = { workspace = true, optional = true, features = ["upstream_modules"] }
 # The workspace entry carries no defaults: the backend is chosen here, by this
 # crate's `pingora` feature.
 praxis-core = { workspace = true }
@@ -131,6 +137,9 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 
 tungstenite = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, optional = true, features = ["net", "socket", "uio"] }
 
 [dev-dependencies]
 praxis-core = { workspace = true, features = ["test-support"] }

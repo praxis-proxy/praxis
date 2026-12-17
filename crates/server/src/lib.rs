@@ -45,7 +45,10 @@ compile_error!(
 #[cfg(all(unix, feature = "overload-actions"))]
 pub mod allocator;
 mod composition;
+mod dump;
 mod fd_limit;
+#[cfg(feature = "jobs-config")]
+pub(crate) mod jobs;
 pub(crate) mod pipelines;
 #[cfg(feature = "config-reload")]
 pub(crate) mod reload;
@@ -59,6 +62,10 @@ mod version;
 pub(crate) mod watcher;
 pub use composition::{CompositionError, ExtensionContext, RegistryContext, ServerComposition, ValidatorContext};
 pub use pipelines::{build_full_registry, build_subrequest_client, resolve_pipelines};
+#[cfg(feature = "runtime-services")]
+pub use praxis_core::server::{
+    RuntimeReady, RuntimeService, RuntimeServiceContext, RuntimeServiceFuture, RuntimeShutdown,
+};
 pub use praxis_core::{
     config::load_config,
     logging::{TracingGuard, init_tracing, with_bootstrap_logging},

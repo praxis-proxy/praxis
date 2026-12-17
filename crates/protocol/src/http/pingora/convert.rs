@@ -12,12 +12,16 @@
 //! a given request.
 
 #[cfg(feature = "pingora")]
+use pingora_core::{
+    modules::http::compression::ResponseCompression, protocols::http::compression::ResponseCompressionCtx,
+};
+#[cfg(feature = "pingora")]
 use pingora_proxy::Session;
 #[cfg(feature = "pingora")]
 use praxis_core::next_hop_headers::is_forbidden_client_response_header;
 use praxis_filter::Rejection;
 #[cfg(feature = "pingora")]
-use praxis_filter::{Request, Response};
+use praxis_filter::{Request, RequestExtensions, Response};
 #[cfg(feature = "pingora")]
 use tracing::debug;
 
@@ -117,7 +121,7 @@ pub(crate) async fn send_rejection_for(
     #[cfg(feature = "forward-proxy")]
     if session.req_header().method == http::Method::CONNECT {
         let rejection = super::handler::connect::connect_refusal(ctx, rejection);
-        return send_rejection(session, rejection).await;
+        return Box::pin(send_rejection_with_pace(session, rejection, Some(&mut ctx.extensions))).await;
     }
     // Path 1: gRPC filter already set grpc-status, just frame it.
     if rejection
@@ -137,7 +141,7 @@ pub(crate) async fn send_rejection_for(
         return;
     }
     // Path 3: plain HTTP rejection.
-    send_rejection(session, rejection).await;
+    Box::pin(send_rejection_with_pace(session, rejection, Some(&mut ctx.extensions))).await;
 }
 
 /// The text to carry as `grpc-message` for a rejection.
@@ -177,36 +181,111 @@ pub(in crate::http) fn grpc_error_message(rejection: &Rejection) -> &str {
 /// ```
 ///
 /// [`Rejection`]: praxis_filter::Rejection
-#[cfg(feature = "pingora")]
+#[cfg(all(test, feature = "pingora"))]
 pub(crate) async fn send_rejection(session: &mut Session, rejection: Rejection) {
+    send_rejection_with_pace(session, rejection, None).await;
+}
+
+/// Write a rejection with any download budgets already attached by filters.
+#[cfg(feature = "pingora")]
+async fn send_rejection_with_pace(
+    session: &mut Session,
+    rejection: Rejection,
+    mut extensions: Option<&mut RequestExtensions>,
+) {
     debug!(status = rejection.status, "sending rejection response");
     if !rejection.preserve_keepalive {
         session.set_keepalive(None);
     }
-
-    let mut header = build_rejection_header(&rejection);
-    let has_body = rejection.body.is_some() && session.req_header().method != http::Method::HEAD;
-    if let Some(body) = &rejection.body {
-        let _insert = header.insert_header("content-length", body.len().to_string());
-    }
+    let (header, has_body) = prepare_paced_rejection(session, &rejection, extensions.as_deref_mut());
     // The raw error writer closes the connection, so keep reusable responses
     // on the normal path even when the envelope is finalized.
     if !rejection.preserve_keepalive
         && rejection.finalized_error_envelope
-        && let Some(body) = rejection.body
+        && let Some(body) = &rejection.body
     {
-        return send_error_response(session, header, body).await;
+        if !extensions
+            .as_deref()
+            .is_some_and(praxis_filter::download_grants_pending)
+        {
+            return send_error_response(session, header, body.clone()).await;
+        }
+        // The raw writer cannot wait for grants between chunks.
+        if let Some(module) = session.downstream_modules_ctx.get_mut::<ResponseCompression>() {
+            **module = ResponseCompressionCtx::new(0, false, false);
+        }
     }
-    if let Err(e) = session.write_response_header(Box::new(header), !has_body).await {
-        debug!(error = %e, "failed to write rejection response header");
+    Box::pin(write_paced_rejection(
+        session,
+        header,
+        rejection.body,
+        has_body,
+        extensions,
+    ))
+    .await;
+}
+
+/// Deliver a rejection and settle its reserved bandwidth.
+#[cfg(feature = "pingora")]
+async fn write_paced_rejection(
+    session: &mut Session,
+    header: pingora_http::ResponseHeader,
+    body: Option<bytes::Bytes>,
+    has_body: bool,
+    mut extensions: Option<&mut RequestExtensions>,
+) {
+    if let Err(error) = session.write_response_header(Box::new(header), !has_body).await {
+        debug!(%error, "failed to write rejection response header");
+        if let Some(extensions) = extensions {
+            praxis_filter::cancel_download_pace(extensions);
+        }
         return;
     }
-    if has_body
-        && let Some(body) = rejection.body
-        && let Err(e) = session.write_response_body(Some(body), true).await
-    {
-        debug!(error = %e, "failed to write rejection response body");
+    let wrote = write_rejection_body(session, body, has_body, extensions.as_deref_mut()).await;
+    if let Some(extensions) = extensions {
+        praxis_filter::settle_download_write(extensions, wrote);
     }
+}
+
+/// Frame a rejection and reserve its body against the request's download budgets.
+#[cfg(feature = "pingora")]
+fn prepare_paced_rejection(
+    session: &Session,
+    rejection: &Rejection,
+    extensions: Option<&mut RequestExtensions>,
+) -> (pingora_http::ResponseHeader, bool) {
+    let mut header = build_rejection_header(rejection);
+    let has_body = rejection.body.is_some() && session.req_header().method != http::Method::HEAD;
+    if let Some(body) = &rejection.body {
+        let _insert = header.insert_header("content-length", body.len().to_string());
+        if has_body && let Some(extensions) = extensions {
+            praxis_filter::reserve_generated_download(extensions, u64::try_from(body.len()).unwrap_or(u64::MAX));
+            super::handler::bandwidth::frame_paced_head(
+                &mut header,
+                extensions,
+                super::handler::bandwidth::downstream_version(session),
+            );
+        }
+    }
+    (header, has_body)
+}
+
+/// Write the rejection body, reporting whether the downstream accepted it.
+#[cfg(feature = "pingora")]
+async fn write_rejection_body(
+    session: &mut Session,
+    body: Option<bytes::Bytes>,
+    has_body: bool,
+    extensions: Option<&mut RequestExtensions>,
+) -> bool {
+    if has_body
+        && let Some(body) = body
+        && let Err(error) = super::handler::bandwidth::write_download(session, extensions, Some(body), true).await
+    {
+        debug!(%error, "failed to write rejection response body");
+        return false;
+    }
+    true
 }
 
 /// Write the error response directly to the downstream session.

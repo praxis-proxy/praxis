@@ -18,7 +18,7 @@ use praxis_core::{
     egress::{Session as _, hyper::HyperSession},
     server::LifecyclePhase,
 };
-use praxis_filter::{FilterAction, FilterError};
+use praxis_filter::{FilterAction, FilterError, Rejection};
 use tracing::{Instrument as _, error, warn};
 
 use super::{
@@ -27,7 +27,7 @@ use super::{
     listener::ListenerShared,
     reply,
     service::Flight,
-    stream::{Relaying, Start},
+    stream::{Relaying, Start, final_frames},
     upload::Upload,
     upstream::{Outcome, after_failure, record_attempt_failure, release},
 };
@@ -113,7 +113,8 @@ pub(super) async fn head(
     let ran = Box::pin(run_filters(flight, &mut head.response)).await;
     match settle(listener, flight, session, head, ran) {
         Outcome::Answered(answer) if !answer.bodyless => Box::pin(read_first(listener, flight, *answer)).await,
-        other @ (Outcome::Answered(_) | Outcome::Failed(_) | Outcome::Reply(_) | Outcome::Retry(_)) => other,
+        other
+        @ (Outcome::Answered(_) | Outcome::Close | Outcome::Failed(_) | Outcome::Reply(_) | Outcome::Retry(_)) => other,
     }
 }
 
@@ -121,7 +122,8 @@ pub(super) async fn head(
 /// body filter that fails on it is still answered with an error response,
 /// as Pingora answers when the head and the bytes behind it are written
 /// together. A body that is slower than [`FIRST_CHUNK_GRACE`] is relayed
-/// after the head instead.
+/// after the head instead. Any bandwidth wait for this chunk is left
+/// pending: the relay sleeps after the response head is available.
 async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
     let read = read_chunk(&mut answer.session, answer.read_timeout);
     let Ok(first) = tokio::time::timeout(FIRST_CHUNK_GRACE, read).await else {
@@ -129,10 +131,7 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
     };
     let chunk = match first {
         Ok(Some(chunk)) => chunk,
-        Ok(None) => {
-            answer.start = Start::Ended;
-            return Outcome::Answered(Box::new(answer));
-        },
+        Ok(None) => return Box::pin(finish_empty(listener, flight, answer)).await,
         Err(failure) => {
             // The response phase already ran, so this is not retried.
             release(&listener.connector, answer.session, false);
@@ -142,16 +141,41 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
     };
     let ends = answer.session.response_done();
     let mut body = Some(chunk);
-    if let Err(reason) = run_response_body(&flight.pipeline, &mut body, ends, &mut flight.ctx) {
-        error!(
-            reason = reason.as_str(),
-            "response body filter failed before the response was committed"
-        );
+    if let Err(reason) = run_response_body(&flight.pipeline, &mut body, ends, &mut flight.ctx).await {
         release(&listener.connector, answer.session, false);
-        return Outcome::Failed(Failure::internal(reason));
+        return first_body_filter_failure(flight, reason);
     }
     answer.start = Start::Chunk { body, ends };
     Outcome::Answered(Box::new(answer))
+}
+
+/// Run the trailer and end-of-stream filters of a body that ended before
+/// any chunk, before the head commits: a head that declares an empty body
+/// ends the client's body, which hyper then drops, so a race against the
+/// client leaving after the commit could not tell the two apart.
+async fn finish_empty(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
+    match Box::pin(final_frames(flight, &mut answer.session)).await {
+        Ok(frames) => {
+            answer.start = Start::Ended(frames);
+            Outcome::Answered(Box::new(answer))
+        },
+        Err(reason) => {
+            release(&listener.connector, answer.session, false);
+            first_body_filter_failure(flight, reason)
+        },
+    }
+}
+
+/// Honor a filter's close decision before any downstream response was committed.
+fn first_body_filter_failure(flight: &Flight, reason: String) -> Outcome {
+    if reply::drops_connection(&flight.ctx) {
+        return Outcome::Close;
+    }
+    error!(
+        reason = reason.as_str(),
+        "response body filter failed before the response was committed"
+    );
+    Outcome::Failed(Failure::internal(reason))
 }
 
 /// The upstream's head on its way to the client.
@@ -229,6 +253,17 @@ async fn run_filters(
     Some(ran.0)
 }
 
+/// Turn a response-phase rejection into a local reply or a connection close.
+fn rejected_response(flight: &mut Flight, refusal: Rejection) -> Outcome {
+    flight.ctx.stamp_error_type(metrics::ERROR_TYPE_FILTER_REJECT);
+    flight.error = Some(ErrorOrigin::Other);
+    if reply::drops_connection(&flight.ctx) {
+        return Outcome::Close;
+    }
+    warn!(status = refusal.status, "filter rejected response");
+    Outcome::Reply(reply::pending_rejection(refusal, &flight.ctx, flight.version))
+}
+
 /// Ask a draining data plane to close its non-HTTP/2 client connection.
 fn close_connection_on_drain(flight: &Flight, response: &mut praxis_filter::Response) {
     if matches!(flight.lifecycle.phase(), LifecyclePhase::Draining)
@@ -272,11 +307,8 @@ fn settle(
             | FilterAction::StreamingTerminalResponse(_),
         ) => finish_response(listener, flight, session, head),
         Ok(FilterAction::Reject(refusal)) => {
-            warn!(status = refusal.status, "filter rejected response");
             release(&listener.connector, session, false);
-            flight.ctx.stamp_error_type(metrics::ERROR_TYPE_FILTER_REJECT);
-            flight.error = Some(ErrorOrigin::Other);
-            Outcome::Reply(reply::pending_rejection(refusal, &flight.ctx, flight.version))
+            rejected_response(flight, refusal)
         },
         Err(err) => {
             error!(error = %err, "filter pipeline error during response");
@@ -518,7 +550,7 @@ mod tests {
     };
     use praxis_filter::{
         BodyAccess, BodyMode, BodyRequirement, FilterEntry, FilterFactory, FilterPipeline, FilterRegistry, HttpFilter,
-        HttpFilterContext, Rejection,
+        HttpFilterContext,
     };
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -1350,7 +1382,7 @@ mod tests {
     fn answer_of(outcome: Outcome) -> Option<Box<Answer>> {
         match outcome {
             Outcome::Answered(answer) => Some(answer),
-            Outcome::Failed(_) | Outcome::Reply(_) | Outcome::Retry(_) => None,
+            Outcome::Close | Outcome::Failed(_) | Outcome::Reply(_) | Outcome::Retry(_) => None,
         }
     }
 
@@ -1454,7 +1486,7 @@ mod tests {
             BodyAccess::ReadWrite(BodyRequirement::Optional)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             _ctx: &mut HttpFilterContext<'_>,
             body: &mut Option<Bytes>,
