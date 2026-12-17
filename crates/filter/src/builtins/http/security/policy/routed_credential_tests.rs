@@ -546,6 +546,24 @@ async fn a_session_message_without_a_method_needs_no_opt_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_delete_whose_body_came_in_an_earlier_chunk_is_not_bodyless() {
+    let policy = policy(PLAIN_TOOL_ROUTE);
+    let req = caller_request(Method::DELETE);
+    let mut ctx = context(&req);
+    let mut chunk = Some(Bytes::from_static(b"{\"jsonrpc\":\"2.0\""));
+    let first = policy
+        .filter
+        .on_request_body(&mut ctx, &mut chunk, false)
+        .await
+        .expect("policy must decide");
+    assert!(matches!(first, FilterAction::Continue), "{first:?}");
+
+    let action = judge(&policy, &mut ctx, None).await;
+
+    assert!(matches!(action, FilterAction::Reject(_)), "{action:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unclassified_message_that_could_call_a_tool_is_refused() {
     let opted_in = session_policy(TOOL_ROUTE);
     let not_opted_in = policy(PLAIN_TOOL_ROUTE);

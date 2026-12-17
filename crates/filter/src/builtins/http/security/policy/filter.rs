@@ -3560,10 +3560,11 @@ fn carries_no_body(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>) -> bool {
 }
 
 /// Whether the request is an MCP session message that names no method: a
-/// bodyless `GET` or `DELETE`, or a `POST` of one JSON-RPC response.
-fn is_session_message(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>) -> bool {
+/// `GET` or `DELETE` that carried no body bytes (`body_seen`), or a `POST` of
+/// one JSON-RPC response.
+fn is_session_message(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>, body_seen: bool) -> bool {
     match (&ctx.request.method, body.filter(|body| !body.is_empty())) {
-        (&http::Method::GET | &http::Method::DELETE, None) => true,
+        (&http::Method::GET | &http::Method::DELETE, None) => !body_seen,
         (&http::Method::POST, Some(body)) => {
             ParsedLlmRequest::parse(body).is_ok_and(|message| message.is_json_rpc_response())
         },
@@ -3813,8 +3814,9 @@ impl HttpFilter for PolicyFilter {
             // to a server request name no method, so none can call a tool.
             // Beside inference routes, a bodyless request keeps their model
             // requirement, so only a response is admitted here.
-            let has_body = body.as_ref().is_some_and(|body| !body.is_empty());
-            if self.mcp_routes && (has_body || !self.llm_routes) && is_session_message(ctx, body.as_ref()) {
+            // A streamed body may have arrived in earlier chunks.
+            let has_body = state(ctx).is_some_and(|request| request.request_body_seen);
+            if self.mcp_routes && (has_body || !self.llm_routes) && is_session_message(ctx, body.as_ref(), has_body) {
                 tracing::trace!(
                     target: "policy.filter",
                     "MCP session message without a method; no CMF dispatch",
