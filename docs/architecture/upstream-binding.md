@@ -230,8 +230,9 @@ pipeline reads the logical binding, binds the same cluster. If anything
 conflicts, nothing changes and the router gets an error. In a pipeline that
 reads no binding, such as an IRR fallback step, the router ignores an inherited
 one and may choose another cluster, and a credential binder binds that
-cluster's credential. A binder refuses a decision that bound the upstream only
-when the binding has since moved.
+cluster's credential. A binder refuses a decision when the request's cluster
+no longer matches it, or when the decision bound the upstream and the binding
+has since moved.
 
 - The record is held outside `filter_metadata`, so no filter can forge it from
   caller input.
