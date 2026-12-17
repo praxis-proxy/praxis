@@ -66,7 +66,7 @@ thread_local! {
 ///
 /// When provided to [`CertWatcher::spawn`], the watcher monitors
 /// the CA and CRL file directories alongside the cert/key
-/// directories. On any relevant filesystem change, the verifier
+/// directories. When watched file contents change, the verifier
 /// is atomically rebuilt from the current files on disk.
 ///
 /// [`CertWatcher::spawn`]: CertWatcher::spawn
@@ -374,12 +374,13 @@ async fn watch_events(
                     return;
                 }
 
-                backoff_ms = DEBOUNCE_MS;
-                retry_pending = !reload_tracked(&set, &mut backoff_ms, &mut file_hashes).await;
+                if retry_pending || watched_files_changed(&set, &file_hashes).await {
+                    backoff_ms = DEBOUNCE_MS;
+                    retry_pending = !reload_tracked(&set, &mut backoff_ms, &mut file_hashes).await;
+                }
             }
             _ = certificate_poll.tick(), if !retry_pending => {
-                let observed = watched_file_hashes(&set).await;
-                if observed != file_hashes || observed.iter().any(Option::is_none) {
+                if watched_files_changed(&set, &file_hashes).await {
                     backoff_ms = DEBOUNCE_MS;
                     retry_pending = !reload_tracked(&set, &mut backoff_ms, &mut file_hashes).await;
                 }
@@ -534,6 +535,12 @@ fn next_backoff(reloaded: bool, backoff_ms: u64) -> u64 {
     } else {
         backoff_ms.saturating_mul(2).min(MAX_BACKOFF_MS)
     }
+}
+
+/// Returns whether any watched file differs from the baseline or cannot be fingerprinted.
+async fn watched_files_changed(set: &ReloadSet, file_hashes: &[Option<[u8; 32]>]) -> bool {
+    let observed = watched_file_hashes(set).await;
+    observed != file_hashes || observed.iter().any(Option::is_none)
 }
 
 /// Fingerprints every file the watcher monitors for `set`.
@@ -951,6 +958,67 @@ mod tests {
             !Arc::ptr_eq(&before_ca, &ca_slot.load_full()),
             "the repaired rotation must publish the CA"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one watcher proves both unchanged and rotated CA notifications"
+    )]
+    async fn upstream_notifications_reload_only_when_files_change() {
+        let original = crate::test_utils::gen_ca_file();
+        let replacement = crate::test_utils::gen_ca_file();
+        let ca_path = original.ca_path.to_str().unwrap();
+        let expected = CachedCaCerts::from_pem_file(replacement.ca_path.to_str().unwrap()).unwrap();
+        let before = Arc::new(CachedCaCerts::from_pem_file(ca_path).unwrap());
+        let ca_slot = Arc::new(ArcSwap::from(Arc::clone(&before)));
+        let set = ReloadSet::Upstream(UpstreamReload {
+            client_cert: None,
+            ca: Some(Arc::clone(&ca_slot)),
+            paths: crate::upstream_reload::UpstreamPaths::from_config(&crate::ClusterTls {
+                ca: Some(crate::CaConfig {
+                    ca_path: ca_path.to_owned(),
+                    crl_paths: Vec::new(),
+                }),
+                client_cert: None,
+                sni: None,
+                verify: true,
+                hot_reload: true,
+            }),
+        });
+        assert_ne!(
+            before.der_certs(),
+            expected.der_certs(),
+            "the fixture must rotate the CA"
+        );
+        let (notifications, events) = mpsc::channel(1);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(watch_events(set, vec![file_digest(ca_path)], shutdown, events));
+        wait_for(|| polls_completed() > 0).await;
+
+        notifications.send(()).await.unwrap();
+        wait_for(|| notifications.capacity() == 1).await;
+        // The loop must finish handling the notification before it can poll again.
+        advance_one_poll().await;
+        assert!(
+            Arc::ptr_eq(&before, &ca_slot.load_full()),
+            "a notification for unchanged files must preserve the CA allocation"
+        );
+
+        let polls_before_rotation = polls_completed();
+        std::fs::copy(&replacement.ca_path, ca_path).unwrap();
+        notifications.send(()).await.unwrap();
+        wait_for(|| notifications.capacity() == 1).await;
+        tokio::time::advance(Duration::from_millis(DEBOUNCE_MS)).await;
+        wait_for(|| ca_slot.load().der_certs() == expected.der_certs()).await;
+        assert_eq!(
+            polls_completed(),
+            polls_before_rotation,
+            "the rotation must come from the notification"
+        );
+
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[test]
@@ -1487,6 +1555,15 @@ mod tests {
         // counter increment can only come from the poll this test schedules.
         wait_for(|| polls_completed() > 0).await;
         let before = swap.load_full();
+        let before_cert = current.load_full();
+        notifications.send(()).await.unwrap();
+        wait_for(|| notifications.capacity() == 1).await;
+        // The next poll runs only after the notification has been handled.
+        advance_one_poll().await;
+        assert!(
+            Arc::ptr_eq(&before_cert, &current.load_full()) && Arc::ptr_eq(&before, &swap.load_full()),
+            "a notification for unchanged files must preserve the server certificate and client verifier"
+        );
         let now = rustls::pki_types::UnixTime::now();
         assert!(
             before

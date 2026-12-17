@@ -135,6 +135,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Listener and upstream TLS watchers skip reloads when watched file contents
+  are unchanged. This avoids rebuilding listener client verifiers and upstream
+  health probe connectors, and preserves upstream connection reuse. (#1625)
+
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
   method: the bodyless `GET` that opens a server's stream, the bodyless
   `DELETE` that ends a session, and a client's response to a server request.
