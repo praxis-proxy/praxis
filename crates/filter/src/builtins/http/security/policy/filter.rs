@@ -26,11 +26,15 @@ use ppe::{
             },
         },
         config::{PolicyConfig, RouteEntry},
+        context::PluginContextTable,
         delegation::HOOK_TOKEN_DELEGATE,
         engine::PolicyEngine,
         error::{PluginError, PluginViolation},
         executor::PipelineResult,
-        extensions::{Credential, LLMExtension, LlmRequestDocument, MetaExtension, http::SecretHeaderProvenance},
+        extensions::{
+            CompletionExtension, Credential, LLMExtension, LlmRequestDocument, MetaExtension,
+            http::SecretHeaderProvenance,
+        },
         hooks::{Extensions, HookTypeDef},
         http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
         identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
@@ -2665,14 +2669,7 @@ impl PolicyFilter {
         };
         let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
         let mut extensions = Self::extensions_from_identity(&view, &identity, ENTITY_LLM, &model, &self.cfg);
-        if let Some(http) = extensions.http.as_ref() {
-            let mut http = (**http).clone();
-            if let Some(state) = state(ctx) {
-                http.response_headers.clone_from(&state.response_headers);
-                http.status = state.response_status;
-            }
-            extensions.http = Some(Arc::new(http));
-        }
+        Self::overlay_response_facts(ctx, &mut extensions);
         extensions.llm = Some(Arc::new(LLMExtension {
             model_id: Some(model),
             provider: self.cfg.llm.provider.clone(),
@@ -2720,6 +2717,133 @@ impl PolicyFilter {
             return Ok(FilterAction::Continue);
         }
         Ok(FilterAction::Continue)
+    }
+
+    /// Put the response status and headers captured at the final head onto
+    /// the HTTP extension, which until then describes only the request.
+    fn overlay_response_facts(ctx: &HttpFilterContext<'_>, extensions: &mut Extensions) {
+        let (Some(http), Some(state)) = (extensions.http.as_ref(), state(ctx)) else {
+            return;
+        };
+        let mut http = (**http).clone();
+        http.response_headers.clone_from(&state.response_headers);
+        http.status = state.response_status;
+        extensions.http = Some(Arc::new(http));
+    }
+
+    /// Decide at the final response head whether a `ratelimit.llm_output`
+    /// report is owed. Everything after only reads that decision.
+    ///
+    /// The report is owed when `llm_input` admitted the request, the upstream
+    /// answered, and the answer is a 2xx that is not an event stream. A 2xx
+    /// without a body counts. An informational head is not final, so it never
+    /// arms.
+    fn arm_llm_output_report(&self, ctx: &mut HttpFilterContext<'_>) {
+        let owed = self.limit_llm_output
+            && ctx.upstream_reached
+            && ctx
+                .response_header
+                .as_ref()
+                .is_some_and(|response| response.status.is_success())
+            && !Self::response_is_event_stream(ctx)
+            && state(ctx).is_some_and(|state| state.limits.llm_input_admitted);
+        if owed {
+            state_mut(ctx).limits.llm_output.arm();
+        }
+    }
+
+    /// Extensions for the `ratelimit.llm_output` report: the model's entity
+    /// coordinates and the identity `llm_input` saw, the response status and
+    /// headers, and `completion` when the body reported usage.
+    ///
+    /// `None` when the request-phase model or identity is gone.
+    fn output_report_extensions(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        completion: Option<CompletionExtension>,
+    ) -> Option<Extensions> {
+        let model = state(ctx)?.inference_model.clone()?;
+        let identity = Self::admitted_identity(ctx)?;
+        let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
+        let mut extensions = Self::extensions_from_identity(&view, identity, ENTITY_LLM, &model, &self.cfg);
+        Self::overlay_response_facts(ctx, &mut extensions);
+        extensions.llm = Some(Arc::new(LLMExtension {
+            model_id: Some(model),
+            provider: self.cfg.llm.provider.clone(),
+            capabilities: Vec::new(),
+        }));
+        extensions.completion = completion.map(Arc::new);
+        Some(extensions)
+    }
+
+    /// Send the `ratelimit.llm_output` report, once, when one is owed.
+    ///
+    /// A report tells the limiter what the model already spent, so it never
+    /// changes the response: a timeout, error, or deny is logged and
+    /// dropped, and `failure_mode` does not apply. The table is cloned first
+    /// so a failed report leaves later hooks, `cmf.llm_output` among them,
+    /// their context.
+    async fn report_llm_output(&self, ctx: &mut HttpFilterContext<'_>, completion: Option<CompletionExtension>) {
+        if !state_mut(ctx).limits.llm_output.claim() {
+            return;
+        }
+        let Some(extensions) = self.output_report_extensions(ctx, completion) else {
+            tracing::warn!(
+                target: "policy.filter",
+                "ratelimit.llm_output not reported: the request's model or identity is unavailable; usage is uncharged",
+            );
+            return;
+        };
+        let backup = match state(ctx).map(RequestState::clone_table) {
+            Some(Ok(table)) => table,
+            Some(Err(error)) => {
+                tracing::warn!(target: "policy.filter", %error, "ratelimit.llm_output not reported; usage is uncharged");
+                return;
+            },
+            None => return,
+        };
+        self.send_output_report(ctx, extensions, backup).await;
+    }
+
+    /// Dispatch the report and log how it went. `backup` is the table to put
+    /// back when the dispatch fails and loses the one it took.
+    async fn send_output_report(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        extensions: Extensions,
+        backup: Option<PluginContextTable>,
+    ) {
+        let payload = MessagePayload {
+            message: Message::with_content(Role::Assistant, Vec::new()),
+        };
+        match Box::pin(self.dispatch_response_cmf(ctx, HOOK_RATELIMIT_LLM_OUTPUT, payload, extensions)).await {
+            Ok(result) if result.continue_processing && result.errors.is_empty() => {},
+            Ok(result) => tracing::warn!(
+                target: "policy.filter",
+                violation = ?result.violation,
+                errors = result.errors.len(),
+                "ratelimit.llm_output report was denied or errored; not enforced",
+            ),
+            Err(error) => {
+                if let Some(table) = backup {
+                    state_mut(ctx).restore_table(table);
+                }
+                tracing::warn!(target: "policy.filter", %error, "ratelimit.llm_output report failed; not enforced");
+            },
+        }
+    }
+
+    /// Report without completion data, for a response that is replaced or
+    /// ends at its head, before any body reaches this filter.
+    ///
+    /// Does nothing unless a report is owed, so a policy without the hook
+    /// pays nothing on these paths.
+    async fn report_at_head(&self, ctx: &mut HttpFilterContext<'_>) {
+        if !state(ctx).is_some_and(|state| state.limits.llm_output.is_due()) {
+            return;
+        }
+        Self::snapshot_response_context(ctx);
+        self.report_llm_output(ctx, None).await;
     }
 
     /// Publish host-visible response output without erasing an earlier denial.
@@ -3293,11 +3417,7 @@ impl PolicyFilter {
     }
 
     /// Re-key private state for same-named plugin instances in two engines.
-    fn remap_plugin_local_states(
-        source: &PolicyEngine,
-        destination: &PolicyEngine,
-        table: &mut ppe::praxis_policy_core::context::PluginContextTable,
-    ) {
+    fn remap_plugin_local_states(source: &PolicyEngine, destination: &PolicyEngine, table: &mut PluginContextTable) {
         for name in destination.plugin_names() {
             let Some((source_id, destination_id)) = source
                 .get_plugin(&name)
@@ -4118,15 +4238,26 @@ impl HttpFilter for PolicyFilter {
         if let Some(header) = state(ctx).and_then(|state| state.credential.header.clone()) {
             routed_credential::strip_echo(ctx, &header);
         }
-        if let Some(action) = self.dispatch_http_response_hook(ctx).await? {
+        self.arm_llm_output_report(ctx);
+        // The model ran whatever happens to the response, so a replaced or
+        // failed response still reports before it is returned.
+        let hook = self.dispatch_http_response_hook(ctx).await;
+        if !matches!(hook, Ok(None)) {
+            self.report_at_head(ctx).await;
+        }
+        if let Some(action) = hook? {
             return Ok(action);
         }
         if let Some(rejection) = self.record_final_inference_response(ctx) {
+            self.report_at_head(ctx).await;
             return Ok(FilterAction::Reject(rejection));
         }
         Self::snapshot_response_context(ctx);
-        if Self::response_ends_at_headers(ctx) && self.entity_routes && self.llm_post {
-            return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+        if Self::response_ends_at_headers(ctx) {
+            self.report_llm_output(ctx, None).await;
+            if self.entity_routes && self.llm_post {
+                return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+            }
         }
         Ok(FilterAction::Continue)
     }

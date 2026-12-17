@@ -14,10 +14,10 @@ use bytes::Bytes;
 use http::{HeaderValue, Method};
 use ppe::{
     praxis_policy_core::{
-        cmf::{CmfHook, MessagePayload},
+        cmf::{CmfHook, MessagePayload, constants::HOOK_CMF_LLM_OUTPUT},
         error::PluginViolation,
         extensions::SubjectExtension,
-        http_hook::{HttpHook, HttpPayload},
+        http_hook::{HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
         identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload},
         ratelimit_hook::{
             HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
@@ -104,7 +104,7 @@ routes:
 ";
 
 /// An inference route with an llm-input host limiter; `{deny}` is the limiter's extra config.
-const LLM_INPUT_LIMITER: &str = "plugins:
+pub(super) const LLM_INPUT_LIMITER: &str = "plugins:
   - name: who
     kind: {kind}
     hooks: [identity.resolve]
@@ -126,7 +126,7 @@ routes:
 
 /// A token limiter's two hooks on an inference route: the check before the
 /// upstream call and the report after it. `{deny}` is the limiter's extra config.
-const LLM_TOKEN_LIMITER: &str = "plugins:
+pub(super) const LLM_TOKEN_LIMITER: &str = "plugins:
   - name: who
     kind: {kind}
     hooks: [identity.resolve]
@@ -134,7 +134,7 @@ const LLM_TOKEN_LIMITER: &str = "plugins:
   - name: token-limit
     kind: {kind}
     hooks: [ratelimit.llm_input, ratelimit.llm_output]
-    capabilities: [read_subject]
+    capabilities: [read_subject, read_headers]
     config: {deny}
 global:
   authentication: [who]
@@ -771,6 +771,61 @@ impl HookHandler<CmfHook> for Recorder {
     }
 }
 
+/// The report half of a token limiter. It records each report as `<name>.report`
+/// with what it carried (`tokens=<total|none> status=<code|none>`), and denies
+/// the report when its config sets `deny_report`.
+struct ReportRecorder(Arc<Recorder>);
+
+impl Plugin for ReportRecorder {
+    fn config(&self) -> &PluginConfig {
+        &self.0.cfg
+    }
+}
+
+impl ReportRecorder {
+    /// Record one report and return the plugin's `deny_report` code, if set.
+    fn record(&self, extensions: &Extensions) -> Option<String> {
+        let tokens = extensions
+            .completion
+            .as_ref()
+            .and_then(|completion| completion.tokens.as_ref())
+            .map_or_else(|| "none".to_owned(), |tokens| tokens.total_tokens.to_string());
+        let status = extensions
+            .http
+            .as_ref()
+            .and_then(|http| http.status)
+            .map_or_else(|| "none".to_owned(), |status| status.to_string());
+        let entity = extensions
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.entity_type.clone())
+            .unwrap_or_default();
+        self.0.calls.lock().unwrap().push((
+            format!("{}.report", self.0.cfg.name),
+            entity,
+            format!("tokens={tokens} status={status}"),
+        ));
+        let config = self.0.cfg.config.as_ref();
+        config
+            .and_then(|config| config.get("deny_report"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }
+}
+
+impl HookHandler<CmfHook> for ReportRecorder {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        self.record(extensions).map_or_else(PluginResult::allow, |code| {
+            PluginResult::deny(PluginViolation::new(code, "SENTINEL-REPORT-DENY"))
+        })
+    }
+}
+
 /// Builds [`Recorder`]s sharing one record.
 ///
 /// [`Recorder`]: Recorder
@@ -786,12 +841,17 @@ impl PluginFactory for RecorderFactory {
             Arc::new(TypedHandlerAdapter::<IdentityHook, _>::new(Arc::clone(&plugin)));
         let http: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&plugin)));
         let cmf: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+        let report: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
+            ReportRecorder(Arc::clone(&plugin)),
+        )));
         let handlers = [
             (HOOK_IDENTITY_RESOLVE, identity),
             (HOOK_RATELIMIT_PRE_IDENTITY, Arc::clone(&http)),
-            (HOOK_RATELIMIT_POST_IDENTITY, http),
+            (HOOK_RATELIMIT_POST_IDENTITY, Arc::clone(&http)),
+            (HOOK_HTTP_RESPONSE, http),
             (HOOK_RATELIMIT_LLM_INPUT, Arc::clone(&cmf)),
-            (HOOK_RATELIMIT_LLM_OUTPUT, cmf),
+            (HOOK_CMF_LLM_OUTPUT, cmf),
+            (HOOK_RATELIMIT_LLM_OUTPUT, report),
         ]
         .into_iter()
         .filter(|(hook, _)| config.hooks.iter().any(|declared| declared == hook))

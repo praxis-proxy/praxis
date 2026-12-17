@@ -191,6 +191,24 @@ impl RequestState {
         }
     }
 
+    /// A copy of the table, leaving the slot as it was.
+    ///
+    /// A dispatch that times out loses the table it took. The caller keeps this
+    /// copy to put back, so a failed side report cannot break later hooks.
+    ///
+    /// # Errors
+    ///
+    /// [`TableLost`] when an earlier invocation never returned the table.
+    ///
+    /// [`TableLost`]: TableLost
+    pub(super) fn clone_table(&self) -> Result<Option<PluginContextTable>, TableLost> {
+        match &self.table {
+            TableSlot::Fresh => Ok(None),
+            TableSlot::Held(table) => Ok(Some(table.clone())),
+            TableSlot::Lost => Err(TableLost),
+        }
+    }
+
     /// Hold the table an invocation returned.
     pub(super) fn restore_table(&mut self, table: PluginContextTable) {
         self.table = TableSlot::Held(table);
@@ -292,6 +310,22 @@ mod tests {
         );
         state_mut(&mut ctx).restore_table(PluginContextTable::new());
         assert!(matches!(state_mut(&mut ctx).take_table(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_cloned_table_leaves_the_slot_untouched() {
+        let mut state = RequestState::default();
+        assert!(matches!(state.clone_table(), Ok(None)), "no hook has run yet");
+        state.restore_table(PluginContextTable::new());
+        assert!(matches!(state.clone_table(), Ok(Some(_))), "a held table is copied");
+        assert!(
+            matches!(state.take_table(), Ok(Some(_))),
+            "cloning did not take the table out of the slot"
+        );
+        assert!(
+            state.clone_table().is_err(),
+            "a taken table reads as lost until restored"
+        );
     }
 
     #[test]
