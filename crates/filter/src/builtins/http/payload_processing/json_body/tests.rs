@@ -49,6 +49,21 @@ fn parses_header_like_config() {
 }
 
 #[test]
+fn declares_the_headers_it_promotes_into() {
+    let filter = parse_filter(
+        r#"
+        request_extract:
+          - pointer: /key
+            header: Authorization
+          - pointer: /model
+            metadata: x-api-key
+        "#,
+    );
+    assert!(filter.may_write_request_header("authorization"));
+    assert!(!filter.may_write_request_header("x-api-key"));
+}
+
+#[test]
 fn parses_documented_extract_and_header_combo() {
     let filter = parse_filter(
         r#"
@@ -443,6 +458,60 @@ async fn response_shrink_is_padded() {
         out.iter().rev().take_while(|b| **b == b' ').count() > 0,
         "trailing spaces"
     );
+}
+
+#[tokio::test]
+async fn response_removal_preserves_nested_bytes_and_removes_every_matching_key() -> Result<(), crate::FilterError> {
+    let filter = parse_filter("response_remove: [/tag]");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let records = r#"[ { "tag" : "a\"é\\\u0041", "n": -0.50e+02 }, [], {}, null, false, true ]"#;
+    let expected = format!(r#"{{"records":{records}}}"#);
+    for input in [
+        format!(r#"{{"tag":0, "records": {records}, "t\u0061g": [1, 2]}}"#),
+        format!(r#"{{ "records" : {records} }}"#),
+    ] {
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        let mut padded = expected.as_bytes().to_vec();
+        padded.resize(input.len(), b' ');
+        let mut body = Some(Bytes::from(input));
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await?;
+        assert!(matches!(action, FilterAction::BodyDone));
+        assert_eq!(body.as_deref(), Some(padded.as_slice()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_kept_or_removed_subtrees_prevent_redaction_and_capture() -> Result<(), crate::FilterError> {
+    let filter = parse_filter(
+        "on_invalid: reject\nresponse_remove: [/tag]\nresponse_extract: [{pointer: /id, metadata: captured}]",
+    );
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    for invalid in [
+        r#"{"x":true,}"#,
+        r#"{"x" false}"#,
+        "[1, ]",
+        "[1 2]",
+        "[0.1e-]",
+        r#"{"\u00xz":1}"#,
+        r#"["a\"b\q"]"#,
+        "[nul]",
+        r#"{"x":[1}}"#,
+    ] {
+        for key in ["tag", "records"] {
+            let input = Bytes::from(format!(r#"{{"id":"new","tag":0,"{key}":{invalid}}}"#));
+            let mut body = Some(input.clone());
+            let mut ctx = crate::test_utils::make_filter_context(&req);
+            let action = filter.on_response_body(&mut ctx, &mut body, true).await?;
+            assert!(
+                matches!(action, FilterAction::Reject(reply) if reply.status == 400),
+                "{input:?}"
+            );
+            assert_eq!(body, Some(input));
+            assert_eq!(ctx.filter_metadata.get("captured"), None);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

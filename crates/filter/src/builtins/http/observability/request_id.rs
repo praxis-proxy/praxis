@@ -168,6 +168,10 @@ impl HttpFilter for RequestIdFilter {
         false
     }
 
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.header_name.eq_ignore_ascii_case(name)
+    }
+
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         let client_id = inbound_header_value(ctx, &self.header_name);
 
@@ -514,6 +518,14 @@ mod tests {
             err.to_string().contains("not a valid HTTP header name"),
             "a header name that can never be emitted must be rejected at config time: {err}"
         );
+    }
+
+    #[test]
+    fn declares_its_configured_header() {
+        let config: serde_yaml::Value = serde_yaml::from_str("header_name: Authorization").unwrap();
+        let filter = RequestIdFilter::from_config(&config).unwrap();
+        assert!(filter.may_write_request_header("authorization"));
+        assert!(!filter.may_write_request_header("x-api-key"));
     }
 
     #[test]

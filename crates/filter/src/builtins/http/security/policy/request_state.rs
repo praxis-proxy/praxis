@@ -10,7 +10,7 @@ use std::{
 
 use ppe::praxis_policy_core::{context::PluginContextTable, extensions::RequestExtension, identity::IdentityPayload};
 
-use super::request_facts::RequestFacts;
+use super::{request_facts::RequestFacts, routed_credential::CredentialState};
 use crate::filter::HttpFilterContext;
 
 // -----------------------------------------------------------------------------
@@ -36,6 +36,8 @@ pub(super) struct RequestState {
     pub(super) inference_model: Option<String>,
     /// Representation selected from this instance's final response head.
     pub(super) inference_response_kind: InferenceResponseKind,
+    /// The routed provider credential between evaluation and routing.
+    pub(super) credential: CredentialState,
     /// Upstream response headers captured after this filter's header-phase work.
     pub(super) response_headers: HashMap<String, String>,
     /// Upstream response status captured with [`Self::response_headers`].

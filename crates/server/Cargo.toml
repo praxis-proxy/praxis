@@ -149,6 +149,7 @@ policy-crypto-default = ["policy-engine", "praxis-filter/policy-crypto-default",
 policy-crypto-fips = ["policy-engine", "praxis-filter/policy-crypto-fips", "praxis-protocol/policy-crypto-fips"]
 policy-api-key-fips = ["policy-api-key", "policy-crypto-fips"]
 policy-oauth = ["policy-engine", "praxis-filter/policy-oauth", "praxis-protocol/policy-oauth"]
+policy-metadata-http = ["policy-engine", "praxis-filter/policy-metadata-http", "praxis-protocol/policy-metadata-http"]
 policy-delegator-vault = ["policy-engine", "praxis-filter/policy-delegator-vault", "praxis-protocol/policy-delegator-vault"]
 policy-elicitation-ciba = ["policy-engine", "praxis-filter/policy-elicitation-ciba", "praxis-protocol/policy-elicitation-ciba"]
 policy-cedar = ["policy-engine", "praxis-filter/policy-cedar", "praxis-protocol/policy-cedar"]

@@ -627,6 +627,16 @@ impl FilterPipeline {
         self.filters.iter().any(|pf| pf.filter.name() == type_name)
     }
 
+    /// Whether a filter at any depth binds a routed credential.
+    pub(crate) fn binds_route_credential(&self) -> bool {
+        /// Whether `node` or a filter in its branches binds one.
+        fn binds(node: &PipelineFilter) -> bool {
+            matches!(&node.filter, AnyFilter::Http(filter) if filter.binds_route_credential())
+                || node.branches.iter().flat_map(|branch| &branch.filters).any(binds)
+        }
+        self.filters.iter().any(binds)
+    }
+
     /// Whether a top-level `trace_context` filter matches this request.
     pub(crate) fn enables_trace_propagation(&self, request: &crate::Request) -> bool {
         self.trace_context_filter_indices.iter().any(|&idx| {
@@ -1110,7 +1120,7 @@ impl FilterPipeline {
     /// The `when: bound_upstream` matchers on this pipeline's filters, at any
     /// branch depth, in pipeline order.
     #[cfg(feature = "iterative-request-router")]
-    pub(crate) fn bound_when_matchers(&self) -> Vec<praxis_core::config::ApplicationMatch> {
+    pub(crate) fn bound_when_matchers(&self) -> Vec<praxis_core::config::BoundUpstreamMatch> {
         checks::bound_when_matchers(&self.filters)
     }
 

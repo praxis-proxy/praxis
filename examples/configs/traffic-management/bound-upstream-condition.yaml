@@ -46,8 +46,14 @@ filter_chains:
         conditions:
           - when:
               bound_upstream:
+                cluster: openai_backend
                 application_protocol: openai_responses
                 application_provider: openai
+
+      # An untagged pool can also be matched by its exact cluster name alone.
+      - filter: headers
+        response_set: [{name: X-Bound-Pool, value: generic}]
+        conditions: [{when: {bound_upstream: {cluster: generic_backend}}}]
 
       # 3. The load balancer declares each cluster's endpoints and the
       #    application metadata the catalog resolves for the binding.

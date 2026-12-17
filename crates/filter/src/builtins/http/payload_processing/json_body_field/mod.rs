@@ -164,6 +164,12 @@ impl HttpFilter for JsonBodyFieldFilter {
         false
     }
 
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.mappings
+            .iter()
+            .any(|(_, header)| header.eq_ignore_ascii_case(name))
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         BodyAccess::ReadOnly(crate::BodyRequirement::Required)
     }

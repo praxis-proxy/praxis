@@ -118,6 +118,7 @@ mod response_body_cancellation;
 mod response_body_end_of_stream;
 mod response_framing;
 mod retry;
+mod route_decision;
 mod route_templates;
 mod routing;
 mod security;
