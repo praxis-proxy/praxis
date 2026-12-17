@@ -160,6 +160,7 @@ Options are in
 | [udp-proxy.yaml](configs/protocols/udp-proxy.yaml) | Relay unicast datagrams and their replies to one backend |
 | [udp-session-affinity.yaml](configs/protocols/udp-session-affinity.yaml) | Pin clients sharing a source IP to the same upstream |
 | [upstream-ca-file.yaml](configs/protocols/upstream-ca-file.yaml) | Sets a trusted CA bundle for all upstream TLS connections via `runtime.upstream_ca_file` |
+| [upstream-tls-hot-reload.yaml](configs/protocols/upstream-tls-hot-reload.yaml) | Plain HTTP from clients; the proxy presents a client certificate to the upstream backend over mTLS |
 | [upstream-tls.yaml](configs/protocols/upstream-tls.yaml) | Plain HTTP on the listener; TLS to the upstream |
 | [websocket.yaml](configs/protocols/websocket.yaml) | HTTP listener that explicitly permits opaque WebSocket passthrough |
 

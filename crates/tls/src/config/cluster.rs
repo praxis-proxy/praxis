@@ -61,6 +61,14 @@ pub struct ClusterTls {
 
     /// Verify upstream certificate. Default: `true`.
     pub verify: bool,
+
+    /// Reload `client_cert` and `ca` files when they change on disk.
+    ///
+    /// Opt-in; `false` when omitted. Requires the `config-reload` build
+    /// feature and at least one of `client_cert` or `ca`. Mirrors
+    /// `hot_reload` on listener TLS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hot_reload: bool,
 }
 
 /// Raw deserialization utility for [`ClusterTls`].
@@ -82,6 +90,10 @@ struct ClusterTlsRaw {
     /// Verify upstream certificate.
     #[serde(default = "default_true")]
     verify: bool,
+
+    /// Reload certificate files on change.
+    #[serde(default)]
+    hot_reload: bool,
 }
 
 impl<'de> Deserialize<'de> for ClusterTls {
@@ -93,6 +105,7 @@ impl<'de> Deserialize<'de> for ClusterTls {
             client_cert: raw.client_cert,
             sni: raw.sni,
             verify: raw.verify,
+            hot_reload: raw.hot_reload,
         };
         config.validate().map_err(de::Error::custom)?;
         Ok(config)
@@ -125,6 +138,16 @@ impl ClusterTls {
                 return Err(TlsError::ClusterClientCertSelectors);
             }
         }
+        if self.hot_reload {
+            #[cfg(not(feature = "config-reload"))]
+            tracing::warn!(
+                "cluster tls requests hot_reload but this build lacks the `config-reload` feature; \
+                 serving static upstream TLS material"
+            );
+            if self.ca.is_none() && self.client_cert.is_none() {
+                return Err(TlsError::UpstreamHotReloadWithoutMaterial);
+            }
+        }
         Ok(())
     }
 }
@@ -137,6 +160,7 @@ impl Default for ClusterTls {
             client_cert: None,
             sni: None,
             verify: true,
+            hot_reload: false,
         }
     }
 }
@@ -158,6 +182,19 @@ mod tests {
         assert!(tls.sni.is_none(), "sni should default to None");
         assert!(tls.ca.is_none(), "ca should default to None");
         assert!(tls.client_cert.is_none(), "client_cert should default to None");
+        assert!(!tls.hot_reload, "hot_reload should default to false");
+    }
+
+    #[test]
+    fn cluster_tls_deserializes_hot_reload() {
+        let tmp = temp_ca();
+        let yaml = format!("ca:\n  ca_path: {ca}\nhot_reload: true\n", ca = tmp.ca);
+        let tls: ClusterTls = serde_yaml::from_str(&yaml).unwrap();
+        assert!(tls.hot_reload, "hot_reload should parse as true");
+        assert!(
+            serde_yaml::to_string(&tls).unwrap().contains("hot_reload: true"),
+            "an enabled hot_reload should survive serialization"
+        );
     }
 
     #[test]

@@ -19,6 +19,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Cluster TLS material can hot-reload: `tls.hot_reload: true` on a
+  `load_balancer` cluster re-reads its `client_cert` and `ca` files when they
+  change on disk and atomically swaps them in, so new upstream connections
+  present and verify with the rotated material without a restart or a
+  pipeline rebuild. The knob is opt-in, requires the `config-reload` build
+  feature and at least one of `tls.client_cert` or `tls.ca`, and reuses a
+  refcounted per-path-set watcher across config reloads. TLS and HTTPS health
+  probes attempt to rebuild their connector on a blocking thread after the data
+  path rotates. Waiting for the connector counts toward the probe timeout.
+  If the rebuild fails, the probe keeps the previous connector and retries on
+  the next probe.
+  Existing connections keep their negotiated TLS, matching listener reload
+  semantics. See `docs/operating/tls.md`.
+
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication
@@ -128,6 +142,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   budget. (#1599)
 
 ### Fixed
+
+- Listener and upstream TLS watchers skip reloads when watched file contents
+  are unchanged. This avoids rebuilding listener client verifiers and upstream
+  health probe connectors, and preserves upstream connection reuse. (#1625)
 
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
   method: the bodyless `GET` that opens a server's stream, the bodyless

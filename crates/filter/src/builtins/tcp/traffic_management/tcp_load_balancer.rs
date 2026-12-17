@@ -53,6 +53,12 @@ struct TcpLoadBalancerConfig {
 /// listeners. The field appears in the cluster schema because the same
 /// `Cluster` type is shared across protocols.
 ///
+/// TCP forwarding opens a raw upstream socket, so `tls.hot_reload` cannot
+/// rotate a client identity for forwarded traffic. To reload TLS material
+/// for TLS or HTTPS health probes, set `tls.hot_reload: true` on the
+/// top-level cluster. Probes read the setting there, not from an inline
+/// `tcp_load_balancer` cluster.
+///
 /// # YAML configuration
 ///
 /// ```yaml
