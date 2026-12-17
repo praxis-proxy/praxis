@@ -1155,6 +1155,7 @@ impl PolicyFilter {
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
         let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
+        Self::refuse_read_only_report(&cfg, limit_llm_output)?;
         // A limiter-only policy must still take the inference path or it never runs.
         // A post-only route still needs request state for response dispatch.
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
@@ -1499,6 +1500,24 @@ impl PolicyFilter {
         if llm_post {
             Self::warn_on_inference_response_gaps(cfg);
         }
+    }
+
+    /// Refuse a token limiter that reports usage under `body_access: read_only`.
+    ///
+    /// The report reads `usage` out of the buffered response, and `read_only`
+    /// leaves the response streaming. Buffering it for the report would change
+    /// delivery for every filter in the pipeline, and a report only observes, so
+    /// the combination is refused instead of letting the budget silently never settle.
+    fn refuse_read_only_report(cfg: &PolicyFilterConfig, limit_llm_output: bool) -> Result<(), FilterError> {
+        if limit_llm_output && matches!(cfg.body_access, BodyAccessMode::ReadOnly) {
+            return Err(format!(
+                "policy: {}: a token rate limit reports usage from the response body, which \
+                 `body_access: read_only` does not buffer: set `body_access: read_write`",
+                cfg.config_path,
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Report inference response rules that cannot cover every response.

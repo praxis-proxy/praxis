@@ -492,7 +492,7 @@ async fn limit_stages_includes_llm_input() {
 #[tokio::test(flavor = "multi_thread")]
 async fn limit_stages_includes_llm_output() {
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-output-stages", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
-    let filter = filter(path);
+    let filter = report_filter(path);
     assert_eq!(
         filter.limit_stages(),
         DeclaredStages {
@@ -505,9 +505,50 @@ async fn limit_stages_includes_llm_output() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_token_limiter_is_refused_under_read_only() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-read-only", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
+    let error = PolicyFilter::new(filter_config(path), None)
+        .err()
+        .expect("a report that cannot read the body must not load");
+    let message = error.to_string();
+    assert!(
+        message.contains("body_access: read_only") && message.contains("body_access: read_write"),
+        "the error names the setting to change: {message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_limiter_loads_under_read_write() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-read-write", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
+    assert!(
+        PolicyFilter::new(
+            PolicyFilterConfig {
+                body_access: BodyAccessMode::ReadWrite,
+                ..filter_config(path)
+            },
+            None
+        )
+        .is_ok(),
+        "read_write buffers the response, so the report can read it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_count_limiter_still_loads_under_read_only() {
+    let (_dir, path, _calls) = recorded_policy(
+        "test/rl-llm-count-read-only",
+        &LLM_INPUT_LIMITER.replace("{deny}", "{}"),
+    );
+    assert!(
+        PolicyFilter::new(filter_config(path), None).is_ok(),
+        "without a report there is no body to read"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_allowed_llm_input_admits_the_request() {
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-admit", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
-    let probe = probe_inference(&filter(path), "m1").await;
+    let probe = probe_inference(&report_filter(path), "m1").await;
     assert!(probe.llm_input_ran, "the check ran");
     assert!(probe.admitted, "an allow admits the request, so a report may be owed");
 }
@@ -516,7 +557,7 @@ async fn an_allowed_llm_input_admits_the_request() {
 async fn a_denied_llm_input_does_not_admit_the_request() {
     let deny = "{deny: ratelimit.exceeded}";
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-not-admitted", &LLM_TOKEN_LIMITER.replace("{deny}", deny));
-    let probe = probe_inference(&filter(path), "m1").await;
+    let probe = probe_inference(&report_filter(path), "m1").await;
     assert!(matches!(probe.action, FilterAction::Reject(_)), "the limiter denied");
     assert!(
         probe.llm_input_ran,
@@ -531,7 +572,7 @@ async fn a_denied_llm_input_does_not_admit_the_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_limiter_strips_accept_encoding_so_the_report_can_read_the_body() {
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-encoding", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
-    let probe = probe_inference(&filter(path), "m1").await;
+    let probe = probe_inference(&report_filter(path), "m1").await;
     assert!(
         probe.accept_encoding_removed,
         "a compressed body could not be read for token usage"
@@ -880,6 +921,18 @@ fn write_policy(yaml: &str) -> (TempDir, String) {
 /// A filter over `path`.
 pub(super) fn filter(path: String) -> PolicyFilter {
     filter_behind(path, vec![])
+}
+
+/// A filter over `path` that buffers responses, as a token limiter's report requires.
+pub(super) fn report_filter(path: String) -> PolicyFilter {
+    PolicyFilter::new(
+        PolicyFilterConfig {
+            body_access: BodyAccessMode::ReadWrite,
+            ..filter_config(path)
+        },
+        None,
+    )
+    .unwrap()
 }
 
 /// A filter over `path` that trusts `X-Forwarded-For` from `trusted_proxies`.

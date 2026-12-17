@@ -12,8 +12,8 @@ use super::{
     config::{BodyAccessMode, PolicyFilterConfig},
     filter::PolicyFilter,
     rate_limit_tests::{
-        Calls, LLM_INPUT_LIMITER, LLM_TOKEN_LIMITER, context, filter, filter_config, plugins, recorded_policy,
-        rejection, request,
+        Calls, LLM_INPUT_LIMITER, LLM_TOKEN_LIMITER, context, filter_config, plugins, recorded_policy, rejection,
+        report_filter as filter, request,
     },
     request_state::{OutputReport, state, state_mut},
 };
@@ -87,7 +87,7 @@ async fn an_informational_head_alone_owes_no_report() {
 async fn an_http_response_deny_reports_before_the_rejection_is_returned() {
     let policy = hook_policy(&[("resp-hook", "http.response", "{deny: authz.denied}")]);
     let (_dir, path, calls) = recorded_policy("test/or-http-deny", &policy);
-    let outcome = respond(&read_only_without_routes(path), &[Head::json(200)], |_| {}).await;
+    let outcome = respond(&read_write(filter_config(path)), &[Head::json(200)], |_| {}).await;
     let _rejected = rejection(outcome.action.expect("a deny is a rejection, not an error"));
     let names = plugins(&calls);
     let hook = names.iter().position(|name| name == "resp-hook");
@@ -170,7 +170,7 @@ async fn a_rejection_without_a_report_hook_takes_no_response_snapshot() {
         "hooks: [ratelimit.llm_input]",
     );
     let (_dir, path, calls) = recorded_policy("test/or-no-hook-rejection", &policy);
-    let outcome = respond(&read_only_without_routes(path), &[Head::json(200)], |_| {}).await;
+    let outcome = respond(&read_write(filter_config(path)), &[Head::json(200)], |_| {}).await;
     let _rejected = rejection(outcome.action.expect("a deny is a rejection, not an error"));
     assert!(reports(&calls).is_empty(), "{calls:?}");
     assert!(
@@ -257,11 +257,6 @@ fn read_write(config: PolicyFilterConfig) -> PolicyFilter {
         None,
     )
     .unwrap()
-}
-
-/// A read-only filter over `path`, for a policy with no `llm:` routes.
-fn read_only_without_routes(path: String) -> PolicyFilter {
-    PolicyFilter::new(without_routes(filter_config(path)), None).unwrap()
 }
 
 /// `config` admitting a model that no route names.
