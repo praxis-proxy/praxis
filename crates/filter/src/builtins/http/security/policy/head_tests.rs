@@ -459,7 +459,7 @@ fn only_dropped_or_head_only_steps_keep_the_global_resolver_from_the_head() {
     {
         let yaml = format!("{PLUGINS}{yaml}");
         let config = ppe::praxis_policy_core::config::parse_config(&yaml).unwrap();
-        let found = head_identity_blocker(&config);
+        let found = head_identity_blocker(&config, false);
         match blocker {
             None => assert_eq!(found, None, "{case}"),
             Some(section) => assert!(

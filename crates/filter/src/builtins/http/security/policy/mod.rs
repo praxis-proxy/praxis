@@ -501,3 +501,8 @@ mod fips_startup_tests;
     reason = "tests"
 )]
 mod tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::unwrap_used, reason = "tests")]
+mod authenticate_at_head_tests;

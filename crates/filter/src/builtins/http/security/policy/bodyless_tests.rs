@@ -25,7 +25,9 @@ use ppe::{
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextMetaConfig, LlmOptions, PolicyFilterConfig, SecretRefreshConfig},
+    config::{
+        AuthenticateAtHead, BodyAccessMode, ContextMetaConfig, LlmOptions, PolicyFilterConfig, SecretRefreshConfig,
+    },
     filter::{PolicyFilter, identity_only_fallback_warnings},
     register_policy_plugin_factory,
 };
@@ -498,6 +500,7 @@ fn identity_only_fallbacks_beside_http_rules_warn_at_startup() {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        authenticate_at_head: AuthenticateAtHead::default(),
     };
     assert!(identity_only_fallback_warnings(&base, true, true).is_empty());
     let no_model = PolicyFilterConfig {
@@ -610,6 +613,7 @@ fn filter_with(path: String, llm: LlmOptions) -> PolicyFilter {
             context_headers: HashMap::default(),
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
+            authenticate_at_head: AuthenticateAtHead::default(),
         },
         None,
     )

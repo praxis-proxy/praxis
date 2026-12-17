@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- The `policy` filter accepts `authenticate_at_head: required` to authenticate
+  before an earlier MCP broker can discover tools. The same filter authorizes
+  the resolved tool after discovery. Global CEL can check its name, server ID,
+  and arguments without a `tool:` route for each tool.
+
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication

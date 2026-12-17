@@ -188,8 +188,8 @@ pub use error_response::{
     ErrorResponseContext, ErrorResponseFormatter, ErrorResponseFormatterHandle, FormattedErrorResponse,
 };
 pub use extensions::{
-    AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId, RequestExtensions,
-    ResponseTrailersPending, UpstreamForwardedEndpoint,
+    AuthenticatedIdentity, AuthorizedMcpTool, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId,
+    PreparedMcpTool, RequestExtensions, ResponseTrailersPending, UpstreamForwardedEndpoint,
 };
 #[cfg(feature = "udp-proxy")]
 pub use factory::UdpFilterFactory;
@@ -197,7 +197,7 @@ pub use factory::{
     EmptyFilterConfig, FilterFactory, HttpFilterFactory, TcpFilterFactory, http_builtin, parse_filter_config,
     tcp_builtin,
 };
-pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
+pub use filter::{Filter, FilterContext, FilterError, HttpFilter, RequestPolicyStage};
 pub use filtered_subrequest::{
     CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, ClassifiedCallout, FilteredSubrequestExecutor,
     StagedResponseMode, StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,

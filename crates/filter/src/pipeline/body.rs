@@ -22,6 +22,7 @@ use praxis_core::config::{DEFAULT_MAX_BUFFER_BYTES, ResponseCondition};
 
 use super::filter::PipelineFilter;
 use crate::{
+    RequestPolicyStage,
     any_filter::AnyFilter,
     body::{BodyAccess, BodyCapabilities, BodyMode},
 };
@@ -168,8 +169,19 @@ pub(super) fn request_head_filter_indices(filters: &[PipelineFilter]) -> Vec<usi
 
 /// Whether the admitting filter at `position` must wait for the request phase.
 pub(super) fn admits_in_request_phase(filters: &[PipelineFilter], position: usize) -> bool {
-    filters.get(position).is_some_and(|pf| !pf.conditions.is_empty())
-        || first_request_ender(filters, position).is_some()
+    let Some(filter) = filters.get(position) else {
+        return false;
+    };
+    !requires_head_authentication(filter)
+        && (!filter.conditions.is_empty() || first_request_ender(filters, position).is_some())
+}
+
+/// The explicit request policy stage has opted out of terminal-response precedence.
+fn requires_head_authentication(filter: &PipelineFilter) -> bool {
+    matches!(
+        &filter.filter,
+        AnyFilter::Http(http) if http.request_policy_stage() == Some(RequestPolicyStage::Authorize)
+    )
 }
 
 /// Indices of top-level admitting filters whose body denials must preserve
@@ -180,6 +192,7 @@ pub(super) fn shielded_admitter_indices(filters: &[PipelineFilter]) -> Vec<usize
         .enumerate()
         .filter(|(idx, pf)| {
             matches!(&pf.filter, AnyFilter::Http(f) if f.admits_at_request_head())
+                && !requires_head_authentication(pf)
                 && first_request_ender(filters, *idx).is_some()
         })
         .map(|(idx, _)| idx)
@@ -1380,6 +1393,46 @@ mod tests {
             indices.is_empty(),
             "an answering filter in a branch can end the request too"
         );
+    }
+
+    #[test]
+    fn required_authorization_admits_at_head_despite_an_earlier_request_ender() {
+        use crate::pipeline::test_filters::ending_filter;
+
+        struct RequiredPolicy;
+
+        #[async_trait::async_trait]
+        impl crate::HttpFilter for RequiredPolicy {
+            fn name(&self) -> &'static str {
+                "required-policy"
+            }
+
+            fn runs_request_head(&self) -> bool {
+                true
+            }
+
+            fn admits_at_request_head(&self) -> bool {
+                true
+            }
+
+            fn request_policy_stage(&self) -> Option<RequestPolicyStage> {
+                Some(RequestPolicyStage::Authorize)
+            }
+
+            async fn on_request(
+                &self,
+                _ctx: &mut crate::HttpFilterContext<'_>,
+            ) -> Result<crate::FilterAction, crate::FilterError> {
+                Ok(crate::FilterAction::Continue)
+            }
+        }
+
+        let filters = [
+            ending_filter("broker"),
+            PipelineFilter::new(1, AnyFilter::Http(Box::new(RequiredPolicy)), vec![], vec![]),
+        ];
+        assert_eq!(request_head_filter_indices(&filters), [1]);
+        assert!(shielded_admitter_indices(&filters).is_empty());
     }
 
     #[test]

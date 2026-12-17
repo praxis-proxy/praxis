@@ -24,7 +24,7 @@ use ppe::{
 use tempfile::TempDir;
 
 use super::{
-    config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
+    config::{AuthenticateAtHead, BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
     filter::PolicyFilter,
     register_policy_plugin_factory,
     request_state::state_mut,
@@ -241,6 +241,7 @@ fn config(path: String) -> PolicyFilterConfig {
         context_headers: HashMap::default(),
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
+        authenticate_at_head: AuthenticateAtHead::default(),
     }
 }
 
