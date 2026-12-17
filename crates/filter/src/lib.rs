@@ -79,6 +79,7 @@ mod pipeline;
 mod registration;
 mod registry;
 mod results;
+mod route_decision;
 pub mod sse;
 mod tcp_filter;
 mod trace_context;
@@ -220,6 +221,10 @@ pub use praxis_core::{
 pub use praxis_tls::TlsPeerIdentity;
 pub use registry::{FilterRegistry, SecurityClass};
 pub use results::{FilterResultSet, matches_filter_result};
+pub use route_decision::{
+    CredentialReference, CredentialRequirement, CredentialStrategy, KubernetesSecretReference, RouteDecision,
+    RouteDecisionError, RouteDecisionPublisher,
+};
 #[cfg(feature = "bandwidth")]
 pub use tcp_filter::TcpConnectState;
 pub use tcp_filter::{TcpFilter, TcpFilterContext, TcpLbSelection};
@@ -363,6 +368,92 @@ pub(crate) mod test_utils {
             .expect("the hook must register its activity gauge")
             .parse()
             .expect("activity gauge values must be numeric")
+    }
+
+    /// The built-ins plus `test_route_publisher`, which publishes a decision
+    /// for its `cluster`, and `test_credential_binder`.
+    #[cfg(test)]
+    pub(crate) fn route_decision_registry() -> crate::FilterRegistry {
+        let mut registry = crate::FilterRegistry::with_builtins();
+        let publisher = crate::FilterFactory::Http(std::sync::Arc::new(|config| {
+            let cluster = config
+                .get("cluster")
+                .and_then(serde_yaml::Value::as_str)
+                .ok_or("test_route_publisher needs a cluster")?;
+            Ok(Box::new(RoutePublisherFilter {
+                cluster: cluster.to_owned(),
+                publisher: crate::RouteDecisionPublisher::new(),
+            }))
+        }));
+        let binder = crate::FilterFactory::Http(std::sync::Arc::new(|_| Ok(Box::new(CredentialBinderFilter))));
+        for (name, factory) in [("test_route_publisher", publisher), ("test_credential_binder", binder)] {
+            registry.register(name, factory).expect("test filter names are unique");
+        }
+        registry
+    }
+
+    /// Publishes a decision that needs no credential.
+    #[cfg(test)]
+    struct RoutePublisherFilter {
+        /// The cluster every request goes to.
+        cluster: String,
+
+        /// The handle under test.
+        publisher: crate::RouteDecisionPublisher,
+    }
+
+    #[cfg(test)]
+    #[async_trait::async_trait]
+    impl crate::HttpFilter for RoutePublisherFilter {
+        fn name(&self) -> &'static str {
+            "test_route_publisher"
+        }
+
+        fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
+            Some(&self.publisher)
+        }
+
+        fn selected_clusters(&self) -> Vec<String> {
+            vec![self.cluster.clone()]
+        }
+
+        fn selects_cluster(&self) -> bool {
+            true
+        }
+
+        async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<crate::FilterAction, crate::FilterError> {
+            let decision = crate::RouteDecision::new(
+                "test_route_publisher",
+                &self.cluster,
+                "candidate",
+                crate::CredentialRequirement::NotRequired,
+            )?;
+            self.publisher.publish(ctx, decision)?;
+            Ok(crate::FilterAction::Continue)
+        }
+    }
+
+    /// Declares that it binds a routed credential, and binds nothing.
+    #[cfg(test)]
+    struct CredentialBinderFilter;
+
+    #[cfg(test)]
+    #[async_trait::async_trait]
+    impl crate::HttpFilter for CredentialBinderFilter {
+        fn name(&self) -> &'static str {
+            "test_credential_binder"
+        }
+
+        fn binds_route_credential(&self) -> bool {
+            true
+        }
+
+        async fn on_request(
+            &self,
+            _ctx: &mut HttpFilterContext<'_>,
+        ) -> Result<crate::FilterAction, crate::FilterError> {
+            Ok(crate::FilterAction::Continue)
+        }
     }
 
     /// Renders the current Prometheus metrics output as a string.

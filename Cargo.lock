@@ -19,17 +19,6 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ahash"
-version = "0.7.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae442e79f0396cdfccee3e4380cc8d4a9fabbd23dc4a25e1bcc7f960693104ed"
-dependencies = [
- "getrandom 0.2.17",
- "once_cell",
- "version_check",
-]
-
-[[package]]
-name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
@@ -1468,7 +1457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1536,7 +1525,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf5efcf77a4da27927d3ab0509dec5b0954bb3bc59da5a1de9e52642ebd4cdf9"
 dependencies = [
- "ahash 0.8.12",
+ "ahash",
  "num_cpus",
  "parking_lot",
  "seize",
@@ -1586,7 +1575,7 @@ checksum = "7faf4684e58845f735514afb09ff7404ab7c26faf9f4d84dbc783a691256ee07"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1833,9 +1822,6 @@ name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
-dependencies = [
- "ahash 0.7.9",
-]
 
 [[package]]
 name = "hashbrown"
@@ -2216,7 +2202,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "174362052ac8354d7e0c8be593872c476f204f83e6c4987d9ba760a3d801de26"
 dependencies = [
  "io-lifetimes 3.0.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2469,9 +2455,9 @@ dependencies = [
 
 [[package]]
 name = "limitador"
-version = "0.14.1"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371eda62d2fe9465c815c7fae2103343c89a365a28cd03b3a731424300b9c832"
+checksum = "42267a36138aceb2d7741e7377955925da1e079b9784b12f60dcf98e2425d4b0"
 dependencies = [
  "async-trait",
  "cel 0.12.0",
@@ -2884,7 +2870,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3407,8 +3393,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c68de5cfa60abd27eec8db9ff244ec61ea9d904e3890c13cc8a41c04023bc27"
+source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -3421,8 +3406,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-cmf"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d3ed1dd3302ce0f1b980366285bf8e3ddb2b030300bfc56f46cab12c662397a"
+source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
@@ -3433,8 +3417,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-core"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "857cd7d9659b84afbce6c33f18f586da75046f543a187b1f884c0efef7dc5b66"
+source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
 dependencies = [
  "async-trait",
  "futures",
@@ -3450,8 +3433,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-runtime"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1668814762e36c0bd038d3d6d3886b260e4cbaa353b01453457bdc1c2092031f"
+source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3468,8 +3450,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-builtins"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c0f7736a1a325f55785e6d253901f316478cc2e5e777ba05541f2426201f4cc"
+source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -3515,8 +3496,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-core"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d3943c991d601f62285047b2794878a22e64387301f8a1ce3d8afd21727ced2"
+source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3546,8 +3526,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-orchestration"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf11b676381aea2141c4dc0884deff5e7d6b906062cca671d8f36525baae42fc"
+source = "git+https://github.com/praxis-proxy/policy?branch=main#f66eb93f9630440235ba1c2d0ec9ac537935b21a"
 dependencies = [
  "futures",
  "tokio",
@@ -4009,8 +3988,8 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
- "heck 0.5.0",
- "itertools 0.14.0",
+ "heck 0.4.1",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "once_cell",
@@ -4030,7 +4009,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4043,7 +4022,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4104,7 +4083,7 @@ version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a846a0ab5b483914551ecfab7922da86909cda6c3f76648789434912d32acf38"
 dependencies = [
- "ahash 0.8.12",
+ "ahash",
  "arrayvec 0.7.8",
  "async-trait",
  "blake2",
@@ -4140,7 +4119,7 @@ version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d31d0e7c6cc1e59bf60d56bb18a3852aab815a1cb4def6b4580a33b64d4541f"
 dependencies = [
- "ahash 0.8.12",
+ "ahash",
  "async-trait",
  "brotli",
  "bstr",
@@ -4227,11 +4206,11 @@ version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60550ff682553ac8aa53d4d7e2f9589714a5f21e593386d00213a211d195bc87"
 dependencies = [
- "ahash 0.8.12",
+ "ahash",
  "arrayvec 0.7.8",
  "async-channel",
  "flurry",
- "hashbrown 0.12.3",
+ "hashbrown 0.16.1",
  "log",
  "parking_lot",
  "rand 0.10.5",
@@ -4698,7 +4677,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5328,10 +5307,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5340,7 +5319,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6214,7 +6193,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6389,7 +6368,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -135,11 +135,15 @@ mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
 mod policy_mcp_response;
 #[cfg(feature = "policy-builtins")]
+mod policy_mcp_routed_credential;
+#[cfg(feature = "policy-builtins")]
 mod policy_query_credential;
 #[cfg(feature = "policy-builtins")]
 mod policy_rate_limit;
 #[cfg(feature = "policy-builtins")]
 mod policy_request_context;
+#[cfg(feature = "policy-builtins")]
+mod policy_routed_credential;
 #[cfg(feature = "policy-builtins")]
 mod policy_secret_refresh;
 mod priority_lb;

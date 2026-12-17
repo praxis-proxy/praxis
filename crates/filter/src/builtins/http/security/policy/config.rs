@@ -165,7 +165,9 @@ pub(crate) struct PolicyFilterConfig {
     /// identity, then the `global` HTTP rules, delegation and request
     /// assertions when the policy declares any. Inference routes keep their
     /// own model requirement (`llm.require_model`).
-    /// A body of any length, even `{}`, still needs the metadata.
+    /// A body of any length, even `{}`, still needs the metadata, except one
+    /// JSON-RPC response that a client posts back: it names no method, so it
+    /// cannot call a tool.
     #[serde(default = "default_true")]
     pub require_protocol_metadata: bool,
 

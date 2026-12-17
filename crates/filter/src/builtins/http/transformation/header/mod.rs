@@ -182,6 +182,14 @@ impl HttpFilter for HeaderFilter {
         false
     }
 
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.request_remove
+            .iter()
+            .chain(self.request_set.iter().map(|(header, _)| header))
+            .chain(self.request_add.iter().map(|(header, _)| header))
+            .any(|header| header.as_str() == name)
+    }
+
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         for name in &self.request_remove {
             trace!(header = %name, "removing request header");
