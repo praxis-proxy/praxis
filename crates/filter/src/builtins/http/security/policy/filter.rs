@@ -542,14 +542,16 @@ pub(super) enum ResponseCustomState {
 /// token limiter needs `body_access: read_write` and the filter refuses to load
 /// it under `read_only`. That buffering holds the first byte until the body
 /// ends, and a body over `max_buffer_bytes` is aborted; an event stream is
-/// passed through as it arrives. A body with no readable
-/// usage, or a usage of zero, is charged the limiter's `missing_usage_charge`.
-/// The filter sets `Accept-Encoding: identity` on the
-/// upstream request so the body is readable. These responses are never
-/// charged: event streams, non-2xx, locally generated responses, a response
-/// aborted at the buffer cap, a request that ends before the body does (such
-/// as a client disconnect), and the extra attempts of a hedged or retried
-/// call.
+/// passed through as it arrives. A body with no readable usage, or a usage of
+/// zero, is charged the limiter's `missing_usage_charge`. The filter sets
+/// `Accept-Encoding: identity` on the upstream request so the body is readable.
+/// Response filters run in reverse, so a filter listed after `policy` sees the
+/// response first: one that removes `usage` from the body leaves every request
+/// on `missing_usage_charge`, and one that replaces the response, such as
+/// `timeout`, skips the report. These responses are never charged: event
+/// streams, non-2xx, locally generated responses, a response aborted at the
+/// buffer cap, a request that ends before the body does (such as a client
+/// disconnect), and the extra attempts of a hedged or retried call.
 ///
 /// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
 /// endpoint whose scheme, host and port are fixed at load, through the policy
