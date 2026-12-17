@@ -40,7 +40,7 @@ module only once, at startup.
   [response_filter]         hop-by-hop stripping, pipeline
             |               on_response, compression tuning
             v
-  [response_body_filter]    per-chunk body filters (synchronous)
+  [response_body_filter]    per-chunk body filters (async)
             |
             v
   [logging]                 metrics, passive health, cleanup
@@ -345,18 +345,26 @@ Source: `response_filter.rs`,
 
 ### response_body_filter
 
-Runs response body chunks through the pipeline. The Pingora hook is async,
-but nothing in it awaits: `on_response_body` is a plain `fn` on the
-`HttpFilter` trait.
+Runs response body chunks through the pipeline's async `on_response_body`
+hooks. [Response Body Hooks](payload-processing.md#response-body-hooks)
+covers timeouts, cancellation, and the commit point.
 
 It skips when `connection_upgraded` is set (WebSocket frames) or when
 `!caps.needs_response_body` (no filter needs the response body). Otherwise
 the body mode dispatch (SizeLimit, StreamBuffer, Stream) matches
 `request_body_filter`, in the response direction.
-`response_body_context_for` supplies the saved response header snapshot for
-condition evaluation.
+`lend_response_body_context` lends request state and the saved response
+header snapshot to the hooks; the returned `ResponseBodyLoan` gives them back
+when it drops, including when a hook is cancelled.
 
-Source: `response_body_filter.rs`
+The hooks race `run_response_until_downstream_closes`: on HTTP/2 it watches
+the stream for a reset, and on HTTP/1.x it probes with `read_body_or_idle`
+once the request body is done. On a close, `record_downstream_close` refunds
+the download allowance and sets `ended_by_client`. The end-of-stream call for
+a response that ended at its head (`end_at_head`) and the synthetic
+end-of-stream call before trailers use the same race.
+
+Source: `response_body_filter.rs`, `request_filter/mod.rs`
 
 ### logging
 

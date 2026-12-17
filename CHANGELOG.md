@@ -110,6 +110,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   client that only closes its write side still gets a terminal response.
   (#1780)
 
+- Custom filters can await I/O directly in `on_response_body`. Replace a
+  `tokio::task::block_in_place` plus `Handle::block_on` bridge with an
+  `.await` wrapped in `tokio::time::timeout`, one filter at a time: the proxy
+  path puts no timeout on the hook, and a bridge panics on the Pingora
+  backend under `runtime.work_stealing: false` (hyper ignores that setting)
+  and blocks its worker thread otherwise. See
+  `docs/architecture/payload-processing.md` (#1782).
+
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
   `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
