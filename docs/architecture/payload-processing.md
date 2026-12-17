@@ -46,11 +46,58 @@ sent. Removing the transfer limit requires
 cap. When no filter requests body access, the pipeline counts bytes in
 `SizeLimit` mode; an explicitly declared `Stream` mode stays streaming.
 
-`on_response_body` is synchronous: the `HttpFilter` trait declares it as a
-plain `fn`, though Pingora's `response_body_filter` callback is `async fn`.
-
 Mode merging, `BodyBuffer`, and how the limits layer are in
 [Body Buffering and StreamBuffer](body-buffering.md).
+
+## Response Body Hooks
+
+`on_response_body` is an `async fn`, like `on_request_body`;
+`on_response_trailers` is a plain `fn`. When the upstream sends trailers and a
+filter reads them, the end-of-stream `on_response_body` call runs first, with
+`ResponseTrailersPending` in `ctx.extensions`, so a filter such as `grpc_web`
+can leave its final output to the trailer hook. The marker is removed when
+that call returns, unwinds, or is cancelled. Both backends follow the rules
+below.
+
+**Commit point.** The response head is written once the hooks for chunks
+already at hand have run: on Pingora, chunks queued behind the head; on
+hyper, a first chunk that arrives within 10 ms of the head. Those hooks, and
+the end-of-stream call of a response that ended at its head, can still
+replace the response: `Reject` or an error becomes an error response. A slow
+hook on such a chunk delays the head for as long as it runs; Praxis does not
+wait for later chunks or a body verdict. After the head is written, the
+status and headers are fixed. A hook can still hold back chunks, and can
+change their length or append bytes at end of stream (an SSE error event,
+say) when a filter removed `Content-Length` in `on_response`; Praxis then
+frames an HTTP/1.1 response as chunked. `Reject` or an error that
+`failure_mode` does not absorb aborts the response.
+
+**Timeouts.** The proxy path puts no timeout on a response body hook, so a
+filter that awaits I/O bounds the wait itself; `policy` allows twice
+`engine_settings.plugin_timeout`
+([Configuration Notes](../filters/http/security/policy.md#configuration-notes)).
+In an `iterative_request_router` step or a callout, the step deadline bounds
+each body pass. A pass that times out or returns after the deadline has its
+output and download charges discarded. In a streamed step, a mid-stream
+timeout ends the step like an upstream read deadline and is recorded as
+`deadline_exceeded`. The recovery pass that follows has no bound only when
+the step deadline itself ended the stream.
+
+**Client close.** A waiting hook is cancelled when the client resets the
+HTTP/2 stream or closes the connection: its future is dropped at the pending
+`.await`, its pending download allowance is refunded, the request is recorded
+as ended by the client, and the upstream is not retried. HTTP/2 resets are
+seen at once, even during a full-duplex upload. On HTTP/1.x, Pingora sees a
+close only once the request body has been read in full, and hyper only when a
+write fails. Hooks that hyper runs before the head is written are not
+cancelled. A client that only closes its write side still gets a terminal
+response. Pipelines without response body hooks, and upgraded connections,
+skip the check.
+
+**Backpressure.** While a hook waits, the proxy reads no more of the upstream
+body, so TCP flow control slows the upstream instead of Praxis buffering.
+On Pingora the same loop forwards the request body, so a full-duplex upload
+pauses too.
 
 ## Filter Condition System
 

@@ -460,20 +460,22 @@ access but a global size limit is configured.
 ### Body Hooks
 
 ```rust
-// Async
 async fn on_request_body(
     &self, ctx: &mut HttpFilterContext<'_>,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> Result<FilterAction, FilterError>;
 
-// Sync (upstream constraint)
-fn on_response_body(
+async fn on_response_body(
     &self, ctx: &mut HttpFilterContext<'_>,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> Result<FilterAction, FilterError>;
 ```
+
+Timeouts, client-close cancellation, and what a response body hook can change
+after the response head is sent are in
+[Response Body Hooks](../architecture/payload-processing.md#response-body-hooks).
 
 Override `needs_request_context() -> true` to access request headers in body
 hooks.
