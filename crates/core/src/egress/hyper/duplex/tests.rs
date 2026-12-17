@@ -3,7 +3,10 @@
 
 //! Early responses must not leave uploads on connections offered for reuse.
 
-use std::{convert::Infallible, sync::atomic::AtomicUsize};
+use std::{
+    convert::Infallible,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use http_body_util::Empty;
 use tokio::{
@@ -16,12 +19,39 @@ use crate::{connectivity::ConnectionOptions, egress::Connector as _};
 
 #[tokio::test]
 async fn early_response_closes_an_upload_waiting_for_first_send_capacity() -> Result<(), Box<dyn std::error::Error>> {
-    early_response_closes_upload(0, true).await
+    early_response_closes_upload(0, true, false).await
 }
 
 #[tokio::test]
 async fn early_response_closes_data_queued_in_h2_after_body_eof() -> Result<(), Box<dyn std::error::Error>> {
-    early_response_closes_upload(1, false).await
+    early_response_closes_upload(1, false, false).await
+}
+
+#[tokio::test]
+async fn early_response_closes_a_delayed_empty_upload() -> Result<(), Box<dyn std::error::Error>> {
+    early_response_closes_upload(0, false, true).await
+}
+
+#[tokio::test]
+async fn duplex_rejects_connect_before_opening_a_connection() -> Result<(), Box<dyn std::error::Error>> {
+    let mut peer = PeerSpec::plain("127.0.0.1:1".parse()?);
+    peer.connection = Arc::new(ConnectionOptions {
+        http_version: UpstreamHttpVersion::H2,
+        ..ConnectionOptions::default()
+    });
+    let request = Request::builder()
+        .method(Method::CONNECT)
+        .uri("http://unused/")
+        .body(Empty::<Bytes>::new())?;
+    let result = HyperConnector::new(1)
+        .send_duplex(&peer, request, Duration::from_secs(1))
+        .await;
+
+    assert!(
+        matches!(result, Err(EgressError::InvalidRequest(message)) if message.contains("CONNECT")),
+        "CONNECT must be refused before the connector opens a socket"
+    );
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -33,7 +63,11 @@ async fn early_response_closes_data_queued_in_h2_after_body_eof() -> Result<(), 
     clippy::too_many_lines,
     reason = "keeps the early-response sequence and its ownership assertions together"
 )]
-async fn early_response_closes_upload(window: u32, end_hint: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn early_response_closes_upload(
+    window: u32,
+    end_hint: bool,
+    empty: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let accepts = Arc::new(AtomicUsize::new(0));
@@ -63,13 +97,16 @@ async fn early_response_closes_upload(window: u32, end_hint: bool) -> Result<(),
         connector.send_duplex(&peer, request, Duration::from_secs(1)),
     )
     .await??;
+    let final_frame = (!empty).then(|| Bytes::from_owner(Payload { dropped: Some(dropped) }));
     sender
-        .send(Bytes::from_owner(Payload { dropped: Some(dropped) }))
-        .map_err(|_payload| "upload closed before sending")?;
+        .send(final_frame)
+        .map_err(|_payload| "upload closed before ending")?;
     tokio::time::timeout(Duration::from_secs(3), response.into_body().collect()).await??;
-    tokio::time::timeout(Duration::from_secs(3), released)
-        .await
-        .map_err(|_elapsed| "upload payload remained alive after response EOF")??;
+    if !empty {
+        tokio::time::timeout(Duration::from_secs(3), released)
+            .await
+            .map_err(|_elapsed| "upload payload remained alive after response EOF")??;
+    }
     let next_request = Request::builder()
         .method("POST")
         .uri(format!("http://{address}/next"))
@@ -151,7 +188,7 @@ struct FinalFrame {
     /// Signals that the final frame has reached hyper's consumer.
     polled: Arc<Notify>,
     /// Released by the test only after response headers arrive.
-    receiver: oneshot::Receiver<Bytes>,
+    receiver: oneshot::Receiver<Option<Bytes>>,
 }
 
 impl Body for FinalFrame {
@@ -166,7 +203,7 @@ impl Body for FinalFrame {
         let data = std::task::ready!(Pin::new(&mut this.receiver).poll(cx));
         this.consumed = true;
         this.polled.notify_one();
-        Poll::Ready(data.ok().map(|bytes| Ok(Frame::data(bytes))))
+        Poll::Ready(data.ok().flatten().map(|bytes| Ok(Frame::data(bytes))))
     }
 
     fn is_end_stream(&self) -> bool {

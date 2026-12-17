@@ -300,6 +300,49 @@ async fn runtime_ca_applies_without_overriding_a_cluster_ca() -> Result<(), Filt
 }
 
 #[tokio::test]
+async fn invalid_tls_name_does_not_report_passive_failure() -> Result<(), FilterError> {
+    let server = Server::start(None, false).await?;
+    let config = config(
+        &server.address.to_string(),
+        "tls: {sni: grpc.123}\nhealth_check:\n  type: tcp\n  passive_unhealthy_threshold: 1",
+    )?;
+    let registry = build_health_registry(std::slice::from_ref(&config));
+    let cluster = ClusterRef::resolve(&config)?;
+    let client = GrpcCluster::new(cluster)?;
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.health_registry = Some(&registry);
+    let endpoint = registry
+        .get("rpc")
+        .ok_or("missing health")?
+        .endpoints()
+        .first()
+        .ok_or("missing health endpoint")?;
+    let error = empty_call_error(&client, &ctx).await?;
+
+    assert!(error.contains("invalid upstream server name"));
+    assert!(endpoint.is_healthy(), "local setup errors do not affect passive health");
+    assert_eq!(
+        server.accepted.load(Ordering::SeqCst),
+        0,
+        "local TLS validation does not dial"
+    );
+    Ok(())
+}
+
+/// Return the rejected local-setup error from an otherwise empty RPC.
+async fn empty_call_error(client: &GrpcCluster, ctx: &HttpFilterContext<'_>) -> Result<String, FilterError> {
+    let mut call = client.prepare(ctx)?;
+    match call
+        .call(Request::builder().uri("/test.Echo/Chat").body(Empty::<Bytes>::new())?)
+        .await
+    {
+        Ok(_response) => Err("an invalid local TLS name was accepted".into()),
+        Err(error) => Ok(error.to_string()),
+    }
+}
+
+#[tokio::test]
 async fn trailers_only_reply_reports_health_and_reuses_an_empty_upload() -> Result<(), FilterError> {
     let server = Server::start_trailers_only().await?;
     let config = config(

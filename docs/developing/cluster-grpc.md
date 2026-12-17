@@ -54,13 +54,14 @@ Unsupported settings fail construction: `http.base_path`, read/write timeouts,
 No RPC is replayed, including a refused stream or failed connection. Start a
 new RPC to select again.
 
-Each active RPC reserves one HTTP/2 connection. Cleanly completed connections
-with an empty upload are pooled for subsequent RPCs, and the exclusive pool
-may retain more than one idle connection for a peer. A DATA-bearing upload
-closes its connection after the RPC: Hyper does not expose proof that h2's last
-socket write drained, so reusing it could let cancellation abort an earlier
-upload. Concurrent RPCs never multiplex. Multiplexed duplex cancellation and
-write-drain observation require transport support beyond the current Hyper API.
+Each active RPC reserves one HTTP/2 connection. A cleanly completed connection
+is pooled only when the request carried `END_STREAM` in its initial headers;
+the exclusive pool may retain more than one such idle connection for a peer.
+Every initially open upload, including one that later ends without DATA, closes
+its connection: Hyper does not expose proof that h2's last socket write drained,
+so reuse could let cancellation abort an earlier upload. Concurrent RPCs never
+multiplex. Multiplexed duplex cancellation and write-drain observation require
+transport support beyond the current Hyper API.
 
 Transport errors count toward passive health when the endpoint was contacted;
 clean response completion, including trailers-only status in the initial
