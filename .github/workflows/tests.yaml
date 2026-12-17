@@ -97,8 +97,11 @@ jobs:
   # Build + test
   # ----------------------------------------------------------------------------
 
-  test:
-    name: test (unit)
+  unit-suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [test, test-fips]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -111,11 +114,23 @@ jobs:
       - name: Set up Rust
         uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
-      - name: Unit tests
-        run: make test
+      - name: Run unit tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: make "$TARGET"
 
-      - name: Unit tests, FIPS feature set
-        run: make test-fips
+  # Keep the required check name and reject incomplete runs.
+  test:
+    name: test (unit)
+    needs: unit-suite
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both unit suites to pass
+        env:
+          RESULT: ${{ needs.unit-suite.result }}
+        run: test "$RESULT" = success
 
   # ----------------------------------------------------------------------------
   # Feature isolation (each optional/experimental flag compiles on its own)
