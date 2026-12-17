@@ -7578,6 +7578,219 @@ fn a_response_hook_does_not_deadlock_a_current_thread_worker() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_parked_response_hook_leaves_the_worker_free_for_another_stream() {
+    let (_dir, path, parking) = write_parking_config("test/parking-sibling", Parking::default(), 30, 1);
+    let filter = Arc::new(build_hook_read_write_filter(path));
+    let parked = tokio::spawn({
+        let filter = Arc::clone(&filter);
+        async move { respond_to_inference(&filter, PARKED_REQUEST).await }
+    });
+    wait_for_parked_hooks(&parking, 1, PROMPT).await;
+
+    let sibling = tokio::time::timeout(PROMPT, respond_to_inference(&filter, SIBLING_REQUEST)).await;
+    assert!(
+        matches!(sibling, Ok(Ok(FilterAction::Continue))),
+        "a second stream on the same current-thread worker must finish while the first one's hook waits; \
+         got {sibling:?}"
+    );
+    assert!(!parked.is_finished(), "the first stream is still waiting on its hook");
+
+    parking.release.notify_one();
+    let finished = tokio::time::timeout(PROMPT, parked).await;
+    assert!(
+        matches!(finished, Ok(Ok(Ok(FilterAction::Continue)))),
+        "the first stream must finish once its hook is released; got {finished:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_response_hook_past_the_dispatch_bound_fails_and_is_dropped() {
+    let parking = Parking {
+        hold: Some(std::time::Duration::from_millis(900)),
+        ..Parking::default()
+    };
+    let (_dir, path, parking) = write_parking_config("test/parking-timeout", parking, 1, 3);
+    let filter = build_hook_read_write_filter(path);
+
+    let result = respond_to_inference(&filter, PARKED_REQUEST).await;
+    let error = result.expect_err("a dispatch past its bound must fail under failure_mode");
+    assert!(
+        error.to_string().contains("hook did not finish within 2s"),
+        "the response dispatch bound (twice the 1 s plugin timeout) must end the dispatch: {error}"
+    );
+    wait_for_parked_hooks(&parking, 0, std::time::Duration::from_millis(300)).await;
+}
+
+/// Bound on each wait for something the filter should do promptly.
+const PROMPT: std::time::Duration = std::time::Duration::from_secs(5); // 5 s
+
+/// The model whose response hook parks in [`ParkingPlugin`].
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+const PARKED_MODEL: &str = "parked-model";
+
+/// An inference request for [`PARKED_MODEL`].
+const PARKED_REQUEST: &str = r#"{"model":"parked-model","messages":[{"role":"user","content":"hi"}]}"#;
+
+/// An inference request whose response hook does not park.
+const SIBLING_REQUEST: &str = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+
+/// Shared state of every [`ParkingPlugin`] one factory builds.
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+#[derive(Clone, Default)]
+struct Parking {
+    /// Hooks waiting now; a hook leaves the count when it ends or is dropped.
+    parked: Arc<AtomicUsize>,
+
+    /// Wakes one waiting hook.
+    release: Arc<tokio::sync::Notify>,
+
+    /// When set, a hook waits this long instead of for a release.
+    hold: Option<std::time::Duration>,
+}
+
+/// Takes its hook out of [`Parking::parked`] when dropped.
+struct ParkedGuard(Arc<AtomicUsize>);
+
+impl Drop for ParkedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `cmf.llm_output` plugin that waits on [`PARKED_MODEL`] responses and
+/// allows every other one at once.
+struct ParkingPlugin {
+    /// The plugin's configuration.
+    cfg: PluginConfig,
+
+    /// Where the hook reports and waits.
+    parking: Parking,
+}
+
+impl Plugin for ParkingPlugin {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CmfHook> for ParkingPlugin {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        if extensions.llm.as_ref().and_then(|llm| llm.model_id.as_deref()) == Some(PARKED_MODEL) {
+            self.parking.parked.fetch_add(1, Ordering::SeqCst);
+            let _guard = ParkedGuard(Arc::clone(&self.parking.parked));
+            match self.parking.hold {
+                Some(hold) => tokio::time::sleep(hold).await,
+                None => self.parking.release.notified().await,
+            }
+        }
+        PluginResult::allow()
+    }
+}
+
+/// Factory serving [`ParkingPlugin`] on `cmf.llm_output`.
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+struct ParkingFactory(Parking);
+
+impl PluginFactory for ParkingFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(ParkingPlugin {
+            cfg: config.clone(),
+            parking: self.0.clone(),
+        });
+        let adapter: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![("cmf.llm_output", adapter)],
+        })
+    }
+}
+
+/// Write a hook-dispatch inference policy whose response phase runs
+/// `instances` [`ParkingPlugin`]s of `kind` sharing `parking` in turn, each
+/// bounded by `plugin_timeout_secs`.
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+fn write_parking_config(
+    kind: &'static str,
+    parking: Parking,
+    plugin_timeout_secs: u64,
+    instances: usize,
+) -> (TempDir, String, Parking) {
+    let shared = parking.clone();
+    register_policy_plugin_factory(kind, Arc::new(move || Box::new(ParkingFactory(shared.clone()))));
+    let (dir, path) = write_llm_post_config();
+    let yaml = std::fs::read_to_string(&path).expect("read inference policy");
+    let mut document: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("parse inference policy");
+    let root = document.as_mapping_mut().expect("policy document is a mapping");
+    root.remove("global");
+    root.remove("routes");
+    root.insert(
+        serde_yaml::Value::from("engine_settings"),
+        serde_yaml::from_str(&format!("{{dispatch: hooks, plugin_timeout: {plugin_timeout_secs}}}"))
+            .expect("parse engine settings"),
+    );
+    let plugins = root
+        .get_mut("plugins")
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .expect("plugins list");
+    for index in 0..instances {
+        plugins.push(
+            serde_yaml::from_str(&format!(
+                "{{name: park-{index}, kind: {kind}, hooks: [cmf.llm_output], mode: sequential}}"
+            ))
+            .expect("parse parking plugin"),
+        );
+    }
+    std::fs::write(&path, serde_yaml::to_string(&document).expect("render parking policy"))
+        .expect("write parking policy");
+    (dir, path, parking)
+}
+
+/// Wait up to `within` until exactly `count` parking hooks are waiting.
+async fn wait_for_parked_hooks(parking: &Parking, count: usize, within: std::time::Duration) {
+    let settled = tokio::time::timeout(within, async {
+        while parking.parked.load(Ordering::SeqCst) != count {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "expected {count} parked response hooks within {within:?}, found {}",
+        parking.parked.load(Ordering::SeqCst)
+    );
+}
+
+/// Admit `request_body` for alice, then run a JSON completion through both
+/// response phases and return the body phase's result.
+async fn respond_to_inference(
+    filter: &PolicyFilter,
+    request_body: &'static str,
+) -> Result<FilterAction, crate::FilterError> {
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    admit_inference_payload(filter, &mut ctx, request_body).await;
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    ctx.response_header = Some(&mut response);
+    let head = filter.on_response(&mut ctx).await?;
+    assert!(matches!(head, FilterAction::Continue), "response head action: {head:?}");
+    ctx.response_header = None;
+    let mut body = Some(bytes::Bytes::from_static(WITHIN_BUDGET_RESPONSE.as_bytes()));
+    filter.on_response_body(&mut ctx, &mut body, true).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deny_too_large_for_the_committed_length_stays_valid_json() {
     let (_dir, path) = write_llm_post_config();
@@ -10989,9 +11202,9 @@ fn an_http_route_beside_entity_routes_is_refused_at_load() {
     let yaml = std::fs::read_to_string(&path).expect("read policy");
 
     let refusal = PolicyFilter::http_route_beside_entity_routes(&yaml, /* mcp_routes= */ true)
-        .expect("an authorizing `http:` route beside entity routes gates nothing");
+        .expect("an authorizing `http:` route beside entity routes never gates a tool call");
     assert!(
-        refusal.contains("`global` block"),
+        refusal.contains("`global` block") && refusal.contains("never gate one"),
         "the refusal has to name the remedy, or an operator has nowhere to go; got {refusal}",
     );
     assert_eq!(

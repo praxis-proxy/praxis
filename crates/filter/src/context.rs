@@ -939,10 +939,16 @@ impl HttpFilterContext<'_> {
         Ok(())
     }
 
+    /// The decision this pipeline run's router published, if it has run.
+    #[must_use]
+    pub fn route_decision(&self) -> Option<&crate::RouteDecision> {
+        crate::route_decision::published(&self.extensions)
+    }
+
     /// Resolve `cluster` through the pipeline `catalog` and publish the binding.
     ///
-    /// The trusted built-in router calls this before it commits its
-    /// exchange-local route fields. A cluster absent from the catalog, or one
+    /// The built-in router and `RouteDecisionPublisher` call this before they
+    /// commit their exchange-local route fields. A cluster absent from the catalog, or one
     /// declared without tags, binds with no metadata rather than failing.
     ///
     /// # Errors

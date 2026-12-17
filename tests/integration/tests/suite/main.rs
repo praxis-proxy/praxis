@@ -105,6 +105,8 @@ mod pipelines_admin;
 mod policy_boundary;
 #[cfg(feature = "policy-engine")]
 mod policy_limit_headers;
+#[cfg(feature = "policy-builtins")]
+mod policy_response_hook;
 mod process_logging;
 mod prometheus_metrics;
 mod query;
@@ -116,6 +118,7 @@ mod response_body_cancellation;
 mod response_body_end_of_stream;
 mod response_framing;
 mod retry;
+mod route_decision;
 mod route_templates;
 mod routing;
 mod security;

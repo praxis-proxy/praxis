@@ -23,6 +23,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   one application destination after an admitted connection retry, before any
   upstream request forwarding. Replacement keeps the original retry policy,
   budget and deadline, and carries its own transport and header changes.
+
+- Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
+  and required credential) through a `RouteDecisionPublisher`, and later
+  filters read it with `HttpFilterContext::route_decision`. One publication
+  also sets the logical upstream binding in pipelines that read it. Pipelines
+  with a filter that binds a routed credential are checked at load: they need
+  exactly one publisher ahead of it, and nothing after it may change the
+  cluster or write a header the binder sets or removes, such as a `headers`
+  filter setting `authorization`, a `json_body`, `json_body_field` or
+  `json_rpc` filter promoting into it, an `endpoint_selector` stripping it as
+  its source header, or a second `policy` asserting it.
+  `HttpFilter` adds `route_decision_publisher`, `binds_route_credential`,
+  `injects_upstream_credential`, `route_credential_headers` and
+  `may_write_request_header`. A callout staged at a URL fails when its
+  outbound chain binds the credential a decision requires, since the URL is
+  not the decided cluster. No built-in router publishes a decision yet.
+
+- The `policy` filter binds routed provider credentials. After a router
+  publishes its decision, the filter removes the caller's credentials and sets
+  the chosen provider's key, or refuses the request with a `credential.*` code.
+  A policy with a `request.credential` block needs a filter ahead of it that
+  publishes a route decision, and cannot share a pipeline with
+  `credential_injection`. MCP messages that name no tool, prompt or resource,
+  such as `initialize`, `tools/list`, the server's `GET` stream, a session
+  `DELETE` and a client's response, use the policy's `http:` routes, so an
+  `http:` route on the MCP path opts them in. See
+  `policy-routed-credential.yaml` and `policy-mcp-routed-credential.yaml`.
+
+- The `policy` filter can run in an `iterative_request_router` step. Steps
+  after the first carry no caller headers, so authenticate the caller ahead of
+  the router. A fallback step may route to a cluster other than the one the
+  request is bound to, and `policy` binds that cluster's credential.
+
 - Embedded servers can validate and dump effective configuration through
   `ServerComposition`. The opt-in `composition-config` feature lets a
   distribution bundle fallback YAML. An explicit config file or local
@@ -61,6 +94,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
+- The `policy` filter awaits its response-body hooks on the worker instead
+  of blocking the worker thread on a separate `praxis-policy-dispatch`
+  runtime. Other connections and HTTP/2 streams on that worker, including
+  with `runtime.work_stealing: false`, no longer wait while a hook awaits
+  I/O. The bound is unchanged (twice `engine_settings.plugin_timeout`, at
+  least 1 s). A policy evaluator that computes synchronously past it on the
+  waiting worker's thread holds the check until it returns, and its verdict
+  applies. On another thread the bound still fires, and the response fails
+  under the filter's `failure_mode` (#1781).
+
 - A response body hook that is waiting (`on_response_body`, including the
   end-of-stream call before trailers or for a response that ended at its
   head, and the body filters of a terminal response) is cancelled as soon
@@ -81,15 +124,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no limit on the TLS handshake. The hyper backend already applied this
   budget. (#1599)
 
-- **Breaking:** a `policy` filter rate-limit denial no longer includes
-  `limit`, `remaining` or `window_seconds` in the HTTP body or in the JSON-RPC
-  `error.data` (#1758). `code`, `message`, `retry_after_seconds` and
-  `Retry-After` are unchanged. With `praxis-policy` 0.8.0 nothing replaces
-  them: the `X-RateLimit-*` headers under Added appear only once Praxis
-  uses a `praxis-policy` release with praxis-proxy/policy#424, and clients
-  can move to them then.
-
 ### Fixed
+
+- A `policy` with MCP routes no longer refuses the MCP messages that carry no
+  method: the bodyless `GET` that opens a server's stream, the bodyless
+  `DELETE` that ends a session, and a client's response to a server request.
+  They pass identity and the policy's HTTP rules. A message with a body and no
+  method is still refused, so a tool call cannot skip its route.
 
 - Filtered sub-requests now discard late hook results when a buffered step
   or recovery from an early transport failure exceeds its deadline (#1807).

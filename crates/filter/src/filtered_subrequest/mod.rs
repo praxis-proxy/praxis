@@ -155,6 +155,7 @@ use crate::{
     context::PendingStreamChunks,
     extensions::{RequestExtensions, SelectedClusterApplication},
     results::RetainedFilterResults,
+    route_decision,
 };
 
 /// Parent routing state shadowed while a nested pipeline executes.
@@ -186,6 +187,7 @@ struct ParentUpstreamStates(Vec<ParentUpstreamState>);
 #[cfg(feature = "upstream-binding")]
 fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, inherits_binding: bool) {
     enter_nested_transport_scope(extensions);
+    route_decision::enter_nested_scope(extensions);
     let (binding, frozen) = if inherits_binding {
         (
             extensions.get::<BoundUpstream>().cloned(),
@@ -214,6 +216,7 @@ fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, inherits_bind
 #[cfg(not(feature = "upstream-binding"))]
 fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, _inherits_binding: bool) {
     enter_nested_transport_scope(extensions);
+    route_decision::enter_nested_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
 }
 
@@ -221,6 +224,7 @@ fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, _inherits_bin
 #[cfg(feature = "upstream-binding")]
 fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
     restore_parent_transport_scope(extensions);
+    route_decision::restore_parent_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
     let Some(mut states) = extensions.remove::<ParentUpstreamStates>() else {
         return;
@@ -253,6 +257,7 @@ fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
 #[cfg(not(feature = "upstream-binding"))]
 fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
     restore_parent_transport_scope(extensions);
+    route_decision::restore_parent_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
 }
 
@@ -463,6 +468,32 @@ impl RetainedStateAccounting for NoRetainedState {
     fn exceeds_limit(&self, _extensions: &RequestExtensions) -> bool {
         false
     }
+}
+
+/// Refuse a callout staged at a URL once its chain's router required a
+/// credential that a binder in the chain sets.
+///
+/// The decision names a cluster, and the binder sets that cluster's key. A
+/// staged URL belongs to no cluster, so the re-pin would send the key there.
+/// A callout staged at a cluster is checked by the cluster guard instead.
+///
+/// # Errors
+///
+/// Returns [`FilterError`] when `staged_url` is set, meaning a URL with a
+/// binder in the chain, and the decision requires a credential.
+fn refuse_routed_credential_to_url(ctx: &crate::HttpFilterContext<'_>, staged_url: bool) -> Result<(), FilterError> {
+    let Some(decision) = ctx.route_decision() else {
+        return Ok(());
+    };
+    if staged_url && matches!(decision.credential(), crate::CredentialRequirement::Required { .. }) {
+        return Err(format!(
+            "filtered_subrequest: the callout is staged at a URL, but its chain's router chose cluster '{}' \
+             and requires its credential; stage the callout at that cluster instead",
+            decision.cluster()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Restore a caller-staged destination and discard metadata published for any
@@ -1213,6 +1244,11 @@ impl FilteredSubrequestExecutor {
             // so the body phase must not read it.
             #[cfg(feature = "chain-binding")]
             staged_cluster::ensure_cluster_unchanged(&filter_ctx, pinned_cluster.as_ref())?;
+            #[cfg(feature = "chain-binding")]
+            let staged_url = pinned_upstream.is_some() && pinned_cluster.is_none();
+            #[cfg(not(feature = "chain-binding"))]
+            let staged_url = pinned_upstream.is_some();
+            refuse_routed_credential_to_url(&filter_ctx, staged_url && pipeline.binds_route_credential())?;
             repin_staged_upstream(&mut filter_ctx, pinned_upstream.as_ref());
             #[cfg(feature = "chain-binding")]
             staged_cluster::repin_cluster(&mut filter_ctx, pinned_cluster.as_ref());

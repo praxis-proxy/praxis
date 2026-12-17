@@ -56,7 +56,7 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
-        if requires_managed_websocket_embedder(&path, &root) {
+        if requires_embedder(&path, &root) {
             continue;
         }
         if path
@@ -120,6 +120,18 @@ fn every_example_resolves_its_pipelines() {
         "examples must pass the same pipeline validation as startup:\n{}",
         failures.join("\n")
     );
+}
+
+/// Examples that need a filter only their functional test registers: the
+/// managed callout bridge, the MCP classifier and the routers.
+fn requires_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
+    [
+        "protocols/managed-websocket-callout.yaml",
+        "security/policy-mcp-routed-credential.yaml",
+        "security/policy-routed-credential.yaml",
+    ]
+    .iter()
+    .any(|example| path == root.join(example))
 }
 
 #[test]
@@ -487,12 +499,6 @@ fn feature_exception_respects_config_phase() {
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
-
-/// The managed callout example requires the embedded bridge registered by
-/// the functional test `managed_callout_streams_and_cancels`.
-fn requires_managed_websocket_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
-    path == root.join("protocols/managed-websocket-callout.yaml")
-}
 
 /// Exercise actual config loading and pipeline construction before classifying a file error.
 fn assert_file_classification(

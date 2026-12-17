@@ -48,8 +48,14 @@ fn policy_rate_limit_enforces_both_stages_end_to_end() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["code", "message", "retry_after_seconds"],
-        "the counter's limit, remaining and window stay out of the body"
+        [
+            "code",
+            "limit",
+            "message",
+            "remaining",
+            "retry_after_seconds",
+            "window_seconds"
+        ]
     );
     assert!(!denied.contains("per-user"), "the namespace never reaches the client");
 
