@@ -2513,6 +2513,7 @@ impl PolicyFilter {
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
+        parsed: Option<ParsedLlmResponse>,
     ) -> Result<FilterAction, FilterError> {
         let Some(model) = Self::llm_response_model(ctx) else {
             return Ok(FilterAction::Continue);
@@ -2520,7 +2521,7 @@ impl PolicyFilter {
 
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
 
-        let parsed = ParsedLlmResponse::parse(&body_bytes);
+        let parsed = parsed.unwrap_or_else(|| ParsedLlmResponse::parse(&body_bytes));
         if !parsed.is_object() {
             if ctx.extensions.get::<PolicyResponseContext>().is_some() {
                 return Box::pin(self.dispatch_llm_response_context(ctx)).await;
@@ -2821,12 +2822,12 @@ impl PolicyFilter {
             },
             None => return,
         };
-        self.send_output_report(ctx, extensions, backup).await;
+        self.send_llm_output_report(ctx, extensions, backup).await;
     }
 
     /// Dispatch the report and log how it went. `backup` is the table to put
     /// back when the dispatch fails and loses the one it took.
-    async fn send_output_report(
+    async fn send_llm_output_report(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         extensions: Extensions,
@@ -2852,12 +2853,39 @@ impl PolicyFilter {
         }
     }
 
+    /// Send the `ratelimit.llm_output` report at end of stream, with the usage
+    /// the buffered body carries. Does nothing unless a report is owed.
+    ///
+    /// Only a body still in `StreamBuffer` mode is the whole response. Once any
+    /// filter released the buffer, the body is just the last chunk and its usage
+    /// would be a guess, so the report goes without tokens and nothing is parsed.
+    /// Returns the parse so response policy reads the same one.
+    ///
+    /// Boxed here so `on_response_body`, already near the stack-frame limit,
+    /// holds a pointer instead of the report's future.
+    fn report_llm_output_at_end_of_stream<'a>(
+        &'a self,
+        ctx: &'a mut HttpFilterContext<'_>,
+        body: Option<&'a Bytes>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<ParsedLlmResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            if !state(ctx).is_some_and(|state| state.limits.llm_output.is_due()) {
+                return None;
+            }
+            let parsed = matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. })
+                .then(|| ParsedLlmResponse::parse(&body.cloned().unwrap_or_default()));
+            self.report_llm_output(ctx, parsed.as_ref().map(ParsedLlmResponse::completion))
+                .await;
+            parsed
+        })
+    }
+
     /// Report without completion data, for a response that is replaced or
     /// ends at its head, before any body reaches this filter.
     ///
     /// Does nothing unless a report is owed, so a policy without the hook
     /// pays nothing on these paths.
-    async fn report_at_head(&self, ctx: &mut HttpFilterContext<'_>) {
+    async fn report_llm_output_at_head(&self, ctx: &mut HttpFilterContext<'_>) {
         if !state(ctx).is_some_and(|state| state.limits.llm_output.is_due()) {
             return;
         }
@@ -4262,13 +4290,13 @@ impl HttpFilter for PolicyFilter {
         // failed response still reports before it is returned.
         let hook = self.dispatch_http_response_hook(ctx).await;
         if !matches!(hook, Ok(None)) {
-            self.report_at_head(ctx).await;
+            self.report_llm_output_at_head(ctx).await;
         }
         if let Some(action) = hook? {
             return Ok(action);
         }
         if let Some(rejection) = self.record_final_inference_response(ctx) {
-            self.report_at_head(ctx).await;
+            self.report_llm_output_at_head(ctx).await;
             return Ok(FilterAction::Reject(rejection));
         }
         Self::snapshot_response_context(ctx);
@@ -4283,7 +4311,9 @@ impl HttpFilter for PolicyFilter {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite); splitting obscures it"
+        clippy::large_stack_frames,
+        reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite); splitting obscures it, \
+                  and it awaits several large dispatch futures"
     )]
     async fn on_response_body(
         &self,
@@ -4302,6 +4332,8 @@ impl HttpFilter for PolicyFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
+        // Before any response policy, so a deny there cannot lose the report.
+        let parsed = self.report_llm_output_at_end_of_stream(ctx, body.as_ref()).await;
         // Response-phase entity work only applies to entity-aware policies;
         // a pure L7 (or identity-only) policy has no per-entity post hook.
         if !self.entity_routes {
@@ -4319,7 +4351,7 @@ impl HttpFilter for PolicyFilter {
         }
 
         if self.llm_post && state(ctx).is_some_and(|state| state.inference_model.is_some()) {
-            return Box::pin(self.dispatch_llm_response(ctx, body)).await;
+            return Box::pin(self.dispatch_llm_response(ctx, body, parsed)).await;
         }
 
         // The protocol classifier filter stashes method/name during the request

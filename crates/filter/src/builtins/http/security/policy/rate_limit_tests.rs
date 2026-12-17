@@ -712,6 +712,20 @@ struct Recorder {
 }
 
 impl Recorder {
+    /// Leave the config's `stash` value in this plugin's local state, for a later
+    /// hook of the same request to find.
+    fn stash(&self, ctx: &mut PluginContext) {
+        let stash = self
+            .cfg
+            .config
+            .as_ref()
+            .and_then(|config| config.get("stash"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(stash) = stash {
+            ctx.set_local("stash", serde_json::json!(stash));
+        }
+    }
+
     /// Record one call.
     fn record(&self, ext: &Extensions, subject: Option<String>) {
         let entity = ext
@@ -786,8 +800,9 @@ impl HookHandler<CmfHook> for Recorder {
         &self,
         _payload: &MessagePayload,
         extensions: &Extensions,
-        _ctx: &mut PluginContext,
+        ctx: &mut PluginContext,
     ) -> PluginResult<MessagePayload> {
+        self.stash(ctx);
         let subject = extensions
             .security
             .as_ref()
@@ -814,7 +829,8 @@ impl HookHandler<CmfHook> for Recorder {
 
 /// The report half of a token limiter. It records each report as `<name>.report`
 /// with what it carried (`tokens=<total|none> status=<code|none>`), and denies
-/// the report when its config sets `deny_report`.
+/// the report when its config sets `deny_report`. A `hold_ms` in its config makes
+/// it wait after recording.
 struct ReportRecorder(Arc<Recorder>);
 
 impl Plugin for ReportRecorder {
@@ -824,6 +840,33 @@ impl Plugin for ReportRecorder {
 }
 
 impl ReportRecorder {
+    /// Record the value an earlier hook of this plugin stashed in its local
+    /// state, as `<name>.report-local`, so a test can see that state arrive.
+    fn remember(&self, ctx: &PluginContext) {
+        if let Some(stash) = ctx.get_local("stash").and_then(serde_json::Value::as_str) {
+            self.0.calls.lock().unwrap().push((
+                format!("{}.report-local", self.0.cfg.name),
+                String::new(),
+                stash.to_owned(),
+            ));
+        }
+    }
+
+    /// Wait `hold_ms` from the plugin's config, if set, after recording, so a
+    /// test can run a report past the dispatch bound.
+    async fn hold(&self) {
+        let millis = self
+            .0
+            .cfg
+            .config
+            .as_ref()
+            .and_then(|config| config.get("hold_ms"))
+            .and_then(serde_json::Value::as_u64);
+        if let Some(millis) = millis {
+            tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+        }
+    }
+
     /// Record one report and return the plugin's `deny_report` code, if set.
     fn record(&self, extensions: &Extensions) -> Option<String> {
         let tokens = extensions
@@ -859,9 +902,12 @@ impl HookHandler<CmfHook> for ReportRecorder {
         &self,
         _payload: &MessagePayload,
         extensions: &Extensions,
-        _ctx: &mut PluginContext,
+        ctx: &mut PluginContext,
     ) -> PluginResult<MessagePayload> {
-        self.record(extensions).map_or_else(PluginResult::allow, |code| {
+        self.remember(ctx);
+        let denied = self.record(extensions);
+        self.hold().await;
+        denied.map_or_else(PluginResult::allow, |code| {
             PluginResult::deny(PluginViolation::new(code, "SENTINEL-REPORT-DENY"))
         })
     }

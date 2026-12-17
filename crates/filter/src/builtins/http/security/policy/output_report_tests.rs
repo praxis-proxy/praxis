@@ -10,6 +10,7 @@ use http::{HeaderValue, StatusCode};
 
 use super::{
     config::{BodyAccessMode, PolicyFilterConfig},
+    context::PolicyResponseContext,
     filter::PolicyFilter,
     rate_limit_tests::{
         Calls, LLM_INPUT_LIMITER, LLM_TOKEN_LIMITER, context, filter_config, plugins, recorded_policy, rejection,
@@ -18,7 +19,7 @@ use super::{
     request_state::{OutputReport, state, state_mut},
 };
 use crate::{
-    FilterAction, FilterError,
+    BodyMode, FilterAction, FilterError,
     filter::{HttpFilter as _, HttpFilterContext},
 };
 
@@ -218,6 +219,242 @@ async fn a_report_that_denies_is_logged_and_never_enforced() {
 }
 
 // -----------------------------------------------------------------------------
+// End of stream
+// -----------------------------------------------------------------------------
+
+/// A completion that reports 60 tokens.
+const WITH_USAGE: &str =
+    r#"{"model":"m1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":50,"total_tokens":60}}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_buffered_body_reports_the_usage_it_carries() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-usage", &token_policy("{}"));
+    let outcome = respond_with_body(&filter(path), Head::json(200), Tail::buffered(WITH_USAGE)).await;
+    assert!(
+        matches!(outcome.action, Ok(FilterAction::Continue)),
+        "{:?}",
+        outcome.action
+    );
+    assert_eq!(reports(&calls), ["tokens=60 status=200"]);
+    assert_eq!(outcome.report, OutputReport::Sent);
+    assert_eq!(
+        outcome.body.as_deref(),
+        Some(WITH_USAGE.as_bytes()),
+        "the report never changes the body"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_without_readable_usage_reports_no_tokens() {
+    let cases = [
+        ("no usage", r#"{"model":"m1","choices":[]}"#),
+        ("not JSON", "upstream says hello"),
+        ("not an object", "[1,2,3]"),
+        ("empty", ""),
+    ];
+    for (label, body) in cases {
+        let (_dir, path, calls) = recorded_policy("test/or-eos-no-usage", &token_policy("{}"));
+        let _outcome = respond_with_body(&filter(path), Head::json(200), Tail::buffered(body)).await;
+        assert_eq!(
+            reports(&calls),
+            ["tokens=none status=200"],
+            "{label}: the limiter is told there is no usage so it can apply its own charge"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_of_stream_with_no_body_reports_no_tokens() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-absent", &token_policy("{}"));
+    let _outcome = respond_with_body(&filter(path), Head::json(200), Tail::absent()).await;
+    assert_eq!(reports(&calls), ["tokens=none status=200"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_usage_is_reported_as_zero_not_as_missing() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-zero", &token_policy("{}"));
+    let body = r#"{"model":"m1","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#;
+    let _outcome = respond_with_body(&filter(path), Head::json(200), Tail::buffered(body)).await;
+    assert_eq!(reports(&calls), ["tokens=0 status=200"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_buffer_is_a_fragment_that_is_never_parsed() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-fragment", &token_policy("{}"));
+    let outcome = respond_with_body(&filter(path), Head::json(200), Tail::fragment(WITH_USAGE)).await;
+    assert_eq!(
+        reports(&calls),
+        ["tokens=none status=200"],
+        "after a release the body is only the last chunk, so its usage would be a guess"
+    );
+    assert_eq!(outcome.report, OutputReport::Sent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_that_owes_no_report_sends_none_at_end_of_stream() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-not-due", &token_policy("{}"));
+    let outcome = respond_with_body(&filter(path), Head::json(500), Tail::buffered(WITH_USAGE)).await;
+    assert!(reports(&calls).is_empty(), "a 500 is not a completion: {calls:?}");
+    assert_eq!(outcome.report, OutputReport::NotDue);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_runs_before_cmf_llm_output() {
+    let policy = hook_policy(&[("llm-out", "cmf.llm_output", "{}")]);
+    let (_dir, path, calls) = recorded_policy("test/or-eos-order", &policy);
+    let _outcome = respond_with_body(
+        &read_write(filter_config(path)),
+        Head::json(200),
+        Tail::buffered(WITH_USAGE),
+    )
+    .await;
+    let names = plugins(&calls);
+    let report = names.iter().position(|name| name == "token-limit.report");
+    let response_policy = names.iter().position(|name| name == "llm-out");
+    assert!(
+        report.is_some() && response_policy.is_some() && report < response_policy,
+        "the report goes first, so a response-policy deny cannot lose it; saw {names:?}"
+    );
+    assert_eq!(reports(&calls), ["tokens=60 status=200"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cmf_llm_output_deny_still_reports_the_tokens_spent() {
+    let policy = hook_policy(&[("llm-out", "cmf.llm_output", "{deny: content.blocked}")]);
+    let (_dir, path, calls) = recorded_policy("test/or-eos-deny", &policy);
+    let outcome = respond_with_body(
+        &read_write(filter_config(path)),
+        Head::json(200),
+        Tail::buffered(WITH_USAGE),
+    )
+    .await;
+    assert!(
+        outcome.body.as_deref() != Some(WITH_USAGE.as_bytes()),
+        "the deny replaced the body, so the response policy ran"
+    );
+    assert_eq!(
+        reports(&calls),
+        ["tokens=60 status=200"],
+        "the model spent them whether or not the client sees the answer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_sees_the_local_state_llm_input_left_in_the_table() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-local-state", &token_policy("{stash: from-llm-input}"));
+    let _outcome = respond_with_body(&filter(path), Head::json(200), Tail::buffered(WITH_USAGE)).await;
+    let seen: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, ..)| name == "token-limit.report-local")
+        .map(|(.., value)| value.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        ["from-llm-input"],
+        "the report runs on the request's table, so the limiter can settle what it checked"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_policy_instances_each_report_to_their_own_engine_once() {
+    let (_dir_a, path_a, calls_a) = recorded_policy("test/or-eos-twin-a", &token_policy("{}"));
+    let (_dir_b, path_b, calls_b) = recorded_policy("test/or-eos-twin-b", &token_policy("{}"));
+    let filters = [filter(path_a), filter(path_b)];
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    for (id, filter) in filters.iter().enumerate() {
+        ctx.current_filter_id = Some(id);
+        admit(filter, &mut ctx).await;
+    }
+    ctx.response_header = Some(&mut response);
+    ctx.upstream_reached = true;
+    for (id, filter) in filters.iter().enumerate() {
+        ctx.current_filter_id = Some(id);
+        let _head = filter.on_response(&mut ctx).await.unwrap();
+        let tail = Tail::buffered(WITH_USAGE);
+        let _end = end_body(filter, &mut ctx, tail, &mut None).await.unwrap();
+    }
+    assert_eq!(reports(&calls_a), ["tokens=60 status=200"], "the first instance");
+    assert_eq!(reports(&calls_b), ["tokens=60 status=200"], "the second instance");
+}
+
+/// The order in which the limiter's report and the response policy ran, when
+/// the host supplied a response context so response policy sees metadata only.
+async fn metadata_only_order(kind: &'static str, head: Head, tail: Option<Tail>) -> Vec<String> {
+    // Only a plugin that declares this capability survives into the engine that
+    // sees metadata and no content.
+    let policy = hook_policy(&[("llm-out", "cmf.llm_output", "{}")]).replace(
+        "hooks: [cmf.llm_output]\n",
+        "hooks: [cmf.llm_output]\n    capabilities: [metadata_only_response]\n",
+    );
+    let (_dir, path, calls) = recorded_policy(kind, &policy);
+    let supply = |ctx: &mut HttpFilterContext<'_>| {
+        ctx.extensions
+            .insert(PolicyResponseContext::new(std::collections::HashMap::new()));
+    };
+    let filter = read_write(filter_config(path));
+    let _outcome = respond_with(&filter, &[head], tail, supply).await;
+    plugins(&calls)
+        .into_iter()
+        .filter(|name| name == "token-limit.report" || name == "llm-out")
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_precedes_metadata_only_response_policy_at_end_of_stream() {
+    let tail = Tail::buffered("upstream says hello");
+    let order = metadata_only_order("test/or-eos-metadata", Head::json(200), Some(tail)).await;
+    assert_eq!(order, ["token-limit.report", "llm-out"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_precedes_metadata_only_response_policy_at_the_head() {
+    let order = metadata_only_order("test/or-head-metadata", Head::json(204), None).await;
+    assert_eq!(order, ["token-limit.report", "llm-out"]);
+}
+
+/// Three plugins on the report hook that each hold 900 ms, under an engine
+/// timeout of 1 s: every handler finishes in time, but together they pass the
+/// dispatch bound (twice the engine timeout), so the dispatch fails.
+fn slow_report_policy() -> String {
+    let slow = "{hold_ms: 900}";
+    hook_policy(&[
+        ("slow-0", "ratelimit.llm_output", slow),
+        ("slow-1", "ratelimit.llm_output", slow),
+        ("slow-2", "ratelimit.llm_output", slow),
+        ("llm-out", "cmf.llm_output", "{}"),
+    ])
+    .replace("dispatch: hooks", "dispatch: hooks\n  plugin_timeout: 1")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_past_the_dispatch_bound_leaves_cmf_llm_output_its_table() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-timeout", &slow_report_policy());
+    let outcome = respond_with_body(
+        &read_write(filter_config(path)),
+        Head::json(200),
+        Tail::buffered(WITH_USAGE),
+    )
+    .await;
+    assert!(
+        matches!(outcome.action, Ok(FilterAction::Continue)),
+        "a failed report never fails the response: {:?}",
+        outcome.action
+    );
+    assert_eq!(outcome.report, OutputReport::Sent, "the report was claimed, then lost");
+    assert!(
+        plugins(&calls).contains(&"llm-out".to_owned()),
+        "response policy still ran after the report failed: {:?}",
+        plugins(&calls)
+    );
+    assert!(outcome.table_intact, "the table the failed dispatch took is back");
+}
+
+// -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
 
@@ -335,20 +572,91 @@ struct Outcome {
     table_intact: bool,
     /// Whether the response head was copied into the request state.
     response_snapshotted: bool,
+    /// The body after the response phase, when one was delivered.
+    body: Option<Bytes>,
+}
+
+/// The end of a response body, delivered after the heads.
+struct Tail {
+    /// The bytes the filter sees at end of stream, or `None` for no body at all.
+    body: Option<&'static str>,
+    /// The body mode in force at that point: `StreamBuffer` when the filter
+    /// holds the whole body, `Stream` once a release made it a fragment.
+    mode: BodyMode,
+}
+
+impl Tail {
+    /// A complete buffered body.
+    fn buffered(body: &'static str) -> Self {
+        Self {
+            body: Some(body),
+            mode: BodyMode::StreamBuffer { max_bytes: None },
+        }
+    }
+
+    /// A buffered response whose end of stream carries no body at all.
+    fn absent() -> Self {
+        Self {
+            body: None,
+            mode: BodyMode::StreamBuffer { max_bytes: None },
+        }
+    }
+
+    /// The last chunk of a response whose buffer was released earlier.
+    fn fragment(body: &'static str) -> Self {
+        Self {
+            body: Some(body),
+            mode: BodyMode::Stream,
+        }
+    }
 }
 
 /// Admit an inference request for model `m1`, run `prepare` on its context,
 /// then deliver each of `heads` to the response phase in turn.
 async fn respond(filter: &PolicyFilter, heads: &[Head], prepare: impl FnOnce(&mut HttpFilterContext<'_>)) -> Outcome {
+    respond_with(filter, heads, None, prepare).await
+}
+
+/// [`respond`], then end the body with `tail`.
+async fn respond_with_body(filter: &PolicyFilter, head: Head, tail: Tail) -> Outcome {
+    respond_with(filter, &[head], Some(tail), |_| {}).await
+}
+
+/// Admit an inference request for model `m1` through `filter`'s request phase.
+async fn admit(filter: &PolicyFilter, ctx: &mut HttpFilterContext<'_>) {
+    let gate = filter.on_request(ctx).await.unwrap();
+    assert!(matches!(gate, FilterAction::Continue), "gate: {gate:?}");
+    let mut body = Some(Bytes::from_static(br#"{"model":"m1","messages":[]}"#));
+    let _verdict = filter.on_request_body(ctx, &mut body, true).await.unwrap();
+}
+
+/// Deliver `tail` as the end of the response body, leaving what the filter did
+/// to it in `body`.
+async fn end_body(
+    filter: &PolicyFilter,
+    ctx: &mut HttpFilterContext<'_>,
+    tail: Tail,
+    body: &mut Option<Bytes>,
+) -> Result<FilterAction, FilterError> {
+    *body = tail.body.map(|text| Bytes::from_static(text.as_bytes()));
+    ctx.response_body_mode = tail.mode;
+    ctx.response_body_bytes = body.as_ref().map_or(0, |bytes| u64::try_from(bytes.len()).unwrap());
+    filter.on_response_body(ctx, body, true).await
+}
+
+/// The shared flow behind [`respond`] and [`respond_with_body`].
+async fn respond_with(
+    filter: &PolicyFilter,
+    heads: &[Head],
+    tail: Option<Tail>,
+    prepare: impl FnOnce(&mut HttpFilterContext<'_>),
+) -> Outcome {
     // Built first: the context borrows every response for as long as it lives.
     let mut responses: Vec<_> = heads.iter().map(Head::response).collect();
     let mut req = request(Some("alice"));
     req.uri = "/v1/chat/completions".parse().unwrap();
     let mut ctx = context(&req, 1);
-    let gate = filter.on_request(&mut ctx).await.unwrap();
-    assert!(matches!(gate, FilterAction::Continue), "gate: {gate:?}");
-    let mut body = Some(Bytes::from_static(br#"{"model":"m1","messages":[]}"#));
-    let _verdict = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    admit(filter, &mut ctx).await;
     prepare(&mut ctx);
     let mut action = Ok(FilterAction::Continue);
     for (head, response) in heads.iter().zip(responses.iter_mut()) {
@@ -356,10 +664,15 @@ async fn respond(filter: &PolicyFilter, heads: &[Head], prepare: impl FnOnce(&mu
         ctx.response_header = Some(response);
         action = filter.on_response(&mut ctx).await;
     }
+    let mut body = None;
+    if let Some(tail) = tail {
+        action = end_body(filter, &mut ctx, tail, &mut body).await;
+    }
     Outcome {
         action,
         report: state(&ctx).map_or_else(OutputReport::default, |state| state.limits.llm_output),
         table_intact: state(&ctx).is_some_and(|state| state.clone_table().is_ok()),
         response_snapshotted: state(&ctx).is_some_and(|state| state.response_status.is_some()),
+        body,
     }
 }
