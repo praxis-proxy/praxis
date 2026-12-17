@@ -87,6 +87,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
+  on Linux. Use the same tool versions when comparing benchmark runs.
+
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
 - The `policy` filter awaits its response-body hooks on the worker instead
