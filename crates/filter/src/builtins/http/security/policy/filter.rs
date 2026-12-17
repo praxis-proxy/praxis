@@ -347,8 +347,8 @@ pub(super) enum ResponseCustomState {
 /// kind, including `ratelimit/limitador`. A narrower build names `policy-engine` or individual `policy-*` builtins plus
 /// one crypto backend; a policy naming a plugin kind the build did not compile in
 /// fails to load. `identity/basic`, `identity/kubernetes-token-review`,
-/// `oauth/introspection`, `metadata/http` and the `kubernetes-sar` PDP have no
-/// `policy-*` feature of their own and come only with `policy-builtins`.
+/// `oauth/introspection` and the `kubernetes-sar` PDP have no `policy-*`
+/// feature of their own and come only with `policy-builtins`.
 /// `--no-default-features` leaves the filter out.
 ///
 /// Authentication uses `identity/jwt` for verified JWTs, including OIDC tokens
@@ -2035,6 +2035,7 @@ impl PolicyFilter {
             feature = "policy-jwt",
             feature = "policy-jwt-openssl-fips",
             feature = "policy-oauth",
+            feature = "policy-metadata-http",
             feature = "policy-delegator-vault",
             feature = "policy-elicitation-ciba",
             feature = "policy-cedar",
@@ -2063,6 +2064,7 @@ impl PolicyFilter {
             feature = "policy-jwt",
             feature = "policy-jwt-openssl-fips",
             feature = "policy-oauth",
+            feature = "policy-metadata-http",
             feature = "policy-delegator-vault",
             feature = "policy-elicitation-ciba",
             feature = "policy-cedar",
