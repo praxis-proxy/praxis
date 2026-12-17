@@ -121,7 +121,11 @@ jobs:
   # Feature isolation (each optional/experimental flag compiles on its own)
   # ----------------------------------------------------------------------------
 
-  check-features:
+  feature-group:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [check-features-pingora, check-features-policy]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -135,7 +139,22 @@ jobs:
         uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Check each optional feature in isolation
-        run: make check-features
+        env:
+          TARGET: ${{ matrix.target }}
+        run: make "$TARGET"
 
       - name: Check backend-neutral admin handlers
+        if: matrix.target == 'check-features-policy'
         run: cargo check -p praxis-proxy-protocol --no-default-features --features admin-api --all-targets
+
+  # Keep the required check name and reject incomplete runs.
+  check-features:
+    needs: feature-group
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both feature groups to pass
+        env:
+          RESULT: ${{ needs.feature-group.result }}
+        run: test "$RESULT" = success

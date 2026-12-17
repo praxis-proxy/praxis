@@ -34,7 +34,7 @@ RUST_TARGETS := all build release check \
 	test-schema test-integration test-conformance \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
-	bench build-benches check-features check-library-consumer \
+	bench build-benches check-features check-features-pingora check-features-policy check-library-consumer \
 	lint fmt doc audit coverage coverage-check \
 	build-fips release-fips check-fips lint-fips test-fips fips-deps fips-report \
 	build-hyper check-hyper lint-hyper test-hyper \
@@ -69,7 +69,8 @@ endif
 # Meta-lint tools checked by lint-extra.
 LINT_EXTRA_CMDS := typos taplo shellcheck actionlint
 
-.PHONY: all build build-dev release check check-features check-library-consumer clean \
+.PHONY: all build build-dev release check check-features \
+	check-features-pingora check-features-policy check-library-consumer clean \
 	test test-unit test-harness test-harness-hyper \
 	test-schema test-integration test-conformance \
 	test-security test-security-suite test-resilience \
@@ -177,7 +178,9 @@ check-library-consumer: ## check a standalone default library consumer
 # inter-feature dependency (a feature that only compiles when another is also
 # enabled) is caught on every PR rather than only in the all-on or all-off
 # build.
-check-features: ## check each optional feature on its own
+check-features: check-features-pingora check-features-policy ## check each optional feature on its own
+
+check-features-pingora: ## check components and individual Pingora features
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
@@ -189,6 +192,8 @@ check-features: ## check each optional feature on its own
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
 		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \
 	done
+
+check-features-policy: ## check Policy combinations and Hyper on its own
 	# Policy needs exactly one shared crypto backend, so each granular
 	# selection is checked with the ordinary one.
 	@for f in policy-engine policy-api-key policy-jwt policy-oauth policy-metadata-http policy-delegator-vault \
