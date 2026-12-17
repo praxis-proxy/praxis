@@ -57,7 +57,8 @@ pub use cluster::{
     UpstreamHttpVersion, ZoneAwareOpts,
 };
 pub use condition::{
-    ApplicationMatch, Condition, ConditionMatch, ResponseCondition, ResponseConditionMatch, SelectedUpstreamMatch,
+    ApplicationMatch, BoundUpstreamMatch, Condition, ConditionMatch, ResponseCondition, ResponseConditionMatch,
+    SelectedUpstreamMatch,
 };
 pub use deprecation::{DeprecationWarnings, InlineChainDeprecations};
 pub use expanded_chains::ExpandedFilterChains;

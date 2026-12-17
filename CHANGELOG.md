@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
+  build, so a policy can `fetch` metadata without the whole `policy-builtins`
+  bundle.
+- Match an exact logical cluster with `bound_upstream.cluster`, including clusters without application tags (#1830).
+  **Rust API migration:** Callers constructing `ConditionMatch::bound_upstream`
+  must use `BoundUpstreamMatch` in place of `ApplicationMatch`. Set `cluster: None`
+  to keep matching only the application protocol or provider. Implementations of
+  `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication
