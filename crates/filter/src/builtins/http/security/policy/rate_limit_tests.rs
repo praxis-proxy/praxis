@@ -574,11 +574,11 @@ async fn a_denied_llm_input_does_not_admit_the_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_token_limiter_strips_accept_encoding_so_the_report_can_read_the_body() {
+async fn a_token_limiter_requests_identity_encoding_so_the_report_can_read_the_body() {
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-encoding", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
     let probe = probe_inference(&report_filter(path), "m1").await;
     assert!(
-        probe.accept_encoding_removed,
+        probe.identity_requested,
         "a compressed body could not be read for token usage"
     );
 }
@@ -588,7 +588,7 @@ async fn a_request_count_limiter_leaves_accept_encoding_alone() {
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-encoding-ctl", &LLM_INPUT_LIMITER.replace("{deny}", "{}"));
     let probe = probe_inference(&filter(path), "m1").await;
     assert!(
-        !probe.accept_encoding_removed,
+        !probe.identity_requested,
         "without a report there is no body to read, so compression is left alone"
     );
 }
@@ -1156,8 +1156,8 @@ struct InferenceProbe {
     llm_input_ran: bool,
     /// `ratelimit.llm_input` ran and allowed the request.
     admitted: bool,
-    /// The filter asked for `Accept-Encoding` to be removed from the upstream request.
-    accept_encoding_removed: bool,
+    /// The filter asked the upstream for `Accept-Encoding: identity`.
+    identity_requested: bool,
 }
 
 /// Run an inference request for `model` as `alice` and read back the state it left.
@@ -1175,7 +1175,10 @@ async fn probe_inference(filter: &PolicyFilter, model: &str) -> InferenceProbe {
         action,
         llm_input_ran,
         admitted,
-        accept_encoding_removed: ctx.request_headers_to_remove.contains(&http::header::ACCEPT_ENCODING),
+        identity_requested: ctx
+            .request_headers_to_set
+            .iter()
+            .any(|(name, value)| name == http::header::ACCEPT_ENCODING && value == "identity"),
     }
 }
 

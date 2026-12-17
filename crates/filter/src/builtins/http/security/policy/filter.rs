@@ -544,7 +544,7 @@ pub(super) enum ResponseCustomState {
 /// ends, and a body over `max_buffer_bytes` is aborted; an event stream is
 /// passed through as it arrives. A body with no readable
 /// usage, or a usage of zero, is charged the limiter's `missing_usage_charge`.
-/// The filter removes `Accept-Encoding` from the
+/// The filter sets `Accept-Encoding: identity` on the
 /// upstream request so the body is readable. These responses are never
 /// charged: event streams, non-2xx, locally generated responses, a response
 /// aborted at the buffer cap, a request that ends before the body does (such
@@ -2466,9 +2466,13 @@ impl PolicyFilter {
             );
         }
 
-        // Response policy and the token report read the JSON body, so do not request compression.
-        if self.llm_post || self.limit_llm_output {
-            ctx.request_headers_to_remove.push(http::header::ACCEPT_ENCODING);
+        // Response policy and the token report read the JSON body. Without the
+        // header any coding is acceptable (RFC 9110 §12.5.3), so ask for identity.
+        if self.reads_inference_response() {
+            ctx.request_headers_to_set.push((
+                http::header::ACCEPT_ENCODING,
+                http::header::HeaderValue::from_static("identity"),
+            ));
         }
 
         tracing::trace!(target: "policy.filter", model = %model, "inference allow");
