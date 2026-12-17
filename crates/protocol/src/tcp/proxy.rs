@@ -69,7 +69,7 @@ pub(crate) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// hold a connection (and semaphore permit) indefinitely.
 const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Grace period for the FIN handshake after an idle or session timeout.
+/// Grace period for the FIN handshake after an idle timeout.
 ///
 /// A peer that stopped reading can leave `shutdown` blocked on a full
 /// socket buffer, which would hold the connection permit. The buffered
@@ -358,7 +358,7 @@ impl PingoraTcpProxy {
             copy_fut.await
         };
 
-        if matches!(reason, TcpCloseReason::IdleTimeout | TcpCloseReason::SessionTimeout) {
+        if reason == TcpCloseReason::IdleTimeout {
             // Bound the whole close by one grace period and the max-duration
             // deadline, whichever is sooner.
             let now = tokio::time::Instant::now();
