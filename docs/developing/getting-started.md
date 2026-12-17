@@ -373,6 +373,28 @@ every crate, but cache hits finish in milliseconds. Check hit rates with
 
 See [benchmarks.md](../benchmarks.md).
 
+### Compare integration test threads
+
+On a quiet host with Python 3, compare two thread counts for the main Pingora
+integration suite. Leave the checkout and target directory unchanged while it
+runs. Allow time for eleven full suite runs after compilation.
+
+```console
+make bench-integration-threads BENCH_THREADS=4,8
+```
+
+Omit `BENCH_THREADS` to compare half and all of the CPUs visible to Python
+(or half and all of `RUST_TEST_THREADS` if set). Use an explicit pair if
+your container has a lower CPU quota. The benchmark leaves Cargo jobs and
+normal test defaults unchanged.
+
+A three-case, single-thread baseline and a full warmup run precede five
+pairs in alternating order. Each pair uses the same suite and proxy.
+Compare the median elapsed time, child CPU seconds and failed runs. Only
+counts that pass all five runs qualify. Any failure makes the command exit
+nonzero. A failed baseline, failed warmup, changed binary or unexpected set
+of test names stops the comparison.
+
 ### Compare Rust CodeQL runners
 
 Get budget approval before a trial. Set the repository variable
