@@ -59,6 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the router. A fallback step may route to a cluster other than the one the
   request is bound to, and `policy` binds that cluster's credential.
 
+- Contributors can run `cargo xtask repomap` to explore modules, test suites
+  and static estimates in an interactive SVG.
 - Embedded servers can validate and dump effective configuration through
   `ServerComposition`. The opt-in `composition-config` feature lets a
   distribution bundle fallback YAML. An explicit config file or local
