@@ -512,8 +512,12 @@ async fn a_token_limiter_is_refused_under_read_only() {
         .expect("a report that cannot read the body must not load");
     let message = error.to_string();
     assert!(
-        message.contains("body_access: read_only") && message.contains("body_access: read_write"),
-        "the error names the setting to change: {message}"
+        message.contains("body_access: read_write"),
+        "the refusal must name `body_access: read_write` as the setting to change"
+    );
+    assert!(
+        message.contains("body_access: read_only"),
+        "the refusal must name `body_access: read_only` as the mode that cannot buffer"
     );
 }
 
