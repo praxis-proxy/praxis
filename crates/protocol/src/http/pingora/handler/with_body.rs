@@ -707,6 +707,7 @@ impl ProxyHttp for PingoraHttpHandler {
             if ctx.connection_upgraded {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
             }
+            reset_response_body_for_attempt(ctx);
             arm_response_header_hold(session, ctx);
             if ended_at_head {
                 response_body_filter::end_at_head(&pipeline, upstream_response.status, ctx).await?;
@@ -807,6 +808,19 @@ pub(super) fn arm_response_header_hold(session: &mut Session, ctx: &PingoraReque
         ctx.response_body_mode,
         BodyMode::StreamBuffer { max_bytes: Some(_) }
     ));
+}
+
+/// Drop the failed attempt's partial response body before the next attempt's
+/// first body callback.
+///
+/// The request context is reused across upstream attempts, so a bounded
+/// `StreamBuffer` that already buffered part of the failed attempt's body
+/// would otherwise append the retry's body after those stale bytes, and the
+/// client would receive a corrupted response. `response_filter` runs once
+/// per attempt, before any of that attempt's body callbacks.
+pub(super) fn reset_response_body_for_attempt(ctx: &mut PingoraRequestCtx) {
+    ctx.response_body_buffer = None;
+    ctx.response_body_bytes = 0;
 }
 
 /// Run the response-body hooks and the body prefixes for one chunk.
