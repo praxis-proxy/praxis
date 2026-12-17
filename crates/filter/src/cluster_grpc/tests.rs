@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! Cluster-backed RPC policy and real HTTP/2 interoperability tests.
+
+use std::{net::SocketAddr, sync::atomic::AtomicUsize, time::Duration};
+
+use http::{HeaderMap, Method};
+use http_body_util::{BodyExt as _, Empty};
+use praxis_core::{
+    config::Cluster, connectivity::peer::AddressResolutionError, egress::UpstreamPeerError,
+    health::build_health_registry,
+};
+use praxis_tls::{
+    CaConfig, ClientCertMode, ListenerTls,
+    test_utils::{TestCerts, gen_test_certs},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+    sync::mpsc,
+    task::JoinHandle,
+};
+use tokio_stream::wrappers::ReceiverStream;
+
+use super::*;
+use crate::test_utils::{make_filter_context, make_request};
+
+#[test]
+fn rejects_unsupported_cluster_options_at_construction() -> Result<(), FilterError> {
+    for extra in [
+        "http: {version: h1}",
+        "http: {version: auto}",
+        "http: {version: h2, base_path: /prefix}",
+        "read_timeout_ms: 100",
+        "write_timeout_ms: 100",
+        "tls: {verify: false}",
+        "retry_policy: {max_retries: 1}",
+        "retry_policy: {max_retries: 0, request_timeout_ms: 100}",
+    ] {
+        let mut cluster = config("127.0.0.1:1", "")?;
+        let patch: serde_yaml::Value = serde_yaml::from_str(extra)?;
+        let mut value = serde_yaml::to_value(&cluster)?;
+        for (key, val) in patch.as_mapping().ok_or("expected mapping")? {
+            value
+                .as_mapping_mut()
+                .ok_or("expected cluster mapping")?
+                .insert(key.clone(), val.clone());
+        }
+        cluster = serde_yaml::from_value(value)?;
+        let error = GrpcCluster::new(ClusterRef::resolve(&cluster)?)
+            .err()
+            .ok_or("unsupported policy was accepted")?;
+        assert!(
+            error.to_string().contains("cluster gRPC"),
+            "must reject {extra}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn admission_and_endpoint_selection_release_when_an_unused_call_drops() -> Result<(), FilterError> {
+    let config = config(
+        "127.0.0.1:1",
+        "max_connections: 1\nload_balancer_strategy: least_connections",
+    )?;
+    let cluster = ClusterRef::resolve(&config)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let request = make_request(Method::GET, "/");
+    let ctx = make_filter_context(&request);
+    let call = client.prepare(&ctx)?;
+    assert_eq!(cluster.active_requests(), 1);
+    assert_eq!(cluster.entry().least_connections_load("127.0.0.1:1"), 1);
+    let error = client.prepare(&ctx).err().ok_or("admission limit was ignored")?;
+    assert!(error.to_string().contains("max_connections"));
+    drop(call);
+    assert_eq!(cluster.active_requests(), 0);
+    assert_eq!(cluster.entry().least_connections_load("127.0.0.1:1"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn callout_identity_never_comes_from_the_inference_client() -> Result<(), FilterError> {
+    for (http, expected) in [
+        ("http: {version: h2}", "rpc.example"),
+        ("http: {version: h2, authority: fixed.example:443}", "fixed.example"),
+        ("http: {version: h2, authority: {from: endpoint}}", "rpc.example"),
+    ] {
+        let yaml = format!("name: rpc\nendpoints: [rpc.example:443]\n{http}\ntls: {{}}\n");
+        let cluster = GrpcCluster::new(ClusterRef::resolve(&serde_yaml::from_str(&yaml)?)?)?;
+        let mut request = make_request(Method::GET, "https://attacker.example/inference");
+        request.headers.insert(HOST, "attacker.example".parse()?);
+        let call = cluster.prepare(&make_filter_context(&request))?;
+        let (upstream, _) = call.selected.ok_or("missing selection")?;
+        let tls = upstream.tls.as_ref().ok_or("missing TLS")?;
+        assert_eq!(
+            praxis_core::connectivity::peer::tls_server_name(tls, &upstream.address)?,
+            expected
+        );
+        assert!(
+            !rpc_uri(&upstream, &request.uri)?
+                .to_string()
+                .contains("attacker.example")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bidirectional_tonic_rpc_responds_before_upload_eof_and_reuses_connection() -> Result<(), FilterError> {
+    let server = Server::start(None, false).await?;
+    let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "max_connections: 1")?)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    for _round in 0..2 {
+        let (sender, mut replies) = open(&client).await?;
+        sender.send("first".to_owned()).await?;
+        assert_eq!(
+            next(&mut replies).await?,
+            Some("first".to_owned()),
+            "response must arrive before the second upload"
+        );
+        assert_eq!(cluster.active_requests(), 1);
+        sender.send("second".to_owned()).await?;
+        assert_eq!(next(&mut replies).await?, Some("second".to_owned()));
+        drop(sender);
+        assert_eq!(next(&mut replies).await?, None);
+        released(&cluster).await?;
+    }
+    assert_eq!(
+        server.accepted.load(Ordering::SeqCst),
+        1,
+        "sequential RPCs share one connection"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_response_releases_admission_and_allows_a_new_rpc() -> Result<(), FilterError> {
+    let server = Server::start(None, false).await?;
+    let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "max_connections: 1")?)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let (sender, replies) = open(&client).await?;
+    drop(replies);
+    released(&cluster).await?;
+    assert!(sender.is_closed(), "cancellation must drop the upload source too");
+    let (sender, mut replies) = open(&client).await?;
+    sender.send("after cancellation".to_owned()).await?;
+    assert_eq!(next(&mut replies).await?, Some("after cancellation".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_one_rpc_does_not_interrupt_another() -> Result<(), FilterError> {
+    let server = Server::start(None, false).await?;
+    let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "max_connections: 2")?)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let (cancelled_sender, cancelled) = open(&client).await?;
+    let (sender, mut replies) = open(&client).await?;
+    drop(cancelled);
+    sender.send("survived".to_owned()).await?;
+    assert_eq!(next(&mut replies).await?, Some("survived".to_owned()));
+    drop(sender);
+    assert_eq!(next(&mut replies).await?, None);
+    released(&cluster).await?;
+    assert!(cancelled_sender.is_closed());
+    assert_eq!(
+        server.accepted.load(Ordering::SeqCst),
+        2,
+        "live RPCs have independent connections"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cluster_setup_timeout_bounds_a_stalled_tls_handshake() -> Result<(), FilterError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        std::future::pending::<()>().await;
+        drop(socket);
+        Ok::<(), FilterError>(())
+    });
+    let cluster = ClusterRef::resolve(&config(
+        &address.to_string(),
+        "tls: {sni: localhost}\ntotal_connection_timeout_ms: 50",
+    )?)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    praxis_tls::provider::install();
+    let result = open(&client).await;
+    peer.abort();
+    let error = result.err().ok_or("stalled handshake unexpectedly succeeded")?;
+    assert!(
+        !error.is::<tokio::time::error::Elapsed>(),
+        "the cluster timeout must fire before the test deadline"
+    );
+    assert!(
+        error.to_string().contains("connection"),
+        "expected a setup error: {error}"
+    );
+    released(&cluster).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_releases_an_upload_blocked_by_http2_flow_control() -> Result<(), FilterError> {
+    let server = Server::start_with_window(None, false, 0).await?;
+    let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "max_connections: 1")?)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let (sender, replies) = open(&client).await?;
+    sender.send("blocked frame".to_owned()).await?;
+    sender.send("queued frame".to_owned()).await?;
+    drop(replies);
+    released(&cluster).await?;
+    assert!(sender.is_closed());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mtls_accepts_the_configured_identity_and_rejects_missing_or_wrong_identity() -> Result<(), FilterError> {
+    let certs = gen_test_certs();
+    let other = gen_test_certs();
+    let server = Server::start(Some(acceptor(&certs, true, true)?), false).await?;
+    let valid = tls_config(&certs, Some(&certs), "localhost");
+    let client = GrpcCluster::new(ClusterRef::resolve(&config(&server.address.to_string(), &valid)?)?)?;
+    let (sender, mut replies) = open(&client).await?;
+    sender.send("authenticated".to_owned()).await?;
+    assert_eq!(next(&mut replies).await?, Some("authenticated".to_owned()));
+    drop(sender);
+    assert_eq!(next(&mut replies).await?, None);
+    for identity in [None, Some(&other)] {
+        let cluster = ClusterRef::resolve(&config(
+            &server.address.to_string(),
+            &tls_config(&certs, identity, "localhost"),
+        )?)?;
+        let client = GrpcCluster::new(cluster.clone())?;
+        assert!(
+            rpc_fails(&client).await,
+            "server must require its trusted client identity"
+        );
+        released(&cluster).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_trust_hostname_and_h2_alpn_fail_closed() -> Result<(), FilterError> {
+    let certs = gen_test_certs();
+    let wrong_ca = gen_test_certs();
+    let server = Server::start(Some(acceptor(&certs, false, true)?), false).await?;
+    for (ca, name) in [(&wrong_ca, "localhost"), (&certs, "wrong.example")] {
+        let client = GrpcCluster::new(ClusterRef::resolve(&config(
+            &server.address.to_string(),
+            &tls_config(ca, None, name),
+        )?)?)?;
+        assert!(rpc_fails(&client).await);
+    }
+    let server = Server::start(Some(acceptor(&certs, false, false)?), false).await?;
+    let client = GrpcCluster::new(ClusterRef::resolve(&config(
+        &server.address.to_string(),
+        &tls_config(&certs, None, "localhost"),
+    )?)?)?;
+    assert!(rpc_fails(&client).await, "TLS without h2 must not downgrade");
+    Ok(())
+}
+
+#[tokio::test]
+async fn checked_dns_rejects_rebinding_even_for_a_trusted_private_service() -> Result<(), FilterError> {
+    let hostname = "grpc-policy-test.example";
+    let config = config(
+        &format!("{hostname}:443"),
+        &format!("trusted_private_endpoints: [{hostname}]"),
+    )?;
+    let client = GrpcCluster::new(ClusterRef::resolve(&config)?)?;
+    let request = make_request(Method::GET, "/");
+    let call = client.prepare(&make_filter_context(&request))?;
+    let (upstream, _) = call.selected.ok_or("missing selection")?;
+    praxis_core::connectivity::peer::seed_dns(hostname, &["10.20.30.40".parse()?]);
+    assert_eq!(
+        PeerSpec::from_upstream(&upstream, false).await?.address.ip(),
+        "10.20.30.40".parse::<std::net::IpAddr>()?
+    );
+    for address in ["127.0.0.1", "169.254.169.254", "::1"] {
+        assert_dns_refusal(&client, hostname, address).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps reset, passive health, and no-replay assertions together"
+)]
+async fn stream_reset_is_not_replayed_and_counts_as_passive_failure() -> Result<(), FilterError> {
+    let server = Server::start(None, true).await?;
+    let config = config(
+        &server.address.to_string(),
+        "health_check:\n  type: tcp\n  passive_unhealthy_threshold: 1",
+    )?;
+    let registry = build_health_registry(std::slice::from_ref(&config));
+    let cluster = ClusterRef::resolve(&config)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.health_registry = Some(&registry);
+    let mut call = client.prepare(&ctx)?;
+    let response = call
+        .call(Request::builder().uri("/test.Echo/Chat").body(Empty::<Bytes>::new())?)
+        .await;
+    match response {
+        Err(_) => {},
+        Ok(response) => {
+            let Err(_) = response.into_body().collect().await else {
+                return Err("reset stream unexpectedly completed".into());
+            };
+        },
+    }
+    released(&cluster).await?;
+    assert!(
+        !registry
+            .get("rpc")
+            .ok_or("missing health")?
+            .endpoints()
+            .first()
+            .ok_or("missing endpoint")?
+            .is_healthy()
+    );
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    let error = call
+        .call(Request::new(Empty::<Bytes>::new()))
+        .await
+        .err()
+        .ok_or("a service sent twice")?;
+    assert!(error.to_string().contains("already used"));
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+/// Require address-policy rejection, rather than a later connection failure.
+async fn assert_dns_refusal(client: &GrpcCluster, hostname: &str, address: &str) -> Result<(), FilterError> {
+    let address = address.parse()?;
+    praxis_core::connectivity::peer::seed_dns(hostname, &[address]);
+    let request = make_request(Method::GET, "/");
+    let mut call = client.prepare(&make_filter_context(&request))?;
+    let error = tokio::time::timeout(Duration::from_secs(3), call.call(Request::new(Empty::<Bytes>::new())))
+        .await?
+        .err()
+        .ok_or("forbidden DNS answer was accepted")?;
+    assert!(
+        matches!(
+            error.downcast_ref::<UpstreamPeerError>(),
+            Some(UpstreamPeerError::Resolve(AddressResolutionError::UntrustedRange { ip, .. })) if *ip == address
+        ),
+        "expected DNS policy rejection of {address}, got {error}"
+    );
+    Ok(())
+}
+
+/// A validated transport shape with per-test policy overrides.
+fn config(address: &str, extra: &str) -> Result<Cluster, FilterError> {
+    Ok(serde_yaml::from_str(&format!(
+        "name: rpc\nendpoints: ['{address}']\nhttp: {{version: h2}}\n{extra}\n"
+    ))?)
+}
+
+/// Open a real tonic streaming RPC without sending its first message yet.
+async fn open(client: &GrpcCluster) -> Result<(mpsc::Sender<String>, tonic::Streaming<String>), FilterError> {
+    let request = make_request(Method::GET, "/");
+    let call = client.prepare(&make_filter_context(&request))?;
+    let mut grpc = tonic::client::Grpc::new(call);
+    let (sender, receiver) = mpsc::channel(1);
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        grpc.streaming(
+            tonic::Request::new(ReceiverStream::new(receiver)),
+            http::uri::PathAndQuery::from_static("/test.Echo/Chat"),
+            tonic_prost::ProstCodec::<String, String>::default(),
+        ),
+    )
+    .await??;
+    Ok((sender, response.into_inner()))
+}
+
+/// Require incremental delivery without letting a regression hang the suite.
+async fn next(stream: &mut tonic::Streaming<String>) -> Result<Option<String>, FilterError> {
+    Ok(tokio::time::timeout(Duration::from_secs(3), stream.message()).await??)
+}
+
+/// TLS 1.3 failures may surface while opening or reading the RPC.
+async fn rpc_fails(client: &GrpcCluster) -> bool {
+    match open(client).await {
+        Err(error) => !error.is::<tokio::time::error::Elapsed>(),
+        Ok((sender, mut response)) => {
+            drop(sender);
+            matches!(next(&mut response).await, Err(error) if !error.is::<tokio::time::error::Elapsed>())
+        },
+    }
+}
+
+/// Allow the HTTP/2 driver to observe cancellation and drop its request body.
+async fn released(cluster: &ClusterRef) -> Result<(), FilterError> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while cluster.active_requests() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// Cluster TLS policy using generated trust and optional client identity.
+fn tls_config(ca: &TestCerts, identity: Option<&TestCerts>, name: &str) -> String {
+    let identity = identity.map_or_else(String::new, |identity| {
+        format!(
+            "  client_cert:\n    cert_path: '{}'\n    key_path: '{}'\n",
+            identity.cert_path.display(),
+            identity.key_path.display()
+        )
+    });
+    format!(
+        "tls:\n  ca: {{ca_path: '{}' }}\n  sni: {name}\n{identity}",
+        ca.ca_cert_path.display()
+    )
+}
+
+/// Real server-side TLS with optional required client authentication.
+fn acceptor(certs: &TestCerts, mtls: bool, h2: bool) -> Result<tokio_rustls::TlsAcceptor, FilterError> {
+    let mut tls = ListenerTls::new_validated(
+        certs.cert_path.to_str().ok_or("cert path")?,
+        certs.key_path.to_str().ok_or("key path")?,
+    )?;
+    if mtls {
+        tls.client_ca = Some(CaConfig {
+            ca_path: certs.ca_cert_path.to_string_lossy().into_owned(),
+            crl_paths: Vec::new(),
+        });
+        tls.client_cert_mode = ClientCertMode::Require;
+    }
+    let mut config = praxis_tls::setup::build_server_config(&tls, true)?;
+    if !h2 {
+        Arc::make_mut(&mut config).alpn_protocols.clear();
+    }
+    Ok(tokio_rustls::TlsAcceptor::from(config))
+}
+
+/// Test server whose tasks are cancelled together when the guard drops.
+struct Server {
+    /// Bound loopback address.
+    address: SocketAddr,
+    /// TCP accept count for pooling assertions.
+    accepted: Arc<AtomicUsize>,
+    /// RPC count for replay assertions.
+    requests: Arc<AtomicUsize>,
+    /// Owns connection tasks, which own their stream tasks.
+    task: JoinHandle<()>,
+}
+
+impl Server {
+    /// Start an echo/reset service over plaintext or TLS.
+    async fn start(tls: Option<tokio_rustls::TlsAcceptor>, reset: bool) -> Result<Self, FilterError> {
+        Self::start_with_window(tls, reset, 65_535).await
+    }
+
+    /// A zero receive window leaves the client's upload waiting for H2 capacity.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test harness keeps listener and connection task ownership together"
+    )]
+    async fn start_with_window(
+        tls: Option<tokio_rustls::TlsAcceptor>,
+        reset: bool,
+        window: u32,
+    ) -> Result<Self, FilterError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        let requests_count = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let tls = tls.clone();
+                let requests = Arc::clone(&requests_count);
+                connections.spawn(async move {
+                    if let Some(tls) = tls {
+                        if let Ok(stream) = tls.accept(socket).await {
+                            let _result = Box::pin(serve(stream, reset, requests, window)).await;
+                        }
+                    } else {
+                        let _result = serve(socket, reset, requests, window).await;
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            address,
+            accepted,
+            requests,
+            task,
+        })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Echo small gRPC wire frames immediately; the tonic client supplies framing.
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixture keeps request acceptance and the streaming echo together"
+)]
+async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
+    socket: T,
+    reset: bool,
+    requests: Arc<AtomicUsize>,
+    window: u32,
+) -> Result<(), FilterError> {
+    let mut connection = h2::server::Builder::new()
+        .initial_window_size(window)
+        .handshake(socket)
+        .await?;
+    let mut exchanges = tokio::task::JoinSet::new();
+    while let Some(request) = connection.accept().await {
+        let (request, mut respond) = request?;
+        requests.fetch_add(1, Ordering::SeqCst);
+        if reset {
+            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+            continue;
+        }
+        let response = Response::builder()
+            .header("content-type", "application/grpc")
+            .body(())?;
+        let mut output = respond.send_response(response, false)?;
+        let mut input = request.into_body();
+        exchanges.spawn(async move {
+            while let Some(chunk) = input.data().await {
+                let chunk = chunk?;
+                input.flow_control().release_capacity(chunk.len())?;
+                output.send_data(chunk, false)?;
+            }
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", "0".parse()?);
+            output.send_trailers(trailers)?;
+            Ok::<(), FilterError>(())
+        });
+    }
+    Ok(())
+}

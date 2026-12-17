@@ -31,6 +31,9 @@ pub(super) struct PoolKey {
     /// The resolved address dialed.
     address: SocketAddr,
 
+    /// Duplex calls reserve the whole connection until both halves finish.
+    exclusive: bool,
+
     /// The pool partition.
     pool_group: u64,
 
@@ -52,11 +55,20 @@ impl PoolKey {
     pub(super) fn new(peer: &PeerSpec) -> Self {
         Self {
             address: peer.address,
+            exclusive: false,
             pool_group: peer.pool_group,
             sni: Arc::clone(&peer.sni),
             tls: peer.tls,
             tls_identity: TlsIdentity::of(peer),
             versions: HttpVersions::from(peer.connection.http_version),
+        }
+    }
+
+    /// A separate pool partition for non-multiplexed duplex leases.
+    pub(super) fn exclusive(peer: &PeerSpec) -> Self {
+        Self {
+            exclusive: true,
+            ..Self::new(peer)
         }
     }
 }
@@ -103,6 +115,16 @@ impl Pool {
     /// The most recently returned connection wins. Connections found closed
     /// by the peer or idle past their timeout are dropped on the way.
     pub(super) fn checkout(&mut self, key: &PoolKey, now: Instant) -> Option<Connection> {
+        self.checkout_inner(key, now, true)
+    }
+
+    /// Remove an idle duplex connection without publishing a shared handle.
+    pub(super) fn checkout_exclusive(&mut self, key: &PoolKey, now: Instant) -> Option<Connection> {
+        self.checkout_inner(key, now, false)
+    }
+
+    /// Checkout policy differs only in whether a multiplexed handle stays pooled.
+    fn checkout_inner(&mut self, key: &PoolKey, now: Instant, share: bool) -> Option<Connection> {
         while let Some(entry) = self.take_newest(key) {
             if entry.connection.is_idle_expired(now) || !entry.connection.is_usable() {
                 trace!(peer = %entry.connection.peer_address(), "dropping a stale pooled connection");
@@ -110,6 +132,9 @@ impl Pool {
                 continue;
             }
 
+            if !share {
+                return Some(entry.connection);
+            }
             let Some(shared) = entry.connection.share() else {
                 return Some(entry.connection);
             };
