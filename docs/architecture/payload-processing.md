@@ -52,21 +52,24 @@ Mode merging, `BodyBuffer`, and how the limits layer are in
 ## Response Body Hooks
 
 `on_response_body` is an `async fn`, like `on_request_body`;
-`on_response_trailers` is a plain `fn`. When the upstream sends trailers, the
-end-of-stream `on_response_body` call runs first, with
+`on_response_trailers` is a plain `fn`. When the upstream sends trailers and a
+filter reads them, the end-of-stream `on_response_body` call runs first, with
 `ResponseTrailersPending` in `ctx.extensions`, so a filter such as `grpc_web`
 can leave its final output to the trailer hook. The marker is removed when
 that call returns, unwinds, or is cancelled. Both backends follow the rules
 below.
 
-**Commit point.** Praxis never holds the response head back to wait for a
-body hook. A hook that runs before the head is written can still replace the
-response: `Reject` or an error becomes an error response. This covers a
-chunk already queued behind the head on Pingora, a chunk that arrives within
-10 ms of the head on hyper, and the end-of-stream call of a response that
-ended at its head. After the head is written, the status, headers and
-`Content-Length` are fixed. A hook can still hold back chunks or append bytes
-at end of stream (an SSE error event, say), and `Reject` or an error that
+**Commit point.** The response head is written once the hooks for chunks
+already at hand have run: on Pingora, chunks queued behind the head; on
+hyper, a first chunk that arrives within 10 ms of the head. Those hooks, and
+the end-of-stream call of a response that ended at its head, can still
+replace the response: `Reject` or an error becomes an error response. A slow
+hook on such a chunk delays the head for as long as it runs; Praxis does not
+wait for later chunks or a body verdict. After the head is written, the
+status and headers are fixed. A hook can still hold back chunks, and can
+change their length or append bytes at end of stream (an SSE error event,
+say) when a filter removed `Content-Length` in `on_response`; Praxis then
+frames an HTTP/1.1 response as chunked. `Reject` or an error that
 `failure_mode` does not absorb aborts the response.
 
 **Timeouts.** The proxy path puts no timeout on a response body hook, so a

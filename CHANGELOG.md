@@ -113,8 +113,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Custom filters can await I/O directly in `on_response_body`. Replace a
   `tokio::task::block_in_place` plus `Handle::block_on` bridge with an
   `.await` wrapped in `tokio::time::timeout`, one filter at a time: the proxy
-  path puts no timeout on the hook, and a bridge panics under
-  `runtime.work_stealing: false` and blocks its worker thread otherwise. See
+  path puts no timeout on the hook, and a bridge panics on the Pingora
+  backend under `runtime.work_stealing: false` (hyper ignores that setting)
+  and blocks its worker thread otherwise. See
   `docs/architecture/payload-processing.md` (#1782).
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus

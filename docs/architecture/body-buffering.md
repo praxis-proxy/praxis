@@ -255,7 +255,7 @@ routing. The pre-read chunks go into a `VecDeque<Bytes>` that later
 
 | Aspect | Request | Response |
 |--------|---------|----------|
-| Hook signature | `async fn` | `fn` (sync) |
+| Hook signature | `async fn` | `async fn` |
 | Overflow | 413 to client | Connection abort |
 | Pre-read | Yes (for routing) | No |
 | Pipeline order | Forward | Reverse |
