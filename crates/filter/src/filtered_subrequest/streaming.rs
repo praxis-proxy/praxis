@@ -314,11 +314,10 @@ impl FilteredStreamingBody {
         end_of_stream: bool,
         bounded: bool,
     ) -> Result<bool, FilterError> {
-        // A header-only chain finishes the pass without a hook future, so
-        // only chains with body hooks pay for boxing one per chunk.
+        // A header-only chain can record the chunk without allocating a hook future.
         let (result, remaining_read_timeout, stream_deadline) = if self.continuation.pipeline.has_response_body_hooks()
         {
-            Box::pin(self.run_marked_body_hooks(body, end_of_stream, bounded)).await
+            self.run_marked_body_hooks(body, end_of_stream, bounded).await
         } else {
             self.record_step_body(body.as_ref())
         };
@@ -347,7 +346,8 @@ impl FilteredStreamingBody {
         let step_deadline = self.continuation.step_deadline;
         let pass = {
             let marked = HookPassMark::start(self);
-            let pass = marked.body.run_step_body_hooks(body, end_of_stream);
+            // Keep the retained response context out of the timeout's stack storage.
+            let pass = Box::pin(marked.body.run_step_body_hooks(body, end_of_stream));
             let pass = if bounded {
                 let timed = tokio::time::timeout_at(std_instant_to_tokio(step_deadline), pass).await;
                 super::on_time(timed, step_deadline)
