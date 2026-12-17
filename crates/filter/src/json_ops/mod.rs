@@ -58,6 +58,7 @@ mod tests;
 pub use builder::{JsonOps, JsonOpsBuilder, JsonRewrite, JsonValue};
 pub use error::JsonError;
 pub use ops::ExtractDest;
+pub(crate) use skip::visit_object;
 pub use store::{HttpJsonStore, JsonOpStore, MapStore};
 
 /// Exposes the production scanner to the differential fuzz target.
