@@ -79,6 +79,38 @@ cargo xtask debug path/to/config.yaml
 See [Build from source](../getting-started/build-from-source.md#quick-test-servers)
 for full usage.
 
+### Explore the repository
+
+```console
+cargo xtask repomap
+```
+
+Open `target/repomap.svg` in a browser. Select a crate or test suite, then
+follow the directory rows to the module files. Hover for the module summary,
+submodules and sample test names. The arrows cycle through large directories.
+Use `--output path/to/map.svg` to choose another file.
+
+The map reads tracked and non-ignored new Rust, Python, Go and shell files
+in the checkout. Rust counts include feature-gated code, methods, ignored
+tests, async tests and test attributes in `proptest!`. Other macros and
+doctests are excluded. Script and Go counts use line patterns. The map
+doesn't execute tests or benchmarks.
+
+Read the columns as estimates for planning a change. Percentages count the
+share of files matching each rule.
+
+- **Expertise** flags specialist topics such as protocol internals, TLS,
+  fuzzing and SIMD.
+- **Complexity** counts conditionals, loop expressions and match arms per
+  function, including test code. The bar fills at four decisions per function.
+- **Quality** counts files with module documentation and no
+  `clippy::too_many_lines` marker.
+- **Local tests** counts files containing test declarations. Tests in another
+  file only count there. Use `make coverage-check` for measured line coverage.
+- **Security** and **Performance** flag topics such as credentials and
+  buffering. Like **Expertise**, these use words in the path and module
+  summary. These cues can miss relevant files or flag unrelated ones.
+
 ## Build
 
 ```console
