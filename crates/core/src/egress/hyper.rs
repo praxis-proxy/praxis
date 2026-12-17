@@ -17,6 +17,8 @@
 mod body;
 /// One upstream connection: dialing it, driving it, sharing it.
 mod connection;
+/// Full-duplex HTTP/2 exchanges for library callers.
+mod duplex;
 /// The bounded pool of idle and shared connections.
 mod pool;
 /// One HTTP exchange on a pooled connection.
@@ -33,11 +35,14 @@ use std::{
 use tokio::time::Instant;
 use tracing::trace;
 
-pub use self::session::HyperSession;
 use self::{
     connection::{SetupTimeouts, dial},
     pool::{Pool, PoolKey},
     tls::TlsConfigs,
+};
+pub use self::{
+    duplex::{DuplexBody, DuplexError},
+    session::HyperSession,
 };
 use super::{Connector, EgressError, PeerSpec};
 
@@ -55,6 +60,8 @@ use super::{Connector, EgressError, PeerSpec};
 /// The pool key is the resolved address, server name, TLS on or off, pool
 /// partition, configured HTTP version and the identity of the cluster's TLS
 /// material, so connections never cross between peers with different trust.
+/// Duplex RPCs use a separate exclusive partition of the same bounded pool;
+/// they reuse idle connections but do not share a connection concurrently.
 ///
 /// Connection setup honours the cluster's connection timeouts, each cut to
 /// the exchange timeout passed to [`connect`]; responses honour its read
@@ -75,13 +82,45 @@ pub struct HyperConnector {
 }
 
 impl HyperConnector {
+    /// Send one HTTP/2 exchange, returning its response before the upload ends.
+    ///
+    /// Supply a checked, resolved peer and sanitized request. No retries,
+    /// redirects or filter chain run here. An active RPC exclusively leases
+    /// its connection. Only a request ending in its initial headers can return
+    /// to the pool after both halves finish; every initially open upload closes
+    /// because Hyper exposes no proof that its final socket write drained.
+    /// Cancellation closes that connection, including flow-control-blocked
+    /// uploads, without affecting other RPCs.
+    /// `timeout` bounds setup; the caller owns RPC deadlines.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-H2 peers and read/write timeouts (not implemented for duplex
+    /// exchanges); otherwise returns connection or exchange failures. A Hyper
+    /// failure remains in [`DuplexError`]'s source chain, so a gRPC caller can
+    /// classify an HTTP/2 reset.
+    pub async fn send_duplex<B>(
+        &self,
+        peer: &PeerSpec,
+        request: http::Request<B>,
+        timeout: Duration,
+    ) -> Result<http::Response<DuplexBody>, DuplexError>
+    where
+        B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        duplex::send(self, peer, request, timeout).await
+    }
+
     /// Keep offline candidates from opening a connection or allocating a pool.
+    #[cfg(feature = "hyper")]
     pub(crate) fn offline() -> Self {
         Self { shared: None }
     }
 
     /// A connector over a new pool, offline when this one is, so deriving a
     /// pool never lets a validation connector dial.
+    #[cfg(feature = "hyper")]
     pub(crate) fn with_new_pool(&self, keepalive_pool_size: usize) -> Self {
         match self.shared {
             Some(_) => Self::new(keepalive_pool_size),

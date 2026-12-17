@@ -31,6 +31,8 @@ mod circuit_breaker;
 #[cfg(feature = "cloud-events-filter")]
 mod cloud_events;
 mod cluster_base_path;
+#[cfg(feature = "cluster-grpc")]
+mod cluster_grpc;
 mod cluster_max_connections;
 mod cluster_references;
 #[cfg(feature = "composition-config")]

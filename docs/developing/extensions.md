@@ -695,3 +695,7 @@ not update `praxis_upstream_retries_total` or the health-transition metrics,
 which the main proxy path records. A `ClusterRef` keeps its own balancer
 state, separate from any `load_balancer` filter that declares the same
 cluster.
+
+For bidirectional gRPC callouts from external filters, use the experimental
+[cluster gRPC library API](cluster-grpc.md); its supported policies differ
+from the HTTP callout executor above.

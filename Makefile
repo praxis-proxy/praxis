@@ -178,6 +178,9 @@ check-library-consumer: ## check a standalone default library consumer
 # enabled) is caught on every PR rather than only in the all-on or all-off
 # build.
 check-features: ## check each optional feature on its own
+	cargo check -p praxis-proxy-core --no-default-features --features duplex-egress --all-targets
+	cargo check -p praxis-proxy-filter --no-default-features --features cluster-grpc --all-targets
+	cargo check -p praxis-tests-integration --no-default-features --features pingora,cluster-grpc --test suite
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets

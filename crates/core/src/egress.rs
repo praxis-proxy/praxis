@@ -17,7 +17,7 @@
 //! [`Unavailable`]: crate::egress::Unavailable
 
 /// The hyper backend's connector, sessions and connection pool.
-#[cfg(feature = "hyper")]
+#[cfg(feature = "duplex-egress")]
 pub mod hyper;
 /// Where to connect: the backend-neutral description of one peer.
 mod peer;
@@ -39,7 +39,7 @@ pub use unavailable::{Unavailable, UnavailableSession};
 /// proves the peer did not process the request, a GOAWAY or an HTTP/2 I/O
 /// failure is a plain I/O error, and any other stream or connection error
 /// (an `INTERNAL_ERROR`, for one) may follow a processed request.
-#[cfg(any(feature = "pingora", feature = "hyper"))]
+#[cfg(any(feature = "pingora", feature = "duplex-egress"))]
 pub(crate) fn exchange_error(h2_error: Option<&h2::Error>, message: String) -> EgressError {
     match h2_error {
         Some(error) if error.reason() == Some(h2::Reason::REFUSED_STREAM) => EgressError::Refused(message),
