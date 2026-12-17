@@ -12,7 +12,7 @@ use praxis_core::config::{PathMatch, Route};
 use super::config::{JsonAlias, RouterConfig, RouterRouteConfig};
 use super::{
     ResolvedRoute, RouterFilter,
-    matching::{route_matches_request, should_stop_early, update_best_match},
+    matching::{route_matches_request, update_best_match},
 };
 use crate::{FilterAction, filter::HttpFilter as _};
 
@@ -1431,39 +1431,6 @@ fn update_best_match_keeps_current_when_dominated() {
 }
 
 #[test]
-fn should_stop_early_true_when_prefix_shorter_than_best() {
-    let best_route = prefix_route("/api/v2/", "best");
-    let shorter = prefix_route("/api/", "shorter");
-    let best_specificity = crate::path_match::path_prefix_specificity("/api/v2/");
-    let best = Some(((false, best_specificity, 0), &best_route));
-    assert!(
-        should_stop_early(best, &shorter),
-        "should stop when current route prefix is shorter than best"
-    );
-}
-
-#[test]
-fn should_stop_early_false_when_prefix_equal_to_best() {
-    let best_route = prefix_route("/api/", "best");
-    let same = prefix_route("/api/", "same");
-    let best_specificity = crate::path_match::path_prefix_specificity("/api/");
-    let best = Some(((false, best_specificity, 0), &best_route));
-    assert!(
-        !should_stop_early(best, &same),
-        "should not stop when prefix lengths are equal"
-    );
-}
-
-#[test]
-fn should_stop_early_false_when_no_best() {
-    let route = prefix_route("/", "any");
-    assert!(
-        !should_stop_early(None, &route),
-        "should not stop when there is no current best"
-    );
-}
-
-#[test]
 fn empty_route_table_returns_none() {
     let router = make_router(vec![]);
     assert!(
@@ -1515,18 +1482,6 @@ fn update_best_match_exact_beats_longer_prefix() {
         &*best.expect("should have a best match").1.cluster,
         "exact",
         "exact path match should dominate even a longer prefix match"
-    );
-}
-
-#[test]
-fn should_stop_early_true_when_exact_route_already_best() {
-    let exact = exact_route("/api", "exact");
-    let short_prefix = prefix_route("/", "root");
-    let exact_specificity = (true, 4, 0_usize);
-    let best = Some((exact_specificity, &exact));
-    assert!(
-        should_stop_early(best, &short_prefix),
-        "prefix route shorter than exact best should trigger early stop"
     );
 }
 
@@ -2689,4 +2644,188 @@ fn json_alias_route(prefix: &str, cluster: &str, aliases: Vec<(&str, &str, Optio
                 .collect(),
         ),
     )
+}
+
+/// Exhaustive route selection independently ranks every route that matches.
+fn exhaustive_winner<'a>(
+    router: &'a RouterFilter,
+    path: &str,
+    host: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<&'a ResolvedRoute> {
+    router
+        .routes
+        .iter()
+        .enumerate()
+        .filter(|(_, route)| route_matches_request(route, path, host, headers, false))
+        .max_by_key(|(ordinal, resolved)| {
+            let route = &resolved.route;
+            let (exact, len) = match &route.path_match {
+                PathMatch::Exact { path } => (true, path.len()),
+                PathMatch::Prefix { path_prefix } => {
+                    let normalized = path_prefix.strip_suffix('/').unwrap_or(path_prefix);
+                    (false, normalized.len().max(1))
+                },
+            };
+            let constraints = usize::from(route.host.is_some()) + route.headers.as_ref().map_or(0, HashMap::len);
+            (exact, len, constraints, std::cmp::Reverse(*ordinal))
+        })
+        .map(|(_, route)| route)
+}
+
+/// Route shapes that can compete for the same request.
+fn cutoff_route_cases() -> Vec<Route> {
+    vec![
+        prefix_route("/api/", "first"),
+        prefix_route("/api", "second"),
+        Route {
+            host: Some("example.com".to_owned()),
+            ..prefix_route("/api", "host")
+        },
+        Route {
+            headers: Some(HashMap::from([("x-tier".to_owned(), "gold".to_owned())])),
+            ..prefix_route("/api/", "header")
+        },
+        Route {
+            host: Some("*.example.com".to_owned()),
+            headers: Some(HashMap::from([("x-tier".to_owned(), "gold".to_owned())])),
+            ..prefix_route("/api", "wildcard-and-header")
+        },
+        exact_route("/api", "exact"),
+        Route {
+            host: Some("example.com".to_owned()),
+            ..exact_route("/api", "exact-host")
+        },
+        prefix_route("/api//", "double-trailing-slash"),
+        prefix_route("/á", "multibyte"),
+        prefix_route("/api/users", "deep"),
+        prefix_route("/z", "unrelated"),
+        exact_route("", "exact-empty"),
+        prefix_route("/", "root"),
+        prefix_route("", "empty-prefix"),
+        prefix_route("//", "double-slash"),
+    ]
+}
+
+#[test]
+fn cutoff_matches_exhaustive_winner() {
+    let mut routes = cutoff_route_cases();
+    let gold = HeaderMap::from_iter([(HeaderName::from_static("x-tier"), HeaderValue::from_static("gold"))]);
+    let empty = HeaderMap::new();
+    let paths = [
+        "",
+        "/",
+        "//x",
+        "/api",
+        "/api/",
+        "/api//x",
+        "/api/users/1",
+        "/á/b",
+        "/apikey",
+        "/unrelated",
+    ];
+    for _ in 0..routes.len() {
+        for size in [0, 1, 4, routes.len()] {
+            let router = make_router(routes[..size].to_vec());
+            for path in paths {
+                for host in [None, Some("EXAMPLE.com.:80"), Some("one.example.com")] {
+                    for headers in [&empty, &gold] {
+                        let expected = exhaustive_winner(&router, path, host, headers);
+                        let actual = router.match_route(path, host, headers);
+                        assert_eq!(
+                            actual.map(std::ptr::from_ref),
+                            expected.map(std::ptr::from_ref),
+                            "size={size}, path={path:?}, host={host:?}, headers={headers:?}",
+                        );
+                    }
+                }
+            }
+        }
+        routes.rotate_left(1);
+    }
+}
+
+#[tokio::test]
+async fn cutoff_still_rejects_ambiguity_on_shorter_route() {
+    let router = make_router(vec![
+        prefix_route("/api", "api"),
+        header_route(&[("x-tier", "gold")], "fallback"),
+    ]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/api/v1");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extra_request_headers
+        .push((Cow::Borrowed("x-tier"), "gold".to_owned()));
+    ctx.extra_request_headers
+        .push((Cow::Borrowed("x-tier"), "silver".to_owned()));
+
+    let err = router.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(err.to_string().contains("ambiguous"), "{err}");
+    assert!(ctx.cluster.is_none());
+}
+
+/// Count header predicates so lookup work can be checked without a clock.
+#[derive(Default)]
+struct CountHeaderChecks(std::cell::Cell<usize>);
+
+impl super::matching::RouteHeaderSource for CountHeaderChecks {
+    fn has_value(&self, _name: &str, expected: &str) -> bool {
+        self.0.set(self.0.get().saturating_add(1));
+        expected == "gold"
+    }
+}
+
+#[test]
+fn lookup_checks_tied_peer_without_visiting_shorter_candidates() {
+    for shorter_count in [1, 4096, 16384] {
+        let mut routes = vec![
+            prefix_route("/long", "first"),
+            Route {
+                path_match: PathMatch::Prefix {
+                    path_prefix: "/long/".to_owned(),
+                },
+                ..header_route(&[("x-tier", "gold")], "tie")
+            },
+        ];
+        routes.extend(std::iter::repeat_n(
+            header_route(&[("x-tier", "silver")], "fallback"),
+            shorter_count,
+        ));
+        let router = make_router(routes);
+        let headers = CountHeaderChecks::default();
+
+        let winner = router.match_route("/long/child", None, &headers).unwrap();
+        assert_eq!(&*winner.route.cluster, "tie");
+        assert_eq!(headers.0.get(), 1, "{shorter_count} shorter routes");
+    }
+}
+
+mod properties {
+    use proptest::{collection::vec, prelude::*, sample::select};
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn generated_lookup_matches_exhaustive_winner(
+            routes in vec(select(cutoff_route_cases()), 0..=24),
+            path in select(vec!["", "/", "/api", "/api/", "/api/users/1", "/api//x", "/á/b", "/absent"]),
+            host in select(vec![None, Some("EXAMPLE.com.:80"), Some("one.example.com"), Some("other.net")]),
+            gold in any::<bool>(),
+        ) {
+            let router = make_router(routes);
+            let mut headers = HeaderMap::new();
+            if gold {
+                headers.insert("x-tier", HeaderValue::from_static("gold"));
+            }
+
+            let actual = router.match_route(path, host, &headers);
+            let expected = exhaustive_winner(&router, path, host, &headers);
+            prop_assert_eq!(
+                actual.map(std::ptr::from_ref),
+                expected.map(std::ptr::from_ref),
+                "path={:?}, host={:?}, gold={}", path, host, gold,
+            );
+        }
+    }
 }

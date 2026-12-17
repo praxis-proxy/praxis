@@ -18,20 +18,29 @@
 //!
 //! ## What it carries
 //!
-//! [`ServerComposition`] holds three things, each called at a different point in the server's lifecycle:
+//! With `composition-config`, `ServerComposition::with_fallback_config` supplies
+//! bundled YAML when no operator file exists. Startup, offline validation and
+//! effective dumps use these same three hooks:
 //!
-//! 1. **Registry construction** (startup only): A factory that builds the filter [`FilterRegistry`]. It runs once at
-//!    startup and receives a [`RegistryContext`] exposing the server-owned [`SubRequestClient`], the one runtime handle
-//!    a downstream registry commonly needs while wiring its filters.
+//! 1. **Registry construction** (once per invocation): A factory that builds the filter [`FilterRegistry`]. It receives
+//!    a [`RegistryContext`] exposing the server-owned [`SubRequestClient`], the one runtime handle a downstream
+//!    registry commonly needs while wiring its filters.
 //!
-//! 2. **Pipeline-extension factories** (startup and every reload): Each produces a fresh [`PipelineExtension`] for one
-//!    listener pipeline. Factories receive an immutable [`ExtensionContext`] and must be synchronous and
-//!    side-effect-free. They run again on every config reload, letting you inject fresh pipeline-scoped resources
-//!    (model registries, connection pools, etc.) into per-request extensions.
+//! 2. **Pipeline-extension factories** (each candidate): Each produces a fresh [`PipelineExtension`] for one listener
+//!    pipeline. Factories receive an immutable [`ExtensionContext`] and must be synchronous and side-effect-free. They
+//!    run again on every config reload, letting you inject fresh pipeline-scoped resources (model registries,
+//!    connection pools, etc.) into per-request extensions.
 //!
-//! 3. **Read-only pipeline validators** (startup and every reload): Each inspects a built pipeline via a
-//!    [`ValidatorContext`] and may reject it, but cannot mutate it. Use this to enforce downstream policy (required
-//!    filters, forbidden configurations, etc.).
+//! 3. **Read-only pipeline validators** (each candidate): Each inspects a built pipeline via a [`ValidatorContext`] and
+//!    may reject it, but cannot mutate it. Use this to enforce downstream policy (required filters, forbidden
+//!    configurations, etc.).
+//!
+//! With the experimental `runtime-services` feature, a composition can also
+//! contribute process-lifetime workers via
+//! `ServerComposition::add_runtime_service`. Workers
+//! initialize resources on the serving backend, signal readiness, and observe
+//! the start of drain. Keep request-visible state in consumer-owned handles
+//! that remain usable while current requests finish.
 //!
 //! The composition never exposes mutable pipelines, watchers, listeners, or
 //! publication handles. It is a description consumed by the server, not a hook
@@ -42,7 +51,7 @@
 use std::{fmt, sync::Arc};
 
 use praxis_core::{
-    config::{Config, FilterEntry, Listener},
+    config::{Config, ConfigFile, DEFAULT_CONFIG, DeprecationWarnings, FilterEntry, Listener},
     subrequest::SubRequestClient,
 };
 use praxis_filter::{FilterPipeline, FilterRegistry, PipelineExtension};
@@ -352,12 +361,17 @@ impl PipelineComposition {
 ///
 /// [`run_server_with_composition`]: crate::run_server_with_composition
 pub struct ServerComposition {
+    /// Complete YAML used only when there is no operator file.
+    fallback_yaml: &'static str,
     /// Builds the filter registry once at startup.
     registry_factory: RegistryFactory,
     /// Factories producing a fresh extension per listener pipeline.
     extension_factories: Vec<ExtensionFactory>,
     /// Read-only validators run against each built pipeline.
     validators: Vec<PipelineValidator>,
+    /// Required process-lifetime resources started by the serving backend.
+    #[cfg(feature = "runtime-services")]
+    runtime_services: Vec<praxis_core::server::RuntimeServiceRegistration>,
 }
 
 impl ServerComposition {
@@ -396,10 +410,85 @@ impl ServerComposition {
         F: FnOnce(&RegistryContext<'_>) -> Result<FilterRegistry, CompositionError> + 'static,
     {
         Self {
+            fallback_yaml: DEFAULT_CONFIG,
             registry_factory: Box::new(factory),
             extension_factories: Vec::new(),
             validators: Vec::new(),
+            #[cfg(feature = "runtime-services")]
+            runtime_services: Vec::new(),
         }
+    }
+
+    /// Use a distribution's bundled YAML when neither an explicit path nor
+    /// a local `praxis.yaml` is available. Operator files replace it entirely.
+    /// Loading, offline validation and dumping use the same source precedence.
+    #[cfg(feature = "composition-config")]
+    #[must_use]
+    pub fn with_fallback_config(mut self, yaml: &'static str) -> Self {
+        self.fallback_yaml = yaml;
+        self
+    }
+
+    /// Read the selected file once, retaining the exact reload baseline.
+    ///
+    /// Pass the config and file to [`crate::try_run_server_with_composition`]
+    /// and emit the returned warnings after installing the logging subscriber.
+    /// With no operator file, the bundled YAML has no watcher.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected source cannot be read or parsed.
+    pub fn load_config(
+        &self,
+        explicit: Option<&str>,
+    ) -> Result<(Config, Option<ConfigFile>, DeprecationWarnings), praxis_core::ProxyError> {
+        let file = crate::resolve_config_path(explicit)
+            .as_deref()
+            .map(ConfigFile::read)
+            .transpose()?;
+        let yaml = file
+            .as_ref()
+            .map_or(self.fallback_yaml, |source| source.content.as_str());
+        let (config, warnings) = Config::from_yaml_with_deprecations(yaml)?;
+        Ok((config, file, warnings))
+    }
+
+    /// Load and validate a configuration offline, retaining its source for diagnostics.
+    /// The same registry, extensions and validators run as during startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading or candidate construction fails.
+    pub fn load_and_validate(
+        self,
+        explicit: Option<&str>,
+    ) -> Result<(Config, Option<ConfigFile>), crate::StartupError> {
+        let (config, file, warnings) = self.load_config(explicit)?;
+        warnings.emit();
+        crate::validate_parsed_config_pipelines(&config, self)?;
+        Ok((config, file))
+    }
+
+    /// Validate the selected source with this composition and write the CLI's
+    /// effective YAML, including resolved chains and best-effort redaction.
+    /// Custom factories run in validation mode. Runtime services stay stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns load, validation, serialization or output errors. Validation
+    /// completes before the first byte is written.
+    pub fn dump_config<W: std::io::Write>(
+        self,
+        explicit: Option<&str>,
+        writer: &mut W,
+    ) -> Result<(), crate::StartupError> {
+        let (config, file) = self.load_and_validate(explicit)?;
+        let source = file
+            .as_ref()
+            .and_then(|file| file.path.to_str())
+            .unwrap_or("<built-in default>");
+        let dump = crate::dump::build_dump(&config, source)?;
+        crate::dump::write_dump(&dump, writer)
     }
 
     /// Register a pipeline-extension factory.
@@ -429,6 +518,32 @@ impl ServerComposition {
     {
         self.validators.push(Box::new(validator));
         self
+    }
+
+    /// Contribute a required process-lifetime service to the serving backend.
+    ///
+    /// Each service starts once per server run. Proxy listeners wait for all
+    /// services to initialize. Validation and reload skip worker startup.
+    /// A service that drops its readiness handle or exits during initialization
+    /// causes startup to fail. A later exit revokes administrative readiness.
+    ///
+    /// Share the resource through a pipeline-extension factory. The worker
+    /// should leave resources in consumer-owned handles usable during drain.
+    #[cfg(feature = "runtime-services")]
+    #[must_use]
+    pub fn add_runtime_service<N, S>(mut self, name: N, service: S) -> Self
+    where
+        N: Into<Arc<str>>,
+        S: praxis_core::server::RuntimeService,
+    {
+        self.runtime_services.push((name.into(), Arc::new(service)));
+        self
+    }
+
+    /// Extract the process-lifetime services before consuming the composition.
+    #[cfg(feature = "runtime-services")]
+    pub(crate) fn take_runtime_services(&mut self) -> Vec<praxis_core::server::RuntimeServiceRegistration> {
+        std::mem::take(&mut self.runtime_services)
     }
 
     /// Split into the startup-only registry factory and the reload-durable
@@ -469,6 +584,25 @@ mod tests {
     use praxis_filter::RequestExtensions;
 
     use super::*;
+
+    /// An explicit file is authoritative, even when it fails to load.
+    #[cfg(feature = "composition-config")]
+    #[test]
+    fn operator_file_wins_and_preserves_watcher_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operator.yaml");
+        let explicit = path.to_str().unwrap();
+        let composition = ServerComposition::standard().with_fallback_config("invalid fallback");
+        std::fs::write(&path, DEFAULT_CONFIG).unwrap();
+        let (_, baseline, _) = composition.load_config(Some(explicit)).unwrap();
+        std::fs::write(&path, "invalid edit").unwrap();
+        let baseline = baseline.unwrap();
+        assert_eq!(baseline.path, path);
+        assert_eq!(baseline.content, DEFAULT_CONFIG);
+        assert!(ServerComposition::standard().load_config(Some(explicit)).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(ServerComposition::standard().load_config(Some(explicit)).is_err());
+    }
 
     /// A marker resource inserted into per-request extensions.
     #[derive(Clone, Debug, Eq, PartialEq)]

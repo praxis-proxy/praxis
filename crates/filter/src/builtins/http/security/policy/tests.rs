@@ -2649,8 +2649,8 @@ fn config_init_timeout_honors_override() {
 // -----------------------------------------------------------------------------
 
 /// For an entity-aware policy (declares tool/prompt/resource routes) with
-/// `require_protocol_metadata: true` (default), a request that reaches the
-/// body phase without `mcp.method` is rejected with
+/// `require_protocol_metadata: true` (default), a request with a body that
+/// reaches the body phase without `mcp.method` is rejected with
 /// HTTP 500 + `X-Policy-Violation: config.missing_protocol_metadata`. This
 /// catches a misconfigured chain (protocol classifier filter missing or ordered
 /// after policy) loudly at the first body-phase request.
@@ -2668,7 +2668,7 @@ async fn missing_protocol_metadata_rejects_when_required() {
     let mut ctx = make_filter_context(&req);
 
     let action = filter
-        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::new()), true)
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(b"{}")), true)
         .await
         .expect("filter ran");
     match action {
@@ -2686,6 +2686,38 @@ async fn missing_protocol_metadata_rejects_when_required() {
             );
         },
         other => panic!("expected Reject(500); got {other:?}"),
+    }
+}
+
+/// A bodyless request is exempt from the classification gate, not from
+/// identity: an unauthenticated `GET` or `DELETE` on an entity-aware policy
+/// is still denied.
+#[tokio::test(flavor = "multi_thread")]
+async fn bodyless_request_without_credentials_is_denied_on_entity_policy() {
+    let (_dir, path) = write_tool_route_config();
+    let filter = build_filter(path);
+    for method in [Method::GET, Method::DELETE] {
+        for header_first in [false, true] {
+            let req = make_request(method.clone(), "/mcp");
+            let mut ctx = make_filter_context(&req);
+            let gate = if header_first {
+                filter.on_request(&mut ctx).await.expect("identity gate ran")
+            } else {
+                FilterAction::Continue
+            };
+            let action = match gate {
+                FilterAction::Continue => filter
+                    .on_request_body(&mut ctx, &mut None, true)
+                    .await
+                    .expect("body policy ran"),
+                rejected => rejected,
+            };
+            assert!(
+                matches!(&action, FilterAction::Reject(rejection) if rejection.status == 401),
+                "{method} header_first={header_first}: expected 401, got {action:?}",
+            );
+            assert!(ctx.extensions.get::<AuthenticatedIdentity>().is_none(), "{method}");
+        }
     }
 }
 
@@ -4104,8 +4136,8 @@ async fn entity_on_request_body_continues_on_partial_chunks() {
 // on_response_body — early returns
 // -----------------------------------------------------------------------------
 
-#[test]
-fn on_response_body_in_read_only_is_a_no_op() {
+#[tokio::test]
+async fn on_response_body_in_read_only_is_a_no_op() {
     let (_dir, path) = write_single_plugin_config();
     let filter = build_filter(path);
     let req = make_request(Method::POST, "/");
@@ -4113,6 +4145,7 @@ fn on_response_body_in_read_only_is_a_no_op() {
     let mut body = Some(bytes::Bytes::from_static(b"some upstream body"));
     let action = filter
         .on_response_body(&mut ctx, &mut body, /* end_of_stream= */ true)
+        .await
         .expect("hook ran");
     assert!(
         matches!(action, FilterAction::Continue),
@@ -4125,8 +4158,8 @@ fn on_response_body_in_read_only_is_a_no_op() {
     );
 }
 
-#[test]
-fn on_response_body_continues_on_partial_chunks() {
+#[tokio::test]
+async fn on_response_body_continues_on_partial_chunks() {
     let (_dir, path) = write_single_plugin_config();
     let filter = build_filter(path);
     let req = make_request(Method::POST, "/");
@@ -4134,6 +4167,7 @@ fn on_response_body_continues_on_partial_chunks() {
     let mut chunk = Some(bytes::Bytes::from_static(b"partial"));
     let action = filter
         .on_response_body(&mut ctx, &mut chunk, /* end_of_stream= */ false)
+        .await
         .expect("hook ran");
     assert!(matches!(action, FilterAction::Continue));
 }
@@ -4180,6 +4214,7 @@ async fn response_phase_without_request_identity_fails_closed() {
 
     let action = filter
         .on_response_body(&mut ctx, &mut body, /* end_of_stream= */ true)
+        .await
         .expect("hook ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -6606,9 +6641,11 @@ async fn evaluate_inference_response(
     ctx.response_header = Some(&mut response);
     let head = filter.on_response(&mut ctx).await.expect("response head policy");
     ctx.response_header = None;
-    let body = (!matches!(head, FilterAction::Reject(_)))
-        .then(|| apply_inference_response_body(filter, &mut ctx, upstream))
-        .flatten();
+    let body = if matches!(head, FilterAction::Reject(_)) {
+        None
+    } else {
+        apply_inference_response_body(filter, &mut ctx, upstream).await
+    };
     InferenceResponseResult {
         head,
         body,
@@ -6617,7 +6654,7 @@ async fn evaluate_inference_response(
 }
 
 /// Evaluate a buffered body after the final head has left the filter context.
-fn apply_inference_response_body(
+async fn apply_inference_response_body(
     filter: &PolicyFilter,
     ctx: &mut crate::HttpFilterContext<'_>,
     upstream: &[u8],
@@ -6625,6 +6662,7 @@ fn apply_inference_response_body(
     let mut body = Some(bytes::Bytes::copy_from_slice(upstream));
     let action = filter
         .on_response_body(ctx, &mut body, true)
+        .await
         .expect("response body policy");
     assert!(matches!(action, FilterAction::Continue), "body action: {action:?}");
     body
@@ -7451,7 +7489,7 @@ async fn request_context_reaches_llm_and_mcp_body_hooks() {
         let mut padded = response_body.as_bytes().to_vec();
         padded.resize(4096, b' ');
         let mut body = Some(bytes::Bytes::from(padded));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         let parsed: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
         assert!(
             parsed.to_string().contains("correlation_seen"),
@@ -7487,6 +7525,7 @@ async fn inference_round_trip(
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
     body.expect("response body")
@@ -7537,6 +7576,219 @@ fn a_response_hook_does_not_deadlock_a_current_thread_worker() {
         parsed.is_object(),
         "the admitted completion must reach the client; got {body:?}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_parked_response_hook_leaves_the_worker_free_for_another_stream() {
+    let (_dir, path, parking) = write_parking_config("test/parking-sibling", Parking::default(), 30, 1);
+    let filter = Arc::new(build_hook_read_write_filter(path));
+    let parked = tokio::spawn({
+        let filter = Arc::clone(&filter);
+        async move { respond_to_inference(&filter, PARKED_REQUEST).await }
+    });
+    wait_for_parked_hooks(&parking, 1, PROMPT).await;
+
+    let sibling = tokio::time::timeout(PROMPT, respond_to_inference(&filter, SIBLING_REQUEST)).await;
+    assert!(
+        matches!(sibling, Ok(Ok(FilterAction::Continue))),
+        "a second stream on the same current-thread worker must finish while the first one's hook waits; \
+         got {sibling:?}"
+    );
+    assert!(!parked.is_finished(), "the first stream is still waiting on its hook");
+
+    parking.release.notify_one();
+    let finished = tokio::time::timeout(PROMPT, parked).await;
+    assert!(
+        matches!(finished, Ok(Ok(Ok(FilterAction::Continue)))),
+        "the first stream must finish once its hook is released; got {finished:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_response_hook_past_the_dispatch_bound_fails_and_is_dropped() {
+    let parking = Parking {
+        hold: Some(std::time::Duration::from_millis(900)),
+        ..Parking::default()
+    };
+    let (_dir, path, parking) = write_parking_config("test/parking-timeout", parking, 1, 3);
+    let filter = build_hook_read_write_filter(path);
+
+    let result = respond_to_inference(&filter, PARKED_REQUEST).await;
+    let error = result.expect_err("a dispatch past its bound must fail under failure_mode");
+    assert!(
+        error.to_string().contains("hook did not finish within 2s"),
+        "the response dispatch bound (twice the 1 s plugin timeout) must end the dispatch: {error}"
+    );
+    wait_for_parked_hooks(&parking, 0, std::time::Duration::from_millis(300)).await;
+}
+
+/// Bound on each wait for something the filter should do promptly.
+const PROMPT: std::time::Duration = std::time::Duration::from_secs(5); // 5 s
+
+/// The model whose response hook parks in [`ParkingPlugin`].
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+const PARKED_MODEL: &str = "parked-model";
+
+/// An inference request for [`PARKED_MODEL`].
+const PARKED_REQUEST: &str = r#"{"model":"parked-model","messages":[{"role":"user","content":"hi"}]}"#;
+
+/// An inference request whose response hook does not park.
+const SIBLING_REQUEST: &str = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+
+/// Shared state of every [`ParkingPlugin`] one factory builds.
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+#[derive(Clone, Default)]
+struct Parking {
+    /// Hooks waiting now; a hook leaves the count when it ends or is dropped.
+    parked: Arc<AtomicUsize>,
+
+    /// Wakes one waiting hook.
+    release: Arc<tokio::sync::Notify>,
+
+    /// When set, a hook waits this long instead of for a release.
+    hold: Option<std::time::Duration>,
+}
+
+/// Takes its hook out of [`Parking::parked`] when dropped.
+struct ParkedGuard(Arc<AtomicUsize>);
+
+impl Drop for ParkedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `cmf.llm_output` plugin that waits on [`PARKED_MODEL`] responses and
+/// allows every other one at once.
+struct ParkingPlugin {
+    /// The plugin's configuration.
+    cfg: PluginConfig,
+
+    /// Where the hook reports and waits.
+    parking: Parking,
+}
+
+impl Plugin for ParkingPlugin {
+    fn config(&self) -> &PluginConfig {
+        &self.cfg
+    }
+}
+
+impl HookHandler<CmfHook> for ParkingPlugin {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        if extensions.llm.as_ref().and_then(|llm| llm.model_id.as_deref()) == Some(PARKED_MODEL) {
+            self.parking.parked.fetch_add(1, Ordering::SeqCst);
+            let _guard = ParkedGuard(Arc::clone(&self.parking.parked));
+            match self.parking.hold {
+                Some(hold) => tokio::time::sleep(hold).await,
+                None => self.parking.release.notified().await,
+            }
+        }
+        PluginResult::allow()
+    }
+}
+
+/// Factory serving [`ParkingPlugin`] on `cmf.llm_output`.
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+struct ParkingFactory(Parking);
+
+impl PluginFactory for ParkingFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(ParkingPlugin {
+            cfg: config.clone(),
+            parking: self.0.clone(),
+        });
+        let adapter: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![("cmf.llm_output", adapter)],
+        })
+    }
+}
+
+/// Write a hook-dispatch inference policy whose response phase runs
+/// `instances` [`ParkingPlugin`]s of `kind` sharing `parking` in turn, each
+/// bounded by `plugin_timeout_secs`.
+///
+/// [`ParkingPlugin`]: ParkingPlugin
+fn write_parking_config(
+    kind: &'static str,
+    parking: Parking,
+    plugin_timeout_secs: u64,
+    instances: usize,
+) -> (TempDir, String, Parking) {
+    let shared = parking.clone();
+    register_policy_plugin_factory(kind, Arc::new(move || Box::new(ParkingFactory(shared.clone()))));
+    let (dir, path) = write_llm_post_config();
+    let yaml = std::fs::read_to_string(&path).expect("read inference policy");
+    let mut document: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("parse inference policy");
+    let root = document.as_mapping_mut().expect("policy document is a mapping");
+    root.remove("global");
+    root.remove("routes");
+    root.insert(
+        serde_yaml::Value::from("engine_settings"),
+        serde_yaml::from_str(&format!("{{dispatch: hooks, plugin_timeout: {plugin_timeout_secs}}}"))
+            .expect("parse engine settings"),
+    );
+    let plugins = root
+        .get_mut("plugins")
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .expect("plugins list");
+    for index in 0..instances {
+        plugins.push(
+            serde_yaml::from_str(&format!(
+                "{{name: park-{index}, kind: {kind}, hooks: [cmf.llm_output], mode: sequential}}"
+            ))
+            .expect("parse parking plugin"),
+        );
+    }
+    std::fs::write(&path, serde_yaml::to_string(&document).expect("render parking policy"))
+        .expect("write parking policy");
+    (dir, path, parking)
+}
+
+/// Wait up to `within` until exactly `count` parking hooks are waiting.
+async fn wait_for_parked_hooks(parking: &Parking, count: usize, within: std::time::Duration) {
+    let settled = tokio::time::timeout(within, async {
+        while parking.parked.load(Ordering::SeqCst) != count {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "expected {count} parked response hooks within {within:?}, found {}",
+        parking.parked.load(Ordering::SeqCst)
+    );
+}
+
+/// Admit `request_body` for alice, then run a JSON completion through both
+/// response phases and return the body phase's result.
+async fn respond_to_inference(
+    filter: &PolicyFilter,
+    request_body: &'static str,
+) -> Result<FilterAction, crate::FilterError> {
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    admit_inference_payload(filter, &mut ctx, request_body).await;
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    ctx.response_header = Some(&mut response);
+    let head = filter.on_response(&mut ctx).await?;
+    assert!(matches!(head, FilterAction::Continue), "response head action: {head:?}");
+    ctx.response_header = None;
+    let mut body = Some(bytes::Bytes::from_static(WITHIN_BUDGET_RESPONSE.as_bytes()));
+    filter.on_response_body(&mut ctx, &mut body, true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8171,11 +8423,11 @@ async fn assert_early_hints_json_case(filter: &PolicyFilter, with_host: bool, fo
     ctx.response_header = Some(&mut final_head);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     ctx.response_header = None;
-    assert_json_body_after_hints(filter, &mut ctx, forbidden, with_host);
+    assert_json_body_after_hints(filter, &mut ctx, forbidden, with_host).await;
 }
 
 /// Require a split JSON response to stay buffered and receive its final decision.
-fn assert_json_body_after_hints(
+async fn assert_json_body_after_hints(
     filter: &PolicyFilter,
     ctx: &mut crate::HttpFilterContext<'_>,
     forbidden: bool,
@@ -8184,13 +8436,19 @@ fn assert_json_body_after_hints(
     let answer = if forbidden { "SENTINEL" } else { "clean" };
     let upstream = json!({"choices":[{"message":{"content":answer}}]}).to_string();
     let mut first = Some(bytes::Bytes::copy_from_slice(&upstream.as_bytes()[..12]));
-    let first_action = filter.on_response_body(ctx, &mut first, false).expect("first chunk");
+    let first_action = filter
+        .on_response_body(ctx, &mut first, false)
+        .await
+        .expect("first chunk");
     assert!(
         matches!(first_action, FilterAction::Continue),
         "JSON first chunk stays buffered"
     );
     let mut complete = Some(bytes::Bytes::copy_from_slice(upstream.as_bytes()));
-    let eof_action = filter.on_response_body(ctx, &mut complete, true).expect("JSON EOF");
+    let eof_action = filter
+        .on_response_body(ctx, &mut complete, true)
+        .await
+        .expect("JSON EOF");
     assert!(matches!(eof_action, FilterAction::Continue));
     let served = complete.expect("served body");
     assert_json_after_hints_content(&served, &upstream, forbidden);
@@ -8248,20 +8506,23 @@ async fn assert_final_sse_after_hints(filter: &PolicyFilter) {
     ctx.response_header = Some(&mut final_head);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     ctx.response_header = None;
-    assert_sse_stream_body(filter, &mut ctx);
+    assert_sse_stream_body(filter, &mut ctx).await;
 }
 
 /// A genuine final SSE response releases chunks and publishes host output at EOF.
-fn assert_sse_stream_body(filter: &PolicyFilter, ctx: &mut crate::HttpFilterContext<'_>) {
+async fn assert_sse_stream_body(filter: &PolicyFilter, ctx: &mut crate::HttpFilterContext<'_>) {
     let mut first = Some(bytes::Bytes::from_static(b"data: hello\n\n"));
-    let first_action = filter.on_response_body(ctx, &mut first, false).expect("SSE chunk");
+    let first_action = filter
+        .on_response_body(ctx, &mut first, false)
+        .await
+        .expect("SSE chunk");
     assert!(
         matches!(first_action, FilterAction::Release),
         "final SSE must release its chunks"
     );
     assert!(ctx.extensions.get::<PolicyResponseOutput>().is_none());
     let mut eof = Some(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
-    let eof_action = filter.on_response_body(ctx, &mut eof, true).expect("SSE EOF");
+    let eof_action = filter.on_response_body(ctx, &mut eof, true).await.expect("SSE EOF");
     assert!(matches!(eof_action, FilterAction::Continue));
     assert!(
         ctx.extensions.get::<PolicyResponseOutput>().is_some(),
@@ -8349,6 +8610,7 @@ async fn a_streamed_response_releases_the_buffer_on_the_first_chunk() {
     let mut first = Some(bytes::Bytes::from_static(b"data: {\"delta\":\"hi\"}\n\n"));
     let action = filter
         .on_response_body(&mut ctx, &mut first, false)
+        .await
         .expect("response phase ran");
     assert!(
         matches!(action, FilterAction::Release),
@@ -8388,6 +8650,7 @@ async fn metadata_only_response_context_runs_through_ppe_without_buffering_sse()
     let mut body = Some(bytes::Bytes::from_static(b"data: {\"delta\":\"hi\"}\n\n"));
     let action = filter
         .on_response_body(&mut ctx, &mut body, false)
+        .await
         .expect("streaming response phase ran");
     assert!(matches!(action, FilterAction::Release));
     assert!(ctx.extensions.get::<PolicyResponseOutput>().is_none());
@@ -8395,6 +8658,7 @@ async fn metadata_only_response_context_runs_through_ppe_without_buffering_sse()
     let mut body = Some(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("metadata-only response policy ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8446,6 +8710,7 @@ async fn pingora_zero_length_response_dispatches_metadata_policy_on_headers_once
     let mut body = None;
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("defensive EOF callback ran");
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -8515,6 +8780,7 @@ async fn metadata_only_rules_read_response_status_and_headers() {
         let mut body = Some(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
         let body_action = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("metadata response rules ran");
         assert!(matches!(body_action, FilterAction::Continue));
 
@@ -8558,6 +8824,7 @@ async fn buffered_response_policy_reads_http_request_attributes() {
         let mut body = Some(original.clone());
         let action = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("buffered response policy ran");
         assert!(matches!(action, FilterAction::Continue));
 
@@ -8600,6 +8867,7 @@ async fn metadata_only_response_denial_is_published_without_rewriting_the_body()
     let mut body = Some(original.clone());
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("metadata-only denial ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8655,6 +8923,7 @@ async fn read_only_non_streamed_response_publishes_metadata_policy_output() {
     let mut body = Some(original.clone());
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("read-only metadata policy ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8690,6 +8959,7 @@ async fn content_only_response_policy_preserves_host_context_without_dispatch() 
     let mut body = Some(original.clone());
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("host context publication ran");
 
     assert!(matches!(action, FilterAction::Continue));
@@ -8823,6 +9093,7 @@ async fn the_inference_response_half_does_not_claim_mcp_responses() {
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
 
@@ -9371,6 +9642,7 @@ async fn scan_tool_response(filter: &PolicyFilter, upstream: &[u8]) -> bytes::By
     let mut body = Some(bytes::Bytes::copy_from_slice(upstream));
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
+        .await
         .expect("tool response policy");
     assert!(
         matches!(action, FilterAction::Continue),
@@ -9616,6 +9888,7 @@ async fn a_post_only_tool_route_dispatches_its_hook() {
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
 
@@ -9655,6 +9928,7 @@ async fn a_tools_call_error_response_skips_post_hook() {
     drop(
         filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect("response phase ran"),
     );
     assert_eq!(body.expect("response body"), original);
@@ -9751,7 +10025,7 @@ async fn post_only_exchange(
         "the request must be admitted before a response is simulated; got {action:?}",
     );
     let mut body = Some(bytes::Bytes::from_static(response.as_bytes()));
-    drop(filter.on_response_body(&mut ctx, &mut body, true)?);
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await?);
     Ok(body.expect("response body"))
 }
 
@@ -10152,11 +10426,8 @@ async fn a_result_pipeline_alone_redacts_the_response() {
     );
 
     let mut body = Some(bytes::Bytes::from_static(STRUCTURED_MCP_RESPONSE.as_bytes()));
-    drop(
-        filter
-            .on_response_body(&mut ctx, &mut body, true)
-            .expect("response phase ran"),
-    );
+    let response_phase = filter.on_response_body(&mut ctx, &mut body, true).await;
+    drop(response_phase.expect("response phase ran"));
 
     let served = String::from_utf8_lossy(&body.expect("response body")).into_owned();
     assert!(
@@ -10201,7 +10472,7 @@ async fn large_policy_mutations_preserve_unrelated_request_and_response_content(
     let original_response = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"padding":padding,"ssn":"123-45-6789"}}}).to_string();
     let original_len = original_response.len();
     let mut response = Some(bytes::Bytes::from(original_response));
-    let action = filter.on_response_body(&mut ctx, &mut response, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut response, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     let transformed = response.unwrap();
     assert_eq!(transformed.len(), original_len);
@@ -10252,7 +10523,7 @@ async fn large_policy_response_growth_fails_closed_with_fitted_error() {
     let original_len = original.len();
     let mut response = Some(bytes::Bytes::from(original));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut response, true).await.unwrap(),
         FilterAction::Continue
     ));
     let served = response.unwrap();
@@ -10282,7 +10553,7 @@ async fn large_policy_response_without_identity_emits_a_fitted_error() {
     let original_len = original.len();
     let mut response = Some(bytes::Bytes::from(original));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut response, true).await.unwrap(),
         FilterAction::Continue
     ));
     let served = response.unwrap();
@@ -10333,6 +10604,7 @@ async fn malformed_classified_tool_response_returns_filter_error_without_partial
         let mut body = Some(original.clone());
         let error = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect_err("invalid JSON must surface an inspection error");
         assert!(!error.to_string().contains("123-45-6789"));
         assert_eq!(body, Some(original), "error must not partially rewrite the response");
@@ -10341,7 +10613,7 @@ async fn malformed_classified_tool_response_returns_filter_error_without_partial
         bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"unavailable"}}"#);
     let mut body = Some(upstream_error.clone());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(body, Some(upstream_error));
@@ -10394,6 +10666,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
         let mut body = Some(original.clone());
         let error = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .expect_err("no result or genuine error cannot be inspected");
         assert!(!error.to_string().contains("confidential-marker"));
         assert_eq!(body, Some(original));
@@ -10417,7 +10690,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
             let original = bytes::Bytes::from(original);
             let mut body = Some(original.clone());
             assert!(matches!(
-                filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+                filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
                 FilterAction::Continue
             ));
             assert_eq!(body, Some(original));
@@ -10425,7 +10698,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
     }
     let mut empty = Some(bytes::Bytes::new());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut empty, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut empty, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(empty, Some(bytes::Bytes::new()));
@@ -10444,7 +10717,7 @@ async fn malformed_unclassified_and_request_only_policy_responses_are_not_newly_
     let original = bytes::Bytes::from_static(b"not a JSON-RPC response");
     let mut body = Some(original.clone());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(body, Some(original.clone()));
@@ -10466,7 +10739,7 @@ async fn malformed_unclassified_and_request_only_policy_responses_are_not_newly_
     ));
     let mut body = Some(original.clone());
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(body, Some(original));
@@ -10552,7 +10825,10 @@ async fn hold_tool_response_at_io_boundary(
         drops: Arc::clone(&drops.input),
     }));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, after_callback).unwrap(),
+        filter
+            .on_response_body(&mut ctx, &mut body, after_callback)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     if after_callback {
@@ -10634,7 +10910,7 @@ async fn cancelled_response_io_releases_policy_state_and_owned_body_on_both_side
     ));
     let mut response = Some(bytes::Bytes::from_static(STRUCTURED_MCP_RESPONSE.as_bytes()));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut response, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert!(!response.unwrap().windows(11).any(|part| part == b"123-45-6789"));
@@ -10926,9 +11202,9 @@ fn an_http_route_beside_entity_routes_is_refused_at_load() {
     let yaml = std::fs::read_to_string(&path).expect("read policy");
 
     let refusal = PolicyFilter::http_route_beside_entity_routes(&yaml, /* mcp_routes= */ true)
-        .expect("an authorizing `http:` route beside entity routes gates nothing");
+        .expect("an authorizing `http:` route beside entity routes never gates a tool call");
     assert!(
-        refusal.contains("`global` block"),
+        refusal.contains("`global` block") && refusal.contains("never gate one"),
         "the refusal has to name the remedy, or an operator has nowhere to go; got {refusal}",
     );
     assert_eq!(

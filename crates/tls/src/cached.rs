@@ -655,13 +655,28 @@ mod tests {
         );
     }
 
+    /// Corrupt only the root fixture's known validity date.
+    fn root_with_malformed_date() -> Vec<u8> {
+        let mut der = include_bytes!("../tests/fixtures/svid/root.der").to_vec();
+        let not_before = b"250101000000Z";
+        let offset = der
+            .windows(not_before.len())
+            .position(|window| window == not_before)
+            .expect("root fixture notBefore");
+        der[offset] = b'x';
+        der
+    }
+
     #[test]
     fn ca_bundle_rejects_malformed_validity_and_keeps_valid_member() {
-        let ca = gen_ca_file();
-        let valid = std::fs::read_to_string(&ca.ca_path).unwrap();
-        let mut der = parse_cert_pem(ca.ca_path.to_str().unwrap()).unwrap().remove(0);
-        let timestamp = der.windows(2).position(|bytes| bytes == [0x17, 13]).unwrap();
-        der[timestamp.saturating_add(2)] = b'x';
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let der = root_with_malformed_date();
+        let valid = certificate_pem(include_bytes!("../tests/fixtures/svid/root.der"));
+        assert!(
+            validate_x509_der(&der).is_err(),
+            "the malformed date must fail X.509 parsing"
+        );
         assert!(
             rustls::RootCertStore::empty()
                 .add(rustls::pki_types::CertificateDer::from(der.as_slice()))
@@ -669,14 +684,14 @@ mod tests {
             "trust-anchor extraction alone must miss this malformed X.509 date"
         );
         let malformed = certificate_pem(&der);
-        std::fs::write(&ca.ca_path, &malformed).unwrap();
+        std::fs::write(file.path(), &malformed).unwrap();
         assert!(
-            matches!(CachedCaCerts::from_pem_file(ca.ca_path.to_str().unwrap()),
-                Err(TlsError::FileLoadError { path, .. }) if path == ca.ca_path.to_str().unwrap()),
+            matches!(CachedCaCerts::from_pem_file(path),
+                Err(TlsError::FileLoadError { path: error_path, .. }) if error_path == path),
             "an all-unusable Pingora bundle must fail at file loading with its path"
         );
-        std::fs::write(&ca.ca_path, format!("{malformed}{valid}")).unwrap();
-        let cached = CachedCaCerts::from_pem_file(ca.ca_path.to_str().unwrap()).unwrap();
+        std::fs::write(file.path(), format!("{malformed}{valid}")).unwrap();
+        let cached = CachedCaCerts::from_pem_file(path).unwrap();
         assert_eq!(
             cached.der_certs().len(),
             1,

@@ -8,6 +8,7 @@ readme.workspace = true
 publish = false
 
 [features]
+udp-proxy = ["praxis-test-utils/udp-proxy"]
 # The network backend of the proxy under test; see tests/integration/Cargo.toml.
 default = ["pingora", "policy-builtins"]
 pingora = ["praxis-test-utils/pingora"]
@@ -19,10 +20,12 @@ policy-builtins = ["praxis-test-utils/policy-builtins"]
 workspace = true
 
 [dev-dependencies]
+bytes = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 praxis-core = { workspace = true }
 praxis-test-utils = { workspace = true }
+praxis-tls = { workspace = true }
 rustls = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros"] }

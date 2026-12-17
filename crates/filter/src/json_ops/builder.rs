@@ -137,6 +137,14 @@ impl JsonOps {
             .any(|op| matches!(op.kind, OpKind::Add | OpKind::Replace))
     }
 
+    /// Whether an extract promotes into the request header `name`, any case.
+    pub(crate) fn promotes_header(&self, name: &str) -> bool {
+        self.inner
+            .ops
+            .iter()
+            .any(|op| matches!(&op.dest, Some(ExtractDest::Header(header)) if header.eq_ignore_ascii_case(name)))
+    }
+
     /// Walk `input` once, capturing extracts and optionally rewriting.
     ///
     /// # Errors

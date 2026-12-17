@@ -39,9 +39,9 @@ pub use traffic_management::IterativeRequestRouterFilter;
 #[cfg(feature = "bandwidth")]
 pub use traffic_management::{BandwidthLimitFilter, BandwidthMode};
 pub use traffic_management::{
-    CircuitBreakerFilter, EndpointReselector, EndpointSelectorFilter, GrpcDetectionFilter, GrpcTimeoutFilter,
-    HeadClassifierFilter, LoadBalancerFilter, RateLimitFilter, RateLimitMode, RateLimitScope, RedirectFilter,
-    RedirectStatus, RouterFilter, StaticResponseFilter, StickySessionsFilter, TimeoutFilter,
+    CircuitBreakerFilter, EndpointLease, EndpointReselector, EndpointSelectorFilter, GrpcDetectionFilter,
+    GrpcTimeoutFilter, HeadClassifierFilter, LoadBalancerFilter, RateLimitFilter, RateLimitMode, RateLimitScope,
+    RedirectFilter, RedirectStatus, RouterFilter, StaticResponseFilter, StickySessionsFilter, TimeoutFilter,
     sticky_sessions::{SessionStore, SessionStoreRegistry},
 };
 #[cfg(feature = "chain-binding")]

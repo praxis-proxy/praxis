@@ -32,6 +32,233 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Existing connections keep their negotiated TLS, matching listener reload
   semantics. See `docs/operating/tls.md`.
 
+- Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
+  and required credential) through a `RouteDecisionPublisher`, and later
+  filters read it with `HttpFilterContext::route_decision`. One publication
+  also sets the logical upstream binding in pipelines that read it. Pipelines
+  with a filter that binds a routed credential are checked at load: they need
+  exactly one publisher ahead of it, and nothing after it may change the
+  cluster or write a header the binder sets or removes, such as a `headers`
+  filter setting `authorization`, a `json_body`, `json_body_field` or
+  `json_rpc` filter promoting into it, an `endpoint_selector` stripping it as
+  its source header, or a second `policy` asserting it.
+  `HttpFilter` adds `route_decision_publisher`, `binds_route_credential`,
+  `injects_upstream_credential`, `route_credential_headers` and
+  `may_write_request_header`. A callout staged at a URL fails when its
+  outbound chain binds the credential a decision requires, since the URL is
+  not the decided cluster. No built-in router publishes a decision yet.
+
+- The `policy` filter binds routed provider credentials. After a router
+  publishes its decision, the filter removes the caller's credentials and sets
+  the chosen provider's key, or refuses the request with a `credential.*` code.
+  A policy with a `request.credential` block needs a filter ahead of it that
+  publishes a route decision, and cannot share a pipeline with
+  `credential_injection`. MCP messages that name no tool, prompt or resource,
+  such as `initialize`, `tools/list`, the server's `GET` stream, a session
+  `DELETE` and a client's response, use the policy's `http:` routes, so an
+  `http:` route on the MCP path opts them in. See
+  `policy-routed-credential.yaml` and `policy-mcp-routed-credential.yaml`.
+
+- The `policy` filter can run in an `iterative_request_router` step. Steps
+  after the first carry no caller headers, so authenticate the caller ahead of
+  the router. A fallback step may route to a cluster other than the one the
+  request is bound to, and `policy` binds that cluster's credential.
+
+- Embedded servers can validate and dump effective configuration through
+  `ServerComposition`. The opt-in `composition-config` feature lets a
+  distribution bundle fallback YAML. An explicit config file or local
+  `praxis.yaml` takes precedence. A broken local symlink now reports a
+  configuration error instead of loading the fallback (#1086).
+- Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
+  `cmf.llm_input` allows an inference request and before the upstream call,
+  keyed on the resolved model and identity. Denial is HTTP 429 with
+  `Retry-After`; a request the content policy denies is not counted by this
+  stage (`ratelimit.post_identity` may still count it earlier).
+- Background job runtime: filters can submit fire-and-forget async work
+  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
+  bounded channel and fixed worker pool with per-job timeouts, runs on a
+  dedicated thread, and discards queued jobs at shutdown. Running async jobs
+  get until the cleanup deadline. Submission is opt-in per listener via
+  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
+  and job outcome reporting are tracked in #1816 and #1815 (#807).
+- A `policy` filter rate-limit 429 forwards the engine's draft-03
+  `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
+  headers, with Reset in seconds and only when the engine supplies it
+  (#1758). Header names outside these three and invalid values are dropped.
+  The headers appear once Praxis uses a `praxis-policy` release with
+  praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
+
+- Experimental `udp-proxy` builds support unicast UDP listeners, bounded
+  per-session or per-packet load balancing, and UDP access logs. Existing Rust
+  `Listener` literals still compile when core UDP is off. If any dependency
+  enables `praxis-core/udp-proxy`, Cargo includes the `Listener.udp` field
+  throughout that dependency graph. Migrate exhaustive literals to
+  `Listener::new(name, address)` with struct update syntax for overrides, such
+  as `Listener { protocol, ..Listener::new(name, address) }`. Enabling UDP on
+  the protocol crate also adds UDP fields to `StatsMetricsSnapshot`. Use
+  `..Default::default()` in snapshot literals shared across feature sets.
+
+### Changed
+
+- The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
+- The `policy` filter awaits its response-body hooks on the worker instead
+  of blocking the worker thread on a separate `praxis-policy-dispatch`
+  runtime. Other connections and HTTP/2 streams on that worker, including
+  with `runtime.work_stealing: false`, no longer wait while a hook awaits
+  I/O. The bound is unchanged (twice `engine_settings.plugin_timeout`, at
+  least 1 s). A policy evaluator that computes synchronously past it on the
+  waiting worker's thread holds the check until it returns, and its verdict
+  applies. On another thread the bound still fires, and the response fails
+  under the filter's `failure_mode` (#1781).
+
+- A response body hook that is waiting (`on_response_body`, including the
+  end-of-stream call before trailers or for a response that ended at its
+  head, and the body filters of a terminal response) is cancelled as soon
+  as the client resets the HTTP/2 stream or closes the connection. Before,
+  it ran until it returned. Its pending download allowance is refunded and
+  the request is recorded as ended by the client, and the upstream is not
+  retried. On HTTP/1.x, Pingora notices a close only once the request body
+  has been read in full, and the hyper backend only when a write fails. A
+  client that only closes its write side still gets a terminal response.
+  (#1780)
+
+- On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
+  TLS handshake) is bounded by the connect budget:
+  `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer, scaled down under overload. Before, an upstream with
+  neither timeout set waited for the operating system's TCP connect timeout
+  (often over a minute), and one with only `connection_timeout_ms` set had
+  no limit on the TLS handshake. The hyper backend already applied this
+  budget. (#1599)
+
+### Fixed
+
+- A `policy` with MCP routes no longer refuses the MCP messages that carry no
+  method: the bodyless `GET` that opens a server's stream, the bodyless
+  `DELETE` that ends a session, and a client's response to a server request.
+  They pass identity and the policy's HTTP rules. A message with a body and no
+  method is still refused, so a tool call cannot skip its route.
+
+- Filtered sub-requests now discard late hook results when a buffered step
+  or recovery from an early transport failure exceeds its deadline (#1807).
+
+- A `policy` with entity routes (tool, prompt, resource) and no inference
+  routes no longer rejects a request with a zero-byte body, of any method, as
+  `config.missing_protocol_metadata` (#1752). Such a request skips entity
+  routing and runs HTTP admission: identity, then the `global` HTTP rules,
+  delegation and request assertions when the policy declares any. A request
+  with a body and no classification is still rejected, so a `GET` or
+  `DELETE` to the same endpoint no longer needs
+  `require_protocol_metadata: false`.
+
+- Staged cluster callouts reject cloud metadata addresses in configured endpoints
+  and DNS results, even when private upstreams are allowed.
+
+- HTTP upstreams fall back across the addresses their name resolves to. When
+  a TCP connect is refused, has no route, or times out, the next checked
+  address is dialed within the attempt's connect budget
+  (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer), for up to four addresses, without resolving the name
+  again. Before, only the first IPv4 address was dialed, so a name whose
+  IPv4 address refused (a backend listening on `::1` only, say) failed even
+  when another address answered, and retries dialed the same address. This
+  applies to configured endpoints and to forward-proxy destinations. A
+  fallback is not a retry: it works with `max_retries: 0`, takes no retry
+  budget, and is allowed for non-idempotent methods, since nothing reached
+  the upstream. No fallback starts after the retry policy's
+  `request_timeout_ms` or the gRPC deadline, and a fallback dial ends by
+  them. A fallback never dials an answer the private-address check
+  would refuse. A TLS handshake that fails or stalls does not fall back. Host
+  and SNI are unchanged. Not yet on the hyper backend. (#1599)
+
+- Response-body hooks in streaming filtered sub-requests now stop at the step
+  deadline, for mid-stream chunks and the end-of-stream pass. A hook that
+  blocks its thread past the deadline and then returns counts as timed out
+  too. A mid-stream timeout ends the step like an upstream read deadline, so
+  the recovery pass still runs, and the upstream stream is recorded as
+  `deadline_exceeded` rather than `cancel`. An end-of-stream timeout ends the
+  stream with `DeadlineExceeded`. Completion after an earlier upstream or
+  filter failure, or for a suppressed body, keeps the step's remaining budget
+  even once it is spent; only recovery from the deadline itself is unbounded,
+  and a recovery that runs out of budget also ends the stream with
+  `DeadlineExceeded`. Output and download charges held by a timed-out pass are
+  discarded, and so are those of a pass whose pull is dropped mid-hook; the
+  next pull then cancels the body instead of resuming.
+
+## [0.9.0-beta] - 2026-12-14
+
+This beta is for testing ahead of 0.9.0. In a same-host benchmark, a request
+pipeline that routes and adds one header took about 360 ns, up from about
+260 ns in 0.8.0. The cause is still under investigation.
+
+### Added
+
+- The `policy` filter accepts trusted metadata-only inference response context
+  from host filters and dispatches it through `cmf.llm_output` at end of stream.
+  With `body_access: read_only`, or for SSE responses, response content is not
+  buffered. Non-SSE responses under `body_access: read_write` stay buffered and
+  are evaluated as content. Plugin-written custom values reach downstream
+  response filters. Host filters can merge their `custom.*` values with
+  `PolicyResponseContext::extend`; a repeated key takes the new value.
+- `praxis_cluster_overload_rejects_total{cluster}` counts requests shed by a
+  cluster's `max_connections` ceiling. Kept separate from
+  `praxis_overload_rejects_total`, which covers only the pre-filter
+  protections and carries no cluster label.
+- `praxis_core::retry::ClusterRetryState` gains `try_enter`,
+  `with_max_concurrent` and a `max_concurrent` field, exposing the per-cluster
+  admission counter the ceiling is built on.
+- `praxis_core::retry::AdmissionLease` owns one request's claim on that
+  counter: `claim` takes a slot or reports the cluster full, `release` returns
+  it idempotently, and dropping the lease returns it too. It replaces the
+  `cluster_retry_state` and `cluster_retry_state_released` fields on
+  `HttpFilterContext` and `PingoraRequestCtx` with a single
+  `cluster_admission` field holding the lease. Rust consumers that read or
+  wrote either field must move to the lease.
+- `tcp_load_balancer` rejects a cluster that sets `max_connections` at startup
+  rather than ignoring it: a TCP connection has no status code to shed with.
+  Cap TCP concurrency on the listener instead.
+
+- `ClusterRef::resolve` is public, so code outside a pipeline build, such as a
+  background task, can stage a callout at a top-level cluster. Each call returns
+  an independent handle; chain-binding factories keep using
+  `ChainBindingContext::cluster`.
+
+- Chain-binding filters can read a resolved cluster's fixed HTTP authority,
+  normalized base path, and TLS status from `ClusterRef` during pipeline builds.
+
+- Callers can bind a deferred header credential to the resolved cluster
+  staged for a filtered subrequest. The executor delivers it after outbound
+  filters finish, including on retries within that cluster.
+
+- Filtered callouts expose dial accounting through
+  `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
+  (`outcome`, optional `transport_failure`, `dial_attempts`) and the same
+  fields on `OutboundHttpOutcome`. `dial_attempts` increments when
+  `RequestProgress` marks dial start (after circuit/admission), so open-circuit
+  and admission timeouts stay at zero and cancellation after dial start still
+  keeps the count. Upload pacing timeouts surface `DeadlineExceeded`; a genuine
+  upstream 504 leaves `transport_failure` unset (#1753).
+
+- Experimental managed WebSocket applications can stream filtered HTTP
+  callouts through the claiming filter's configured outbound chain.
+
+- `HttpFilterContext::request_header_change` reports what earlier filters
+  did to a request header (`Value`, `Removed`, or `Absent` for unchanged),
+  including changes made on earlier body pre-read passes, which
+  `pending_header_value` does not see. A filter that copies request headers
+  onto its own outbound calls reads it to forward what the upstream will
+  receive (praxis-proxy/ai#2385).
+
+- Buffered sub-responses expose terminal HTTP/2 trailers as
+  `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
+  trailer block (or an adapter that cannot surface one); `Some` is the
+  received block, kept separate from initial headers. Building `SubResponse`
+  by hand needs the new field.
+- Experimental Pingora managed WebSocket filters can reserve GET on an exact
+  path. A missing handshake or unclaimed reservation receives a local error.
+  Ordinary POST requests on that path continue through the HTTP pipeline.
+
 - The `policy` filter registers Policy's Vault secret provider, so a
   `secrets:` block can use `kind: vault` in builds with `policy-builtins` or
   `policy-secrets-vault` (#1409). Vault calls use the engine's HTTP client
@@ -98,7 +325,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   runs once per callout, including when the caller drops a streaming response.
 
 - Experimental Pingora builds with `managed-websocket` can dispatch a local
-  WebSocket upgrade to a filter-provided application.
+  WebSocket upgrade to a filter-provided application. Applications exchange
+  text and binary messages through `ManagedWebSocketIo`.
+
+- Library callers can reuse the proxy's retry rules through
+  `praxis_core::retry::should_retry` and record a passive health observation
+  with `ClusterHealthEntry::observe_passive`.
 
 - An opt-in `status_code` label on `praxis_http_requests_total`, enabled
   with `metrics.labels.status_code: true`. It separates an auth
@@ -119,6 +351,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   configuration dump share the same pipeline candidate builder. Validation and
   dump compile built-in policy configuration without initializing plugins and
   check access-log configuration without opening sinks.
+- Embedders can register required process-lifetime services with
+  `ServerComposition::add_runtime_service` behind the experimental
+  `runtime-services` Cargo feature. HTTP and TCP listeners wait for these services
+  on Pingora and Hyper. The metrics listener reports initialization and returns
+  `503` if a required service later exits.
 
 - Config loading warns when a deprecated filter or field is configured, naming
   its location, affected listener, and replacement when one is available.
@@ -144,6 +381,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Core policy-enforcement guide with PPE use cases, integration conditions,
   and links from onboarding, architecture, and security documentation.
+- Experimental `bandwidth` support paces HTTP/1 downloads on Pingora with `http1_only: true`,
+  HTTP uploads and downloads on Hyper, and both TCP payload directions. It also covers
+  local responses and the prefix inspected for SNI routing. Proxied downloads
+  spend allowance only when the response matches the filter. Requests answered
+  locally preserve the upload burst for the next upstream request. Pingora rejects
+  HTTP upload limits (#1598) and downloads on HTTP/2-capable listeners (#1764)
+  at configuration time.
+  Hyper and TCP keep the opposite direction moving during bandwidth admission.
+
 - Experimental `bandwidth` filter-library support for independent upload
   and download budgets, per downstream connection or source IP, with burst
   allowances, bounded tracking, and cancellable prefix reservations. Optional
@@ -155,9 +401,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (#1557). A chain-binding filter resolves a top-level cluster at config load
   with `ChainBindingContext::cluster` and stages it per call with
   `StagedCluster`; the executor picks the endpoint with the cluster's
-  strategy, health, and slow start, and pins `ctx.cluster` and
-  `ctx.upstream`. `credential_injection` now applies inside such callouts'
-  outbound chains.
+  strategy, health, and slow start, pins `ctx.cluster` and `ctx.upstream`,
+  honours the cluster's `retry_policy`, and reports each attempt to passive
+  health. `credential_injection` now applies inside such callouts' outbound
+  chains.
+- Pin a cluster-staged callout to one endpoint behind the experimental
+  `chain-binding` feature (#1645). `StagedCluster::with_endpoint` dials the
+  named endpoint instead of the cluster's strategy, even when unhealthy, and
+  retries on it; the callout fails when the endpoint left the cluster.
+  `DialedEndpoint` reports which endpoint a callout dialed.
 
 - Policy request metadata now carries the exported root HTTP request span's
   trace ID when the `otel` feature is compiled in and an exporter is
@@ -203,6 +455,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   when a `result.content` rule needs or produces text for it, because binary
   data cannot be inspected.
 
+- Fuzz testing (`tests/fuzz`, `make fuzz`/`fuzz-build`): a differential
+  fuzz target checks the SIMD-accelerated JSON string-delimiter scanner
+  (`json_ops::simd_scan`, the workspace's only `unsafe` code) against its
+  scalar fallback on arbitrary input. Runs nightly on a bounded schedule
+  (`.github/workflows/fuzz.yaml`).
+
 - Experimental `runtime.overload_actions` (requires
   `runtime.overload_gauges` and the `overload-actions` Cargo feature)
   requests allocator purging under memory pressure when a callback is registered,
@@ -217,326 +475,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `runtime.overload_purge: false` disables explicit allocator purging while
   retaining the other overload actions; changing it requires a restart.
 
+- Add a [production-readiness checklist](docs/operating/production-readiness.md)
+  linked from the documentation index, covering build and version,
+  configuration, network exposure, TLS, access control, traffic lifecycle,
+  observability, and capacity.
+
 - `praxis_filter_active{filter}` reports running or awaiting HTTP and TCP filter
   hooks, including branch request hooks. `praxis_body_buffer_bytes` reports
   retained body payload through buffer freezing and shared body ownership.
   Both metrics are independent of overload protection.
-
-### Changed
-
-- **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
-  `local_socket_addr`; custom constructors must initialize them, to `None`
-  when the connection's addresses are unknown.
-
-- **Breaking:** with PPE 0.8.0, a `policy` filter config fails to load
-  when an assertion targets `Authorization`, `Proxy-Authorization`, `Cookie`
-  or `Set-Cookie` without `allow_credential_target: true` on that assertion,
-  or when a JWT issuer has an empty HMAC secret (#1409). Add the field to
-  assertions that set credentials on purpose, and give each HMAC issuer a
-  non-empty secret.
-
-- Existing configurations with method/path conditions on request-body filters
-  now stream nonmatching requests when no other filter requires buffering.
-  Matching requests keep complete-body inspection. Custom adapters must use
-  `FilterPipeline::request_body_mode_for`; static capabilities retain legacy
-  behavior. Configured body limits and deferred conditions remain authoritative.
-
-- **Breaking:** `metrics.labels` takes one `true`/`false` setting per
-  dimension instead of the `disabled` list. The list could only remove a
-  dimension, so the new off-by-default `status_code` would have needed a
-  second, opposite list; one setting per dimension adds it without adding
-  a config surface. Omitted dimensions keep their defaults. A config using
-  `disabled` is rejected at startup with a message naming its replacement;
-  configs that never set `metrics.labels` are unaffected. Migrate
-  `disabled: [route, endpoint]` to `route: false` and `endpoint: false`.
-  A dimension set more than once is rejected rather than resolved to the
-  last value, matching how every other config struct treats a repeated
-  field.
-
-- Update the policy engine from PPE 0.6.0 to 0.7.0, including Limitador
-  0.14.1. This removes `heapless` and its nine temporary RustSec advisory
-  exceptions from the audit and deny configurations.
-
-- Update the policy engine from PPE 0.7.0 to 0.8.0 (#1409). With
-  `policy-builtins`, a policy can authenticate opaque tokens through OAuth
-  introspection or a Kubernetes TokenReview, discover JWT keys through OIDC
-  Discovery, check token revocation under `revocation:`, authorize through a
-  Kubernetes SubjectAccessReview, fetch facts with `metadata/http`, and
-  verify usernames and passwords with `identity/basic`. Its failure limit
-  counts per user and `http.client_address`, and its denial carries a Basic
-  challenge. A plugin declaring `ratelimit.llm_input`, which the filter does
-  not dispatch, is refused at load; see
-  `docs/filters/http/security/policy.md`.
-
-- The `policy` filter admits at the request head: it runs
-  `ratelimit.pre_identity` and the baseline identity check before any filter
-  reads the body, even one listed before it, so over-limit and
-  unauthenticated requests are rejected without a body read. Entity routes
-  still authorize once the request is classified; `http.request` rules still
-  run in the request phase, on the head identity. Head denials now come
-  before the declared-body-size 413 and inference model and body denials,
-  and inference and pre-read MCP requests resolve the global identity once
-  more. Behind an earlier filter that can answer or reject the request
-  (`cors`, `ip_acl`, `static_response`, `redirect`, ...), the policy admits
-  in the request phase as before, so that filter still runs first. With a
-  pre-read, the pipeline holds the policy's body-phase denial until the
-  request phase reaches it, so the earlier filter answers or rejects first
-  here too, where it used to lose to the policy.
-  `HttpFilter::admits_at_request_head` declares a head hook that may reject,
-  and `HttpFilter::may_end_request` (default true) whether a filter's request
-  phase can reject or answer; built-ins that only continue, such as
-  `forwarded_headers`, `credential_injection` and `headers`, declare false;
-  `cloud_events` with `on: request` keeps true, so its event is still
-  published when the policy would deny the request.
-  When an entity default, group or route sets `replace_inherited`, or
-  `global.defaults.http`, an `http:` route or a group one joins adds
-  authentication, the policy
-  never runs the global gate: the route judges the credential, the head runs
-  the limiter only, the body is buffered until the route decides, and a
-  startup warning names the section. The buffer holds at least
-  `max_buffer_bytes` (inference policies keep `llm.max_request_bytes`),
-  more if another filter asks for more, within the global
-  `body_limits.max_buffer_bytes` and `body_limits.max_request_bytes`; a
-  larger body now gets 413, where a
-  `read_only` policy used to stream it. If the route never judges such a
-  request because the policy's body hook was skipped (a request condition
-  that changes after the body is read, or `failure_mode: open`), the request
-  phase rejects it with 500 instead of forwarding it. Policies with
-  `context_headers` or request conditions keep the previous timing, but in
-  the cases above the route still judges identity alone.
-  Pipeline construction warns when an earlier filter or request conditions
-  move admission out of the head.
-- Routes with `replace_inherited` are now judged by their own
-  authentication steps only, in every pipeline. Pipelines that streamed the
-  body used to also require the global credential, so such a route (or one
-  with `steps: []`) now accepts requests the global steps would have
-  rejected.
-- `grpc_status` arms gRPC error responses at the request head, so a later
-  head denial such as `policy` admission reaches gRPC clients as a
-  `grpc-status`. `HttpFilter::repeats_request_head` declares a head hook whose
-  work `on_request` repeats; such a filter may sit in an
-  `iterative_request_router` step.
-- The FIPS compliance checks (`report`, `verify-image`, `signature-store`,
-  `host-check`) moved out of `cargo xtask fips` into the shared
-  [`cargo fips-check`](https://github.com/praxis-proxy/cargo-fips-check) tool,
-  configured by `fips-check.toml`. The Makefile's FIPS targets install it at a
-  pinned commit and are otherwise unchanged; `cargo xtask fips` keeps only
-  `runtime-probe`. A full report now fails, instead of warning, when the
-  binary is missing, unreadable, not ELF, or cannot be inspected with `ldd`.
-- Temporarily disable KIND rollout acceptance in CI and local commands
-  because the cluster exhausts the shared inotify instance budget, pending
-  migration to [gateway-controller](https://github.com/praxis-proxy/gateway-controller).
-- CloudEvents `on: response_complete` publishes only after a final bodyless
-  response or response-body end-of-stream; use `request_complete` to observe
-  terminal failures and aborted streams.
-- **Breaking:** FilterPipeline::emit_deferred_records is replaced by emit_deferred_access_record, which dispatches only eligible access_log instances.
-- **Breaking:** HttpFilterContext now carries request_header_mutations for ordered header operations; custom constructors must initialize the field.
-- **Breaking:** BodyReadError includes TimedOut; exhaustive matches in custom management request implementations must handle it.
-- **Breaking:** SessionStoreRegistry replaces cluster-only get/insert access with explicit candidate generation binding and publication.
-- Reuse owned bytes for nonfinal gRPC-Web response chunks.
-- **Breaking:** Pingora helpers `apply_cached_tls`, `ca_from_cached`,
-  `client_cert_from_cached`, and `http_peer` now return `Result`; embedding
-  callers must handle invalid material.
-- **Breaking:** `TcpFilterContext` now carries `lb_selection`; custom
-  constructors must initialize it to `None`. Built-in TCP load balancing
-  retains each acquired endpoint claim through timeout and cancellation
-  cleanup.
-- Update the Pingora fork dependencies to v0.11.4.
-- **Breaking:** `HttpFilterContext::filter_metadata` is now a
-  `FilterMetadata` instead of a `HashMap<String, String>`. Its `insert`
-  enforces the key, value and entry limits and returns
-  `Result<Option<String>, MetadataRejected>`, so writes through the field can
-  no longer bypass them. A rejection names the `MetadataLimit` it exceeded
-  and hands back the key and value (`MetadataRejected::into_entry`).
-  `get` returns `Option<&str>`, and there is no `entry`, `get_mut` or
-  `iter_mut`. Custom Rust filters that hold large or growing state in
-  `filter_metadata` should move it to `insert_filter_state`.
-- **Breaking:** `HttpFilterContext::get_metadata` and `set_metadata` are
-  removed. Read with `ctx.filter_metadata.get(key)`. Write with
-  `ctx.filter_metadata.insert(key, value)`, adding
-  `.unwrap_or_else(FilterMetadata::log_loss)` to keep `set_metadata`'s
-  behavior of dropping a rejected write with a warning.
-- **Breaking:** `BodyAccess::ReadOnly` and `BodyAccess::ReadWrite` now require
-  an explicit `BodyRequirement::Optional` or `BodyRequirement::Required`.
-  Custom Rust filters must choose whether their body processing may be skipped
-  when admitting a transport that bypasses HTTP body hooks. `BodyAccess::None`
-  remains the default. Pipeline introspection exposes this declaration as
-  `requirement: "optional"` or `"required"`, omitted when there is no body access.
-- **Breaking:** Rust API: `ServerRuntime` implementations must implement
-  `lifecycle()`, explicit `Config` struct literals must set
-  `shutdown_drain_delay_secs`, and `UnavailableRuntime` is no longer a unit
-  value or `Copy`; use `UnavailableRuntime::default()` or `from_config`, and
-  `clone()` where a copy was relied on.
-- **Behavior change:** `/ready` defaults to `admin.readiness: serving`, so a
-  serving replica stays ready when a checked cluster has no healthy endpoints.
-  Set `admin.readiness: upstreams` to preserve upstream-dependent readiness.
-
-- Treat HTTP QUERY as eligible for automatic retries on both network backends
-  and for configured hedged requests. Existing attempt, body replay, and
-  transport safety limits still apply. Existing retry configurations now apply
-  to QUERY automatically, as do existing Pingora hedge configurations. Origins
-  must honor QUERY's safe, idempotent semantics. Add forwarding, replay, and
-  resource discovery coverage and an HTTP QUERY example with explicit
-  CORS/CSRF settings.
-
-### Fixed
-
-- Managed WebSocket upgrades strip response hop-by-hop fields. Managed
-  applications observe peer closure, and server-initiated closure waits
-  for the peer within a bounded deadline.
-
-- Replies staged with `DialedEndpoint::follow_up()` can complete when an
-  open cluster stream holds the last `max_connections` slot (#1747).
-
-- Streaming callouts release their admission slot within the stream deadline
-  even when returning the connection to the pool stalls after EOF.
-
-- Deprecation warnings describe settings in the candidate configuration without
-  implying that the configuration is already active.
-- Validate the final WebSocket handshake after response filters and reject
-  invalid or synthesized HTTP 101 responses before opening a tunnel.
-- Correct PPE documentation links in the security guides, policy filter
-  reference, and rustdoc to follow the reorganized pages. Preserve the
-  claim-mapping, use-case, and Vault recipe anchors.
-
-- Apply explicit listener `upgrade_policy` settings at startup and reload.
-
-- Send a server-wide `OPTIONS *` unchanged on a hedged route whose cluster
-  sets `http.base_path`, as a single attempt does, instead of prefixing it
-  into a resource request (`OPTIONS /api*`).
-- Return gRPC `DEADLINE_EXCEEDED` when Pingora's rounded upstream timeout fires just before the call's exact deadline, while preserving earlier transport timeouts.
-- Strip reserved and hop-by-hop headers from preformatted gRPC rejections while retaining safe gRPC fields, and frame empty HTTP/1 responses with one correct zero length even when filters supply stale or conflicting lengths.
-- Preserve final body-filter bytes with forwarded trailers on Hyper; abort Pingora delivery when both outputs cannot be represented or EOF filtering fails, while retaining ordinary trailers and deliberate conversion.
-- Keep requests streaming when any repeated Accept field contains text/event-stream.
-- Correct the multi-listener body example description to match its field extraction and routing behavior.
-- Clarify request ID handling, rewrite scope, and routing order in the logging and transformation examples.
-- Record the final response after informational headers, including a fallback access record when a later stream aborts.
-- Preserve every headers.request_add field value in upstream requests, including duplicates and opaque existing values.
-- Clarify that the MaxBodyGuard extension example checks declared Content-Length and point to cumulative request body limits.
-- Describe the retry-policy example as capped connection/reset retries with backoff, without an unconfigured token-bucket budget.
-- Keep Hyper upstream response read deadlines active while a streaming request upload makes progress.
-- Honor final filtered response status in Hyper body delivery and framing, including safe conversion of bodyless 304 responses to 200.
-- Classify failed Hyper terminal EOF sends as downstream disconnects while preserving request state through cancellation and completion.
-- Preserve sticky-session bindings across reloads and conflicting listener bounds while retiring stores no longer used by serving pipelines.
-- Create header affinity only for the selected endpoint with forwarding evidence, including nested and hedged requests; failed dials and local responses cannot establish a binding.
-- Settle nested circuit-breaker tokens on filtered subrequest timeout or cancellation without changing neutral half-open recovery policy.
-- Correct guardrails example commands and documentation to describe request
-  inspection and 403 responses.
-- Configure required client-certificate TLS in the peer identity trust example
-  and verify certificate digest and organization matching end to end.
-- Propagate verified mTLS client identity through Hyper, enabling certificate
-  digest, organization, and serial matching on HTTP/1.1 and HTTP/2.
-- Reject inline Basic Auth usernames containing a colon during configuration
-  loading.
-- Apply CORS requested-header policy to every preflight field line, including
-  undecodable values.
-- Configure active health checks in zone-aware and priority load-balancing
-  examples and verify fallback and recovery.
-- Describe unmatched SNI routing as connection closure without promising a
-  TLS alert.
-- Document session-affinity remapping when endpoint membership changes.
-- Clarify endpoint weight behavior and P2C selection costs in load-balancing
-  guidance.
-- Use reserved metadata in the body-based tenant routing example so client
-  tenant headers cannot override missing or extracted body fields.
-- Correct payload documentation for transfer limits, buffering limits, and
-  reserved metadata headers.
-- Pass through non-native gRPC response media types in the gRPC-Web filter.
-- Prevent JSON body add operations from duplicating an existing member when
-  source metadata is extracted later in the same object.
-- `/api/pipelines` keeps still-bound HTTP listeners visible after their removal
-  from a reloaded config and reports bound transport settings with the applied
-  chains.
-- Reloaded hedged HTTPS requests retain the global upstream CA loaded at
-  startup while applying new response body limits.
-- Returning server calls stop their config watcher, health checks, and
-  housekeeping after shutdown or startup failure.
-- Failed cross-protocol listener registration stops certificate watchers
-  started by earlier successful registrations; returning servers explicitly
-  stop certificate watchers.
-- Reject configured upstream CA bundles with no usable trust anchor during
-  configuration, while retaining valid roots in mixed bundles.
-- Reject malformed upstream mTLS client certificate chains and invalid raw
-  keys before Pingora peer construction can abort the proxy.
-- Expose divergent routed endpoint declarations alongside the endpoint-health
-  view in `/api/stats`.
-- Validate complete initial HTTP/2 SETTINGS frames before reporting a healthy
-  upstream.
-- Apply TCP maximum durations across setup and forwarding, including Hyper
-  TLS setup. Pingora's initial TLS handshake retains its separate timeout.
-- Stop certificate watchers started by earlier listeners when HTTP or TCP
-  listener registration fails.
-- Preserve unmodified MCP request and response bodies, and emit inference
-  mutation warnings only when policy reports a payload change.
-- `cargo xtask fips verify-image --pinned-in` binds the verified image reference
-  to the Containerfile's supported base stage and named digest argument.
-- `cargo xtask sync-example-readme --fix` rejects an unreadable README or
-  missing `## Configs` marker before writing.
-- `cargo xtask benchmark flamegraph` stops and reaps owned child processes on
-  profiling failure or cancellation.
-- Show possible request-head and response hooks in pipeline introspection.
-- Nightly images now require lint and functional-test success before publication.
-- Concurrent new-key KV writes and compiled-regex cache admissions now stay
-  within their capacity limits.
-- Unreadable `grpc-timeout` headers now follow the malformed-header policy;
-  `on_invalid: ignore` still uses the configured fallback.
-- **Breaking:** Reject branch `on_result.key` values over 64 bytes, matching
-  the limit enforced when filters insert results.
-- The `policy` filter's entity-less response fallback now stamps configured
-  `context_meta` and `context_headers`, so response-phase rules see the same
-  operator context as the request path when no request-phase identity was
-  stashed.
-- **Breaking:** Reject invalid header names for `consistent_hash`, `maglev`,
-  and `ring_hash` instead of silently hashing by request path.
-- **Breaking:** Reject HTTP-only downstream read and keepalive timeouts on TCP
-  listeners instead of silently ignoring them.
-
-- **Breaking:** statically buffered request pipelines now reject a finite
-  `body_limits.max_request_bytes` above `body_limits.max_buffer_bytes` at
-  startup, config validation, and reload, naming both fields and byte values.
-  Lower the request limit or raise the buffer cap to correct the configuration.
-  Streaming requests can still use transfer limits above the buffering cap.
-
-- Poll TLS certificate, key, CA, and CRL files alongside filesystem
-  notifications, including when a projected Kubernetes Secret update
-  produces no usable notification. Polling applies to single-certificate
-  listeners with TLS hot-reload enabled in builds that include the
-  `config-reload` feature. A changed or unreadable file triggers a reload
-  of the server certificate and configured client verifier. A stable,
-  successful notification reload updates the polling baseline.
-
-### Security
-
-- Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
-- Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
-- Count pending TCP TLS handshakes against global and listener-group connection
-  limits.
-- Policy content scanners now receive secondary MCP tool text alongside
-  structured results.
-- Inference output policy now inspects recognized Responses text and Chat and
-  Responses function-call arguments.
-- Inference output policy now withholds nonempty malformed declared JSON
-  completions instead of forwarding uninspected content.
-- Inference output policy rejects unsupported encoded declared JSON completions
-  before committing upstream response headers.
-- Early Hints can no longer release a later JSON completion before policy
-  inspection.
-- Reject Terminal branches that can select an upstream endpoint while
-  bypassing later security filters.
-- Keep pre-request results bound to their filter instance so a later
-  classifier cannot suppress an earlier instance's branch-gated security
-  checks.
-- LLM policies now apply HTTP authorization, delegation and request assertions
-  to accepted unclassified requests without a model when
-  `llm.require_model: false`. Adding a body to a discovery request no longer
-  skips the HTTP policy. Move inference-only global rules into `llm:` routes
-  or `global.defaults.llm`; MCP-only and classified non-entity MCP admission
-  retain their existing behavior.
-- Policy credential stripping, delegation and asserted headers now survive
-  preceding ordered body-filter mutations, including stripped headers
-  introduced during earlier pre-read passes.
-
-### Added
 
 - The HTTP CONNECT runtime for the experimental `forward_proxy` listener
   block (the `forward-proxy` cargo feature, off by default), which turns
@@ -640,16 +587,492 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   listener. `load_http_handler` keeps its signature and uses the
   defaults.
 
+### Changed
+
+- **Breaking**: the `rate_limit` filter now requires `scope`, whose only
+  supported value is `local`. Counters are process-local, so each replica
+  enforces its own `rate` and `burst`. Add `scope: local` to existing
+  configs. See `docs/filters/http/traffic_management/rate_limit.md`.
+
+- **Breaking:** `HttpFilter::on_response_body` is now `async fn`, like
+  `on_request_body` (#1778). Custom filters change `fn on_response_body` to
+  `async fn on_response_body`. Custom adapters must await
+  `FilterPipeline::execute_http_response_body` and
+  `FilterPipeline::execute_http_response_body_with_response_header`.
+
+- **Breaking:** `HttpFilterContext` now carries `client_socket_addr` and
+  `local_socket_addr`; custom constructors must initialize them, to `None`
+  when the connection's addresses are unknown.
+
+- **Breaking:** Custom `HttpFilterContext` constructors must initialize
+  `endpoint_lease` and `response_delivery_complete`. Use `None` for an
+  unreserved endpoint or when the adapter cannot report delivery completion.
+
+- **Breaking:** Custom implementations of `praxis_core::egress::Session`
+  must implement `read_response_trailers`. Return `Ok(None)` when the
+  adapter cannot surface trailers.
+
+- **Breaking:** with PPE 0.8.0, a `policy` filter config fails to load
+  when an assertion targets `Authorization`, `Proxy-Authorization`, `Cookie`
+  or `Set-Cookie` without `allow_credential_target: true` on that assertion,
+  or when a JWT issuer has an empty HMAC secret (#1409). Add the field to
+  assertions that set credentials on purpose, and give each HMAC issuer a
+  non-empty secret.
+
+- Existing configurations with method/path conditions on request-body filters
+  now stream nonmatching requests when no other filter requires buffering.
+  Matching requests keep complete-body inspection. Custom adapters must use
+  `FilterPipeline::request_body_mode_for`; static capabilities retain legacy
+  behavior. Configured body limits and deferred conditions remain authoritative.
+
+- **Breaking:** `metrics.labels` takes one `true`/`false` setting per
+  dimension instead of the `disabled` list. The list could only remove a
+  dimension, so the new off-by-default `status_code` would have needed a
+  second, opposite list; one setting per dimension adds it without adding
+  a config surface. Omitted dimensions keep their defaults. A config using
+  `disabled` is rejected at startup with a message naming its replacement;
+  configs that never set `metrics.labels` are unaffected. Migrate
+  `disabled: [route, endpoint]` to `route: false` and `endpoint: false`.
+  A dimension set more than once is rejected rather than resolved to the
+  last value, matching how every other config struct treats a repeated
+  field.
+
+- Document proposed application protocol identifiers for routed Embeddings,
+  Decisions, and System One APIs, using a shared vLLM upstream address.
+
+- Update the policy engine from PPE 0.6.0 to 0.7.0, including Limitador
+  0.14.1. This removes `heapless` and its nine temporary RustSec advisory
+  exceptions from the audit and deny configurations.
+
+- Update the policy engine from PPE 0.7.0 to 0.8.0 (#1409). With
+  `policy-builtins`, a policy can authenticate opaque tokens through OAuth
+  introspection or a Kubernetes TokenReview, discover JWT keys through OIDC
+  Discovery, check token revocation under `revocation:`, authorize through a
+  Kubernetes SubjectAccessReview, fetch facts with `metadata/http`, and
+  verify usernames and passwords with `identity/basic`. Its failure limit
+  counts per user and `http.client_address`, and its denial carries a Basic
+  challenge. A plugin declaring `ratelimit.llm_input`, which the filter does
+  not dispatch, is refused at load; see
+  `docs/filters/http/security/policy.md`.
+
+- The `policy` filter admits at the request head: it runs
+  `ratelimit.pre_identity` and the baseline identity check before any filter
+  reads the body, even one listed before it, so over-limit and
+  unauthenticated requests are rejected without a body read. Entity routes
+  still authorize once the request is classified; `http.request` rules still
+  run in the request phase, on the head identity. Head denials now come
+  before the declared-body-size 413 and inference model and body denials,
+  and inference and pre-read MCP requests resolve the global identity once
+  more. Behind an earlier filter that can answer or reject the request
+  (`cors`, `ip_acl`, `static_response`, `redirect`, ...), the policy admits
+  in the request phase as before, so that filter still runs first. With a
+  pre-read, the pipeline holds the policy's body-phase denial until the
+  request phase reaches it, so the earlier filter answers or rejects first
+  here too, where it used to lose to the policy.
+  `HttpFilter::admits_at_request_head` declares a head hook that may reject,
+  and `HttpFilter::may_end_request` (default true) whether a filter's request
+  phase can reject or answer; built-ins that only continue, such as
+  `forwarded_headers`, `credential_injection` and `headers`, declare false;
+  `cloud_events` with `on: request` keeps true, so its event is still
+  published when the policy would deny the request.
+  When an entity default, group or route sets `replace_inherited`, or
+  `global.defaults.http`, an `http:` route or a group one joins adds
+  authentication, the policy
+  never runs the global gate: the route judges the credential, the head runs
+  the limiter only, the body is buffered until the route decides, and a
+  startup warning names the section. The buffer holds at least
+  `max_buffer_bytes` (inference policies keep `llm.max_request_bytes`),
+  more if another filter asks for more, within the global
+  `body_limits.max_buffer_bytes` and `body_limits.max_request_bytes`; a
+  larger body now gets 413, where a
+  `read_only` policy used to stream it. If the route never judges such a
+  request because the policy's body hook was skipped (a request condition
+  that changes after the body is read, or `failure_mode: open`), the request
+  phase rejects it with 500 instead of forwarding it. Policies with
+  `context_headers` or request conditions keep the previous timing, but in
+  the cases above the route still judges identity alone.
+  Pipeline construction warns when an earlier filter or request conditions
+  move admission out of the head.
+- Routes with `replace_inherited` are now judged by their own
+  authentication steps only, in every pipeline. Pipelines that streamed the
+  body used to also require the global credential, so such a route (or one
+  with `steps: []`) now accepts requests the global steps would have
+  rejected.
+- `grpc_status` arms gRPC error responses at the request head, so a later
+  head denial such as `policy` admission reaches gRPC clients as a
+  `grpc-status`. `HttpFilter::repeats_request_head` declares a head hook whose
+  work `on_request` repeats; such a filter may sit in an
+  `iterative_request_router` step.
+- The FIPS compliance checks (`report`, `verify-image`, `signature-store`,
+  `host-check`) moved out of `cargo xtask fips` into the shared
+  [`cargo fips-check`](https://github.com/praxis-proxy/cargo-fips-check) tool,
+  configured by `fips-check.toml`. The Makefile's FIPS targets install it at a
+  pinned commit and are otherwise unchanged; `cargo xtask fips` keeps only
+  `runtime-probe`. A full report now fails, instead of warning, when the
+  binary is missing, unreadable, not ELF, or cannot be inspected with `ldd`.
+- Temporarily disable KIND rollout acceptance in CI and local commands
+  because the cluster exhausts the shared inotify instance budget, pending
+  migration to [gateway-controller](https://github.com/praxis-proxy/gateway-controller).
+- CloudEvents `on: response_complete` publishes only after a final bodyless
+  response or response-body end-of-stream; use `request_complete` to observe
+  terminal failures and aborted streams.
+- **Breaking:** FilterPipeline::emit_deferred_records is replaced by emit_deferred_access_record, which dispatches only eligible access_log instances.
+- **Breaking:** HttpFilterContext now carries request_header_mutations for ordered header operations; custom constructors must initialize the field.
+- **Breaking:** BodyReadError includes TimedOut; exhaustive matches in custom management request implementations must handle it.
+- **Breaking:** SessionStoreRegistry replaces cluster-only get/insert access with explicit candidate generation binding and publication.
+- Reuse owned bytes for nonfinal gRPC-Web response chunks.
+- **Breaking:** Pingora helpers `apply_cached_tls`, `ca_from_cached`,
+  `client_cert_from_cached`, and `http_peer` now return `Result`; embedding
+  callers must handle invalid material.
+- **Breaking:** `TcpFilterContext` now carries `lb_selection`; custom
+  constructors must initialize it to `None`. Built-in TCP load balancing
+  retains each acquired endpoint claim through timeout and cancellation
+  cleanup.
+- Praxis uses the published 0.11.4 crates for its Pingora fork. Consumers
+  can resolve these dependencies directly from crates.io.
+- **Breaking:** `HttpFilterContext::filter_metadata` is now a
+  `FilterMetadata` instead of a `HashMap<String, String>`. Its `insert`
+  enforces the key, value and entry limits and returns
+  `Result<Option<String>, MetadataRejected>`, so writes through the field can
+  no longer bypass them. A rejection names the `MetadataLimit` it exceeded
+  and hands back the key and value (`MetadataRejected::into_entry`).
+  `get` returns `Option<&str>`, and there is no `entry`, `get_mut` or
+  `iter_mut`. Custom Rust filters that hold large or growing state in
+  `filter_metadata` should move it to `insert_filter_state`.
+- **Breaking:** `HttpFilterContext::get_metadata` and `set_metadata` are
+  removed. Read with `ctx.filter_metadata.get(key)`. Write with
+  `ctx.filter_metadata.insert(key, value)`, adding
+  `.unwrap_or_else(FilterMetadata::log_loss)` to keep `set_metadata`'s
+  behavior of dropping a rejected write with a warning.
+- **Breaking:** `BodyAccess::ReadOnly` and `BodyAccess::ReadWrite` now require
+  an explicit `BodyRequirement::Optional` or `BodyRequirement::Required`.
+  Custom Rust filters must choose whether their body processing may be skipped
+  when admitting a transport that bypasses HTTP body hooks. `BodyAccess::None`
+  remains the default. Pipeline introspection exposes this declaration as
+  `requirement: "optional"` or `"required"`, omitted when there is no body access.
+- **Breaking:** Rust API: `ServerRuntime` implementations must implement
+  `lifecycle()`, explicit `Config` struct literals must set
+  `shutdown_drain_delay_secs`, and `UnavailableRuntime` is no longer a unit
+  value or `Copy`; use `UnavailableRuntime::default()` or `from_config`, and
+  `clone()` where a copy was relied on.
+- **Behavior change:** `/ready` defaults to `admin.readiness: serving`, so a
+  serving replica stays ready when a checked cluster has no healthy endpoints.
+  Set `admin.readiness: upstreams` to preserve upstream-dependent readiness.
+
+- Treat HTTP QUERY as eligible for automatic retries on both network backends
+  and for configured hedged requests. Existing attempt, body replay, and
+  transport safety limits still apply. Existing retry configurations now apply
+  to QUERY automatically, as do existing Pingora hedge configurations. Origins
+  must honor QUERY's safe, idempotent semantics. Add forwarding, replay, and
+  resource discovery coverage and an HTTP QUERY example with explicit
+  CORS/CSRF settings.
+
+### Fixed
+
+- The `policy` filter builds on Rust 1.92 and on the RHEL 9 FIPS host
+  toolchain. Its secret-provider error handling previously required a newer
+  compiler (#1742).
+
+- After Pingora has read the request body, a downstream disconnect cancels
+  pending request filters and hedged requests. Least-connections and
+  power-of-two-choices reservations return once across cancellation and retries.
+
+- HTTP/2 egress clients can distinguish a refused stream
+  (`EgressError::Refused`) from a stream the peer may have processed
+  (`EgressError::Aborted`).
+
+- Cluster admission and selected endpoint counters now return at final response
+  headers even when `response_conditions` skip the load balancer's response
+  hook. Long-lived SSE responses no longer keep a cluster at its
+  `max_connections` ceiling after final headers. Repeated response and fallback
+  cleanup releases each counter only once. Retry reselection clears upstream
+  copies restored by body filters, so final-header cleanup returns the current
+  endpoint and cancellation during backoff cannot release the old endpoint twice.
+- Cluster `max_connections` is now enforced. It was parsed, validated and
+  documented as shedding excess requests with 503, but nothing read it, so a
+  cluster accepted unlimited concurrent requests. The load balancer now claims
+  an in-flight slot before selecting an endpoint and sheds a request that would
+  exceed the ceiling with `503` and `Retry-After: 1`, matching the listener
+  cap. Operators who set `max_connections` expecting it to be inert will start
+  seeing 503s once a cluster saturates; raise or remove the value to restore
+  the previous behaviour. A request pinned by session affinity bypasses
+  endpoint selection and so is neither shed nor counted.
+- A sub-request running a nested pipeline (an `iterative_request_router` step
+  or a callout chain) now returns its cluster admission slot on every exit
+  path. Previously a filter ordered after the step's `load_balancer` that
+  rejected, errored or timed out ended the sub-request before its response
+  phase, leaking the slot permanently; after `max_connections` such
+  sub-requests the cluster answered 503 to everything until the config was
+  reloaded (CWE-772). The nested context now releases the slot, and the
+  endpoint's in-flight count with it, when it is dropped.
+- A terminal response produced after the load balancer ran no longer releases
+  the cluster's in-flight slot twice. The response pipeline runs against a
+  cloned context whose release flag was not carried back, so the `logging`
+  hook released a second time and took another request's slot, letting the
+  ceiling drift loose.
+- An upstream `103 Early Hints`, or any other non-final `1xx`, no longer
+  releases the cluster's in-flight slot. The response pipeline runs once per
+  response head the upstream sends, so an interim head handed the slot back
+  while the request was still being served and the final head released it a
+  second time, taking another request's slot. One `103`-emitting backend was
+  enough to let `max_connections` be exceeded.
+- A request whose client goes away mid-pipeline no longer leaks its cluster
+  in-flight slot. Each phase ran against a cloned context whose state reached
+  the request only at the end of the phase, so a phase cancelled before that
+  point stranded the slot with nothing left holding it, and a cancelled
+  response phase lost the release flag and released a second time, taking
+  another request's slot. After `max_connections` cancellations a cluster
+  answered 503 to everything until the config was reloaded (CWE-772). The
+  slot is now an `AdmissionLease` shared by every phase, which returns it
+  exactly once whether the request finishes or is dropped.
+- A request whose endpoint a preceding filter preset now counts against its
+  cluster's `max_connections` ceiling. The load balancer skips selection when
+  an upstream is already set, and the admission claim sat inside the selection
+  path, so an `endpoint_selector` -> `router` -> `load_balancer` pipeline sent
+  preset requests to a saturated cluster uncounted and unshed. A preset
+  request now takes a slot whenever a router placed it in one of the load
+  balancer's clusters, is shed with `503` and `Retry-After: 1` when that
+  cluster is full, and hands the slot back at the final response without
+  touching the endpoint counter it never took. Session affinity keeps its
+  documented exception.
+
+- Preserve UTF-8 bytes when promoting JSON body fields to request headers.
+- Send HTTP/1.1 `100 Continue` before Pingora body pre-reading so clients waiting for
+  permission to upload do not deadlock with body-inspecting filters. Declared
+  lengths above `max_request_bytes` are rejected before inviting the upload.
+  A tighter `max_buffer_bytes` cap in hedge capture can still return 413 during
+  upload, after the interim response. Unsupported HTTP/1.1 expectations receive
+  417 before either local body reader waits for content.
+  Locally satisfied `Expect` headers are removed before forwarding upstream.
+  Sending the interim response preserves the existing HTTP/1.1 keep-alive policy,
+  allowing another request on the same connection after a successful upload.
+  Repeated `100-continue` list members and header fields are supported; HTTP/1.0
+  expectations do not trigger a local interim response.
+
+- Response-body and response-trailer filters keep request state (#1777).
+  On the Pingora backend, `structured_metadata`, filter results, pre-read
+  header mutations and the rewritten path were dropped after each
+  response-body call. The trailer hook, on both backends, also dropped the
+  selected cluster and upstream and the filter results the final body hook
+  wrote. That state now returns to the request when each call ends, even if
+  a hook unwinds, and the trailers-pending marker is cleared then too. A
+  filtered sub-request's response-body hooks return their state to its
+  continuation the same way, so the continuation's completion still sees it.
+
+- Subrequest collectors on the Pingora HTTP/2 backend drain terminal
+  trailers before treating the stream as complete, so a body followed by
+  trailers (the usual unary gRPC shape) no longer fails with
+  `upstream closed without clean EOF` (#1740). Streaming drains trailers for
+  clean completion too; a public streaming trailer accessor is deferred.
+  `iterative_request_router` still returns a gateway 502 when a final
+  buffered response carries `grpc-status` in trailers it cannot relay.
+
+- On the Pingora backend, response body filters now get their end-of-stream
+  call when the upstream ends the response at its head, as an HTTP/2 HEADERS
+  frame with `END_STREAM` or an HTTP/1.1 `Content-Length: 0` response does
+  (#1743). Filters that finish work at end of stream, such as access logging
+  and completion reporting, missed these responses; the hyper backend already
+  made the call. Bytes a filter adds in that call are dropped, because the
+  client already has the end of the stream.
+
+- A streaming filtered subrequest now honors bounded buffering selected from
+  upstream response headers. A filter can replace a complete response body
+  without sending the original bytes before its replacement (#1751).
+
+- Managed WebSocket upgrades strip response hop-by-hop fields. Managed
+  applications observe peer closure, and server-initiated closure waits
+  for the peer within a bounded deadline.
+
+- Replies staged with `DialedEndpoint::follow_up()` can complete when an
+  open cluster stream holds the last `max_connections` slot (#1747).
+
+- Streaming callouts release their admission slot within the stream deadline
+  even when returning the connection to the pool stalls after EOF.
+
+- Deprecation warnings describe settings in the candidate configuration without
+  implying that the configuration is already active.
+- Validate the final WebSocket handshake after response filters and reject
+  invalid or synthesized HTTP 101 responses before opening a tunnel.
+- Correct PPE documentation links in the security guides, policy filter
+  reference, and rustdoc to follow the reorganized pages. Preserve the
+  claim-mapping, use-case, and Vault recipe anchors.
+
+- Apply explicit listener `upgrade_policy` settings at startup and reload.
+
+- Send a server-wide `OPTIONS *` unchanged on a hedged route whose cluster
+  sets `http.base_path`, as a single attempt does, instead of prefixing it
+  into a resource request (`OPTIONS /api*`).
+- Return gRPC `DEADLINE_EXCEEDED` when Pingora's rounded upstream timeout fires just before the call's exact deadline, while preserving earlier transport timeouts.
+- Strip reserved and hop-by-hop headers from preformatted gRPC rejections while retaining safe gRPC fields, and frame empty HTTP/1 responses with one correct zero length even when filters supply stale or conflicting lengths.
+- Preserve final body-filter bytes with forwarded trailers on Hyper; abort Pingora delivery when both outputs cannot be represented or EOF filtering fails, while retaining ordinary trailers and deliberate conversion.
+
+- Record Hyper subrequest forwarding at dispatch rather than header staging,
+  while preserving Pingora's header-write evidence during upload admission.
+
+- Scale bounded zero-burst callout prefixes with the byte rate to amortize
+  timer resolution, and preserve available upstream rejections after paced upload failures.
+- Upgrade `url` to 2.5.9 to prevent stack overflow when deriving origins from
+  nested `blob:` URLs (RUSTSEC-2026-0592).
+- Check every logical subrequest output against its size limit before pacing,
+  including output following empty emissions or consuming callbacks.
+
+- Bound buffered IRR emissions retained across steps by the overall request
+  deadline rather than the timeout of their completed producing step.
+
+- Pace chunks emitted by buffered IRR steps using their originating download
+  budgets, including selected abnormal terminal output.
+
+- Preserve bandwidth accounting for successful body-consuming transforms,
+  reject ordinary IRR output above its ceiling before pacing, and allow
+  independent writers to use burst allowance not held by pending writes.
+
+- Keep transformed bandwidth charges as unreserved plans until each bounded
+  portion is admitted, preventing oversized shared debt when another writer
+  reserves concurrently.
+
+- Pace strongly shrinking bodies without oversized admission stalls, isolate
+  nested-body bandwidth attachments, and check completion output limits before
+  pacing. Completion output within an available burst survives a step timeout.
+- Preserve bandwidth charges across body transformations and release streaming
+  completion output in refundable, bounded prefixes. HTTP `per_connection`
+  library hosts must supply a stable identity and a live `ConnectionAlive` watch.
+- Keep requests streaming when any repeated Accept field contains text/event-stream.
+- Correct the multi-listener body example description to match its field extraction and routing behavior.
+- Clarify request ID handling, rewrite scope, and routing order in the logging and transformation examples.
+- Record the final response after informational headers, including a fallback access record when a later stream aborts.
+- Preserve every headers.request_add field value in upstream requests, including duplicates and opaque existing values.
+- Clarify that the MaxBodyGuard extension example checks declared Content-Length and point to cumulative request body limits.
+- Describe the retry-policy example as capped connection/reset retries with backoff, without an unconfigured token-bucket budget.
+- Keep Hyper upstream response read deadlines active while a streaming request upload makes progress.
+- Honor final filtered response status in Hyper body delivery and framing, including safe conversion of bodyless 304 responses to 200.
+- Classify failed Hyper terminal EOF sends as downstream disconnects while preserving request state through cancellation and completion.
+- Preserve sticky-session bindings across reloads and conflicting listener bounds while retiring stores no longer used by serving pipelines.
+- Create header affinity only for the selected endpoint with forwarding evidence, including nested and hedged requests; failed dials and local responses cannot establish a binding.
+- Settle nested circuit-breaker tokens on filtered subrequest timeout or cancellation without changing neutral half-open recovery policy.
+- Correct guardrails example commands and documentation to describe request
+  inspection and 403 responses.
+- Configure required client-certificate TLS in the peer identity trust example
+  and verify certificate digest and organization matching end to end.
+- Propagate verified mTLS client identity through Hyper, enabling certificate
+  digest, organization, and serial matching on HTTP/1.1 and HTTP/2.
+- Reject inline Basic Auth usernames containing a colon during configuration
+  loading.
+- Apply CORS requested-header policy to every preflight field line, including
+  undecodable values.
+- Configure active health checks in zone-aware and priority load-balancing
+  examples and verify fallback and recovery.
+- Describe unmatched SNI routing as connection closure without promising a
+  TLS alert.
+- Document session-affinity remapping when endpoint membership changes.
+- Clarify endpoint weight behavior and P2C selection costs in load-balancing
+  guidance.
+- Use reserved metadata in the body-based tenant routing example so client
+  tenant headers cannot override missing or extracted body fields.
+- Correct payload documentation for transfer limits, buffering limits, and
+  reserved metadata headers.
+- Pass through non-native gRPC response media types in the gRPC-Web filter.
+- Prevent JSON body add operations from duplicating an existing member when
+  source metadata is extracted later in the same object.
+- `/api/pipelines` keeps still-bound HTTP listeners visible after their removal
+  from a reloaded config and reports bound transport settings with the applied
+  chains.
+- Reloaded hedged HTTPS requests retain the global upstream CA loaded at
+  startup while applying new response body limits.
+- Returning server calls stop their config watcher, health checks, and
+  housekeeping after shutdown or startup failure.
+- Failed cross-protocol listener registration stops certificate watchers
+  started by earlier successful registrations; returning servers explicitly
+  stop certificate watchers.
+- Reject configured upstream CA bundles with no usable trust anchor during
+  configuration, while retaining valid roots in mixed bundles.
+- Reject malformed upstream mTLS client certificate chains and invalid raw
+  keys before Pingora peer construction can abort the proxy.
+- Expose divergent routed endpoint declarations alongside the endpoint-health
+  view in `/api/stats`.
+- Validate complete initial HTTP/2 SETTINGS frames before reporting a healthy
+  upstream.
+- Apply TCP maximum durations across setup and forwarding, including Hyper
+  TLS setup. Pingora's initial TLS handshake retains its separate timeout.
+- Stop certificate watchers started by earlier listeners when HTTP or TCP
+  listener registration fails.
+- Preserve unmodified MCP request and response bodies, and emit inference
+  mutation warnings only when policy reports a payload change.
+- `cargo xtask fips verify-image --pinned-in` binds the verified image reference
+  to the Containerfile's supported base stage and named digest argument.
+- `cargo xtask sync-example-readme --fix` rejects an unreadable README or
+  missing `## Configs` marker before writing.
+- `cargo xtask benchmark flamegraph` stops and reaps owned child processes on
+  profiling failure or cancellation.
+- Show possible request-head and response hooks in pipeline introspection.
+- Nightly images now require lint and functional-test success before publication.
+- Concurrent new-key KV writes and compiled-regex cache admissions now stay
+  within their capacity limits.
+- Unreadable `grpc-timeout` headers now follow the malformed-header policy;
+  `on_invalid: ignore` still uses the configured fallback.
+- **Breaking:** Reject branch `on_result.key` values over 64 bytes, matching
+  the limit enforced when filters insert results.
+- The `policy` filter's entity-less response fallback now stamps configured
+  `context_meta` and `context_headers`, so response-phase rules see the same
+  operator context as the request path when no request-phase identity was
+  stashed.
+- **Breaking:** Reject invalid header names for `consistent_hash`, `maglev`,
+  and `ring_hash` instead of silently hashing by request path.
+- **Breaking:** Reject HTTP-only downstream read and keepalive timeouts on TCP
+  listeners instead of silently ignoring them.
+- Config watcher shutdown releases the live overload controller even when a
+  downstream reload validator or file-permission check stalls; completed late
+  builds cannot publish.
+  Reloads now warn when changing the restart-only `runtime.overload_purge` flag.
+
+- **Breaking:** statically buffered request pipelines now reject a finite
+  `body_limits.max_request_bytes` above `body_limits.max_buffer_bytes` at
+  startup, config validation, and reload, naming both fields and byte values.
+  Lower the request limit or raise the buffer cap to correct the configuration.
+  Streaming requests can still use transfer limits above the buffering cap.
+
+- Poll TLS certificate, key, CA, and CRL files alongside filesystem
+  notifications, including when a projected Kubernetes Secret update
+  produces no usable notification. Polling applies to single-certificate
+  listeners with TLS hot-reload enabled in builds that include the
+  `config-reload` feature. A changed or unreadable file triggers a reload
+  of the server certificate and configured client verifier. A stable,
+  successful notification reload updates the polling baseline.
+
+### Security
+
+- With the `spiffe` feature, a certificate is rejected when its subject
+  alternative name holds a name the parser cannot read, such as a URI that is
+  not UTF-8. Such a name went uncounted, so a certificate with a valid SPIFFE
+  URI and a second, unreadable URI passed the one-URI rule of the X509-SVID
+  standard.
+- With the `spiffe` feature, an intermediate whose `keyUsage` is present
+  without `keyCertSign` no longer issues peer certificates on a
+  `require_named` listener or a pinned upstream. rustls-webpki ignores
+  `keyUsage` when it validates a path.
+- Keep incomplete-request access logging scoped to one eligible access-log instance and prevent CloudEvents fallback publication outside its configured conditions.
+- Bound total request-body read time for enabled Hyper admin PUT routes and return 408 without applying partial KV or log-level updates.
+- Count pending TCP TLS handshakes against global and listener-group connection
+  limits.
+- Policy content scanners now receive secondary MCP tool text alongside
+  structured results.
+- Inference output policy now inspects recognized Responses text and Chat and
+  Responses function-call arguments.
+- Inference output policy now withholds nonempty malformed declared JSON
+  completions instead of forwarding uninspected content.
+- Inference output policy rejects unsupported encoded declared JSON completions
+  before committing upstream response headers.
+- Early Hints can no longer release a later JSON completion before policy
+  inspection.
+- Reject Terminal branches that can select an upstream endpoint while
+  bypassing later security filters.
+- Keep pre-request results bound to their filter instance so a later
+  classifier cannot suppress an earlier instance's branch-gated security
+  checks.
+
 ## [0.8.0] - 2026-11-06
 
 ### Added
 
-- The `policy` filter accepts trusted metadata-only inference response context
-  from host filters and dispatches it through `cmf.llm_output` at end of stream.
-  With `body_access: read_only`, or for SSE responses, response content is not
-  buffered. Non-SSE responses under `body_access: read_write` stay buffered and
-  are evaluated as content. Plugin-written custom values reach downstream
-  response filters.
 - Policy rate limiting (experimental): the policy filter runs a policy's
   `rate_limits:` before identity resolution, keyed on the client address,
   and after it, keyed on the resolved identity, each once per request. A
@@ -694,7 +1117,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `forward_proxy` block, removes a listener that has one, or changes
   `insecure_options.allow_private_upstreams` while a bound listener has
   an enabled block, is rejected. The CONNECT runtime is a follow-up
- change; the block is inert until it lands.
+  change; the block is inert until it lands.
 - An experimental network backend behind the `hyper` feature, off by
   default: the proxy data path, TCP forwarder, admin surface and sub-request
   client on hyper 1.x. See `docs/architecture/hyper-backend.md`.
@@ -706,23 +1129,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   handshakes remain healthy when that deadline expires without a response.
   Rust consumers matching `HealthCheckType` exhaustively must handle the new
   `Tls` variant even when the feature is disabled.
-- `praxis_cluster_overload_rejects_total{cluster}` counts requests shed by a
-  cluster's `max_connections` ceiling. Kept separate from
-  `praxis_overload_rejects_total`, which covers only the pre-filter
-  protections and carries no cluster label.
-- `praxis_core::retry::ClusterRetryState` gains `try_enter`,
-  `with_max_concurrent` and a `max_concurrent` field, exposing the per-cluster
-  admission counter the ceiling is built on.
-- `praxis_core::retry::AdmissionLease` owns one request's claim on that
-  counter: `claim` takes a slot or reports the cluster full, `release` returns
-  it idempotently, and dropping the lease returns it too. It replaces the
-  `cluster_retry_state` and `cluster_retry_state_released` fields on
-  `HttpFilterContext` and `PingoraRequestCtx` with a single
-  `cluster_admission` field holding the lease. Rust consumers that read or
-  wrote either field must move to the lease.
-- `tcp_load_balancer` rejects a cluster that sets `max_connections` at startup
-  rather than ignoring it: a TCP connection has no status code to shed with.
-  Cap TCP concurrency on the listener instead.
 - Granular Policy Engine Cargo features. `policy-builtins` (on by default)
   is the complete bundle; a `--no-default-features` build names
   `policy-engine` or individual builtins (`policy-api-key`, `policy-jwt`,
@@ -817,10 +1223,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `FilterPipeline::build_with_chains` takes a new required
   `top_level_clusters: &[Cluster]` argument. Rust callers pass the
   config's top-level `clusters:` list, or `&[]` when none exists.
-- **Breaking**: the `rate_limit` filter now requires `scope`, whose only
-  supported value is `local`. Counters are process-local, so each replica
-  enforces its own `rate` and `burst`. Add `scope: local` to existing
-  configs. See `docs/filters/http/traffic_management/rate_limit.md`.
 
 ### Removed
 
@@ -830,60 +1232,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Cluster admission and selected endpoint counters now return at final response
-  headers even when `response_conditions` skip the load balancer's response
-  hook. Long-lived SSE responses no longer keep a cluster at its
-  `max_connections` ceiling after final headers. Repeated response and fallback
-  cleanup releases each counter only once. Retry reselection clears upstream
-  copies restored by body filters, so final-header cleanup returns the current
-  endpoint and cancellation during backoff cannot release the old endpoint twice.
-- Cluster `max_connections` is now enforced. It was parsed, validated and
-  documented as shedding excess requests with 503, but nothing read it, so a
-  cluster accepted unlimited concurrent requests. The load balancer now claims
-  an in-flight slot before selecting an endpoint and sheds a request that would
-  exceed the ceiling with `503` and `Retry-After: 1`, matching the listener
-  cap. Operators who set `max_connections` expecting it to be inert will start
-  seeing 503s once a cluster saturates; raise or remove the value to restore
-  the previous behaviour. A request pinned by session affinity bypasses
-  endpoint selection and so is neither shed nor counted.
-- A sub-request running a nested pipeline (an `iterative_request_router` step
-  or a callout chain) now returns its cluster admission slot on every exit
-  path. Previously a filter ordered after the step's `load_balancer` that
-  rejected, errored or timed out ended the sub-request before its response
-  phase, leaking the slot permanently; after `max_connections` such
-  sub-requests the cluster answered 503 to everything until the config was
-  reloaded (CWE-772). The nested context now releases the slot, and the
-  endpoint's in-flight count with it, when it is dropped.
-- A terminal response produced after the load balancer ran no longer releases
-  the cluster's in-flight slot twice. The response pipeline runs against a
-  cloned context whose release flag was not carried back, so the `logging`
-  hook released a second time and took another request's slot, letting the
-  ceiling drift loose.
-- An upstream `103 Early Hints`, or any other non-final `1xx`, no longer
-  releases the cluster's in-flight slot. The response pipeline runs once per
-  response head the upstream sends, so an interim head handed the slot back
-  while the request was still being served and the final head released it a
-  second time, taking another request's slot. One `103`-emitting backend was
-  enough to let `max_connections` be exceeded.
-- A request whose client goes away mid-pipeline no longer leaks its cluster
-  in-flight slot. Each phase ran against a cloned context whose state reached
-  the request only at the end of the phase, so a phase cancelled before that
-  point stranded the slot with nothing left holding it, and a cancelled
-  response phase lost the release flag and released a second time, taking
-  another request's slot. After `max_connections` cancellations a cluster
-  answered 503 to everything until the config was reloaded (CWE-772). The
-  slot is now an `AdmissionLease` shared by every phase, which returns it
-  exactly once whether the request finishes or is dropped.
-- A request whose endpoint a preceding filter preset now counts against its
-  cluster's `max_connections` ceiling. The load balancer skips selection when
-  an upstream is already set, and the admission claim sat inside the selection
-  path, so an `endpoint_selector` -> `router` -> `load_balancer` pipeline sent
-  preset requests to a saturated cluster uncounted and unshed. A preset
-  request now takes a slot whenever a router placed it in one of the load
-  balancer's clusters, is shed with `503` and `Retry-After: 1` when that
-  cluster is full, and hands the slot back at the final response without
-  touching the endpoint counter it never took. Session affinity keeps its
-  documented exception.
 - Pingora sub-request connections now respect the cluster
   `idle_timeout_ms` when returned to the pool, avoiding reuse of idle
   connections silently dropped by NAT or firewall state.
@@ -955,6 +1303,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security
 
+- LLM policies now apply HTTP authorization, delegation and request assertions
+  to accepted unclassified requests without a model when
+  `llm.require_model: false`. Adding a body to a discovery request no longer
+  skips the HTTP policy. Move inference-only global rules into `llm:` routes
+  or `global.defaults.llm`; MCP-only and classified non-entity MCP admission
+  retain their existing behavior.
+- Policy credential stripping, delegation and asserted headers now survive
+  preceding ordered body-filter mutations, including stripped headers
+  introduced during earlier pre-read passes.
 - `trusted_proxies` in the policy and `forwarded_headers` filters matches a
   proxy range only within its address family. `0.0.0.0/0` no longer trusts
   IPv6 peers (nor `::/0` IPv4 ones), so on a dual-stack listener a direct
@@ -1198,7 +1555,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Releases 0.1.0 through 0.7.3 came out before this file existed; their notes
 are on [GitHub Releases](https://github.com/praxis-proxy/praxis/releases).
 
-[Unreleased]: https://github.com/praxis-proxy/praxis/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/praxis-proxy/praxis/compare/v0.9.0-beta...HEAD
+[0.9.0-beta]: https://github.com/praxis-proxy/praxis/compare/v0.8.0...v0.9.0-beta
 [0.8.0]: https://github.com/praxis-proxy/praxis/compare/v0.7.5...v0.8.0
 [0.7.5]: https://github.com/praxis-proxy/praxis/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/praxis-proxy/praxis/compare/v0.7.3...v0.7.4

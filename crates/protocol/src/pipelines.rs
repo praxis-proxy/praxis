@@ -59,7 +59,7 @@ pub struct ListenerPipelines {
     /// executes only filters of its own protocol. Swaps replace the
     /// pipeline in a slot but never this record, so a reload can tell
     /// whether a rebuilt pipeline still matches the handler it targets.
-    protocols: HashMap<String, ProtocolKind>,
+    protocols: HashMap<String, (ProtocolKind, bool)>,
 }
 
 impl ListenerPipelines {
@@ -102,6 +102,20 @@ impl ListenerPipelines {
         pipelines: HashMap<String, Arc<FilterPipeline>>,
         protocols: HashMap<String, ProtocolKind>,
     ) -> Self {
+        Self::with_bound_protocols(
+            pipelines,
+            protocols
+                .into_iter()
+                .map(|(name, kind)| (name, (kind, false)))
+                .collect(),
+        )
+    }
+
+    /// Keep the startup protocol and HTTP/1 restriction alongside each bound pipeline.
+    pub fn with_bound_protocols(
+        pipelines: HashMap<String, Arc<FilterPipeline>>,
+        protocols: HashMap<String, (ProtocolKind, bool)>,
+    ) -> Self {
         let swappable = pipelines
             .into_iter()
             .map(|(name, p)| (name, Arc::new(ArcSwap::from(p))))
@@ -117,21 +131,29 @@ impl ListenerPipelines {
     ///
     /// Fixed at construction: a swap never changes it.
     pub fn protocol(&self, listener_name: &str) -> Option<ProtocolKind> {
-        self.protocols.get(listener_name).copied()
+        self.protocols.get(listener_name).map(|(kind, _)| *kind)
+    }
+
+    /// Whether this bound listener accepts only HTTP/1.x, if its protocol was recorded.
+    pub fn http1_only(&self, listener_name: &str) -> Option<bool> {
+        self.protocols.get(listener_name).map(|(_, http1_only)| *http1_only)
     }
 
     /// Get the swappable pipeline for a listener by name.
     ///
     /// Called by protocol adapters on every request to access the filter
     /// pipeline. The returned [`ArcSwap`] reference allows protocol adapters
-    /// to load the current pipeline without blocking reload operations.
+    /// to load the current pipeline without blocking reload operations. Publish
+    /// replacements through [`Self::swap`] or validate them before storing directly.
     pub fn get(&self, listener_name: &str) -> Option<&Arc<ArcSwap<FilterPipeline>>> {
         self.pipelines.get(listener_name)
     }
 
     /// Atomically replace the pipeline for a listener.
     ///
-    /// No-op if the listener name is not present.
+    /// No-op if the listener name is absent. An unsupported managed WebSocket
+    /// reservation retains the installed pipeline and logs a configuration error.
+    /// Use [`Self::with_protocols`] to record the HTTP protocol for reservation swaps.
     ///
     /// ```
     /// use std::{collections::HashMap, sync::Arc};
@@ -155,6 +177,14 @@ impl ListenerPipelines {
     /// ```
     pub fn swap(&self, listener_name: &str, new_pipeline: Arc<FilterPipeline>) {
         if let Some(slot) = self.pipelines.get(listener_name) {
+            if let Err(error) = crate::http::validate_managed_websocket_support(
+                listener_name,
+                self.protocol(listener_name),
+                &new_pipeline,
+            ) {
+                tracing::warn!(%error, "refusing incompatible listener pipeline");
+                return;
+            }
             slot.store(new_pipeline);
         }
     }

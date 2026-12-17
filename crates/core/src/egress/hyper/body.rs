@@ -82,6 +82,9 @@ pub(super) enum BodyFrame {
     /// A chunk with more to follow.
     Data(Bytes),
 
+    /// A prefix whose owner charges it when hyper takes the frame.
+    Tracked(Bytes, OnAccepted),
+
     /// The final chunk; empty when the body simply ends.
     Last(Bytes),
 
@@ -99,6 +102,15 @@ pub(super) enum BodyFrame {
         /// Notifies the producer once ownership has moved to hyper.
         accepted: oneshot::Sender<()>,
     },
+}
+
+/// One-shot notification run when hyper takes the frame from the channel.
+pub(super) struct OnAccepted(pub(super) Box<dyn FnOnce() + Send + Sync>);
+
+impl std::fmt::Debug for OnAccepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnAccepted")
+    }
 }
 
 impl BodyFrame {
@@ -124,7 +136,9 @@ impl BodyFrame {
     /// Bytes accepted directly by the queue; controlled frames count at acknowledgement.
     pub(super) fn queued_bytes(&self) -> u64 {
         match self {
-            Self::Data(body) | Self::Last(body) => u64::try_from(body.len()).unwrap_or(u64::MAX),
+            Self::Data(body) | Self::Last(body) | Self::Tracked(body, _) => {
+                u64::try_from(body.len()).unwrap_or(u64::MAX)
+            },
             Self::Controlled { .. } | Self::Trailers(_) => 0,
         }
     }
@@ -132,7 +146,7 @@ impl BodyFrame {
     /// Whether nothing follows this frame.
     pub(super) const fn ends_body(&self) -> bool {
         match self {
-            Self::Data(_) => false,
+            Self::Data(_) | Self::Tracked(..) => false,
             Self::Last(_) | Self::Trailers(_) => true,
             Self::Controlled { end, .. } => *end,
         }
@@ -241,6 +255,10 @@ fn next_frame(frame: Option<BodyFrame>, ended: &mut bool) -> Option<Result<Frame
 
     *ended = frame.ends_body();
     match frame {
+        BodyFrame::Tracked(chunk, accepted) => {
+            (accepted.0)();
+            Some(Ok(Frame::data(chunk)))
+        },
         BodyFrame::Data(chunk) => Some(Ok(Frame::data(chunk))),
         BodyFrame::Last(chunk) => (!chunk.is_empty()).then(|| Ok(Frame::data(chunk))),
         BodyFrame::Trailers(trailers) => Some(Ok(Frame::trailers(trailers))),

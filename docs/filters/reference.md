@@ -78,3 +78,15 @@ Built-in filters organized by protocol and category.
 |--------|---------|-------------|
 | [`sni_router`](tcp/traffic_management/sni_router.md) | - | Routes TCP connections by SNI hostname. |
 | [`tcp_load_balancer`](tcp/traffic_management/tcp_load_balancer.md) | - | Selects an upstream TCP endpoint using the cluster's configured strategy. |
+
+## UDP / Observability
+
+| Filter | Feature | Description |
+|--------|---------|-------------|
+| [`udp_access_log`](udp/observability/udp_access_log.md) | `udp-proxy` | Emit a structured summary on association close, including idle expiry. Each record contains the listener, cluster, client, destination, upstream, duration, close reason, and forwarded datagrams and bytes in each direction. |
+
+## UDP / Traffic Management
+
+| Filter | Feature | Description |
+|--------|---------|-------------|
+| [`udp_load_balancer`](udp/traffic_management/udp_load_balancer.md) | `udp-proxy` | Select a weighted endpoint using round robin or consistent hashing of the canonical client IP. When every endpoint is unhealthy, all are eligible. The listener's `udp.routing_mode` determines when selection runs. |

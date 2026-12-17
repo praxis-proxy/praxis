@@ -11,7 +11,7 @@ use praxis_filter::{
     FilterError, FilterPipeline, Rejection,
     managed_websocket::{
         ManagedWebSocketApplication, ManagedWebSocketContext, ManagedWebSocketDecision, ManagedWebSocketIo,
-        ManagedWebSocketMessage,
+        ManagedWebSocketMessage, SessionClosed,
     },
 };
 use tokio::sync::{mpsc, oneshot};
@@ -34,17 +34,66 @@ const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// Maximum time allotted to an application write or session teardown.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
+/// The original offer and its exclusive pipeline owner, if configured.
+pub(super) struct ManagedOffer {
+    /// Preserve preparation errors for an unreserved offer until an application claims it.
+    offer: pingora_core::Result<PreparedLocalWebSocket>,
+    /// Top-level filter index pinned before the request pipeline runs.
+    owner: Option<usize>,
+}
+
+/// Refuse malformed reserved requests before filters read or mutate the request.
+pub(super) fn prepare(
+    pipeline: &FilterPipeline,
+    request: &praxis_filter::Request,
+    session: &Session,
+    admitted: bool,
+) -> Result<Option<ManagedOffer>, Rejection> {
+    let owner = (request.method == http::Method::GET)
+        .then(|| pipeline.managed_websocket_owner(request.uri.path()))
+        .flatten();
+    if owner.is_some() && !has_routable_path(session.req_header()) {
+        return Err(Rejection::status(400));
+    }
+    let offer = (admitted && (owner.is_some() || pipeline.managed_websocket_candidates(None).next().is_some()))
+        .then(|| PreparedLocalWebSocket::prepare(session));
+    if owner.is_some() {
+        match offer.as_ref() {
+            None => return Err(Rejection::status(400)),
+            Some(Err(error)) => {
+                let status = match error.etype() {
+                    pingora_core::ErrorType::HTTPStatus(code) => *code,
+                    pingora_core::ErrorType::InvalidHTTPHeader => 400,
+                    _ => 500,
+                };
+                return Err(Rejection::status(status));
+            },
+            Some(Ok(_)) => {},
+        }
+    }
+    Ok(offer.map(|offer| ManagedOffer { offer, owner }))
+}
+
+/// Pingora assigns a synthetic root URI to opaque targets. Only an origin or
+/// absolute target has a path an application can reserve.
+fn has_routable_path(request: &pingora_http::RequestHeader) -> bool {
+    use pingora_http::authority::{RawTargetAuthority, raw_target_authority};
+    let raw = request.raw_path();
+    request.raw_path_is_utf8()
+        && (raw.starts_with(b"/") || matches!(raw_target_authority(raw), RawTargetAuthority::Absolute { .. }))
+}
+
 /// Offer the handshake to claim-capable filters that ran in the request phase.
 pub(super) async fn dispatch(
     pipeline: &FilterPipeline,
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
-    offer: pingora_core::Result<PreparedLocalWebSocket>,
+    ManagedOffer { offer, owner }: ManagedOffer,
 ) -> pingora_core::Result<bool> {
     if ctx.rewritten_path.is_some() {
-        return Ok(false);
+        return Box::pin(finish_unclaimed(session, ctx, owner)).await;
     }
-    for (index, filter) in pipeline.managed_websocket_claimants() {
+    for (index, filter) in pipeline.managed_websocket_candidates(owner.as_ref()) {
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
@@ -55,16 +104,22 @@ pub(super) async fn dispatch(
                 return Box::pin(reject(session, ctx, rejection)).await;
             },
             ManagedWebSocketDecision::Claim(application) => {
-                return Box::pin(run_claim(
-                    pipeline,
-                    session,
-                    ctx,
-                    offer?,
-                    ClaimedApplication { application, context },
-                ))
-                .await;
+                let claim = ClaimedApplication::new(pipeline, index, ctx, application, context);
+                return Box::pin(run_claim(pipeline, session, ctx, offer?, claim)).await;
             },
         }
+    }
+    Box::pin(finish_unclaimed(session, ctx, owner)).await
+}
+
+/// Keep a reserved GET local when its owner cannot accept the upgrade.
+async fn finish_unclaimed(
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+    owner: Option<usize>,
+) -> pingora_core::Result<bool> {
+    if owner.is_some() {
+        return reject(session, ctx, Rejection::status(403)).await;
     }
     Ok(false)
 }
@@ -86,6 +141,42 @@ struct ClaimedApplication {
     application: Box<dyn ManagedWebSocketApplication>,
     /// Context delivered to the application after commitment.
     context: ManagedWebSocketContext,
+    /// Notifies the application that the transport is closing.
+    closing: tokio::sync::watch::Sender<()>,
+}
+
+impl ClaimedApplication {
+    /// Attach capabilities owned by the application that accepted the handshake.
+    fn new(
+        pipeline: &FilterPipeline,
+        index: usize,
+        ctx: &PingoraRequestCtx,
+        application: Box<dyn ManagedWebSocketApplication>,
+        mut context: ManagedWebSocketContext,
+    ) -> Self {
+        #[cfg(not(feature = "chain-binding"))]
+        let _ = (pipeline, index, ctx);
+        #[cfg(feature = "chain-binding")]
+        context.attach_outbound_http(praxis_filter::OutboundHttpClient::for_managed_websocket(
+            pipeline,
+            index,
+            praxis_filter::SubrequestRuntime::new(
+                ctx.client_addr,
+                ctx.downstream_tls,
+                ctx.peer_identity.clone(),
+                ctx.request_start,
+            )
+            .with_socket_addresses(ctx.client_socket_addr, ctx.local_socket_addr),
+            context.identity().cloned(),
+        ));
+        let (closing, closed) = tokio::sync::watch::channel(());
+        context.attach_close_receiver(closed);
+        Self {
+            application,
+            context,
+            closing,
+        }
+    }
 }
 
 /// Run response policy and release upstream reservations before taking over.
@@ -115,6 +206,7 @@ async fn run_claim(
         WebSocketSession::new(transport),
         claim.application,
         claim.context,
+        claim.closing,
         ctx.lifecycle.as_ref(),
     ))
     .await
@@ -144,6 +236,7 @@ async fn drive(
     mut wire: WebSocketSession<'_>,
     application: Box<dyn ManagedWebSocketApplication>,
     context: ManagedWebSocketContext,
+    closing: tokio::sync::watch::Sender<()>,
     lifecycle: Option<&LifecycleHandle>,
 ) -> bool {
     let (inbound, incoming) = mpsc::channel(1);
@@ -158,6 +251,7 @@ async fn drive(
         },
         result = relay(&mut wire, &inbound, &mut outbound) => result,
     };
+    drop(closing);
     drop(inbound);
     drop(outbound);
     let Some(result) = result else {
@@ -219,18 +313,6 @@ async fn relay(
         }
     }
 }
-
-/// A send raced with orderly session teardown.
-#[derive(Debug)]
-struct SessionClosed;
-
-impl std::fmt::Display for SessionClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WebSocket session ended")
-    }
-}
-
-impl std::error::Error for SessionClosed {}
 
 /// Recognize closure even when the application wraps the send error.
 fn is_session_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
@@ -296,6 +378,20 @@ mod tests {
 
     use super::*;
     use crate::http::pingora::local_upgrade::LocalWebSocket;
+
+    #[test]
+    fn reservations_require_an_actual_path() -> pingora_core::Result<()> {
+        for (target, routable) in [
+            ("/", true),
+            ("http://example.test/echo?lane=1", true),
+            ("opaque:without-authority", false),
+            ("relative", false),
+        ] {
+            let request = pingora_http::RequestHeader::build("GET", target.as_bytes(), None)?;
+            assert_eq!(has_routable_path(&request), routable, "{target}");
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn peer_close_cleanup_timeout_reports_failure() {

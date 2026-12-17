@@ -260,6 +260,12 @@ fn emit_version_env() {
     println!("cargo:rustc-env=PRAXIS_VERSION={version}");
     println!("cargo:rustc-env=PRAXIS_POLICY_FEATURES={}", policy_features());
     println!("cargo:rustc-env=PRAXIS_NETWORK_BACKEND={}", network_backend());
+    let udp = if cfg!(feature = "udp-proxy") {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    println!("cargo:rustc-env=PRAXIS_UDP_PROXY={udp}");
 }
 
 /// The network backend this build compiled in, `hyper` or `pingora`, which

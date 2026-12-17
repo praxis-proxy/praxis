@@ -10,6 +10,8 @@ CONTAINER_ENGINE ?= $(shell command -v podman 2>/dev/null || command -v docker 2
 # The dated nightly that rustfmt runs on. CI's lint job pins the same date in
 # the conventions repo's setup-rust-lint action; bump the two together.
 NIGHTLY_VERSION  := nightly-2026-03-28
+# cargo-fuzz version fuzz.yaml installs; bump the two together.
+CARGO_FUZZ_VERSION := 0.13.2
 V                ?=
 
 UNAME_S := $(shell uname -s | tr A-Z a-z)
@@ -40,6 +42,7 @@ RUST_TARGETS := all build release check \
 	test-security-hyper test-resilience-hyper \
 	run-echo run-debug
 NIGHTLY_FMT_TARGETS  := lint lint-fips lint-hyper fmt
+NIGHTLY_FUZZ_TARGETS := fuzz fuzz-build
 CMAKE_TARGETS := all build release check \
 	test test-unit test-harness \
 	test-schema test-integration test-conformance \
@@ -72,6 +75,7 @@ LINT_EXTRA_CMDS := typos taplo shellcheck actionlint
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
 	bench build-benches \
+	fuzz fuzz-build \
 	lint lint-containers lint-extra generate-filter-docs fmt doc audit semver publish-dry-run publish \
 	mutants \
 	coverage coverage-check \
@@ -90,6 +94,7 @@ LINT_EXTRA_CMDS := typos taplo shellcheck actionlint
 	check-prereqs \
 	check-prereqs-cmake \
 	check-prereqs-extra \
+	check-prereqs-fuzz \
 	check-prereqs-nightly \
 	check-prereqs-nightly-toolchain \
 	setup-hooks \
@@ -126,10 +131,16 @@ check-prereqs-nightly: check-prereqs-nightly-toolchain
 		echo "rustfmt is not installed for $(NIGHTLY_VERSION) — run \"rustup component add --toolchain $(NIGHTLY_VERSION) rustfmt\"" >&2; \
 		exit 1; \
 	}
+check-prereqs-fuzz: check-prereqs-nightly-toolchain
+	@cargo +$(NIGHTLY_VERSION) fuzz --version >/dev/null 2>&1 || { \
+		echo "cargo-fuzz is not installed — run \"cargo install cargo-fuzz --version $(CARGO_FUZZ_VERSION) --locked\" (see docs/developing/getting-started.md)" >&2; \
+		exit 1; \
+	}
 
 $(RUST_TARGETS): check-prereqs
 $(CMAKE_TARGETS): check-prereqs-cmake
 $(NIGHTLY_FMT_TARGETS): check-prereqs-nightly
+$(NIGHTLY_FUZZ_TARGETS): check-prereqs-fuzz
 
 # -------------------------------------------------------------------
 # Build
@@ -170,10 +181,11 @@ check-features: ## check each optional feature on its own
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
-	@for f in policy-builtins config-reload admin-api otel basic-auth-filter \
+	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
+	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
-	          access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions; do \
+	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config; do \
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
 		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \
 	done
@@ -682,8 +694,8 @@ fips-signature-store: $(_FIPS_CHECK_DEP) ## point podman at Red Hat's signature 
 	$(FIPS_CHECK) signature-store --install
 
 fips-verify-image: $(_FIPS_CHECK_DEP) | require-podman ## verify the pinned UBI 9 base images (digest + signature)
-	$(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_IMAGE)
-	$(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_MINIMAL_IMAGE)
+	sh xtask/assets/fips/verify-image.sh $(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_IMAGE)
+	sh xtask/assets/fips/verify-image.sh $(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_MINIMAL_IMAGE)
 
 # The two base images, one per line: what the FIPS workflow hands the
 # cargo-fips-check action, so the digests live only here and in
@@ -838,7 +850,7 @@ HYPER_CARGO_ARGS        := -p praxis-proxy --no-default-features --features $(HY
 # TLS health probes and the forward-proxy runtime select Pingora's transport
 # and cannot join a hyper build.
 hyper-suite-features = $(shell $(XTASK_FIPS) features --except pingora --except tls-health-check \
-	--except forward-proxy $(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
+	--except forward-proxy --except managed-websocket $(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
 HYPER_BIN               := PRAXIS_BIN=$(abspath $(HYPER_TARGET_DIR))/debug/praxis
 # The parity record: tests that do not pass on hyper yet, one per line with
 # its bucket in a comment, skipped by name so the suites stay untouched. A
@@ -871,6 +883,8 @@ test-hyper: ## unit tests resolved as the hyper build
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-proxy -p praxis-proxy-protocol -p praxis-proxy-core \
 		--features $(HYPER_FEATURES_QUALIFIED) $(_NOCAPTURE)
+	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
+		-p praxis-proxy-protocol --features hyper,bandwidth --lib $(_NOCAPTURE)
 
 # The suites on hyper. The proxy each suite starts in process is the hyper
 # build, and the tests that spawn the binary get the hyper binary through
@@ -899,7 +913,7 @@ test-harness-hyper: ## shared test utility self-checks on hyper
 
 test-schema-hyper: ## config parsing + example validation suite on hyper
 	$(call require-features,$(call hyper-suite-features,praxis-tests-schema))
-	$(call build-test-binary,$(HYPER_CARGO_ARGS)) \
+	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy) \
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-tests-schema --features $(call hyper-suite-features,praxis-tests-schema) $(HYPER_TEST_ARGS)
 
@@ -911,13 +925,13 @@ test-security-hyper: ## security suite on hyper
 
 test-resilience-hyper: ## resilience suite on hyper
 	$(call require-features,$(call hyper-suite-features,praxis-tests-resilience))
-	$(call build-test-binary,$(HYPER_CARGO_ARGS)) \
+	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy) \
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-tests-resilience --features $(call hyper-suite-features,praxis-tests-resilience) $(HYPER_TEST_ARGS)
 
 test-conformance-hyper: $(H2SPEC) ## RFC conformance suite on hyper (fetches h2spec)
 	$(call require-features,$(call hyper-suite-features,praxis-tests-conformance))
-	$(call build-test-binary,$(HYPER_CARGO_ARGS)) \
+	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy) \
 	PATH="$(BINUTILS_PATH):$(PATH)" cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-tests-conformance --features $(call hyper-suite-features,praxis-tests-conformance) $(HYPER_TEST_ARGS)
 
@@ -1028,7 +1042,8 @@ test-integration: ## schema, security, resilience and integration suites
 		$(_NOCAPTURE)
 
 test-conformance: $(H2SPEC) ## RFC conformance suite (fetches h2spec)
-	PATH="$(BINUTILS_PATH):$(PATH)" cargo test -p praxis-tests-conformance $(_NOCAPTURE)
+	$(call require-features,$(call package-features,praxis-tests-conformance))
+	PATH="$(BINUTILS_PATH):$(PATH)" cargo test -p praxis-tests-conformance --features $(call package-features,praxis-tests-conformance) $(_NOCAPTURE)
 
 test-security-suite: ## security suite
 	$(call require-features,$(call package-features,praxis-tests-security))
@@ -1083,6 +1098,26 @@ bench: $(VEGETA) $(FORTIO_DEP) ## Criterion microbenchmarks
 	PATH="$(BINUTILS_PATH):$(PATH)" cargo bench -p praxis-tests-benches
 
 # -------------------------------------------------------------------
+# Fuzz
+# -------------------------------------------------------------------
+FUZZ_DURATION ?= 120
+
+##@ Fuzz
+fuzz: ## run every fuzz target in tests/fuzz/fuzz_targets for FUZZ_DURATION seconds (needs cargo-fuzz, nightly)
+	@for target_src in tests/fuzz/fuzz_targets/*.rs; do \
+		target=$$(basename "$$target_src" .rs); \
+		mkdir -p "tests/fuzz/corpus/$$target"; \
+		corpus_dirs="tests/fuzz/corpus/$$target"; \
+		[ -d "tests/fuzz/seeds/$$target" ] && corpus_dirs="$$corpus_dirs tests/fuzz/seeds/$$target"; \
+		cargo +$(NIGHTLY_VERSION) fuzz run --fuzz-dir tests/fuzz "$$target" $$corpus_dirs \
+			-- -max_total_time=$(FUZZ_DURATION) || exit 1; \
+	done
+
+fuzz-build: ## build every fuzz target without running it
+	cargo +$(NIGHTLY_VERSION) metadata --locked --format-version 1 --manifest-path tests/fuzz/Cargo.toml >/dev/null
+	cargo +$(NIGHTLY_VERSION) fuzz build --fuzz-dir tests/fuzz
+
+# -------------------------------------------------------------------
 # Quality
 # -------------------------------------------------------------------
 
@@ -1120,7 +1155,7 @@ lint-containers: ## builder and runtime Alpine releases match
 lint-extra: check-prereqs-extra ## typos + taplo + shellcheck + actionlint
 	typos
 	taplo fmt --check
-	shellcheck .hooks/pre-commit
+	shellcheck .hooks/pre-commit xtask/assets/fips/verify-image.sh
 	actionlint
 
 generate-filter-docs: ## regenerate the per-filter docs under docs/filters/

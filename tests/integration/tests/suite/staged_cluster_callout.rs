@@ -484,12 +484,20 @@ fn unknown_cluster_fails_config_load() {
 
 #[test]
 fn cluster_callout_pinned_to_the_first_dialed_endpoint_stays_there() {
-    let first = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst");
-    let second = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond");
+    let first = start_raw_backend("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nfirst");
+    let second = start_raw_backend("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nsecond");
     let cluster = cluster_yaml(&[first.port(), second.port()], "");
     let unpinned = start_full_proxy_with_registry(&config(free_port(), "[]", &cluster, Mode::Buffered), &registry());
-    let rotating: Vec<String> = (0..2).map(|_| http_get(unpinned.addr(), "/", None).1).collect();
-    assert_ne!(rotating[0], rotating[1], "without a pin, round robin spreads callouts");
+    let mut replies = [
+        http_get(unpinned.addr(), "/", None),
+        http_get(unpinned.addr(), "/", None),
+    ];
+    replies.sort();
+    assert_eq!(
+        replies,
+        [(200, "first".to_owned()), (200, "second".to_owned())],
+        "without a pin both endpoints must answer"
+    );
 
     let proxy = start_full_proxy_with_registry(&config(free_port(), "[]", &cluster, Mode::Sticky), &registry());
     let (status, chosen) = http_get(proxy.addr(), "/", None);
@@ -501,4 +509,44 @@ fn cluster_callout_pinned_to_the_first_dialed_endpoint_stays_there() {
             "pinned callout {call} returns to the endpoint the first one dialed"
         );
     }
+}
+
+#[tokio::test]
+async fn resolved_cluster_callout_runs_outside_a_pipeline_build() {
+    praxis_test_utils::ensure_crypto_provider();
+    let (backend, log) = start_recording_backend(|_| b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok".to_vec());
+    let declared: praxis_core::config::Cluster =
+        serde_yaml::from_str(&format!("name: store\nendpoints: [\"127.0.0.1:{}\"]", backend.port())).unwrap();
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(StagedCluster::new(&target));
+    let outbound = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
+    let client =
+        praxis_core::subrequest::SubRequestClient::new(praxis_core::subrequest::SubRequestConnector::new(1, None));
+    let downstream = SubrequestRuntime::new(None, false, None, Instant::now());
+    let executor = FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1 << 20, Duration::from_secs(5));
+    let request = SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/object"),
+        headers: http::HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+
+    let response = Box::pin(executor.run(
+        &Arc::new(outbound),
+        &request,
+        extensions,
+        Instant::now() + Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+
+    let CalloutResponse::Buffered(response) = response else {
+        panic!("expected a buffered response");
+    };
+    assert_eq!(response.status, 201, "the callout reached the resolved cluster");
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "the backend received exactly one request");
+    let line = &seen.first().unwrap().request_line;
+    assert!(line.starts_with("GET /object "), "the backend saw the callout: {line}");
 }

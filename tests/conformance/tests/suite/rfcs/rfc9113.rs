@@ -5,13 +5,113 @@
 //!
 //! [RFC 9113]: https://datatracker.ietf.org/doc/html/rfc9113
 
-use praxis_core::config::Config;
+use std::{sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue};
+use praxis_core::{
+    config::{Config, UpstreamHttpVersion},
+    egress::PeerSpec,
+    subrequest::{StreamLimits, StreamingSubResponse, SubRequest, SubRequestClient, SubRequestConnector},
+};
 use praxis_test_utils::{free_port, simple_proxy_yaml, start_proxy, wait_for_http2};
 
 use super::test_utils::{
     h2c_get, start_417_backend, start_custom_response_header_backend, start_hop_by_hop_backend, start_redirect_backend,
     start_request_line_echo_backend, start_te_backend, start_uppercase_header_backend,
 };
+
+// -----------------------------------------------------------------------------
+// RFC 9113 Section 8.1 - HTTP Message Framing (DATA then trailers)
+// -----------------------------------------------------------------------------
+
+/// [RFC 9113 Section 8.1]: a response may end with a HEADERS frame carrying
+/// trailers after DATA. The sub-request client must drain that trailer block
+/// before treating the stream as complete, expose the trailers on a buffered
+/// response, and finish a streaming read without `upstream closed without
+/// clean EOF`.
+///
+/// [RFC 9113 Section 8.1]: https://datatracker.ietf.org/doc/html/rfc9113#section-8.1
+#[tokio::test]
+async fn rfc9113_subrequest_h2_body_then_trailers_completes_cleanly() {
+    praxis_tls::provider::install();
+    let (addr, backend) = spawn_h2_backend_body_then_trailers(b"payload", "0").await;
+    let client = SubRequestClient::new(SubRequestConnector::new(1, None));
+    let peer = h2_peer(addr);
+    let request = SubRequest {
+        method: http::Method::GET,
+        uri: "/rfc9113-trailers".parse().unwrap(),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+    };
+
+    let buffered = Box::pin(client.execute(&peer, &request, 1024, Duration::from_secs(5), None))
+        .await
+        .expect("buffered DATA then trailers must complete cleanly");
+    assert_eq!(buffered.status, 200, "final :status remains 200");
+    assert_eq!(buffered.body.as_ref(), b"payload", "DATA octets are preserved");
+    let trailers = buffered.trailers.expect("trailer HEADERS block must be exposed");
+    assert_eq!(
+        trailers.get("grpc-status").map(HeaderValue::as_bytes),
+        Some(b"0".as_slice()),
+        "terminal trailers survive after body DATA"
+    );
+
+    let limits = StreamLimits {
+        idle_timeout: Duration::from_secs(5),
+        max_stream_duration: None,
+        max_total_bytes: None,
+    };
+    let StreamingSubResponse { mut body, .. } =
+        Box::pin(client.send_streaming(&peer, &request, Duration::from_secs(5), limits, None))
+            .await
+            .expect("streaming header exchange must succeed");
+    let mut collected = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.expect("streaming body read") {
+        collected.extend_from_slice(&chunk);
+    }
+    assert_eq!(collected, b"payload", "streaming path drains DATA then trailers");
+    assert!(body.is_done(), "streaming EOF is clean after trailer drain");
+    drop(body);
+    backend.abort();
+}
+
+fn h2_peer(addr: std::net::SocketAddr) -> PeerSpec {
+    let mut peer = PeerSpec::plain(addr);
+    Arc::make_mut(&mut peer.connection).http_version = UpstreamHttpVersion::H2;
+    peer
+}
+
+async fn spawn_h2_backend_body_then_trailers(
+    body: &'static [u8],
+    grpc_status: &'static str,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let (std_listener, port) = praxis_test_utils::net::port::bind_unique_port();
+    std_listener.set_nonblocking(true).expect("set non-blocking");
+    let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                while let Some(result) = connection.accept().await {
+                    let (_, mut respond) = result.unwrap();
+                    let response = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send_stream = respond.send_response(response, false).unwrap();
+                    send_stream.send_data(Bytes::from_static(body), false).unwrap();
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", HeaderValue::from_static(grpc_status));
+                    send_stream.send_trailers(trailers).unwrap();
+                }
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    (addr, handle)
+}
 
 // -----------------------------------------------------------------------------
 // RFC 9113 Section 8.2.2 - H2 Connection-Specific Header Rejection

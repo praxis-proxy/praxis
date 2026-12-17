@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    construction::refuse_query_credentials_with_delegation,
+    construction::refuse_forwarded_query_credentials,
     feature_tests::{filter_config, write_policy},
     filter::{PolicyFilter, attach_delegated_tokens},
 };
@@ -451,13 +451,67 @@ fn ordered_delegation_strips_inbound_and_yields_to_assertions() {
         http: Some(Arc::new(HttpExtension::default())),
         ..Default::default()
     };
-    apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+    apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
     assert!(
         ctx.request_headers_to_set.is_empty(),
         "assertions govern delegated headers"
     );
     assert!(
         matches!(ctx.pre_read_mutations.last(), Some(TrustedHeaderMutation::Remove(name)) if name == "authorization")
+    );
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "delegation and assertion ordering regression")]
+fn a_credential_mapping_leaves_a_delegated_token_in_place() {
+    use http::HeaderValue;
+    use ppe::praxis_policy_core::{
+        assertions::Direction,
+        extensions::{Credential, HttpExtension},
+    };
+
+    use super::assertions::{GovernedNames, apply_request_assertions};
+
+    let config = ppe::praxis_policy_core::config::parse_config(
+        "secrets:
+  providers: { mounts: { kind: file, base_dir: /run/secrets } }
+  values: { openai_key: { provider: mounts, ref: openai-provider/token } }
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: openai-provider, namespace: grid, key: token } }
+            secret: openai_key
+            clusters: [openai]
+            present: bearer
+",
+    )
+    .expect("credential mapping");
+    let governed = GovernedNames::from_config(&config, Direction::Request);
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers
+        .insert("authorization", HeaderValue::from_static("Bearer caller-token"));
+    let mut ctx = make_filter_context(&req);
+    let mut ext = delegation_extensions(Credential::Header {
+        name: "Authorization".to_owned(),
+    });
+    ext.http = Some(Arc::new(HttpExtension {
+        request_headers: [("authorization".to_owned(), "Bearer caller-token".to_owned())].into(),
+        ..HttpExtension::default()
+    }));
+
+    assert_eq!(
+        attach_delegated_tokens(&mut ctx, Some(&ext)).expect("delegation attaches"),
+        1
+    );
+    apply_request_assertions(&mut ctx, Some(&ext), &governed, None);
+
+    assert!(
+        matches!(ctx.request_headers_to_set.as_slice(), [(name, value)]
+            if name == "authorization" && value == "Bearer delegated-secret"),
+        "the caller's token must not replace the delegated one: {:?}",
+        ctx.request_headers_to_set
     );
 }
 
@@ -469,7 +523,7 @@ fn a_query_credential_beside_delegation_is_refused_at_construction() {
         .replace("{keys}", "/unused.yaml")
         .replace("global:\n", &format!("{DELEGATOR}global:\n"));
     let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
-    let error = refuse_query_credentials_with_delegation(&parsed)
+    let error = refuse_forwarded_query_credentials(&parsed)
         .expect_err("a query credential beside delegation must be refused")
         .to_string();
     assert!(
@@ -486,7 +540,7 @@ fn a_query_credential_beside_delegation_is_refused_at_construction() {
     let header = yaml.replace(QUERY_CREDENTIAL, HEADER_CREDENTIAL);
     let parsed = ppe::praxis_policy_core::config::parse_config(&header).expect("the fixture parses");
     assert!(
-        refuse_query_credentials_with_delegation(&parsed).is_ok(),
+        refuse_forwarded_query_credentials(&parsed).is_ok(),
         "a header credential can be stripped, so delegation is allowed"
     );
 }
@@ -562,7 +616,7 @@ fn assertion_removal_does_not_repeat_remove_only_mutations() {
             &mut ctx.pre_read_mutations
         };
         log.push(crate::TrustedHeaderMutation::Remove(name.clone()));
-        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
         assert_eq!(counts, (0, 0), "an existing removal alone needs no policy operation");
         assert!(ctx.request_headers_to_remove.is_empty(), "no redundant grouped removal");
         assert_eq!(ctx.resolve_trusted_header(&name).expect("valid header"), None);
@@ -582,7 +636,7 @@ fn assertion_removal_strips_values_reintroduced_after_a_prior_removal() {
         ctx.prior_pre_read_mutations
             .push(crate::TrustedHeaderMutation::Remove(name.clone()));
         ctx.pre_read_mutations.push(mutation);
-        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
         assert_eq!(counts, (0, 1), "the reintroduced value needs a policy removal");
         assert_eq!(
             ctx.resolve_trusted_header(&name).expect("valid header"),
@@ -601,10 +655,43 @@ fn assertion_removal_still_governs_original_headers_after_a_prior_removal() {
     let mut ctx = make_filter_context(&req);
     ctx.prior_pre_read_mutations
         .push(crate::TrustedHeaderMutation::Remove(name.clone()));
-    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
     assert_eq!(counts, (0, 1), "the original header remains governed");
     assert_eq!(ctx.request_headers_to_remove, vec![name.clone()]);
     assert_eq!(ctx.resolve_trusted_header(&name).expect("valid header"), None);
+}
+
+#[test]
+fn assertion_removal_covers_a_header_whose_value_is_not_text() {
+    let (governed, rendered) = removal_assertion_contract(None);
+    let name = http::HeaderName::from_static("x-secret-token");
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers.insert(
+        name.clone(),
+        HeaderValue::from_bytes(b"spoofed\xff").expect("an opaque value"),
+    );
+    for removed_earlier in [false, true] {
+        let mut ctx = make_filter_context(&req);
+        if removed_earlier {
+            ctx.request_header_mutations
+                .push(crate::TrustedHeaderMutation::Remove(name.clone()));
+        }
+        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+        assert_eq!(counts, (0, 1), "removed_earlier={removed_earlier}");
+        assert_eq!(ctx.request_headers_to_remove, vec![name.clone()]);
+    }
+}
+
+#[test]
+fn an_assertion_that_cannot_be_sent_removes_the_inbound_header() {
+    let (governed, rendered) = removal_assertion_contract(Some("line\nbreak"));
+    let name = http::HeaderName::from_static("x-secret-token");
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers.insert(name.clone(), HeaderValue::from_static("spoofed"));
+    let mut ctx = make_filter_context(&req);
+    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+    assert_eq!(counts, (0, 1));
+    assert_eq!(ctx.request_headers_to_remove, vec![name]);
 }
 
 #[test]
@@ -615,7 +702,7 @@ fn assertion_removal_does_not_suppress_a_rendered_replacement() {
     let mut ctx = make_filter_context(&req);
     ctx.pre_read_mutations
         .push(crate::TrustedHeaderMutation::Remove(name.clone()));
-    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
     assert_eq!(counts, (1, 0), "rendered assertions still replace earlier removals");
     assert_eq!(
         ctx.resolve_trusted_header(&name).expect("valid header").as_deref(),

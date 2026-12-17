@@ -22,6 +22,13 @@ use quote::ToTokens as _;
 use crate::paths::workspace_root;
 
 // -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Protocol directories used for discovery and stale-page checks.
+const FILTER_PROTOCOLS: &[&str] = &["http", "tcp", "udp"];
+
+// -----------------------------------------------------------------------------
 // CLI Arguments
 // -----------------------------------------------------------------------------
 
@@ -116,7 +123,7 @@ fn collect_stale_doc_paths(root: &Path, docs_dir: &Path, all_filters: &[FilterEn
 
 /// A filter with its location metadata for output path construction.
 struct FilterEntry {
-    /// Protocol name (`http` or `tcp`).
+    /// Protocol name (`http`, `tcp`, or `udp`).
     protocol: String,
     /// Category slug (e.g. `traffic_management`).
     category: String,
@@ -367,7 +374,7 @@ fn discover_all_filters(root: &Path, shared_items: &ModuleItems) -> Vec<FilterEn
     let feature_requirements = discover_feature_requirements(root);
     let mut entries = Vec::new();
 
-    for protocol in &["http", "tcp"] {
+    for protocol in FILTER_PROTOCOLS {
         let proto_dir = builtins.join(protocol);
         let Ok(dir_entries) = fs::read_dir(&proto_dir) else {
             continue;
@@ -512,12 +519,12 @@ fn discover_feature_requirements(root: &Path) -> BTreeMap<String, String> {
         };
         if !matches!(
             function.sig.ident.to_string().as_str(),
-            "register_http_builtins" | "register_tcp_builtins"
+            "register_http_builtins" | "register_tcp_builtins" | "register_udp_builtins"
         ) {
             continue;
         }
         for stmt in &function.block.stmts {
-            if let Some((name, feature)) = feature_requirement_from_stmt(stmt) {
+            if let Some((name, feature)) = feature_requirement_from_stmt(stmt, &function.attrs) {
                 features.insert(name, feature);
             }
         }
@@ -526,11 +533,11 @@ fn discover_feature_requirements(root: &Path) -> BTreeMap<String, String> {
 }
 
 /// Extract `(filter_name, feature)` from a cfg-gated registration statement.
-fn feature_requirement_from_stmt(stmt: &syn::Stmt) -> Option<(String, String)> {
+fn feature_requirement_from_stmt(stmt: &syn::Stmt, attrs: &[syn::Attribute]) -> Option<(String, String)> {
     let syn::Stmt::Expr(expr, _) = stmt else {
         return None;
     };
-    let feature = cfg_feature_from_expr(expr)?;
+    let feature = cfg_feature_from_expr(expr).or_else(|| cfg_feature_from_attrs(attrs))?;
     let filter_name = filter_name_from_register_call(expr)?;
     Some((filter_name, feature))
 }
@@ -543,8 +550,7 @@ fn cfg_feature_from_expr(expr: &syn::Expr) -> Option<String> {
     }
 }
 
-/// Extract the filter name from `register_http*(..., "name", ...)` or
-/// `register_tcp*(..., "name", ...)` registration utility calls.
+/// Extract the filter name from a protocol-specific registration call.
 fn filter_name_from_register_call(expr: &syn::Expr) -> Option<String> {
     let syn::Expr::Call(call) = expr else {
         return None;
@@ -555,6 +561,7 @@ fn filter_name_from_register_call(expr: &syn::Expr) -> Option<String> {
     let function_name = func.path.segments.last()?.ident.to_string();
     if !function_name.starts_with("register_http")
         && !function_name.starts_with("register_tcp")
+        && !function_name.starts_with("register_udp")
         && function_name != "register_dual_security"
     {
         return None;
@@ -2085,6 +2092,7 @@ fn format_title(category_name: &str) -> String {
                 .map(|w| match w {
                     "ai" => "AI".to_owned(),
                     "tcp" => "TCP".to_owned(),
+                    "udp" => "UDP".to_owned(),
                     "ip" => "IP".to_owned(),
                     "http" => "HTTP".to_owned(),
                     other => capitalize(other),
@@ -2117,7 +2125,7 @@ fn capitalize(s: &str) -> String {
 fn remove_stale_docs(root: &Path, docs_dir: &Path, entries: &[FilterEntry]) {
     let expected = build_expected_paths(docs_dir, entries);
 
-    for protocol in &["http", "tcp"] {
+    for protocol in FILTER_PROTOCOLS {
         let proto_dir = docs_dir.join(protocol);
         if !proto_dir.is_dir() {
             continue;
@@ -2130,7 +2138,7 @@ fn remove_stale_docs(root: &Path, docs_dir: &Path, entries: &[FilterEntry]) {
 fn check_for_stale_files(root: &Path, docs_dir: &Path, entries: &[FilterEntry], stale: &mut Vec<PathBuf>) {
     let expected = build_expected_paths(docs_dir, entries);
 
-    for protocol in &["http", "tcp"] {
+    for protocol in FILTER_PROTOCOLS {
         let proto_dir = docs_dir.join(protocol);
         if !proto_dir.is_dir() {
             continue;

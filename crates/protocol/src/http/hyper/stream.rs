@@ -34,8 +34,11 @@ use super::{
 };
 use crate::http::pingora::{
     handler::{
-        health_util::ErrorOrigin, hop_by_hop::strip_reserved_internal_header_map,
-        response_body_filter::run_response_body, response_trailer_filter, response_trailers,
+        bandwidth::{cancel_upload_hold, release_upload, upload_release_at},
+        health_util::ErrorOrigin,
+        hop_by_hop::strip_reserved_internal_header_map,
+        response_body_filter::run_response_body,
+        response_trailer_filter, response_trailers,
     },
     metrics,
 };
@@ -97,8 +100,10 @@ pub(super) enum Start {
         ends: bool,
     },
 
-    /// The body ended before any chunk.
-    Ended,
+    /// The body ended before any chunk; the trailer and end-of-stream
+    /// filters already ran, before the head was committed, and these are
+    /// the frames that finish the client's body.
+    Ended(FinalFrames),
 
     /// Nothing read yet.
     Fresh,
@@ -108,47 +113,75 @@ impl Relaying {
     /// Filter one upstream chunk and hand it to the client.
     async fn deliver(&mut self, chunk: Bytes) -> Result<(), Ended> {
         let mut body = Some(chunk);
-        run_response_body(&self.flight.pipeline, &mut body, false, &mut self.flight.ctx).map_err(Ended::Filter)?;
+        self.filter(&mut body, false).await?;
         match body {
-            Some(chunk) => self.relay.data(chunk).await.map_err(|_gone| Ended::ClientGone),
+            Some(chunk) => self.write_during_upload(chunk).await,
             None => Ok(()),
         }
     }
 
     /// The upstream body ended: finish body and trailer filtering, then end
     /// the client's body with both output channels intact.
-    ///
-    /// The shared trailer path dispatches synthetic EOF before trailer
-    /// filters (including gRPC-Web), retaining its output and marking the
-    /// body complete. The check below runs EOF only when that path did not,
-    /// so final bytes are neither discarded nor produced twice.
     async fn deliver_end(&mut self) -> Ended {
-        let (produced, trailers) = match self.take_trailers() {
-            Ok(value) => value,
-            Err(reason) => return Ended::Filter(reason),
-        };
-        let mut body = None;
-        if !self.flight.ctx.response_delivery_complete
-            && let Err(reason) = run_response_body(&self.flight.pipeline, &mut body, true, &mut self.flight.ctx)
-        {
-            return Ended::Filter(reason);
+        let relay = self.relay.clone();
+        let frames = Box::pin(final_frames(&mut self.flight, &mut self.session));
+        match unless_gone(&relay, frames).await {
+            Some(Ok(frames)) => self.send_final(frames).await,
+            Some(Err(reason)) => Ended::Filter(reason),
+            None => self.client_gone(),
         }
+    }
+
+    /// Write the final body bytes, then end the client's body with the
+    /// trailers or their replacement.
+    async fn send_final(&mut self, frames: FinalFrames) -> Ended {
+        let FinalFrames {
+            body,
+            replacement,
+            trailers,
+        } = frames;
         if let Some(chunk) = body
-            && self.relay.data(chunk).await.is_err()
+            && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
         {
-            return Ended::ClientGone;
+            return ended;
         }
-        end_with(&self.relay, produced, trailers).await
+        end_with(&self.relay, replacement, trailers).await
     }
 
     /// The upstream body ended with `last`: run the end-of-stream body
     /// filters over it and end the client's body.
     async fn deliver_last(&mut self, last: Bytes) -> Ended {
         let mut body = Some(last);
-        if let Err(reason) = run_response_body(&self.flight.pipeline, &mut body, true, &mut self.flight.ctx) {
-            return Ended::Filter(reason);
+        if let Err(ended) = self.filter(&mut body, true).await {
+            return ended;
         }
-        end_with(&self.relay, body, None).await
+        if let Some(chunk) = body
+            && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
+        {
+            return ended;
+        }
+        end_with(&self.relay, None, None).await
+    }
+
+    /// Run the response body filters on `body` unless the client leaves first.
+    async fn filter(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> Result<(), Ended> {
+        let hooks = Box::pin(run_response_body(
+            &self.flight.pipeline,
+            body,
+            end_of_stream,
+            &mut self.flight.ctx,
+        ));
+        match unless_gone(&self.relay, hooks).await {
+            Some(filtered) => filtered.map_err(Ended::Filter),
+            None => Err(self.client_gone()),
+        }
+    }
+
+    /// The client left while a response hook was pending: refund the hook's
+    /// uncommitted download grant.
+    fn client_gone(&mut self) -> Ended {
+        praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
+        Ended::ClientGone
     }
 
     /// Filter and queue one more frame of the client's body.
@@ -166,14 +199,14 @@ impl Relaying {
     }
 
     /// Wait for whatever happens next: the client leaving, an upstream
-    /// chunk, a client body frame when nothing is queued for the upstream,
-    /// or the time to offer the queued body again.
+    /// chunk, the upload deadline, a client body frame when nothing is
+    /// queued and no upload wait is outstanding, or the time to offer the
+    /// queued body again.
     ///
     /// `due` is when the awaited upstream chunk is overdue. It is kept
     /// across upload progress and retries. Only an upstream body event
     /// starts a new read budget.
-    async fn next_step(&mut self, due: &mut Option<Due>) -> Step {
-        let queued = self.upload.has_outgoing();
+    async fn next_step(&mut self, due: &mut Option<Due>, upload_progress: bool) -> Step {
         if due.is_none() {
             *due = self.read_timeout.and_then(Due::within);
         }
@@ -182,8 +215,7 @@ impl Relaying {
             () = self.relay.closed() => Step::ClientGone,
             chunk = self.session.read_response_body() => Step::Upstream(chunk.map_err(|err| Failure::exchange(&err))),
             limit = overdue(*due) => Step::Upstream(Err(Failure::read_timeout(limit))),
-            frame = self.upload.next_live(), if self.upload.is_live() && !queued => Step::Client(frame),
-            () = tokio::time::sleep(UPLOAD_RETRY), if queued => Step::Retry,
+            upload = next_upload(&mut self.upload, upload_release_at(&self.flight.ctx.extensions), upload_progress) => Step::Upload(upload),
         };
         if matches!(step, Step::Upstream(_)) {
             *due = None;
@@ -198,39 +230,98 @@ impl Relaying {
         }
         let mut due = self.read_timeout.and_then(Due::within);
         loop {
-            if self.upload.has_outgoing() {
-                self.push_upload().await;
-            }
-            let step = Box::pin(self.next_step(&mut due)).await;
+            let progressed = self.advance_upload().await;
+            let step = Box::pin(self.next_step(&mut due, progressed)).await;
             if let Some(ended) = Box::pin(self.take_step(step)).await {
                 return ended;
             }
         }
     }
 
+    /// Make one bounded attempt before polling both directions again.
+    async fn advance_upload(&mut self) -> bool {
+        self.release_elapsed_upload();
+        self.may_push_upload() && self.push_upload().await
+    }
+
+    /// Keep one filtered response chunk in flight while the request can still advance.
+    /// The write future retains its prefix across upload turns and backpressure.
+    async fn write_during_upload(&mut self, chunk: Bytes) -> Result<(), Ended> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let relay = self.relay.clone();
+        #[cfg(feature = "bandwidth")]
+        let plan = praxis_filter::take_download_pace(&mut self.flight.ctx.extensions);
+        let mut write = Box::pin(write_download(
+            &relay,
+            chunk,
+            #[cfg(feature = "bandwidth")]
+            plan,
+        ));
+        loop {
+            let progress = self.advance_upload().await;
+            let release_at = upload_release_at(&self.flight.ctx.extensions);
+            let upload = tokio::select! {
+                biased;
+                result = &mut write => return result.map_err(|_gone| Ended::ClientGone),
+                upload = next_upload(&mut self.upload, release_at, progress) => upload,
+            };
+            if let Some(ended) = self.take_upload_step(upload).await {
+                return Err(ended);
+            }
+        }
+    }
+
+    /// Commit an upload wait whose deadline has already passed.
+    fn release_elapsed_upload(&mut self) {
+        let elapsed = upload_release_at(&self.flight.ctx.extensions).is_some_and(|at| at <= Instant::now());
+        if elapsed {
+            release_upload(&mut self.flight.ctx.extensions);
+        }
+    }
+
+    /// Whether queued upload bytes are waiting on no deadline.
+    fn may_push_upload(&self) -> bool {
+        self.upload.has_outgoing() && upload_release_at(&self.flight.ctx.extensions).is_none()
+    }
+
     /// Hand what is queued of the client's body to the upstream, for as long
     /// as it keeps taking it; the response is relayed in between.
-    async fn push_upload(&mut self) {
+    async fn push_upload(&mut self) -> bool {
         match self.upload.flush(&mut self.session, UPLOAD_SLICE).await {
-            Ok(Flush::Done | Flush::Taken | Flush::Blocked) => {},
+            Ok(flush) => flush == Flush::Taken,
             Err(end) => {
                 self.stop_upload(end);
+                false
             },
         }
     }
 
     /// Hand on what the response phase already read and filtered; `Some`
     /// when that was the whole body.
+    ///
+    /// The bandwidth wait for that chunk runs here, after the response head
+    /// has already been handed to the client.
     async fn resume(&mut self) -> Option<Ended> {
         match std::mem::replace(&mut self.start, Start::Fresh) {
             Start::Fresh => None,
-            Start::Chunk { body, ends: false } => {
-                let chunk = body?;
-                self.relay.data(chunk).await.err().map(|_gone| Ended::ClientGone)
-            },
-            Start::Chunk { body, ends: true } => Some(end_with(&self.relay, body, None).await),
-            Start::Ended => Some(Box::pin(self.deliver_end()).await),
+            Start::Chunk { body, ends } => self.send_preread(body, ends).await,
+            Start::Ended(frames) => Some(Box::pin(self.send_final(frames)).await),
         }
+    }
+
+    /// Write the pre-read chunk, and end the body when that chunk finished it.
+    async fn send_preread(&mut self, body: Option<Bytes>, ends: bool) -> Option<Ended> {
+        if let Some(chunk) = body
+            && let Err(ended) = Box::pin(self.write_during_upload(chunk)).await
+        {
+            return Some(ended);
+        }
+        if ends {
+            return Some(end_with(&self.relay, None, None).await);
+        }
+        None
     }
 
     /// Relay the body, then release the connection and complete.
@@ -249,6 +340,7 @@ impl Relaying {
             relay.flushed().await;
         }
         drop(relay);
+        cancel_upload_hold(&mut flight.ctx.extensions);
         super::upstream::release(&connector, session, keepalive);
         flight.complete().await;
     }
@@ -263,57 +355,117 @@ impl Relaying {
             reason,
             "stopped forwarding the request body while relaying the response"
         );
+        cancel_upload_hold(&mut self.flight.ctx.extensions);
         self.upload.abandon();
     }
 
     /// Act on one step; `Some` once the relay is over.
     async fn take_step(&mut self, step: Step) -> Option<Ended> {
         match step {
-            Step::Retry => None,
             Step::ClientGone => Some(Ended::ClientGone),
             Step::Upstream(Ok(Some(chunk))) if self.session.response_done() => {
                 Some(Box::pin(self.deliver_last(chunk)).await)
             },
-            Step::Upstream(Ok(Some(chunk))) => self.deliver(chunk).await.err(),
+            Step::Upstream(Ok(Some(chunk))) => Box::pin(self.deliver(chunk)).await.err(),
             Step::Upstream(Ok(None)) => Some(Box::pin(self.deliver_end()).await),
             Step::Upstream(Err(failure)) => Some(Ended::Upstream(failure)),
-            Step::Client(frame) => self.forward(frame).await,
+            Step::Upload(step) => self.take_upload_step(step).await,
         }
     }
 
-    /// Retain final body bytes alongside forwarded trailers, or replace the
-    /// trailers when a filter deliberately converts them into body bytes.
-    fn take_trailers(&mut self) -> Result<(Option<Bytes>, Option<http::HeaderMap>), String> {
-        let Some(mut trailers) = self.session.take_trailers() else {
-            return Ok((None, None));
-        };
-        strip_reserved_internal_header_map(&mut trailers);
-        response_trailers::capture(&trailers, &mut self.flight.ctx);
-        if !self.flight.pipeline.needs_response_trailers() {
-            return Ok((None, Some(trailers)));
-        }
-        let produced = response_trailer_filter::execute(&self.flight.pipeline, &mut trailers, &mut self.flight.ctx)?;
-        strip_reserved_internal_header_map(&mut trailers);
-        match produced {
-            response_trailer_filter::TrailerOutcome::Forward(body) => Ok((body, Some(trailers))),
-            response_trailer_filter::TrailerOutcome::Convert(body) => Ok((Some(body), None)),
+    /// Apply one upload event during either an upstream read or a downstream write.
+    async fn take_upload_step(&mut self, step: UploadStep) -> Option<Ended> {
+        match step {
+            UploadStep::Retry => None,
+            UploadStep::Release => {
+                release_upload(&mut self.flight.ctx.extensions);
+                None
+            },
+            UploadStep::Client(frame) => self.forward(frame).await,
         }
     }
+}
+
+/// Run the trailer filters and, unless they already did, the end-of-stream
+/// body filters of a body that ended; the frames that finish the client's
+/// body.
+///
+/// The shared trailer path dispatches synthetic EOF before trailer filters
+/// (including gRPC-Web), retaining its output and marking the body
+/// complete, so final bytes are neither discarded nor produced twice.
+///
+/// # Errors
+///
+/// Returns why a filter aborted the response.
+pub(super) async fn final_frames(flight: &mut Flight, session: &mut HyperSession) -> Result<FinalFrames, String> {
+    let mut frames = Box::pin(take_trailers(flight, session)).await?;
+    if !flight.ctx.response_delivery_complete {
+        Box::pin(run_response_body(
+            &flight.pipeline,
+            &mut frames.body,
+            true,
+            &mut flight.ctx,
+        ))
+        .await?;
+    }
+    Ok(frames)
+}
+
+/// Retain final body bytes alongside forwarded trailers, or replace the
+/// trailers when a filter deliberately converts them into body bytes.
+async fn take_trailers(flight: &mut Flight, session: &mut HyperSession) -> Result<FinalFrames, String> {
+    let Some(mut trailers) = session.take_trailers() else {
+        return Ok(FinalFrames::default());
+    };
+    strip_reserved_internal_header_map(&mut trailers);
+    response_trailers::capture(&trailers, &mut flight.ctx);
+    if !flight.pipeline.needs_response_trailers() {
+        return Ok(FinalFrames {
+            trailers: Some(trailers),
+            ..FinalFrames::default()
+        });
+    }
+    let (body, replacement) =
+        response_trailer_filter::filter_trailers(&flight.pipeline, &mut trailers, &mut flight.ctx).await?;
+    strip_reserved_internal_header_map(&mut trailers);
+    Ok(FinalFrames {
+        body,
+        trailers: replacement.is_none().then_some(trailers),
+        replacement,
+    })
+}
+
+/// Outputs at EOF in delivery order: a paced body, then converted or forwarded trailers.
+#[derive(Debug, Default)]
+pub(super) struct FinalFrames {
+    /// Bytes emitted by the final response-body callback.
+    body: Option<Bytes>,
+    /// Bytes emitted in place of trailers.
+    replacement: Option<Bytes>,
+    /// The trailer fields when no filter converted them.
+    trailers: Option<http::HeaderMap>,
 }
 
 /// What one turn of the relay produced.
 enum Step {
     /// The client stopped reading.
     ClientGone,
+    /// The next upstream chunk, `None` at the end of the body.
+    Upstream(Result<Option<Bytes>, Failure>),
+    /// Work on the request body.
+    Upload(UploadStep),
+}
 
+/// Events that can advance an upload while either side of the response waits.
+enum UploadStep {
     /// Time to offer the queued request body to the upstream again.
     Retry,
 
+    /// The upload deadline passed. Its grants may be committed.
+    Release,
+
     /// A frame of the client's body.
     Client(Result<DownstreamFrame, Failure>),
-
-    /// The next upstream chunk, `None` at the end of the body.
-    Upstream(Result<Option<Bytes>, Failure>),
 }
 
 /// How the relay ended.
@@ -332,6 +484,28 @@ enum Ended {
 
     /// Reading the upstream body failed.
     Upstream(Failure),
+}
+
+/// Wait for upload work without reading another response chunk.
+async fn next_upload(upload: &mut Upload, release_at: Option<Instant>, progress: bool) -> UploadStep {
+    let held = release_at.is_some_and(|at| at > Instant::now());
+    let queued = upload.has_outgoing();
+    tokio::select! {
+        biased;
+        () = sleep_until_release(release_at), if held => UploadStep::Release,
+        frame = upload.next_live(), if upload.is_live() && !queued && !held => UploadStep::Client(frame),
+        () = std::future::ready(()), if queued && !held && progress => UploadStep::Retry,
+        () = tokio::time::sleep(UPLOAD_RETRY), if queued && !held && !progress => UploadStep::Retry,
+        else => std::future::pending().await,
+    }
+}
+
+/// Sleep until an upload deadline. Pending when `deadline` is absent.
+async fn sleep_until_release(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// When the awaited upstream chunk is overdue.
@@ -355,7 +529,59 @@ impl Due {
 // Utilities
 // -----------------------------------------------------------------------------
 
+/// Release bounded response prefixes after the head, refunding cancelled output.
+#[cfg_attr(
+    not(feature = "bandwidth"),
+    expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "only bandwidth-enabled writes consume mutable request grants"
+    )
+)]
+pub(super) async fn write_paced(
+    relay: &Relay,
+    flight: &mut Flight,
+    chunk: Bytes,
+) -> Result<(), super::body::ClientGone> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    #[cfg(not(feature = "bandwidth"))]
+    let _ = flight;
+    write_download(
+        relay,
+        chunk,
+        #[cfg(feature = "bandwidth")]
+        praxis_filter::take_download_pace(&mut flight.ctx.extensions),
+    )
+    .await
+}
+
+/// Write a nonempty chunk using the owned grant from its body filters.
+async fn write_download(
+    relay: &Relay,
+    chunk: Bytes,
+    #[cfg(feature = "bandwidth")] plan: Option<praxis_filter::PaceReservation>,
+) -> Result<(), super::body::ClientGone> {
+    #[cfg(feature = "bandwidth")]
+    if let Some(mut plan) = plan {
+        let mut chunk = chunk;
+        while !chunk.is_empty() {
+            let (bytes, permit) = tokio::select! {
+                biased;
+                () = relay.closed() => return Err(super::body::ClientGone),
+                result = plan.acquire_prefix(chunk.len(), None) => result.map_err(|_error| super::body::ClientGone)?,
+            };
+            relay.paced(chunk.split_to(bytes), permit).await?;
+        }
+        return Ok(());
+    }
+    relay.data(chunk).await
+}
+
 /// Send the last bytes and trailers, ending the client's body.
+///
+/// `last` did not pass the bandwidth filter. The paced chunk is written
+/// with [`write_paced`] before this runs.
 async fn end_with(relay: &Relay, last: Option<Bytes>, trailers: Option<http::HeaderMap>) -> Ended {
     if let Some(chunk) = last
         && relay.data(chunk).await.is_err()
@@ -367,6 +593,16 @@ async fn end_with(relay: &Relay, last: Option<Bytes>, trailers: Option<http::Hea
         None => relay.end().await,
     };
     sent.map_or(Ended::ClientGone, |()| Ended::Finished)
+}
+
+/// Run a response hook unless the client leaves first; `None` when it left
+/// and the hook was dropped.
+pub(super) async fn unless_gone<T>(relay: &Relay, hook: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        result = hook => Some(result),
+        () = relay.closed() => None,
+    }
 }
 
 /// Resolves with the read timeout once `due` passes; never without one.
@@ -609,28 +845,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_of_a_body_that_ended_runs_only_the_end() {
+    async fn relay_of_a_body_that_ended_sends_its_final_frames_once() {
         let (_upstream, connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
         let pipeline = scripted_pipeline(Script {
             response_body: Some((
                 BodyMode::Stream,
                 Arc::new(|body, end_of_stream| {
                     if end_of_stream {
-                        *body = Some(Bytes::from_static(b"eos"));
+                        *body = Some(Bytes::from_static(b"again"));
                     }
                     Ok(FilterAction::Continue)
                 }),
             )),
             ..Script::default()
         });
-        let (relaying, body) = relaying(connector, pipeline, session, Start::Ended, true).await;
+        let frames = FinalFrames {
+            body: Some(Bytes::from_static(b"eos")),
+            ..FinalFrames::default()
+        };
+        let (relaying, body) = relaying(connector, pipeline, session, Start::Ended(frames), true).await;
 
         let body = run_and_collect(relaying, body).await;
 
         assert_eq!(
             body.unwrap(),
             "eos",
-            "the end-of-stream filters still run on a body that ended empty"
+            "the frames computed before the commit are sent, and the end-of-stream filters do not run again"
         );
     }
 
@@ -731,9 +971,7 @@ mod tests {
         reason = "the regression test asserts body, trailers, and callback ordering"
     )]
     async fn synthetic_eof_runs_before_response_trailers() {
-        let (_upstream, connector, session) =
-            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n")
-                .await;
+        let (_upstream, connector, session) = answered_with_trailers().await;
         let events = Arc::new(Mutex::new(Vec::new()));
         let body_events = Arc::clone(&events);
         let trailer_events = Arc::clone(&events);
@@ -780,9 +1018,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_trailer_error_preserves_client_trailers() {
-        let (_upstream, connector, session) =
-            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n")
-                .await;
+        let (_upstream, connector, session) = answered_with_trailers().await;
         let pipeline = scripted_pipeline(Script {
             response_trailers: Some(Arc::new(|_trailers| Err("trailer filter failed".into()))),
             ..Script::default()
@@ -889,7 +1125,7 @@ mod tests {
         let (relaying, body) = relaying(connector.clone(), empty_pipeline(), session, Start::Fresh, true).await;
         drop(body);
 
-        let finished = tokio::time::timeout(Duration::from_secs(5), relaying.run()).await;
+        let finished = tokio::time::timeout(Duration::from_secs(5), Box::pin(relaying.run())).await;
 
         assert!(finished.is_ok(), "the relay ends once the client is gone");
         assert!(
@@ -998,6 +1234,34 @@ mod tests {
             uploads,
             body,
         }
+    }
+
+    #[tokio::test]
+    async fn queued_upload_retry_waits_only_after_a_blocked_write() {
+        let mut fixture = progress_fixture().await;
+        let relay = &mut fixture.relaying;
+        let queued = relay
+            .upload
+            .accept(
+                &mut relay.flight,
+                Ok(DownstreamFrame::Data(Bytes::from_static(b"body"))),
+                false,
+            )
+            .await;
+        assert!(queued.is_ok(), "the upload must be queued");
+        tokio::time::pause();
+        let before = Instant::now();
+        let mut due = None;
+        assert!(matches!(
+            relay.next_step(&mut due, true).await,
+            Step::Upload(UploadStep::Retry)
+        ));
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert!(matches!(
+            relay.next_step(&mut due, false).await,
+            Step::Upload(UploadStep::Retry)
+        ));
+        assert!(before.elapsed() >= UPLOAD_RETRY);
     }
 
     /// Repeated upload progress must not renew a stalled response-read deadline.
@@ -1161,11 +1425,80 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn upload_advances_while_the_preread_response_waits() {
+        let mut fixture = progress_fixture().await;
+        let relay = &mut fixture.relaying;
+        let pipeline = crate::http::hyper::test_utils::build_scripted(
+            Script::default(),
+            "\n- filter: bandwidth_limit\n  mode: per_ip\n  download_bytes_per_sec: 1\n  burst_bytes: 0",
+        );
+        relay.flight.ctx.client_addr = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        relay.flight.ctx.cached_executed_filter_indices = vec![true; 2];
+        let mut chunk = Some(Bytes::from_static(b"ok"));
+        run_response_body(&pipeline, &mut chunk, false, &mut relay.flight.ctx)
+            .await
+            .unwrap();
+        assert!(praxis_filter::download_grants_pending(&relay.flight.ctx.extensions));
+        write_paced(&relay.relay, &mut relay.flight, Bytes::new())
+            .await
+            .unwrap();
+        assert!(praxis_filter::download_grants_pending(&relay.flight.ctx.extensions));
+        fixture.writer.write_all(b"1\r\nx\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_millis(150), relay.send_preread(chunk, false))
+            .await
+            .map(|_| ())
+            .expect_err("the response must still wait for bandwidth");
+        assert_eq!(*fixture.uploads.lock().unwrap(), 1);
+        assert!(
+            !relay.upload.has_outgoing(),
+            "the upload should already be handed upstream"
+        );
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn trailers_release_buffered_body_through_download_admission() {
+        let (_upstream, connector, session) = answered_with_trailers().await;
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(16) };
+        let pipeline = crate::http::hyper::test_utils::build_scripted(
+            Script {
+                response_body: Some((mode, Arc::new(|_, _| Ok(FilterAction::Continue)))),
+                response_trailers: Some(Arc::new(|_| Ok(None))),
+                ..Script::default()
+            },
+            "\n- filter: bandwidth_limit\n  mode: per_ip\n  download_bytes_per_sec: 2\n  burst_bytes: 0",
+        );
+        let (mut relaying, body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
+        relaying.flight.ctx.client_addr = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        relaying.flight.ctx.response_body_mode = mode;
+        relaying.flight.ctx.cached_executed_filter_indices = vec![true; 2];
+        let driver = tokio::spawn(relaying.run());
+        let mut collected = Box::pin(body.collect());
+        tokio::time::timeout(Duration::from_millis(100), &mut collected)
+            .await
+            .expect_err("the buffered body must wait for allowance before trailers");
+        let received = tokio::time::timeout(Duration::from_secs(4), collected)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            received.trailers().and_then(|map| map.get("x-checksum")),
+            Some(&HeaderValue::from_static("9"))
+        );
+        assert_eq!(received.to_bytes(), Bytes::from_static(b"ok"));
+        driver.await.unwrap();
+    }
+
+    /// Serve a chunked HTTP/1 body followed by a checksum trailer.
+    async fn answered_with_trailers() -> (Upstream, HyperConnector, HyperSession) {
+        answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n").await
+    }
+
     /// Drive a real chunked upstream through the relay and retain body and trailer outcomes.
     async fn collect_trailer_response(script: Script) -> Result<http_body_util::Collected<Bytes>, BodyAborted> {
-        let (_upstream, connector, session) =
-            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nx-checksum: 9\r\n\r\n")
-                .await;
+        let (_upstream, connector, session) = answered_with_trailers().await;
         let (relaying, body) = relaying(connector, scripted_pipeline(script), session, Start::Fresh, true).await;
         let relayed = tokio::spawn(relaying.run());
         let collected = tokio::time::timeout(Duration::from_secs(5), body.collect())
