@@ -49,6 +49,21 @@ fn parses_header_like_config() {
 }
 
 #[test]
+fn declares_the_headers_it_promotes_into() {
+    let filter = parse_filter(
+        r#"
+        request_extract:
+          - pointer: /key
+            header: Authorization
+          - pointer: /model
+            metadata: x-api-key
+        "#,
+    );
+    assert!(filter.may_write_request_header("authorization"));
+    assert!(!filter.may_write_request_header("x-api-key"));
+}
+
+#[test]
 fn parses_documented_extract_and_header_combo() {
     let filter = parse_filter(
         r#"

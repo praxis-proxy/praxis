@@ -26,8 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   with a filter that binds a routed credential are checked at load: they need
   exactly one publisher ahead of it, and nothing after it may change the
   cluster or write a header the binder sets or removes, such as a `headers`
-  filter setting `authorization`, a `json_body_field` or `json_rpc` filter
-  promoting into it, or a second `policy` asserting it.
+  filter setting `authorization`, a `json_body`, `json_body_field` or
+  `json_rpc` filter promoting into it, or a second `policy` asserting it.
   `HttpFilter` adds `route_decision_publisher`, `binds_route_credential`,
   `injects_upstream_credential`, `route_credential_headers` and
   `may_write_request_header`. A callout staged at a URL fails when its

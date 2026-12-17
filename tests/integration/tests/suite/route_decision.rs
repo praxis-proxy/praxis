@@ -99,6 +99,10 @@ fn a_filter_after_the_binder_may_not_write_its_headers() {
             "{ filter: json_body_field, field: key, header: Authorization }",
         ),
         ("json_rpc", "{ filter: json_rpc, headers: { method: Authorization } }"),
+        (
+            "json_body",
+            "{ filter: json_body, request_extract: [{ pointer: /key, header: Authorization }] }",
+        ),
     ] {
         let error = load_error(&[&policies.binder(), promoter]);
         assert!(
