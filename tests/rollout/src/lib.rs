@@ -86,7 +86,7 @@ impl TlsProbePod {
             [
                 "run",
                 "tls-probe",
-                "--image=docker.io/library/alpine:3.20",
+                "--image=docker.io/library/alpine:3.25",
                 "--restart=Never",
                 "--command",
                 "--",
@@ -146,7 +146,7 @@ impl HttpProbePod {
             [
                 "run",
                 "http-probe",
-                "--image=docker.io/library/alpine:3.20",
+                "--image=docker.io/library/alpine:3.25",
                 "--restart=Never",
                 "--command",
                 "--",

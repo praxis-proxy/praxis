@@ -18,6 +18,10 @@ permissions: {}
 
 jobs:
   conventions:
+    # Resetting a withdrawn PR's branch to main puts its checks on main's commit.
+    if: >-
+      github.event.pull_request.state == 'open'
+      && github.event.pull_request.head.sha != github.event.pull_request.base.sha
     permissions:
       contents: read
       pull-requests: write
