@@ -58,25 +58,33 @@ LABEL org.opencontainers.image.source="https://github.com/praxis-proxy/praxis" \
 # The HEALTHCHECK uses busybox's wget, which the base image already has; the
 # `wget` package would add GNU wget and its libraries for nothing.
 #
-# /etc/praxis is created here, as root, so the COPY --chown below only hands
-# the config file to praxis and not the directory.
+# The unprivileged user is added by writing /etc/passwd and /etc/group
+# directly, the way Containerfile.fips does, so both images declare the same
+# numeric identity (uid:gid 1001:1001). /etc/praxis is created here, as
+# root, so the COPY --chown below only hands the config file to that user
+# and not the directory.
 RUN apk add --no-cache \
     ca-certificates \
     libcrypto3 \
     libssl3 \
     libgcc \
-    && addgroup -S praxis \
-    && adduser -S -G praxis -h /nonexistent -s /sbin/nologin praxis \
+    && echo 'praxis:x:1001:1001:praxis:/nonexistent:/sbin/nologin' >> /etc/passwd \
+    && echo 'praxis:x:1001:' >> /etc/group \
     && mkdir -p /etc/praxis
 
 COPY --from=builder --chown=root:root --chmod=0555 \
     /usr/local/bin/praxis /usr/local/bin/praxis
 
-COPY --chown=praxis:praxis --chmod=0444 \
+COPY --chown=1001:1001 --chmod=0444 \
     examples/configs/operations/container-default.yaml \
     /etc/praxis/config.yaml
 
-USER praxis:praxis
+# Numeric on purpose: the kubelet verifies runAsNonRoot against this field
+# and cannot resolve a name, so a named user fails pods that set
+# runAsNonRoot without an explicit runAsUser (CreateContainerConfigError).
+# The identity matches Containerfile.fips exactly, so both images run as
+# the same user.
+USER 1001:1001
 
 WORKDIR /etc/praxis
 
