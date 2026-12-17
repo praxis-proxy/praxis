@@ -393,6 +393,10 @@ impl HttpFilter for EndpointSelectorFilter {
         true
     }
 
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.strip_header && self.source_header.as_str() == name
+    }
+
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         let resolved = self.resolve_endpoint(ctx);
 
@@ -1034,6 +1038,13 @@ mod tests {
             err.to_string().contains("label exceeds 63 characters"),
             "should reject overlong DNS label: {err}"
         );
+    }
+
+    #[test]
+    fn declares_the_source_header_it_strips() {
+        assert!(make_filter("authorization", true).may_write_request_header("authorization"));
+        assert!(!make_filter("authorization", false).may_write_request_header("authorization"));
+        assert!(!make_filter("x-dest", true).may_write_request_header("authorization"));
     }
 
     // -------------------------------------------------------------------------
