@@ -1447,7 +1447,7 @@ fn assert_invalid_utf8_policy(mode: &str, expected_status: u16, action: Result<F
     match mode {
         "continue" => assert!(matches!(action, Ok(FilterAction::Continue))),
         "reject" => {
-            assert!(matches!(action, Ok(FilterAction::Reject(r)) if r.status == expected_status))
+            assert!(matches!(action, Ok(FilterAction::Reject(r)) if r.status == expected_status));
         },
         "error" => {
             action.expect_err("invalid UTF-8 must return a filter error");
