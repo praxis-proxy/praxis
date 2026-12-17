@@ -494,6 +494,87 @@ mod tests {
         );
     }
 
+    /// Builtins that write a request header named in their configuration, each
+    /// with a configuration that writes `authorization`.
+    const DECLARING_WRITERS: &[(&str, &str)] = &[
+        ("endpoint_selector", "source_header: authorization"),
+        ("headers", "request_set: [{ name: Authorization, value: x }]"),
+        (
+            "json_body",
+            "request_extract: [{ pointer: /key, header: Authorization }]",
+        ),
+        ("json_body_field", "{ field: key, header: Authorization }"),
+        ("json_rpc", "headers: { method: Authorization }"),
+        ("request_id", "header_name: Authorization"),
+    ];
+
+    /// Every other builtin, with why it cannot write a header a binder owns.
+    const OTHER_BUILTINS: &[(&str, &str)] = &[
+        ("access_log", "writes no request header"),
+        ("bandwidth_limit", "writes no request header"),
+        ("basic_auth", "removes only `authorization`, before any set applies"),
+        ("circuit_breaker", "writes no request header"),
+        ("cloud_events", "writes no request header"),
+        ("compression", "writes no request header"),
+        ("cors", "writes response headers only"),
+        ("credential_injection", "refused beside a binder as an injector"),
+        ("csrf", "writes no request header"),
+        (
+            "forwarded_headers",
+            "writes fixed `Forwarded` and `X-Forwarded-*` names",
+        ),
+        ("grpc_detection", "writes no request header"),
+        ("grpc_status", "writes no request header"),
+        ("grpc_timeout", "writes no request header"),
+        ("grpc_web", "writes fixed `content-type` and `te`"),
+        ("guardrails", "writes no request header"),
+        ("head_classifier", "writes fixed `x-praxis-head-class`"),
+        ("ip_acl", "writes no request header"),
+        ("iterative_request_router", "refused after a binder"),
+        ("load_balancer", "writes no request header"),
+        ("path_rewrite", "writes no request header"),
+        ("peer_identity_trust", "writes no request header"),
+        (
+            "policy",
+            "declares its writes; needs a policy document, see the integration suite",
+        ),
+        ("rate_limit", "writes response headers only"),
+        ("redirect", "writes no request header"),
+        ("router", "writes no request header"),
+        ("sni_router", "TCP filter"),
+        ("static_response", "writes no request header"),
+        ("sticky_sessions", "writes response cookies only"),
+        ("tcp_access_log", "TCP filter"),
+        ("tcp_load_balancer", "TCP filter"),
+        ("timeout", "writes no request header"),
+        ("trace_context", "writes fixed `x-request-id` and `traceparent`"),
+        ("udp_access_log", "UDP filter"),
+        ("udp_load_balancer", "UDP filter"),
+        ("url_rewrite", "writes no request header"),
+    ];
+
+    #[test]
+    fn every_builtin_that_writes_a_configured_request_header_declares_it() {
+        let registry = crate::FilterRegistry::with_builtins();
+        for name in registry.available_filters() {
+            let declaring = DECLARING_WRITERS.iter().find(|(builtin, _)| *builtin == name);
+            let other = OTHER_BUILTINS.iter().any(|(builtin, _)| *builtin == name);
+            assert!(
+                declaring.is_some() != other,
+                "list builtin '{name}' in exactly one of DECLARING_WRITERS or OTHER_BUILTINS"
+            );
+            let Some((_, yaml)) = declaring else {
+                continue;
+            };
+            let config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let built = registry.create(name, &config).unwrap();
+            assert!(
+                matches!(&built, AnyFilter::Http(filter) if filter.may_write_request_header("authorization")),
+                "'{name}' must declare the `authorization` it writes with {yaml}"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
