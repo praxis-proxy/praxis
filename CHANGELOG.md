@@ -71,6 +71,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keyed on the resolved model and identity. Denial is HTTP 429 with
   `Retry-After`; a request the content policy denies is not counted by this
   stage (`ratelimit.post_identity` may still count it earlier).
+- Wire `ratelimit.llm_output` into the policy filter: a token limiter now
+  settles its budget on the tokens the model reports, so `llm_input` returns
+  429 once the budget is used up. The report runs before `cmf.llm_output`, on
+  2xx responses that are not event streams, and never changes the response.
+  It needs `body_access: read_write`; a token limiter under `read_only` fails
+  to load. Uncharged, for now: event streams, a request that ends before its
+  response body does (such as a client disconnect), a response over
+  `max_buffer_bytes`, and extra hedge or retry attempts.
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a
