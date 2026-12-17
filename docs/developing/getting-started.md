@@ -340,3 +340,18 @@ every crate, but cache hits finish in milliseconds. Check hit rates with
 ## Performance & Benchmarking
 
 See [benchmarks.md](../benchmarks.md).
+
+### Compare Rust CodeQL runners
+
+Get budget approval before a trial. Set the repository variable
+`CODEQL_RUST_TRIAL_RUNNER` to the label of an approved GitHub-hosted 8-core
+Ubuntu 24.04 runner. Leave the variable unset to keep trials disabled.
+
+In Actions, run CodeQL on `main` with `rust_runner_trial` off and then on.
+Alternate the order over at least five pairs. Match each pair by commit,
+CodeQL version and cache result. Record queue, build and analysis times,
+total billed cost and the scan results. Confirm the same crates and queries
+were analyzed. Compare median time saved with the extra cost before proposing
+a default change. Remove the variable when the trial ends.
+
+Automatic runs and the Actions language always use the standard runner.
