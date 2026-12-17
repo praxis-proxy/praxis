@@ -19,7 +19,10 @@ use ppe::{
         extensions::SubjectExtension,
         http_hook::{HttpHook, HttpPayload},
         identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload},
-        ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
+        ratelimit_hook::{
+            HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
+            HOOK_RATELIMIT_PRE_IDENTITY,
+        },
     },
     prelude::{
         AnyHookHandler, Extensions, HookHandler, Plugin, PluginConfig, PluginContext, PluginError, PluginFactory,
@@ -30,7 +33,7 @@ use tempfile::TempDir;
 
 use super::{
     config::{BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
-    filter::PolicyFilter,
+    filter::{DeclaredStages, PolicyFilter},
     register_policy_plugin_factory,
     request_state::state_mut,
 };
@@ -121,6 +124,28 @@ routes:
         - \"require(authenticated)\"
 ";
 
+/// A token limiter's two hooks on an inference route: the check before the
+/// upstream call and the report after it. `{deny}` is the limiter's extra config.
+const LLM_TOKEN_LIMITER: &str = "plugins:
+  - name: who
+    kind: {kind}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+  - name: token-limit
+    kind: {kind}
+    hooks: [ratelimit.llm_input, ratelimit.llm_output]
+    capabilities: [read_subject]
+    config: {deny}
+global:
+  authentication: [who]
+routes:
+  - llm: \"*\"
+    rate_limits: [token-limit]
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+
 /// The policy-engine guide's minimal `ratelimit.llm_input` policy: a model
 /// limiter on an LLM route, with no CMF hooks and no authorization rule.
 const LLM_INPUT_ONLY: &str = "plugins:
@@ -199,7 +224,13 @@ global:
 async fn over_the_address_limit_is_429_with_retry_after_and_allowlisted_fields() {
     let (_dir, path, _calls) = l7_address_limit("test/rl-l7", 2);
     let filter = filter(path);
-    assert_eq!(filter.limit_stages(), (true, false, false));
+    assert_eq!(
+        filter.limit_stages(),
+        DeclaredStages {
+            pre: true,
+            ..DeclaredStages::default()
+        }
+    );
     for _ in 0..2 {
         assert!(matches!(
             header_phase(&filter, Some("alice"), 1).await,
@@ -381,7 +412,7 @@ global:
 ",
     );
     let filter = filter(path);
-    assert_eq!(filter.limit_stages(), (false, false, false));
+    assert_eq!(filter.limit_stages(), DeclaredStages::default());
     let _admitted = header_phase(&filter, Some("alice"), 1).await;
     assert_eq!(plugins(&calls), ["who"]);
 }
@@ -449,7 +480,72 @@ async fn threading_the_table_raises_no_skipped_stage_alarm() {
 async fn limit_stages_includes_llm_input() {
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-stages", &LLM_INPUT_LIMITER.replace("{deny}", "{}"));
     let filter = filter(path);
-    assert_eq!(filter.limit_stages(), (false, false, true));
+    assert_eq!(
+        filter.limit_stages(),
+        DeclaredStages {
+            llm_input: true,
+            ..DeclaredStages::default()
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limit_stages_includes_llm_output() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-output-stages", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
+    let filter = filter(path);
+    assert_eq!(
+        filter.limit_stages(),
+        DeclaredStages {
+            llm_input: true,
+            llm_output: true,
+            ..DeclaredStages::default()
+        },
+        "a token limiter declares both the check and the report"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_llm_input_admits_the_request() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-admit", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
+    let probe = probe_inference(&filter(path), "m1").await;
+    assert!(probe.llm_input_ran, "the check ran");
+    assert!(probe.admitted, "an allow admits the request, so a report may be owed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denied_llm_input_does_not_admit_the_request() {
+    let deny = "{deny: ratelimit.exceeded}";
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-not-admitted", &LLM_TOKEN_LIMITER.replace("{deny}", deny));
+    let probe = probe_inference(&filter(path), "m1").await;
+    assert!(matches!(probe.action, FilterAction::Reject(_)), "the limiter denied");
+    assert!(
+        probe.llm_input_ran,
+        "the stage flag is set by a deny too, which is why it cannot stand for admission"
+    );
+    assert!(
+        !probe.admitted,
+        "a denied request never reached the model, so no report is owed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_limiter_strips_accept_encoding_so_the_report_can_read_the_body() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-encoding", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
+    let probe = probe_inference(&filter(path), "m1").await;
+    assert!(
+        probe.accept_encoding_removed,
+        "a compressed body could not be read for token usage"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_count_limiter_leaves_accept_encoding_alone() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-encoding-ctl", &LLM_INPUT_LIMITER.replace("{deny}", "{}"));
+    let probe = probe_inference(&filter(path), "m1").await;
+    assert!(
+        !probe.accept_encoding_removed,
+        "without a report there is no body to read, so compression is left alone"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -458,7 +554,10 @@ async fn a_limiter_only_policy_takes_the_inference_path_and_counts_by_model() {
     let filter = filter(path);
     assert_eq!(
         filter.limit_stages(),
-        (false, false, true),
+        DeclaredStages {
+            llm_input: true,
+            ..DeclaredStages::default()
+        },
         "a policy with no cmf hooks and no authorization still runs the llm_input stage"
     );
     assert_eq!(
@@ -545,7 +644,10 @@ async fn no_llm_input_limiter_runs_inference_without_error() {
     let filter = filter(path);
     assert_eq!(
         filter.limit_stages(),
-        (false, true, false),
+        DeclaredStages {
+            post: true,
+            ..DeclaredStages::default()
+        },
         "MODEL_LIMIT declares only post_identity, so llm_input_limit is never called"
     );
     assert!(matches!(inference_call(&filter, "m1").await, FilterAction::BodyDone));
@@ -688,7 +790,8 @@ impl PluginFactory for RecorderFactory {
             (HOOK_IDENTITY_RESOLVE, identity),
             (HOOK_RATELIMIT_PRE_IDENTITY, Arc::clone(&http)),
             (HOOK_RATELIMIT_POST_IDENTITY, http),
-            (HOOK_RATELIMIT_LLM_INPUT, cmf),
+            (HOOK_RATELIMIT_LLM_INPUT, Arc::clone(&cmf)),
+            (HOOK_RATELIMIT_LLM_OUTPUT, cmf),
         ]
         .into_iter()
         .filter(|(hook, _)| config.hooks.iter().any(|declared| declared == hook))
@@ -876,6 +979,41 @@ async fn inference_call_as(filter: &PolicyFilter, user: &str, model: &str) -> Fi
     assert!(matches!(action, FilterAction::Continue), "gate: {action:?}");
     let mut body = Some(Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)));
     filter.on_request_body(&mut ctx, &mut body, true).await.unwrap()
+}
+
+/// What an inference request left in the request state of the policy filter.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts read back from one request; each is asserted on its own"
+)]
+struct InferenceProbe {
+    /// The body phase's verdict.
+    action: FilterAction,
+    /// `ratelimit.llm_input` ran.
+    llm_input_ran: bool,
+    /// `ratelimit.llm_input` ran and allowed the request.
+    admitted: bool,
+    /// The filter asked for `Accept-Encoding` to be removed from the upstream request.
+    accept_encoding_removed: bool,
+}
+
+/// Run an inference request for `model` as `alice` and read back the state it left.
+async fn probe_inference(filter: &PolicyFilter, model: &str) -> InferenceProbe {
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    let gate = filter.on_request(&mut ctx).await.unwrap();
+    assert!(matches!(gate, FilterAction::Continue), "gate: {gate:?}");
+    let mut body = Some(Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    let limits = &state_mut(&mut ctx).limits;
+    let (llm_input_ran, admitted) = (limits.llm_input, limits.llm_input_admitted);
+    InferenceProbe {
+        action,
+        llm_input_ran,
+        admitted,
+        accept_encoding_removed: ctx.request_headers_to_remove.contains(&http::header::ACCEPT_ENCODING),
+    }
 }
 
 /// Collects formatted log output.

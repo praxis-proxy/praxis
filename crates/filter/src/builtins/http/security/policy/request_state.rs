@@ -106,6 +106,53 @@ pub(super) struct LimitStages {
     pub(super) post_identity: bool,
     /// `ratelimit.llm_input` ran.
     pub(super) llm_input: bool,
+    /// `ratelimit.llm_input` ran and allowed the request. `llm_input` alone
+    /// is also set by a deny, so it cannot tell the two apart.
+    pub(super) llm_input_admitted: bool,
+    /// Where the `ratelimit.llm_output` report is in its lifecycle.
+    pub(super) llm_output: OutputReport,
+}
+
+/// Lifecycle of the one `ratelimit.llm_output` report a request may owe.
+///
+/// The report is armed at the final response head and sent from whichever
+/// path ends the request first. Moving from `Due` to `Sent` is the single
+/// transition that makes the report fire exactly once.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum OutputReport {
+    /// No report is owed: the request was not admitted, the upstream did
+    /// not answer with a non-streamed 2xx, or the head is not final yet.
+    #[default]
+    NotDue,
+    /// A report is owed and nothing has sent it.
+    Due,
+    /// A path claimed the report, so no other path may send it.
+    Sent,
+}
+
+impl OutputReport {
+    /// Record that a report is owed. Only a report that is not yet owed
+    /// becomes due, so a sent report is never reopened.
+    pub(super) fn arm(&mut self) {
+        if matches!(self, Self::NotDue) {
+            *self = Self::Due;
+        }
+    }
+
+    /// Claim the right to send the report. Returns `true` to exactly one
+    /// caller, and only when the report was due.
+    pub(super) fn claim(&mut self) -> bool {
+        let due = matches!(self, Self::Due);
+        if due {
+            *self = Self::Sent;
+        }
+        due
+    }
+
+    /// Whether a report is owed and still unsent.
+    pub(super) fn is_due(self) -> bool {
+        matches!(self, Self::Due)
+    }
 }
 
 /// Where the context table is between invocations.
@@ -227,7 +274,7 @@ pub(super) fn state_mut<'c>(ctx: &'c mut HttpFilterContext<'_>) -> &'c mut Reque
 mod tests {
     use http::Method;
 
-    use super::{IdentityPayload, PluginContextTable, RequestState, state, state_mut};
+    use super::{IdentityPayload, LimitStages, OutputReport, PluginContextTable, RequestState, state, state_mut};
     use crate::test_utils::{make_filter_context, make_request};
 
     #[test]
@@ -310,6 +357,50 @@ mod tests {
         state.admit();
         assert!(state.is_admitted());
         assert!(state.take_held_identity().is_none());
+    }
+
+    #[test]
+    fn a_report_that_was_never_armed_cannot_be_claimed() {
+        let mut report = OutputReport::default();
+        assert_eq!(report, OutputReport::NotDue, "a request owes no report by default");
+        assert!(!report.claim(), "nothing is owed, so nothing can be claimed");
+        assert_eq!(report, OutputReport::NotDue, "a failed claim changes nothing");
+    }
+
+    #[test]
+    fn an_armed_report_is_claimed_by_exactly_one_caller() {
+        let mut report = OutputReport::default();
+        report.arm();
+        assert!(report.is_due(), "arming makes the report due");
+        assert!(report.claim(), "the first claim owns the dispatch");
+        assert!(!report.claim(), "a second claim must not dispatch again");
+        assert_eq!(report, OutputReport::Sent);
+    }
+
+    #[test]
+    fn arming_never_reopens_a_sent_report() {
+        let mut report = OutputReport::default();
+        report.arm();
+        assert!(report.claim());
+        report.arm();
+        assert_eq!(report, OutputReport::Sent, "a late arm must not allow a second report");
+        assert!(!report.claim());
+    }
+
+    #[test]
+    fn arming_twice_still_owes_one_report() {
+        let mut report = OutputReport::default();
+        report.arm();
+        report.arm();
+        assert!(report.claim());
+        assert!(!report.claim(), "two arms are still one report");
+    }
+
+    #[test]
+    fn a_request_starts_unadmitted_with_no_report_owed() {
+        let stages = LimitStages::default();
+        assert!(!stages.llm_input_admitted, "admission is recorded only on an allow");
+        assert_eq!(stages.llm_output, OutputReport::NotDue);
     }
 
     /// An empty bearer identity.

@@ -34,7 +34,10 @@ use ppe::{
         hooks::{Extensions, HookTypeDef},
         http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
         identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
-        ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
+        ratelimit_hook::{
+            HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
+            HOOK_RATELIMIT_PRE_IDENTITY,
+        },
     },
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
@@ -865,6 +868,8 @@ pub struct PolicyFilter {
     limit_post: bool,
     /// Whether a limiter runs at `ratelimit.llm_input`.
     limit_llm_input: bool,
+    /// Whether a limiter reports at `ratelimit.llm_output`.
+    limit_llm_output: bool,
     /// Request-head admission mode.
     head: HeadAdmission,
     /// Whether identity resolution requires the matched route.
@@ -944,6 +949,24 @@ impl HeadAdmission {
             cfg.config_path,
         );
     }
+}
+
+/// The rate-limit stages a policy declares, for tests.
+#[cfg(all(test, feature = "policy-builtins"))]
+#[derive(Debug, Default, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent fact per stage; a policy can declare any combination"
+)]
+pub(super) struct DeclaredStages {
+    /// A limiter runs at `ratelimit.pre_identity`.
+    pub(super) pre: bool,
+    /// A limiter runs at `ratelimit.post_identity`.
+    pub(super) post: bool,
+    /// A limiter runs at `ratelimit.llm_input`.
+    pub(super) llm_input: bool,
+    /// A limiter reports at `ratelimit.llm_output`.
+    pub(super) llm_output: bool,
 }
 
 impl PolicyFilter {
@@ -1127,6 +1150,7 @@ impl PolicyFilter {
         let mcp_routes = mcp_pre || mcp_post || (opted_in && policy_config.routes.iter().any(selects_mcp_entity));
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
+        let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
         // A limiter-only policy must still take the inference path or it never runs.
         // A post-only route still needs request state for response dispatch.
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
@@ -1230,6 +1254,7 @@ impl PolicyFilter {
             limit_pre,
             limit_post,
             limit_llm_input,
+            limit_llm_output,
             head,
             route_judges_identity: blocker.is_some(),
             http_request_policy,
@@ -1424,10 +1449,15 @@ impl PolicyFilter {
         (self.http_request_policy, self.entity_routes)
     }
 
-    /// Return `(limit_pre, limit_post, limit_llm_input)` for tests.
+    /// Return the rate-limit stages this policy declares, for tests.
     #[cfg(all(test, feature = "policy-builtins"))]
-    pub(super) fn limit_stages(&self) -> (bool, bool, bool) {
-        (self.limit_pre, self.limit_post, self.limit_llm_input)
+    pub(super) fn limit_stages(&self) -> DeclaredStages {
+        DeclaredStages {
+            pre: self.limit_pre,
+            post: self.limit_post,
+            llm_input: self.limit_llm_input,
+            llm_output: self.limit_llm_output,
+        }
     }
 
     /// Return `(llm_routes, llm_post)` for tests.
@@ -1821,6 +1851,7 @@ impl PolicyFilter {
             .invoke::<CmfHook>(ctx, HOOK_RATELIMIT_LLM_INPUT, payload, extensions.clone())
             .await?;
         if result.continue_processing {
+            state_mut(ctx).limits.llm_input_admitted = true;
             return Ok(None);
         }
         tracing::debug!(target: "policy.filter", "rate limit deny (llm-input)");
@@ -2392,8 +2423,8 @@ impl PolicyFilter {
             );
         }
 
-        // Response policy requires readable JSON, so do not request compression.
-        if self.llm_post {
+        // Response policy and the token report read the JSON body, so do not request compression.
+        if self.llm_post || self.limit_llm_output {
             ctx.request_headers_to_remove.push(http::header::ACCEPT_ENCODING);
         }
 
