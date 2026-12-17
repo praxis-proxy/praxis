@@ -7,11 +7,10 @@ use std::net::IpAddr;
 
 use super::{
     MAX_ENDPOINT_WEIGHT, MAX_ENDPOINTS,
-    health_check::{extract_host, is_ssrf_sensitive, is_ssrf_sensitive_hostname, is_trusted_cluster_dns_name},
+    health_check::{extract_host, is_sensitive_endpoint, is_trusted_cluster_dns_name},
 };
 use crate::{
     config::{Cluster, InsecureOptions},
-    connectivity::normalize_mapped_ipv4,
     errors::ProxyError,
 };
 
@@ -19,14 +18,21 @@ use crate::{
 // Endpoint Validation
 // -----------------------------------------------------------------------------
 
-/// Validate endpoint count, per-endpoint weights, and SSRF safety.
+/// Validate the endpoint definitions and apply the configured address policy.
 pub(super) fn validate_endpoints(cluster: &Cluster, insecure_options: &InsecureOptions) -> Result<(), ProxyError> {
+    validate_endpoint_definitions(cluster)?;
+    validate_endpoint_ssrf(cluster, insecure_options)
+}
+
+/// Check the number, addresses and weights of the endpoints before building the strategy.
+pub(super) fn validate_endpoint_definitions(cluster: &Cluster) -> Result<(), ProxyError> {
     if cluster.endpoints.is_empty() {
         return Err(ProxyError::Config(format!(
             "cluster '{}' has no endpoints",
             cluster.name
         )));
     }
+
     if cluster.endpoints.len() > MAX_ENDPOINTS {
         return Err(ProxyError::Config(format!(
             "cluster '{}' has too many endpoints ({}, max {MAX_ENDPOINTS})",
@@ -34,6 +40,7 @@ pub(super) fn validate_endpoints(cluster: &Cluster, insecure_options: &InsecureO
             cluster.endpoints.len()
         )));
     }
+
     let mut seen = std::collections::HashSet::with_capacity(cluster.endpoints.len());
     for ep in &cluster.endpoints {
         validate_endpoint_address(ep.address(), &cluster.name)?;
@@ -49,7 +56,8 @@ pub(super) fn validate_endpoints(cluster: &Cluster, insecure_options: &InsecureO
             )));
         }
     }
-    validate_endpoint_ssrf(cluster, insecure_options)
+
+    Ok(())
 }
 
 /// Validate an endpoint address is well-formed `host:port`.
@@ -161,11 +169,7 @@ fn validate_endpoint_ssrf(cluster: &Cluster, insecure_options: &InsecureOptions)
 
 /// Return an error when a host resolves to an SSRF-sensitive address.
 fn reject_ssrf_host(host: &str, cluster_name: &str, addr_str: &str) -> Result<(), ProxyError> {
-    let sensitive = match host.parse::<IpAddr>() {
-        Ok(raw) => is_ssrf_sensitive(&normalize_mapped_ipv4(raw)),
-        Err(_) => is_ssrf_sensitive_hostname(host),
-    };
-    if sensitive {
+    if is_sensitive_endpoint(addr_str, host) {
         return Err(ProxyError::Config(format!(
             "cluster '{cluster_name}': endpoint '{addr_str}' resolves to a sensitive \
              address; set insecure_options.allow_private_endpoints: true to allow"
@@ -190,7 +194,10 @@ fn reject_ssrf_host(host: &str, cluster_name: &str, addr_str: &str) -> Result<()
 )]
 mod tests {
     use super::super::{MAX_ENDPOINT_WEIGHT, validate_clusters};
-    use crate::config::{Cluster, Config, InsecureOptions};
+    use crate::{
+        config::{Cluster, Config, InsecureOptions},
+        errors::ProxyError,
+    };
 
     #[test]
     fn reject_empty_endpoints() {
@@ -278,9 +285,35 @@ mod tests {
 
     #[test]
     fn reject_ipv6_link_local_endpoint() {
-        let clusters = vec![Cluster::with_defaults("web", vec!["[fe80::1]:80".into()])];
-        let err = validate_clusters(&clusters, &InsecureOptions::default()).unwrap_err();
-        assert!(err.to_string().contains("sensitive address"), "got: {err}");
+        for address in ["[fe80::1]:80", "[fe80::1%1]:53", "[::1%0]:53"] {
+            let clusters = [Cluster::with_defaults("web", vec![address.into()])];
+            let result = validate_clusters(&clusters, &InsecureOptions::default());
+            assert!(
+                matches!(&result, Err(ProxyError::Config(reason)) if reason.contains("allow_private_endpoints")),
+                "{address}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_ipv6_health_check_needs_its_own_override() -> Result<(), ProxyError> {
+        let endpoints = vec!["[fe80::1%1]:53".into()];
+        let clusters = [Cluster {
+            endpoints,
+            ..health_checked_loopback_cluster()
+        }];
+        let mut opts = InsecureOptions {
+            allow_private_endpoints: true,
+            ..InsecureOptions::default()
+        };
+        let result = validate_clusters(&clusters, &opts);
+        assert!(
+            matches!(&result, Err(ProxyError::Config(reason)) if reason.contains("allow_private_health_checks")),
+            "{result:?}"
+        );
+
+        opts.allow_private_health_checks = true;
+        validate_clusters(&clusters, &opts)
     }
 
     #[test]

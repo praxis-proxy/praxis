@@ -356,6 +356,8 @@ pub(super) fn response_trailer_filter_indices(filters: &[PipelineFilter]) -> Vec
         .filter_map(|(idx, pf)| match &pf.filter {
             AnyFilter::Http(f) if f.response_trailer_access() => Some(idx),
             AnyFilter::Http(_) | AnyFilter::Tcp(_) => None,
+            #[cfg(feature = "udp-proxy")]
+            AnyFilter::Udp(_) => None,
         })
         .collect()
 }
@@ -376,6 +378,8 @@ fn accumulate_caps_inner(caps: &mut BodyCapabilities, filters: &[PipelineFilter]
         let http_filter = match &pf.filter {
             AnyFilter::Http(f) => f.as_ref(),
             AnyFilter::Tcp(_) => continue,
+            #[cfg(feature = "udp-proxy")]
+            AnyFilter::Udp(_) => continue,
         };
 
         if !in_branch {

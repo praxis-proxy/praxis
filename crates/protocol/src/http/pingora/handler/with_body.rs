@@ -40,7 +40,8 @@ use super::{
     metrics_util::emit_request_metrics,
     request_body_filter, request_filter, response_body_filter, response_filter, response_trailer_filter,
     response_trailers,
-    retry_util::{handle_connect_failure, release_retry_state},
+    retry::is_dial_failure,
+    retry_util::{fall_back_to_next_address, handle_connect_failure, limit_attempts, release_retry_state},
     span_util::record_response_span_attributes,
     upstream_peer, upstream_request, via,
 };
@@ -441,27 +442,32 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
-        let _entered = span.enter();
-        let produced = if pipeline.needs_response_trailers() {
-            response_trailer_filter::execute(&pipeline, upstream_trailers, ctx)
-        } else {
-            response_trailer_filter::dispatch_synthetic_eof(&pipeline, ctx)
-                .map(response_trailer_filter::TrailerOutcome::Forward)
-        };
-        let produced = match produced {
-            Ok(produced) => produced,
-            Err(error) => {
-                debug!(%error, "synthetic response EOF failed; aborting downstream");
+        async {
+            let hooks = run_trailer_hooks(&pipeline, upstream_trailers, ctx);
+            let produced = match request_filter::run_response_until_downstream_closes(session, hooks).await {
+                Ok(Ok(produced)) => produced,
+                Err(closed) => {
+                    // Pingora logs an error from this hook and forwards the
+                    // trailers anyway, so end the response here instead.
+                    request_filter::record_downstream_close(ctx, &closed);
+                    session.as_downstream_mut().shutdown().await;
+                    return Ok(None);
+                },
+                Ok(Err(error)) => {
+                    debug!(%error, "synthetic response EOF failed; aborting downstream");
+                    abort_trailer_delivery(session, ctx).await;
+                    return Ok(None);
+                },
+            };
+            hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
+            let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
+            if delivery.is_err() {
                 abort_trailer_delivery(session, ctx).await;
-                return Ok(None);
-            },
-        };
-        hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
-        let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
-        if delivery.is_err() {
-            abort_trailer_delivery(session, ctx).await;
+            }
+            delivery
         }
-        delivery
+        .instrument(span)
+        .await
     }
 
     async fn response_body_filter(
@@ -488,16 +494,9 @@ impl ProxyHttp for PingoraHttpHandler {
             return Ok(None);
         }
         let span = ctx.request_span.clone();
-        let _entered = span.enter();
         let pipeline = ctx.pipeline(&self.pipeline);
-        #[cfg(feature = "bandwidth")]
-        super::body_prefix::restore_compression(session, &mut ctx.extensions);
-        response_body_filter::execute(&pipeline, body, end_of_stream, ctx)?;
-        #[cfg(feature = "bandwidth")]
-        super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
-        #[cfg(not(feature = "bandwidth"))]
-        let _ = session;
-        Ok(None)
+        // Boxed so the fast path above, taken per chunk, keeps a small future.
+        Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span)).await
     }
 
     fn fail_to_connect(
@@ -517,6 +516,17 @@ impl ProxyHttp for PingoraHttpHandler {
             e.set_retry(false);
             return e;
         }
+        // A refused address is not the endpoint's verdict when its name has
+        // other addresses: dial the next one before the retry policy decides.
+        let tcp_connected = ctx
+            .tcp_connect_probe
+            .as_ref()
+            .is_some_and(super::retry::TcpConnectProbe::connected);
+        if is_dial_failure(&e, tcp_connected) && fall_back_to_next_address(ctx) {
+            let mut e = e;
+            e.set_retry(true);
+            return e;
+        }
         handle_connect_failure(ctx, e)
     }
 
@@ -529,20 +539,7 @@ impl ProxyHttp for PingoraHttpHandler {
         client_reused: bool,
     ) -> Box<pingora_core::Error> {
         connected_to_upstream::record_attempt_failure(e.as_ref(), ctx);
-        // Local rejections remain final even before fail_to_proxy writes them.
-        // A committed final response also cannot be replaced; informational
-        // responses do not commit it and must not block an upstream retry.
-        // Even ReusedOnly errors bypassing the policy engine must not replay
-        // an oversized original or final body. An empty retained adaptation
-        // can be just a phase marker when its output exceeded the buffer cap.
-        // Invalid upgrades also remain final because Pingora may already have
-        // switched the downstream to opaque tunnel mode after a 101.
-        if ctx.upgrade_failure.is_some()
-            || ctx.pending_rejection.is_some()
-            || super::retry::streaming_writer_cannot_replay(ctx)
-            || super::retry::replay_body_size(ctx) > praxis_core::config::MAX_RETRY_BODY_LIMIT_BYTES
-            || session.response_written().is_some_and(fail_to_proxy::is_final_response)
-        {
+        if retry_is_final(session, &e, ctx) {
             let mut e = e;
             e.set_retry(false);
             return e;
@@ -563,13 +560,13 @@ impl ProxyHttp for PingoraHttpHandler {
                 e.set_retry(false);
                 return e;
             }
-            return e;
+            return limit_attempts(ctx, e);
         }
         // Stale-connection (ReusedOnly) errors skip the retry budget but still
         // require replay safety; see resolve_reused_only_retry.
         // See docs/architecture/http-correctness.md.
         if matches!(e.retry, pingora_core::RetryType::ReusedOnly) {
-            return resolve_reused_only_retry(session, client_reused, e);
+            return limit_attempts(ctx, resolve_reused_only_retry(session, client_reused, e));
         }
         let e = e.more_context(format!("Peer: {peer}"));
         if truncated {
@@ -695,7 +692,7 @@ impl ProxyHttp for PingoraHttpHandler {
                 super::logging_util::log_accepted_upgrade(&pipeline, ctx);
             }
             if ended_at_head {
-                response_body_filter::end_at_head(&pipeline, upstream_response.status, ctx)?;
+                response_body_filter::end_at_head(session, &pipeline, upstream_response.status, ctx).await?;
             }
             Ok(())
         }
@@ -777,6 +774,58 @@ impl ProxyHttp for PingoraHttpHandler {
 pub(super) fn close_keepalive_under_overload(session: &mut Session, signal: Option<&praxis_core::overload::Signal>) {
     if !session.is_http2() && signal.is_some_and(praxis_core::overload::Signal::should_disable_keepalive) {
         session.set_keepalive(None);
+    }
+}
+
+/// Run the response-body hooks and the body prefixes for one chunk.
+async fn filter_response_body(
+    session: &mut Session,
+    pipeline: &FilterPipeline,
+    body: &mut Option<Bytes>,
+    end_of_stream: bool,
+    ctx: &mut PingoraRequestCtx,
+) -> Result<Option<Duration>> {
+    #[cfg(feature = "bandwidth")]
+    super::body_prefix::restore_compression(session, &mut ctx.extensions);
+    response_body_filter::execute(session, pipeline, body, end_of_stream, ctx).await?;
+    #[cfg(feature = "bandwidth")]
+    super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
+    Ok(None)
+}
+
+/// Whether a mid-proxy error must not be retried, whatever the policy says.
+///
+/// Local rejections remain final even before `fail_to_proxy` writes them.
+/// A committed final response also cannot be replaced; informational
+/// responses do not commit it and must not block an upstream retry. Even
+/// `ReusedOnly` errors bypassing the policy engine must not replay an
+/// oversized original or final body. An empty retained adaptation can be
+/// just a phase marker when its output exceeded the buffer cap. Invalid
+/// upgrades also remain final because Pingora may already have switched
+/// the downstream to opaque tunnel mode after a 101. A downstream that left
+/// is not a reason to ask the upstream again.
+fn retry_is_final(session: &Session, error: &pingora_core::Error, ctx: &PingoraRequestCtx) -> bool {
+    matches!(error.esource(), pingora_core::ErrorSource::Downstream)
+        || ctx.upgrade_failure.is_some()
+        || ctx.pending_rejection.is_some()
+        || super::retry::streaming_writer_cannot_replay(ctx)
+        || super::retry::replay_body_size(ctx) > praxis_core::config::MAX_RETRY_BODY_LIMIT_BYTES
+        || session.response_written().is_some_and(fail_to_proxy::is_final_response)
+}
+
+/// Run the trailer filters, or only the synthetic end of stream when no
+/// filter reads trailers.
+async fn run_trailer_hooks(
+    pipeline: &FilterPipeline,
+    trailers: &mut http::HeaderMap,
+    ctx: &mut PingoraRequestCtx,
+) -> std::result::Result<response_trailer_filter::TrailerOutcome, String> {
+    if pipeline.needs_response_trailers() {
+        Box::pin(response_trailer_filter::execute(pipeline, trailers, ctx)).await
+    } else {
+        Box::pin(response_trailer_filter::dispatch_synthetic_eof(pipeline, ctx))
+            .await
+            .map(response_trailer_filter::TrailerOutcome::Forward)
     }
 }
 
@@ -1180,7 +1229,9 @@ mod tests {
         let (mut session, client) = http1_session().await;
         let mut head = pingora_http::ResponseHeader::build(200, None).unwrap();
         let mut body = Some(Bytes::from_static(b"tail"));
-        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).unwrap();
+        response_body_filter::execute(&mut session, &pipeline, &mut body, true, &mut ctx)
+            .await
+            .unwrap();
         bandwidth::prepare_response_head(&session, &mut head, &mut ctx);
         let outcome = response_trailer_filter::TrailerOutcome::Convert(Bytes::from_static(b"tailconverted"));
         let returned = complete_trailer_task(&mut session, &http::HeaderMap::new(), &mut ctx, outcome)
@@ -1200,7 +1251,9 @@ mod tests {
         let mut buffer = praxis_filter::BodyBuffer::new(16);
         buffer.push(Bytes::from_static(b"tail")).unwrap();
         ctx.response_body_buffer = Some(buffer);
-        let body = response_trailer_filter::dispatch_synthetic_eof(&pipeline, &mut ctx).unwrap();
+        let body = response_trailer_filter::dispatch_synthetic_eof(&pipeline, &mut ctx)
+            .await
+            .unwrap();
         assert_eq!(body.as_deref(), Some(b"tail".as_slice()));
         assert!(praxis_filter::download_grants_pending(&ctx.extensions));
 
@@ -1233,7 +1286,9 @@ mod tests {
         session.write_response_header(Box::new(head), false).await.unwrap();
         for (data, end) in [("abcdefghijkl", false), ("mnop", true)] {
             let mut body = Some(Bytes::from_static(data.as_bytes()));
-            response_body_filter::execute(&pipeline, &mut body, end, &mut ctx).unwrap();
+            response_body_filter::execute(&mut session, &pipeline, &mut body, end, &mut ctx)
+                .await
+                .unwrap();
             assert_eq!(body.is_some(), end);
             super::super::body_prefix::write_response_prefixes(&mut session, &mut ctx, &mut body, end)
                 .await

@@ -99,6 +99,27 @@ pub(crate) struct ClusterEntry {
 }
 
 impl ClusterEntry {
+    /// The fixed upstream `Host` shared by all attempts, if configured.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn fixed_authority(&self) -> Option<&str> {
+        match &self.authority {
+            AuthorityResolver::Fixed(authority) => authority.as_ref().and_then(|value| value.to_str().ok()),
+            AuthorityResolver::Endpoint(_) => None,
+        }
+    }
+
+    /// The normalized path prefix shared by all upstream requests.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn base_path(&self) -> Option<&str> {
+        self.base_path.as_deref()
+    }
+
+    /// Whether the cluster has resolved upstream TLS settings.
+    #[cfg(feature = "chain-binding")]
+    pub(crate) fn uses_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     /// Build an [`Upstream`] from a selected address and request context.
     ///
     /// When TLS is configured and no explicit SNI is set, the SNI is

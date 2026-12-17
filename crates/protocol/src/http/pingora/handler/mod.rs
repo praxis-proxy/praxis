@@ -23,7 +23,7 @@ use pingora_core::{Result, server::Server, services::listening::Service};
 #[cfg(feature = "pingora")]
 use pingora_proxy::http_proxy;
 #[cfg(feature = "pingora")]
-use praxis_core::server::LifecycleHandle;
+use praxis_core::server::{LifecycleHandle, PingoraServerRuntime, ServerRuntime as _};
 #[cfg(feature = "pingora")]
 use praxis_filter::FilterPipeline;
 #[cfg(feature = "pingora")]
@@ -111,14 +111,14 @@ pub use with_body::PingoraHttpHandler;
 // Load Handler
 // -----------------------------------------------------------------------------
 
-/// Load an HTTP handler for a single listener.
+/// Load an HTTP handler directly on Pingora, bypassing embedding-service readiness.
 ///
 /// Any TLS certificate watcher shutdown senders are appended to
 /// `cert_watcher_shutdowns`. The watcher tasks run for the process
 /// lifetime; the caller keeps this `Vec` to stop them early via
 /// `send(true)` (dropping the senders does not stop them).
 ///
-/// ```ignore
+/// ```no_run
 /// use std::sync::Arc;
 ///
 /// use pingora_core::server::Server;
@@ -129,25 +129,9 @@ pub use with_body::PingoraHttpHandler;
 /// let mut server = Server::new(None).unwrap();
 /// server.bootstrap();
 /// let registry = FilterRegistry::with_builtins();
-/// let pipeline = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-/// let listener = Listener {
-///     name: "http".into(),
-///     address: "127.0.0.1:8080".into(),
-///     cluster: None,
-///     http1_only: false,
-///     downstream_keepalive_timeout_ms: None,
-///     downstream_read_timeout_ms: None,
-///     filter_chains: vec![],
-///     forward_proxy: None,
-///     job_queue: None,
-///     max_connections: None,
-///     protocol: Default::default(),
-///     upgrade_policy: None,
-///     tcp_session_timeout_ms: None,
-///     tcp_max_duration_secs: None,
-///     tls: None,
-///     upstream: None,
-/// };
+/// let pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
+/// let pipeline = Arc::new(arc_swap::ArcSwap::from_pointee(pipeline));
+/// let listener = Listener::new("http", "127.0.0.1:8080");
 /// let mut shutdowns = Vec::new();
 /// load_http_handler(&mut server, &listener, pipeline, &mut shutdowns).unwrap();
 /// ```
@@ -273,24 +257,54 @@ pub fn load_http_handler_with_options(
     lifecycle: LifecycleHandle,
     options: &HttpHandlerOptions,
 ) -> Result<(), praxis_core::ProxyError> {
-    load_http_handler_with_overload(
-        server,
+    let config = Arc::clone(&server.configuration);
+    let service = build_http_proxy_service(
+        &config,
         listener,
         pipeline,
         cert_watcher_shutdowns,
         (lifecycle, Arc::default(), options),
-    )
+    )?;
+    server.add_service(service);
+    Ok(())
 }
 
-/// Register a listener with its lifecycle, overload controller and handler options.
+/// Register an HTTP proxy on the runtime's embedding-service readiness gate.
 #[cfg(feature = "pingora")]
-pub(super) fn load_http_handler_with_overload(
-    server: &mut Server,
+pub(super) fn register_http_handler(
+    runtime: &mut PingoraServerRuntime,
+    listener: &praxis_core::config::Listener,
+    pipeline: Arc<ArcSwap<FilterPipeline>>,
+    cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
+    (overload, options): (Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
+) -> Result<(), praxis_core::ProxyError> {
+    let config = Arc::clone(&runtime.server_mut().configuration);
+    let lifecycle = runtime.lifecycle();
+    let service = build_http_proxy_service(
+        &config,
+        listener,
+        pipeline,
+        cert_watcher_shutdowns,
+        (lifecycle, overload, options),
+    )?;
+    runtime.add_proxy_service(service);
+    Ok(())
+}
+
+/// Pingora proxy service with overload and initial-header handling.
+#[cfg(feature = "pingora")]
+type OverloadProxyService =
+    Service<crate::overload::InitialHeader<crate::overload::HttpApp<pingora_proxy::HttpProxy<PingoraHttpHandler>>>>;
+
+/// Build the service shared by raw-server and readiness-gated registration.
+#[cfg(feature = "pingora")]
+fn build_http_proxy_service(
+    config: &Arc<pingora_core::server::configuration::ServerConf>,
     listener: &praxis_core::config::Listener,
     pipeline: Arc<ArcSwap<FilterPipeline>>,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
-) -> Result<(), praxis_core::ProxyError> {
+) -> Result<OverloadProxyService, praxis_core::ProxyError> {
     crate::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline.load())?;
     let downstream_read_timeout = listener.downstream_read_timeout_ms.map(Duration::from_millis);
     let downstream_keepalive_timeout_secs = listener
@@ -332,24 +346,20 @@ pub(super) fn load_http_handler_with_overload(
         lifecycle,
     );
     handler.overload = Arc::clone(&overload);
-    wire_service(server, listener, handler, cert_watcher_shutdowns, overload)
+    build_service(config, listener, handler, cert_watcher_shutdowns, overload)
 }
 
-/// Create a Pingora HTTP proxy service, bind the listener, and add it to the server.
+/// Create a Pingora HTTP proxy service and configure its listener.
 #[cfg(feature = "pingora")]
-fn wire_service<H>(
-    server: &mut Server,
+fn build_service(
+    config: &Arc<pingora_core::server::configuration::ServerConf>,
     listener: &praxis_core::config::Listener,
-    handler: H,
+    handler: PingoraHttpHandler,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     overload: Arc<praxis_core::overload::Signal>,
-) -> Result<(), praxis_core::ProxyError>
-where
-    H: pingora_proxy::ProxyHttp + Send + Sync + 'static,
-    H::CTX: Send + Sync,
-{
+) -> Result<OverloadProxyService, praxis_core::ProxyError> {
     let service_name = format!("http-proxy:{name}", name = listener.name);
-    let mut proxy = http_proxy(&server.configuration, handler);
+    let mut proxy = http_proxy(config, handler);
     // The proxy layer 405s CONNECT before any handler hook unless the
     // listener's forward_proxy block enables it. The block can parse
     // without this crate's runtime (the core feature alone), so the
@@ -365,8 +375,7 @@ where
     if let Some(tx) = super::listener::add_listener(&mut service, listener)? {
         cert_watcher_shutdowns.push(tx);
     }
-    server.add_service(service);
-    Ok(())
+    Ok(service)
 }
 
 // -----------------------------------------------------------------------------
@@ -391,7 +400,10 @@ mod tests {
 
     use bytes::Bytes;
     use praxis_core::{
-        connectivity::{ConnectionOptions, Upstream},
+        connectivity::{
+            ConnectionOptions, Upstream,
+            dial::{DialPlan, MAX_ATTEMPTS_PER_REQUEST},
+        },
         health::{ClusterHealthEntry, EndpointHealth},
     };
     use praxis_filter::{BodyBuffer, BodyMode, FilterMetadata, RequestExtensions};
@@ -457,6 +469,107 @@ mod tests {
             );
             assert_eq!(ctx.retries, 0, "a local rejection must not consume retry budget");
         }
+    }
+
+    #[tokio::test]
+    async fn stale_connection_replays_stop_at_the_attempt_cap() {
+        use pingora_proxy::ProxyHttp as _;
+
+        let handler = handler_for_retry_tests();
+        let (_client, stream) = tokio::io::duplex(1024);
+        let mut session = pingora_proxy::Session::new_h1(Box::new(stream));
+        let peer = pingora_core::upstreams::peer::HttpPeer::new("127.0.0.1:80", false, String::new());
+        let mut ctx = PingoraRequestCtx::default();
+        let mut attempts = 1;
+        loop {
+            let mut stale = pingora_core::Error::new(pingora_core::ErrorType::ConnectionClosed);
+            stale.retry = pingora_core::RetryType::ReusedOnly;
+            if !handler
+                .error_while_proxy(&peer, &mut session, stale, &mut ctx, true)
+                .retry()
+            {
+                break;
+            }
+            attempts += 1;
+            assert!(attempts <= 64, "stale connections must not replay without end");
+        }
+        assert_eq!(
+            attempts, MAX_ATTEMPTS_PER_REQUEST,
+            "stale connections replay a request no more often than before address fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_attempt_still_falls_back() {
+        use pingora_proxy::ProxyHttp as _;
+
+        let handler = handler_for_retry_tests();
+        let (_client, stream) = tokio::io::duplex(1024);
+        let mut session = pingora_proxy::Session::new_h1(Box::new(stream));
+        let peer = pingora_core::upstreams::peer::HttpPeer::new("10.0.0.1:80", false, String::new());
+        let addresses = vec!["10.0.0.1:80".parse().unwrap(), "10.0.0.2:80".parse().unwrap()];
+        let mut plan = DialPlan::new(Arc::from("cap.test:80"), addresses).unwrap();
+        let budget = Duration::from_secs(10);
+        plan.next_dial(std::time::Instant::now(), budget);
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.dial_plan = Some(plan);
+        ctx.request_is_idempotent = true;
+        ctx.retried_attempts = MAX_ATTEMPTS_PER_REQUEST - 1;
+        let refused = || pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused);
+
+        let e = handler.fail_to_connect(&mut session, &peer, &mut ctx, refused());
+        assert!(e.retry(), "a fallback is not an attempt, so the cap leaves it alone");
+        ctx.dial_plan
+            .as_mut()
+            .unwrap()
+            .next_dial(std::time::Instant::now(), budget);
+        let e = handler.fail_to_connect(&mut session, &peer, &mut ctx, refused());
+        assert!(!e.retry(), "the policy would retry, but no attempt follows the last");
+    }
+
+    #[test]
+    fn the_last_attempt_spends_no_retry_token() {
+        use praxis_core::{
+            config::{BudgetPercent, RetryBudgetConfig},
+            retry::{AdmissionLease, ClusterRetryState},
+        };
+
+        let cfg = RetryBudgetConfig {
+            percent: BudgetPercent::try_from(0.0).unwrap(),
+            min_retries_per_second: 1,
+        };
+        let state = Arc::new(ClusterRetryState::new(Some(&cfg)));
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.request_is_idempotent = true;
+        ctx.cluster_admission = AdmissionLease::claim(&state);
+        ctx.retried_attempts = MAX_ATTEMPTS_PER_REQUEST - 1;
+
+        let e = retry_util::handle_connect_failure(&mut ctx, make_error());
+        assert!(!e.retry(), "no attempt follows the last");
+        assert_eq!(ctx.retries, 0, "the refused retry is not counted");
+        assert!(
+            state.budget().try_acquire(),
+            "the cluster's token is left for another request"
+        );
+    }
+
+    #[test]
+    fn the_last_attempt_forwards_a_retriable_response() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.request_is_idempotent = true;
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            configured: true,
+            retriable_conditions: vec![praxis_core::config::RetriableCondition::Status5xx],
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.retried_attempts = MAX_ATTEMPTS_PER_REQUEST - 1;
+
+        assert!(
+            retry_util::maybe_retry_response(&mut ctx, 503).is_none(),
+            "the upstream's own 503 reaches the client, not a generated error"
+        );
+        assert_eq!(ctx.retries, 0);
+        assert!(ctx.pending_backoff.is_none());
     }
 
     #[test]
@@ -1350,14 +1463,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn aborted_response_body_at_eos_is_not_marked_delivered() {
+    #[tokio::test]
+    async fn aborted_response_body_at_eos_is_not_marked_delivered() {
         let pipeline = access_log_pipeline();
         let mut ctx = make_fallback_ctx();
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 4 };
         let mut body = Some(Bytes::from_static(b"exceeds the limit"));
 
-        let result = response_body_filter::execute(&pipeline, &mut body, true, &mut ctx);
+        let result = response_body_filter::run_response_body(&pipeline, &mut body, true, &mut ctx).await;
         assert!(result.is_err(), "over-limit body must abort");
         assert!(
             !ctx.response_delivery_complete,
@@ -1365,20 +1478,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn response_body_eos_marks_delivery_complete() {
+    #[tokio::test]
+    async fn response_body_eos_marks_delivery_complete() {
         let registry = praxis_filter::FilterRegistry::with_builtins();
         let pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
         let mut ctx = PingoraRequestCtx::default();
         let mut body: Option<Bytes> = None;
 
-        response_body_filter::execute(&pipeline, &mut body, false, &mut ctx).unwrap();
+        response_body_filter::run_response_body(&pipeline, &mut body, false, &mut ctx)
+            .await
+            .unwrap();
         assert!(
             !ctx.response_delivery_complete,
             "mid-stream chunks must not mark delivery complete"
         );
 
-        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).unwrap();
+        response_body_filter::run_response_body(&pipeline, &mut body, true, &mut ctx)
+            .await
+            .unwrap();
         assert!(ctx.response_delivery_complete, "end-of-stream marks delivery complete");
     }
 
@@ -1643,6 +1760,21 @@ mod tests {
     /// Create a connect error for tests.
     fn make_error() -> Box<pingora_core::Error> {
         pingora_core::Error::explain(pingora_core::ErrorType::ConnectError, "test connect failure")
+    }
+
+    /// A handler over an empty pipeline, for driving its retry hooks.
+    fn handler_for_retry_tests() -> PingoraHttpHandler {
+        let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+        PingoraHttpHandler::new(
+            Arc::new(ArcSwap::from_pointee(pipeline)),
+            None,
+            None,
+            None,
+            "test".into(),
+            #[cfg(feature = "forward-proxy")]
+            None,
+            LifecycleHandle::new(),
+        )
     }
 
     /// Build a pipeline containing an `access_log` filter.

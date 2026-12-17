@@ -30,6 +30,10 @@ fn policy_rate_limit_enforces_both_stages_end_to_end() {
     for attempt in 1..=3 {
         let raw = send(proxy.addr(), "sk-test-alice");
         assert_eq!(parse_status(&raw), 200, "attempt {attempt} is under the limit: {raw}");
+        assert!(
+            !raw.to_ascii_lowercase().contains("x-ratelimit-"),
+            "an allowed response carries no limiter headers: {raw}"
+        );
     }
     let denied = send(proxy.addr(), "sk-test-alice");
     assert_eq!(parse_status(&denied), 429, "the fourth request is over: {denied}");

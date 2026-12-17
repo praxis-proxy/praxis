@@ -107,14 +107,8 @@ pub(crate) struct BenchResult {
 /// Serializes the measured phase of every throughput benchmark.
 static MEASUREMENT: Mutex<()> = Mutex::new(());
 
-/// Hold while a benchmark warms up and measures, so benchmarks never run
-/// their timed phases at the same time.
-///
-/// The test harness runs one test per core, so on a many-core host every
-/// benchmark would otherwise measure at once, each with its own client
-/// threads and proxy, and each would see a fraction of the machine. The
-/// floors are sized for a benchmark that shares the host only with the
-/// suite's other tests, as on a four-core CI runner.
+/// Hold from fixture startup through teardown so other benchmarks cannot
+/// create proxies or run their clients during a timed measurement.
 pub(crate) fn exclusive_measurement() -> MutexGuard<'static, ()> {
     MEASUREMENT.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -124,7 +118,6 @@ pub(crate) fn run_benchmark<F>(config: &BenchConfig, addr: &str, make_request: F
 where
     F: Fn(&str) -> (u16, String) + Send + Sync + 'static,
 {
-    let _measuring = exclusive_measurement();
     let addr_owned = addr.to_owned();
     for _ in 0..config.warmup {
         make_request(&addr_owned);

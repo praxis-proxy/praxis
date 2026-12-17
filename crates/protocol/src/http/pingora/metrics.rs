@@ -278,6 +278,12 @@ pub struct StatsMetricsSnapshot {
     pub tcp_active_by_listener: std::collections::HashMap<String, u64>,
     /// Aggregate open TCP sessions when the listener label is disabled.
     pub tcp_active_aggregate: Option<u64>,
+    /// Aggregate live UDP flows when the listener label is disabled.
+    #[cfg(feature = "udp-proxy")]
+    pub udp_active_aggregate: Option<u64>,
+    /// Live UDP flows per listener (`praxis_udp_active_sessions`).
+    #[cfg(feature = "udp-proxy")]
+    pub udp_active_by_listener: std::collections::HashMap<String, u64>,
     /// Upstream requests grouped by cluster (`praxis_upstream_requests_total`).
     pub upstream_requests_by_cluster: std::collections::HashMap<String, u64>,
     /// Aggregate upstream requests when the cluster label is disabled.
@@ -300,6 +306,13 @@ pub fn collect_stats_metrics(prometheus_text: &str) -> StatsMetricsSnapshot {
             match name {
                 HTTP_ACTIVE_REQUESTS => snapshot.record_http_active(&labels, value),
                 TCP_ACTIVE_CONNECTIONS => snapshot.record_tcp_active(&labels, value),
+                #[cfg(feature = "udp-proxy")]
+                "praxis_udp_active_sessions" => record_by_listener(
+                    &mut snapshot.udp_active_by_listener,
+                    &mut snapshot.udp_active_aggregate,
+                    &labels,
+                    value,
+                ),
                 UPSTREAM_REQUESTS_TOTAL => snapshot.add_upstream_requests(&labels, value),
                 UPSTREAM_CONNECT_FAILURES_TOTAL => snapshot.add_connect_failures(&labels, value),
                 _ => {},
@@ -1582,6 +1595,17 @@ mod tests {
         assert!(
             body.contains("praxis_upstream_healthy_endpoints{cluster=\"kept-cluster\"} 1"),
             "kept cluster should retain its value:\n{body}"
+        );
+    }
+
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn udp_listener_stats_include_the_live_flow_count() {
+        let snapshot = collect_stats_metrics("praxis_udp_active_sessions{listener=\"dns\"} 7");
+        assert_eq!(snapshot.udp_active_by_listener.get("dns"), Some(&7));
+        assert_eq!(
+            collect_stats_metrics("praxis_udp_active_sessions 9").udp_active_aggregate,
+            Some(9)
         );
     }
 

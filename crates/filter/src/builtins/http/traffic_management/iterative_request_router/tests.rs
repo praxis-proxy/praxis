@@ -1209,7 +1209,7 @@ impl crate::HttpFilter for RemoveIterationStateFilter {
         crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<bytes::Bytes>,
@@ -5482,6 +5482,212 @@ steps:
     assert_eq!(
         provider, None,
         "the untagged step's body hook must not observe the prior tagged step's application_provider before selection"
+    );
+}
+
+#[tokio::test]
+async fn every_buffered_step_reads_only_its_own_route_decision() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let seen = SeenDecisions::default();
+    let filter = irr_with_decision_probe(&decision_steps_yaml(addr, ""), &seen);
+    let client = make_client();
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = make_iteration_context(&req, &client, b"payload");
+
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    backend.abort();
+
+    assert!(
+        matches!(&action, crate::FilterAction::TerminalResponse(terminal) if terminal.status == 200),
+        "all three steps must answer: {action:?}"
+    );
+    assert_decisions_per_step(&seen);
+    assert_eq!(
+        ctx.route_decision(),
+        None,
+        "a step's decision must not reach the parent"
+    );
+}
+
+#[tokio::test]
+async fn every_streaming_step_reads_only_its_own_route_decision() {
+    let (addr, backend) =
+        spawn_raw_backend("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n").await;
+    let seen = SeenDecisions::default();
+    let yaml = decision_steps_yaml(addr, "      - filter: test_streaming_selector");
+    let filter = irr_with_decision_probe(&yaml, &seen);
+    let client = make_client();
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = make_iteration_context(&req, &client, b"payload");
+
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    let crate::FilterAction::StreamingTerminalResponse(mut terminal) = action else {
+        panic!("expected StreamingTerminalResponse, got {action:?}");
+    };
+    while terminal.body.next_chunk().await.unwrap().is_some() {}
+    backend.abort();
+
+    assert_decisions_per_step(&seen);
+}
+
+#[tokio::test]
+async fn a_parent_decision_is_hidden_from_steps_and_restored() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let seen = SeenDecisions::default();
+    let filter = irr_with_decision_probe(&decision_steps_yaml(addr, ""), &seen);
+    let client = make_client();
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = make_iteration_context(&req, &client, b"payload");
+    let parent = crate::RouteDecision::new(
+        "parent_router",
+        "parent",
+        "candidate",
+        crate::CredentialRequirement::NotRequired,
+    )
+    .unwrap();
+    crate::RouteDecisionPublisher::new()
+        .publish(&mut ctx, parent.clone())
+        .unwrap();
+
+    let _action = filter.on_request(&mut ctx).await.unwrap();
+    backend.abort();
+
+    assert_decisions_per_step(&seen);
+    assert_eq!(
+        ctx.route_decision(),
+        Some(&parent),
+        "the parent's decision must come back"
+    );
+}
+
+#[test]
+fn a_step_binder_needs_a_publisher_in_its_own_step() {
+    let step = |filters: &str| {
+        format!(
+            "
+initial_step: s
+steps:
+  - name: s
+    filters:
+{filters}
+      - {{filter: test_credential_binder}}
+      - filter: load_balancer
+        clusters: [{{name: backend, endpoints: [\"127.0.0.1:9\"]}}]
+    on_result:
+      - {{default: true, done: true}}
+"
+        )
+    };
+    let build = |yaml: &str| {
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        super::IterativeRequestRouterFilter::from_config_with_registry(
+            &value,
+            &crate::test_utils::route_decision_registry(),
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    };
+
+    assert_eq!(
+        build(&step("      - {filter: test_route_publisher, cluster: backend}")),
+        Ok(()),
+        "a step with its own publisher must build"
+    );
+    let error = build(&step("      - {filter: headers}")).unwrap_err();
+    assert!(
+        error.contains("no filter in this pipeline publishes a route decision"),
+        "a step inherits no publisher: {error}"
+    );
+}
+
+/// Clusters of the decisions [`DecisionProbeFilter`] saw, in call order.
+type SeenDecisions = std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+/// Records the route decision visible in `on_request`.
+struct DecisionProbeFilter {
+    seen: SeenDecisions,
+}
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for DecisionProbeFilter {
+    fn name(&self) -> &'static str {
+        "test_decision_probe"
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        let cluster = ctx.route_decision().map(|decision| decision.cluster().to_owned());
+        self.seen.lock().unwrap().push(cluster);
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
+/// Two steps that publish `first` and `second`, then one that only routes.
+/// `selector` is an extra filter line placed first in every step.
+fn decision_steps_yaml(addr: std::net::SocketAddr, selector: &str) -> String {
+    let step = |name: &str, routing: &str, next: &str| {
+        format!(
+            "
+  - name: {name}
+    filters:
+{selector}
+{routing}
+      - filter: test_decision_probe
+      - filter: load_balancer
+        clusters: [{{name: {name}, endpoints: [\"{addr}\"]}}]
+    on_result:
+      - {{status: [200], {next}}}
+      - {{default: true, done: true}}"
+        )
+    };
+    let publish = |cluster: &str| format!("      - {{filter: test_route_publisher, cluster: {cluster}}}");
+    format!(
+        "
+initial_step: first
+steps:{}{}{}
+",
+        step("first", &publish("first"), "next: second"),
+        step("second", &publish("second"), "next: third"),
+        step(
+            "third",
+            "      - {filter: router, routes: [{path_prefix: \"/\", cluster: third}]}",
+            "done: true"
+        ),
+    )
+}
+
+/// Build an IRR whose registry holds the publisher and a probe filling `seen`.
+fn irr_with_decision_probe(yaml: &str, seen: &SeenDecisions) -> Box<dyn crate::HttpFilter> {
+    let mut registry = crate::test_utils::route_decision_registry();
+    let seen = std::sync::Arc::clone(seen);
+    registry
+        .register(
+            "test_decision_probe",
+            crate::FilterFactory::Http(std::sync::Arc::new(move |_| {
+                Ok(Box::new(DecisionProbeFilter {
+                    seen: std::sync::Arc::clone(&seen),
+                }))
+            })),
+        )
+        .unwrap();
+    registry
+        .register(
+            "test_streaming_selector",
+            crate::FilterFactory::Http(std::sync::Arc::new(|_| Ok(Box::new(StreamingSelectorFilter)))),
+        )
+        .unwrap();
+    let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+    super::IterativeRequestRouterFilter::from_config_with_registry(&value, &registry).unwrap()
+}
+
+/// Assert each step of [`decision_steps_yaml`] saw its own decision only.
+fn assert_decisions_per_step(seen: &SeenDecisions) {
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [Some("first".to_owned()), Some("second".to_owned()), None],
+        "each publishing step must read its own decision and the last step none"
     );
 }
 

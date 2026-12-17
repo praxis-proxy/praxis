@@ -59,6 +59,15 @@ pub(crate) struct BoundOutboundHttp {
     pub(crate) requirements: OutboundHttpRequirements,
 }
 
+/// Context projected into each outbound operation.
+enum CalloutOrigin {
+    /// Ordinary HTTP filter invocation.
+    Request,
+    /// Managed session with its accepted identity.
+    #[cfg(feature = "managed-websocket")]
+    Session(Option<crate::AuthenticatedIdentity>),
+}
+
 /// Owned handle for dispatching through the active filter's outbound chain.
 pub struct OutboundHttpClient {
     /// The active filter's binding.
@@ -69,6 +78,8 @@ pub struct OutboundHttpClient {
     runtime: SubrequestRuntime,
     /// Nesting depth of the originating exchange.
     depth: u8,
+    /// Accepted WebSocket metadata, when this client belongs to a session.
+    origin: CalloutOrigin,
 }
 
 /// A classified callout result and the transport failure behind any synthetic response.
@@ -89,7 +100,26 @@ impl OutboundHttpClient {
             binding: ctx.extensions.outbound.binding.clone()?,
             client: ctx.subrequest_client()?.clone(),
             depth: ctx.extensions.outbound.depth,
+            origin: CalloutOrigin::Request,
             runtime: SubrequestRuntime::from_context(ctx),
+        })
+    }
+
+    /// Build a session client for the accepted top-level claimant.
+    #[cfg(feature = "managed-websocket")]
+    #[doc(hidden)]
+    pub fn for_managed_websocket(
+        pipeline: &FilterPipeline,
+        index: usize,
+        runtime: SubrequestRuntime,
+        identity: Option<crate::AuthenticatedIdentity>,
+    ) -> Option<Self> {
+        Some(Self {
+            binding: pipeline.filters.get(index)?.outbound_http.clone()?,
+            client: pipeline.subrequest_client()?.clone(),
+            runtime,
+            depth: 0,
+            origin: CalloutOrigin::Session(identity),
         })
     }
 
@@ -97,7 +127,8 @@ impl OutboundHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns a filter or transport setup error.
+    /// Returns a filter or transport setup error. Managed WebSocket clients
+    /// require the outbound chain to select the destination.
     #[expect(
         clippy::too_many_arguments,
         reason = "the validated target is additional to the standard call arguments"
@@ -111,6 +142,10 @@ impl OutboundHttpClient {
         max_response_bytes: usize,
         deadline: Instant,
     ) -> Result<OutboundHttpOutcome, FilterError> {
+        #[cfg(feature = "managed-websocket")]
+        if matches!(self.origin, CalloutOrigin::Session(_)) {
+            return Err("managed WebSocket HTTP callouts require a chain-selected destination".into());
+        }
         extensions.insert(StagedUpstream::from_prepared_target(&target)?);
         extensions.insert(StagedUpstreamFallback::from_prepared_target(&target));
         let prepared = target.bind(request);
@@ -136,11 +171,12 @@ impl OutboundHttpClient {
         max_response_bytes: usize,
         deadline: Instant,
     ) -> Result<OutboundHttpOutcome, FilterError> {
-        self.binding.requirements.prepare(&mut extensions, mode)?;
         let timeout = deadline.saturating_duration_since(Instant::now());
+        let runtime = self.prepare_runtime(&mut extensions);
+        self.binding.requirements.prepare(&mut extensions, mode)?;
         let executor = FilteredSubrequestExecutor::for_callout(
             self.client.clone(),
-            self.runtime.clone(),
+            runtime,
             self.depth,
             max_response_bytes,
             timeout,
@@ -158,6 +194,25 @@ impl OutboundHttpClient {
             transport_failure,
             dial_attempts,
         })
+    }
+
+    /// Build fresh metadata for managed operations.
+    fn prepare_runtime(&self, extensions: &mut RequestExtensions) -> SubrequestRuntime {
+        #[cfg(not(feature = "managed-websocket"))]
+        let _ = extensions;
+        match &self.origin {
+            CalloutOrigin::Request => self.runtime.clone(),
+            #[cfg(feature = "managed-websocket")]
+            CalloutOrigin::Session(identity) => {
+                let mut runtime = self.runtime.clone();
+                runtime.request_start = Instant::now();
+                *extensions = RequestExtensions::default();
+                if let Some(identity) = identity {
+                    extensions.insert(identity.clone());
+                }
+                runtime
+            },
+        }
     }
 }
 

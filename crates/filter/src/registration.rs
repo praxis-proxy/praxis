@@ -27,23 +27,18 @@
 #[macro_export]
 macro_rules! register_filters {
     ( @register $registry:ident, http $name:expr => $factory:expr ) => {
-        $registry.register(
-            $name,
-            $crate::FilterFactory::Http(
-                ::std::sync::Arc::new(move |config: &serde_yaml::Value| {
-                    ($factory)(config)
-                }),
-            ),
-        ).unwrap_or_else(|_| panic!("duplicate filter name: '{}'", $name));
+        $crate::register_filters!(@insert $registry, Http $name => $factory)
     };
     ( @register $registry:ident, tcp $name:expr => $factory:expr ) => {
+        $crate::register_filters!(@insert $registry, Tcp $name => $factory)
+    };
+    ( @register $registry:ident, udp $name:expr => $factory:expr ) => {
+        $crate::register_filters!(@insert $registry, Udp $name => $factory)
+    };
+    ( @insert $registry:ident, $variant:ident $name:expr => $factory:expr ) => {
         $registry.register(
             $name,
-            $crate::FilterFactory::Tcp(
-                ::std::sync::Arc::new(move |config: &serde_yaml::Value| {
-                    ($factory)(config)
-                }),
-            ),
+            $crate::FilterFactory::$variant(::std::sync::Arc::new(move |config| ($factory)(config))),
         ).unwrap_or_else(|_| panic!("duplicate filter name: '{}'", $name));
     };
     ( $( $kind:ident $name:expr => $factory:expr ),* $(,)? ) => {
@@ -131,6 +126,18 @@ mod macro_tests {
 
     use crate::{FilterAction, FilterError, HttpFilter, HttpFilterContext, TcpFilter};
 
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn macro_registers_udp_filter() -> Result<(), FilterError> {
+        let mut registry = crate::FilterRegistry::with_builtins();
+        register_filters!(@register registry, udp "custom_udp" => make_udp_filter);
+
+        let filter = registry.create("custom_udp", &serde_yaml::Value::Null)?;
+        assert_eq!(filter.name(), "custom_udp", "UDP registration must use its own factory");
+        assert_eq!(filter.protocol_level(), praxis_core::config::ProtocolKind::Udp);
+        Ok(())
+    }
+
     #[test]
     fn macro_registers_http_filter() {
         let registry = custom_registry();
@@ -205,9 +212,9 @@ mod macro_tests {
         register_filters!(@register registry, http "router" => DummyHttpFilter::from_config);
     }
 
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------
     // export_filters! tests
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------
 
     #[test]
     fn export_filters_registers_http() {
@@ -269,9 +276,9 @@ mod macro_tests {
         collision::register_filters(&mut registry);
     }
 
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------
     // Test Utilities
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------
 
     register_filters! {
         http "dummy_http" => DummyHttpFilter::from_config,
@@ -304,6 +311,23 @@ mod macro_tests {
     impl DummyHttpFilter {
         fn from_config(_: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
             Ok(Box::new(Self))
+        }
+    }
+
+    /// Construct a test filter with the signature accepted by an external UDP registration.
+    #[cfg(feature = "udp-proxy")]
+    fn make_udp_filter(_: &serde_yaml::Value) -> Result<Box<dyn crate::UdpFilter>, FilterError> {
+        Ok(Box::new(DummyUdpFilter))
+    }
+
+    /// Datagram filter used to exercise registration from a consuming crate.
+    #[cfg(feature = "udp-proxy")]
+    struct DummyUdpFilter;
+
+    #[cfg(feature = "udp-proxy")]
+    impl crate::UdpFilter for DummyUdpFilter {
+        fn name(&self) -> &'static str {
+            "custom_udp"
         }
     }
 

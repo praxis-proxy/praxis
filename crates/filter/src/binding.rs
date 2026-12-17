@@ -386,7 +386,8 @@ impl<'a> ChainBindingContext<'a> {
     /// # Errors
     ///
     /// Returns [`FilterError`] if no top-level cluster has this name, or its
-    /// TLS material or authority override cannot be prepared.
+    /// TLS material or authority override cannot be prepared, or a literal
+    /// endpoint is a cloud metadata address.
     #[cfg(feature = "chain-binding")]
     pub fn cluster(&self, name: &str) -> Result<ClusterRef, FilterError> {
         if let Some(cached) = self.stack.clusters.borrow().get(name) {
@@ -500,6 +501,8 @@ impl<'a> ChainBindingContext<'a> {
         let requirements = match &filter {
             crate::AnyFilter::Http(http) => http.outbound_http_requirements(),
             crate::AnyFilter::Tcp(_) => None,
+            #[cfg(feature = "udp-proxy")]
+            crate::AnyFilter::Udp(_) => None,
         }
         .ok_or_else(|| -> FilterError { format!("filter '{name}' does not support outbound_chain").into() })?;
         let reference = serde_yaml::from_value(outbound.clone())
@@ -2077,6 +2080,67 @@ mod tests {
             ctx.cluster("weather-mcp").expect("declared cluster").name().to_owned()
         });
         assert_eq!(name, "weather-mcp");
+    }
+
+    #[test]
+    fn cluster_rejects_literal_cloud_metadata_endpoints() {
+        for endpoint in ["169.254.169.254:80", "[fd00:ec2::254]:80"] {
+            let yaml = format!("name: upstream\nendpoints: ['127.0.0.1:8080', '{endpoint}']");
+            let clusters = [serde_yaml::from_str(&yaml).expect("cluster yaml")];
+            let Err(error) = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream")) else {
+                panic!("binding accepted metadata endpoint {endpoint}");
+            };
+            assert!(error.to_string().contains("is a cloud metadata address"), "{error}");
+        }
+    }
+
+    #[test]
+    fn cluster_reports_unset_http_options_and_plaintext() -> Result<(), FilterError> {
+        let clusters = [declared_cluster("upstream")];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), None);
+        assert_eq!(cluster.base_path(), None);
+        assert!(!cluster.uses_tls());
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_reports_fixed_authority_normalized_path_and_tls() -> Result<(), FilterError> {
+        let clusters = [serde_yaml::from_str(
+            r#"
+name: upstream
+endpoints: ["127.0.0.1:8443"]
+http:
+  authority: Storage.Example:443
+  base_path: /storage/
+tls: {}
+"#,
+        )?];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), Some("Storage.Example:443"));
+        assert_eq!(cluster.base_path(), Some("/storage"));
+        assert!(cluster.uses_tls());
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_reports_no_fixed_authority_or_prefix_for_endpoint_authority_and_root_path() -> Result<(), FilterError> {
+        let clusters = [serde_yaml::from_str(
+            r#"
+name: upstream
+endpoints: ["127.0.0.1:80", "127.0.0.1:8080"]
+http:
+  authority: { from: endpoint }
+  base_path: /
+"#,
+        )?];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), None);
+        assert_eq!(cluster.base_path(), None);
+        Ok(())
     }
 
     #[test]

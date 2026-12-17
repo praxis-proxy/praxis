@@ -29,7 +29,7 @@ members = [
 exclude = ["tests/fuzz"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0-beta"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Shane Utt <shaneutt@linux.com>"]
@@ -46,6 +46,7 @@ cargo_metadata = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.8", features = ["derive"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
+datagram-socket = "0.8.1"
 dhat = "0.3.3"
 governor = "0.10.4"
 dashmap = "6.2.1"
@@ -92,19 +93,19 @@ praxis = { path = "crates/server", package = "praxis-proxy", default-features = 
 # the `praxis-proxy` binary's own `pingora` feature, which forwards it here
 # through praxis-protocol. A member that inherits this entry gets the backend
 # through that chain, never by accident.
-praxis-core = { version = "0.8.0", path = "crates/core", package = "praxis-proxy-core", default-features = false }
+praxis-core = { version = "0.9.0-beta", path = "crates/core", package = "praxis-proxy-core", default-features = false }
 # default-features = false: the filter crate's own default (`policy-builtins`)
 # must not leak in through this dependency edge, or a build that turns the
 # policy engine off at the binary (`--no-default-features`, the FIPS build), or
 # narrows its Policy selection, would still link the full bundle. The
 # `praxis-proxy` binary's default feature set forwards `policy-builtins`
 # explicitly, so the standard build is unchanged.
-praxis-filter = { version = "0.8.0", path = "crates/filter", package = "praxis-proxy-filter", default-features = false }
+praxis-filter = { version = "0.9.0-beta", path = "crates/filter", package = "praxis-proxy-filter", default-features = false }
 # default-features = false: the harness's default is the Pingora backend, and
 # a suite crate that runs on hyper must be able to leave it off, so each suite
 # forwards the backend it wants (`pingora` in its own default set).
-praxis-protocol = { version = "0.8.0", path = "crates/protocol", package = "praxis-proxy-protocol", default-features = false }
-praxis-tls = { version = "0.8.0", path = "crates/tls", package = "praxis-proxy-tls" }
+praxis-protocol = { version = "0.9.0-beta", path = "crates/protocol", package = "praxis-proxy-protocol", default-features = false }
+praxis-tls = { version = "0.9.0-beta", path = "crates/tls", package = "praxis-proxy-tls" }
 praxis-tests-rollout = { path = "tests/rollout" }
 praxis-test-utils = { path = "tests/utils", default-features = false }
 praxis-proxy-benchmarks = "0.2.2"
@@ -485,3 +486,6 @@ bare_urls = "deny"
 invalid_html_tags = "deny"
 missing_crate_level_docs = "deny"
 private_doc_tests = "allow"
+
+[patch.crates-io]
+praxis-policy = { git = "https://github.com/praxis-proxy/policy", branch = "main" }

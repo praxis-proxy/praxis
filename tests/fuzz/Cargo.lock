@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy-core"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "async-trait",
  "bytes",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy-filter"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-proxy-tls"
-version = "0.8.0"
+version = "0.9.0-beta"
 dependencies = [
  "quixotic-plecostomus-rustls-openssl",
  "rustls",

@@ -40,7 +40,7 @@ module only once, at startup.
   [response_filter]         hop-by-hop stripping, pipeline
             |               on_response, compression tuning
             v
-  [response_body_filter]    per-chunk body filters (synchronous)
+  [response_body_filter]    per-chunk body filters (async)
             |
             v
   [logging]                 metrics, passive health, cleanup
@@ -233,9 +233,40 @@ copy.
 prefers IPv4. A literal `SocketAddr` skips DNS. Hostname resolution runs on
 `spawn_blocking` so it does not block the async runtime.
 
-**Runtime SSRF check**: a hostname that resolves into a private or reserved
-range is refused with a 502 unless
-`insecure_options.allow_private_upstreams` is set. The check runs on every
+**Address fallback**: the first dial of an upstream builds the request's dial
+plan (`ctx.dial_plan`) from its checked addresses in dial order: the first
+IPv4 address, then the families alternating, at most four. When a TCP connect
+fails (refused, no route, connect timeout), `fail_to_connect` dials the next
+address before the retry policy decides, within the attempt's connect budget:
+`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s, whichever
+is longer, scaled down under overload like the timeouts it comes from. Every
+dial's TCP connect and total connection timeouts are capped at what is left of
+the budget, the first dial's included, so a stalled address never extends it.
+No fallback starts after the retry policy's `request_timeout_ms` or the gRPC
+deadline, and a fallback dial's timeouts are capped at what is left of them.
+A fallback whose time runs out before its dial starts ends the request with a
+connect timeout, without dialing.
+A fallback is not a retry: it counts no retry, spends no retry budget, waits no
+backoff, keeps the endpoint, and is allowed for any method, because nothing
+reached the upstream. Only a dial whose TCP connect did not complete falls
+back. Each dial's peer carries a tracer that Pingora calls once TCP connects,
+before any TLS handshake, and an error after that does not fall back,
+including a handshake stall that Pingora reports as `ConnectTimedout`. A retry the
+policy allows starts again at the first address. A forward-proxy
+destination gets its plan from the addresses checked when it was selected.
+Pingora's proxy loop (`ServerConf::max_retries`) is sized for every dial the
+policy allows: 16 attempts of four addresses. The handler still starts at most
+16 attempts (`MAX_ATTEMPTS_PER_REQUEST`), as many turns as the loop had before
+fallback, whatever retries them, so replays on stale pooled connections never
+use the turns meant for fallback dials. The retry policy checks this cap before
+it takes a retry-budget token, so the last attempt spends none and its
+retriable response reaches the client.
+
+**Runtime SSRF check**: a hostname whose first address in dial order is in a
+private or reserved range is refused with a 502 unless
+`insecure_options.allow_private_upstreams` is set. A later answer that fails
+the same check is left out of the dial plan, so a fallback never dials it.
+The check runs on every
 request, so a cached answer is re-validated rather than trusted for the whole
 TTL, and a rebind shows up within one TTL. Literal `SocketAddr` upstreams
 skip the check because a resolver cannot substitute them; they are gated at
@@ -312,18 +343,26 @@ Source: `response_filter.rs`,
 
 ### response_body_filter
 
-Runs response body chunks through the pipeline. The Pingora hook is async,
-but nothing in it awaits: `on_response_body` is a plain `fn` on the
-`HttpFilter` trait.
+Runs response body chunks through the pipeline's async `on_response_body`
+hooks. [Response Body Hooks](payload-processing.md#response-body-hooks)
+covers timeouts, cancellation, and the commit point.
 
 It skips when `connection_upgraded` is set (WebSocket frames) or when
 `!caps.needs_response_body` (no filter needs the response body). Otherwise
 the body mode dispatch (SizeLimit, StreamBuffer, Stream) matches
 `request_body_filter`, in the response direction.
-`response_body_context_for` supplies the saved response header snapshot for
-condition evaluation.
+`lend_response_body_context` lends request state and the saved response
+header snapshot to the hooks; the returned `ResponseBodyLoan` gives them back
+when it drops, including when a hook is cancelled.
 
-Source: `response_body_filter.rs`
+The hooks race `run_response_until_downstream_closes`: on HTTP/2 it watches
+the stream for a reset, and on HTTP/1.x it probes with `read_body_or_idle`
+once the request body is done. On a close, `record_downstream_close` refunds
+the download allowance and sets `ended_by_client`. The end-of-stream call for
+a response that ended at its head (`end_at_head`) and the synthetic
+end-of-stream call before trailers use the same race.
+
+Source: `response_body_filter.rs`, `request_filter/mod.rs`
 
 ### logging
 
@@ -394,7 +433,9 @@ Source: `mod.rs` (`record_passive_health`,
 ## Retry Logic
 
 `fail_to_connect` runs when Pingora cannot establish an upstream connection.
-The resolved cluster or route retry policy decides from the outcome, attempt
+A failed TCP connect first falls back to the endpoint's next address (see
+[upstream_peer](#upstream_peer)). Otherwise the resolved cluster or route
+retry policy decides from the outcome, attempt
 count, request method, replayable body size, timeout, and retry budget
 whether another attempt is allowed. If so, Praxis calls
 `e.set_retry(true)`, and Pingora replays the request through

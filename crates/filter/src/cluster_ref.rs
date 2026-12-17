@@ -10,11 +10,19 @@
 //! misspelled or removed cluster fails config load (and hot reload) instead of
 //! failing a request.
 //!
+//! Code outside a pipeline build, such as a background task that holds a
+//! [`Cluster`], calls [`ClusterRef::resolve`]
+//! directly.
+//!
 //! [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
-use praxis_core::{config::Cluster, connectivity::Upstream, retry::AdmissionLease};
+use praxis_core::{
+    config::Cluster,
+    connectivity::{Upstream, classify_ip},
+    retry::AdmissionLease,
+};
 
 use crate::{
     FilterError, HttpFilterContext,
@@ -58,13 +66,35 @@ struct ClusterRefInner {
 }
 
 impl ClusterRef {
-    /// Resolve `cluster` into a handle.
+    /// Resolve a cluster from a validated configuration for use outside a pipeline build.
+    ///
+    /// This method assumes configuration validation has already checked endpoint
+    /// addresses and weights.
+    ///
+    /// A chain-binding factory should call [`ChainBindingContext::cluster`]
+    /// instead: it checks the name against the top-level `clusters:` and hands
+    /// out one shared handle per name for the whole pipeline build.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] when the cluster's TLS material or authority
-    /// override cannot be prepared.
-    pub(crate) fn resolve(cluster: &Cluster) -> Result<Self, FilterError> {
+    /// Returns [`FilterError`] when an endpoint is a cloud metadata address or
+    /// the cluster's TLS material or authority override cannot be prepared.
+    ///
+    /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
+    pub fn resolve(cluster: &Cluster) -> Result<Self, FilterError> {
+        for endpoint in &cluster.endpoints {
+            let address = endpoint.address();
+            if address
+                .parse::<SocketAddr>()
+                .is_ok_and(|socket| classify_ip(&socket.ip()).is_cloud_metadata())
+            {
+                return Err(format!(
+                    "cluster '{}': endpoint '{address}' is a cloud metadata address",
+                    cluster.name
+                )
+                .into());
+            }
+        }
         Ok(Self {
             inner: Arc::new(ClusterRefInner {
                 name: Arc::clone(&cluster.name),
@@ -84,6 +114,32 @@ impl ClusterRef {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.inner.name
+    }
+
+    /// The exact fixed `http.authority` sent as the upstream `Host`, including
+    /// any explicit port. Returns `None` when the authority is unset or
+    /// derived from the selected endpoint.
+    #[must_use]
+    pub fn authority(&self) -> Option<&str> {
+        self.entry().fixed_authority()
+    }
+
+    /// The normalized `http.base_path` prefix prepended to upstream requests.
+    /// Returns `None` when the path is unset or `/`.
+    #[must_use]
+    pub fn base_path(&self) -> Option<&str> {
+        self.entry().base_path()
+    }
+
+    /// Whether the cluster uses TLS for upstream connections.
+    #[must_use]
+    pub fn uses_tls(&self) -> bool {
+        self.entry().uses_tls()
+    }
+
+    /// Whether both handles identify the same resolved cluster.
+    pub(crate) fn same_cluster(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// The interned cluster name.

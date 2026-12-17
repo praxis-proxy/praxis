@@ -147,10 +147,12 @@ connection, so lean-build checks work. Library consumers that depend on
 | `upstream-binding` | off (experimental) | Logical upstream binding. | On when a pipeline gates filters on the bound cluster's application metadata or dispatches from the binding. Implied by `iterative-request-router` and `bound-upstream-request-body`. |
 | `iterative-request-router` | off (experimental) | The `iterative_request_router` filter. | On for callout and failover pipelines (the AI gateway relies on it). No extra dependencies; pulls in `upstream-binding`. |
 | `router-json-aliases` | off (experimental) | The `router` filter's JSON-alias body-routing groundwork. | Groundwork only, not wired into routing. |
+| `udp-proxy` | off (experimental) | Unicast UDP forwarding and load balancing on either network backend. | Enable for [UDP listeners](configuration.md#udp-listeners). |
 | `slow-start` | off (experimental) | Per-cluster `slow_start` config. | The key is rejected unless the feature is on. |
 | `forward-proxy` | off (experimental) | The listener `forward_proxy` block, the HTTP CONNECT runtime, and absolute-form forwarding of plain `http://` requests. | On for an egress gateway in front of `HTTP_PROXY`/`HTTPS_PROXY` clients. The key is rejected unless the feature is on. |
 | `bound-upstream-request-body` | off (experimental) | The `HttpFilter::on_bound_upstream_request_body` hook. | For out-of-tree filters that inspect or rewrite the request body against the bound upstream. Pulls in `upstream-binding`. |
 | `chain-binding` | off (experimental) | The `register_chain_binding` outbound-callout API, deferred credentials, and cluster-staged callouts. | For out-of-tree callout filters. |
+| `composition-config` | off (experimental) | Bundled YAML fallback through `ServerComposition::with_fallback_config`. | For embedded distributions. |
 | `spiffe` | off (experimental) | SPIFFE X.509-SVID mTLS peer identity and the `peer_identity_trust` filter. | On for mTLS peer-identity authorization. Adds `spiffe` and `x509-parser`. |
 | `access-log-syslog` | off (experimental) | The `access_log` filter's syslog sink. | On to ship access logs to a syslog collector. Adds the optional `syslog` crate. |
 | `managed-websocket` (protocol crate) | off (experimental) | Local HTTP/1.1 WebSocket transport. Enables the protocol crate’s `pingora` feature. | For library integration. Listener configuration support is planned separately. |

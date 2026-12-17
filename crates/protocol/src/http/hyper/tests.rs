@@ -99,7 +99,7 @@ async fn request_trailers_survive_streaming_and_pre_read_to_http2() {
         "",
         "\n      - filter: json_body_field\n        field: model\n        header: X-Model\n",
     ] {
-        let (backend, mut captured) = trailer_backend(false, &[200]).await;
+        let (backend, _opened, mut captured) = trailer_backend(false, &[200]).await;
         let yaml = with_cluster(
             &routed_yaml(backend, filter),
             "            http:\n              version: h2\n",
@@ -107,7 +107,7 @@ async fn request_trailers_survive_streaming_and_pre_read_to_http2() {
         let proxy = Proxy::start(&yaml).await;
         let response = proxy.send(&request_with_trailers()).await;
         assert_eq!(response.status, 200, "HTTP/2 upstreams support request trailers");
-        let (body, trailers) = captured.recv().await.unwrap();
+        let (body, trailers) = captured.recv().await.unwrap().expect("complete upstream upload");
         assert_eq!(body, br#"{"model":"m1"}"#, "the body arrives before its trailers");
         assert_eq!(
             trailers.get("x-checksum").unwrap(),
@@ -126,7 +126,7 @@ async fn request_trailers_survive_streaming_and_pre_read_to_http2() {
 async fn large_preread_trailers_survive_both_ingress_versions_to_http2() {
     for ingress_h2 in [false, true] {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let (backend, mut captured) = trailer_backend(false, &[200]).await;
+            let (backend, _opened, mut captured) = trailer_backend(false, &[200]).await;
             let filter = "\n      - filter: json_body_field\n        field: model\n        header: X-Model\n        max_body_bytes: 2097152\n";
             let yaml = with_cluster(&routed_yaml(backend, filter), "            http:\n              version: h2\n");
             let proxy = Proxy::start(&yaml).await;
@@ -136,7 +136,7 @@ async fn large_preread_trailers_survive_both_ingress_versions_to_http2() {
             } else {
                 send_large_h1_with_trailers(&proxy, &body).await;
             }
-            let (actual, trailers) = captured.recv().await.unwrap();
+            let (actual, trailers) = captured.recv().await.unwrap().expect("complete upstream upload");
             assert_eq!(actual, body.as_bytes(), "ingress_h2={ingress_h2}");
             assert_eq!(trailers.get("x-checksum").unwrap(), "mib-complete");
             assert_eq!(trailers.get("x-ext-tenant").unwrap(), "public");
@@ -219,35 +219,31 @@ async fn send_large_h1_with_trailers(proxy: &Proxy, body: &str) {
 
 #[tokio::test]
 async fn reserved_request_trailers_are_rejected_streaming_and_pre_read_to_http2() {
-    for filter in [
-        "",
-        "\n      - filter: json_body_field\n        field: model\n        header: X-Model\n",
-    ] {
-        for name in ["X-Praxis-Spoof", "X-Ext-Protocol-Spoof", "X-Ext-Agent-Spoof"] {
-            let (backend, mut captured) = trailer_backend(false, &[200]).await;
-            let yaml = with_cluster(
-                &routed_yaml(backend, filter),
-                "            http:\n              version: h2\n",
-            );
-            let proxy = Proxy::start(&yaml).await;
+    for name in ["X-Praxis-Spoof", "X-Ext-Protocol-Spoof", "X-Ext-Agent-Spoof"] {
+        let request = request_with_trailers().replace("x-checksum", name);
+        let (backend, opened, captured) = trailer_backend(false, &[200]).await;
+        let settings = "            http:\n              version: h2\n";
+        let proxy = Proxy::start(&with_cluster(&routed_yaml(backend, ""), settings)).await;
+        let response = proxy.send_after_stream_opens(&request, &opened, name).await;
+        assert_eq!(response.status, 400, "{name} must be rejected when streaming");
+        assert_upload_aborted(captured, name).await;
+        drop(proxy);
 
-            let response = proxy.send(&request_with_trailers().replace("x-checksum", name)).await;
-
-            assert_eq!(
-                response.status,
-                400,
-                "{name} must be rejected with pre-read={}",
-                !filter.is_empty()
-            );
-            if filter.is_empty() {
-                assert_upload_aborted(captured).await;
-            } else {
-                assert!(
-                    captured.try_recv().is_err(),
-                    "pre-read rejects before forwarding an upload"
-                );
-            }
-        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let filter = "\n      - filter: json_body_field\n        field: model\n        header: X-Model\n";
+        let yaml = with_cluster(&routed_yaml(listener.local_addr().unwrap(), filter), settings);
+        let proxy = Proxy::start(&yaml).await;
+        assert_eq!(
+            proxy.send(&request).await.status,
+            400,
+            "{name} must be rejected by pre-read"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{name}: pre-read must reject before connecting"
+        );
     }
 }
 
@@ -257,7 +253,7 @@ async fn ordinary_request_trailers_survive_http2_retry_after_streaming_and_pre_r
         "",
         "\n      - filter: json_body_field\n        field: model\n        header: X-Model\n",
     ] {
-        let (backend, mut captured) = trailer_backend(false, &[503, 200]).await;
+        let (backend, _opened, mut captured) = trailer_backend(false, &[503, 200]).await;
         let policy = RESET_RETRIES.replace("connect_failure, reset", "status_5xx");
         let settings = format!("            http:\n              version: h2\n{policy}");
         let proxy = Proxy::start(&with_cluster(&routed_yaml(backend, filter), &settings)).await;
@@ -269,7 +265,8 @@ async fn ordinary_request_trailers_survive_http2_retry_after_streaming_and_pre_r
             let (body, trailers) = tokio::time::timeout(Duration::from_secs(2), captured.recv())
                 .await
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .expect("complete upstream upload");
             assert_eq!(body, br#"{"model":"m1"}"#, "each attempt sends the whole body");
             assert_eq!(
                 trailers.get("x-checksum").unwrap(),
@@ -287,7 +284,7 @@ async fn ordinary_request_trailers_survive_http2_retry_after_streaming_and_pre_r
 
 #[tokio::test]
 async fn reserved_request_trailers_abort_an_early_http2_response() {
-    let (backend, captured) = trailer_backend(true, &[200]).await;
+    let (backend, _opened, captured) = trailer_backend(true, &[200]).await;
     let proxy = Proxy::start(&with_cluster(
         &routed_yaml(backend, ""),
         "            http:\n              version: h2\n",
@@ -311,7 +308,7 @@ async fn reserved_request_trailers_abort_an_early_http2_response() {
         !response.ends_with(b"0\r\n\r\n"),
         "reserved trailers must abort the response"
     );
-    assert_upload_aborted(captured).await;
+    assert_upload_aborted(captured, "early response").await;
 }
 
 #[tokio::test]
@@ -374,20 +371,26 @@ fn request_with_trailers() -> String {
     )
 }
 
+/// A completed upload or the HTTP/2 error that interrupted it.
+type UploadResult = Result<(Vec<u8>, http::HeaderMap), h2::Error>;
+
 /// Capture HTTP/2 uploads and answer with `statuses`, optionally starting
 /// the response before the upload ends.
 async fn trailer_backend(
     early: bool,
     statuses: &'static [u16],
-) -> (SocketAddr, tokio::sync::mpsc::Receiver<(Vec<u8>, http::HeaderMap)>) {
+) -> (SocketAddr, Arc<Notify>, tokio::sync::mpsc::Receiver<UploadResult>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (sent, received) = tokio::sync::mpsc::channel(statuses.len());
+    let opened = Arc::new(Notify::new());
+    let accepted = Arc::clone(&opened);
     drop(tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut connection = h2::server::handshake(socket).await.unwrap();
         for status in statuses {
             let (request, respond) = connection.accept().await.unwrap().unwrap();
+            accepted.notify_one();
             drop(tokio::spawn(answer_trailer_upload(
                 request,
                 respond,
@@ -399,7 +402,7 @@ async fn trailer_backend(
         drop(sent);
         while connection.accept().await.is_some() {}
     }));
-    (address, received)
+    (address, opened, received)
 }
 
 /// Start a chunked upload and wait for an early upstream response.
@@ -418,18 +421,19 @@ async fn begin_trailer_upload(proxy: &Proxy) -> (TcpStream, Vec<u8>) {
 }
 
 /// Verify that the backend did not receive a complete upload with trailers.
-async fn assert_upload_aborted(mut captured: tokio::sync::mpsc::Receiver<(Vec<u8>, http::HeaderMap)>) {
+async fn assert_upload_aborted(mut captured: tokio::sync::mpsc::Receiver<UploadResult>, case: &str) {
     let upload = tokio::time::timeout(Duration::from_secs(2), captured.recv())
         .await
-        .unwrap();
-    assert!(upload.is_none(), "reserved trailers never reach the HTTP/2 backend");
+        .unwrap_or_else(|_| panic!("{case}: opened upstream stream did not terminate"))
+        .expect("backend exited without reporting the upload");
+    assert!(upload.is_err(), "{case}: backend received a complete upload");
 }
 
 /// Capture and answer one upload, or abandon it when the proxy resets it.
 async fn answer_trailer_upload(
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
-    sent: tokio::sync::mpsc::Sender<(Vec<u8>, http::HeaderMap)>,
+    sent: tokio::sync::mpsc::Sender<UploadResult>,
     status: u16,
     early: bool,
 ) {
@@ -437,10 +441,12 @@ async fn answer_trailer_upload(
     if let Some(stream) = outgoing.as_mut() {
         stream.send_data(Bytes::from_static(b"hi"), false).unwrap();
     }
-    let Some(captured) = capture_h2_upload(request.into_body()).await else {
-        return;
-    };
+    let captured = capture_h2_upload(request.into_body()).await;
+    let complete = captured.is_ok();
     sent.send(captured).await.unwrap();
+    if !complete {
+        return;
+    }
     if let Some(mut stream) = outgoing {
         stream.send_data(Bytes::new(), true).unwrap();
     } else {
@@ -450,15 +456,15 @@ async fn answer_trailer_upload(
 }
 
 /// Read a complete HTTP/2 upload, or stop if the proxy resets it.
-async fn capture_h2_upload(mut incoming: h2::RecvStream) -> Option<(Vec<u8>, http::HeaderMap)> {
+async fn capture_h2_upload(mut incoming: h2::RecvStream) -> UploadResult {
     let mut body = Vec::new();
     while let Some(chunk) = incoming.data().await {
-        let chunk = chunk.ok()?;
+        let chunk = chunk?;
         incoming.flow_control().release_capacity(chunk.len()).unwrap();
         body.extend_from_slice(&chunk);
     }
-    let trailers = incoming.trailers().await.ok()?.unwrap_or_default();
-    Some((body, trailers))
+    let trailers = incoming.trailers().await?.unwrap_or_default();
+    Ok((body, trailers))
 }
 
 #[tokio::test]
@@ -1629,6 +1635,26 @@ impl Proxy {
         let request = request.replacen("\r\n", "\r\nConnection: close\r\n", 1);
         let mut client = TcpStream::connect(self.addr).await.unwrap();
         client.write_all(request.as_bytes()).await.unwrap();
+        Self::read_response(client).await
+    }
+
+    /// Release the final chunk only after the backend has accepted the upstream stream.
+    async fn send_after_stream_opens(&self, request: &str, opened: &Notify, case: &str) -> RawResponse {
+        let request = request.replacen("\r\n", "\r\nConnection: close\r\n", 1);
+        let (prefix, trailers) = request.rsplit_once("\r\n0\r\n").expect("chunked fixture");
+        let mut client = TcpStream::connect(self.addr).await.unwrap();
+        client.write_all(prefix.as_bytes()).await.unwrap();
+        client.write_all(b"\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), opened.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: backend did not accept the upstream stream"));
+        client.write_all(b"0\r\n").await.unwrap();
+        client.write_all(trailers.as_bytes()).await.unwrap();
+        Self::read_response(client).await
+    }
+
+    /// Read one HTTP/1 response through connection close.
+    async fn read_response(mut client: TcpStream) -> RawResponse {
         let mut raw = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut raw))
             .await
@@ -2196,7 +2222,7 @@ impl HttpFilter for FailingResponseBody {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,

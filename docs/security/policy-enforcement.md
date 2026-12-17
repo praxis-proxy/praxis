@@ -78,6 +78,13 @@ whose identity the credential represents and who acts on their behalf. See
 [identity and delegation recipes][delegation], and the
 [workload Vault recipe][vault].
 
+When a router picks one of several model providers, the policy can also give
+the request that provider's own key. The router publishes which Kubernetes
+Secret the provider needs; the policy maps it to a declared secret, limits it to
+named clusters, and can narrow it by caller. The caller's credentials are
+removed. See [provider credentials][provider-credentials] and the
+[`policy-routed-credential.yaml`][routed-credential] example.
+
 ### Redaction by caller permission
 
 Two HR employees request the same compensation record, and only the one
@@ -171,6 +178,7 @@ scenarios.
 | Inference request authorization | A top-level `model` and matching `llm:` route; no MCP classifier required. |
 | Inference response content inspection | `body_access: read_write` and a non-streaming JSON response; inference bodies are not rewritten by field mutators. |
 | Streaming inference response metadata | A host filter supplies trusted metadata, evaluated at EOF after chunks are released. Denials are reported through `PolicyResponseOutput`; this path neither inspects nor blocks streamed content. |
+| Routed provider credentials | A router ahead of `policy` that publishes a route decision, such as a Praxis AI router. `credential_injection` cannot run in the same pipeline. |
 | Cross-call session labels | A configured session store; use persistent storage when labels must survive restarts. |
 | Authorization after MCP discovery | An unconditional `policy` with `authenticate_at_head: required` after the MCP resolver. |
 | Plugins and decision points | The corresponding build features and any services those plugins need. |
@@ -206,6 +214,9 @@ timeouts, body limits, trusted endpoints, and response behavior.
   https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md
 [vault]:
   https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#recipe-9-a-caller-workloads-vault-stored-credential
+[provider-credentials]:
+  https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md
+[routed-credential]: ../../examples/configs/security/policy-routed-credential.yaml
 [redaction]:
   https://github.com/praxis-proxy/policy/blob/main/docs/content/concepts/use-cases.md#2-on-the-wire-redaction
 [effects]:

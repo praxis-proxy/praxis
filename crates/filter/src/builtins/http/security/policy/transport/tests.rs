@@ -977,7 +977,7 @@ fn a_refresh_thread_call_leaves_no_connection_for_request_time_calls() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one scenario across the refresh and dispatch pools"
+    reason = "one scenario across the refresh and request-time pools"
 )]
 fn isolated_pools_share_the_runtime_admission_limit() {
     praxis_tls::provider::install();
@@ -1007,19 +1007,6 @@ fn isolated_pools_share_the_runtime_admission_limit() {
         matches!(&refreshed, Err(HttpTransportError::Rejected(message)) if message.contains("not waiting")),
         "a refresh call is refused at once while every slot is held"
     );
-
-    let dispatching = Arc::clone(&transport);
-    let dispatch_request = request(Duration::from_millis(300));
-    let dispatched = super::super::dispatch::block_on_bounded(
-        async move { dispatching.execute(dispatch_request).await },
-        Duration::from_secs(5),
-    )
-    .expect("the dispatch runtime runs the call");
-    assert!(
-        matches!(&dispatched, Err(HttpTransportError::Connect(message)) if message.contains("admission timeout")),
-        "a dispatch call waits for the permit until its deadline"
-    );
-    assert_eq!(backend.head_count(), 0, "no request went out past the limit");
 
     let starved = runtime.block_on(transport.execute(request(Duration::from_millis(300))));
     assert!(

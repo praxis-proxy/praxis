@@ -140,9 +140,10 @@ assertion: strengthen the tests or delete the unneeded code.
 The weekly CI workflow tests only the production packages (`praxis-proxy`,
 `praxis-proxy-core`, `praxis-proxy-filter`, `praxis-proxy-protocol`,
 `praxis-proxy-tls`); test crates, `xtask`, and benchmarks are excluded. It runs
-32 round-robin shards, two workers per runner, at most eight runners at once,
+64 round-robin shards, two workers per runner, at most eight runners at once,
 with incremental compilation enabled. Each shard uploads `mutants.out/`, even
-on failure. A summary job fails when the kill ratio drops below the baseline in
+on failure. The summary checks that every shard passed its baseline, finished,
+and recorded an outcome for each planned mutant. It fails when the kill ratio drops below the baseline in
 `.github/mutants-baseline.json`, the timeout count exceeds `max_timeout`, or no
 mutants were tested. Run one shard locally:
 
@@ -153,7 +154,7 @@ cargo mutants \
   --package praxis-proxy-filter \
   --package praxis-proxy-protocol \
   --package praxis-proxy-tls \
-  --shard 0/32 --sharding round-robin --jobs 2
+  --shard 0/64 --sharding round-robin --jobs 2
 ```
 
 `make mutants` runs the full workspace with no sharding, for local

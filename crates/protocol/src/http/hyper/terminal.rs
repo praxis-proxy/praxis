@@ -202,7 +202,7 @@ async fn pump(
         let step = match pulled {
             None => {
                 debug!("downstream disconnected while terminal stream source was pending");
-                flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+                client_left(&mut flight);
                 source.swap_extensions(&mut flight.ctx.extensions);
                 Step::Cancel
             },
@@ -268,7 +268,7 @@ async fn send_chunk(
     chunk: bytes::Bytes,
 ) -> Step {
     let mut body = Some(chunk);
-    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut body, false).is_err()
+    if !filter_unless_gone(flight, relay, head, &mut body, false).await
         || streaming_size_limit_exceeded(&flight.ctx, &flight.pipeline)
     {
         return Step::Cancel;
@@ -278,17 +278,53 @@ async fn send_chunk(
         .is_ok();
     if !wrote {
         debug!("failed to write streaming terminal response body");
-        flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+        client_left(flight);
         return Step::Cancel;
     }
     source.swap_extensions(&mut flight.ctx.extensions);
     Step::Next
 }
 
+/// Run the parent's body filters unless the client leaves first; `false`
+/// when the stream must be cancelled.
+///
+/// A client that left refunds the hook's uncommitted download grant and
+/// marks the abort as the client's.
+async fn filter_unless_gone(
+    flight: &mut Flight,
+    relay: &Relay,
+    head: &praxis_filter::Response,
+    body: &mut Option<bytes::Bytes>,
+    end_of_stream: bool,
+) -> bool {
+    let hooks = Box::pin(run_parent_terminal_body_filters(
+        &flight.pipeline,
+        &mut flight.ctx,
+        head,
+        body,
+        end_of_stream,
+    ));
+    let Some(filtered) = super::stream::unless_gone(relay, hooks).await else {
+        praxis_filter::settle_download_write(&mut flight.ctx.extensions, false);
+        client_left(flight);
+        return false;
+    };
+    filtered.is_ok()
+}
+
+/// Record that the client left: the abort is the client's, for health and
+/// for the error metrics.
+fn client_left(flight: &mut Flight) {
+    flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+    flight
+        .ctx
+        .stamp_error_type(crate::http::pingora::metrics::ERROR_TYPE_DOWNSTREAM);
+}
+
 /// Run the end-of-stream body filters and end the relayed body.
 async fn finish(flight: &mut Flight, relay: &Relay, head: &praxis_filter::Response) -> Step {
     let mut last = None;
-    if run_parent_terminal_body_filters(&flight.pipeline, &mut flight.ctx, head, &mut last, true).is_err() {
+    if !filter_unless_gone(flight, relay, head, &mut last, true).await {
         return Step::Cancel;
     }
     let wrote = if let Some(chunk) = last {
@@ -298,7 +334,7 @@ async fn finish(flight: &mut Flight, relay: &Relay, head: &praxis_filter::Respon
     };
     if !wrote || relay.end().await.is_err() {
         debug!("failed to finish streaming terminal response");
-        flight.error = Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream);
+        client_left(flight);
         return Step::Cancel;
     }
     Step::Done
@@ -655,8 +691,8 @@ mod tests {
             matches!(
                 flight.error,
                 Some(crate::http::pingora::handler::health_util::ErrorOrigin::Downstream)
-            ),
-            "failed EOF send must retain downstream origin"
+            ) && flight.ctx.error_type == Some(crate::http::pingora::metrics::ERROR_TYPE_DOWNSTREAM),
+            "failed EOF send must retain downstream origin and count as a downstream error"
         );
         source.cancel().await;
         flight.complete().await;
@@ -912,7 +948,7 @@ mod tests {
             BodyAccess::ReadWrite(BodyRequirement::Optional)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             ctx: &mut HttpFilterContext<'_>,
             body: &mut Option<Bytes>,
