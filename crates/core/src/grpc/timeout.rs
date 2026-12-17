@@ -297,6 +297,11 @@ impl GrpcTimeout {
 /// assert!(!deadline.is_expired());
 /// assert!(deadline.remaining().is_some());
 /// assert!(!deadline.was_clamped());
+///
+/// let elapsed = GrpcDeadline::new(Instant::now(), false, false);
+/// assert!(elapsed.is_expired());
+/// assert_eq!(elapsed.remaining(), None);
+/// assert!(!elapsed.propagate());
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct GrpcDeadline {

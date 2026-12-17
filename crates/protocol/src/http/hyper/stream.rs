@@ -326,7 +326,14 @@ impl Relaying {
 
     /// Relay the body, then release the connection and complete.
     pub(super) async fn run(mut self) {
-        let ended = Box::pin(self.pump()).await;
+        use crate::http::pingora::handler::retry_util::{grpc_deadline, within_grpc_deadline};
+        let deadline = grpc_deadline(&self.flight.ctx);
+        let ended = within_grpc_deadline(deadline, Box::pin(self.pump()))
+            .await
+            .unwrap_or_else(|| {
+                praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
+                Ended::Upstream(super::upstream::expired())
+            });
         let Self {
             connector,
             mut flight,
@@ -337,7 +344,7 @@ impl Relaying {
         } = self;
         let keepalive = settle(&mut flight, &mut session, &ended) && upload.is_settled();
         if !matches!(ended, Ended::Finished | Ended::ClientGone) {
-            relay.flushed().await;
+            let _flushed = within_grpc_deadline(deadline, relay.flushed()).await;
         }
         drop(relay);
         cancel_upload_hold(&mut flight.ctx.extensions);

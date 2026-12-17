@@ -639,3 +639,61 @@ fn assert_reused_connection_retries_get(retry_policy: &str) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn expiry_during_retry_wait_prevents_a_second_backend_request() {
+    for grpc in [false, true] {
+        let (sent, seen) = std::sync::mpsc::channel();
+        let (backend, log) = praxis_test_utils::start_recording_backend(move |req| {
+            if req.request_line.contains("/retry ") {
+                sent.send(())
+                    .expect("retry observer must remain available until the client finishes");
+                return b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+            }
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        });
+        let budget = if grpc { 5000 } else { 250 };
+        let policy = format!(
+            "            retry_policy:\n              max_retries: 1\n              retriable_conditions: [status_5xx]\n              request_timeout_ms: {budget}"
+        );
+        let yaml = cluster_yaml(
+            free_port(),
+            &format!("              - \"127.0.0.1:{}\"", backend.port()),
+            &policy,
+        )
+        .replace(
+            "- filter: router",
+            "- filter: grpc_timeout\n        max_timeout_ms: 5000\n      - filter: router",
+        );
+        let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+        let headers = if grpc {
+            "content-type: application/grpc\r\ngrpc-timeout: 250m\r\n"
+        } else {
+            ""
+        };
+        let request = format!("GET /retry HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n");
+        let (_guard, release) = praxis_protocol::http::pingora::handler::arm_upstream_retry_gate();
+        let addr = proxy.addr().to_owned();
+        let client = std::thread::spawn(move || http_send(&addr, &request));
+        let observed = seen.recv_timeout(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(350));
+        drop(release);
+        let raw = client.join().unwrap();
+        observed.unwrap();
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.request_line.contains("/retry "))
+                .count(),
+            1,
+            "{raw}"
+        );
+        if grpc {
+            assert_eq!(parse_status(&raw), 200, "{raw}");
+            assert!(raw.to_ascii_lowercase().contains("grpc-status: 4"), "{raw}");
+        } else {
+            assert_eq!(parse_status(&raw), 504, "{raw}");
+        }
+    }
+}

@@ -25,7 +25,7 @@ use super::{
     body::ProxyBody,
     downstream::DownstreamBody,
     exchange::Timeouts,
-    failure::{Failure, FailureSource},
+    failure::{Failure, FailureKind, FailureSource},
     forward,
     listener::ListenerShared,
     reply::{self, LocalReply},
@@ -38,8 +38,8 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
-        retry_util::connect_failure_retry,
-        upstream_peer::prepare_attempt,
+        retry_util::{connect_failure_retry, grpc_deadline, request_deadline, within_grpc_deadline},
+        upstream_peer::{AttemptError, prepare_attempt},
         upstream_request::reseed_retry_body,
     },
     metrics,
@@ -127,19 +127,40 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
         Ok(peer) => peer,
         Err(failure) => return Outcome::Failed(failure),
     };
-    let mut session = match Box::pin(connect(listener, flight, upload, &peer)).await {
+    let session = match Box::pin(connect(listener, flight, upload, &peer)).await {
         Ok(session) => session,
         Err(outcome) => return outcome,
     };
-    // Reads are paced here from now on, so a read timeout is told apart
-    // from every other exchange failure.
-    session.clear_read_timeout();
     let timeouts = Timeouts {
         read: peer.connection.read_timeout,
         write: peer.connection.write_timeout,
     };
-    match Box::pin(exchange(flight, &mut session, upload, timeouts)).await {
-        Ok(()) => Box::pin(response::head(listener, flight, session, upload, timeouts.read)).await,
+    exchange_until_head(listener, flight, upload, session, timeouts).await
+}
+
+/// Limit both the exchange and response head processing to the same RPC deadline.
+async fn exchange_until_head(
+    listener: &ListenerShared,
+    flight: &mut Flight,
+    upload: &mut Upload,
+    mut session: HyperSession,
+    timeouts: Timeouts,
+) -> Outcome {
+    // Reads are paced here from now on, so a read timeout is told apart
+    // from every other exchange failure.
+    session.clear_read_timeout();
+    let deadline = grpc_deadline(&flight.ctx);
+    let work = Box::pin(exchange(flight, &mut session, upload, timeouts));
+    match within_grpc_deadline(deadline, work)
+        .await
+        .unwrap_or_else(|| Err(UploadEnd::Upstream(expired())))
+    {
+        Ok(()) => {
+            let head = Box::pin(response::head(listener, flight, session, upload, timeouts.read));
+            within_grpc_deadline(deadline, head)
+                .await
+                .unwrap_or_else(|| Outcome::Failed(expired()))
+        },
         Err(end) => {
             release(&listener.connector, session, false);
             exchange_failed(flight, upload, end)
@@ -153,14 +174,31 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
     let target = prepare_attempt(&mut flight.ctx)
         .instrument(span)
         .await
-        .map_err(Failure::internal)?;
+        .map_err(|err| match err {
+            AttemptError::Expired => expired(),
+            AttemptError::Missing(message) => Failure::internal(message),
+        })?;
     let mut peer = PeerSpec::from_upstream(target.upstream, target.allow_private)
         .await
         .map_err(|err| Failure::peer(&err))?;
+    check_deadline(&flight.ctx)?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
     peer.trust_anchors.clone_from(&listener.trust_anchors);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
     Ok(peer)
+}
+
+/// Stop dispatch after resolution or connection checkout used the remaining time.
+fn check_deadline(ctx: &PingoraRequestCtx) -> Result<(), Failure> {
+    if request_deadline(ctx).is_some_and(|end| std::time::Instant::now() >= end) {
+        return Err(expired());
+    }
+    Ok(())
+}
+
+/// Keep the same wire response as other deadline timeouts.
+pub(super) fn expired() -> Failure {
+    Failure::new(FailureKind::ReadTimeout, "request deadline expired")
 }
 
 /// Dial `peer` through the shared connector.
@@ -232,6 +270,7 @@ async fn exchange(
         .clear_request_body_done(&mut flight.ctx.cached_body_done_indices);
     reseed_retry_body(&mut flight.ctx);
     let h2 = session.negotiated_version() == Version::HTTP_2;
+    check_deadline(&flight.ctx).map_err(UploadEnd::Upstream)?;
     let head = forward::request_head(&flight.ctx, h2).map_err(UploadEnd::Upstream)?;
     session.send_request_head(head).await.map_err(UploadEnd::upstream)?;
     if let Some(upstream) = flight.ctx.upstream_for_retry.as_ref() {
@@ -349,7 +388,6 @@ mod tests {
     use super::*;
     use crate::http::{
         hyper::{
-            failure::FailureKind,
             listener::ConnectionFacts,
             request::{RequestPhase, run as run_request_phase},
             test_utils::{

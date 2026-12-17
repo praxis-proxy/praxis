@@ -169,3 +169,15 @@ fn non_grpc_traffic_is_unaffected() {
         "a non-gRPC request should carry no grpc-timeout"
     );
 }
+
+#[test]
+fn progressing_response_stops_at_the_absolute_deadline() {
+    let backend = start_grpc_backend(GrpcBackend::ok().repeat(50, Duration::from_millis(40)));
+    let proxy = start_proxy(&example(free_port(), backend.port()));
+    let started = std::time::Instant::now();
+    let raw = http_send(proxy.addr(), &grpc_request(Some("400m")));
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    let frames = raw.matches("\0\0\0\0\0").count();
+    assert!((1..51).contains(&frames), "received {frames} frames");
+    assert!(started.elapsed() < Duration::from_millis(1600));
+}

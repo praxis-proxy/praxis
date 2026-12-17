@@ -28,7 +28,10 @@ use crate::net::port::bind_unique_port;
 /// A canned gRPC response served over h2c.
 #[derive(Clone, Debug)]
 pub struct GrpcBackend {
-    /// Response body, sent as a single DATA frame.
+    /// Extra frames and their interval for streaming calls.
+    repeat: Option<(u32, Duration)>,
+
+    /// Response body sent in each DATA frame.
     ///
     /// Defaults to one empty length-prefixed gRPC message.
     body: Bytes,
@@ -65,6 +68,7 @@ pub struct GrpcBackend {
 impl Default for GrpcBackend {
     fn default() -> Self {
         Self {
+            repeat: None,
             body: Bytes::from_static(&[0, 0, 0, 0, 0]),
             content_type: "application/grpc".to_owned(),
             delay: None,
@@ -98,6 +102,13 @@ impl GrpcBackend {
     #[must_use]
     pub fn body<B: Into<Bytes>>(mut self, body: B) -> Self {
         self.body = body.into();
+        self
+    }
+
+    /// Send additional copies of the response message at regular intervals on RPCs.
+    #[must_use]
+    pub fn repeat(mut self, frames: u32, interval: Duration) -> Self {
+        self.repeat = Some((frames, interval));
         self
     }
 
@@ -377,6 +388,7 @@ async fn serve_stream(
     mut respond: h2::server::SendResponse<Bytes>,
     backend: &GrpcBackend,
 ) {
+    let is_probe = request.uri().path() == "/";
     let is_health_check = request.uri().path() == "/grpc.health.v1.Health/Check";
     // Drain the request body so flow control does not stall the client.
     let mut body = request.into_body();
@@ -397,15 +409,26 @@ async fn serve_stream(
         return;
     };
 
-    let Ok(mut send) = respond.send_response(response, backend.trailers_only) else {
+    let Ok(send) = respond.send_response(response, backend.trailers_only) else {
         return;
     };
-    if backend.trailers_only {
-        return;
+    if !backend.trailers_only {
+        send_messages(send, backend, is_probe).await;
     }
+}
 
+/// Deliver the first message immediately. Probes skip delayed repeats.
+async fn send_messages(mut send: h2::SendStream<Bytes>, backend: &GrpcBackend, is_probe: bool) {
     if send.send_data(backend.body.clone(), false).is_err() {
         return;
+    }
+    if !is_probe && let Some((frames, interval)) = backend.repeat {
+        for _ in 0..frames {
+            tokio::time::sleep(interval).await;
+            if send.send_data(backend.body.clone(), false).is_err() {
+                return;
+            }
+        }
     }
     let _sent = send.send_trailers(build_trailers(backend));
 }

@@ -188,6 +188,13 @@ pub(super) fn should_retry(
         tracing::debug!(?outcome, "not retrying: the request started its last attempt");
         return RetryDecision::DoNotRetry;
     }
+    if ctx
+        .extensions
+        .get::<praxis_core::grpc::GrpcDeadline>()
+        .is_some_and(|limit| limit.is_expired())
+    {
+        return RetryDecision::DoNotRetry;
+    }
     let attempt = RetryAttempt {
         retries: ctx.retries,
         idempotent: ctx.request_is_idempotent,
