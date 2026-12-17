@@ -299,6 +299,27 @@ async fn a_response_that_owes_no_report_sends_none_at_end_of_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_token_only_policy_passes_an_event_stream_through_as_it_arrives() {
+    let (_dir, path, calls) = recorded_policy("test/or-sse-release", &token_policy("{}"));
+    let policy = filter(path);
+    let mut response = Head::json(200).with("content-type", "text/event-stream").response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit(&policy, &mut ctx).await;
+    ctx.upstream_reached = true;
+    ctx.response_header = Some(&mut response);
+    let _head = policy.on_response(&mut ctx).await.unwrap();
+    let mut chunk = Some(Bytes::from_static(b"data: {}\n\n"));
+    let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Release),
+        "an event stream is never charged, so buffering it only delays the client: {action:?}"
+    );
+    assert!(reports(&calls).is_empty(), "{calls:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_report_runs_before_cmf_llm_output() {
     let policy = hook_policy(&[("llm-out", "cmf.llm_output", "{}")]);
     let (_dir, path, calls) = recorded_policy("test/or-eos-order", &policy);

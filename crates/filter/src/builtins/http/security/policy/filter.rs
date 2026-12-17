@@ -541,7 +541,8 @@ pub(super) enum ResponseCustomState {
 /// does not apply. The report reads `usage` from the buffered response, so a
 /// token limiter needs `body_access: read_write` and the filter refuses to load
 /// it under `read_only`. That buffering holds the first byte until the body
-/// ends, and a body over `max_buffer_bytes` is aborted. A body with no readable
+/// ends, and a body over `max_buffer_bytes` is aborted; an event stream is
+/// passed through as it arrives. A body with no readable
 /// usage, or a usage of zero, is charged the limiter's `missing_usage_charge`.
 /// The filter removes `Accept-Encoding` from the
 /// upstream request so the body is readable. These responses are never
@@ -2958,9 +2959,16 @@ impl PolicyFilter {
 
     /// Whether inference response evaluation will skip this stream.
     fn inference_response_is_streamed(&self, ctx: &HttpFilterContext<'_>) -> bool {
-        self.llm_post
+        self.reads_inference_response()
             && state(ctx).is_some_and(|state| state.inference_model.is_some())
             && state(ctx).is_some_and(|state| state.inference_response_kind == InferenceResponseKind::Streamed)
+    }
+
+    /// Whether response policy or the token report reads inference responses.
+    ///
+    /// Either one forces a buffered response body, so both release event streams.
+    fn reads_inference_response(&self) -> bool {
+        self.llm_post || self.limit_llm_output
     }
 
     /// Whether the upstream is streaming this response as server-sent events.
@@ -3591,12 +3599,12 @@ impl PolicyFilter {
 
     /// Select the response representation that controls body-phase policy.
     fn classify_inference_response(&self, ctx: &HttpFilterContext<'_>) -> InferenceResponseKind {
-        let inferred = self.llm_post && state(ctx).is_some_and(|state| state.inference_model.is_some());
-        let streamed = inferred && Self::response_is_event_stream(ctx);
-        if streamed {
+        let model = state(ctx).is_some_and(|state| state.inference_model.is_some());
+        if model && self.reads_inference_response() && Self::response_is_event_stream(ctx) {
             return InferenceResponseKind::Streamed;
         }
-        let json = inferred
+        let json = model
+            && self.llm_post
             && matches!(self.cfg.body_access, BodyAccessMode::ReadWrite)
             && ctx
                 .response_header
