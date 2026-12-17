@@ -7,14 +7,14 @@ use std::{
     collections::HashMap,
     io::{Read as _, Write as _},
     net::TcpStream,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    ProxyGuard, TestCertificates, example_config_path, free_port, http_get, https_get, patch_yaml,
-    start_backend_with_shutdown, start_full_proxy, start_proxy, start_tcp_tagged_backend, tls_handshake_probe,
-    tls_send_recv, wait_for_tcp, wait_for_tls,
+    ProxyGuard, TestCertificates, allow_loopback_endpoints, bind_unique_port, example_config_path, free_port, http_get,
+    https_get, patch_yaml, start_backend_with_shutdown, start_full_proxy, start_proxy, start_tcp_tagged_backend,
+    tls_handshake_probe, tls_send_recv, wait_for_tcp, wait_for_tls,
 };
 
 // ---------------------------------------------------------------------------
@@ -45,24 +45,86 @@ fn tcp_proxy_example_forwards_traffic() {
 
 #[test]
 fn tcp_timeouts_example_forwards_within_limit() {
-    let backend_port = start_tcp_tagged_backend("db");
+    let backend_port = start_echoing_open_backend("db");
     let proxy_port = free_port();
-    let config = super::load_example_config(
-        "protocols/tcp-timeouts.yaml",
-        proxy_port,
-        HashMap::from([("127.0.0.1:5432", proxy_port), ("127.0.0.1:15432", backend_port)]),
-    );
+    let path = example_config_path("protocols/tcp-timeouts.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let yaml = yaml.replace("tcp_idle_timeout_ms: 120000", "tcp_idle_timeout_ms: 500");
+    let port_map = HashMap::from([("127.0.0.1:5432", proxy_port), ("127.0.0.1:15432", backend_port)]);
+    let patched = allow_loopback_endpoints(&patch_yaml(&yaml, proxy_port, &port_map));
+    let config = Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse tcp-timeouts example: {e}"));
+    let listener = &config.listeners[0];
+    assert_eq!(listener.tcp_idle_timeout_ms, Some(500));
+    assert_eq!(listener.tcp_session_timeout_ms, Some(300_000));
+    assert_eq!(listener.tcp_max_duration_secs, Some(3600));
     let _proxy = start_tcp_proxy(&config, proxy_port);
 
-    let resp = tcp_send_recv(&format!("127.0.0.1:{proxy_port}"), b"query");
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("TCP connect failed");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    let started = Instant::now();
+    stream.write_all(b"query").expect("TCP write failed");
+    let mut echo = [0_u8; 8];
+    stream.read_exact(&mut echo).expect("read echo");
+    assert_eq!(
+        &echo, b"db:query",
+        "tcp-timeouts example should forward to tagged backend"
+    );
+
+    let mut buf = Vec::new();
+    let read = stream.read_to_end(&mut buf);
+    let elapsed = started.elapsed();
     assert!(
-        resp.contains("db"),
-        "tcp-timeouts example should forward to backend, got: {resp}"
+        read.is_ok(),
+        "the proxy should close the idle connection cleanly: {read:?}"
     );
     assert!(
-        resp.contains("query"),
-        "tcp-timeouts example should echo payload, got: {resp}"
+        buf.is_empty(),
+        "idle close should not add bytes, got {:?}",
+        String::from_utf8_lossy(&buf)
     );
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "the idle timeout must not close before the configured window, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the idle timeout should close before the other deadlines, took {elapsed:?}"
+    );
+}
+
+/// Start a backend that echoes one message with a tag, then keeps the connection open.
+fn start_echoing_open_backend(tag: &'static str) -> u16 {
+    let (listener, port) = bind_unique_port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set read timeout");
+                let mut buf = [0_u8; 4096];
+                if let Ok(n) = stream.read(&mut buf)
+                    && n > 0
+                {
+                    let mut resp = Vec::with_capacity(tag.len() + 1 + n);
+                    resp.extend_from_slice(tag.as_bytes());
+                    resp.push(b':');
+                    resp.extend_from_slice(&buf[..n]);
+                    drop(stream.write_all(&resp));
+                }
+                // Hold the socket open and drain until the proxy closes the idle session.
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {},
+                    }
+                }
+            });
+        }
+    });
+    port
 }
 
 #[test]
