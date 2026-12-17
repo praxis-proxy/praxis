@@ -20,7 +20,7 @@ use super::port::free_port;
 // -----------------------------------------------------------------------------
 
 /// Container image to use for `PostgreSQL`.
-const PG_IMAGE: &str = "docker.io/library/postgres:17-alpine";
+const PG_IMAGE: &str = "docker.io/library/postgres:19-alpine";
 
 /// Default database user.
 const PG_USER: &str = "praxis";
@@ -43,7 +43,7 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// RAII guard that manages a `PostgreSQL` container lifecycle.
 ///
-/// Spawns a `postgres:17-alpine` container on a random host
+/// Spawns a `postgres:19-alpine` container on a random host
 /// port, waits for TCP readiness, and kills the container on
 /// drop. The container runs with `--rm` so it is also removed
 /// after being killed.
