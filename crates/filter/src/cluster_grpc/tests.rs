@@ -462,6 +462,28 @@ async fn stream_reset_is_not_replayed_and_counts_as_passive_failure() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn reset_reason_reaches_tonic_without_replay() -> Result<(), FilterError> {
+    for (reason, expected) in [
+        (h2::Reason::REFUSED_STREAM, tonic::Code::Unavailable),
+        (h2::Reason::CANCEL, tonic::Code::Cancelled),
+        (h2::Reason::INTERNAL_ERROR, tonic::Code::Internal),
+    ] {
+        let server = Server::start_reset(reason).await?;
+        let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "")?)?;
+        let client = GrpcCluster::new(cluster.clone())?;
+
+        assert_eq!(
+            reset_status(&client).await?,
+            expected,
+            "unexpected status for {reason:?}"
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1, "{reason:?} was replayed");
+        released(&cluster).await?;
+    }
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -517,6 +539,24 @@ async fn open_with_context(
     )
     .await??;
     Ok((sender, response.into_inner()))
+}
+
+/// Return the status Tonic derives from a reset before response headers.
+async fn reset_status(client: &GrpcCluster) -> Result<tonic::Code, FilterError> {
+    let request = make_request(Method::GET, "/");
+    let call = client.prepare(&make_filter_context(&request))?;
+    let mut grpc = tonic::client::Grpc::new(call);
+    let (_sender, receiver) = mpsc::channel(1);
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        grpc.streaming(
+            tonic::Request::new(ReceiverStream::new(receiver)),
+            http::uri::PathAndQuery::from_static("/test.Echo/Chat"),
+            tonic_prost::ProstCodec::<String, String>::default(),
+        ),
+    )
+    .await?;
+    Ok(result.err().ok_or("reset stream unexpectedly opened")?.code())
 }
 
 /// Require incremental delivery without letting a regression hang the suite.
@@ -596,7 +636,12 @@ struct Server {
 impl Server {
     /// Start an echo/reset service over plaintext or TLS.
     async fn start(tls: Option<tokio_rustls::TlsAcceptor>, reset: bool) -> Result<Self, FilterError> {
-        Self::start_with_window(tls, reset, 65_535, false).await
+        Self::start_with_reset(tls, reset.then_some(h2::Reason::INTERNAL_ERROR), 65_535, false).await
+    }
+
+    /// Start a server that resets each RPC with the requested HTTP/2 reason.
+    async fn start_reset(reason: h2::Reason) -> Result<Self, FilterError> {
+        Self::start_with_reset(None, Some(reason), 65_535, false).await
     }
 
     /// Start a server that returns gRPC status in its initial terminal headers.
@@ -605,13 +650,23 @@ impl Server {
     }
 
     /// A zero receive window leaves the client's upload waiting for H2 capacity.
+    async fn start_with_window(
+        tls: Option<tokio_rustls::TlsAcceptor>,
+        reset: bool,
+        window: u32,
+        trailers_only: bool,
+    ) -> Result<Self, FilterError> {
+        Self::start_with_reset(tls, reset.then_some(h2::Reason::INTERNAL_ERROR), window, trailers_only).await
+    }
+
+    /// Start a server with the configured reset behavior and receive window.
     #[expect(
         clippy::too_many_lines,
         reason = "test harness keeps listener and connection task ownership together"
     )]
-    async fn start_with_window(
+    async fn start_with_reset(
         tls: Option<tokio_rustls::TlsAcceptor>,
-        reset: bool,
+        reset: Option<h2::Reason>,
         window: u32,
         trailers_only: bool,
     ) -> Result<Self, FilterError> {
@@ -660,7 +715,7 @@ impl Drop for Server {
 )]
 async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
     socket: T,
-    reset: bool,
+    reset: Option<h2::Reason>,
     requests: Arc<AtomicUsize>,
     window: u32,
     trailers_only: bool,
@@ -673,8 +728,8 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
     while let Some(request) = connection.accept().await {
         let (request, mut respond) = request?;
         requests.fetch_add(1, Ordering::SeqCst);
-        if reset {
-            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+        if let Some(reason) = reset {
+            respond.send_reset(reason);
             continue;
         }
         if trailers_only {

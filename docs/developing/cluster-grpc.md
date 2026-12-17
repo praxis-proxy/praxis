@@ -31,8 +31,10 @@ does not install a local timer in this transport.
   trust and mTLS. Verification is required when TLS is configured. Without
   `tls.ca`, this connector uses the runtime `upstream_ca_file` captured from
   the filter context; a cluster CA takes precedence. It uses system roots only
-  when neither is configured. TLS files are cached when the cluster is
-  resolved; rebuild the pipeline to rotate them.
+  when neither is configured. Cluster TLS files are cached when the cluster is
+  resolved; rebuild the pipeline to rotate a cluster CA or client identity.
+  `runtime.upstream_ca_file` is startup-only, so changing its path or contents
+  requires a process restart.
 - Authority comes from `http.authority` or the selected endpoint. TLS identity
   comes from explicit `tls.sni`, configured authority, or the endpoint. The
   triggering request's `Host` and URI cannot choose either identity.
@@ -53,6 +55,10 @@ Unsupported settings fail construction: `http.base_path`, read/write timeouts,
 `tls.verify: false`, and explicit retry policies other than `max_retries: 0`.
 No RPC is replayed, including a refused stream or failed connection. Start a
 new RPC to select again.
+
+For a reset before response headers, the transport preserves Hyper's error
+source so tonic maps `REFUSED_STREAM` to `Unavailable`, `CANCEL` to
+`Cancelled`, and `INTERNAL_ERROR` to `Internal`.
 
 Each active RPC reserves one HTTP/2 connection. A cleanly completed connection
 is pooled only when the request carried `END_STREAM` in its initial headers;

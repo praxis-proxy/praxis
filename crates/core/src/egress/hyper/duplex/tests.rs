@@ -48,7 +48,7 @@ async fn duplex_rejects_connect_before_opening_a_connection() -> Result<(), Box<
         .await;
 
     assert!(
-        matches!(result, Err(EgressError::InvalidRequest(message)) if message.contains("CONNECT")),
+        matches!(result, Err(error) if matches!(error.kind(), EgressError::InvalidRequest(message) if message.contains("CONNECT"))),
         "CONNECT must be refused before the connector opens a socket"
     );
     Ok(())

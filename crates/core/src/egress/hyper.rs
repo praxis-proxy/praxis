@@ -40,7 +40,10 @@ use self::{
     pool::{Pool, PoolKey},
     tls::TlsConfigs,
 };
-pub use self::{duplex::DuplexBody, session::HyperSession};
+pub use self::{
+    duplex::{DuplexBody, DuplexError},
+    session::HyperSession,
+};
 use super::{Connector, EgressError, PeerSpec};
 
 // -----------------------------------------------------------------------------
@@ -93,13 +96,15 @@ impl HyperConnector {
     /// # Errors
     ///
     /// Rejects non-H2 peers and read/write timeouts (not implemented for duplex
-    /// exchanges); otherwise returns connection or exchange failures.
+    /// exchanges); otherwise returns connection or exchange failures. A Hyper
+    /// failure remains in [`DuplexError`]'s source chain, so a gRPC caller can
+    /// classify an HTTP/2 reset.
     pub async fn send_duplex<B>(
         &self,
         peer: &PeerSpec,
         request: http::Request<B>,
         timeout: Duration,
-    ) -> Result<http::Response<DuplexBody>, EgressError>
+    ) -> Result<http::Response<DuplexBody>, DuplexError>
     where
         B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,

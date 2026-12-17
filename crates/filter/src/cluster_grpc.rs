@@ -241,7 +241,7 @@ where
     match connector.send_duplex(&peer, request, remaining).await {
         Ok(response) => Ok(finish_response(response, lease)),
         Err(error) => {
-            report_transport_error(&lease, &error);
+            report_transport_error(&lease, error.kind());
             Err(error.into())
         },
     }

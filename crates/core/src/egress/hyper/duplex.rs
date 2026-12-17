@@ -28,13 +28,45 @@ use crate::{
     egress::{EgressError, PeerSpec},
 };
 
+/// A duplex failure that retains a Hyper error for callers that classify it.
+#[derive(Debug, thiserror::Error)]
+#[error("{kind}")]
+pub struct DuplexError {
+    /// Praxis's transport classification for health reporting.
+    kind: EgressError,
+    /// Hyper's error chain, retained for gRPC status classification.
+    #[source]
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl DuplexError {
+    /// Return the Praxis transport classification.
+    pub fn kind(&self) -> &EgressError {
+        &self.kind
+    }
+
+    /// Preserve a Hyper error as the source while retaining its Praxis class.
+    fn hyper(kind: EgressError, source: hyper::Error) -> Self {
+        Self {
+            kind,
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+impl From<EgressError> for DuplexError {
+    fn from(kind: EgressError) -> Self {
+        Self { kind, source: None }
+    }
+}
+
 /// Dispatch a single request with incremental upload and download.
 pub(super) async fn send<B>(
     connector: &HyperConnector,
     peer: &PeerSpec,
     request: Request<B>,
     timeout: Duration,
-) -> Result<Response<DuplexBody>, EgressError>
+) -> Result<Response<DuplexBody>, DuplexError>
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -44,12 +76,12 @@ where
     let mut guard = tokio::time::timeout(timeout, acquire(connector, peer, timeout, reusable))
         .await
         .map_err(|_elapsed| EgressError::Connect("HTTP/2 connection setup timed out".into()))??;
-    let request = request.map(|body| RequestBody::Streaming(Upload { body: Box::pin(body) }.boxed_unsync()));
+    let request = request.map(|body| RequestBody::Streaming(body.map_err(Into::into).boxed_unsync()));
     let connection = guard.connection.as_mut().ok_or(EgressError::Unavailable)?;
     let response = connection
         .send(request)
         .await
-        .map_err(|error| EgressError::Io(describe(&error)))?;
+        .map_err(|error| DuplexError::hyper(EgressError::Io(describe(&error)), error))?;
     Ok(response.map(|body| {
         let mut body = DuplexBody {
             body,
@@ -138,42 +170,13 @@ impl Drop for Lease {
     }
 }
 
-/// Tracks source EOF separately from the lifetime of hyper's queued data.
-struct Upload<B> {
-    /// The caller's incremental message encoder.
-    body: Pin<Box<B>>,
-}
-
-impl<B> Body for Upload<B>
-where
-    B: Body<Data = Bytes>,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    type Data = Bytes;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
-
-    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        let result = this.body.as_mut().poll_frame(cx);
-        result.map(|next| next.map(|item| item.map_err(Into::into)))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-}
-
 /// Reserve a connection before waiting on HTTP/2 readiness, so cancellation closes it.
 async fn acquire(
     connector: &HyperConnector,
     peer: &PeerSpec,
     timeout: Duration,
     reusable: bool,
-) -> Result<Lease, EgressError> {
+) -> Result<Lease, DuplexError> {
     let pool = Arc::clone(connector.shared.as_ref().ok_or(EgressError::Unavailable)?);
     let key = PoolKey::exclusive(peer);
     let pooled = pool.pool().checkout_exclusive(&key, Instant::now());
@@ -195,7 +198,7 @@ async fn acquire(
         .ok_or(EgressError::Unavailable)?
         .ready()
         .await
-        .map_err(|error| EgressError::Io(describe(&error)))?;
+        .map_err(|error| DuplexError::hyper(EgressError::Io(describe(&error)), error))?;
     Ok(lease)
 }
 

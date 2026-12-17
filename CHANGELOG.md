@@ -34,7 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   HTTP/2 pool, with incremental bidirectional bodies and no RPC replay. Only a
   request that carries `END_STREAM` in its initial headers can reuse its
   exclusive connection; every initially open upload closes because Hyper cannot
-  prove the final socket write has drained. See
+  prove the final socket write has drained. HTTP/2 reset reasons remain visible
+  to tonic for its standard gRPC status mapping. See
   [the supported policies and limitations](docs/developing/cluster-grpc.md).
 
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
