@@ -37,6 +37,7 @@ mod redaction;
 mod route;
 pub mod runtime;
 mod telemetry;
+mod udp;
 mod validate;
 
 pub use admin::{AdminConfig, ReadinessMode};
@@ -56,7 +57,8 @@ pub use cluster::{
     UpstreamHttpVersion, ZoneAwareOpts,
 };
 pub use condition::{
-    ApplicationMatch, Condition, ConditionMatch, ResponseCondition, ResponseConditionMatch, SelectedUpstreamMatch,
+    ApplicationMatch, BoundUpstreamMatch, Condition, ConditionMatch, ResponseCondition, ResponseConditionMatch,
+    SelectedUpstreamMatch,
 };
 pub use deprecation::{DeprecationWarnings, InlineChainDeprecations};
 pub use expanded_chains::ExpandedFilterChains;
@@ -77,6 +79,7 @@ pub use runtime::{DEFAULT_SUBREQUEST_POOL_SIZE, RuntimeConfig};
 #[cfg(feature = "otel")]
 pub(crate) use telemetry::OTLP_PROTOCOL_ENV_VAR;
 pub use telemetry::TelemetryConfig;
+pub use udp::{UdpConfig, UdpRoutingMode};
 pub use validate::{
     ClusterDeclarations, MAX_BRANCH_DEPTH, MAX_ITERATIONS_CEILING, TERMINAL_FILTERS, count_build_branches,
     is_ssrf_sensitive, resolve_chain_entries_references, validate_chain_entries_branch_chains,
@@ -307,11 +310,7 @@ impl Config {
     ///
     /// [`ProxyError::Config`]: crate::errors::ProxyError::Config
     pub fn load(explicit_path: Option<&str>, fallback_yaml: &str) -> Result<Self, crate::errors::ProxyError> {
-        let default_path = Path::new("praxis.yaml");
-        let resolved = explicit_path
-            .map(Path::new)
-            .or_else(|| default_path.exists().then_some(default_path));
-        Self::load_from(resolved, fallback_yaml)
+        Self::load_from(ConfigFile::resolve_path(explicit_path).as_deref(), fallback_yaml)
     }
 
     /// Load from an already-resolved source: the file at `path`, or
@@ -683,7 +682,7 @@ filter_chains:
     }
 
     #[test]
-    fn all_example_configs_parse() {
+    fn all_example_configs_parse() -> Result<(), Box<dyn std::error::Error>> {
         let root = format!("{}/../../examples/configs", env!("CARGO_MANIFEST_DIR"));
         let mut count = 0;
         for entry in walkdir(&root) {
@@ -716,10 +715,27 @@ filter_chains:
             if entry.file_name().is_some_and(|n| n == "background-jobs.yaml") {
                 continue;
             }
-            Config::from_file(&entry).unwrap_or_else(|err| panic!("{}: {err}", entry.display()));
+            #[cfg(not(feature = "udp-proxy"))]
+            if matches!(
+                entry.file_name().and_then(std::ffi::OsStr::to_str),
+                Some("udp-proxy.yaml" | "udp-session-affinity.yaml" | "udp-per-packet.yaml" | "udp-dns.yaml")
+            ) {
+                let Err(error) = Config::from_file(&entry) else {
+                    return Err(format!("{} parsed without udp-proxy", entry.display()).into());
+                };
+
+                assert!(
+                    error.to_string().contains("unknown variant `udp`"),
+                    "{}: {error}",
+                    entry.display()
+                );
+                continue;
+            }
+            Config::from_file(&entry).map_err(|error| format!("{}: {error}", entry.display()))?;
             count += 1;
         }
         assert!(count > 0, "no YAML files found in {root}");
+        Ok(())
     }
 
     #[test]

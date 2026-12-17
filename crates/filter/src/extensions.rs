@@ -236,17 +236,17 @@ impl SelectedClusterApplication {
 
 /// Logical upstream cluster bound once for the whole downstream request.
 ///
-/// Published by the trusted built-in `router` after it matches a route in a
-/// pipeline that reads the binding somewhere. Ordinary router pipelines never
-/// create this extension. Unlike [`SelectedClusterApplication`], which is
-/// exchange-local and cleared between IRR rounds, `BoundUpstream` stays put
-/// for the entire downstream request and survives every IRR iteration, so
-/// request, bound-body, response, and logging filters all see the same
-/// binding.
+/// Published by the built-in `router` after it matches a route, or by a router
+/// that publishes a [`RouteDecision`], in a pipeline that reads the binding
+/// somewhere. Ordinary router pipelines never create this extension. Unlike
+/// [`SelectedClusterApplication`], which is exchange-local and cleared between
+/// IRR rounds, `BoundUpstream` stays put for the entire downstream request and
+/// survives every IRR iteration, so request, bound-body, response, and logging
+/// filters all see the same binding.
 ///
 /// The identifiers are opaque to Praxis core: consuming filters interpret
 /// them, and Praxis defines no list of known protocols or providers. The type
-/// is crate-private with read-only getters. Only the router constructs it
+/// is crate-private with read-only getters. Only those two construct it
 /// (through [`HttpFilterContext::publish_bound_upstream`]); filters read it
 /// through [`HttpFilterContext::bound_cluster`],
 /// [`HttpFilterContext::bound_application_protocol`], and
@@ -260,6 +260,7 @@ impl SelectedClusterApplication {
 /// IRR-step publishers, and `ReEnter` paths that could run a binding router
 /// again, so only the no-op case happens in a valid config.
 ///
+/// [`RouteDecision`]: crate::RouteDecision
 /// [`HttpFilterContext::publish_bound_upstream`]: crate::HttpFilterContext::publish_bound_upstream
 /// [`HttpFilterContext::bound_cluster`]: crate::HttpFilterContext::bound_cluster
 /// [`HttpFilterContext::bound_application_protocol`]: crate::HttpFilterContext::bound_application_protocol

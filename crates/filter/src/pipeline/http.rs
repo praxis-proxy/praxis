@@ -122,6 +122,8 @@ impl FilterPipeline {
             .filter_map(|(index, entry)| match &entry.filter {
                 AnyFilter::Http(filter) if filter.can_claim_managed_websocket() => Some((index, filter.as_ref())),
                 AnyFilter::Http(_) | AnyFilter::Tcp(_) => None,
+                #[cfg(feature = "udp-proxy")]
+                AnyFilter::Udp(_) => None,
             })
     }
 
@@ -276,13 +278,11 @@ impl FilterPipeline {
                 return Ok(FilterAction::Reject(held.rejection));
             }
             let pf = &self.filters[idx];
-            let http_filter = match &pf.filter {
-                AnyFilter::Http(f) => f.as_ref(),
-                AnyFilter::Tcp(_) => {
-                    idx += 1;
-                    continue;
-                },
+            let AnyFilter::Http(http_filter) = &pf.filter else {
+                idx += 1;
+                continue;
             };
+            let http_filter = http_filter.as_ref();
             // Unconditioned filters skip the binding and selection lookups
             // entirely; this is the common hot path.
             if !pf.conditions.is_empty()

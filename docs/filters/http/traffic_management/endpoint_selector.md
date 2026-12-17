@@ -13,6 +13,8 @@ The resolved value must be a single `host:port` authority. If no trusted value i
 
 When an endpoint is preset, the load balancer publishes the routed cluster's application metadata for it; the preset address is assumed to belong to that cluster.
 
+A credential bound for that cluster, such as a `policy` routed provider credential or a `credential_injection` key, is sent to the preset address too. Nothing checks that the address is one of the cluster's endpoints, so the source that writes it must only name the cluster's own endpoints.
+
 ## Configuration
 
 | Field | Type | Required | Description |

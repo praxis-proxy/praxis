@@ -6,6 +6,11 @@ and return when they recover. When every endpoint in a cluster is unhealthy,
 the load balancer routes to all of them; see
 [Panic Mode](load-balancing.md#panic-mode).
 
+A UDP pool uses the declared cluster's active health state. Choose a TCP,
+plaintext HTTP, or plaintext gRPC probe if the endpoint also serves that
+protocol on the same port. TLS and HTTPS probes require cluster TLS, which
+UDP pools reject. A successful UDP send only confirms local forwarding.
+
 ## Active Health Checks
 
 Active checks are configured per cluster in the top-level `clusters` section.
@@ -290,10 +295,12 @@ draining, or stopped, with `{"status":"initializing"}`,
 `shutdown_drain_delay_secs`.
 
 When an embedding distribution registers runtime services, HTTP and TCP proxy
-listeners wait for all required services before accepting traffic. The metrics
-listener can answer `/ready` during initialization. A service that abandons
-readiness before startup causes the server to shut down with an error naming the
-service. If a service exits after startup, `/ready` returns `503` with
+listeners wait for all required services before accepting traffic. Experimental
+UDP listeners bind at startup. The kernel can queue datagrams until the services
+are ready and forwarding begins. The metrics listener can answer `/ready`
+during initialization. A service that abandons readiness before startup causes
+the server to shut down with an error naming the service. If a service exits
+after startup, `/ready` returns `503` with
 `{"status":"unavailable","runtime_services":"not_ready"}`. Already-running
 listeners continue to serve.
 

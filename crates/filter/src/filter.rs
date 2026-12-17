@@ -256,11 +256,11 @@ pub trait HttpFilter: Send + Sync {
     /// configurations that cannot receive a cluster selection and to
     /// reject multiple competing cluster selectors before the same
     /// load balancer. Filters that route to named clusters should
-    /// override this.
+    /// override this. A route decision publisher selects one by default.
     ///
     /// [`HttpFilterContext::cluster`]: crate::HttpFilterContext::cluster
     fn selects_cluster(&self) -> bool {
-        false
+        self.route_decision_publisher().is_some()
     }
 
     /// Whether `on_request` can assign a new [`HttpFilterContext::upstream`]
@@ -281,6 +281,62 @@ pub trait HttpFilter: Send + Sync {
     /// default empty list.
     fn selected_clusters(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// The handle this router publishes its [`RouteDecision`] through.
+    ///
+    /// A router that returns one is a decision publisher. A pipeline with a
+    /// credential binder ([`binds_route_credential`]) must have exactly one, at
+    /// the top level and ahead of the binder. Return the same handle on every
+    /// call, and override [`selected_clusters`] to list every cluster it may
+    /// choose.
+    ///
+    /// [`RouteDecision`]: crate::RouteDecision
+    /// [`binds_route_credential`]: HttpFilter::binds_route_credential
+    /// [`selected_clusters`]: HttpFilter::selected_clusters
+    fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
+        None
+    }
+
+    /// Whether this filter sets the credential the request's
+    /// [`RouteDecision`] requires.
+    ///
+    /// Pipeline validation then requires a decision before this filter and
+    /// refuses anything after it that could send the request, with its
+    /// credential, to another cluster.
+    ///
+    /// [`RouteDecision`]: crate::RouteDecision
+    fn binds_route_credential(&self) -> bool {
+        false
+    }
+
+    /// Whether this filter sets an upstream credential by its own means.
+    ///
+    /// Such a filter cannot share a pipeline with a credential binder, whose
+    /// credential it could replace or join.
+    fn injects_upstream_credential(&self) -> bool {
+        false
+    }
+
+    /// The request headers a credential binder sets or removes, lowercase.
+    ///
+    /// Pipeline validation refuses a later filter that writes one of them,
+    /// since it would replace or join the bound credential. Only a filter
+    /// that [`binds_route_credential`] returns any.
+    ///
+    /// [`binds_route_credential`]: HttpFilter::binds_route_credential
+    fn route_credential_headers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether the filter may set, add or remove the request header `name`,
+    /// given lowercase, in any request phase.
+    ///
+    /// Read by pipeline validation for filters after a credential binder. A
+    /// filter that rewrites request headers from its configuration should
+    /// override it.
+    fn may_write_request_header(&self, _name: &str) -> bool {
+        false
     }
 
     /// Claim the request's deferred access record from the logging phase.
@@ -357,17 +413,20 @@ pub trait HttpFilter: Send + Sync {
 
     /// Whether this filter publishes the request's logical upstream binding.
     ///
-    /// Framework-internal: only the built-in `router` can publish, because the
-    /// context API that writes the binding is crate-private, and it reports
-    /// `true` only after [`enable_upstream_binding`] handed it a catalog.
-    /// Pipeline validation treats the first filter that reports `true` as the
-    /// binding router, so an out-of-tree filter must leave the default.
+    /// Framework-internal. Two kinds of filter publish one: the built-in
+    /// `router`, and a filter with a [`route_decision_publisher`], whose
+    /// decision binds its cluster in the same step. Either reports `true` only
+    /// after [`enable_upstream_binding`] handed it a catalog. Pipeline
+    /// validation treats the first filter that reports `true` as the binding
+    /// router, so an out-of-tree filter must leave the default.
     ///
     /// [`enable_upstream_binding`]: HttpFilter::enable_upstream_binding
+    /// [`route_decision_publisher`]: HttpFilter::route_decision_publisher
     #[doc(hidden)]
     #[cfg(feature = "upstream-binding")]
     fn binds_upstream(&self) -> bool {
-        false
+        self.route_decision_publisher()
+            .is_some_and(crate::RouteDecisionPublisher::binds_upstream)
     }
 
     /// Enable logical-upstream publication for this filter.
@@ -376,11 +435,17 @@ pub trait HttpFilter: Send + Sync {
     /// contains a bound-upstream observer or consumer, passing the pipeline's
     /// cluster `catalog` so a published binding carries each cluster's
     /// application metadata. The built-in `router` uses the hook to keep
-    /// ordinary routing pipelines on their pre-binding fast path; other
-    /// filters leave the default no-op implementation.
+    /// ordinary routing pipelines on their pre-binding fast path. The default
+    /// enables the filter's [`route_decision_publisher`], if it has one.
+    ///
+    /// [`route_decision_publisher`]: HttpFilter::route_decision_publisher
     #[doc(hidden)]
     #[cfg(feature = "upstream-binding")]
-    fn enable_upstream_binding(&mut self, _catalog: Arc<ClusterApplicationCatalog>) {}
+    fn enable_upstream_binding(&mut self, catalog: Arc<ClusterApplicationCatalog>) {
+        if let Some(publisher) = self.route_decision_publisher() {
+            publisher.enable_upstream_binding(catalog);
+        }
+    }
 
     /// Whether this filter selects its cluster from the frozen logical
     /// binding (`BoundUpstream`) rather than a preceding `router`'s
@@ -421,7 +486,7 @@ pub trait HttpFilter: Send + Sync {
     /// clusters the parent's router can bind, exactly as it judges the parent's
     /// own conditions.
     #[cfg(feature = "iterative-request-router")]
-    fn nested_bound_upstream_matchers(&self) -> Vec<(String, praxis_core::config::ApplicationMatch)> {
+    fn nested_bound_upstream_matchers(&self) -> Vec<(String, praxis_core::config::BoundUpstreamMatch)> {
         Vec::new()
     }
 

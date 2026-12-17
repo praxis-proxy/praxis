@@ -74,6 +74,8 @@ pub mod connections;
 pub mod http;
 /// Raw TCP/L4 forwarding protocol.
 pub mod tcp;
+#[cfg(all(feature = "udp-proxy", any(feature = "pingora", feature = "hyper")))]
+pub mod udp;
 
 /// Shared TLS settings builder for HTTP and TCP listeners.
 pub mod tls_setup;

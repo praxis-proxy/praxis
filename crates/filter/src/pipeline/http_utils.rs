@@ -119,6 +119,8 @@ pub(super) fn as_response_body_filter<'a>(
     let http_filter = match filter {
         AnyFilter::Http(f) => f.as_ref(),
         AnyFilter::Tcp(_) => return None,
+        #[cfg(feature = "udp-proxy")]
+        AnyFilter::Udp(_) => return None,
     };
     if skip_by_response_conditions_with_header(http_filter, resp_conditions, response_header) {
         return None;

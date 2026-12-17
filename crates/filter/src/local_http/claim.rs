@@ -108,6 +108,8 @@ impl LocalClaim {
         match &filter.filter {
             AnyFilter::Http(http) => http.create_local_http_handler(&self.route.id),
             AnyFilter::Tcp(_) => Err("local owner is not HTTP".into()),
+            #[cfg(feature = "udp-proxy")]
+            AnyFilter::Udp(_) => Err("local owner is not HTTP".into()),
         }
     }
 

@@ -58,7 +58,7 @@ impl FilterPipeline {
         let mut filters = Vec::with_capacity(entries.len());
         for (filter_id, entry) in entries.iter_mut().enumerate() {
             let filter = registry.create(&entry.filter_type, &entry.config)?;
-            reject_tcp_unsupported_fields(&filter, entry)?;
+            reject_non_http_unsupported_fields(&filter, entry)?;
             let has_conditions = !entry.conditions.is_empty() || !entry.response_conditions.is_empty();
             debug!(
                 filter = filter.name(),
@@ -224,6 +224,8 @@ impl FilterPipeline {
                         .map(move |route| (index, route))
                         .collect(),
                     AnyFilter::Tcp(_) => Vec::new(),
+                    #[cfg(feature = "udp-proxy")]
+                    AnyFilter::Udp(_) => Vec::new(),
                 })
                 .collect(),
             #[cfg(feature = "managed-websocket")]
@@ -411,6 +413,7 @@ impl FilterPipeline {
         super::checks::check_branch_body_filters(&self.filters, &mut errors);
         super::checks::check_branch_selected_upstream_body_filters(&self.filters, &mut errors);
         super::checks::check_selected_upstream_body_mode(&self.filters, &mut errors);
+        super::checks::check_credential_binding(&self.filters, &mut errors);
         #[cfg(feature = "upstream-binding")]
         self.binding_errors(in_irr_step, &names, &mut errors);
         #[cfg(not(feature = "upstream-binding"))]
@@ -489,6 +492,39 @@ impl FilterPipeline {
     }
 }
 
+/// Reject HTTP-only conditions and branches on transport filters.
+pub(super) fn reject_non_http_unsupported_fields(filter: &AnyFilter, entry: &FilterEntry) -> Result<(), FilterError> {
+    let protocol = match filter {
+        AnyFilter::Http(_) => return Ok(()),
+        AnyFilter::Tcp(_) => "TCP",
+        #[cfg(feature = "udp-proxy")]
+        AnyFilter::Udp(_) if entry.failure_mode == praxis_core::config::FailureMode::Open => {
+            return Err(format!("filter '{}': UDP filters require failure_mode: closed", filter.name()).into());
+        },
+        #[cfg(feature = "udp-proxy")]
+        AnyFilter::Udp(_) => "UDP",
+    };
+    if !entry.conditions.is_empty() || !entry.response_conditions.is_empty() {
+        return Err(format!(
+            "filter '{}': conditions are not supported on {protocol} filters; they apply to HTTP filters only",
+            filter.name()
+        )
+        .into());
+    }
+    if entry.branch_chains.is_some() {
+        return Err(format!(
+            "filter '{}': branch_chains are not supported on {protocol} filters; they apply to HTTP filters only",
+            filter.name()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Utility Functions
+// -----------------------------------------------------------------------------
+
 /// Enforce local route constraints, including empty branch declarations.
 #[cfg(feature = "local-http")]
 fn validate_local_http_build(pipeline: &FilterPipeline, declares_branches: bool) -> Result<(), FilterError> {
@@ -511,34 +547,6 @@ fn enable_upstream_binding(filters: &mut [PipelineFilter], catalog: &Arc<Cluster
             enable_upstream_binding(&mut branch.filters, catalog);
         }
     }
-}
-
-// -----------------------------------------------------------------------------
-// Utility Functions
-// -----------------------------------------------------------------------------
-
-/// Reject request conditions, response conditions or branch chains on a TCP
-/// filter: only HTTP filters evaluate them, so a TCP filter would run
-/// unconditionally and never branch.
-pub(super) fn reject_tcp_unsupported_fields(filter: &AnyFilter, entry: &FilterEntry) -> Result<(), FilterError> {
-    if !matches!(filter, AnyFilter::Tcp(_)) {
-        return Ok(());
-    }
-    if !entry.conditions.is_empty() || !entry.response_conditions.is_empty() {
-        return Err(format!(
-            "filter '{}': conditions are not supported on TCP filters; they apply to HTTP filters only",
-            filter.name()
-        )
-        .into());
-    }
-    if entry.branch_chains.is_some() {
-        return Err(format!(
-            "filter '{}': branch_chains are not supported on TCP filters; they apply to HTTP filters only",
-            filter.name()
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Build the metadata-only cluster catalog for a binding-enabled pipeline from
@@ -566,6 +574,8 @@ fn extract_compression_config(
     filters.iter().find_map(|pf| match &pf.filter {
         AnyFilter::Http(f) => f.compression_config().cloned(),
         AnyFilter::Tcp(_) => None,
+        #[cfg(feature = "udp-proxy")]
+        AnyFilter::Udp(_) => None,
     })
 }
 
@@ -575,6 +585,8 @@ fn filters_may_select_streaming_subrequest_response(filters: &[PipelineFilter]) 
         let selects_streaming = match &pf.filter {
             AnyFilter::Http(filter) => filter.may_select_streaming_subrequest_response(),
             AnyFilter::Tcp(_) => false,
+            #[cfg(feature = "udp-proxy")]
+            AnyFilter::Udp(_) => false,
         };
         selects_streaming
             || pf

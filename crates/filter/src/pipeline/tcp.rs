@@ -63,9 +63,8 @@ impl FilterPipeline {
         #[cfg(feature = "bandwidth")] mut state: Option<&mut crate::TcpConnectState>,
     ) -> Result<FilterAction, FilterError> {
         for pf in &self.filters {
-            let tcp_filter = match &pf.filter {
-                AnyFilter::Tcp(f) => f.as_ref(),
-                AnyFilter::Http(_) => continue,
+            let AnyFilter::Tcp(tcp_filter) = &pf.filter else {
+                continue;
             };
             let _activity = crate::metrics::FilterActivity::new(tcp_filter.name());
             trace!(filter = tcp_filter.name(), "on_connect");
@@ -104,9 +103,8 @@ impl FilterPipeline {
     pub async fn execute_tcp_disconnect(&self, ctx: &mut TcpFilterContext<'_>) -> Result<(), FilterError> {
         let mut first_err: Option<FilterError> = None;
         for pf in self.filters.iter().rev() {
-            let tcp_filter = match &pf.filter {
-                AnyFilter::Tcp(f) => f.as_ref(),
-                AnyFilter::Http(_) => continue,
+            let AnyFilter::Tcp(tcp_filter) = &pf.filter else {
+                continue;
             };
             let _activity = crate::metrics::FilterActivity::new(tcp_filter.name());
             trace!(filter = tcp_filter.name(), "on_disconnect");

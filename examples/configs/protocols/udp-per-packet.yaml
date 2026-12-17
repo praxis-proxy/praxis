@@ -1,0 +1,30 @@
+# UDP packet load balancing
+#
+# Distribute datagrams from a telemetry sender across two collectors.
+#
+# Usage:
+#   cargo run -p praxis-proxy --features udp-proxy -- -c examples/configs/protocols/udp-per-packet.yaml
+
+listeners:
+  - name: relay
+    address: "127.0.0.1:1053"
+    protocol: udp
+    cluster: pool
+    udp:
+      routing_mode: per_packet
+    filter_chains: [udp_pool]
+
+clusters:
+  - name: pool
+    endpoints: ["127.0.0.1:11053", "127.0.0.1:12053"]
+
+filter_chains:
+  - name: udp_pool
+    filters:
+      - filter: udp_load_balancer
+        clusters: [{name: pool}]
+      - filter: udp_access_log
+
+insecure_options:
+  allow_private_upstreams: true
+  allow_private_endpoints: true

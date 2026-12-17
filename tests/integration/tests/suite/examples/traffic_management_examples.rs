@@ -256,6 +256,11 @@ fn bound_upstream_condition_example_gates_on_bound_cluster() {
     );
     assert_eq!(parse_status(&matched), 200, "bound route should proxy successfully");
     assert_eq!(
+        parse_header(&matched, "X-Bound-Pool"),
+        None,
+        "the generic pool filter must skip this request"
+    );
+    assert_eq!(
         praxis_test_utils::parse_body(&matched),
         "openai",
         "the bound route should reach the openai backend"
@@ -271,6 +276,11 @@ fn bound_upstream_condition_example_gates_on_bound_cluster() {
         "GET /anything HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(parse_status(&unmatched), 200, "generic route should proxy successfully");
+    assert_eq!(
+        parse_header(&unmatched, "X-Bound-Pool").as_deref(),
+        Some("generic"),
+        "cluster-only matching works without application tags"
+    );
     assert_eq!(
         praxis_test_utils::parse_body(&unmatched),
         "generic",

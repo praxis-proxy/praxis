@@ -62,13 +62,18 @@ pub(super) fn skip_bom(input: &[u8]) -> usize {
 }
 
 /// Advance past JSON insignificant whitespace (space, tab, LF, CR).
-pub(super) fn skip_ws(input: &[u8], i: &mut usize) {
-    while let Some(&b) = input.get(*i) {
-        if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-            break;
-        }
-        *i += 1;
+pub(super) fn skip_ws(input: &[u8], pos: &mut usize) {
+    if let Some(remaining) = input.get(*pos..) {
+        *pos = input.len().saturating_sub(trim_ws(remaining).len());
     }
+}
+
+/// Strip only the four whitespace bytes permitted between JSON tokens.
+fn trim_ws(mut input: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t' | b'\n' | b'\r', rest @ ..] = input {
+        input = rest;
+    }
+    input
 }
 
 /// Next byte at `i`, or invalid JSON if past the end.
@@ -90,130 +95,111 @@ pub(super) fn expect_byte(input: &[u8], i: &mut usize, expected: u8) -> Result<(
 // String skip / parse
 // -----------------------------------------------------------------------------
 
-/// Skip a JSON string; returns whether escape sequences were present.
-///
-/// Rejects raw control characters (< 0x20) and invalid escape sequences
-/// per RFC 8259 §7.
-pub(super) fn skip_string_with_meta(input: &[u8], i: &mut usize) -> Result<bool, JsonError> {
-    expect_byte(input, i, b'"')?;
-    let mut escaped = false;
+/// Skip a quoted key and report whether the caller needs to unescape it.
+pub(super) fn skip_string_with_meta(input: &[u8], pos: &mut usize) -> Result<bool, JsonError> {
+    expect_byte(input, pos, b'"')?;
+    let content = input.get(*pos..).ok_or(JsonError::InvalidJson)?;
+    let delimiter = string_delimiter(content).ok_or(JsonError::InvalidJson)?;
+    let rest = after_delimiter(delimiter).ok_or(JsonError::InvalidJson)?;
+    *pos = input.len().saturating_sub(rest.len());
+    Ok(delimiter.first() == Some(&b'\\'))
+}
+
+/// Return the suffix starting at the next quote, backslash or control byte.
+fn string_delimiter(content: &[u8]) -> Option<&[u8]> {
+    content.get(find_json_string_delim(content)?..)
+}
+
+/// Consume the string from its first delimiter, validating each escape.
+/// A control byte, invalid escape or missing closing quote fails the scan.
+#[inline]
+fn after_delimiter(mut delimiter: &[u8]) -> Option<&[u8]> {
     loop {
-        let tail = input.get(*i..).ok_or(JsonError::InvalidJson)?;
-        let Some(rel_off) = find_json_string_delim(tail) else {
-            return Err(JsonError::InvalidJson);
-        };
-        *i += rel_off;
-        let bb = *input.get(*i).ok_or(JsonError::InvalidJson)?;
-        if bb == b'"' {
-            *i += 1;
-            return Ok(escaped);
-        }
-        if bb < 0x20 {
-            return Err(JsonError::InvalidJson);
-        }
-        // bb must be b'\\' at this point.
-        escaped = true;
-        *i += 1;
-        skip_escape_sequence(input, i)?;
-    }
-}
-
-/// Validate and skip one escape sequence after the leading backslash.
-///
-/// RFC 8259 §7 allows: `"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`, and
-/// `uXXXX` (four hex digits). Anything else is invalid.
-fn skip_escape_sequence(input: &[u8], i: &mut usize) -> Result<(), JsonError> {
-    let esc = next_byte(input, *i)?;
-    *i += 1;
-    match esc {
-        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Ok(()),
-        b'u' => {
-            for _ in 0..4 {
-                let hh = next_byte(input, *i)?;
-                if !hh.is_ascii_hexdigit() {
-                    return Err(JsonError::InvalidJson);
+        let content = match delimiter {
+            [b'"', rest @ ..] => return Some(rest),
+            [b'\\', b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't', rest @ ..] => rest,
+            [b'\\', b'u', digits @ ..] => {
+                let (hex, rest) = digits.split_at_checked(4)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
                 }
-                *i += 1;
-            }
-            Ok(())
-        },
-        _ => Err(JsonError::InvalidJson),
+                rest
+            },
+            _ => return None,
+        };
+        delimiter = string_delimiter(content)?;
     }
 }
 
-/// Skip a JSON string, including escapes.
-pub(super) fn skip_string(input: &[u8], i: &mut usize) -> Result<(), JsonError> {
-    skip_string_with_meta(input, i).map(|_| ())
+/// Return the suffix after a string whose opening quote was already consumed.
+fn after_string(content: &[u8]) -> Option<&[u8]> {
+    after_delimiter(string_delimiter(content)?)
 }
 
 // -----------------------------------------------------------------------------
 // Value skip
 // -----------------------------------------------------------------------------
 
-/// Skip one JSON value without copying it.
-///
-/// Recursive tokenizer walk; faster than flat scanning on large unchanged spans
-/// (e.g. multi-megabyte `messages` arrays in chat completion bodies).
-pub(super) fn skip_value(input: &[u8], i: &mut usize, depth: u32) -> Result<(), JsonError> {
-    skip_ws(input, i);
-    match next_byte(input, *i)? {
-        b'{' => skip_object(input, i, depth),
-        b'[' => skip_array(input, i, depth),
-        b'"' => skip_string(input, i),
-        b't' => skip_literal(input, i, b"true"),
-        b'f' => skip_literal(input, i, b"false"),
-        b'n' => skip_literal(input, i, b"null"),
-        b'-' | b'0'..=b'9' => skip_number(input, i),
-        _ => Err(JsonError::InvalidJson),
+/// Validate an untouched or removed value without decoding its contents.
+/// Carry the unconsumed slice through the subtree and update the rewriter's
+/// absolute byte offset once, leaving trailing whitespace for the caller.
+pub(super) fn skip_value(input: &[u8], pos: &mut usize, depth: u32) -> Result<(), JsonError> {
+    let remaining = input.get(*pos..).ok_or(JsonError::InvalidJson)?;
+    let rest = after_value(trim_ws(remaining), depth)?;
+    *pos = input.len().saturating_sub(rest.len());
+    Ok(())
+}
+
+/// Consume one value starting at its first non-whitespace byte.
+#[inline(always)]
+fn after_value(input: &[u8], depth: u32) -> Result<&[u8], JsonError> {
+    match input {
+        [b'{', rest @ ..] => return after_object(rest, depth),
+        [b'[', rest @ ..] => return after_array(rest, depth),
+        [b'"', rest @ ..] => after_string(rest),
+        [b't', b'r', b'u', b'e', rest @ ..]
+        | [b'f', b'a', b'l', b's', b'e', rest @ ..]
+        | [b'n', b'u', b'l', b'l', rest @ ..] => Some(rest),
+        [b'-' | b'0'..=b'9', ..] => after_number(input),
+        _ => None,
+    }
+    .ok_or(JsonError::InvalidJson)
+}
+
+/// Consume an object after its opening brace. Only the first key is optional.
+fn after_object(input: &[u8], depth: u32) -> Result<&[u8], JsonError> {
+    let depth = bump_depth(depth)?;
+    let mut members = trim_ws(input);
+    if let [b'}', rest @ ..] = members {
+        return Ok(rest);
+    }
+    loop {
+        let key = members.strip_prefix(b"\"").ok_or(JsonError::InvalidJson)?;
+        let colon = trim_ws(after_string(key).ok_or(JsonError::InvalidJson)?);
+        let value = colon.strip_prefix(b":").ok_or(JsonError::InvalidJson)?;
+        let rest = after_value(trim_ws(value), depth)?;
+        members = match trim_ws(rest) {
+            [b'}', rest @ ..] => return Ok(rest),
+            [b',', rest @ ..] => trim_ws(rest),
+            _ => return Err(JsonError::InvalidJson),
+        };
     }
 }
 
-/// Skip an object `{...}` including nested values.
-fn skip_object(input: &[u8], i: &mut usize, depth: u32) -> Result<(), JsonError> {
+/// Consume an array after its opening bracket. A comma always requires a value.
+fn after_array(input: &[u8], depth: u32) -> Result<&[u8], JsonError> {
     let depth = bump_depth(depth)?;
-    expect_byte(input, i, b'{')?;
-    let mut seen_member = false;
-    loop {
-        skip_ws(input, i);
-        if next_byte(input, *i)? == b'}' {
-            *i += 1;
-            return Ok(());
-        }
-        if seen_member {
-            expect_byte(input, i, b',')?;
-            skip_ws(input, i);
-            if next_byte(input, *i)? == b'}' {
-                return Err(JsonError::InvalidJson);
-            }
-        }
-        skip_string(input, i)?;
-        skip_ws(input, i);
-        expect_byte(input, i, b':')?;
-        skip_value(input, i, depth)?;
-        seen_member = true;
+    let mut elements = trim_ws(input);
+    if let [b']', rest @ ..] = elements {
+        return Ok(rest);
     }
-}
-
-/// Skip an array `[...]` including nested values.
-fn skip_array(input: &[u8], i: &mut usize, depth: u32) -> Result<(), JsonError> {
-    let depth = bump_depth(depth)?;
-    expect_byte(input, i, b'[')?;
-    let mut seen_elem = false;
     loop {
-        skip_ws(input, i);
-        if next_byte(input, *i)? == b']' {
-            *i += 1;
-            return Ok(());
-        }
-        if seen_elem {
-            expect_byte(input, i, b',')?;
-            skip_ws(input, i);
-            if next_byte(input, *i)? == b']' {
-                return Err(JsonError::InvalidJson);
-            }
-        }
-        skip_value(input, i, depth)?;
-        seen_elem = true;
+        let rest = after_value(elements, depth)?;
+        elements = match trim_ws(rest) {
+            [b']', rest @ ..] => return Ok(rest),
+            [b',', rest @ ..] => trim_ws(rest),
+            _ => return Err(JsonError::InvalidJson),
+        };
     }
 }
 
@@ -226,65 +212,36 @@ pub(super) fn bump_depth(depth: u32) -> Result<u32, JsonError> {
     Ok(next)
 }
 
-/// Skip a JSON literal (`true`, `false`, or `null`).
-pub(super) fn skip_literal(input: &[u8], i: &mut usize, lit: &[u8]) -> Result<(), JsonError> {
-    let slice = input.get(*i..).ok_or(JsonError::InvalidJson)?;
-    let prefix = slice.get(..lit.len()).ok_or(JsonError::InvalidJson)?;
-    if prefix != lit {
-        return Err(JsonError::InvalidJson);
+/// Consume one or more digits, as required after a decimal point or exponent.
+fn after_digits(input: &[u8]) -> Option<&[u8]> {
+    let [b'0'..=b'9', rest @ ..] = input else {
+        return None;
+    };
+    let mut digits = rest;
+    while let [b'0'..=b'9', rest @ ..] = digits {
+        digits = rest;
     }
-    *i += lit.len();
-    Ok(())
+    Some(digits)
 }
 
-/// Advance past consecutive ASCII digits.
-fn skip_digits(input: &[u8], i: &mut usize) {
-    while input.get(*i).copied().is_some_and(|b| b.is_ascii_digit()) {
-        *i += 1;
+/// Consume a number without parsing its magnitude or normalizing its spelling.
+#[inline]
+fn after_number(input: &[u8]) -> Option<&[u8]> {
+    let integer = input.strip_prefix(b"-").unwrap_or(input);
+    let mut rest = match integer {
+        [b'0', rest @ ..] => rest,
+        _ => after_digits(integer)?,
+    };
+    if let [b'.', fraction @ ..] = rest {
+        rest = after_digits(fraction)?;
     }
-}
-
-/// Skip a JSON number (integer, fraction, exponent).
-pub(super) fn skip_number(input: &[u8], i: &mut usize) -> Result<(), JsonError> {
-    let start = *i;
-    if next_byte(input, *i)? == b'-' {
-        *i += 1;
+    if let [b'e' | b'E', exponent @ ..] = rest {
+        rest = after_digits(match exponent {
+            [b'+' | b'-', digits @ ..] => digits,
+            _ => exponent,
+        })?;
     }
-    let first = next_byte(input, *i)?;
-    if first == b'0' {
-        *i += 1;
-    } else if first.is_ascii_digit() {
-        skip_digits(input, i);
-    } else {
-        return Err(JsonError::InvalidJson);
-    }
-    skip_number_frac_exp(input, i)?;
-    if *i == start {
-        return Err(JsonError::InvalidJson);
-    }
-    Ok(())
-}
-
-/// Skip optional fraction and exponent after the integer part of a number.
-fn skip_number_frac_exp(input: &[u8], i: &mut usize) -> Result<(), JsonError> {
-    if input.get(*i).copied() == Some(b'.') {
-        *i += 1;
-        if !input.get(*i).copied().is_some_and(|b| b.is_ascii_digit()) {
-            return Err(JsonError::InvalidJson);
-        }
-        skip_digits(input, i);
-    }
-    if matches!(input.get(*i).copied(), Some(b'e' | b'E')) {
-        *i += 1;
-        if matches!(input.get(*i).copied(), Some(b'+' | b'-')) {
-            *i += 1;
-        }
-        if !input.get(*i).copied().is_some_and(|b| b.is_ascii_digit()) {
-            return Err(JsonError::InvalidJson);
-        }
-        skip_digits(input, i);
-    }
-    Ok(())
+    Some(rest)
 }
 
 // -----------------------------------------------------------------------------

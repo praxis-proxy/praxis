@@ -19,6 +19,8 @@ extend-ignore-re = [
     '\.contains\("fitlers"\)',
     # The documentation issue template shows an example spelling correction.
     '"recieve" → "receive"',
+    # Reviewer's name in MAINTAINERS.md.
+    '\bNoy Itzikowitz\b',
     # Compound words where "mis" is a prefix.
     'mis-(gate|detected|indented)\b',
     # Encoded café examples, including their Unicode, URL and byte escapes.

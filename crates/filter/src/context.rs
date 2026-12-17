@@ -875,15 +875,15 @@ impl HttpFilterContext<'_> {
     /// Borrow the bound upstream's application metadata as a condition view.
     ///
     /// Feeds request-phase condition evaluation so a `bound_upstream` predicate
-    /// can match on the router-published `application_protocol` /
-    /// `application_provider`. Returns an empty view (matching nothing) when no
-    /// upstream has been bound.
+    /// can match on the router-published cluster and its application tags. Returns an empty view (matching nothing)
+    /// when no upstream has been bound.
     #[cfg(feature = "upstream-binding")]
     pub(crate) fn bound_upstream_view(&self) -> crate::condition::BoundUpstreamView<'_> {
         self.extensions
             .get::<BoundUpstream>()
             .map_or_else(crate::condition::BoundUpstreamView::default, |bound| {
                 crate::condition::BoundUpstreamView {
+                    cluster: Some(bound.cluster()),
                     protocol: bound.application_protocol(),
                     provider: bound.application_provider(),
                 }
@@ -939,10 +939,16 @@ impl HttpFilterContext<'_> {
         Ok(())
     }
 
+    /// The decision this pipeline run's router published, if it has run.
+    #[must_use]
+    pub fn route_decision(&self) -> Option<&crate::RouteDecision> {
+        crate::route_decision::published(&self.extensions)
+    }
+
     /// Resolve `cluster` through the pipeline `catalog` and publish the binding.
     ///
-    /// The trusted built-in router calls this before it commits its
-    /// exchange-local route fields. A cluster absent from the catalog, or one
+    /// The built-in router and `RouteDecisionPublisher` call this before they
+    /// commit their exchange-local route fields. A cluster absent from the catalog, or one
     /// declared without tags, binds with no metadata rather than failing.
     ///
     /// # Errors

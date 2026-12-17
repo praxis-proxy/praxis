@@ -252,6 +252,14 @@ pub(crate) fn resolve_pipelines_with_composition(
     let chains = expanded_chains.as_slices();
     let mut pipelines = HashMap::with_capacity(config.listeners.len());
     for listener in &config.listeners {
+        #[cfg(not(feature = "udp-proxy"))]
+        if listener.protocol.is_udp() {
+            return Err(format!(
+                "UDP listener '{}' requires the 'udp-proxy' server feature",
+                listener.name
+            )
+            .into());
+        }
         #[cfg(feature = "hyper")]
         if listener
             .upgrade_policy
@@ -323,6 +331,11 @@ pub(crate) fn resolve_pipelines_with_composition(
                 unsupported.join(", ")
             )
             .into());
+        }
+
+        #[cfg(feature = "udp-proxy")]
+        if listener.protocol.is_udp() {
+            pipeline.validate_udp_target(listener)?;
         }
 
         validate_pipeline(&pipeline, &entries, &listener.name, &config.insecure_options)?;
@@ -566,6 +579,74 @@ mod tests {
             pipelines.get("web").is_some(),
             "pipeline should exist for 'web' listener"
         );
+    }
+
+    #[cfg(not(feature = "udp-proxy"))]
+    #[test]
+    fn udp_listener_requires_the_server_feature() -> Result<(), &'static str> {
+        let config = Config::from_yaml(
+            "listeners: [{name: dns, protocol: udp, address: '127.0.0.1:1053', upstream: '8.8.8.8:53'}]",
+        );
+        match config {
+            Ok(mut config) => {
+                let Err(error) = crate::validate_config(&mut config) else {
+                    return Err("server accepted a UDP listener without udp-proxy");
+                };
+
+                assert!(
+                    error
+                        .to_string()
+                        .contains("UDP listener 'dns' requires the 'udp-proxy' server feature"),
+                    "{error}"
+                );
+            },
+            Err(error) => assert!(error.to_string().contains("unknown variant `udp`"), "{error}"),
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn reload_candidate_rejects_a_second_udp_selector_from_the_embedding_registry() -> Result<(), crate::StartupError> {
+        let mut registry = FilterRegistry::with_builtins();
+        registry.register(
+            "embedded_selector",
+            praxis_filter::FilterFactory::Udp(Arc::new(praxis_filter::builtins::UdpLoadBalancerFilter::from_config)),
+        )?;
+        let base = "listeners:
+  - {name: dns, address: '127.0.0.1:1053', protocol: udp, cluster: pool, filter_chains: [select]}
+clusters: [{name: pool, endpoints: ['8.8.8.8:53']}]
+filter_chains:
+  - name: select
+    filters:
+      - {filter: udp_load_balancer, clusters: [{name: pool}]}";
+        let extra = "\n      - {filter: embedded_selector, clusters: [{name: pool, endpoints: ['8.8.8.8:53']}]}";
+        for suffix in ["", extra] {
+            let config = Config::from_yaml(&format!("{base}{suffix}"))?;
+            let result = resolve_pipeline_candidate(
+                &config,
+                &registry,
+                &empty_kv_stores(),
+                &empty_session_stores(),
+                &empty_slow_start_registry(),
+                &empty_subrequest_client(),
+                &PipelineComposition::default(),
+                None,
+            );
+            if suffix.is_empty() {
+                assert!(
+                    result?.pipelines.get("dns").is_some(),
+                    "the original candidate must resolve"
+                );
+            } else {
+                let error = result
+                    .err()
+                    .ok_or("a reload accepted two independent UDP pool selectors")?;
+                assert!(error.to_string().contains("requires one udp_load_balancer"), "{error}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

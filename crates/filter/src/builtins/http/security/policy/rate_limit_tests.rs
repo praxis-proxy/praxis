@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! The two rate-limit stages: where they run, how often, and what a denial
+//! The three rate-limit stages: where they run, how often, and what a denial
 //! puts on the wire.
 
 use std::{
@@ -14,11 +14,12 @@ use bytes::Bytes;
 use http::{HeaderValue, Method};
 use ppe::{
     praxis_policy_core::{
+        cmf::{CmfHook, MessagePayload},
         error::PluginViolation,
         extensions::SubjectExtension,
         http_hook::{HttpHook, HttpPayload},
         identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload},
-        ratelimit_hook::{HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
+        ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
     },
     prelude::{
         AnyHookHandler, Extensions, HookHandler, Plugin, PluginConfig, PluginContext, PluginError, PluginFactory,
@@ -99,6 +100,75 @@ routes:
         - \"require(authenticated)\"
 ";
 
+/// An inference route with an llm-input host limiter; `{deny}` is the limiter's extra config.
+const LLM_INPUT_LIMITER: &str = "plugins:
+  - name: who
+    kind: {kind}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+  - name: llm-limit
+    kind: {kind}
+    hooks: [ratelimit.llm_input]
+    capabilities: [read_subject]
+    config: {deny}
+global:
+  authentication: [who]
+routes:
+  - llm: \"*\"
+    rate_limits: [llm-limit]
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+
+/// The policy-engine guide's minimal `ratelimit.llm_input` policy: a model
+/// limiter on an LLM route, with no CMF hooks and no authorization rule.
+const LLM_INPUT_ONLY: &str = "plugins:
+  - name: model-limit
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    config:
+      namespace: llm-input-only
+      bindings:
+        model: llm.model.id
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [model]
+routes:
+  - llm: \"*\"
+    rate_limits: [model-limit]
+";
+
+/// Identity plus an llm-input limiter keyed on subject and model. Identity
+/// resolves before the hook, so the extensions the limiter sees carry
+/// `subject.id`; a missing subject denies with 401 `ratelimit.no_identity`
+/// instead of spending a counter.
+const SUBJECT_MODEL_LIMIT: &str = "plugins:
+  - name: who
+    kind: {kind}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+  - name: per-subject-model
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    capabilities: [read_subject]
+    config:
+      namespace: subject-model
+      bindings:
+        subject_id: subject.id
+        model: llm.model.id
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [subject_id, model]
+global:
+  authentication: [who]
+routes:
+  - llm: \"*\"
+    rate_limits: [per-subject-model]
+";
+
 /// Pre- and post-identity host limiters around a host resolver; `{deny}` is
 /// the pre limiter's extra config.
 pub(super) const HOST_LIMITERS: &str = "plugins:
@@ -125,10 +195,11 @@ global:
 // -----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one request sequence")]
 async fn over_the_address_limit_is_429_with_retry_after_and_allowlisted_fields() {
     let (_dir, path, _calls) = l7_address_limit("test/rl-l7", 2);
     let filter = filter(path);
-    assert_eq!(filter.limit_stages(), (true, false));
+    assert_eq!(filter.limit_stages(), (true, false, false));
     for _ in 0..2 {
         assert!(matches!(
             header_phase(&filter, Some("alice"), 1).await,
@@ -144,9 +215,16 @@ async fn over_the_address_limit_is_429_with_retry_after_and_allowlisted_fields()
     keys.sort();
     assert_eq!(
         keys,
-        ["code", "message", "retry_after_seconds"],
-        "the counter's limit, remaining and window stay out of the body"
+        [
+            "code",
+            "limit",
+            "message",
+            "remaining",
+            "retry_after_seconds",
+            "window_seconds"
+        ]
     );
+    assert_eq!(json["limit"], 2);
     assert!(
         matches!(header_phase(&filter, Some("alice"), 2).await, FilterAction::Continue),
         "another address has its own counter"
@@ -210,8 +288,8 @@ async fn a_tool_route_counts_each_subject_separately_and_keeps_the_json_rpc_id()
     let json = body(&denied);
     assert_eq!(json["id"], "call-7");
     assert_eq!(json["error"]["data"]["violation"], "ratelimit.exceeded");
-    for key in ["limit", "remaining", "window_seconds"] {
-        assert!(json["error"]["data"].get(key).is_none(), "{key} leaked: {json}");
+    for key in ["limit", "remaining", "retry_after_seconds", "window_seconds"] {
+        assert!(json["error"]["data"][key].is_u64(), "{key} missing: {json}");
     }
     assert!(matches!(tool_call(&filter, "bob").await, FilterAction::BodyDone));
 }
@@ -303,7 +381,7 @@ global:
 ",
     );
     let filter = filter(path);
-    assert_eq!(filter.limit_stages(), (false, false));
+    assert_eq!(filter.limit_stages(), (false, false, false));
     let _admitted = header_phase(&filter, Some("alice"), 1).await;
     assert_eq!(plugins(&calls), ["who"]);
 }
@@ -365,6 +443,112 @@ async fn threading_the_table_raises_no_skipped_stage_alarm() {
         skipped.contains("rate_limit_stage_skipped"),
         "the capture sees the alarm: {skipped}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limit_stages_includes_llm_input() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-stages", &LLM_INPUT_LIMITER.replace("{deny}", "{}"));
+    let filter = filter(path);
+    assert_eq!(filter.limit_stages(), (false, false, true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limiter_only_policy_takes_the_inference_path_and_counts_by_model() {
+    let (_dir, path) = write_policy(LLM_INPUT_ONLY);
+    let filter = filter(path);
+    assert_eq!(
+        filter.limit_stages(),
+        (false, false, true),
+        "a policy with no cmf hooks and no authorization still runs the llm_input stage"
+    );
+    assert_eq!(
+        filter.derived_llm_shape(),
+        (true, false),
+        "llm_routes is true without cmf hooks, so the body is buffered to read the model"
+    );
+
+    assert!(
+        matches!(inference_call(&filter, "m1").await, FilterAction::BodyDone),
+        "first request under the limit passes"
+    );
+    let denied = rejection(inference_call(&filter, "m1").await);
+    assert_eq!(denied.status, 429);
+    let retry: u64 = header(&denied, "Retry-After").unwrap().parse().unwrap();
+    assert!(retry >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_llm_input_limit_keyed_on_subject_and_model_counts_each_pair() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-subject", SUBJECT_MODEL_LIMIT);
+    let filter = filter(path);
+
+    assert!(matches!(
+        inference_call_as(&filter, "alice", "m1").await,
+        FilterAction::BodyDone
+    ));
+    let denied = rejection(inference_call_as(&filter, "alice", "m1").await);
+    assert_eq!(denied.status, 429, "the second alice/m1 request is over the limit");
+
+    assert!(
+        matches!(inference_call_as(&filter, "bob", "m1").await, FilterAction::BodyDone),
+        "another subject has its own counter"
+    );
+    assert!(
+        matches!(inference_call_as(&filter, "alice", "m2").await, FilterAction::BodyDone),
+        "another model has its own counter"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_the_llm_input_limit_is_429_with_retry_after() {
+    let deny = "{deny: ratelimit.exceeded}";
+    let (_dir, path, _calls) = recorded_policy("test/rl-llm-deny", &LLM_INPUT_LIMITER.replace("{deny}", deny));
+    let filter = filter(path);
+    let denied = rejection(inference_call(&filter, "m1").await);
+    assert_eq!(
+        denied.status, 429,
+        "429 proves the hook ran as a CmfHook; an HttpHook registration would surface a payload-type mismatch (503)"
+    );
+    let retry: u64 = header(&denied, "Retry-After").unwrap().parse().unwrap();
+    assert!(retry >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ratelimit_llm_input_not_invoked_when_cmf_denies() {
+    let (_dir, path, calls) = recorded_policy("test/rl-llm-cmf-deny", &LLM_INPUT_LIMITER.replace("{deny}", "{}"));
+    let filter = filter(path);
+    let mut req = request(None);
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    let _action = filter.on_request(&mut ctx).await.unwrap();
+    let mut body = Some(Bytes::from(r#"{"model":"m1","messages":[]}"#));
+    let denied = rejection(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
+    assert_eq!(
+        denied.status, 403,
+        "cmf.llm_input denied before the limiter ran: no x-user header resolves no subject, so \
+         require(authenticated) fails while the limiter allows; a rate-limit denial would be 429"
+    );
+    let calls = plugins(&calls);
+    assert!(
+        calls.iter().any(|name| name == "who"),
+        "identity ran before the deny; saw: {calls:?}",
+    );
+    assert!(
+        !calls.iter().any(|name| name == "llm-limit"),
+        "ratelimit.llm_input must not run when cmf.llm_input denies; saw: {calls:?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_llm_input_limiter_runs_inference_without_error() {
+    let (_dir, path, _calls) = recorded_policy("test/rl-no-llm-input", MODEL_LIMIT);
+    let filter = filter(path);
+    assert_eq!(
+        filter.limit_stages(),
+        (false, true, false),
+        "MODEL_LIMIT declares only post_identity, so llm_input_limit is never called"
+    );
+    assert!(matches!(inference_call(&filter, "m1").await, FilterAction::BodyDone));
 }
 
 // -----------------------------------------------------------------------------
@@ -454,6 +638,37 @@ impl HookHandler<HttpHook> for Recorder {
     }
 }
 
+impl HookHandler<CmfHook> for Recorder {
+    async fn handle(
+        &self,
+        _payload: &MessagePayload,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let subject = extensions
+            .security
+            .as_ref()
+            .and_then(|security| security.subject.as_ref())
+            .and_then(|subject| subject.id.clone());
+        self.record(extensions, subject);
+        let deny = self
+            .cfg
+            .config
+            .as_ref()
+            .and_then(|config| config.get("deny"))
+            .and_then(serde_json::Value::as_str);
+        let Some(code) = deny else {
+            return PluginResult::allow();
+        };
+        let details = HashMap::from([
+            ("http.status".to_owned(), serde_json::json!(418)),
+            ("retry_after_seconds".to_owned(), serde_json::json!(5)),
+            ("operator".to_owned(), serde_json::json!("SENTINEL-DETAIL")),
+        ]);
+        PluginResult::deny(PluginViolation::new(code, "SENTINEL-REASON").with_details(details))
+    }
+}
+
 /// Builds [`Recorder`]s sharing one record.
 ///
 /// [`Recorder`]: Recorder
@@ -468,10 +683,12 @@ impl PluginFactory for RecorderFactory {
         let identity: Arc<dyn AnyHookHandler> =
             Arc::new(TypedHandlerAdapter::<IdentityHook, _>::new(Arc::clone(&plugin)));
         let http: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&plugin)));
+        let cmf: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
         let handlers = [
             (HOOK_IDENTITY_RESOLVE, identity),
             (HOOK_RATELIMIT_PRE_IDENTITY, Arc::clone(&http)),
             (HOOK_RATELIMIT_POST_IDENTITY, http),
+            (HOOK_RATELIMIT_LLM_INPUT, cmf),
         ]
         .into_iter()
         .filter(|(hook, _)| config.hooks.iter().any(|declared| declared == hook))
@@ -645,9 +862,14 @@ async fn tool_call(filter: &PolicyFilter, user: &str) -> FilterAction {
     filter.on_request_body(&mut ctx, &mut body, true).await.unwrap()
 }
 
-/// Run an inference request for `model` through both phases.
+/// Run an inference request for `model` as `alice` through both phases.
 async fn inference_call(filter: &PolicyFilter, model: &str) -> FilterAction {
-    let mut req = request(Some("alice"));
+    inference_call_as(filter, "alice", model).await
+}
+
+/// Run an inference request for `model` as `user` through both phases.
+async fn inference_call_as(filter: &PolicyFilter, user: &str, model: &str) -> FilterAction {
+    let mut req = request(Some(user));
     req.uri = "/v1/chat/completions".parse().unwrap();
     let mut ctx = context(&req, 1);
     let action = filter.on_request(&mut ctx).await.unwrap();

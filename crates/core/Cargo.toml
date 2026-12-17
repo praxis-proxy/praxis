@@ -16,6 +16,8 @@ name = "praxis_core"
 workspace = true
 
 [features]
+# Experimental unicast UDP listeners. Off by default.
+udp-proxy = []
 # TLS and HTTPS active probes. Off by default.
 tls-health-check = []
 # The Pingora network backend: `backend::Runtime` and `backend::Connector`

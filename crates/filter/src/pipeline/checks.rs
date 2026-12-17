@@ -11,12 +11,13 @@
 //! cluster name mismatches, invalid condition header names, body filters in
 //! branches, and selected-upstream conditions evaluated before a cluster is
 //! chosen. A few advisory checks only warn. Logical-binding checks live in the
-//! [`binding`] submodule.
+//! [`binding`] submodule, and credential-binder checks in [`route_decision`].
 //!
 //! Listener pipelines and outbound chains skip each check whose
 //! [`SkipPipelineChecks`] flag is set, and `allow_open_security_filters` turns
 //! the fail-open security error into a warning. IRR steps always run every
-//! check. Checks without a flag, including all binding checks, always run.
+//! check. Checks without a flag, including all binding and credential-binder
+//! checks, always run.
 //!
 //! Called by [`FilterPipeline::ordering_errors`] at startup and on
 //! dynamic config reload.
@@ -26,6 +27,9 @@
 
 #[cfg(feature = "upstream-binding")]
 mod binding;
+
+mod control_flow;
+mod route_decision;
 
 /// Without the `upstream-binding` feature no filter publishes or reads a
 /// binding, so the shared checks see a pipeline that never binds.
@@ -56,6 +60,7 @@ pub(super) use binding::{
     check_untagged_bound_cluster_fields, uses_bound_upstream,
 };
 use praxis_core::config::{Condition, FailureMode, FilterEntry};
+pub(super) use route_decision::check_credential_binding;
 use tracing::warn;
 
 use super::{
@@ -3493,7 +3498,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: protocol.map(str::to_owned),
                 application_provider: provider.map(str::to_owned),
             }),

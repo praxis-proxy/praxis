@@ -192,6 +192,7 @@ fn filter_policy_block(
     };
     mapping.remove("result");
     mapping.remove("authentication");
+    mapping.remove("credential_bind");
     let Some(authorization) = mapping.get_mut("authorization").and_then(Value::as_mapping_mut) else {
         return Ok(0);
     };
