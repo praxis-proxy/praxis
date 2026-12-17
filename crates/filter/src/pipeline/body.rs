@@ -1583,7 +1583,7 @@ mod tests {
     /// A request condition gating on `bound_upstream`, for phase-inference tests.
     #[cfg(feature = "bound-upstream-request-body")]
     fn bound_upstream_condition() -> praxis_core::config::Condition {
-        use praxis_core::config::{ApplicationMatch, Condition, ConditionMatch};
+        use praxis_core::config::{Condition, ConditionMatch};
 
         Condition::When(ConditionMatch {
             grpc: None,
@@ -1592,7 +1592,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: None,
                 application_provider: Some("openai".to_owned()),
             }),

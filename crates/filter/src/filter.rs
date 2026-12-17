@@ -454,7 +454,7 @@ pub trait HttpFilter: Send + Sync {
     /// clusters the parent's router can bind, exactly as it judges the parent's
     /// own conditions.
     #[cfg(feature = "iterative-request-router")]
-    fn nested_bound_upstream_matchers(&self) -> Vec<(String, praxis_core::config::ApplicationMatch)> {
+    fn nested_bound_upstream_matchers(&self) -> Vec<(String, praxis_core::config::BoundUpstreamMatch)> {
         Vec::new()
     }
 

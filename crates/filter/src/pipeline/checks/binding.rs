@@ -31,6 +31,7 @@ use crate::body::BodyAccess;
 use crate::{
     any_filter::AnyFilter,
     body::BodyMode,
+    condition::BoundUpstreamView,
     pipeline::{
         body::{RequestBodyPhase, effective_request_body_phase},
         branch::{RejoinTarget, ResolvedBranch},
@@ -442,7 +443,7 @@ impl<'a> ClusterScan<'a> {
         let mut endings = Endings::default();
         let mut fell_through = true;
         for pf in filters.iter().skip(start) {
-            let always = match binding_condition_state(&pf.conditions, self.metadata) {
+            let always = match binding_condition_state(&pf.conditions, catalog_view(self.cluster, self.metadata)) {
                 BindingConditionState::Never => continue,
                 BindingConditionState::Maybe => false,
                 BindingConditionState::Always => true,
@@ -589,13 +590,10 @@ impl<'a> ClusterScan<'a> {
 
 /// Whether request conditions always, never, or only sometimes match for the
 /// bound cluster's application metadata.
-fn binding_condition_state(
-    conditions: &[Condition],
-    metadata: Option<&crate::pipeline::catalog::ClusterApplicationMetadata>,
-) -> BindingConditionState {
+fn binding_condition_state(conditions: &[Condition], view: BoundUpstreamView<'_>) -> BindingConditionState {
     let mut state = BindingConditionState::Always;
     for condition in conditions {
-        match single_binding_condition_state(condition, metadata) {
+        match single_binding_condition_state(condition, view) {
             BindingConditionState::Never => return BindingConditionState::Never,
             BindingConditionState::Maybe => state = BindingConditionState::Maybe,
             BindingConditionState::Always => {},
@@ -605,10 +603,7 @@ fn binding_condition_state(
 }
 
 /// Classify one `when` or `unless` condition for a known bound cluster.
-fn single_binding_condition_state(
-    condition: &Condition,
-    metadata: Option<&crate::pipeline::catalog::ClusterApplicationMetadata>,
-) -> BindingConditionState {
+fn single_binding_condition_state(condition: &Condition, view: BoundUpstreamView<'_>) -> BindingConditionState {
     let (kind_when, matcher) = match condition {
         Condition::When(matcher) => (true, matcher),
         Condition::Unless(matcher) => (false, matcher),
@@ -623,11 +618,7 @@ fn single_binding_condition_state(
     let Some(bound) = &matcher.bound_upstream else {
         return BindingConditionState::Maybe;
     };
-    let matches = bound.application_protocol.as_deref().is_none_or(|expected| {
-        metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::protocol) == Some(expected)
-    }) && bound.application_provider.as_deref().is_none_or(|expected| {
-        metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::provider) == Some(expected)
-    });
+    let matches = view.matches(bound);
     match (kind_when, matches, has_unknown) {
         (true, false, _) | (false, true, false) => BindingConditionState::Never,
         (_, true, true) => BindingConditionState::Maybe,
@@ -931,7 +922,7 @@ fn check_bound_matchers(
         for bound in when_bound_matchers(&pf.conditions) {
             if !matcher_satisfiable(bound, bindable, catalog) {
                 errors.push(format!(
-                    "filter '{}' has a bound_upstream condition that matches no bindable cluster's application metadata",
+                    "filter '{}' has a bound_upstream condition that matches no bindable cluster",
                     pf.filter.name(),
                 ));
             }
@@ -941,7 +932,7 @@ fn check_bound_matchers(
                 if !matcher_satisfiable(&bound, bindable, catalog) {
                     errors.push(format!(
                         "filter '{}' step '{step}' has a bound_upstream condition that matches no bindable \
-                         cluster's application metadata",
+                         cluster",
                         pf.filter.name(),
                     ));
                 }
@@ -955,22 +946,29 @@ fn check_bound_matchers(
 
 /// Whether some bindable cluster's catalog metadata satisfies `bound`.
 fn matcher_satisfiable(
-    bound: &praxis_core::config::ApplicationMatch,
+    bound: &praxis_core::config::BoundUpstreamMatch,
     bindable: &std::collections::HashSet<String>,
     catalog: &crate::pipeline::catalog::ClusterApplicationCatalog,
 ) -> bool {
-    bindable.iter().any(|cluster| {
-        let metadata = catalog.lookup(cluster);
-        bound.application_protocol.as_deref().is_none_or(|expected| {
-            metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::protocol) == Some(expected)
-        }) && bound.application_provider.as_deref().is_none_or(|expected| {
-            metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::provider) == Some(expected)
-        })
-    })
+    bindable
+        .iter()
+        .any(|cluster| catalog_view(cluster, catalog.lookup(cluster)).matches(bound))
+}
+
+/// View used by validation for one possible router decision, including an untagged cluster.
+fn catalog_view<'a>(
+    cluster: &'a str,
+    metadata: Option<&'a crate::pipeline::catalog::ClusterApplicationMetadata>,
+) -> BoundUpstreamView<'a> {
+    BoundUpstreamView {
+        cluster: Some(cluster),
+        protocol: metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::protocol),
+        provider: metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::provider),
+    }
 }
 
 /// The `bound_upstream` matchers of the `when` conditions in `conditions`.
-fn when_bound_matchers(conditions: &[Condition]) -> impl Iterator<Item = &praxis_core::config::ApplicationMatch> {
+fn when_bound_matchers(conditions: &[Condition]) -> impl Iterator<Item = &praxis_core::config::BoundUpstreamMatch> {
     conditions.iter().filter_map(|condition| match condition {
         Condition::When(matcher) => matcher.bound_upstream.as_ref(),
         Condition::Unless(_) => None,
@@ -982,7 +980,7 @@ fn when_bound_matchers(conditions: &[Condition]) -> impl Iterator<Item = &praxis
 #[cfg(feature = "iterative-request-router")]
 pub(in crate::pipeline) fn bound_when_matchers(
     filters: &[PipelineFilter],
-) -> Vec<praxis_core::config::ApplicationMatch> {
+) -> Vec<praxis_core::config::BoundUpstreamMatch> {
     let mut matchers = Vec::new();
     collect_bound_when_matchers(filters, &mut matchers);
     matchers
@@ -991,7 +989,7 @@ pub(in crate::pipeline) fn bound_when_matchers(
 /// Append the `when: bound_upstream` matchers of `filters` and their branches
 /// to `out`.
 #[cfg(feature = "iterative-request-router")]
-fn collect_bound_when_matchers(filters: &[PipelineFilter], out: &mut Vec<praxis_core::config::ApplicationMatch>) {
+fn collect_bound_when_matchers(filters: &[PipelineFilter], out: &mut Vec<praxis_core::config::BoundUpstreamMatch>) {
     for pf in filters {
         out.extend(when_bound_matchers(&pf.conditions).cloned());
         for branch in &pf.branches {
@@ -1068,7 +1066,7 @@ fn nested_bound_upstream_readers(filter: &dyn crate::filter::HttpFilter) -> Vec<
 #[cfg(feature = "iterative-request-router")]
 fn nested_bound_upstream_matchers(
     filter: &dyn crate::filter::HttpFilter,
-) -> Vec<(String, praxis_core::config::ApplicationMatch)> {
+) -> Vec<(String, praxis_core::config::BoundUpstreamMatch)> {
     filter.nested_bound_upstream_matchers()
 }
 
@@ -1077,7 +1075,7 @@ fn nested_bound_upstream_matchers(
 #[cfg(not(feature = "iterative-request-router"))]
 fn nested_bound_upstream_matchers(
     _filter: &dyn crate::filter::HttpFilter,
-) -> Vec<(String, praxis_core::config::ApplicationMatch)> {
+) -> Vec<(String, praxis_core::config::BoundUpstreamMatch)> {
     Vec::new()
 }
 
@@ -2833,7 +2831,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: None,
                 application_provider: Some("openai".to_owned()),
             }),
@@ -3472,7 +3471,10 @@ mod tests {
             Some(Arc::from("openai")),
         );
 
-        let state = binding_condition_state(&[bound_unless(Some("openai_responses"), None)], Some(&metadata));
+        let state = binding_condition_state(
+            &[bound_unless(Some("openai_responses"), None)],
+            catalog_view("inference", Some(&metadata)),
+        );
 
         assert!(
             matches!(state, BindingConditionState::Never),
@@ -3491,14 +3493,15 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: Some("openai_responses".to_owned()),
                 application_provider: None,
             }),
             selected_upstream: None,
         });
 
-        let state = binding_condition_state(&[condition], Some(&metadata));
+        let state = binding_condition_state(&[condition], catalog_view("inference", Some(&metadata)));
 
         assert!(
             matches!(state, BindingConditionState::Maybe),
@@ -3517,7 +3520,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: Some(vec!["x-model".to_owned()]),
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: Some("openai_responses".to_owned()),
                 application_provider: None,
             }),
@@ -3525,7 +3529,10 @@ mod tests {
         };
 
         for condition in [Condition::When(matcher.clone()), Condition::Unless(matcher)] {
-            let state = binding_condition_state(std::slice::from_ref(&condition), Some(&metadata));
+            let state = binding_condition_state(
+                std::slice::from_ref(&condition),
+                catalog_view("inference", Some(&metadata)),
+            );
             assert!(
                 matches!(state, BindingConditionState::Maybe),
                 "a matching bound tag paired with headers_present depends on the request: {condition:?}"

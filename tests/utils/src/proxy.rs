@@ -70,6 +70,7 @@ const POLICY_BUNDLE: &[&str] = &[
     "policy-engine",
     "policy-experimental-ratelimit",
     "policy-jwt",
+    "policy-metadata-http",
     "policy-oauth",
     "policy-opa",
     "policy-secrets-vault",
