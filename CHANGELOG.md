@@ -137,6 +137,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The container image declares its runtime user numerically, matching
+  `Containerfile.fips` (`USER 1001:1001` instead of the `praxis` name). The
+  kubelet verifies `runAsNonRoot` against the image's user and cannot
+  resolve a name, so pods that set `runAsNonRoot` without an explicit
+  `runAsUser` failed with `CreateContainerConfigError` and never started.
+  The runtime user's `uid:gid` moves from `100:101` to `1001:1001`, one
+  identity shared with the FIPS image. The image's own files are
+  world-readable, but mounted files restricted to the previous uid — a
+  private TLS key with mode `0600` (as the TLS guide recommends), or a
+  configured access-log file destination — must be chowned to `1001:1001`,
+  keeping their mode, or the runtime can no longer read or append them.
+
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
   method: the bodyless `GET` that opens a server's stream, the bodyless
   `DELETE` that ends a session, and a client's response to a server request.
