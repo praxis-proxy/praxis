@@ -26,9 +26,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   pipeline rebuild. The knob is opt-in, requires the `config-reload` build
   feature and at least one of `tls.client_cert` or `tls.ca`, and reuses a
   refcounted per-path-set watcher across config reloads. TLS and HTTPS health
-  probes attempt to rebuild their connector after the data path rotates. If the
-  rebuild fails, the probe keeps the previous connector and retries on the
-  next probe.
+  probes attempt to rebuild their connector on a blocking thread after the data
+  path rotates. Waiting for the connector counts toward the probe timeout.
+  If the rebuild fails, the probe keeps the previous connector and retries on
+  the next probe.
   Existing connections keep their negotiated TLS, matching listener reload
   semantics. See `docs/operating/tls.md`.
 

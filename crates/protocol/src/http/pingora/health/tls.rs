@@ -3,11 +3,7 @@
 
 //! Pingora transport for TLS and HTTPS health probes.
 
-use std::{
-    net::Ipv6Addr,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::{net::Ipv6Addr, sync::Arc, time::Duration};
 
 use pingora_core::tls::TlsConnector;
 use praxis_core::{
@@ -15,7 +11,10 @@ use praxis_core::{
     connectivity::peer::tls_server_name,
 };
 use praxis_tls::{CachedCaCerts, CachedClientCert, CachedClusterTls};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::Mutex,
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -45,7 +44,7 @@ pub(super) struct TlsProbe {
     version: UpstreamHttpVersion,
 
     /// The built connector and the material snapshot it was built from.
-    state: Mutex<ProbeTlsState>,
+    state: Arc<Mutex<ProbeTlsState>>,
 }
 
 /// A built probe connector plus the material it was built from.
@@ -85,7 +84,7 @@ impl TlsProbe {
             tls,
             runtime_ca,
             version,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
         })
     }
 
@@ -105,28 +104,34 @@ impl TlsProbe {
         })
     }
 
-    /// The connector for the material current right now.
+    /// Reuse the cached connector or rebuild it on the blocking pool.
     ///
-    /// With static material this always returns the connector built at
-    /// construction. With hot-reloaded material it rebuilds once per
-    /// rotation, so probes never keep presenting an expired identity after
-    /// the data path has rotated. A failed rebuild keeps the previous
-    /// connector and retries on the next probe.
-    fn current_connector(&self) -> Arc<TlsConnector> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Probes share one rebuild at a time. A failed rebuild keeps the
+    /// previous connector and retries on the next probe.
+    async fn current_connector(&self) -> Result<Arc<TlsConnector>, tokio::task::JoinError> {
+        let mut state = Arc::clone(&self.state).lock_owned().await;
         if self.material_unchanged(&state) {
-            return Arc::clone(&state.connector);
+            let connector = Arc::clone(&state.connector);
+            drop(state);
+            return Ok(connector);
         }
-        match Self::build_state(&self.tls, self.runtime_ca.as_deref(), self.version) {
-            Ok(new_state) => {
-                tracing::info!("TLS health probe connector rebuilt after upstream material rotation");
-                *state = new_state;
-            },
-            Err(error) => {
-                tracing::warn!(%error, "TLS health probe rebuild failed; keeping the previous connector");
-            },
-        }
-        Arc::clone(&state.connector)
+        let tls = self.tls.clone();
+        let runtime_ca = self.runtime_ca.clone();
+        let version = self.version;
+        // Keep the lock through publication even if the probe stops waiting.
+        tokio::task::spawn_blocking(move || {
+            match Self::build_state(&tls, runtime_ca.as_deref(), version) {
+                Ok(new_state) => {
+                    tracing::info!("TLS health probe connector rebuilt after upstream material rotation");
+                    *state = new_state;
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "TLS health probe rebuild failed; keeping the previous connector");
+                },
+            }
+            Arc::clone(&state.connector)
+        })
+        .await
     }
 
     /// Whether the state was built from the material that is current now.
@@ -137,7 +142,7 @@ impl TlsProbe {
             && same_material(current_ca.as_ref(), state.built_from_ca.as_ref())
     }
 
-    /// Probe under one deadline for DNS, connection, handshake, HTTP and close.
+    /// Probe under one deadline from connector lookup through connection close.
     pub(super) async fn probe(&self, address: &str, timeout: Duration) -> bool {
         let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
             return false;
@@ -153,7 +158,10 @@ impl TlsProbe {
 
     /// Exchange over a new connection with session resumption disabled.
     async fn exchange(&self, address: &str, deadline: tokio::time::Instant) -> Result<bool, String> {
-        let connector = self.current_connector();
+        let connector = tokio::time::timeout_at(deadline, self.current_connector())
+            .await
+            .map_err(|error| format!("TLS health probe connector wait timed out: {error}"))?
+            .map_err(|error| format!("TLS health probe connector task failed: {error}"))?;
         let name = tls_server_name(&self.tls, address).map_err(|error| error.to_string())?;
         let started = tokio::time::Instant::now();
         let mut stream = tokio::time::timeout_at(deadline, self.connect(&connector, address, name.clone()))
@@ -401,6 +409,29 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_probes_time_out_waiting_for_connector() -> Result<(), String> {
+        praxis_tls::provider::install();
+        let cluster = serde_yaml::from_str(
+            "name: secure\nendpoints: ['example.com:443']\ntls: { sni: example.com }\nhealth_check: { type: tls }",
+        )
+        .map_err(|error| error.to_string())?;
+        let probe = TlsProbe::new(&cluster, None)?;
+        let _rebuild = probe.state.lock().await;
+        let timeout = Duration::from_millis(500);
+        let started = tokio::time::Instant::now();
+        let deadline = started.checked_add(timeout).ok_or("deadline overflow")?;
+        let probes = std::iter::repeat_with(|| probe.exchange("example.com:443", deadline)).take(4);
+        for result in futures::future::join_all(probes).await {
+            assert!(
+                matches!(result, Err(error) if error.contains("connector wait timed out")),
+                "each probe must time out while the connector is locked"
+            );
+        }
+        assert_eq!(started.elapsed(), timeout);
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn silent_completed_handshake_uses_only_remaining_deadline() -> Result<(), String> {

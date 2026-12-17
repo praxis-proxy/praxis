@@ -200,9 +200,10 @@ Rotated material is served to new connections without a restart
 or a config reload; existing connections keep the TLS they
 negotiated, matching [listener reload semantics](#certificate-hot-reload).
 A rotation that fails to parse keeps the previous material and
-retries with backoff. TLS and HTTPS health probes rebuild their
-connector on rotation, so probes never keep presenting an expired
-identity after the data path has rotated.
+retries with backoff. After a rotation, TLS and HTTPS health probes
+rebuild their connector on a blocking thread. Waiting for the connector
+counts toward the probe timeout. If the rebuild fails, probes keep the
+previous connector and retry on the next probe.
 
 The setting needs the `config-reload` build feature (the default
 server build has it), requires at least one of `client_cert` or
