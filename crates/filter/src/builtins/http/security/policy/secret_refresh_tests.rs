@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 use super::{
     PolicyFilter,
     config::{
-        BodyAccessMode, ContextMetaConfig, LlmOptions, PolicyFilterConfig, PolicyMode, RefreshInterval,
+        AuthenticateAtHead, BodyAccessMode, ContextMetaConfig, LlmOptions, PolicyFilterConfig, RefreshInterval,
         SecretRefreshConfig,
     },
     register_secret_provider_factory,
@@ -837,7 +837,7 @@ fn config(config_path: String, interval_secs: u64) -> PolicyFilterConfig {
             refresh_interval_secs: RefreshInterval::try_from(interval_secs).expect("valid interval"),
             watch_files: false,
         },
-        mode: PolicyMode::default(),
+        authenticate_at_head: AuthenticateAtHead::default(),
     }
 }
 

@@ -139,15 +139,8 @@ impl FilterPipeline {
     }
 
     /// Validate stage ordering and compile route ownership before serving traffic.
-    pub(crate) fn try_from_filters(mut filters: Vec<PipelineFilter>) -> Result<Self, FilterError> {
-        if let Some(index) = super::checks::request_policy::validate(&filters)?
-            && let Some(PipelineFilter {
-                filter: AnyFilter::Http(filter),
-                ..
-            }) = filters.get_mut(index)
-        {
-            filter.enable_request_policy_identity_handoff();
-        }
+    pub(crate) fn try_from_filters(filters: Vec<PipelineFilter>) -> Result<Self, FilterError> {
+        super::checks::request_policy::validate(&filters)?;
         #[cfg(feature = "managed-websocket")]
         let routes = super::websocket::Routes::compile(&filters)?;
         let pipeline = Self::from_filters(filters);

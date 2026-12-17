@@ -39,15 +39,16 @@ points, or the Kubernetes API server through a SubjectAccessReview. See the
 [tool-access example][tool-access], [HTTP routing][http], and
 [PDP integration][pdp].
 
-Endpoint authentication and per-tool authorization can live in separate
-policy documents, each loaded by its own `policy` filter instance. The first
-instance keeps `mode: standard` (the default) and authenticates as usual; a
-later instance sets `mode: authorize` and consumes the verified subject,
-roles, teams, and claims the first instance already resolved, instead of
-authenticating again. Construction rejects a `mode: authorize` document that
-also declares identity plugins — authentication stays the earlier instance's
-job. A `mode: authorize` document with no matching `tool:` route for a call
-adds no restriction, the same as an unmatched route anywhere else in PPE.
+For a broker that discovers tools during a request, put the broker before
+one `policy` filter with `authenticate_at_head: required`. Configure identity
+under `global.authentication`. Policy authenticates before the broker reads
+the body, then reuses the identity to authorize the resolved call. An
+authentication failure can take precedence over a broker error.
+
+Rules under `global.authorization.pre_invocation` can apply to resolved
+`tools/call` requests without enumerating `tool:` routes. CEL can read
+`mcp.tool.server_id`, `mcp.tool.name`, `custom.mcp.method`, and structured
+`args`. If no rule applies, authorization adds no restriction.
 
 ### Model access and inference inputs
 
@@ -196,7 +197,7 @@ scenarios.
 | Streaming inference response metadata | A host filter supplies trusted metadata, evaluated at EOF after chunks are released. Denials are reported through `PolicyResponseOutput`; this path neither inspects nor blocks streamed content. |
 | Routed provider credentials | A router ahead of `policy` that publishes a route decision, such as a Praxis AI router. `credential_injection` cannot run in the same pipeline. |
 | Cross-call session labels | A configured session store; use persistent storage when labels must survive restarts. |
-| Splitting endpoint authentication from per-tool authorization | A `mode: standard` (default) instance unconditionally reachable before a `mode: authorize` instance in the same chain; pipeline construction rejects a missing, conditional, or ambiguous pairing. |
+| Authorization after MCP discovery | An unconditional `policy` with `authenticate_at_head: required` after the MCP resolver. |
 | Plugins and decision points | The corresponding build features and any services those plugins need. |
 
 Keep body-processing policy filters in the main pipeline, because branch

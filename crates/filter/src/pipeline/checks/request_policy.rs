@@ -16,103 +16,78 @@ fn stage(filter: &PipelineFilter) -> Option<RequestPolicyStage> {
     }
 }
 
-/// Distinguish split policy from an ordinary, unpaired authenticator.
-fn explicit_stage(filter: &PipelineFilter) -> bool {
-    matches!(
-        stage(filter),
-        Some(RequestPolicyStage::Resolve | RequestPolicyStage::Authorize | RequestPolicyStage::Dispatch)
-    )
-}
-
 /// Branches cannot run these request body stages.
 fn branch_contains_stage(filters: &[PipelineFilter]) -> bool {
     filters.iter().any(|filter| {
         filter
             .branches
             .iter()
-            .any(|branch| branch.filters.iter().any(explicit_stage) || branch_contains_stage(&branch.filters))
+            .any(|branch| branch.filters.iter().any(|f| stage(f).is_some()) || branch_contains_stage(&branch.filters))
     })
 }
 
-/// Positions of the stages that make up a split policy chain.
+/// Positions of the stages that make up a request policy chain.
 #[derive(Default)]
 struct Stages {
-    /// The single endpoint authenticator.
-    authenticate: Option<usize>,
-    /// The first and last alternative resolver positions.
-    resolve: Option<(usize, usize)>,
-    /// The single authorizer.
+    /// Every resolver position, in chain order.
+    resolve: Vec<usize>,
+    /// The single, unconditional authorizer.
     authorize: Option<usize>,
-    /// The single dispatcher.
-    dispatch: Option<usize>,
 }
 
 impl Stages {
-    /// Record an ordered stage, rejecting duplicate or optional guards.
+    /// Record an ordered stage, rejecting a non-fail-closed or conditional
+    /// `Authorize`, or a duplicate `Authorize`.
     fn record(&mut self, index: usize, filter: &PipelineFilter, stage: RequestPolicyStage) -> Result<(), FilterError> {
-        use RequestPolicyStage::{Authenticate, Authorize, Dispatch, Resolve};
         if matches!(filter.failure_mode, FailureMode::Open) {
             return Err(format!("request policy stage {stage:?} must fail closed").into());
         }
-        let slot = match stage {
-            Authenticate => &mut self.authenticate,
-            Authorize => &mut self.authorize,
-            Dispatch => &mut self.dispatch,
-            Resolve => {
-                self.resolve.get_or_insert((index, index)).1 = index;
-                return Ok(());
+        match stage {
+            RequestPolicyStage::Resolve => {
+                self.resolve.push(index);
+                Ok(())
             },
-        };
-        if !filter.conditions.is_empty() {
-            return Err(format!("request policy stage {stage:?} cannot have request conditions").into());
+            RequestPolicyStage::Authorize => {
+                if !filter.conditions.is_empty() {
+                    return Err("request policy stage Authorize cannot have request conditions".into());
+                }
+                if self.authorize.replace(index).is_some() {
+                    return Err("request policy chain has multiple Authorize stages".into());
+                }
+                Ok(())
+            },
         }
-        if slot.replace(index).is_some() {
-            return Err(format!("request policy chain has multiple {stage:?} stages").into());
-        }
-        Ok(())
     }
 
-    /// Return the required stages and verify their relative order.
-    fn required(&self) -> Result<(usize, usize, Option<usize>), FilterError> {
-        let (Some(authenticate), Some(authorize)) = (self.authenticate, self.authorize) else {
-            return Err("request policy chain requires one Authenticate stage and one Authorize stage".into());
+    /// Return the authorizer position and verify every resolver precedes it.
+    fn required(&self) -> Result<usize, FilterError> {
+        let Some(authorize) = self.authorize else {
+            return Err("request policy chain with a Resolve stage requires an Authorize stage".into());
         };
-        if authenticate >= authorize {
-            return Err("request policy chain must Authenticate before Authorize".into());
+        if self.resolve.iter().any(|&resolve| resolve >= authorize) {
+            return Err("request policy chain must Resolve before Authorize".into());
         }
-        match (self.resolve, self.dispatch) {
-            (Some(_), None) => return Err("request policy chain with Resolve requires a Dispatch stage".into()),
-            (None, Some(_)) => return Err("request policy chain with Dispatch requires a Resolve stage".into()),
-            (Some((first, last)), Some(dispatch))
-                if !(authenticate < first && last < authorize && authorize < dispatch) =>
-            {
-                return Err("request policy chain order must be Authenticate, Resolve, Authorize, Dispatch".into());
-            },
-            _ => {},
-        }
-        Ok((authenticate, authorize, self.dispatch))
+        Ok(authorize)
     }
 }
 
 /// Reject branches that could bypass or repeat a required stage.
-fn validate_rejoins(
-    filters: &[PipelineFilter],
-    authenticate: usize,
-    authorize: usize,
-    dispatch: Option<usize>,
-) -> Result<(), FilterError> {
-    let required = [Some(authenticate), Some(authorize), dispatch];
-    let last_stage = dispatch.unwrap_or(authorize);
+fn validate_rejoins(filters: &[PipelineFilter], resolve: &[usize], authorize: usize) -> Result<(), FilterError> {
     for (index, filter) in filters.iter().enumerate() {
         let mut earlier_next_selects_endpoint = false;
         for branch in &filter.branches {
             let skips = match branch.rejoin {
-                RejoinTarget::SkipTo(target) => required.iter().flatten().any(|&stage| index < stage && stage < target),
+                RejoinTarget::SkipTo(target) => resolve
+                    .iter()
+                    .chain(std::iter::once(&authorize))
+                    .any(|&stage| index < stage && stage < target),
                 RejoinTarget::Terminal => {
-                    index < last_stage
+                    index < authorize
                         && (earlier_next_selects_endpoint || super::branch_selects_endpoint(&branch.filters))
                 },
-                RejoinTarget::ReEnter(target) => index >= authenticate && target <= last_stage,
+                RejoinTarget::ReEnter(target) => {
+                    index >= resolve.first().copied().unwrap_or(authorize) && target <= authorize
+                },
                 RejoinTarget::Next => {
                     earlier_next_selects_endpoint |= super::branch_selects_endpoint(&branch.filters);
                     false
@@ -130,13 +105,13 @@ fn validate_rejoins(
     Ok(())
 }
 
-/// Validate the chain and return the authenticator that must publish its identity.
-pub(in crate::pipeline) fn validate(filters: &[PipelineFilter]) -> Result<Option<usize>, FilterError> {
+/// Validate the chain's `Resolve`/`Authorize` stage order.
+pub(in crate::pipeline) fn validate(filters: &[PipelineFilter]) -> Result<(), FilterError> {
     if branch_contains_stage(filters) {
         return Err("request policy stages must run in the main chain, not in a branch".into());
     }
-    if !filters.iter().any(explicit_stage) {
-        return Ok(None);
+    if !filters.iter().any(|filter| stage(filter).is_some()) {
+        return Ok(());
     }
     let mut stages = Stages::default();
     for (index, filter) in filters.iter().enumerate() {
@@ -144,9 +119,8 @@ pub(in crate::pipeline) fn validate(filters: &[PipelineFilter]) -> Result<Option
             stages.record(index, filter, stage)?;
         }
     }
-    let (authenticate, authorize, dispatch) = stages.required()?;
-    validate_rejoins(filters, authenticate, authorize, dispatch)?;
-    Ok(Some(authenticate))
+    let authorize = stages.required()?;
+    validate_rejoins(filters, &stages.resolve, authorize)
 }
 
 #[cfg(test)]
@@ -180,28 +154,27 @@ mod tests {
     }
 
     #[test]
-    fn split_request_policy_allows_conditional_resolvers() -> Result<(), FilterError> {
-        use RequestPolicyStage::{Authenticate, Authorize, Dispatch, Resolve};
-        let mut filters = chain(&[Authenticate, Resolve, Resolve, Authorize, Dispatch]);
-        for (filter, host) in filters.iter_mut().skip(1).zip(["weather.test", "calendar.test"]) {
+    fn allows_one_or_more_conditional_resolvers_before_an_unconditional_authorize() -> Result<(), FilterError> {
+        use RequestPolicyStage::{Authorize, Resolve};
+        let mut filters = chain(&[Resolve, Resolve, Authorize]);
+        for (filter, host) in filters.iter_mut().take(2).zip(["weather.test", "calendar.test"]) {
             filter.conditions = serde_yaml::from_str(&format!("- when: {{headers: {{host: {host}}}}}\n"))?;
         }
-        assert_eq!(validate(&filters)?, Some(0));
-        Ok(())
+        validate(&filters)
     }
 
     #[test]
-    fn split_request_policy_rejects_missing_ambiguous_and_reordered_stages() {
-        use RequestPolicyStage::{Authenticate, Authorize, Dispatch, Resolve};
+    fn allows_an_authorize_stage_with_no_resolver() -> Result<(), FilterError> {
+        validate(&chain(&[RequestPolicyStage::Authorize]))
+    }
+
+    #[test]
+    fn rejects_missing_ambiguous_and_reordered_stages() {
+        use RequestPolicyStage::{Authorize, Resolve};
         for (stages, message) in [
-            (&[Resolve, Authorize, Dispatch][..], "requires one Authenticate"),
-            (
-                &[Authenticate, Authenticate, Resolve, Authorize, Dispatch],
-                "multiple Authenticate",
-            ),
-            (&[Authenticate, Resolve, Dispatch, Authorize], "chain order"),
-            (&[Authenticate, Resolve, Authorize], "requires a Dispatch"),
-            (&[Authenticate, Authorize, Dispatch], "requires a Resolve"),
+            (&[Resolve][..], "requires an Authorize"),
+            (&[Authorize, Authorize], "multiple Authorize"),
+            (&[Authorize, Resolve], "chain must Resolve before Authorize"),
         ] {
             let result = validate(&chain(stages));
             assert!(
@@ -212,18 +185,19 @@ mod tests {
     }
 
     #[test]
-    fn split_request_policy_rejects_a_branch_that_jumps_over_authorize() -> Result<(), FilterError> {
-        use RequestPolicyStage::{Authenticate, Authorize, Dispatch, Resolve};
+    fn rejects_a_branch_that_jumps_over_authorize() -> Result<(), FilterError> {
+        use RequestPolicyStage::{Authorize, Resolve};
 
         use super::super::super::branch::ResolvedBranch;
-        let mut filters = chain(&[Authenticate, Resolve, Authorize, Dispatch]);
-        let resolve = filters.get_mut(1).ok_or("test chain has no resolver")?;
+        let mut filters = chain(&[Resolve, Authorize]);
+        filters.push(crate::pipeline::test_filters::noop_filter("upstream"));
+        let resolve = filters.first_mut().ok_or("test chain has no resolver")?;
         resolve.branches.push(ResolvedBranch {
             name: "avoid-authz".into(),
             condition: None,
             filters: vec![],
             max_iterations: None,
-            rejoin: RejoinTarget::SkipTo(3),
+            rejoin: RejoinTarget::SkipTo(2),
         });
         let result = validate(&filters);
         assert!(
@@ -234,18 +208,24 @@ mod tests {
     }
 
     #[test]
-    fn split_request_policy_rejects_skippable_authorization_and_dispatch() -> Result<(), FilterError> {
-        use RequestPolicyStage::{Authenticate, Authorize, Dispatch, Resolve};
-        for index in [2, 3] {
-            let mut filters = chain(&[Authenticate, Resolve, Authorize, Dispatch]);
-            let filter = filters.get_mut(index).ok_or("test chain has no guard stage")?;
-            filter.conditions = serde_yaml::from_str("- when: {headers: {host: weather.test}}\n")?;
-            let result = validate(&filters);
-            assert!(
-                matches!(&result, Err(error) if error.to_string().contains("cannot have request conditions")),
-                "{result:?}"
-            );
-        }
+    fn rejects_a_conditional_or_open_authorize() -> Result<(), FilterError> {
+        let mut conditional = chain(&[RequestPolicyStage::Authorize]);
+        let filter = conditional.first_mut().ok_or("test chain has no authorize stage")?;
+        filter.conditions = serde_yaml::from_str("- when: {headers: {host: weather.test}}\n")?;
+        let result = validate(&conditional);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("cannot have request conditions")),
+            "{result:?}"
+        );
+
+        let mut open = chain(&[RequestPolicyStage::Authorize]);
+        let filter = open.first_mut().ok_or("test chain has no authorize stage")?;
+        filter.failure_mode = FailureMode::Open;
+        let result = validate(&open);
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("must fail closed")),
+            "{result:?}"
+        );
         Ok(())
     }
 }

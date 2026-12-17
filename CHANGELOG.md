@@ -555,6 +555,10 @@ pipeline that routes and adds one header took about 360 ns, up from about
   `mcp.tool.name` / `mcp.tool.server_id`; a passing (or vacuous, no applicable
   route) decision binds an `AuthorizedMcpTool` a later dispatch stage can
   check against its own resolved target (#144).
+- The `policy` filter accepts `authenticate_at_head: required` to authenticate
+  before an earlier MCP broker can discover tools. The same filter authorizes
+  the resolved tool after discovery. Global CEL can check its name, server ID,
+  and arguments without a `tool:` route for each tool.
 
 - Filtered callouts expose dial accounting through
   `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
