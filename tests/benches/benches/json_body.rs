@@ -14,8 +14,8 @@
 //!
 //! Request cases apply several tokenizer operations to chat completion bodies.
 //! Response cases time the filter's end-of-stream hook on a buffered 64 KiB
-//! body with one long string or 900 records. Both inputs for each shape yield
-//! the same padded response with `/tag` absent.
+//! body containing one long string, 900 records, or a dense numeric array.
+//! Both inputs for each shape yield the same padded response with `/tag` absent.
 
 #![allow(
     clippy::as_conversions,
@@ -98,8 +98,8 @@ fn bench_response_remove(criterion: &mut Criterion) {
     let filter = filter.as_ref();
     let mut group = criterion.benchmark_group("json_body_response_remove");
 
-    for (shape, count) in [("string_64KiB", 0), ("records_900_64KiB", 900)] {
-        let (tagged, redacted) = response_bodies(count);
+    for (shape, records) in response_shapes() {
+        let (tagged, redacted) = response_bodies(records);
         for (case, input) in [("present", &tagged), ("absent", &redacted)] {
             let setup = || (make_ctx(&request), Some(input.clone()));
             let remove = |(mut ctx, mut body)| async move {
@@ -130,21 +130,29 @@ fn bench_response_remove(criterion: &mut Criterion) {
 // Benchmark Utilities
 // -----------------------------------------------------------------------------
 
+/// Dense arrays isolate the per-value cost of scanning integers and fractions.
+fn response_shapes() -> [(&'static str, Option<serde_json::Value>); 4] {
+    let records: Vec<_> = (0_usize..900)
+        .map(|id| json!({"active": id.is_multiple_of(2), "id": id, "value": "a\"é".repeat(3)}))
+        .collect();
+    [
+        ("string_64KiB", None),
+        ("records_900_64KiB", Some(json!(records))),
+        ("zeros_64KiB", Some(json!(vec![0; 32_725]))),
+        ("decimals_64KiB", Some(json!([-0.34567, 0.45678].repeat(3_850)))),
+    ]
+}
+
 /// Generate tagged JSON and its independently redacted, length-preserving counterpart.
 #[expect(
     clippy::expect_used,
     reason = "the fixture must contain a padding field and fit in 64 KiB"
 )]
-fn response_bodies(record_count: usize) -> (Bytes, Bytes) {
-    let mut response = if record_count == 0 {
-        json!({"pad": "", "tag": "private-fixture"})
-    } else {
-        let records: Vec<_> = (0..record_count)
-            .map(|id| json!({"active": id.is_multiple_of(2), "id": id, "value": "a\"é".repeat(3)}))
-            .collect();
-        json!({"pad": "", "records": records, "tag": "private-fixture"})
+fn response_bodies(records: Option<serde_json::Value>) -> (Bytes, Bytes) {
+    let mut response = match records {
+        None => json!({"pad": "", "tag": "private-fixture"}),
+        Some(records) => json!({"pad": "", "records": records, "tag": "private-fixture"}),
     };
-
     let pad = RESPONSE_BYTES
         .checked_sub(response.to_string().len())
         .expect("records fit");

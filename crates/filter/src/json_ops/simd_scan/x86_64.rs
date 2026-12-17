@@ -59,9 +59,6 @@ pub(crate) fn find(haystack: &[u8]) -> Option<usize> {
 #[expect(unsafe_code, reason = "SSE2 load intrinsic reads through a raw pointer")]
 #[target_feature(enable = "sse2")]
 fn find_inner(haystack: &[u8]) -> Option<usize> {
-    let len = haystack.len();
-    let ptr = haystack.as_ptr();
-
     // These intrinsics are safe functions carrying
     // `#[target_feature(enable = "sse2")]`; calling them is safe here because
     // this function enables `sse2` (Reference,
@@ -71,68 +68,24 @@ fn find_inner(haystack: &[u8]) -> Option<usize> {
     let v_ctrl_max = _mm_set1_epi8(0x1F);
     let v_zero = _mm_setzero_si128();
 
-    let mut offset: usize = 0;
-
-    while offset.saturating_add(LANE) <= len {
+    let (lanes, tail) = haystack.as_chunks::<LANE>();
+    for (index, bytes) in lanes.iter().enumerate() {
         // SAFETY:
-        // Operation: `ptr.add(offset)`.
-        // Contract from `pointer::add` (std docs): (a) the byte offset
-        // `offset * size_of::<u8>()`, computed without wrapping, must fit in an
-        // `isize`; (b) if non-zero, `ptr` must be derived from a pointer to some
-        // allocation and the entire range between `ptr` and the result must be
-        // in bounds of that allocation, without wrapping around the address
-        // space.
-        // Evidence:
-        // - LOCAL FACT: the loop condition `offset.saturating_add(LANE) <= len` just succeeded. `len` is the length of
-        //   a `[u8]` slice; a slice reference points to its entire range inside one live allocation (Reference,
-        //   `undefined.validity.reference-box`, `undefined.dangling.dynamic-size`) and allocations never exceed
-        //   `isize::MAX` bytes (`pointer::add` docs). Hence `len <= isize::MAX < usize::MAX`, the saturating add did
-        //   not saturate, and `offset + LANE <= len` holds as a mathematical integer fact.
-        // - (a) `offset <= len - LANE < len <= isize::MAX`.
-        // - (b) `ptr` is `haystack.as_ptr()`, derived from the live `&[u8]` (TYPE FACT); the slice covers bytes `[0,
-        //   len)` of one allocation and `offset < len`, so `[ptr, ptr + offset]` lies inside it. Per the `pointer::add`
-        //   docs an in-bounds range cannot wrap.
-        // - `offset`, `ptr`, and `len` are locals not modified between the loop check and this block, and this function
-        //   runs no caller-provided code.
-        // Postcondition: `lane_ptr` points at `haystack[offset]` and bytes
-        // `[offset, offset + LANE)` are all inside `haystack`.
-        let lane_ptr = unsafe { ptr.add(offset) };
-
-        // SAFETY:
-        // Operation: `_mm_loadu_si128(lane_ptr)`, a non-atomic 16-byte read.
-        // Contract: `_mm_loadu_si128` documents that "`mem_addr` does not need to be
-        //    aligned on any particular boundary", so the `*const u8` to
-        //    `*const __m128i` cast imposes no alignment obligation.
-        //    What remains is the std `ptr` module validity model for a
-        //    non-atomic 16-byte read: `lane_ptr` must be non-null and
-        //    dereferenceable (the 16-byte range starting at it lies entirely
-        //    within one allocation), no other thread may write those bytes
-        //    concurrently, and the bytes must be initialized so that the
-        //    produced `__m128i` — an integer vector — is a valid value
-        //    (Reference, `undefined.validity.int`: integers must not be
-        //    obtained from uninitialized memory).
-        // Evidence:
-        // - POSTCONDITION of the `add` above: the bytes read are `haystack[offset..offset + 16]`, all inside the slice.
-        //   A `&[u8]` is non-null, covers one allocation, and every element is a valid, hence initialized, `u8`
-        //   (Reference, `undefined.validity.reference-box`, `undefined.validity.int`, `undefined.validity.str`).
-        // - No concurrent or intervening mutation: `haystack` is a shared reference to `u8` data containing no
-        //   `UnsafeCell`, so for its whole lifetime — which spans this read — that memory is not mutated by anyone
-        //   (Reference, `undefined.alias`: "`&T` must point to memory that is not mutated while they are live").
-        // Postcondition: `chunk` is a bitwise copy of
-        // `haystack[offset..offset + 16]`; the read transfers no ownership and
-        // changes no initialization state.
-        let chunk: __m128i = unsafe { _mm_loadu_si128(lane_ptr.cast::<__m128i>()) };
-
+        // Operation: an unaligned 16-byte read through the SSE2 load intrinsic.
+        // Contract: the pointer must address 16 initialized, readable bytes.
+        // Evidence: as_chunks yields shared references to complete [u8; 16]
+        // arrays within the live input slice. The short tail is separate.
+        // _mm_loadu_si128 requires no alignment and does not write to the slice.
+        // Postcondition: the register contains a copy of this lane's bytes.
+        let chunk = unsafe { _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()) };
         let mask = classify(chunk, v_quote, v_backslash, v_ctrl_max, v_zero);
-
         if mask != 0 {
-            let bit_offset = mask.trailing_zeros();
-            return offset.checked_add(usize::try_from(bit_offset).ok()?);
+            let within = usize::try_from(mask.trailing_zeros()).ok()?;
+            return index.checked_mul(LANE)?.checked_add(within);
         }
-        offset = offset.checked_add(LANE)?;
     }
 
-    let tail = haystack.get(offset..)?;
+    let offset = haystack.len().saturating_sub(tail.len());
     super::generic::find(tail).and_then(|pos| offset.checked_add(pos))
 }
 
