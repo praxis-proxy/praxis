@@ -8,12 +8,18 @@
 //! body filter invocations. Extracted from `mod.rs` to keep the handler
 //! module focused on lifecycle hooks.
 
+#[cfg(feature = "pingora")]
 use std::{collections::HashMap, sync::Arc};
 
 use bytes::Bytes;
-use praxis_core::{config::DEFAULT_MAX_BUFFER_BYTES, connectivity::Upstream};
-use praxis_filter::{BodyBuffer, BodyMode, FilterMetadata, RequestExtensions};
+use praxis_core::config::DEFAULT_MAX_BUFFER_BYTES;
+#[cfg(feature = "pingora")]
+use praxis_core::connectivity::Upstream;
+use praxis_filter::{BodyBuffer, BodyMode};
+#[cfg(feature = "pingora")]
+use praxis_filter::{FilterMetadata, RequestExtensions};
 
+#[cfg(feature = "pingora")]
 use crate::http::pingora::context::PingoraRequestCtx;
 
 /// Clamp a runtime-selected body mode to the byte ceiling implied by `baseline`.
@@ -147,6 +153,7 @@ pub(super) fn release_stream_buffer(
 /// execution. Written back to `PingoraRequestCtx` via [`write_back`].
 ///
 /// [`write_back`]: BodyFilterOutput::write_back
+#[cfg(feature = "pingora")]
 pub(super) struct BodyFilterOutput {
     /// Cluster selected by the filter pipeline.
     pub(super) cluster: Option<Arc<str>>,
@@ -170,6 +177,7 @@ pub(super) struct BodyFilterOutput {
     pub(super) endpoint_lease: Option<Arc<praxis_filter::EndpointLease>>,
 }
 
+#[cfg(feature = "pingora")]
 impl BodyFilterOutput {
     /// Move the shared fields out of the filter context, replacing each
     /// with its `Default` value.

@@ -46,7 +46,7 @@ pub(in crate::http) async fn filter_trailers(
     }?;
     // The loan returns every durable channel when it drops, as the body
     // phase does, so a filter's results and metadata reach the logging phase.
-    let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
+    let Some(mut loan) = ctx.lend_filter_context(pipeline, None) else {
         return Ok((synthetic_body, None));
     };
     let original_trailers = trailers.clone();

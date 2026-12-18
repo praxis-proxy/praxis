@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Response-body hooks return every lent request field, on return, on
+//! Filter hooks return every lent request field, on return, on
 //! unwind, and on cancellation.
 //!
 //! An unwinding hook leaves its call the way a cancelled `.await` does:
@@ -24,6 +24,22 @@ use super::{
     super::context::PingoraRequestCtx, request_filter::terminal_responses::run_parent_terminal_body_filters,
     response_body_filter::run_response_body, response_trailer_filter::filter_trailers,
 };
+
+#[tokio::test]
+async fn pending_upload_returns_lent_state_and_counts_the_chunk_once() {
+    let pipeline = probe_pipeline(AtEndOfStream::Pend);
+    let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
+    let mut body = Some(Bytes::from_static(b"upload"));
+    {
+        let mut call = std::pin::pin!(super::request_body_filter::run_request_body(
+            &pipeline, &mut body, true, &mut ctx
+        ));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+    }
+    assert_restored(&ctx, 0);
+    assert_eq!(ctx.request_body_bytes, 6);
+    drop(ctx);
+}
 
 #[tokio::test]
 async fn response_body_returns_lent_state_on_return_and_unwind() {
@@ -168,7 +184,7 @@ pub(super) async fn lent_ctx(pipeline: &FilterPipeline) -> PingoraRequestCtx {
         ..PingoraRequestCtx::default()
     };
     {
-        let mut loan = ctx.lend_response_body_context(pipeline).unwrap();
+        let mut loan = ctx.lend_filter_context(pipeline, None).unwrap();
         let action = pipeline.execute_http_request(&mut loan.context).await.unwrap();
         assert!(matches!(action, FilterAction::Continue), "the request phase continues");
     }
@@ -241,6 +257,19 @@ impl HttpFilter for EndOfStreamProbe {
 
     async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         Ok(FilterAction::Continue)
+    }
+
+    fn request_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    }
+
+    async fn on_request_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        self.on_response_body(ctx, body, end_of_stream).await
     }
 
     fn response_body_access(&self) -> BodyAccess {

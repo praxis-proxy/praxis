@@ -151,19 +151,20 @@ async fn exchange_until_head(
     session.clear_read_timeout();
     let deadline = grpc_deadline(&flight.ctx);
     let work = Box::pin(exchange(flight, &mut session, upload, timeouts));
-    match within_grpc_deadline(deadline, work)
-        .await
-        .unwrap_or_else(|| Err(UploadEnd::Upstream(expired())))
-    {
-        Ok(()) => {
+    match within_grpc_deadline(deadline, work).await {
+        Some(Ok(())) => {
             let head = Box::pin(response::head(listener, flight, session, upload, timeouts.read));
             within_grpc_deadline(deadline, head)
                 .await
                 .unwrap_or_else(|| Outcome::Failed(expired()))
         },
-        Err(end) => {
+        Some(Err(end)) => {
             release(&listener.connector, session, false);
             exchange_failed(flight, upload, end)
+        },
+        None => {
+            release(&listener.connector, session, false);
+            Outcome::Failed(expired())
         },
     }
 }

@@ -21,7 +21,7 @@ use tracing::error;
 use super::{
     super::context::PingoraRequestCtx,
     body_util::{
-        BodyFilterOutput, accumulate_stream_buffer, check_body_size_limit, exceeds_body_ceiling, release_stream_buffer,
+        accumulate_stream_buffer, check_body_size_limit, exceeds_body_ceiling, release_stream_buffer,
         suppress_stream_buffer_chunk,
     },
 };
@@ -228,26 +228,15 @@ pub(in crate::http) async fn run_request_body(
         _ => tracing::error!("unhandled BodyMode variant in request body filter"),
     }
 
-    let (result, request_body_bytes, rewritten_path, output) = {
-        let mut fctx = ctx.filter_context_for(pipeline, None).ok_or_else(|| {
+    let result = {
+        let mut loan = ctx.lend_filter_context(pipeline, None).ok_or_else(|| {
             RequestBodyHalt::internal("request snapshot not set when request body hooks are active", None)
         })?;
-        fctx.request_body_bytes = pipeline_count;
-        let r = pipeline.execute_http_request_body(&mut fctx, body, end_of_stream).await;
-        (
-            r,
-            fctx.request_body_bytes,
-            fctx.rewritten_path.take(),
-            BodyFilterOutput::take_from(&mut fctx),
-        )
+        loan.context.request_body_bytes = pipeline_count;
+        pipeline
+            .execute_http_request_body(&mut loan.context, body, end_of_stream)
+            .await
     };
-    ctx.request_body_bytes = request_body_bytes;
-    // Restore the rewritten path that filter_context! took from ctx (the
-    // pre-read path restores it too). Request-body filters never set it, so this
-    // round-trips the value unchanged, letting a later retry re-apply the
-    // rewrite instead of forwarding the original path.
-    ctx.rewritten_path = rewritten_path;
-    output.write_back(ctx);
 
     match result {
         Ok(

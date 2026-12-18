@@ -394,7 +394,7 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         let deadline = retry_util::grpc_deadline(ctx);
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-            return Err(upstream_peer::expired());
+            return Err(expired_upload(ctx));
         }
         // Pure no-op fast path (mirroring execute's own early returns,
         // which emit nothing): skip the pipeline Arc clone, span clone,
@@ -414,10 +414,11 @@ impl ProxyHttp for PingoraHttpHandler {
         let pipeline = ctx.pipeline(&self.pipeline);
         record_streaming_writer(&pipeline, body.as_ref(), end_of_stream, ctx);
         let span = ctx.request_span.clone();
-        let hooks = request_body_filter::execute(&pipeline, body, end_of_stream, ctx).instrument(span);
-        retry_util::within_grpc_deadline(deadline, hooks)
-            .await
-            .ok_or_else(upstream_peer::expired)?
+        let result = {
+            let hooks = std::pin::pin!(request_body_filter::execute(&pipeline, body, end_of_stream, ctx));
+            retry_util::within_grpc_deadline(deadline, hooks.instrument(span)).await
+        };
+        result.ok_or_else(|| expired_upload(ctx))?
     }
 
     async fn upstream_response_trailer_filter(
@@ -787,6 +788,14 @@ async fn filter_response_body(
     Ok(None)
 }
 
+/// Pingora's HTTP/2 upload loop can swallow upstream write errors and
+/// continue waiting for a response. Use the body rejection path to stop
+/// the exchange and deliver status 4 once the upstream has been released.
+fn expired_upload(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
+    ctx.pending_rejection = Some(fail_to_proxy::deadline_rejection());
+    upstream_peer::expired().into_down()
+}
+
 /// Whether a mid-proxy error must not be retried, whatever the policy says.
 ///
 /// Local rejections remain final even before `fail_to_proxy` writes them.
@@ -1064,6 +1073,8 @@ mod replay_tests {
             .await
             .unwrap_err();
         assert!(!ctx.response_delivery_complete);
+        assert!(retry_is_final(&session, &upload, &ctx));
+        assert!(ctx.pending_rejection.is_some());
         drop(ctx);
         for error in [upload, download] {
             assert_eq!(error.etype(), &pingora_core::ErrorType::ConnectTimedout);

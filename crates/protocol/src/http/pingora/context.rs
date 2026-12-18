@@ -662,22 +662,17 @@ impl PingoraRequestCtx {
         Some((filter_context!(self, pipeline, request, None), response_header))
     }
 
-    /// Lend request state to a response-body filter context until the loan drops.
-    ///
-    /// Like [`response_body_context_for`], but every field the context takes
-    /// from `self` goes back when the returned [`ResponseBodyLoan`] drops,
-    /// whether the body hooks returned, unwound, or were cancelled.
-    ///
-    /// Returns `None` when `request_snapshot` is not set.
-    ///
-    /// [`response_body_context_for`]: Self::response_body_context_for
-    pub(crate) fn lend_response_body_context<'a>(
+    /// Lend request state to an async filter hook. The guard restores it
+    /// before retry, error mapping or completion can observe the request,
+    /// even if the hook is dropped at a deadline.
+    pub(crate) fn lend_filter_context<'a>(
         &'a mut self,
         pipeline: &'a FilterPipeline,
-    ) -> Option<ResponseBodyLoan<'a>> {
+        response_header: Option<&'a mut Response>,
+    ) -> Option<FilterContextLoan<'a>> {
         let request = self.request_snapshot.as_ref()?;
-        let context = filter_context!(self, pipeline, request, None);
-        Some(ResponseBodyLoan {
+        let context = filter_context!(self, pipeline, request, response_header);
+        Some(FilterContextLoan {
             context,
             response_header: self.response_header_snapshot.as_ref(),
             home: LoanHome {
@@ -692,6 +687,7 @@ impl PingoraRequestCtx {
                 filter_results: &mut self.filter_results,
                 filter_state: &mut self.filter_state,
                 pre_read_mutations: &mut self.pre_read_mutations,
+                request_body_bytes: &mut self.request_body_bytes,
                 response_body_bytes: &mut self.response_body_bytes,
                 rewritten_path: &mut self.rewritten_path,
                 structured_metadata: &mut self.structured_metadata,
@@ -748,16 +744,11 @@ impl PingoraRequestCtx {
     }
 }
 
-/// A response-body filter context holding state lent by [`PingoraRequestCtx`].
-///
-/// The context borrows the request snapshot, so the fields it takes are
-/// borrowed one by one beside it rather than through `&mut` on the whole
-/// request context. `Drop` is the only write-back: a body hook that
-/// unwinds (or, once body hooks await, a cancelled call) still returns
-/// the state that `logging()`, completion observers, and bandwidth
-/// accounting read afterwards.
-pub(crate) struct ResponseBodyLoan<'a> {
-    /// Filter context the body hooks run against.
+/// A filter context whose moved fields return to the request on drop.
+/// The snapshot is borrowed, so the guard must borrow the other fields
+/// individually instead of borrowing the entire request.
+pub(crate) struct FilterContextLoan<'a> {
+    /// Context for the current hook.
     pub(crate) context: praxis_filter::HttpFilterContext<'a>,
     /// Response head saved during the response phase, for `response_conditions`.
     pub(crate) response_header: Option<&'a Response>,
@@ -765,7 +756,7 @@ pub(crate) struct ResponseBodyLoan<'a> {
     home: LoanHome<'a>,
 }
 
-impl Drop for ResponseBodyLoan<'_> {
+impl Drop for FilterContextLoan<'_> {
     fn drop(&mut self) {
         self.home.restore(&mut self.context);
     }
@@ -795,6 +786,8 @@ struct LoanHome<'a> {
     filter_state: &'a mut std::collections::HashMap<usize, Box<dyn std::any::Any + Send + Sync>>,
     /// Home of [`PingoraRequestCtx::pre_read_mutations`].
     pre_read_mutations: &'a mut Vec<TrustedHeaderMutation>,
+    /// Home of [`PingoraRequestCtx::request_body_bytes`].
+    request_body_bytes: &'a mut u64,
     /// Home of [`PingoraRequestCtx::response_body_bytes`].
     response_body_bytes: &'a mut u64,
     /// Home of [`PingoraRequestCtx::rewritten_path`].
@@ -819,6 +812,7 @@ impl LoanHome<'_> {
         *self.filter_results = std::mem::take(&mut context.filter_results);
         *self.filter_state = std::mem::take(&mut context.filter_state);
         *self.pre_read_mutations = std::mem::take(&mut context.pre_read_mutations);
+        *self.request_body_bytes = context.request_body_bytes;
         *self.response_body_bytes = context.response_body_bytes;
         *self.rewritten_path = context.rewritten_path.take();
         *self.structured_metadata = std::mem::take(&mut context.structured_metadata);

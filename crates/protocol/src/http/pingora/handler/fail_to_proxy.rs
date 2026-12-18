@@ -181,7 +181,7 @@ pub(in crate::http) fn deadline_exceeded_rejection(ctx: &PingoraRequestCtx) -> O
 }
 
 /// Construct the response after the exact deadline has passed.
-fn deadline_rejection() -> Rejection {
+pub(super) fn deadline_rejection() -> Rejection {
     Rejection::status(200)
         .with_header("content-type", "application/grpc")
         // An HTTP/1.1 client would otherwise read this body-less 200
