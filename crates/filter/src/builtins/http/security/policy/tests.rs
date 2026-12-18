@@ -7787,7 +7787,7 @@ fn inference_field_mutations_are_refused_at_load() {
                 error
                     .to_string()
                     .contains(&format!("requires an inference payload rewrite for `{field}`")),
-                "{error}"
+                "expected the rejection to identify the rewrite of `{field}`"
             );
         }
     }
@@ -7815,7 +7815,7 @@ fn inference_rewrite_check_follows_layering_and_conditional_effects() {
             error
                 .to_string()
                 .ends_with(&format!("`{field}`, which praxis cannot apply")),
-            "{error}"
+            "expected the rejection to identify the effective rewrite of `{field}`"
         );
     }
     let read_only_stage = "routes:\n  - llm: '*'\n    result:\n      content: str\n";
