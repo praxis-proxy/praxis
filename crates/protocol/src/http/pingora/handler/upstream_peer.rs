@@ -130,17 +130,16 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
         crate::overload::scale_connection(&mut connection, signal);
         budget = signal.scale_timeout(budget);
     }
-    let dial = resolve_upstream(&mut target, budget).await?;
+    let dial = match resolve_upstream(&mut target, budget).await {
+        Ok(dial) => dial,
+        Err(error) => return super::retry_util::check_deadline(ctx, local_expiry).and(Err(error)),
+    };
     if dial.remaining.is_zero() {
         super::retry_util::check_deadline(ctx, local_expiry)?;
         // A fallback approved just before its time ran out: a connect
         // started now would start after the deadline, so end the request.
-        return Err(pingora_core::Error::create(
-            pingora_core::ErrorType::ConnectTimedout,
-            pingora_core::ErrorSource::Upstream,
-            Some("no connect time left to dial the next address".into()),
-            None,
-        ));
+        let message = "no connect time left to dial the next address";
+        return Err(pingora_core::Error::explain(pingora_core::ErrorType::ConnectTimedout, message).into_up());
     }
     Arc::make_mut(&mut connection).limit_connect_to(dial.remaining);
     let mut peer = peer_at(target.upstream, &connection, dial.address)?;
@@ -159,10 +158,8 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
 pub(super) fn observe_dial(ctx: &mut PingoraRequestCtx, remaining: std::time::Duration, opts: &ConnectionOptions) {
     let grpc = super::retry_util::grpc_deadline(ctx);
     if let Some(limit) = ctx.extensions.get_mut::<GrpcDeadlineAttemptBudget>() {
-        let cap = match ctx.dial_plan.as_ref().and_then(DialPlan::fallback_deadline) {
-            Some(end) => (Some(end) == grpc).then_some(remaining),
-            None => Some(limit.remaining),
-        };
+        let fallback = ctx.dial_plan.as_ref().and_then(DialPlan::fallback_deadline);
+        let cap = fallback.map_or(Some(limit.remaining), |end| (Some(end) == grpc).then_some(remaining));
         limit.total_capped = cap.is_some() && opts.total_connection_timeout == cap;
         limit.connect_capped = limit.total_capped && opts.connection_timeout == cap;
     }
@@ -487,6 +484,23 @@ mod tests {
     use praxis_tls::{CachedClusterTls, ClusterTls};
 
     use super::*;
+
+    #[test]
+    fn late_resolution_error_refunds_the_retry() {
+        use futures::FutureExt as _;
+
+        crate::http::pingora::handler::retry_util::deadline_tests::failed_resolution(|late, ctx| {
+            let mut ctx = ctx;
+            let error = execute(&mut ctx).now_or_never().unwrap().unwrap_err();
+            let expected = if late {
+                pingora_core::ErrorType::ConnectTimedout
+            } else {
+                pingora_core::ErrorType::InternalError
+            };
+            assert_eq!(error.etype(), &expected);
+            ctx
+        });
+    }
 
     #[test]
     fn grpc_deadline_caps_each_phase_and_preserves_shorter_limits() {

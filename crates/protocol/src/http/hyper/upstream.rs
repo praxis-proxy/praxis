@@ -166,10 +166,9 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
     let target = span
         .in_scope(|| prepare_attempt(&mut flight.ctx))
         .map_err(Failure::internal)?;
-    let mut peer = PeerSpec::from_upstream(target.upstream, target.allow_private)
-        .await
-        .map_err(|err| Failure::peer(&err))?;
+    let resolved = PeerSpec::from_upstream(target.upstream, target.allow_private).await;
     check_deadline(&mut flight.ctx, local_expiry)?;
+    let mut peer = resolved.map_err(|err| Failure::peer(&err))?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
     peer.trust_anchors.clone_from(&listener.trust_anchors);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
@@ -785,6 +784,24 @@ mod tests {
             first.address, second.address,
             "the retry goes to an endpoint the request has not tried"
         );
+    }
+
+    #[test]
+    fn late_resolution_error_refunds_the_retry() {
+        use futures::FutureExt as _;
+
+        crate::http::pingora::handler::retry_util::deadline_tests::failed_resolution(|late, ctx| {
+            let mut flight = Flight::for_tests(empty_pipeline());
+            flight.ctx = ctx;
+            let result = select_peer(&listener_shared(), &mut flight).now_or_never().unwrap();
+            let expected = if late {
+                FailureKind::ReadTimeout
+            } else {
+                FailureKind::Internal
+            };
+            assert!(matches!(result, Err(error) if error.kind == expected));
+            std::mem::take(&mut flight.ctx)
+        });
     }
 
     #[tokio::test]
