@@ -34,7 +34,8 @@ RUST_TARGETS := all build release check \
 	test-schema test-integration test-conformance \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
-	bench build-benches check-features check-features-pingora check-features-policy check-library-consumer \
+	bench bench-integration-threads build-benches \
+	check-features check-features-pingora check-features-policy check-library-consumer \
 	lint fmt doc audit coverage coverage-check \
 	build-fips release-fips check-fips lint-fips test-fips fips-deps fips-report \
 	build-hyper check-hyper lint-hyper test-hyper \
@@ -49,7 +50,7 @@ CMAKE_TARGETS := all build release check \
 	test-integration-hyper \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
-	bench \
+	bench bench-integration-threads \
 	lint doc coverage coverage-check \
 	run-echo run-debug
 
@@ -75,7 +76,7 @@ LINT_EXTRA_CMDS := typos taplo shellcheck actionlint
 	test-schema test-integration test-conformance \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
-	bench build-benches \
+	bench bench-integration-threads build-benches \
 	fuzz fuzz-build \
 	lint lint-containers lint-extra generate-filter-docs fmt doc audit semver publish-dry-run publish \
 	mutants \
@@ -1120,6 +1121,16 @@ test-container-run: test-container ## run the test suites in the test container
 ##@ Bench
 bench: $(VEGETA) $(FORTIO_DEP) ## Criterion microbenchmarks
 	PATH="$(BINUTILS_PATH):$(PATH)" cargo bench -p praxis-tests-benches
+
+# Cargo runs the driver in tests/integration with the suite's normal environment.
+bench-integration-threads: ## compare two thread counts on the Pingora integration suite
+	$(call require-features,$(call package-features,praxis-tests-integration))
+	$(call require-features,$(call package-features,praxis-proxy))
+	$(call build-test-binary,-p praxis-proxy --features $(call package-features,praxis-proxy)) \
+	cargo test -p praxis-tests-integration --test suite \
+		--features $(call package-features,praxis-tests-integration) \
+		--config "target.$$(rustc --print host-tuple).runner = ['python3', '../benches/compare_test_threads.py']" \
+		-- --compare-threads "$${BENCH_THREADS:-}"
 
 # -------------------------------------------------------------------
 # Fuzz
