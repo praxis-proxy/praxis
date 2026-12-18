@@ -134,6 +134,21 @@ pub(super) fn validate(parts: &mut Parts) -> Option<Rejection> {
     admit_inbound(&mut PartsAdmission { parts })
 }
 
+/// Canonicalize the request path on a `path_normalization: canonical`
+/// listener, keeping the query as received, or return the `400` that refuses
+/// it. Runs after [`validate`], so an absolute-form target is already in
+/// origin form.
+#[cfg(feature = "path-normalization")]
+pub(super) fn canonicalize(parts: &mut Parts, ctx: &PingoraRequestCtx) -> Option<Rejection> {
+    let slashes = ctx.path_slashes?;
+    match crate::http::pingora::handler::canonical_target::canonical_target(&parts.uri, slashes) {
+        Ok(Some(uri)) => parts.uri = uri,
+        Ok(None) => {},
+        Err(rejection) => return Some(rejection),
+    }
+    None
+}
+
 /// Handle `Max-Forwards` on `TRACE` and `OPTIONS` ([RFC 9110 Section
 /// 7.6.2]): answer a zero here, decrement anything else.
 ///
@@ -393,6 +408,45 @@ mod tests {
 
         assert!(max_forwards(&mut parts).is_none(), "GET ignores Max-Forwards");
         assert_eq!(parts.headers.get("max-forwards").unwrap(), "0", "and leaves it alone");
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn canonical_listener_rewrites_the_reduced_absolute_form_path() {
+        let mut parts = head(Method::GET, &[("host", "a.example")]);
+        parts.uri = "http://a.example/%61pi//v1?q=/./".parse().unwrap();
+        let ctx = PingoraRequestCtx {
+            path_slashes: Some(praxis_core::path::EscapedSlashes::Reject),
+            ..PingoraRequestCtx::default()
+        };
+
+        assert!(validate(&mut parts).is_none());
+        assert!(canonicalize(&mut parts, &ctx).is_none());
+        assert_eq!(
+            parts.uri, "/api/v1?q=/./",
+            "the path is canonical, the query as received"
+        );
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn canonical_listener_refuses_an_escaped_slash_and_others_pass_it() {
+        let mut parts = head(Method::GET, &[("host", "a.example")]);
+        parts.uri = "/a%2Fb".parse().unwrap();
+        let canonical = PingoraRequestCtx {
+            path_slashes: Some(praxis_core::path::EscapedSlashes::Reject),
+            ..PingoraRequestCtx::default()
+        };
+
+        assert!(canonicalize(&mut parts, &PingoraRequestCtx::default()).is_none());
+        assert_eq!(
+            parts.uri, "/a%2Fb",
+            "a listener without the setting leaves the path alone"
+        );
+        assert_eq!(
+            canonicalize(&mut parts, &canonical).map(|rejection| rejection.status),
+            Some(400)
+        );
     }
 
     // -------------------------------------------------------------------------

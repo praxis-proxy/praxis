@@ -197,6 +197,8 @@ pub use factory::{
     EmptyFilterConfig, FilterFactory, HttpFilterFactory, TcpFilterFactory, http_builtin, parse_filter_config,
     tcp_builtin,
 };
+#[cfg(feature = "path-normalization")]
+pub use filter::RequestPathSelector;
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
 pub use filtered_subrequest::{
     CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, ClassifiedCallout, FilteredSubrequestExecutor,

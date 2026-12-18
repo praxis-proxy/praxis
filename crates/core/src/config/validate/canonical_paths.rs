@@ -63,14 +63,46 @@ pub(super) fn validate_canonical_rule_paths(
     Ok(())
 }
 
+/// Refuse a path that `filter`, built for `listener`, matches against the
+/// request path, when the canonical listener would never deliver it.
+///
+/// For selectors read from a built filter rather than the chain config, such
+/// as managed-WebSocket reservations and policy `http:` routes. `key` names the
+/// selector within the filter. A listener that is not canonical accepts any
+/// path.
+///
+/// # Errors
+///
+/// Returns [`ProxyError::Config`] naming the listener, filter, key and path,
+/// with the spelling to use instead.
+pub fn validate_filter_rule_path(
+    listener: &Listener,
+    filter: &str,
+    key: &str,
+    path: &str,
+    prefix: bool,
+) -> Result<(), ProxyError> {
+    if listener.canonical_slashes().is_none() {
+        return Ok(());
+    }
+    let rule = RulePath {
+        scope: format!("filter '{filter}'"),
+        key: key.to_owned(),
+        path: path.to_owned(),
+        prefix,
+        routed: false,
+    };
+    check_path(listener, &rule)
+}
+
 // -----------------------------------------------------------------------------
 // Types
 // -----------------------------------------------------------------------------
 
 /// A configured rule path and where it was read from.
 struct RulePath {
-    /// Chain the rule is in.
-    chain: String,
+    /// Where the rule is, such as `chain 'main'` or `filter 'policy'`.
+    scope: String,
 
     /// Key path within the chain, such as `filters[0].routes[1].path_prefix`.
     key: String,
@@ -178,7 +210,7 @@ fn rule_list_paths(chain: &str, at: &str, entry: &FilterEntry, found: &mut Colle
             for key in path_keys {
                 if let Some(path) = rule.get(key).and_then(serde_yaml::Value::as_str) {
                     found.paths.push(RulePath {
-                        chain: chain.to_owned(),
+                        scope: format!("chain '{chain}'"),
                         key: format!("{at}.{list_key}[{idx}].{key}"),
                         path: path.to_owned(),
                         prefix: *key == "path_prefix",
@@ -201,7 +233,7 @@ fn condition_paths(chain: &str, at: &str, conditions: &[Condition], found: &mut 
         for (key, path) in [("path", &matcher.path), ("path_prefix", &matcher.path_prefix)] {
             if let Some(path) = path {
                 found.paths.push(RulePath {
-                    chain: chain.to_owned(),
+                    scope: format!("chain '{chain}'"),
                     key: format!("{at}[{idx}].{kind}.{key}"),
                     path: path.clone(),
                     prefix: key == "path_prefix",
@@ -227,8 +259,8 @@ fn check_path(listener: &Listener, rule: &RulePath) -> Result<(), ProxyError> {
         }
     };
     Err(ProxyError::Config(format!(
-        "listener '{}', chain '{}', {}: rule path '{}' is not canonical; {reason}",
-        listener.name, rule.chain, rule.key, rule.path
+        "listener '{}', {}, {}: rule path '{}' is not canonical; {reason}",
+        listener.name, rule.scope, rule.key, rule.path
     )))
 }
 
@@ -277,7 +309,8 @@ fn fix(rule: &RulePath, err: PathCanonError) -> String {
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::expect_used, reason = "tests use expect for brevity")]
 mod tests {
-    use crate::config::Config;
+    use super::validate_filter_rule_path;
+    use crate::config::{Config, Listener};
 
     #[test]
     fn non_canonical_route_prefix_fails_under_canonical_listener() {
@@ -517,6 +550,41 @@ mod tests {
     fn canonical_paths_load() {
         Config::from_yaml(&config(&[CANONICAL], &router("path_prefix: \"/caf%C3%A9/a\"")))
             .expect("canonical route path loads");
+    }
+
+    #[test]
+    fn built_filter_path_is_checked_only_on_a_canonical_listener() {
+        let canonical: Listener =
+            serde_yaml::from_str("name: gw\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\n")
+                .expect("the listener parses");
+        let plain = Listener::new("plain", "0.0.0.0:8081");
+
+        let err = validate_filter_rule_path(&canonical, "policy", "routes[0].http.path_prefix", "/%61dmin", true)
+            .expect_err("the path is not canonical")
+            .to_string();
+        assert!(
+            err.contains("listener 'gw', filter 'policy', routes[0].http.path_prefix: rule path '/%61dmin' is not canonical; use '/admin' instead"),
+            "error names listener, filter, key and fix: {err}"
+        );
+        validate_filter_rule_path(&canonical, "policy", "routes[0].http.path", "/admin", false)
+            .expect("a canonical path passes");
+        validate_filter_rule_path(&plain, "policy", "routes[0].http.path", "/%61dmin", false)
+            .expect("a listener that is not canonical checks nothing");
+    }
+
+    #[test]
+    fn refused_websocket_reservation_names_the_listener_setting() {
+        let canonical: Listener =
+            serde_yaml::from_str("name: gw\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\n")
+                .expect("the listener parses");
+
+        let err = validate_filter_rule_path(&canonical, "ws", "managed WebSocket path", "/a%2fb", false)
+            .expect_err("the path is not canonical")
+            .to_string();
+        assert!(
+            err.contains("set 'escaped_slashes: keep' on the listener; use '/a%2Fb' instead"),
+            "an escaped slash points at the listener setting: {err}"
+        );
     }
 
     // -------------------------------------------------------------------------

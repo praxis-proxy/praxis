@@ -138,13 +138,22 @@ pub(super) struct Flight {
 impl Flight {
     /// Share the listener controller while creating one request's state.
     fn for_request(listener: &ListenerShared, request: &Request<Incoming>) -> Self {
-        Self::new(
+        #[cfg_attr(
+            not(feature = "path-normalization"),
+            expect(unused_mut, reason = "set only with path-normalization")
+        )]
+        let mut flight = Self::new(
             &listener.pipeline,
             request.method().clone(),
             request.version(),
             listener.lifecycle.clone(),
             Arc::clone(&listener.overload),
-        )
+        );
+        #[cfg(feature = "path-normalization")]
+        {
+            flight.ctx.path_slashes = listener.path_slashes;
+        }
+        flight
     }
 
     /// Start a request's state, pinning the current pipeline for its whole

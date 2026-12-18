@@ -22,11 +22,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Experimental `path-normalization` feature: HTTP listeners take
   `path_normalization: none | canonical` (default `none`) and
   `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP
-  listeners. A `canonical` listener refuses, at load and on reload, a router,
-  `head_classifier` or `when`/`unless` rule path that is not already
-  canonical, and the error gives the spelling to use. Request paths are not
-  rewritten yet, and listeners that leave `path_normalization` unset are not
-  checked, so existing configs load unchanged.
+  listeners. On a `canonical` listener, both network backends rewrite each
+  request path to its canonical form before the filters run, keep the query
+  as received, and answer a path the listener refuses with `400`. Forward-proxy
+  requests (absolute-form and `CONNECT`) keep their path and query as
+  received. A `canonical` listener also refuses, at load and on reload, a
+  router, `head_classifier`, `when`/`unless`, managed-WebSocket reservation or
+  policy `http:` route path that is not already canonical, and the error gives
+  the spelling to use. Listeners that leave `path_normalization` unset are
+  neither rewritten nor checked, so existing configs behave as before.
 
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,

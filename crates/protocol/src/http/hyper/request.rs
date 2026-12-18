@@ -65,7 +65,10 @@ pub(super) async fn run(
     mut parts: Parts,
     body: &mut DownstreamBody,
 ) -> RequestPhase {
-    if let Some(refusal) = admission::validate(&mut parts) {
+    let refusal = admission::validate(&mut parts);
+    #[cfg(feature = "path-normalization")]
+    let refusal = refusal.or_else(|| admission::canonicalize(&mut parts, &flight.ctx));
+    if let Some(refusal) = refusal {
         early_exit(flight, connection, parts);
         return RequestPhase::Reply(reply::rejection(refusal, &flight.ctx, flight.version));
     }

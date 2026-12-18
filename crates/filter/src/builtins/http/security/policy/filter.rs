@@ -916,6 +916,9 @@ pub struct PolicyFilter {
     response_hook: Option<&'static str>,
     /// Route table used to match inference models.
     llm_route_table: Option<Arc<PolicyConfig>>,
+    /// The paths of the policy's `http:` routes.
+    #[cfg(feature = "path-normalization")]
+    path_selectors: Vec<crate::RequestPathSelector>,
     /// Whether the inference request-mutator warning was emitted.
     llm_request_mutator_warned: AtomicBool,
     /// Whether the inference response-mutator warning was emitted.
@@ -1260,6 +1263,8 @@ impl PolicyFilter {
             })
             .flatten()
             .map(Box::new);
+        #[cfg(feature = "path-normalization")]
+        let path_selectors = http_route_paths(&policy_config);
         let llm_route_table = llm_routes.then_some(policy_config);
         let limit_post = mgr.has_hooks_for(HOOK_RATELIMIT_POST_IDENTITY);
 
@@ -1289,6 +1294,8 @@ impl PolicyFilter {
             response_assertions,
             response_hook,
             llm_route_table,
+            #[cfg(feature = "path-normalization")]
+            path_selectors,
             llm_request_mutator_warned: AtomicBool::new(false),
             llm_response_mutator_warned: AtomicBool::new(false),
             response_dispatch_timeout: dispatch_timeout,
@@ -3703,6 +3710,29 @@ fn share_config(
     })
 }
 
+/// The exact paths and prefix of every `http:` route in `config`.
+#[cfg(feature = "path-normalization")]
+fn http_route_paths(config: &PolicyConfig) -> Vec<crate::RequestPathSelector> {
+    let mut selectors = Vec::new();
+    for (idx, http) in config
+        .routes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, route)| Some((idx, route.http.as_ref()?)))
+    {
+        let exact = http.exact_paths().iter().map(|path| (path.as_str(), false));
+        for (path, prefix) in exact.chain(http.path_prefix().map(|path| (path, true))) {
+            let key = if prefix { "path_prefix" } else { "path" };
+            selectors.push(crate::RequestPathSelector {
+                key: format!("routes[{idx}].http.{key}"),
+                path: path.to_owned(),
+                prefix,
+            });
+        }
+    }
+    selectors
+}
+
 /// Whether a route selects a tool, prompt or resource.
 fn selects_mcp_entity(route: &RouteEntry) -> bool {
     route.tool.is_some() || route.prompt.is_some() || route.resource.is_some()
@@ -3863,6 +3893,11 @@ impl HttpFilter for PolicyFilter {
 
     fn name(&self) -> &'static str {
         "policy"
+    }
+
+    #[cfg(feature = "path-normalization")]
+    fn request_path_selectors(&self) -> Vec<crate::RequestPathSelector> {
+        self.path_selectors.clone()
     }
 
     fn request_body_access(&self) -> BodyAccess {
@@ -4799,6 +4834,27 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{InitCounts, InitTicket, PolicyFilter, await_init, init_key, response_dispatch_timeout};
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn http_route_paths_lists_exact_paths_and_prefixes_by_route() {
+        let yaml = "routes:\n  - tool: echo\n  - http: [/a, /b]\n  - http: { path_prefix: /admin/ }\n";
+        let config = ppe::praxis_policy_core::config::parse_config(yaml).unwrap();
+
+        let found: Vec<_> = super::http_route_paths(&config)
+            .into_iter()
+            .map(|selector| (selector.key, selector.path, selector.prefix))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("routes[1].http.path".to_owned(), "/a".to_owned(), false),
+                ("routes[1].http.path".to_owned(), "/b".to_owned(), false),
+                ("routes[2].http.path_prefix".to_owned(), "/admin".to_owned(), true),
+            ],
+            "the prefix comes back as the policy engine matches it, one trailing slash dropped"
+        );
+    }
 
     #[test]
     fn the_bound_covers_two_handler_budgets() {

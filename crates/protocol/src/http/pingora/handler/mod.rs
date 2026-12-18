@@ -33,6 +33,9 @@ use tracing::debug;
 
 use super::metrics;
 
+/// Request-target canonicalization on `path_normalization: canonical` listeners.
+#[cfg(feature = "path-normalization")]
+pub(in crate::http) mod canonical_target;
 /// Safe per-request compression configuration.
 #[cfg(feature = "pingora")]
 mod compression;
@@ -332,7 +335,7 @@ fn build_http_proxy_service(
     // Always use the body-capable handler: a reload may add body
     // filters, and compression init is one-shot in Pingora.
     debug!(listener = %listener.name, "loading HTTP handler with body filters");
-    let mut handler = PingoraHttpHandler::new(
+    let handler = PingoraHttpHandler::new(
         pipeline,
         downstream_read_timeout,
         downstream_keepalive_timeout_secs,
@@ -344,8 +347,8 @@ fn build_http_proxy_service(
         #[cfg(feature = "forward-proxy")]
         forward_proxy,
         lifecycle,
-    );
-    handler.overload = Arc::clone(&overload);
+    )
+    .for_listener(&overload, listener);
     build_service(config, listener, handler, cert_watcher_shutdowns, overload)
 }
 
