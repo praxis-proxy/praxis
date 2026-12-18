@@ -278,6 +278,7 @@ async fn built_binding_router_resolves_metadata_from_pipeline_catalog() {
   conditions:
     - when:
         bound_upstream:
+          cluster: inference
           application_provider: openai
   request_set: [{name: x-bound, value: "true"}]
 - filter: load_balancer
@@ -327,7 +328,7 @@ async fn one_publication_decides_and_binds_before_branches_run() {
         - name: inline
           filters:
             - filter: headers
-              conditions: [{when: {bound_upstream: {application_provider: openai}}}]
+              conditions: [{when: {bound_upstream: {cluster: inference}}}]
               request_set: [{name: x-bound, value: "true"}]
 - filter: load_balancer
   clusters:
@@ -365,6 +366,33 @@ async fn one_publication_decides_and_binds_before_branches_run() {
         Ok(PendingHeaderResult::Value("true".to_owned())),
         "the publisher's own branch must already see the binding"
     );
+}
+
+#[cfg(feature = "upstream-binding")]
+#[test]
+fn cluster_condition_requires_a_preceding_producer_and_a_reachable_cluster() {
+    let reader = "- filter: headers\n  conditions: [{when: {bound_upstream: {cluster: reasoning}}}]";
+    for (first, second, expected) in [
+        ("- {filter: test_route_publisher, cluster: reasoning}", reader, None),
+        (
+            reader,
+            "- {filter: test_route_publisher, cluster: reasoning}",
+            Some("no preceding filter"),
+        ),
+        (
+            "- {filter: test_route_publisher, cluster: small}",
+            reader,
+            Some("matches no bindable cluster"),
+        ),
+    ] {
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&format!("{first}\n{second}")).unwrap();
+        let pipeline = build_with_publisher(&mut entries);
+        let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+        match expected {
+            None => assert!(errors.is_empty(), "untagged cluster should be bindable: {errors:?}"),
+            Some(message) => assert!(errors.iter().any(|error| error.contains(message)), "{errors:?}"),
+        }
+    }
 }
 
 #[cfg(feature = "upstream-binding")]
@@ -8125,6 +8153,7 @@ async fn reenter_over_the_real_router_republishes_or_fails_closed() {
     - {{path_prefix: "/", cluster: a}}
 - filter: path_rewrite
   add_prefix: "{prefix}"
+  conditions: [{{when: {{bound_upstream: {{cluster: a}}}}}}]
   branch_chains:
     - name: again
       rejoin: route

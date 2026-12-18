@@ -24,6 +24,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   upstream request forwarding. Replacement keeps the original retry policy,
   budget and deadline, and carries its own transport and header changes.
 
+- `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
+  canonical form of a request path: `/` runs merged, `.` segments dropped,
+  escapes of unreserved characters decoded, other escapes in uppercase hex,
+  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
+  segment, or an escaped slash under `EscapedSlashes::Reject` has no
+  canonical form. Nothing calls them yet, so request handling and config
+  loading are unchanged.
+
+- `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
+  build, so a policy can `fetch` metadata without the whole `policy-builtins`
+  bundle.
+- Match an exact logical cluster with `bound_upstream.cluster`, including clusters without application tags (#1830).
+  **Rust API migration:** Callers constructing `ConditionMatch::bound_upstream`
+  must use `BoundUpstreamMatch` in place of `ApplicationMatch`. Set `cluster: None`
+  to keep matching only the application protocol or provider. Implementations of
+  `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
+
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication
@@ -56,6 +73,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the router. A fallback step may route to a cluster other than the one the
   request is bound to, and `policy` binds that cluster's credential.
 
+- Contributors can run `cargo xtask repomap` to explore modules, test suites
+  and static estimates in an interactive SVG.
 - Embedded servers can validate and dump effective configuration through
   `ServerComposition`. The opt-in `composition-config` feature lets a
   distribution bundle fallback YAML. An explicit config file or local
@@ -66,6 +85,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keyed on the resolved model and identity. Denial is HTTP 429 with
   `Retry-After`; a request the content policy denies is not counted by this
   stage (`ratelimit.post_identity` may still count it earlier).
+- Wire `ratelimit.llm_output` into the policy filter: a token limiter now
+  settles its budget on the tokens the model reports, so `llm_input` returns
+  429 once the budget is used up. The report runs before `cmf.llm_output`, on
+  2xx responses that are not event streams, and never changes the response.
+  It needs `body_access: read_write`; a token limiter under `read_only` fails
+  to load. Uncharged, for now: event streams, a request that ends before its
+  response body does (such as a client disconnect), a response over
+  `max_buffer_bytes`, and extra hedge or retry attempts.
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a
@@ -92,7 +119,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
+  on Linux. Use the same tool versions when comparing benchmark runs.
+
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
+- The `json_body_field` filter spends less CPU time extracting fields from
+  requests with long strings, including chat prompts. It still waits for
+  the complete body and uses the last occurrence of each field.
 
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`
@@ -114,6 +148,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   has been read in full, and the hyper backend only when a write fails. A
   client that only closes its write side still gets a terminal response.
   (#1780)
+
+- Custom filters can await I/O directly in `on_response_body`. Replace a
+  `tokio::task::block_in_place` plus `Handle::block_on` bridge with an
+  `.await` wrapped in `tokio::time::timeout`, one filter at a time: the proxy
+  path puts no timeout on the hook, and a bridge panics on the Pingora
+  backend under `runtime.work_stealing: false` (hyper ignores that setting)
+  and blocks its worker thread otherwise. See
+  `docs/architecture/payload-processing.md` (#1782).
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:

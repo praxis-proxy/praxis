@@ -1120,7 +1120,7 @@ impl FilterPipeline {
     /// The `when: bound_upstream` matchers on this pipeline's filters, at any
     /// branch depth, in pipeline order.
     #[cfg(feature = "iterative-request-router")]
-    pub(crate) fn bound_when_matchers(&self) -> Vec<praxis_core::config::ApplicationMatch> {
+    pub(crate) fn bound_when_matchers(&self) -> Vec<praxis_core::config::BoundUpstreamMatch> {
         checks::bound_when_matchers(&self.filters)
     }
 

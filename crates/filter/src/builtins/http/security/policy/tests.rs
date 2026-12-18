@@ -8549,7 +8549,7 @@ async fn assert_upgrade_keeps_existing_hook_behavior(filter: &PolicyFilter) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn accept_encoding_is_stripped_when_the_policy_evaluates_completions() {
+async fn identity_encoding_is_requested_when_the_policy_evaluates_completions() {
     let (_dir, path) = write_llm_post_config();
     let filter = build_read_write_filter(path);
 
@@ -8558,9 +8558,11 @@ async fn accept_encoding_is_stripped_when_the_policy_evaluates_completions() {
     admit_inference(&filter, &mut ctx).await;
 
     assert!(
-        ctx.request_headers_to_remove.contains(&http::header::ACCEPT_ENCODING),
+        ctx.request_headers_to_set
+            .iter()
+            .any(|(name, value)| name == http::header::ACCEPT_ENCODING && value == "identity"),
         "the upstream must be asked for plain JSON; got {:?}",
-        ctx.request_headers_to_remove,
+        ctx.request_headers_to_set,
     );
 }
 
@@ -8585,7 +8587,9 @@ async fn accept_encoding_survives_a_request_only_inference_policy() {
     );
 
     assert!(
-        !ctx.request_headers_to_remove.contains(&http::header::ACCEPT_ENCODING),
+        !ctx.request_headers_to_set
+            .iter()
+            .any(|(name, _)| name == http::header::ACCEPT_ENCODING),
         "a pre-invocation-only policy reads no completion, so compression should survive",
     );
 }

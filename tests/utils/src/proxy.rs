@@ -70,6 +70,7 @@ const POLICY_BUNDLE: &[&str] = &[
     "policy-engine",
     "policy-experimental-ratelimit",
     "policy-jwt",
+    "policy-metadata-http",
     "policy-oauth",
     "policy-opa",
     "policy-secrets-vault",
@@ -1016,7 +1017,7 @@ where
     let signal = Arc::clone(&server.3);
     let guard = start_full_proxy_runtime(listener, server);
 
-    wait_for_transport(guard.addr(), listener.protocol).expect("wait for full proxy transport");
+    wait_for_transport(guard.addr(), listener.protocol, || {}).expect("wait for full proxy transport");
     (guard, signal)
 }
 
@@ -1240,22 +1241,21 @@ pub(crate) fn spawn_process_lifetime_server(
         let _ = sender.send(result);
     });
 
-    let readiness = std::panic::catch_unwind(|| {
-        if protocol == ProtocolKind::Http {
-            crate::net::wait::wait_for_http(addr);
-        } else {
-            wait_for_transport(addr, protocol).expect("wait for test server transport");
-        }
-    });
+    let check = || assert_server_running(&receiver);
+    if protocol == ProtocolKind::Http {
+        crate::net::wait::wait_for_http_checked(addr, check);
+    } else {
+        wait_for_transport(addr, protocol, check).expect("wait for test server transport");
+    }
+}
+
+/// A process-lifetime server must still be running when its listener becomes ready.
+fn assert_server_running(receiver: &mpsc::Receiver<Result<(), String>>) {
     match receiver.try_recv() {
         Ok(Ok(())) => panic!("process-lifetime test server exited before readiness"),
         Ok(Err(error)) => panic!("process-lifetime test server failed before readiness: {error}"),
         Err(TryRecvError::Disconnected) => panic!("server thread ended without a result"),
-        Err(TryRecvError::Empty) => {
-            if let Err(failure) = readiness {
-                std::panic::resume_unwind(failure);
-            }
-        },
+        Err(TryRecvError::Empty) => {},
     }
 }
 
@@ -1391,24 +1391,87 @@ fn first_full_proxy_listener(config: &Config) -> Result<&Listener, ProxyError> {
 }
 
 /// Wait for the transport selected by the first bound listener.
-fn wait_for_transport(addr: &str, protocol: ProtocolKind) -> std::io::Result<()> {
+fn wait_for_transport(addr: &str, protocol: ProtocolKind, check: impl Fn()) -> std::io::Result<()> {
     if protocol.is_udp() {
         #[cfg(feature = "udp-proxy")]
-        return crate::udp::wait_ready(addr.parse().map_err(std::io::Error::other)?);
+        let ready = addr
+            .parse()
+            .map_err(std::io::Error::other)
+            .and_then(|addr| crate::udp::wait_ready_checked(addr, &check));
         #[cfg(not(feature = "udp-proxy"))]
-        return Err(std::io::Error::new(
+        let ready = Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "UDP fixtures require the praxis-test-utils/udp-proxy feature",
         ));
+        check();
+        return ready;
     }
 
-    crate::net::wait::wait_for_tcp(addr);
+    crate::net::wait::wait_for_tcp_checked(addr, check);
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
+
+/// Exercise both the default and coverage deadlines without changing the parent environment.
+#[cfg(test)]
+pub(crate) fn assert_startup_failure<T>(test: &str, child: &str, start: impl FnOnce() -> T) {
+    use crate::net::wait::READY_TIMEOUT_ENV_VAR;
+
+    if let Some(sentinel) = std::env::var_os(child) {
+        assert_prompt_startup_error(start);
+        std::fs::write(sentinel, b"returned").expect("completion sentinel");
+        return;
+    }
+
+    for override_ms in [None, Some("30000")] {
+        let directory = tempfile::tempdir().expect("sentinel directory");
+        let sentinel = directory.path().join("completed");
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(child, &sentinel)
+            .env_remove(READY_TIMEOUT_ENV_VAR);
+        if let Some(value) = override_ms {
+            command.env(READY_TIMEOUT_ENV_VAR, value);
+        }
+        let output = command.output().expect("run child test executable");
+        assert!(
+            output.status.success(),
+            "child failed with timeout override {override_ms:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(sentinel).expect("child completion sentinel"), b"returned");
+    }
+}
+
+/// A failed server must report its own error before the caller runs out of time.
+#[cfg(test)]
+fn assert_prompt_startup_error<T>(start: impl FnOnce() -> T) {
+    use crate::net::wait::{DEFAULT_HTTP_TIMEOUT, ready_timeout};
+
+    let timeout = ready_timeout(DEFAULT_HTTP_TIMEOUT);
+    let started = Instant::now();
+    let Err(failure) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start)) else {
+        panic!("startup must fail");
+    };
+    let elapsed = started.elapsed();
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("panic text");
+    assert!(
+        message.contains("server failed before readiness"),
+        "the server error must reach the test caller: {message}"
+    );
+    assert!(
+        elapsed < timeout,
+        "startup error took {elapsed:?} with a {timeout:?} deadline"
+    );
+}
 
 #[cfg(test)]
 mod tests {
@@ -1680,13 +1743,40 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines, reason = "child process and startup-error assertions")]
+    #[should_panic(expected = "server exited before readiness")]
+    fn clean_exit_before_readiness_fails_startup() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(Ok(())).expect("report server exit");
+        assert_server_running(&receiver);
+    }
+
+    #[test]
+    #[should_panic(expected = "server thread ended without a result")]
+    fn disconnected_server_before_readiness_fails_startup() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(sender);
+        assert_server_running(&receiver);
+    }
+
+    #[test]
+    #[should_panic(expected = "server failed before readiness: missing certificate")]
+    fn startup_error_retains_its_cause() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender
+            .send(Err("missing certificate".to_owned()))
+            .expect("report server error");
+        assert_server_running(&receiver);
+    }
+
+    #[test]
     fn reloadable_startup_failure_does_not_exit_parent() {
-        const CHILD: &str = "PRAXIS_RELOAD_STARTUP_FAILURE_CHILD";
-        if let Some(sentinel) = std::env::var_os(CHILD) {
-            let port = crate::net::free_port();
-            let yaml = format!(
-                r#"
+        assert_startup_failure(
+            "proxy::tests::reloadable_startup_failure_does_not_exit_parent",
+            "PRAXIS_RELOAD_STARTUP_FAILURE_CHILD",
+            || {
+                let port = crate::net::free_port();
+                let yaml = format!(
+                    r#"
 listeners:
   - name: default
     address: "127.0.0.1:{port}"
@@ -1704,41 +1794,11 @@ filter_chains:
 insecure_options:
   allow_root: true
 "#
-            );
-            Config::from_yaml(&yaml).expect("startup fault must follow config parsing");
-            let Err(failure) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start_reloadable_proxy(&yaml)))
-            else {
-                panic!("startup must fail");
-            };
-            let message = failure
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| failure.downcast_ref::<&str>().copied())
-                .expect("panic text");
-            assert!(
-                message.contains("server failed before readiness"),
-                "the returnable server error must reach the test caller: {message}"
-            );
-            std::fs::write(sentinel, b"returned").expect("completion sentinel");
-            return;
-        }
-
-        let directory = tempfile::tempdir().expect("sentinel directory");
-        let sentinel = directory.path().join("completed");
-        let output = Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "proxy::tests::reloadable_startup_failure_does_not_exit_parent",
-            ])
-            .env(CHILD, &sentinel)
-            .output()
-            .expect("run child test executable");
-        assert!(
-            output.status.success(),
-            "child failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+                );
+                Config::from_yaml(&yaml).expect("startup fault must follow config parsing");
+                start_reloadable_proxy(&yaml)
+            },
         );
-        assert_eq!(std::fs::read(sentinel).expect("child completion sentinel"), b"returned");
     }
 
     /// Stop and reap the probe endpoint on success and during assertion unwinding.
