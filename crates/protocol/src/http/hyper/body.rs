@@ -50,12 +50,12 @@ pub(super) struct ProxyBody {
 
 impl ProxyBody {
     /// Stop a relay at the absolute deadline and acknowledge terminal delivery.
-    pub(super) fn track_delivery(&mut self, end: Instant) -> Option<oneshot::Receiver<()>> {
+    pub(super) fn track_delivery(&mut self, end: Instant, length: Option<usize>) -> Option<oneshot::Receiver<()>> {
         let Source::Relay { ack, .. } = &mut self.source else {
             return None;
         };
         let (sent, received) = oneshot::channel();
-        *ack = Some((end, sent));
+        *ack = Some((end, sent, length));
         Some(received)
     }
 
@@ -98,15 +98,21 @@ impl Body for ProxyBody {
                 Poll::Ready(None)
             },
             Source::Relay { ended, frames, ack } => {
-                if ack.as_ref().is_some_and(|(end, _)| Instant::now() >= *end) {
+                if ack.as_ref().is_some_and(|(end, ..)| Instant::now() >= *end) {
                     *source = Source::Full(None);
                     return Poll::Ready(Some(Err(BodyAborted)));
                 }
                 let frame = poll_relay(frames, ended, cx);
-                if *ended
-                    && let Some((_, sent)) = ack.take()
-                    && !matches!(frame, Poll::Ready(Some(Err(_))))
+                if let Some((_, _, Some(left))) = ack.as_mut()
+                    && let Poll::Ready(Some(Ok(data))) = &frame
+                    && let Some(bytes) = data.data_ref()
                 {
+                    *left = left.saturating_sub(bytes.len());
+                    *ended = *left == 0;
+                }
+                if matches!(frame, Poll::Ready(Some(Err(_)))) {
+                    *ack = None;
+                } else if *ended && let Some((_, sent, None | Some(0))) = ack.take() {
                     let _sent = sent.send(());
                 }
                 frame
@@ -151,8 +157,8 @@ enum Source {
         /// Whether the relay marked the end of the body.
         ended: bool,
 
-        /// Deadline and acknowledgment of the terminal frame at handoff to hyper.
-        ack: Option<(Instant, oneshot::Sender<()>)>,
+        /// Deadline, terminal acknowledgment and remaining HTTP/1 bytes.
+        ack: Option<(Instant, oneshot::Sender<()>, Option<usize>)>,
 
         /// The frames the relay sends.
         frames: mpsc::Receiver<Piece>,
@@ -423,7 +429,7 @@ mod tests {
     async fn expired_relay_discards_queued_data_and_trailers() {
         for data in [true, false] {
             let (relay, mut body) = Relay::new();
-            let received = body.track_delivery(Instant::now()).unwrap();
+            let received = body.track_delivery(Instant::now(), None).unwrap();
             if data {
                 relay.data(Bytes::from_static(b"late")).await.unwrap();
             }
@@ -442,7 +448,7 @@ mod tests {
     async fn relay_acknowledges_only_the_terminal_frame() {
         let (relay, mut body) = Relay::new();
         let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
-        let mut received = body.track_delivery(end).unwrap();
+        let mut received = body.track_delivery(end, None).unwrap();
         relay.data(Bytes::from_static(b"ok")).await.unwrap();
         relay.trailers(HeaderMap::new()).await.unwrap();
         assert!(body.frame().await.unwrap().unwrap().is_data());
@@ -457,7 +463,7 @@ mod tests {
     async fn expired_relay_refunds_unpolled_frames() {
         let pacer = praxis_filter::TcpBandwidthPacer::new(None, Some(1), 8);
         let (relay, mut body) = Relay::new();
-        let _received = body.track_delivery(Instant::now()).unwrap();
+        let _received = body.track_delivery(Instant::now(), None).unwrap();
         let (_, permit) = pacer.reserve_download(8).acquire_prefix(8, None).await.unwrap();
         relay.paced(Bytes::from_static(b"abcdefgh"), permit).await.unwrap();
         assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
@@ -465,10 +471,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixed_length_requires_every_byte_before_acknowledgment() {
+        for disconnect in [true, false] {
+            let (relay, mut body) = Relay::new();
+            let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
+            let mut received = body.track_delivery(end, Some(4)).unwrap();
+            relay.data(Bytes::from_static(b"ok")).await.unwrap();
+            assert!(body.frame().await.unwrap().unwrap().is_data());
+            assert!(!body.is_end_stream());
+            assert!(matches!(received.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            if disconnect {
+                drop(body);
+                assert!(received.await.is_err());
+            } else {
+                relay.data(Bytes::from_static(b"ok")).await.unwrap();
+                assert!(body.frame().await.unwrap().unwrap().is_data());
+                assert!(body.is_end_stream());
+                received.try_recv().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn premature_end_does_not_acknowledge_a_short_body() {
+        let (relay, mut body) = Relay::new();
+        let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
+        let received = body.track_delivery(end, Some(1)).unwrap();
+        relay.end().await.unwrap();
+        assert!(body.frame().await.is_none());
+        assert!(received.await.is_err());
+    }
+
+    #[tokio::test]
     async fn dropped_relay_does_not_acknowledge_delivery() {
         let (relay, mut body) = Relay::new();
         let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
-        let received = body.track_delivery(end).unwrap();
+        let received = body.track_delivery(end, None).unwrap();
         drop(relay);
         assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
         assert!(received.await.is_err());

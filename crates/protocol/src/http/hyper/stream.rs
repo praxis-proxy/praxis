@@ -112,9 +112,12 @@ pub(super) enum Start {
 
 impl Relaying {
     /// Start the relay inside the request span.
-    pub(super) fn spawn(self, body: &mut super::body::ProxyBody) {
+    pub(super) fn spawn(self, body: &mut super::body::ProxyBody, length: Option<&http::HeaderValue>) {
         let span = self.flight.ctx.request_span.clone();
-        let delivered = grpc_deadline(&self.flight.ctx).and_then(|end| body.track_delivery(end));
+        let delivered = grpc_deadline(&self.flight.ctx).and_then(|end| {
+            let length = length.and_then(|value| value.to_str().ok()?.parse().ok());
+            body.track_delivery(end, length.filter(|_| self.flight.version != Version::HTTP_2))
+        });
         drop(tokio::spawn(self.run(delivered).instrument(span)));
     }
 
@@ -466,7 +469,7 @@ async fn take_trailers(flight: &mut Flight, session: &mut HyperSession) -> Resul
 }
 
 /// Outputs at EOF in delivery order: a paced body, then converted or forwarded trailers.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct FinalFrames {
     /// Bytes emitted by the final response-body callback.
     body: Option<Bytes>,
@@ -897,7 +900,7 @@ mod tests {
         });
         let (mut relaying, mut body) = relaying(connector, empty_pipeline(), session, start, true).await;
         let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
-        let delivered = body.track_delivery(end);
+        let delivered = body.track_delivery(end, None);
         let pump = relaying.transfer(Some(end), delivered);
         tokio::pin!(pump);
         let first = tokio::select! {

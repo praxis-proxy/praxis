@@ -156,6 +156,9 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
 async fn finish_empty(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
     match Box::pin(final_frames(flight, &mut answer.session)).await {
         Ok(frames) => {
+            let length = answer.response.headers.get(http::header::CONTENT_LENGTH);
+            let empty = length.is_some_and(|len| len == "0") && frames == super::stream::FinalFrames::default();
+            answer.bodyless = empty && flight.ctx.extensions.get::<praxis_core::grpc::GrpcDeadline>().is_some();
             answer.start = Start::Ended(frames);
             Outcome::Answered(Box::new(answer))
         },
@@ -454,7 +457,7 @@ pub(super) async fn commit(
         start,
         upload,
     }
-    .spawn(&mut body);
+    .spawn(&mut body, response.headers.get(http::header::CONTENT_LENGTH));
     client_response(response.status, response.headers, body)
 }
 
@@ -1040,6 +1043,37 @@ mod tests {
             Some("close"),
             "the commit must recheck the lifecycle"
         );
+    }
+
+    #[tokio::test]
+    async fn deadline_response_ends_at_the_declared_http1_length() {
+        for (wire, empty) in [
+            (
+                b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\ngrpc-status: 0\r\n\r\n".as_slice(),
+                true,
+            ),
+            (b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".as_slice(), false),
+        ] {
+            let mut flight = get_flight(empty_pipeline());
+            let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let listener = listener_shared();
+            let (upload, _client) = streaming_upload(&flight.ctx).await;
+            let (_upstream, _connector, session) = answered(wire).await;
+            let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await).unwrap();
+            let mut response = commit(&listener, flight, upload, *answer).await;
+            if !empty {
+                let data = response.body_mut().frame().await.unwrap().unwrap().into_data().unwrap();
+                assert_eq!(data, "ok");
+            }
+            assert!(
+                response.body().is_end_stream(),
+                "HTTP/1 needs no extra poll, empty={empty}"
+            );
+        }
     }
 
     #[tokio::test]
