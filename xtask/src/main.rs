@@ -44,6 +44,8 @@ mod paths;
 #[cfg(feature = "dev")]
 mod port;
 mod publish;
+#[cfg(feature = "dev")]
+mod repomap;
 mod sync_example_readme;
 
 use clap::{Parser, Subcommand};
@@ -112,6 +114,14 @@ enum Command {
     /// versions the index already has (safe to re-run).
     Publish(publish::Args),
 
+    /// Draw the workspace, module responsibilities and test groups in an interactive SVG.
+    #[cfg(feature = "dev")]
+    Repomap {
+        /// Write the SVG here (default: target/repomap.svg in the workspace).
+        #[arg(long, short)]
+        output: Option<std::path::PathBuf>,
+    },
+
     /// Verify or regenerate the `examples/README.md` table
     /// from YAML config header comments.
     SyncExampleReadme(sync_example_readme::Args),
@@ -131,8 +141,7 @@ enum Command {
 
 /// Dispatch the CLI subcommand to its handler.
 fn main() {
-    let cli = Cli::parse();
-    match cli.command {
+    match Cli::parse().command {
         Command::ArtifactPath => artifact_path::run(),
         #[cfg(feature = "dev")]
         Command::Echo(args) => echo::run(args),
@@ -156,6 +165,8 @@ fn main() {
         Command::LintDocLinks(args) => lint_doc_links::run(args),
         Command::LintExampleTests(args) => lint_example_tests::run(args),
         Command::Publish(args) => publish::run(&args),
+        #[cfg(feature = "dev")]
+        Command::Repomap { output } => repomap::run(output),
         Command::SyncExampleReadme(args) => sync_example_readme::run(&args),
         #[cfg(feature = "dev")]
         Command::GenerateFilterDocs(args) => filter_docs::generate(args),

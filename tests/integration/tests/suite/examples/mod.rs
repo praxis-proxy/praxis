@@ -133,6 +133,8 @@ mod policy_llm_rate_limit;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
+mod policy_llm_token_rate_limit;
+#[cfg(feature = "policy-builtins")]
 mod policy_mcp_response;
 #[cfg(feature = "policy-builtins")]
 mod policy_mcp_routed_credential;

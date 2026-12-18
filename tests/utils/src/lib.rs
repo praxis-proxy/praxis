@@ -25,6 +25,10 @@
 pub mod example_config;
 pub mod filters;
 pub mod fips;
+// Run the same advisory in the integration harness, which skips server unit tests.
+#[cfg(test)]
+#[path = "../../../crates/server/src/host_checks.rs"]
+mod host_checks;
 pub mod load;
 pub mod net;
 pub mod payload;

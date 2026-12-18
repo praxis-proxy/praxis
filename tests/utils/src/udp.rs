@@ -152,6 +152,11 @@ pub fn socket(address: &str) -> io::Result<UdpSocket> {
 ///
 /// Returns socket setup, send and startup timeout errors.
 pub fn wait_ready(addr: SocketAddr) -> io::Result<()> {
+    wait_ready_checked(addr, || {})
+}
+
+/// Check the server thread before sending each UDP readiness probe.
+pub(crate) fn wait_ready_checked(addr: SocketAddr, check: impl Fn()) -> io::Result<()> {
     let local = if addr.is_ipv4() { "127.0.0.1:0" } else { "[::1]:0" };
     let client = socket(local)?;
     client.set_read_timeout(Some(POLL_INTERVAL))?;
@@ -160,6 +165,7 @@ pub fn wait_ready(addr: SocketAddr) -> io::Result<()> {
     let start = Instant::now();
     let mut response = [0; 64];
     loop {
+        check();
         client.send_to(READY, addr)?;
         if client
             .recv_from(&mut response)
