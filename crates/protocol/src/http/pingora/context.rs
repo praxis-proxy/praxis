@@ -366,7 +366,8 @@ pub struct PingoraRequestCtx {
     /// for passive health recording in the `logging` hook.
     pub upstream_response_status: Option<u16>,
 
-    /// How the upstream gRPC call ended.
+    /// How the gRPC call ended, including a deadline that interrupted
+    /// delivery of the captured upstream status.
     ///
     /// Captured from the response trailers, or from the response header
     /// block of a Trailers-Only response. Held here rather than in the
@@ -578,6 +579,23 @@ macro_rules! filter_context {
 }
 
 impl PingoraRequestCtx {
+    /// A deadline can interrupt delivery after the upstream status was
+    /// captured. Replace that status for completion observers. Calls with
+    /// no status keep the access log's incomplete-request policy.
+    pub(in crate::http) fn record_local_expiry(&mut self) {
+        self.local_deadline_expired = true;
+        if self
+            .extensions
+            .get::<praxis_core::grpc::GrpcDeadline>()
+            .is_some_and(|deadline| deadline.is_expired())
+        {
+            self.response_delivery_complete = false;
+            if let Some(completion) = &mut self.grpc_completion {
+                *completion = praxis_core::grpc::GrpcStatusCode::DeadlineExceeded.into();
+            }
+        }
+    }
+
     /// Record the downstream connection's client and local addresses.
     ///
     /// IPv4-mapped IPv6 addresses are normalized to IPv4, and `client_addr`
@@ -947,6 +965,33 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    #[test]
+    fn local_expiry_replaces_only_a_captured_grpc_completion() {
+        use praxis_core::grpc::{GrpcCompletion, GrpcDeadline, GrpcStatusCode};
+
+        let mut ctx = default_ctx();
+        ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
+        ctx.record_local_expiry();
+        assert!(
+            ctx.grpc_completion.is_none(),
+            "an incomplete call has no captured status"
+        );
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", "0".parse().unwrap());
+        trailers.insert("grpc-message", "upstream".parse().unwrap());
+        trailers.insert("grpc-status-details-bin", "YQ==".parse().unwrap());
+        ctx.grpc_completion = GrpcCompletion::from_headers(&trailers);
+        ctx.response_delivery_complete = true;
+        ctx.record_local_expiry();
+        assert!(!ctx.response_delivery_complete);
+        let completion = ctx.grpc_completion.unwrap();
+        assert_eq!(completion.code(), Some(GrpcStatusCode::DeadlineExceeded));
+        assert_eq!(completion.raw_code(), 4);
+        assert!(completion.message().is_none());
+        assert!(completion.status_details_bin().is_none());
+    }
 
     #[test]
     fn default_state_has_no_client_addr() {

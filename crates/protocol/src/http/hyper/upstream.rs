@@ -199,7 +199,7 @@ fn check_deadline(ctx: &mut PingoraRequestCtx) -> Result<(), Failure> {
 
 /// Record the local timer firing separately from a transport timeout.
 pub(super) fn local_expiry(ctx: &mut PingoraRequestCtx) -> Failure {
-    ctx.local_deadline_expired = true;
+    ctx.record_local_expiry();
     expired()
 }
 

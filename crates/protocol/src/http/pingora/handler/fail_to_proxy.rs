@@ -66,6 +66,24 @@ pub(super) async fn execute(
     if let Some(rejection) = pending_rejection {
         return handle_pending_rejection(session, rejection, ctx).await;
     }
+    let source = e.esource();
+    // An upstream timeout on a call whose gRPC deadline has passed is that
+    // deadline firing, not a generic 504: the client asked for the call to
+    // be abandoned, and it expects DEADLINE_EXCEEDED rather than a
+    // transport error.
+    if !matches!(source, pingora_core::ErrorSource::Downstream)
+        && let Some(rejection) = deadline_timeout_rejection(&etype, ctx).await
+    {
+        if deadline_caps_phase(&etype, ctx) {
+            ctx.record_local_expiry();
+        }
+        if !final_response_written(session) {
+            warn!("upstream attempt cancelled by the gRPC deadline");
+            crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection).await;
+            return done(200);
+        }
+    }
+
     let formatter = ctx.extensions.get::<ErrorResponseFormatterHandle>();
     let grpc = ctx.extensions.get::<praxis_filter::GrpcErrorMapping>();
 
@@ -73,22 +91,8 @@ pub(super) async fn execute(
         return handle_http_status(session, code, formatter, grpc).await;
     }
 
-    let source = e.esource();
     if matches!(source, pingora_core::ErrorSource::Downstream) {
         return handle_downstream(session, &etype, formatter, grpc).await;
-    }
-
-    // An upstream timeout on a call whose gRPC deadline has passed is that
-    // deadline firing, not a generic 504: the client asked for the call to
-    // be abandoned, and it expects DEADLINE_EXCEEDED rather than a
-    // transport error.
-    if let Some(rejection) = deadline_timeout_rejection(&etype, ctx).await {
-        ctx.local_deadline_expired |= deadline_caps_phase(&etype, ctx);
-        if !final_response_written(session) {
-            warn!("upstream attempt cancelled by the gRPC deadline");
-            crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection).await;
-            return done(200);
-        }
     }
 
     let err = classify_error(&etype, source);

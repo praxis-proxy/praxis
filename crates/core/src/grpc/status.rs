@@ -320,6 +320,17 @@ pub struct GrpcCompletion {
     status_details_bin: Option<String>,
 }
 
+impl From<GrpcStatusCode> for GrpcCompletion {
+    /// A local completion has no message or details from the upstream.
+    fn from(code: GrpcStatusCode) -> Self {
+        Self {
+            code: Some(code),
+            raw_code: code.as_u32(),
+            ..Self::default()
+        }
+    }
+}
+
 impl GrpcCompletion {
     /// Extract the gRPC completion status from a trailer or header map.
     ///

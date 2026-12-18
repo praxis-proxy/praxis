@@ -25,10 +25,11 @@ use praxis_test_utils::{
 /// Hold the first matching hook open until its caller cancels it.
 struct Pause {
     calls: Arc<AtomicUsize>,
-    health: mpsc::Sender<bool>,
+    completion: mpsc::Sender<(bool, Option<u32>)>,
 }
 
 impl Pause {
+    /// Suspend the first invocation so an unexpected retry can finish.
     async fn first_call(&self) {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             std::future::pending::<()>().await;
@@ -103,11 +104,13 @@ impl HttpFilter for Pause {
                 .and_then(|registry| registry.get("rpc"))
                 .and_then(|cluster| cluster.endpoints().first())
                 .is_some_and(praxis_core::health::EndpointHealth::is_healthy);
-            let _sent = self.health.send(healthy);
+            let code = ctx.grpc_completion().map(praxis_core::grpc::GrpcCompletion::raw_code);
+            let _sent = self.completion.send((healthy, code));
         }
     }
 }
 
+/// Configure HTTP/2 upstream, reset retries and a one-failure health threshold.
 fn config(port: u16, retries: u32) -> Config {
     let proxy = free_port();
     Config::from_yaml(&format!(
@@ -151,11 +154,12 @@ insecure_options:
     .unwrap()
 }
 
+/// Run one RPC and observe the endpoint after passive health accounting.
 fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, bool) {
     let backend = start_grpc_backend(response);
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
-    let (health, completed) = mpsc::channel();
+    let (completion, completed) = mpsc::channel();
     let mut registry = FilterRegistry::with_builtins();
     registry
         .register(
@@ -163,7 +167,7 @@ fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, b
             FilterFactory::Http(Arc::new(move |_| {
                 Ok(Box::new(Pause {
                     calls: Arc::clone(&count),
-                    health: health.clone(),
+                    completion: completion.clone(),
                 }))
             })),
         )
@@ -187,17 +191,25 @@ fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, b
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{raw}");
     }
     assert_eq!(parse_status(&raw), 200, "{raw}");
-    let healthy = completed
+    let (healthy, code) = completed
         .recv_timeout(Duration::from_secs(3))
         .expect("completion after passive health observation");
+    if path == "/trailers" {
+        assert_eq!(code, Some(4), "trailer completion must report DEADLINE_EXCEEDED");
+    }
     (raw, healthy)
 }
 
+/// Check the client status and endpoint health before response commitment.
 fn expect_deadline(path: &str, retries: u32) {
     let (raw, healthy) = cancelled_call(path, retries, GrpcBackend::ok());
     assert!(healthy, "local expiry during {path} must not eject the endpoint");
     assert!(raw.to_ascii_lowercase().contains("\r\ngrpc-status: 4\r\n"), "{raw}");
 }
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
 
 #[test]
 fn pending_upload_preserves_deadline_status() {

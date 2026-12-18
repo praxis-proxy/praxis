@@ -190,7 +190,7 @@ pub(super) fn check_deadline(ctx: &mut PingoraRequestCtx) -> pingora_core::Resul
 /// Remember why the attempt stopped before handing the timeout to Pingora.
 #[cfg(feature = "pingora")]
 pub(super) fn local_expiry(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
-    ctx.local_deadline_expired = true;
+    ctx.record_local_expiry();
     expired()
 }
 
