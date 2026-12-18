@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
+  canonical form of a request path: `/` runs merged, `.` segments dropped,
+  escapes of unreserved characters decoded, other escapes in uppercase hex,
+  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
+  segment, or an escaped slash under `EscapedSlashes::Reject` has no
+  canonical form. Nothing calls them yet, so request handling and config
+  loading are unchanged.
+
 - `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
   build, so a policy can `fetch` metadata without the whole `policy-builtins`
   bundle.

@@ -3597,6 +3597,7 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "praxis-proxy-tls",
+ "proptest",
  "quixotic-plecostomus-core",
  "quixotic-plecostomus-http",
  "rand 0.10.5",
