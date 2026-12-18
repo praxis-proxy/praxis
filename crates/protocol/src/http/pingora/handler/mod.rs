@@ -874,11 +874,13 @@ mod tests {
             health_util::record_passive_health(&pipeline, Some(&timeout), &ctx);
             assert!(endpoint.is_healthy(), "local cancellation must not count as failure");
         }
-        // Trailer cancellation can end without a transport error.
         health_util::record_passive_health(&pipeline, None, &ctx);
         ctx.upstream_response_status = Some(503);
         health_util::record_passive_health(&pipeline, None, &ctx);
-        assert!(!endpoint.is_healthy(), "the 503 must count as the second real failure");
+        assert!(
+            !endpoint.is_healthy(),
+            "trailer cancellation without a transport error must preserve the first failure so the 503 counts as the second"
+        );
     }
 
     #[test]
