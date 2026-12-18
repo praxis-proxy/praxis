@@ -153,8 +153,8 @@ async fn drain(
     loop {
         let progress = upload.flush(session, SEND_SLICE).await;
         if let Some(failure) = upload.stalled_read(read_timeout) {
-            let timeout = UploadEnd::Upstream(failure);
-            return peek_head(session).now_or_never().unwrap_or(Err(timeout));
+            let head = peek_head(session).now_or_never().transpose()?;
+            return head.filter(|ready| *ready).ok_or(UploadEnd::Upstream(failure));
         }
         match progress {
             Ok(Flush::Done) => return Ok(false),
@@ -703,6 +703,38 @@ mod tests {
             assert!(futures::poll!(&mut work).is_pending());
             tokio::time::sleep_until(end.into()).await;
             assert_earlier_timeout(work.now_or_never().expect("the timer is already due"), &flight, end);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_poll_only_a_final_head_displaces_a_blocked_upload_timeout() {
+        for (reply, status) in [
+            (b"HTTP/1.1 103 Early Hints\r\n\r\n".as_slice(), 103),
+            (
+                b"HTTP/1.1 413 Payload Too Large\r\ncontent-length: 0\r\n\r\n".as_slice(),
+                413,
+            ),
+        ] {
+            let upstream = Upstream::answering_early(reply).await;
+            let (_connector, mut session) = session_to(&upstream, Method::POST).await;
+            let mut flight = Flight::for_tests(empty_pipeline());
+            let (mut upload, _client) = streaming_upload(&flight.ctx).await;
+            queue_unread_body(&mut upload, &mut flight).await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while matches!(upload.flush(&mut session, SEND_SLICE).await, Ok(Flush::Taken)) {}
+            })
+            .await
+            .unwrap();
+            assert!(upload.has_outgoing());
+            let result = drain(&mut upload, &mut session, Some(Duration::ZERO)).await;
+            assert_eq!(session.response_head().unwrap().status, status);
+            if status == 103 {
+                assert!(
+                    matches!(result, Err(UploadEnd::Upstream(failure)) if failure.kind == FailureKind::ReadTimeout)
+                );
+            } else {
+                assert!(matches!(result, Ok(true)));
+            }
         }
     }
 
