@@ -78,12 +78,37 @@ struct RulePath {
     /// The configured path.
     path: String,
 
-    /// Whether the rule is a segment prefix rather than an exact path.
-    prefix: bool,
+    /// How the rule matches the path.
+    matcher: Matcher,
 
     /// Whether the rule is a router rule, which matches a rewritten path
     /// when one is set.
     routed: bool,
+}
+
+/// How a rule path matches the request path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Matcher {
+    /// An exact `path`.
+    Exact,
+
+    /// A `path_prefix` on a rule that also takes an exact `path`.
+    Prefix,
+
+    /// A `path_prefix` on a rule that takes no exact `path`, such as a
+    /// `head_classifier` rule.
+    PrefixOnly,
+}
+
+impl Matcher {
+    /// The matcher for `key` on a rule whose path keys are `path_keys`.
+    fn for_key(key: &str, path_keys: &[&str]) -> Self {
+        match (key == "path_prefix", path_keys.contains(&"path")) {
+            (false, _) => Self::Exact,
+            (true, true) => Self::Prefix,
+            (true, false) => Self::PrefixOnly,
+        }
+    }
 }
 
 /// What collecting one listener's chains found.
@@ -181,7 +206,7 @@ fn rule_list_paths(chain: &str, at: &str, entry: &FilterEntry, found: &mut Colle
                         chain: chain.to_owned(),
                         key: format!("{at}.{list_key}[{idx}].{key}"),
                         path: path.to_owned(),
-                        prefix: *key == "path_prefix",
+                        matcher: Matcher::for_key(key, path_keys),
                         routed: filter_type == "router",
                     });
                 }
@@ -204,7 +229,7 @@ fn condition_paths(chain: &str, at: &str, conditions: &[Condition], found: &mut 
                     chain: chain.to_owned(),
                     key: format!("{at}[{idx}].{kind}.{key}"),
                     path: path.clone(),
-                    prefix: key == "path_prefix",
+                    matcher: Matcher::for_key(key, &["path", "path_prefix"]),
                     routed: false,
                 });
             }
@@ -235,16 +260,19 @@ fn check_path(listener: &Listener, rule: &RulePath) -> Result<(), ProxyError> {
 /// The spelling to use instead of `rule`, whose canonical form is
 /// `canonical`. A prefix matcher ignores one trailing `/`, so a prefix whose
 /// matched part canonicalizes to a path ending in `/` has no prefix spelling
-/// that matches the same canonical requests.
+/// that matches the same canonical requests. An exact `path` is offered only
+/// when the rule type takes one.
 fn replacement(rule: &RulePath, canonical: &str) -> String {
     let matched = rule.path.strip_suffix('/').unwrap_or(&rule.path);
     match canonicalize_path(matched, EscapedSlashes::Keep) {
-        Ok(base) if rule.prefix && base.ends_with('/') => {
+        Ok(base) if rule.matcher != Matcher::Exact && base.ends_with('/') => {
             let subtree = base.strip_suffix('/').filter(|rest| !rest.is_empty()).unwrap_or("/");
-            format!(
-                "no path_prefix matches the same requests once paths are canonical; use path: '{base}' \
-                 for that path alone, or path_prefix: '{subtree}' for everything under it"
-            )
+            let alternatives = if rule.matcher == Matcher::Prefix {
+                format!("use path: '{base}' for that path alone, or path_prefix: '{subtree}' for everything under it")
+            } else {
+                format!("this rule takes no exact path; path_prefix: '{subtree}' matches everything under it")
+            };
+            format!("no path_prefix matches the same requests once paths are canonical; {alternatives}")
         },
         Ok(_) | Err(_) => format!("use '{canonical}' instead"),
     }
@@ -400,6 +428,20 @@ mod tests {
             keep_err.contains("no path_prefix matches the same requests"),
             "keep gives the same guidance: {keep_err}"
         );
+    }
+
+    #[test]
+    fn classifier_prefix_hint_offers_no_exact_path() {
+        let filters = "      - filter: head_classifier\n        rules:\n          - path_prefix: \"/a%2F//\"\n            class: restricted\n";
+        for listener in [CANONICAL, KEEP] {
+            let err = load_err(&config(&[listener], filters));
+            assert!(
+                err.contains("no path_prefix matches the same requests")
+                    && err.contains("this rule takes no exact path; path_prefix: '/a%2F' matches everything under it")
+                    && !err.contains("path: '/a%2F/'"),
+                "a head_classifier rule is not told to use path: {err}"
+            );
+        }
     }
 
     #[test]
