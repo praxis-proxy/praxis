@@ -439,16 +439,13 @@ impl ProxyHttp for PingoraHttpHandler {
         // hook logs them and forwards the trailers anyway. Run deadline-bound
         // work here so expiry drops the exchange without awaiting shutdown.
         if let Some(deadline) = retry_util::grpc_deadline(ctx) {
-            let pipeline = ctx.pipeline(&self.pipeline);
-            let work = Box::pin(deliver_trailers(&pipeline, session, upstream_trailers, ctx).instrument(span));
+            let work = self.response_trailer_filter(session, upstream_trailers, ctx);
             let Some(result) = retry_util::within_grpc_deadline(Some(deadline), work).await else {
                 praxis_filter::cancel_download_pace(&mut ctx.extensions);
                 ctx.response_delivery_complete = false;
                 return Err(upstream_peer::local_expiry(ctx));
             };
-            if let Some(body) = result? {
-                ctx.extensions.insert(PreparedTrailerBody(body));
-            }
+            ctx.extensions.insert(PreparedTrailerBody(result?));
         }
         Ok(())
     }
@@ -462,15 +459,37 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
-        if retry_util::grpc_deadline(ctx).is_some() {
-            return Ok(ctx
-                .extensions
-                .remove::<PreparedTrailerBody>()
-                .map(|prepared| prepared.0));
+        if let Some(prepared) = ctx.extensions.remove::<PreparedTrailerBody>() {
+            return Ok(prepared.0);
         }
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
-        Box::pin(deliver_trailers(&pipeline, session, upstream_trailers, ctx).instrument(span)).await
+        async {
+            let hooks = run_trailer_hooks(&pipeline, upstream_trailers, ctx);
+            let produced = match request_filter::run_response_until_downstream_closes(session, hooks).await {
+                Ok(Ok(produced)) => produced,
+                Err(closed) => {
+                    // Pingora logs an error from this hook and forwards the
+                    // trailers anyway, so end the response here instead.
+                    request_filter::record_downstream_close(ctx, &closed);
+                    session.as_downstream_mut().shutdown().await;
+                    return Ok(None);
+                },
+                Ok(Err(error)) => {
+                    debug!(%error, "synthetic response EOF failed; aborting downstream");
+                    abort_trailer_delivery(session, ctx).await;
+                    return Ok(None);
+                },
+            };
+            hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
+            let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
+            if delivery.is_err() {
+                abort_trailer_delivery(session, ctx).await;
+            }
+            delivery
+        }
+        .instrument(span)
+        .await
     }
 
     async fn response_body_filter(
@@ -833,41 +852,8 @@ fn retry_is_final(session: &Session, error: &pingora_core::Error, ctx: &PingoraR
         || session.response_written().is_some_and(fail_to_proxy::is_final_response)
 }
 
-/// Body bytes produced by deadline-bound trailer hooks for Pingora's
-/// downstream trailer callback. Ordinary forwarded trailers need no copy.
-struct PreparedTrailerBody(Bytes);
-
-/// Run trailer hooks and finish the downstream write.
-async fn deliver_trailers(
-    pipeline: &FilterPipeline,
-    session: &mut Session,
-    upstream_trailers: &mut http::HeaderMap,
-    ctx: &mut PingoraRequestCtx,
-) -> Result<Option<Bytes>> {
-    let hooks = run_trailer_hooks(pipeline, upstream_trailers, ctx);
-    let work = request_filter::run_response_until_downstream_closes(session, hooks);
-    let produced = match work.await {
-        Ok(Ok(produced)) => produced,
-        Err(closed) => {
-            // Pingora logs an error from this hook and forwards the
-            // trailers anyway, so end the response here instead.
-            request_filter::record_downstream_close(ctx, &closed);
-            session.as_downstream_mut().shutdown().await;
-            return Ok(None);
-        },
-        Ok(Err(error)) => {
-            debug!(%error, "synthetic response EOF failed; aborting downstream");
-            abort_trailer_delivery(session, ctx).await;
-            return Ok(None);
-        },
-    };
-    hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
-    let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
-    if delivery.is_err() {
-        abort_trailer_delivery(session, ctx).await;
-    }
-    delivery
-}
+/// The downstream callback consumes this result once, even for unchanged trailers.
+struct PreparedTrailerBody(Option<Bytes>);
 
 /// Run the trailer filters, or only the synthetic end of stream when no
 /// filter reads trailers.
