@@ -73,7 +73,7 @@ RUN --mount=type=cache,id=praxis-fips-registry,target=/cargo/registry \
 # commit the Makefile installs on the host (FIPS_CHECK_REV; make fips-deps
 # checks the two match), built here with Red Hat's toolchain. Installed under
 # /usr/local so it is on PATH for whichever user runs the image.
-ARG CARGO_FIPS_CHECK_REV=b55bdc15318b77f1c3f82a1675192852154b9daa
+ARG CARGO_FIPS_CHECK_REV=de65a319a9e6408536a094d645578dabb312a8e1
 RUN --mount=type=cache,id=praxis-fips-registry,target=/cargo/registry \
     --mount=type=cache,id=praxis-fips-git,target=/cargo/git \
     cargo install --locked --git https://github.com/praxis-proxy/cargo-fips-check \

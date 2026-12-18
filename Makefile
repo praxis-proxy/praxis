@@ -479,7 +479,7 @@ XTASK_FIPS              := cargo run -q -p xtask --no-default-features --
 # use. The stamp names the revision, so moving FIPS_CHECK_REV reinstalls.
 # Containerfile.fips installs the same revision (fips-deps checks they match).
 FIPS_CHECK_REPO         := https://github.com/praxis-proxy/cargo-fips-check
-FIPS_CHECK_REV          := b55bdc15318b77f1c3f82a1675192852154b9daa
+FIPS_CHECK_REV          := de65a319a9e6408536a094d645578dabb312a8e1
 FIPS_TOOLS_DIR          := $(FIPS_TARGET_DIR)/tools
 FIPS_CHECK_INSTALLED    := $(FIPS_TOOLS_DIR)/bin/cargo-fips-check
 FIPS_CHECK              ?= $(FIPS_CHECK_INSTALLED)
