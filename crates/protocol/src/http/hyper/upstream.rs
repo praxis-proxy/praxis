@@ -15,7 +15,7 @@ use http::{Response, Version};
 use praxis_core::{
     connectivity::ConnectionOptions,
     egress::{
-        Connector as _, PeerSpec, Session as _,
+        Connector as _, EgressError, PeerSpec, Session as _,
         hyper::{HyperConnector, HyperSession},
     },
 };
@@ -38,9 +38,7 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
-        retry_util::{
-            check_deadline, connect_failure_retry, grpc_deadline, race_deadline, wait_for_retry, within_grpc_deadline,
-        },
+        retry_util::{check_deadline, connect_failure_retry, grpc_deadline, race_deadline, wait_for_retry},
         upstream_peer::prepare_attempt,
         upstream_request::reseed_retry_body,
     },
@@ -184,6 +182,11 @@ pub(super) fn local_expiry(ctx: &mut PingoraRequestCtx) -> Failure {
     Failure::new(FailureKind::ReadTimeout, "request deadline expired")
 }
 
+/// Only an earlier transport timer survives a late poll of connection setup.
+fn setup_timely(result: &Result<HyperSession, EgressError>, end: Instant) -> bool {
+    Instant::now() < end || matches!(result, Err(EgressError::SetupTimeout(at, _)) if *at < end)
+}
+
 /// Dial `peer` through the shared connector.
 async fn connect(
     listener: &ListenerShared,
@@ -192,7 +195,9 @@ async fn connect(
     peer: &PeerSpec,
 ) -> Result<HyperSession, Outcome> {
     let dial = Box::pin(listener.connector.connect(peer, peer.connection.connect_budget()));
-    let Some(result) = within_grpc_deadline(grpc_deadline(&flight.ctx), dial).await else {
+    let end = grpc_deadline(&flight.ctx);
+    let result = race_deadline(end, dial).await;
+    let Some(result) = result.filter(|result| end.is_none_or(|at| setup_timely(result, at))) else {
         return Err(Outcome::Failed(local_expiry(&mut flight.ctx)));
     };
     match result {
@@ -637,6 +642,81 @@ mod tests {
             assert!(matches!(work.await, Outcome::Failed(failure) if failure.kind == FailureKind::ReadTimeout));
             assert_eq!(flight.ctx.local_deadline_expired, local);
             assert_eq!(flight.ctx.retries, 0);
+        }
+    }
+
+    #[test]
+    fn setup_timer_must_be_strictly_earlier() {
+        let end = Instant::now();
+        let error = EgressError::SetupTimeout(end, "TCP timeout".to_owned());
+        assert!(!setup_timely(&Err(error), end));
+        assert!(!setup_timely(
+            &Err(EgressError::Connect("connection timeout".to_owned())),
+            end
+        ));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compare the same stalled handshake in both timer orders"
+    )]
+    async fn setup_timer_survives_a_late_poll_only_when_earlier() {
+        use praxis_tls::{CachedClusterTls, ClusterTls};
+        use tokio::io::AsyncReadExt as _;
+
+        praxis_tls::provider::install();
+        for (setup_ms, local) in [(100, false), (800, true)] {
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = PeerSpec::new(backend.local_addr().unwrap(), true, "localhost");
+            // Keep system trust-store loading out of the timed handshake.
+            peer.tls_config = Some(
+                CachedClusterTls::try_from_config(&ClusterTls {
+                    verify: false,
+                    ..ClusterTls::default()
+                })
+                .unwrap(),
+            );
+            Arc::make_mut(&mut peer.connection).total_connection_timeout = Some(Duration::from_millis(setup_ms));
+            let listener = listener_shared();
+            let (mut flight, upload, _client) = routed_to_two_endpoints().await;
+            let end = Instant::now().checked_add(Duration::from_millis(300)).unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let mut work = Box::pin(connect(&listener, &mut flight, &upload, &peer));
+            let hello = async {
+                let (mut socket, _remote) = backend.accept().await.unwrap();
+                socket.read_exact(&mut [0; 1]).await.unwrap();
+                socket
+            };
+            let _socket = tokio::select! {
+                socket = hello => Some(socket),
+                _result = &mut work => None,
+            }
+            .expect("TLS handshake must be pending");
+            tokio::time::sleep_until(end.into()).await;
+            let failure = work
+                .await
+                .err()
+                .and_then(|outcome| match outcome {
+                    Outcome::Failed(failure) => Some(failure),
+                    Outcome::Answered(_) | Outcome::Retry(_) | Outcome::Reply(_) | Outcome::Close => None,
+                })
+                .expect("setup timeout");
+
+            assert_eq!(flight.ctx.local_deadline_expired, local);
+            assert_eq!(
+                failure.kind,
+                if local {
+                    FailureKind::ReadTimeout
+                } else {
+                    FailureKind::ConnectTimeout
+                }
+            );
+            let response = fail(flight, &failure).await.unwrap();
+            assert_eq!(response.headers().get("grpc-status").unwrap(), "4");
         }
     }
 

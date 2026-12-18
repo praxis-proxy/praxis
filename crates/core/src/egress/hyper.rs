@@ -575,7 +575,7 @@ mod tests {
         let result = connector.connect(&peer, Duration::from_secs(5)).await;
 
         assert!(
-            matches!(&result, Err(EgressError::Connect(message)) if message.contains("total connection timeout")),
+            matches!(&result, Err(EgressError::SetupTimeout(_, message)) if message.contains("total connection timeout")),
             "a stalled handshake must trip the total connection timeout: {result:?}"
         );
     }

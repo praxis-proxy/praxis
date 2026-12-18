@@ -64,6 +64,7 @@ impl Failure {
     pub(super) fn connect(err: &EgressError) -> Self {
         let kind = match err {
             EgressError::Connect(message) => connect_kind(message),
+            EgressError::SetupTimeout(..) => FailureKind::ConnectTimeout,
             EgressError::Io(message) | EgressError::Refused(message) | EgressError::Aborted(message) => {
                 exchange_kind(message)
             },
@@ -91,6 +92,7 @@ impl Failure {
                 exchange_kind(message)
             },
             EgressError::Connect(message) => connect_kind(message),
+            EgressError::SetupTimeout(..) => FailureKind::ConnectTimeout,
             EgressError::InvalidRequest(_) | EgressError::Unavailable => FailureKind::Internal,
             _ => FailureKind::ReadError,
         };

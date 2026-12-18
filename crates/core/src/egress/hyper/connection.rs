@@ -381,13 +381,27 @@ struct IdleState {
 // Dialing
 // -----------------------------------------------------------------------------
 
+/// If both timers expired, the inner TCP error can reach us before the total timeout.
+async fn setup_timer<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, EgressError>>,
+) -> Result<Result<T, EgressError>, std::time::Instant> {
+    let Some(at) = Instant::now().checked_add(limit) else {
+        return Ok(work.await);
+    };
+    let result = tokio::time::timeout_at(at, work).await.map_err(|_err| at.into_std())?;
+    if matches!(&result, Err(EgressError::SetupTimeout(inner, _)) if at.into_std() < *inner) {
+        return Err(at.into_std());
+    }
+    Ok(result)
+}
+
 /// Open a new connection to `peer`.
 ///
 /// # Errors
 ///
 /// [`EgressError::Connect`] when the TCP connect, the TLS handshake or the
-/// HTTP handshake fails, or a setup timeout expires first; the message names
-/// the timeout.
+/// HTTP handshake fails, or [`EgressError::SetupTimeout`] for a setup timer.
 ///
 /// [`EgressError::Connect`]: EgressError::Connect
 pub(super) async fn dial(
@@ -395,14 +409,15 @@ pub(super) async fn dial(
     tls: &TlsConfigs,
     timeouts: SetupTimeouts,
 ) -> Result<Connection, EgressError> {
-    tokio::time::timeout(timeouts.total, establish(peer, tls, timeouts.connect))
+    setup_timer(timeouts.total, establish(peer, tls, timeouts.connect))
         .await
-        .map_err(|_elapsed| {
-            EgressError::Connect(format!(
+        .map_err(|at| {
+            let message = format!(
                 "total connection timeout ({} ms) expired dialing {}",
                 timeouts.total.as_millis(),
                 peer.address
-            ))
+            );
+            EgressError::SetupTimeout(at, message)
         })?
 }
 
@@ -437,14 +452,15 @@ async fn establish(peer: &PeerSpec, tls: &TlsConfigs, connect_timeout: Duration)
 
 /// Connect to `address` within `limit`.
 async fn connect_tcp(address: SocketAddr, limit: Duration) -> Result<TcpStream, EgressError> {
-    let stream = tokio::time::timeout(limit, TcpStream::connect(address))
+    let stream = setup_timer(limit, async { Ok(TcpStream::connect(address).await) })
         .await
-        .map_err(|_elapsed| {
-            EgressError::Connect(format!(
+        .map_err(|at| {
+            let message = format!(
                 "connection timeout ({} ms) expired connecting to {address}",
                 limit.as_millis()
-            ))
-        })?
+            );
+            EgressError::SetupTimeout(at, message)
+        })??
         .map_err(|err| EgressError::Connect(format!("connecting to {address} failed: {err}")))?;
 
     if let Err(err) = stream.set_nodelay(true) {
@@ -658,6 +674,32 @@ fn log_end(result: hyper::Result<()>, peer_address: SocketAddr) {
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn setup_timer_keeps_the_earlier_nested_deadline_after_a_late_poll() {
+        for (total, tcp, outer) in [(50, 150, true), (150, 50, false), (50, 50, false)] {
+            let start = Instant::now();
+            let connect = async {
+                let pending = std::future::pending::<Result<TcpStream, EgressError>>();
+                setup_timer(Duration::from_millis(tcp), pending)
+                    .await
+                    .map_err(|at| EgressError::SetupTimeout(at, "TCP".to_owned()))?
+            };
+            let mut dial = Box::pin(setup_timer(Duration::from_millis(total), connect));
+            assert!(
+                dial.as_mut()
+                    .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let due = start.checked_add(Duration::from_millis(50)).unwrap().into_std();
+            if outer {
+                assert_eq!(dial.await.unwrap_err(), due);
+            } else {
+                assert!(matches!(dial.await, Ok(Err(EgressError::SetupTimeout(at, _))) if at == due));
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     #[expect(
