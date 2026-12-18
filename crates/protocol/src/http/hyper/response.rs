@@ -227,6 +227,7 @@ fn record_upstream_head(ctx: &mut PingoraRequestCtx, response: &praxis_filter::R
     let status = response.status.as_u16();
     ctx.connection_upgraded = false;
     ctx.upstream_response_status = Some(status);
+    ctx.response_endpoint_index = ctx.selected_endpoint_index;
     praxis_core::subrequest::record_http_client_status(&ctx.upstream_client_span, status);
     response_trailers::capture(&response.headers, ctx);
     is_bodyless(ctx, response.status)
@@ -783,6 +784,7 @@ mod tests {
     #[test]
     fn recording_the_head_notes_the_status_and_a_trailers_only_grpc_status() {
         let mut ctx = ctx_for(Method::POST);
+        ctx.selected_endpoint_index = Some(1);
         ctx.connection_upgraded = true;
         let mut response = praxis_filter::Response {
             headers: HeaderMap::new(),
@@ -793,6 +795,7 @@ mod tests {
         let bodyless = record_upstream_head(&mut ctx, &response);
 
         assert!(!bodyless, "a 200 to a POST has a body");
+        assert_eq!(ctx.response_endpoint_index, Some(1));
         assert_eq!(ctx.upstream_response_status, Some(200), "the status is recorded");
         assert!(!ctx.connection_upgraded, "this backend never upgrades");
         assert!(ctx.grpc_completion.is_some(), "a gRPC status in the head is captured");

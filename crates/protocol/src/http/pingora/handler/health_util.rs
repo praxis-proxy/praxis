@@ -57,7 +57,8 @@ pub(in crate::http) fn record_passive_health_outcome(
     let Some(cluster_name) = cluster_name else {
         return;
     };
-    let Some(idx) = ctx.selected_endpoint_index else {
+    let retained = ctx.response_endpoint_index.filter(|_| ctx.local_deadline_expired);
+    let Some(idx) = retained.or(ctx.selected_endpoint_index) else {
         return;
     };
     let Some(registry) = pipeline.health_registry() else {

@@ -366,6 +366,9 @@ pub struct PingoraRequestCtx {
     /// for passive health recording in the `logging` hook.
     pub upstream_response_status: Option<u16>,
 
+    /// Endpoint that supplied the retained status, even after retry reselection.
+    pub(in crate::http) response_endpoint_index: Option<usize>,
+
     /// How the gRPC call ended, including a deadline that interrupted
     /// delivery of the captured upstream status.
     ///
@@ -897,6 +900,7 @@ impl Default for PingoraRequestCtx {
             response_body_released: false,
             response_header_snapshot: None,
             upstream_response_status: None,
+            response_endpoint_index: None,
             grpc_completion: None,
             response_phase_done: false,
             response_delivery_complete: false,

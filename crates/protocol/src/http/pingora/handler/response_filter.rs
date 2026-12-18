@@ -48,6 +48,7 @@ pub(super) async fn execute(
     let is_final = super::fail_to_proxy::is_final_response(upstream_response);
     if is_final {
         ctx.upstream_response_status = Some(upstream_response.status.as_u16());
+        ctx.response_endpoint_index = ctx.selected_endpoint_index;
         praxis_core::subrequest::record_http_client_status(
             &ctx.upstream_client_span,
             upstream_response.status.as_u16(),
@@ -715,6 +716,24 @@ mod tests {
         let result = execute(&pipeline, &mut upstream_response, &mut ctx).await;
 
         assert!(result.is_ok(), "empty pipeline should pass through without error");
+    }
+
+    #[tokio::test]
+    async fn reselected_expiry_retains_the_endpoint_of_the_last_final_status() {
+        let pipeline = make_pipeline();
+        let mut ctx = make_ctx();
+        let mut first = pingora_http::ResponseHeader::build(503, None).unwrap();
+        ctx.selected_endpoint_index = Some(0);
+        execute(&pipeline, &mut first, &mut ctx).await.unwrap();
+        ctx.selected_endpoint_index = Some(1);
+        let mut interim = pingora_http::ResponseHeader::build(103, None).unwrap();
+        execute(&pipeline, &mut interim, &mut ctx).await.unwrap();
+        assert_eq!(ctx.upstream_response_status, Some(503));
+        assert_eq!(ctx.response_endpoint_index, Some(0));
+        let mut final_head = pingora_http::ResponseHeader::build(502, None).unwrap();
+        execute(&pipeline, &mut final_head, &mut ctx).await.unwrap();
+        assert_eq!(ctx.upstream_response_status, Some(502));
+        assert_eq!(ctx.response_endpoint_index, Some(1));
     }
 
     #[tokio::test]
