@@ -117,8 +117,9 @@
 //! is withheld; unsupported encodings are rejected before the final headers
 //! are committed. A provider can omit or relabel the media type, so this is
 //! a declared-format contract rather than proof of every output format.
-//! Empty/bodyless, non-JSON, provider-error and SSE responses keep their
-//! existing behavior. Output text projection covers Chat and legacy choices,
+//! The filter rejects a body-bearing upstream SSE response before sending
+//! any event when the model has an output check that needs a complete response.
+//! Output text projection covers Chat and legacy choices,
 //! Chat function arguments, Responses message text and function arguments,
 //! and Anthropic top-level content; it does not inspect arbitrary JSON fields.
 //! A host filter may also provide [`PolicyResponseContext`] after observing a

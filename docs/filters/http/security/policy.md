@@ -121,6 +121,8 @@ The CMF prompt text that policy steps and scanners read is projected from `syste
 
 `body_access: read_write` enables the JSON-RPC re-serialization round-trip so policy field mutators (`redact()`, `assign()`) rewrite the upstream request body and the downstream response. It also enables `cmf.llm_output` for non-streaming inference responses. Policy field mutators do not rewrite inference bodies.
 
+When the upstream returns `text/event-stream` for a model with an output check that needs a complete response, the filter returns HTTP 403 with `llm.streaming_response_unsupported` before sending any event. This also applies under `read_only` and when the request omits `stream`.
+
 Host filters can provide trusted response metadata through `PolicyResponseContext`. The `cmf.llm_output` hook evaluates `custom.*` values at end of stream, including under `read_only`, and returns plugin-written values through `PolicyResponseOutput`. This path neither buffers nor exposes response content. A host filter that supplies the context must run after `policy` in the filter chain, since response-body filters execute in reverse order.
 
 `body_access: read_write` also enables response-phase `tool:`, `prompt:`, and `resource:` rules, including attribute-only `post_invocation` rules. Under `read_only`, these rules are skipped and a warning is emitted. A response-only route adds no request-phase route rule; identity checks and `global` policy still apply.

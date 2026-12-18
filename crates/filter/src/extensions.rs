@@ -46,6 +46,50 @@ pub struct ClientResponseHeadersCommitted;
 #[derive(Clone, Copy, Debug)]
 pub struct ResponseTrailersPending;
 
+/// Media type of the original response head, before response filters can edit it.
+#[cfg(feature = "policy-engine")]
+#[derive(Default)]
+pub(crate) struct InferenceResponseHead {
+    /// Whether the upstream declared SSE. No value until the response phase runs.
+    event_stream: Option<bool>,
+}
+
+#[cfg(feature = "policy-engine")]
+impl InferenceResponseHead {
+    /// Capture the original response when an inference filter requested it.
+    pub(crate) fn capture(ctx: &mut crate::HttpFilterContext<'_>) {
+        if let Some(original) = ctx.extensions.get_mut::<Self>() {
+            original.event_stream = ctx
+                .response_header
+                .as_ref()
+                .map(|response| Self::headers_are_event_stream(&response.headers));
+        }
+    }
+
+    /// Use the original media type, or the current one when invoked directly.
+    pub(crate) fn is_event_stream(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .and_then(|head| head.event_stream)
+            .unwrap_or_else(|| {
+                ctx.response_header
+                    .as_ref()
+                    .is_some_and(|response| Self::headers_are_event_stream(&response.headers))
+            })
+    }
+
+    /// Whether the received headers declare the event stream media type.
+    fn headers_are_event_stream(headers: &http::HeaderMap) -> bool {
+        headers.get_all(http::header::CONTENT_TYPE).iter().any(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+    }
+}
+
 /// Endpoint whose connected upstream exchange reached request forwarding.
 ///
 /// Published by an HTTP adapter after a successful connection and request-head

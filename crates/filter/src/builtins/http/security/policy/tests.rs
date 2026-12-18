@@ -6774,6 +6774,20 @@ routes:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
+/// Write a policy that observes trusted metadata without also checking content.
+fn write_llm_metadata_only_config(deny: bool) -> (TempDir, String) {
+    let (dir, path) = write_llm_response_context_config(deny);
+    let yaml = std::fs::read_to_string(&path)
+        .expect("read response-context policy")
+        .replace("        - \"require(completion.tokens.total > 100)\"\n", "")
+        .replace(
+            "deny('metadata denied', 'metadata_denied')",
+            "!exists(custom.allowed): deny('metadata denied', 'metadata_denied')",
+        );
+    std::fs::write(&path, yaml).expect("write metadata-only policy");
+    (dir, path)
+}
+
 /// Write a hook-dispatch policy whose plugin-local state crosses LLM phases.
 fn write_llm_hook_response_context_config() -> (TempDir, String) {
     let (dir, path) = write_llm_response_context_config(false);
@@ -7325,7 +7339,7 @@ async fn the_parsed_model_reaches_filter_metadata() {
     assert_eq!(
         ctx.filter_metadata.get("llm.stream"),
         Some("true"),
-        "the streaming flag is recorded so the response half can skip an SSE body",
+        "the request streaming flag is available to subsequent filters",
     );
 }
 
@@ -8018,31 +8032,69 @@ async fn a_type_sharing_the_sse_prefix_is_not_treated_as_sse() {
     let parsed: serde_json::Value = serde_json::from_slice(&body).expect("deny body is JSON");
     assert_eq!(
         parsed["error"]["code"], "completion_too_long",
-        "only the real SSE type may skip the response half; got {body:?}",
+        "a different media type must follow buffered policy",
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_sse_type_skips_the_response_half_with_parameters() {
+async fn sse_with_parameters_or_mixed_case_is_rejected_at_headers() {
     let (_dir, path) = write_llm_post_config();
-    let filter = build_read_write_filter(path);
+    for filter in [build_read_write_filter(path.clone()), build_filter(path)] {
+        for content_type in [
+            "text/event-stream",
+            "text/event-stream; charset=utf-8",
+            "TEXT/EVENT-STREAM",
+        ] {
+            let req = request_for_alice();
+            let mut ctx = make_filter_context(&req);
+            admit_inference(&filter, &mut ctx).await;
+            let mut response = crate::test_utils::make_response();
+            response
+                .headers
+                .insert("content-type", HeaderValue::from_static(content_type));
+            ctx.response_header = Some(&mut response);
+            let action = filter.on_response(&mut ctx).await.expect("response head");
+            let FilterAction::Reject(rejection) = action else {
+                panic!("expected streaming rejection for {content_type}");
+            };
+            assert_eq!(rejection.status, 403);
+            assert!(has_header(
+                &rejection,
+                "x-policy-violation",
+                "llm.streaming_response_unsupported"
+            ));
+        }
+    }
+}
 
-    for content_type in [
-        "text/event-stream",
-        "text/event-stream; charset=utf-8",
-        "TEXT/EVENT-STREAM",
-    ] {
-        let body = inference_round_trip(
-            &filter,
-            r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
-            OVER_BUDGET_RESPONSE,
-            content_type,
-        )
-        .await;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_content_hook_only_blocks_streaming_when_its_conditions_match() {
+    let (_dir, path) = write_llm_hook_response_context_config();
+    let yaml = std::fs::read_to_string(&path)
+        .expect("read hook policy")
+        .replace("- metadata_only_response", "- read_subject")
+        .replace(
+            "kind: test/response-context",
+            "kind: test/response-context\n  conditions:\n  - user_patterns: [alice]",
+        );
+    std::fs::write(&path, yaml).expect("write conditioned hook policy");
+    let filter = build_hook_read_write_filter(path);
+    for (user, rejected) in [("alice", true), ("bob", false)] {
+        let mut req = request_for_alice();
+        let token = mint_jwt(&standard_claims(user));
+        req.headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
+        );
+        let mut ctx = make_filter_context(&req);
+        admit_inference(&filter, &mut ctx).await;
+        let mut response = sse_response(http::StatusCode::OK);
+        ctx.response_header = Some(&mut response);
+        let action = filter.on_response(&mut ctx).await.expect("stream response head");
         assert_eq!(
-            body,
-            bytes::Bytes::from_static(OVER_BUDGET_RESPONSE.as_bytes()),
-            "content type {content_type} names SSE, so the response half must stand aside",
+            matches!(action, FilterAction::Reject(_)),
+            rejected,
+            "the response decision must follow the configured hook condition for {user}"
         );
     }
 }
@@ -8483,7 +8535,7 @@ fn sse_response(status: http::StatusCode) -> crate::context::Response {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn final_sse_policy_classification_ignores_early_hints() {
-    let (_dir, path) = write_llm_response_context_config(false);
+    let (_dir, path) = write_llm_metadata_only_config(false);
     let filter = build_read_write_filter(path);
     assert_final_sse_after_hints(&filter).await;
     assert_upgrade_keeps_existing_hook_behavior(&filter).await;
@@ -8591,34 +8643,6 @@ async fn accept_encoding_survives_a_request_only_inference_policy() {
             .iter()
             .any(|(name, _)| name == http::header::ACCEPT_ENCODING),
         "a pre-invocation-only policy reads no completion, so compression should survive",
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_streamed_response_releases_the_buffer_on_the_first_chunk() {
-    let (_dir, path) = write_llm_post_config();
-    let filter = build_read_write_filter(path);
-
-    let req = request_for_alice();
-    let mut ctx = make_filter_context(&req);
-    admit_inference(&filter, &mut ctx).await;
-
-    let mut response = crate::test_utils::make_response();
-    response
-        .headers
-        .insert("content-type", HeaderValue::from_static("text/event-stream"));
-    ctx.response_header = Some(&mut response);
-    assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
-    ctx.response_header = None;
-
-    let mut first = Some(bytes::Bytes::from_static(b"data: {\"delta\":\"hi\"}\n\n"));
-    let action = filter
-        .on_response_body(&mut ctx, &mut first, false)
-        .await
-        .expect("response phase ran");
-    assert!(
-        matches!(action, FilterAction::Release),
-        "a mid-stream SSE chunk must release the buffer, not be held to EOS; got {action:?}",
     );
 }
 
@@ -8852,7 +8876,7 @@ async fn buffered_response_policy_reads_http_request_attributes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn metadata_only_response_denial_is_published_without_rewriting_the_body() {
-    let (_dir, path) = write_llm_response_context_config(true);
+    let (_dir, path) = write_llm_metadata_only_config(true);
     let filter = build_read_write_filter(path);
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
@@ -9014,7 +9038,7 @@ async fn a_completion_within_budget_reaches_the_client_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_streamed_response_skips_the_response_half() {
+async fn requesting_a_stream_preserves_buffered_response_policy() {
     let (_dir, path) = write_llm_post_config();
     let filter = build_read_write_filter(path);
 
@@ -9029,20 +9053,7 @@ async fn a_streamed_response_skips_the_response_half() {
     assert_eq!(
         parsed["error"]["code"], "completion_too_long",
         "asking to stream must not skip post-invocation policy when the upstream answered with \
-         one JSON completion; otherwise `stream: true` is a one-word bypass. Got {requested:?}",
-    );
-
-    let sse = inference_round_trip(
-        &filter,
-        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
-        OVER_BUDGET_RESPONSE,
-        "text/event-stream",
-    )
-    .await;
-    assert_eq!(
-        sse,
-        bytes::Bytes::from_static(OVER_BUDGET_RESPONSE.as_bytes()),
-        "nor must a response the upstream chose to stream, whatever the request asked for",
+         one JSON completion",
     );
 }
 
