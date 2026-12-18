@@ -115,6 +115,8 @@ mod policy_assertions;
 #[cfg(feature = "policy-builtins")]
 mod policy_basic;
 #[cfg(feature = "policy-builtins")]
+mod policy_conditional_auth;
+#[cfg(feature = "policy-builtins")]
 mod policy_context;
 #[cfg(feature = "policy-builtins")]
 mod policy_dpop;

@@ -753,6 +753,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/api-key-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-conditional-auth.yaml" => &[ExternalFile {
+            path: "/etc/praxis/conditional-auth-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-admission.yaml" => &[ExternalFile {
             path: "/etc/praxis/admission-policy.yaml",
             loader: FileLoader::Policy,
