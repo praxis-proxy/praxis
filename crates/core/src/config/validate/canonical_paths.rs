@@ -89,7 +89,7 @@ pub fn validate_filter_rule_path(
         scope: format!("filter '{filter}'"),
         key: key.to_owned(),
         path: path.to_owned(),
-        prefix,
+        matcher: if prefix { Matcher::Prefix } else { Matcher::Exact },
         routed: false,
     };
     check_path(listener, &rule)
