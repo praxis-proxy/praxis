@@ -127,6 +127,12 @@ make test-integration
 make test-rollout # temporarily disabled; prints SKIPPED
 ```
 
+On Linux, the unit and integration suites warn when
+`fs.inotify.max_user_instances` is below 1024. File watchers share this
+limit with other processes running as your user. If reload tests time out
+or report "Too many open files", you can raise the limit until reboot
+with `sudo sysctl -w fs.inotify.max_user_instances=1024` on the host.
+
 KIND rollout acceptance is disabled in CI and in both `make test-rollout`
 and `cargo xtask rollout`: the four-node rootless cluster exhausts the host's
 shared inotify instance budget before Praxis starts. Move the suite to
