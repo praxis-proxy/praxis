@@ -75,6 +75,47 @@ global:
 {rules}
 "#;
 
+/// The same key accepted as a bearer token or in `x-api-key`, chosen per
+/// request by an exclusive `first_applicable:` group. One condition is APL
+/// and one is CEL, so both evaluators see Praxis's request.
+const EXCLUSIVE_KEY_POLICY: &str = r#"plugins:
+  - name: bearer-key
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+    config:
+      credential: { kind: header, name: Authorization }
+      prefix: "Bearer sk-test-"
+      provider: { kind: file, path: "{keys}", index: sha256 }
+      record_map: { subject: { id: user } }
+  - name: header-key
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+    config:
+      credential: { kind: header, name: X-Api-Key }
+      prefix: "sk-test-"
+      provider: { kind: file, path: "{keys}", index: sha256 }
+      record_map: { subject: { id: user } }
+global:
+  pdp:
+    - kind: cel
+  authentication:
+    - first_applicable:
+        fills: subject
+        exclusive: true
+        steps:
+          - id: bearer
+            when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-test-'"
+            do: [bearer-key]
+          - id: header
+            when: { cel: "'x-api-key' in http.request_headers" }
+            do: [header-key]
+  authorization:
+    pre_invocation:
+      - "require(authenticated)"
+"#;
+
 /// The query credential.
 const QUERY_CREDENTIAL: &str = "{ kind: query_param, name: api_key }";
 
@@ -140,6 +181,49 @@ async fn a_duplicate_or_encoded_duplicate_query_credential_is_denied() {
             "{case}: the denial must not echo the key"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exclusive_group_picks_the_one_credential_presented() {
+    let (_dir, filter) = exclusive_key_filter();
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    for (headers, case) in [
+        (vec![("authorization", bearer.as_str())], "a bearer key"),
+        (vec![("x-api-key", TEST_API_KEY)], "an x-api-key"),
+    ] {
+        let req = request("/widgets", &headers);
+        let mut ctx = make_filter_context(&req);
+        let action = filter.on_request(&mut ctx).await.expect("the filter runs");
+        assert!(matches!(action, FilterAction::Continue), "{case}: got {action:?}");
+        assert_eq!(
+            ctx.extensions
+                .get::<AuthenticatedIdentity>()
+                .map(AuthenticatedIdentity::subject_id),
+            Some("alice"),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exclusive_group_refuses_two_credentials_or_none() {
+    let (_dir, filter) = exclusive_key_filter();
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    let both = [("authorization", bearer.as_str()), ("x-api-key", TEST_API_KEY)];
+    let rejection = header_phase(&filter, &request("/widgets", &both), false)
+        .await
+        .expect("two credentials for the subject must be refused");
+    assert_eq!(rejection.status, 401);
+    assert_eq!(violation(&rejection), Some("auth.ambiguous_credential"));
+    assert!(
+        !body_text(&rejection).contains(TEST_API_KEY),
+        "the denial must not echo the key"
+    );
+
+    let rejection = header_phase(&filter, &request("/widgets", &[]), false)
+        .await
+        .expect("no credential must be refused");
+    assert_eq!(violation(&rejection), Some("auth.unrecognized_credential"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -763,6 +847,26 @@ fn api_key_filter_trusting(credential: &str, rules: &str, trusted_proxies: &[&st
     let mut cfg = filter_config(path.to_str().expect("utf8").to_owned());
     cfg.trusted_proxies = trusted_proxies.iter().map(|cidr| (*cidr).to_owned()).collect();
     let filter = PolicyFilter::new(cfg, None).expect("the API-key policy builds");
+    (dir, filter)
+}
+
+/// A filter over [`EXCLUSIVE_KEY_POLICY`]; the returned directory holds the
+/// policy and key file.
+///
+/// [`EXCLUSIVE_KEY_POLICY`]: EXCLUSIVE_KEY_POLICY
+fn exclusive_key_filter() -> (TempDir, PolicyFilter) {
+    let dir = TempDir::new().expect("create tempdir");
+    let keys = dir.path().join("keys.yaml");
+    std::fs::write(
+        &keys,
+        format!("keys:\n  - hash: \"{TEST_API_KEY_DIGEST}\"\n    user: alice\n"),
+    )
+    .expect("write keys.yaml");
+    let yaml = EXCLUSIVE_KEY_POLICY.replace("{keys}", keys.to_str().expect("a UTF-8 tempdir path"));
+    let path = dir.path().join("policy.yaml");
+    std::fs::write(&path, yaml).expect("write policy.yaml");
+    let filter = PolicyFilter::new(filter_config(path.to_str().expect("utf8").to_owned()), None)
+        .expect("the exclusive policy builds");
     (dir, filter)
 }
 

@@ -98,8 +98,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it
   (#1758). Header names outside these three and invalid values are dropped.
-  The headers appear once Praxis uses a `praxis-policy` release with
-  praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
+  With `praxis-policy` 0.9.0 (praxis-proxy/policy#424) the
+  `ratelimit/limitador` plugin supplies them.
+
+- A `policy` filter's `authentication:` list can choose its resolvers per
+  request (praxis-proxy/policy#379). A `when:`/`do:` step runs its resolvers
+  only when an APL or CEL condition on the request holds, and a
+  `first_applicable:` group runs the first branch whose condition holds;
+  with `exclusive: true` a request presenting two of the group's credentials
+  is refused. Conditions read only `http.*`. The filter's checks of
+  `config:` overrides, such as the `DPoP` base URL, the JWKS sources, the
+  forwarded query credential refusal and the caller credential headers
+  removed before a routed credential is bound, now cover resolvers inside
+  `when:` steps and `first_applicable:` branches. This needs `praxis-policy`
+  0.9.0, which Praxis now uses.
 
 - Experimental `udp-proxy` builds support unicast UDP listeners, bounded
   per-session or per-packet load balancing, and UDP access logs. Existing Rust
@@ -115,6 +127,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.
+
+- **Breaking:** with PPE 0.9.0, a `policy` filter config fails to load when
+  an `identity/jwt` resolver runs in a mode other than `sequential`, when an
+  `oauth/introspection` resolver sets neither `audiences` nor
+  `skip_audience_validation: true`, or when an APL rule names a header in
+  mixed case, such as `http.request_headers['X-Api-Key']`. Such a rule never
+  matched, because header names are lowercase. Set `mode: sequential` (or
+  omit `mode`), list the audiences the service accepts, and write header
+  names in lowercase. A CEL rule now reads a header whose name contains a
+  dot as one key, `http.request_headers['foo.bar']`.
 
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 

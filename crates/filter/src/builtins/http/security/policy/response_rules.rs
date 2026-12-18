@@ -256,26 +256,20 @@ fn effect_unavailable_in_metadata_view(effect: &Effect, metadata_plugins: &HashS
     match effect {
         Effect::FieldOp { path, .. } => content_key(path),
         Effect::When { condition, body, .. } => {
-            expression_reads_response_content(condition)
-                || body
-                    .iter()
-                    .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
+            expression_reads_response_content(condition) || any_unavailable(body, metadata_plugins)
         },
-        Effect::Sequential(effects) | Effect::Parallel(effects) => effects
-            .iter()
-            .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins)),
+        Effect::Sequential(effects) | Effect::Parallel(effects) => any_unavailable(effects, metadata_plugins),
         Effect::Pdp {
             call,
             on_allow,
             on_deny,
         } => {
             yaml_reads_response_content(&call.args)
-                || on_allow
-                    .iter()
-                    .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
-                || on_deny
-                    .iter()
-                    .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
+                || any_unavailable(on_allow, metadata_plugins)
+                || any_unavailable(on_deny, metadata_plugins)
+        },
+        Effect::WhenPdp { call, body, .. } => {
+            yaml_reads_response_content(&call.args) || any_unavailable(body, metadata_plugins)
         },
         Effect::Plugin { name } => !metadata_plugins.contains(name),
         Effect::Allow | Effect::Deny { .. } | Effect::Taint { .. } | Effect::Restrict { .. } => false,
@@ -283,6 +277,13 @@ fn effect_unavailable_in_metadata_view(effect: &Effect, metadata_plugins: &HashS
         // from the metadata-only response document.
         Effect::Fetch(_) | Effect::Delegate(_) | Effect::Elicit(_) => true,
     }
+}
+
+/// Whether any of `effects` is unavailable in the metadata view.
+fn any_unavailable(effects: &[Effect], metadata_plugins: &HashSet<String>) -> bool {
+    effects
+        .iter()
+        .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
 }
 
 /// Whether an expression references completion or result fields.
