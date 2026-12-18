@@ -13,6 +13,7 @@ pub use access_log::{
     shutdown_sinks as shutdown_access_log_sinks,
 };
 pub use request_id::RequestIdFilter;
+pub(crate) use request_id::is_valid_inbound_id;
 pub use trace_context::TraceContextFilter;
 
 #[cfg(feature = "cloud-events-filter")]

@@ -17,6 +17,13 @@ use praxis_filter::FilterPipeline;
 use super::super::super::convert::request_header_from_session;
 use super::super::{super::context::PingoraRequestCtx, span_util::http_version_label};
 
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Maximum bytes of a client-supplied value recorded as a request span field.
+const MAX_SPAN_FIELD_LEN: usize = 2_048; // 2 KiB
+
 /// Invite an expected upload before Praxis reads it outside Pingora's forwarding path.
 /// Consume the satisfied expectation so the upstream does not repeat the interim response.
 #[cfg(feature = "pingora")]
@@ -142,13 +149,21 @@ pub(in crate::http) fn create_request_span_for(
     headers: &http::HeaderMap,
     ctx: &PingoraRequestCtx,
 ) -> tracing::Span {
-    let path = if path.is_empty() { "/" } else { path };
+    let path = if path.is_empty() { "/" } else { bounded_span_field(path) };
     let protocol_version = http_version_label(ctx.client_http_version.unwrap_or(http::Version::HTTP_11));
     let host = headers.get("host").and_then(|v| v.to_str().ok());
-    let server_address = host.map(|h| h.split(':').next().unwrap_or(h));
-    let server_port = host.and_then(|h| h.split_once(':').and_then(|(_, p)| p.parse::<u16>().ok()));
+    let authority = host.and_then(|h| h.parse::<http::uri::Authority>().ok());
+    let server_address = authority
+        .as_ref()
+        .map(|a| a.host().trim_matches(['[', ']']))
+        .or(host)
+        .map(bounded_span_field);
+    let server_port = authority.as_ref().and_then(http::uri::Authority::port_u16);
     let url_scheme = if ctx.downstream_tls { "https" } else { "http" };
-    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(bounded_span_field);
 
     let span = tracing::info_span!(
         "http_request",
@@ -184,6 +199,13 @@ pub(in crate::http) fn create_request_span_for(
     }
 
     span
+}
+
+/// Longest prefix of `value` within [`MAX_SPAN_FIELD_LEN`] bytes that does not split a character.
+fn bounded_span_field(value: &str) -> &str {
+    value
+        .get(..value.floor_char_boundary(MAX_SPAN_FIELD_LEN))
+        .unwrap_or_default()
 }
 
 /// Record the root request span's exported trace ID in the filter extensions.
@@ -231,6 +253,8 @@ pub(in crate::http) fn record_exported_trace_id(
     reason = "tests"
 )]
 mod tests {
+    use std::{cell::RefCell, collections::BTreeMap};
+
     use praxis_filter::FilterRegistry;
 
     use super::*;
@@ -318,6 +342,65 @@ mod tests {
     }
 
     #[test]
+    fn bounded_span_field_truncates_on_char_boundary() {
+        let at_limit = "a".repeat(MAX_SPAN_FIELD_LEN);
+        assert_eq!(
+            bounded_span_field(&at_limit),
+            at_limit,
+            "values at the limit are kept whole"
+        );
+
+        let over_limit = "a".repeat(MAX_SPAN_FIELD_LEN.saturating_add(1));
+        assert_eq!(bounded_span_field(&over_limit).len(), MAX_SPAN_FIELD_LEN);
+
+        let multibyte = format!("a{}", "€".repeat(MAX_SPAN_FIELD_LEN));
+        assert_eq!(
+            bounded_span_field(&multibyte).len(),
+            2_047,
+            "cut before the 3-byte char crossing the limit"
+        );
+    }
+
+    #[test]
+    fn request_span_bounds_client_supplied_fields() {
+        let long = "a".repeat(MAX_SPAN_FIELD_LEN.saturating_add(1));
+        let mut headers = http::HeaderMap::new();
+        headers.insert("host", format!("{long}:8080").parse().unwrap());
+        headers.insert("user-agent", long.parse().unwrap());
+
+        let fields = request_span_fields(&format!("/{long}"), &headers);
+
+        for name in ["server.address", "url.path", "user_agent.original"] {
+            assert_eq!(
+                fields.get(name).map(String::len),
+                Some(MAX_SPAN_FIELD_LEN),
+                "{name} should be bounded"
+            );
+        }
+    }
+
+    #[test]
+    fn request_span_records_host_address_and_port() {
+        for (host, address, port) in [
+            ("example.com:8080", "example.com", Some("8080")),
+            ("[::1]:8080", "::1", Some("8080")),
+            ("not a host", "not a host", None),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("host", host.parse().unwrap());
+
+            let fields = request_span_fields("/", &headers);
+
+            assert_eq!(
+                fields.get("server.address").map(String::as_str),
+                Some(address),
+                "{host}"
+            );
+            assert_eq!(fields.get("server.port").map(String::as_str), port, "{host}");
+        }
+    }
+
+    #[test]
     fn templated_route_no_templates() {
         let pipeline = empty_pipeline();
         let ctx = make_ctx();
@@ -341,6 +424,47 @@ mod tests {
     // -----------------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------------
+
+    thread_local! {
+        /// Fields captured by [`SpanFields`] on the current thread.
+        static SPAN_FIELDS: RefCell<BTreeMap<&'static str, String>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// Fields recorded on a request span built from `path` and `headers`.
+    fn request_span_fields(path: &str, headers: &http::HeaderMap) -> BTreeMap<&'static str, String> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanFields));
+        let _span = create_request_span_for("GET", path, headers, &make_ctx());
+        SPAN_FIELDS.with_borrow_mut(std::mem::take)
+    }
+
+    /// Layer that captures the fields of each new span.
+    struct SpanFields;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanFields {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            SPAN_FIELDS.with_borrow_mut(|fields| attrs.record(&mut FieldValues(fields)));
+        }
+    }
+
+    /// Visitor that records each field's value as a string.
+    struct FieldValues<'fields>(&'fields mut BTreeMap<&'static str, String>);
+
+    impl tracing::field::Visit for FieldValues<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name(), value.to_owned());
+        }
+    }
 
     /// Build repeated expectation fields without joining away their boundaries.
     #[cfg(feature = "pingora")]
