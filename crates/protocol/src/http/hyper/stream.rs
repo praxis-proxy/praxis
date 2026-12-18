@@ -352,7 +352,7 @@ impl Relaying {
                 Ok(()) => Some(Ended::Finished),
                 Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
             },
-            (failure @ Some(Ended::Upstream(_)), _) => failure,
+            (failure @ Some(Ended::Upstream(_) | Ended::Filter(_)), _) => failure,
             (result, ack) => ack
                 .and_then(|mut receiver| receiver.try_recv().ok())
                 .map(|()| Ended::Finished)
@@ -882,6 +882,20 @@ mod tests {
         let body = run_and_collect(relaying, body).await;
 
         assert_eq!(body.unwrap(), "ok", "the filtered whole body is delivered and ended");
+    }
+
+    #[tokio::test]
+    async fn length_acknowledgment_preserves_a_failed_eof_filter() {
+        let (_upstream, connector, session) = answered_with_trailers().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = scripted_pipeline(failing_eof_script(false, &events));
+        let (mut relay, _body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
+        let (ack, received) = oneshot::channel();
+        ack.send(()).unwrap();
+        let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+        let result = relay.transfer(Some(end), Some(received)).await;
+        assert_eq!(events.lock().unwrap().as_slice(), ["eof"]);
+        assert!(matches!(result, Some(Ended::Filter(_))));
     }
 
     #[tokio::test]
