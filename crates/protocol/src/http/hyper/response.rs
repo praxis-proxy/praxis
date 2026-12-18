@@ -515,7 +515,7 @@ fn is_bodyless(ctx: &PingoraRequestCtx, status: StatusCode) -> bool {
 /// Read the next upstream body chunk within `read_timeout`.
 async fn read_chunk(session: &mut HyperSession, read_timeout: Option<Duration>) -> Result<Option<Bytes>, Failure> {
     let read = session.read_response_body();
-    let result = Failure::timed_read(read_timeout, read).await?;
+    let result = super::exchange::timed_read(read_timeout, read).await?;
     result.map_err(|err| Failure::exchange(&err))
 }
 

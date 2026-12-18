@@ -123,9 +123,7 @@ pub(super) async fn read_final_head(
             return Ok(());
         }
         let read = session.read_response_head();
-        let result = Failure::timed_read(read_timeout, read)
-            .await
-            .map_err(UploadEnd::Upstream)?;
+        let result = timed_read(read_timeout, read).await.map_err(UploadEnd::Upstream)?;
         result.map_err(UploadEnd::upstream)?;
         if is_final(session) {
             return Ok(());
@@ -153,7 +151,12 @@ async fn drain(
     read_timeout: Option<Duration>,
 ) -> Result<bool, UploadEnd> {
     loop {
-        match upload.flush(session, SEND_SLICE).await {
+        let progress = upload.flush(session, SEND_SLICE).await;
+        if let Some(failure) = upload.stalled_read(read_timeout) {
+            let timeout = UploadEnd::Upstream(failure);
+            return peek_head(session).now_or_never().unwrap_or(Err(timeout));
+        }
+        match progress {
             Ok(Flush::Done) => return Ok(false),
             Ok(Flush::Taken) => {
                 // Check once between successful writes without delaying an active upload.
@@ -168,10 +171,8 @@ async fn drain(
                 if peek_head(session).await? {
                     return Ok(true);
                 }
-                if let Some(limit) = read_timeout
-                    && upload.stalled_for().is_some_and(|stalled| stalled >= limit)
-                {
-                    return Err(UploadEnd::Upstream(Failure::read_timeout(limit)));
+                if let Some(failure) = upload.stalled_read(read_timeout) {
+                    return Err(UploadEnd::Upstream(failure));
                 }
             },
             // An upstream that answered early may have stopped taking the
@@ -196,7 +197,7 @@ async fn race_head(
         biased;
         head = session.read_response_head() => Turn::Head(head),
         frame = upload.next_live() => Turn::Frame(frame),
-        limit = after(read_timeout) => Turn::Overdue(limit),
+        failure = after(read_timeout) => return Err(UploadEnd::Upstream(failure)),
     };
     match turn {
         Turn::Frame(frame) => {
@@ -205,7 +206,6 @@ async fn race_head(
         },
         Turn::Head(Ok(())) => Ok(is_final(session)),
         Turn::Head(Err(err)) => Err(UploadEnd::upstream(err)),
-        Turn::Overdue(limit) => Err(UploadEnd::Upstream(Failure::read_timeout(limit))),
     }
 }
 
@@ -216,9 +216,6 @@ enum Turn {
 
     /// The session read a response head.
     Head(Result<(), EgressError>),
-
-    /// Neither arrived within the read timeout.
-    Overdue(Duration),
 }
 
 /// Look, briefly, for a response head while the body is stuck; `true` when
@@ -253,7 +250,7 @@ enum Held {
     Head(Result<(), EgressError>),
 
     /// The read timeout elapsed.
-    Overdue(Duration),
+    Overdue(Failure),
 }
 
 /// Wait until the upload deadline, a final head, or the read timeout.
@@ -287,7 +284,7 @@ async fn release_or_answer(
             Held::Head(Ok(())) if is_final(session) => return Ok(true),
             Held::Head(Ok(())) => interims = interims.saturating_add(1),
             Held::Head(Err(error)) => return Err(UploadEnd::upstream(error)),
-            Held::Overdue(limit) => return Err(UploadEnd::Upstream(Failure::read_timeout(limit))),
+            Held::Overdue(failure) => return Err(UploadEnd::Upstream(failure)),
         }
         if interims > MAX_INTERIM_RESPONSES {
             return Err(UploadEnd::Upstream(Failure::new(
@@ -303,17 +300,17 @@ async fn wait_for_release(session: &mut HyperSession, deadline: Instant, overdue
     tokio::select! {
         biased;
         head = session.read_response_head() => Held::Head(head),
-        limit = until_overdue(overdue) => Held::Overdue(limit),
+        failure = until_overdue(overdue) => Held::Overdue(failure),
         () = tokio::time::sleep_until(deadline) => Held::Ready,
     }
 }
 
 /// Resolves with the read timeout's limit at its absolute instant.
-async fn until_overdue(overdue: Option<(Instant, Duration)>) -> Duration {
+async fn until_overdue(overdue: Option<(Instant, Duration)>) -> Failure {
     match overdue {
         Some((at, limit)) => {
             tokio::time::sleep_until(at).await;
-            limit
+            Failure::overdue(at, limit)
         },
         None => std::future::pending().await,
     }
@@ -324,13 +321,17 @@ async fn until_overdue(overdue: Option<(Instant, Duration)>) -> Duration {
 // -----------------------------------------------------------------------------
 
 /// Resolves with `limit` once it has passed; never without one.
-async fn after(limit: Option<Duration>) -> Duration {
-    match limit {
-        Some(limit) => {
-            tokio::time::sleep(limit).await;
-            limit
-        },
-        None => std::future::pending().await,
+async fn after(limit: Option<Duration>) -> Failure {
+    let due = limit.and_then(|limit| Instant::now().checked_add(limit).map(|at| (at, limit)));
+    until_overdue(due).await
+}
+
+/// Race a read against the same timeout used during upload.
+pub(super) async fn timed_read<T>(limit: Option<Duration>, read: impl Future<Output = T>) -> Result<T, Failure> {
+    tokio::select! {
+        biased;
+        result = read => Ok(result),
+        failure = after(limit) => Err(failure),
     }
 }
 
@@ -632,6 +633,77 @@ mod tests {
             matches!(&drained, Ok(Err(UploadEnd::Upstream(failure))) if failure.kind == FailureKind::ReadTimeout),
             "an upstream that neither takes the body nor answers trips the read timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn late_poll_preserves_open_and_paced_upload_read_timers() {
+        for paced in [false, true] {
+            let upstream = Upstream::stalled().await;
+            let (_connector, mut session) = session_to(&upstream, Method::POST).await;
+            let mut flight = Flight::for_tests(empty_pipeline());
+            let (mut upload, _client) = streaming_upload(&flight.ctx).await;
+            if paced {
+                queue_one_chunk(&mut upload, &mut flight).await;
+                hold_upload_until(&mut flight.ctx.extensions, Instant::now() + Duration::from_secs(30));
+            }
+            let end = std::time::Instant::now()
+                .checked_add(Duration::from_millis(150))
+                .unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let mut work = Box::pin(send_until_head(&mut upload, &mut flight, &mut session, read_within(25)));
+            assert!(futures::poll!(&mut work).is_pending());
+            tokio::time::sleep_until(end.into()).await;
+            assert_earlier_timeout(work.now_or_never().expect("the timer is already due"), &flight, end);
+        }
+    }
+
+    fn assert_earlier_timeout<T>(result: Result<T, UploadEnd>, flight: &Flight, end: std::time::Instant) {
+        let failure = result
+            .err()
+            .and_then(|error| match error {
+                UploadEnd::Upstream(failure) => Some(failure),
+                UploadEnd::Client(_) | UploadEnd::Halted(_) => None,
+            })
+            .expect("the upstream timer fired");
+        assert_eq!(failure.kind, FailureKind::ReadTimeout);
+        assert!(failure.read_due.is_some_and(|due| due < end));
+        let response = crate::http::hyper::reply::failure(&failure, &flight.ctx, Version::HTTP_2)
+            .unwrap()
+            .into_response(false);
+        assert_eq!(response.headers().get("grpc-status").unwrap(), "4");
+    }
+
+    #[tokio::test]
+    async fn late_poll_preserves_blocked_upload_read_timer() {
+        for write in [None, Some(Duration::from_millis(120))] {
+            let upstream = Upstream::stalled().await;
+            let (_connector, mut session) = session_to(&upstream, Method::POST).await;
+            let mut flight = Flight::for_tests(empty_pipeline());
+            let (mut upload, _client) = streaming_upload(&flight.ctx).await;
+            assert!(upload.begin(&mut flight.ctx, false, write).is_ok());
+            queue_unread_body(&mut upload, &mut flight).await;
+            let limit = Duration::from_millis(60);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while matches!(upload.flush(&mut session, SEND_SLICE).await, Ok(Flush::Taken)) {}
+            })
+            .await
+            .unwrap();
+            assert!(upload.has_outgoing());
+            let end = std::time::Instant::now()
+                .checked_add(Duration::from_millis(150))
+                .unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let mut work = Box::pin(drain(&mut upload, &mut session, Some(limit)));
+            assert!(futures::poll!(&mut work).is_pending());
+            tokio::time::sleep_until(end.into()).await;
+            assert_earlier_timeout(work.now_or_never().expect("the timer is already due"), &flight, end);
+        }
     }
 
     #[tokio::test]

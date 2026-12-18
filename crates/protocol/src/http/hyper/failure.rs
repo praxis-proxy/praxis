@@ -133,16 +133,11 @@ impl Failure {
         Self::new(kind, err.to_string())
     }
 
-    /// Keep the timer that fired so a delayed poll can order it against the RPC deadline.
-    pub(super) async fn timed_read<T>(limit: Option<Duration>, read: impl Future<Output = T>) -> Result<T, Self> {
-        let due = limit.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
-        let (Some(at), Some(limit)) = (due, limit) else {
-            return Ok(read.await);
-        };
-        tokio::time::timeout_at(at, read).await.map_err(|_elapsed| Self {
-            read_due: Some(at.into_std()),
-            ..Self::read_timeout(limit)
-        })
+    /// Keep the original expiry even when polling resumes after the RPC deadline.
+    pub(super) fn overdue(at: tokio::time::Instant, limit: Duration) -> Self {
+        let mut failure = Self::read_timeout(limit);
+        failure.read_due = Some(at.into_std());
+        failure
     }
 
     /// An upstream read that outlasted the cluster's read timeout.

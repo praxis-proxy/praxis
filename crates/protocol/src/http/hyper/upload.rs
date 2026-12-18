@@ -402,9 +402,11 @@ impl Upload {
         }
     }
 
-    /// How long the upstream has refused the item at the front of the queue.
-    pub(super) fn stalled_for(&self) -> Option<Duration> {
-        self.stalled_since.map(|since| since.elapsed())
+    /// An overdue read wins a stalled upload only if it came before the write timeout.
+    pub(super) fn stalled_read(&self, limit: Option<Duration>) -> Option<Failure> {
+        let limit = limit.filter(|limit| self.write_timeout.is_none_or(|write| *limit < write))?;
+        let at = self.stalled_since?.checked_add(limit)?;
+        (Instant::now() >= at).then(|| Failure::overdue(at, limit))
     }
 
     /// Advance the queue only after the upstream writer accepts this prefix.
