@@ -2,25 +2,9 @@
 // Copyright (c) 2024 Praxis Contributors
 
 //! Body mode clamping and stream buffer utilities.
-//!
-//! Utilities for enforcing body size limits, accumulating streaming
-//! chunks into buffers, and transferring filter context state between
-//! body filter invocations. Extracted from `mod.rs` to keep the handler
-//! module focused on lifecycle hooks.
-
-#[cfg(feature = "pingora")]
-use std::{collections::HashMap, sync::Arc};
-
 use bytes::Bytes;
 use praxis_core::config::DEFAULT_MAX_BUFFER_BYTES;
-#[cfg(feature = "pingora")]
-use praxis_core::connectivity::Upstream;
 use praxis_filter::{BodyBuffer, BodyMode};
-#[cfg(feature = "pingora")]
-use praxis_filter::{FilterMetadata, RequestExtensions};
-
-#[cfg(feature = "pingora")]
-use crate::http::pingora::context::PingoraRequestCtx;
 
 /// Clamp a runtime-selected body mode to the byte ceiling implied by `baseline`.
 ///
@@ -146,67 +130,5 @@ pub(super) fn release_stream_buffer(
         if !end_of_stream {
             *body = body_buffer.take().map(BodyBuffer::freeze);
         }
-    }
-}
-
-/// Shared fields extracted from an `HttpFilterContext` after body filter
-/// execution. Written back to `PingoraRequestCtx` via [`write_back`].
-///
-/// [`write_back`]: BodyFilterOutput::write_back
-#[cfg(feature = "pingora")]
-pub(super) struct BodyFilterOutput {
-    /// Cluster selected by the filter pipeline.
-    pub(super) cluster: Option<Arc<str>>,
-    /// Upstream endpoint selected by the load balancer.
-    pub(super) upstream: Option<Upstream>,
-    /// Type-safe request-scoped extension container.
-    pub(super) extensions: RequestExtensions,
-    /// Durable per-request metadata that persists across phases.
-    pub(super) filter_metadata: FilterMetadata,
-    /// Typed per-filter state keyed by stable filter invocation ID.
-    pub(super) filter_state: HashMap<usize, Box<dyn std::any::Any + Send + Sync>>,
-    /// Branch filters that ran `on_request`, indexed by filter id.
-    pub(super) executed_branch_filters: Vec<bool>,
-    /// Per-filter execution tracking indices.
-    pub(super) executed_filter_indices: Vec<bool>,
-    /// Per-filter body-done tracking indices.
-    pub(super) body_done_indices: Vec<bool>,
-    /// Endpoints already attempted for this request (retry exclusion set).
-    pub(super) attempted_endpoints: Vec<Arc<str>>,
-    /// Active endpoint reservation, retained across body-filter callbacks.
-    pub(super) endpoint_lease: Option<Arc<praxis_filter::EndpointLease>>,
-}
-
-#[cfg(feature = "pingora")]
-impl BodyFilterOutput {
-    /// Move the shared fields out of the filter context, replacing each
-    /// with its `Default` value.
-    pub(super) fn take_from(fctx: &mut praxis_filter::HttpFilterContext<'_>) -> Self {
-        Self {
-            cluster: fctx.cluster.take(),
-            upstream: fctx.upstream.take(),
-            extensions: std::mem::take(&mut fctx.extensions),
-            filter_metadata: std::mem::take(&mut fctx.filter_metadata),
-            filter_state: std::mem::take(&mut fctx.filter_state),
-            executed_branch_filters: std::mem::take(&mut fctx.executed_branch_filters),
-            executed_filter_indices: std::mem::take(&mut fctx.executed_filter_indices),
-            body_done_indices: std::mem::take(&mut fctx.body_done_indices),
-            attempted_endpoints: std::mem::take(&mut fctx.attempted_endpoints),
-            endpoint_lease: fctx.endpoint_lease.take(),
-        }
-    }
-
-    /// Write the shared fields back to the protocol context.
-    pub(super) fn write_back(self, ctx: &mut PingoraRequestCtx) {
-        ctx.cluster = self.cluster;
-        ctx.upstream = self.upstream;
-        ctx.extensions = self.extensions;
-        ctx.filter_metadata = self.filter_metadata;
-        ctx.filter_state = self.filter_state;
-        ctx.cached_executed_branch_filters = self.executed_branch_filters;
-        ctx.cached_executed_filter_indices = self.executed_filter_indices;
-        ctx.cached_body_done_indices = self.body_done_indices;
-        ctx.attempted_endpoints = self.attempted_endpoints;
-        ctx.endpoint_lease = self.endpoint_lease;
     }
 }

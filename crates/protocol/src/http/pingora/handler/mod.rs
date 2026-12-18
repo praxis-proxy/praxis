@@ -1333,7 +1333,7 @@ mod tests {
 
     #[test]
     fn write_back_transfers_fields() {
-        let mut ctx = PingoraRequestCtx::default();
+        let mut ctx = make_fallback_ctx();
 
         let mut extensions = RequestExtensions::new();
         extensions.insert(42_u32);
@@ -1346,25 +1346,24 @@ mod tests {
             .insert("key", "val")
             .expect("entry must fit in the filter's metadata");
 
-        let output = body_util::BodyFilterOutput {
-            cluster: Some(Arc::from("test-cluster")),
-            upstream: Some(Upstream {
-                address: Arc::from("10.0.0.1:80"),
-                authority: None,
-                base_path: None,
-                connection: Arc::new(ConnectionOptions::default()),
-                tls: None,
-            }),
-            extensions,
-            attempted_endpoints: Vec::new(),
-            endpoint_lease: None,
-            filter_metadata,
-            filter_state,
-            executed_branch_filters: vec![false, true, true],
-            executed_filter_indices: vec![true, false],
-            body_done_indices: vec![false, true],
-        };
-        output.write_back(&mut ctx);
+        let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+        let mut loan = ctx.lend_filter_context(&pipeline, None).unwrap();
+        let output = &mut loan.context;
+        output.cluster = Some(Arc::from("test-cluster"));
+        output.upstream = Some(Upstream {
+            address: Arc::from("10.0.0.1:80"),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(ConnectionOptions::default()),
+            tls: None,
+        });
+        output.extensions = extensions;
+        output.filter_metadata = filter_metadata;
+        output.filter_state = filter_state;
+        output.executed_branch_filters = vec![false, true, true];
+        output.executed_filter_indices = vec![true, false];
+        output.body_done_indices = vec![false, true];
+        drop(loan);
 
         assert_eq!(ctx.cluster.as_deref(), Some("test-cluster"));
         assert!(ctx.upstream.is_some(), "upstream should transfer");

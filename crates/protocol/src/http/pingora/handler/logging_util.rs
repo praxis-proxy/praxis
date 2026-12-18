@@ -62,18 +62,8 @@ pub(super) fn log_accepted_upgrade(pipeline: &FilterPipeline, ctx: &mut PingoraR
     if !FilterPipeline::has_pending_bodyless_access_log(&ctx.extensions) {
         return;
     }
-    if let Some(mut filter_ctx) = ctx.filter_context_for(pipeline, None) {
-        pipeline.finish_bodyless_access_logs(&mut filter_ctx, 101);
-        let output = super::body_util::BodyFilterOutput::take_from(&mut filter_ctx);
-        let mutations = filter_ctx.pre_read_mutations;
-        let metadata = filter_ctx.structured_metadata;
-        let results = filter_ctx.filter_results;
-        let path = filter_ctx.rewritten_path;
-        output.write_back(ctx);
-        ctx.pre_read_mutations = mutations;
-        ctx.structured_metadata = metadata;
-        ctx.filter_results = results;
-        ctx.rewritten_path = path;
+    if let Some(mut loan) = ctx.lend_filter_context(pipeline, None) {
+        pipeline.finish_bodyless_access_logs(&mut loan.context, 101);
     }
 }
 
