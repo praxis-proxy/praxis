@@ -444,8 +444,8 @@ pub(super) async fn commit(
         return client_response(response.status, response.headers, body);
     }
 
-    let (relay, body) = Relay::new();
-    spawn_relay(Relaying {
+    let (relay, mut body) = Relay::new();
+    Relaying {
         connector: listener.connector.clone(),
         flight,
         read_timeout,
@@ -453,14 +453,9 @@ pub(super) async fn commit(
         session,
         start,
         upload,
-    });
+    }
+    .spawn(&mut body);
     client_response(response.status, response.headers, body)
-}
-
-/// Start the task relaying the body, inside the request span.
-fn spawn_relay(relaying: Relaying) {
-    let span = relaying.flight.ctx.request_span.clone();
-    drop(tokio::spawn(relaying.run().instrument(span)));
 }
 
 // -----------------------------------------------------------------------------

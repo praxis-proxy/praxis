@@ -21,8 +21,8 @@ use praxis_core::egress::{
     Completion, Session as _,
     hyper::{HyperConnector, HyperSession},
 };
-use tokio::time::Instant;
-use tracing::{debug, error};
+use tokio::{sync::oneshot, time::Instant};
+use tracing::{Instrument as _, debug, error};
 
 use super::{
     body::Relay,
@@ -39,6 +39,7 @@ use crate::http::pingora::{
         hop_by_hop::strip_reserved_internal_header_map,
         response_body_filter::run_response_body,
         response_trailer_filter, response_trailers,
+        retry_util::{grpc_deadline, within_grpc_deadline},
     },
     metrics,
 };
@@ -110,6 +111,13 @@ pub(super) enum Start {
 }
 
 impl Relaying {
+    /// Start the relay inside the request span.
+    pub(super) fn spawn(self, body: &mut super::body::ProxyBody) {
+        let span = self.flight.ctx.request_span.clone();
+        let delivered = grpc_deadline(&self.flight.ctx).and_then(|end| body.track_delivery(end));
+        drop(tokio::spawn(self.run(delivered).instrument(span)));
+    }
+
     /// Filter one upstream chunk and hand it to the client.
     async fn deliver(&mut self, chunk: Bytes) -> Result<(), Ended> {
         let mut body = Some(chunk);
@@ -324,16 +332,25 @@ impl Relaying {
         None
     }
 
+    /// Keep the deadline active until hyper takes the last frame.
+    async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<oneshot::Receiver<()>>) -> Option<Ended> {
+        let ended = within_grpc_deadline(end, Box::pin(self.pump())).await?;
+        match (ended, end, ack) {
+            (Ended::Finished, Some(end), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
+                Ok(()) => Some(Ended::Finished),
+                Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
+            },
+            (ended, ..) => Some(ended),
+        }
+    }
+
     /// Relay the body, then release the connection and complete.
-    pub(super) async fn run(mut self) {
-        use crate::http::pingora::handler::retry_util::{grpc_deadline, within_grpc_deadline};
+    async fn run(mut self, delivered: Option<oneshot::Receiver<()>>) {
         let deadline = grpc_deadline(&self.flight.ctx);
-        let ended = within_grpc_deadline(deadline, Box::pin(self.pump()))
-            .await
-            .unwrap_or_else(|| {
-                praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
-                Ended::Upstream(super::upstream::local_expiry(&mut self.flight.ctx))
-            });
+        let ended = self.transfer(deadline, delivered).await.unwrap_or_else(|| {
+            praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
+            Ended::Upstream(super::upstream::local_expiry(&mut self.flight.ctx))
+        });
         let Self {
             connector,
             mut flight,
@@ -852,6 +869,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deadline_relay_waits_for_the_last_frame_before_finishing() {
+        let (_upstream, connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let start = Start::Ended(FinalFrames {
+            trailers: Some(HeaderMap::new()),
+            ..FinalFrames::default()
+        });
+        let (mut relaying, mut body) = relaying(connector, empty_pipeline(), session, start, true).await;
+        let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+        let delivered = body.track_delivery(end);
+        let pump = relaying.transfer(Some(end), delivered);
+        tokio::pin!(pump);
+        let first = tokio::select! {
+            biased;
+            _ended = &mut pump => None,
+            frame = body.frame() => frame,
+        };
+        assert!(first.unwrap().unwrap().is_trailers());
+        assert!(matches!(pump.await, Some(Ended::Finished)));
+    }
+
+    #[tokio::test]
     async fn relay_of_a_body_that_ended_sends_its_final_frames_once() {
         let (_upstream, connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
         let pipeline = scripted_pipeline(Script {
@@ -954,7 +992,7 @@ mod tests {
                 .await;
         let (relaying, body) = relaying(connector, empty_pipeline(), session, Start::Fresh, true).await;
 
-        let relayed = tokio::spawn(relaying.run());
+        let relayed = tokio::spawn(relaying.run(None));
         let collected = tokio::time::timeout(Duration::from_secs(5), body.collect())
             .await
             .expect("the relay finishes")
@@ -1000,7 +1038,7 @@ mod tests {
         });
         let (relaying, body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
 
-        let relayed = tokio::spawn(relaying.run());
+        let relayed = tokio::spawn(relaying.run(None));
         let collected = tokio::time::timeout(Duration::from_secs(5), body.collect())
             .await
             .expect("the relay finishes")
@@ -1032,7 +1070,7 @@ mod tests {
         });
         let (relaying, body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
 
-        let relayed = tokio::spawn(relaying.run());
+        let relayed = tokio::spawn(relaying.run(None));
         let collected = tokio::time::timeout(Duration::from_secs(5), body.collect())
             .await
             .expect("the relay finishes")
@@ -1132,7 +1170,7 @@ mod tests {
         let (relaying, body) = relaying(connector.clone(), empty_pipeline(), session, Start::Fresh, true).await;
         drop(body);
 
-        let finished = tokio::time::timeout(Duration::from_secs(5), Box::pin(relaying.run())).await;
+        let finished = tokio::time::timeout(Duration::from_secs(5), Box::pin(relaying.run(None))).await;
 
         assert!(finished.is_ok(), "the relay ends once the client is gone");
         assert!(
@@ -1481,7 +1519,7 @@ mod tests {
         relaying.flight.ctx.client_addr = Some(std::net::Ipv4Addr::LOCALHOST.into());
         relaying.flight.ctx.response_body_mode = mode;
         relaying.flight.ctx.cached_executed_filter_indices = vec![true; 2];
-        let driver = tokio::spawn(relaying.run());
+        let driver = tokio::spawn(relaying.run(None));
         let mut collected = Box::pin(body.collect());
         tokio::time::timeout(Duration::from_millis(100), &mut collected)
             .await
@@ -1507,7 +1545,7 @@ mod tests {
     async fn collect_trailer_response(script: Script) -> Result<http_body_util::Collected<Bytes>, BodyAborted> {
         let (_upstream, connector, session) = answered_with_trailers().await;
         let (relaying, body) = relaying(connector, scripted_pipeline(script), session, Start::Fresh, true).await;
-        let relayed = tokio::spawn(relaying.run());
+        let relayed = tokio::spawn(relaying.run(None));
         let collected = tokio::time::timeout(Duration::from_secs(5), body.collect())
             .await
             .expect("the relay finishes");
@@ -1567,7 +1605,7 @@ mod tests {
     /// Run `relaying` while collecting `body`; the body, or `None` when it
     /// was aborted.
     async fn run_and_collect(relaying: Relaying, body: ProxyBody) -> Option<Bytes> {
-        let relayed = tokio::spawn(relaying.run());
+        let relayed = tokio::spawn(relaying.run(None));
         let collected = tokio::time::timeout(Duration::from_secs(5), body.collect())
             .await
             .expect("the relay finishes");
