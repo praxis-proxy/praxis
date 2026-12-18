@@ -33,7 +33,7 @@ mod debug;
 #[cfg(feature = "dev")]
 mod echo;
 mod features;
-#[cfg(feature = "dev")]
+#[cfg(feature = "filter-docs")]
 mod filter_docs;
 mod fips;
 mod library_consumer;
@@ -127,11 +127,11 @@ enum Command {
     SyncExampleReadme(sync_example_readme::Args),
 
     /// Generate per-filter documentation under `docs/filters/`.
-    #[cfg(feature = "dev")]
+    #[cfg(feature = "filter-docs")]
     GenerateFilterDocs(filter_docs::GenerateArgs),
 
     /// Check that filter doc files are up to date.
-    #[cfg(feature = "dev")]
+    #[cfg(feature = "filter-docs")]
     LintFilterDocs(filter_docs::LintArgs),
 }
 
@@ -168,9 +168,9 @@ fn main() {
         #[cfg(feature = "dev")]
         Command::Repomap { output } => repomap::run(output),
         Command::SyncExampleReadme(args) => sync_example_readme::run(&args),
-        #[cfg(feature = "dev")]
+        #[cfg(feature = "filter-docs")]
         Command::GenerateFilterDocs(args) => filter_docs::generate(args),
-        #[cfg(feature = "dev")]
+        #[cfg(feature = "filter-docs")]
         Command::LintFilterDocs(args) => filter_docs::lint(args),
     }
 }
