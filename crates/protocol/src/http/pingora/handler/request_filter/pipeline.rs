@@ -2047,6 +2047,7 @@ mod tests {
       retry_policy:
         max_retries: 1
         retriable_conditions: [status_5xx]
+        retry_budget: { percent: 20.0, min_retries_per_second: 2 }
         backoff: { base_interval_ms: 1, max_interval_ms: 1 }
 - filter: admission_body_observer
 "#,
@@ -2067,9 +2068,10 @@ mod tests {
         let mut ctx = ctx_for_web();
         drop(run_pipeline(pipeline, make_request(), &mut ctx).await.unwrap());
         ctx.request_is_idempotent = true;
-        let _target = super::super::super::upstream_peer::prepare_attempt(&mut ctx)
+        super::super::super::retry_util::wait_for_retry(&mut ctx, |_| ())
             .await
             .unwrap();
+        let _target = super::super::super::upstream_peer::prepare_attempt(&mut ctx).unwrap();
         let mut body = Some(Bytes::from_static(b"body"));
         assert!(
             super::super::super::request_body_filter::run_request_body(pipeline, &mut body, true, &mut ctx)
@@ -2125,6 +2127,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn resolved_retry_only_spends_its_token_if_dispatched() {
+        use praxis_core::{connectivity::peer, grpc::GrpcDeadline};
+
+        use crate::http::pingora::handler::{retry_util, upstream_peer};
+        for dispatched in [false, true] {
+            let pipeline = Arc::new(admission_cleanup_pipeline());
+            let mut ctx = Box::pin(body_filtered_attempt(&pipeline)).await;
+            ctx.upstream_response_status = Some(503);
+            ctx.pinned_pipeline = Some(Arc::clone(&pipeline));
+            let lease = Arc::clone(ctx.cluster_admission.as_ref().unwrap());
+            assert!(lease.state().try_admit_retry());
+            assert!(retry_util::response_status_retry(&mut ctx, 503));
+            assert_eq!(lease.state().budget().available(), 0);
+            retry_util::wait_for_retry(&mut ctx, |_| ()).await.unwrap();
+            let target = upstream_peer::prepare_attempt(&mut ctx).unwrap();
+            assert_eq!(target.upstream.address.as_ref(), "127.0.0.1:8081");
+            peer::resolve_upstream_candidates(target.upstream, true).await.unwrap();
+            if dispatched {
+                retry_util::check_deadline(&mut ctx, PingoraRequestCtx::record_local_expiry).unwrap();
+            }
+            ctx.extensions
+                .insert(GrpcDeadline::new(std::time::Instant::now(), false, false));
+            for _ in 0..2 {
+                assert!(retry_util::check_deadline(&mut ctx, PingoraRequestCtx::record_local_expiry).is_err());
+                assert!(ctx.local_deadline_expired);
+                assert_eq!(lease.state().budget().available(), u64::from(!dispatched));
+            }
+        }
+    }
+
     #[cfg(feature = "pingora")]
     #[tokio::test]
     #[expect(
@@ -2143,9 +2176,10 @@ mod tests {
         assert!(!lease.is_released(), "admission must span all retry attempts");
         assert_eq!(lease.state().active_requests.load(AtomicOrdering::Relaxed), 1);
 
-        let _target = super::super::super::upstream_peer::prepare_attempt(&mut ctx)
+        super::super::super::retry_util::wait_for_retry(&mut ctx, |_| ())
             .await
             .unwrap();
+        let _target = super::super::super::upstream_peer::prepare_attempt(&mut ctx).unwrap();
         let mut final_response = pingora_http::ResponseHeader::build(200, None).unwrap();
         super::super::super::response_filter::execute(&pipeline, &mut final_response, &mut ctx)
             .await

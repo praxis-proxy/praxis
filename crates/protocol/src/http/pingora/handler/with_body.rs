@@ -414,10 +414,8 @@ impl ProxyHttp for PingoraHttpHandler {
         let pipeline = ctx.pipeline(&self.pipeline);
         record_streaming_writer(&pipeline, body.as_ref(), end_of_stream, ctx);
         let span = ctx.request_span.clone();
-        let result = {
-            let hooks = std::pin::pin!(request_body_filter::execute(&pipeline, body, end_of_stream, ctx));
-            retry_util::within_grpc_deadline(deadline, hooks.instrument(span)).await
-        };
+        let hooks = request_body_filter::execute(&pipeline, body, end_of_stream, ctx).instrument(span);
+        let result = retry_util::within_grpc_deadline(deadline, std::pin::pin!(hooks)).await;
         result.ok_or_else(|| expired_upload(ctx))?
     }
 
@@ -431,18 +429,15 @@ impl ProxyHttp for PingoraHttpHandler {
         Self::CTX: Send + Sync,
     {
         let span = ctx.request_span.clone();
-        span.in_scope(|| {
-            hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
-            response_trailers::capture(upstream_trailers, ctx);
-        });
-        // Pingora propagates errors from this hook. Its downstream trailer
-        // hook logs them and forwards the trailers anyway. Run deadline-bound
-        // work here so expiry drops the exchange without awaiting shutdown.
+        let entered = span.enter();
+        hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
+        response_trailers::capture(upstream_trailers, ctx);
+        drop(entered);
+        // Only this hook propagates errors. The downstream trailer hook merely logs them.
         if let Some(deadline) = retry_util::grpc_deadline(ctx) {
             let work = self.response_trailer_filter(session, upstream_trailers, ctx);
             let Some(result) = retry_util::within_grpc_deadline(Some(deadline), work).await else {
                 praxis_filter::cancel_download_pace(&mut ctx.extensions);
-                ctx.response_delivery_complete = false;
                 return Err(upstream_peer::local_expiry(ctx));
             };
             ctx.extensions.insert(PreparedTrailerBody(result?));
@@ -523,9 +518,8 @@ impl ProxyHttp for PingoraHttpHandler {
         let pipeline = ctx.pipeline(&self.pipeline);
         // Boxed so the fast path above, taken per chunk, keeps a small future.
         let hooks = Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span));
-        retry_util::within_grpc_deadline(deadline, hooks)
-            .await
-            .ok_or_else(|| upstream_peer::local_expiry(ctx))?
+        let result = retry_util::within_grpc_deadline(deadline, hooks).await;
+        result.ok_or_else(|| upstream_peer::local_expiry(ctx))?
     }
 
     fn fail_to_connect(
@@ -634,7 +628,7 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         let span = ctx.request_span.clone();
         let _entered = span.enter();
-        retry_util::check_deadline(ctx, upstream_peer::expired)?;
+        retry_util::check_deadline(ctx, upstream_peer::local_expiry)?;
         // BodyDone applies to one attempt; retries replay downstream bytes.
         let pipeline = ctx.pipeline(&self.pipeline);
         pipeline.clear_request_body_done(&mut ctx.cached_body_done_indices);
@@ -823,9 +817,7 @@ async fn filter_response_body(
     Ok(None)
 }
 
-/// Pingora's HTTP/2 upload loop can swallow upstream write errors and
-/// continue waiting for a response. Use the body rejection path to stop
-/// the exchange and deliver status 4 once the upstream has been released.
+/// Use a body rejection because Pingora's HTTP/2 upload loop can swallow upstream write errors.
 fn expired_upload(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
     ctx.pending_rejection = Some(fail_to_proxy::deadline_rejection());
     upstream_peer::local_expiry(ctx).into_down()

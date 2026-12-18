@@ -652,13 +652,16 @@ fn expiry_during_retry_wait_prevents_a_second_backend_request() {
             }
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
         });
+        let (alternate, requests) = praxis_test_utils::start_recording_backend(|_| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        });
         let budget = if grpc { 5000 } else { 250 };
         let policy = format!(
-            "            retry_policy:\n              max_retries: 1\n              retriable_conditions: [status_5xx]\n              request_timeout_ms: {budget}"
+            "            load_balancer_strategy: least_connections\n            retry_policy:\n              max_retries: 1\n              retriable_conditions: [status_5xx]\n              backoff: {{ base_interval_ms: 1, max_interval_ms: 1 }}\n              request_timeout_ms: {budget}"
         );
         let yaml = cluster_yaml(
             free_port(),
-            &format!("              - \"127.0.0.1:{}\"", backend.port()),
+            &format!("              - {{ address: \"127.0.0.1:{}\", weight: 2 }}\n              - {{ address: \"127.0.0.1:{}\", weight: 1 }}", backend.port(), alternate.port()),
             &policy,
         )
         .replace(
@@ -680,6 +683,14 @@ fn expiry_during_retry_wait_prevents_a_second_backend_request() {
         drop(release);
         let raw = client.join().unwrap();
         observed.unwrap();
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.request_line.contains("/retry ")),
+            "no retry may reach the alternate host: {raw}"
+        );
         assert_eq!(
             log.lock()
                 .unwrap()

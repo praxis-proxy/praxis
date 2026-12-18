@@ -144,8 +144,7 @@ async fn deadline_timeout_rejection(error: &pingora_core::Error, ctx: &mut Pingo
     Some(deadline_rejection())
 }
 
-/// An earlier transport limit remains an upstream failure even if the
-/// deadline has also elapsed by the time the error reaches the client.
+/// An earlier transport timeout remains an upstream failure even when observed late.
 #[cfg(feature = "pingora")]
 fn deadline_owns_timeout(error: &pingora_core::Error, ctx: &PingoraRequestCtx, remaining: std::time::Duration) -> bool {
     if remaining > std::time::Duration::from_millis(1) {
@@ -475,7 +474,7 @@ mod tests {
             false,
             true,
         ));
-        let mut limit = super::super::upstream_peer::GrpcDeadlineAttemptBudget {
+        let limit = super::super::upstream_peer::GrpcDeadlineAttemptBudget {
             remaining: budget,
             ..super::super::upstream_peer::GrpcDeadlineAttemptBudget::default()
         };
@@ -491,8 +490,8 @@ mod tests {
         opts.total_connection_timeout = Some(phase_timeout);
         opts.read_timeout = Some(phase_timeout);
         opts.write_timeout = Some(phase_timeout);
-        limit.record_dial(opts, Some(budget));
         ctx.extensions.insert(limit);
+        super::super::upstream_peer::observe_dial(&mut ctx, budget, opts);
         ctx.upstream_for_retry = Some(upstream);
         ctx
     }
@@ -601,10 +600,7 @@ mod tests {
                 total_connection_timeout: Some(budget),
                 ..praxis_core::connectivity::ConnectionOptions::default()
             };
-            ctx.extensions
-                .get_mut::<super::super::upstream_peer::GrpcDeadlineAttemptBudget>()
-                .unwrap()
-                .record_dial(&dial, Some(budget));
+            super::super::upstream_peer::observe_dial(&mut ctx, budget, &dial);
             let error = pingora_core::Error::create(
                 ErrorType::ConnectTimedout,
                 pingora_core::ErrorSource::Upstream,
@@ -674,10 +670,7 @@ mod tests {
         // The actual dial may be shorter than the saved upstream limits.
         let mut dial = opts.clone();
         dial.limit_connect_to(std::time::Duration::from_millis(10));
-        ctx.extensions
-            .get_mut::<super::super::upstream_peer::GrpcDeadlineAttemptBudget>()
-            .unwrap()
-            .record_dial(&dial, Some(budget));
+        super::super::upstream_peer::observe_dial(&mut ctx, budget, &dial);
         assert!(!deadline_owns_timeout(
             &pingora_core::Error::new_up(ErrorType::ReadTimedout),
             &ctx,

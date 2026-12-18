@@ -38,8 +38,10 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
-        retry_util::{check_deadline, connect_failure_retry, grpc_deadline, race_deadline, within_grpc_deadline},
-        upstream_peer::{AttemptError, prepare_attempt},
+        retry_util::{
+            check_deadline, connect_failure_retry, grpc_deadline, race_deadline, wait_for_retry, within_grpc_deadline,
+        },
+        upstream_peer::prepare_attempt,
         upstream_request::reseed_retry_body,
     },
     metrics,
@@ -139,8 +141,7 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
         write: peer.connection.write_timeout,
     };
     let deadline = grpc_deadline(&flight.ctx);
-    let work = Box::pin(exchange(flight, &mut session, upload, timeouts));
-    let result = race_deadline(deadline, work).await;
+    let result = race_deadline(deadline, Box::pin(exchange(flight, &mut session, upload, timeouts))).await;
     let outcome = if matches!(result, Some(Ok(()))) {
         let head = response::head(listener, flight, session, upload, timeouts.read);
         race_deadline(deadline, Box::pin(head)).await
@@ -162,17 +163,15 @@ fn timely(outcome: &Outcome, end: Instant) -> bool {
 /// Choose this attempt's upstream and resolve it into a peer to dial.
 async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<PeerSpec, Failure> {
     let span = flight.ctx.request_span.clone();
-    let target = prepare_attempt(&mut flight.ctx)
-        .instrument(span)
-        .await
-        .map_err(|err| match err {
-            AttemptError::Expired => expired(),
-            AttemptError::Missing(message) => Failure::internal(message),
-        })?;
+    let wait = wait_for_retry(&mut flight.ctx, local_expiry);
+    wait.instrument(span.clone()).await?;
+    let target = span
+        .in_scope(|| prepare_attempt(&mut flight.ctx))
+        .map_err(Failure::internal)?;
     let mut peer = PeerSpec::from_upstream(target.upstream, target.allow_private)
         .await
         .map_err(|err| Failure::peer(&err))?;
-    check_deadline(&mut flight.ctx, expired)?;
+    check_deadline(&mut flight.ctx, local_expiry)?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
     peer.trust_anchors.clone_from(&listener.trust_anchors);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
@@ -182,11 +181,6 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
 /// Record the local timer firing separately from a transport timeout.
 pub(super) fn local_expiry(ctx: &mut PingoraRequestCtx) -> Failure {
     ctx.record_local_expiry();
-    expired()
-}
-
-/// Keep the same wire response as other deadline timeouts.
-fn expired() -> Failure {
     Failure::new(FailureKind::ReadTimeout, "request deadline expired")
 }
 
@@ -263,7 +257,7 @@ async fn exchange(
         .clear_request_body_done(&mut flight.ctx.cached_body_done_indices);
     reseed_retry_body(&mut flight.ctx);
     let h2 = session.negotiated_version() == Version::HTTP_2;
-    check_deadline(&mut flight.ctx, expired).map_err(UploadEnd::Upstream)?;
+    check_deadline(&mut flight.ctx, local_expiry).map_err(UploadEnd::Upstream)?;
     let head = forward::request_head(&flight.ctx, h2).map_err(UploadEnd::Upstream)?;
     session.send_request_head(head).await.map_err(UploadEnd::upstream)?;
     if let Some(upstream) = flight.ctx.upstream_for_retry.as_ref() {

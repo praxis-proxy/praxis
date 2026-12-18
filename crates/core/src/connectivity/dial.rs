@@ -166,8 +166,7 @@ impl DialPlan {
             .unwrap_or(self.first)
     }
 
-    /// Absolute end of the current fallback dial, after applying the
-    /// request deadline. The first dial of a new attempt has no fallback.
+    /// Absolute end of a fallback dial after applying the request deadline.
     #[must_use]
     pub fn fallback_deadline(&self) -> Option<Instant> {
         self.deadline.filter(|_| self.cursor != 0)

@@ -297,11 +297,6 @@ impl GrpcTimeout {
 /// assert!(!deadline.is_expired());
 /// assert!(deadline.remaining().is_some());
 /// assert!(!deadline.was_clamped());
-///
-/// let elapsed = GrpcDeadline::new(Instant::now(), false, false);
-/// assert!(elapsed.is_expired());
-/// assert_eq!(elapsed.remaining(), None);
-/// assert!(!elapsed.propagate());
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct GrpcDeadline {
@@ -686,15 +681,10 @@ mod tests {
 
     #[test]
     fn deadline_remaining_excludes_zero() {
-        // A deadline at exactly now might have a zero duration remaining
-        let instant = Instant::now();
-        let deadline = GrpcDeadline::new(instant, false, true);
-
-        // remaining() filters out zero durations
-        let remaining = deadline.remaining();
-        if let Some(dur) = remaining {
-            assert!(!dur.is_zero(), "remaining() should not return zero durations");
-        }
+        let elapsed = GrpcDeadline::new(Instant::now(), false, false);
+        assert!(elapsed.is_expired());
+        assert_eq!(elapsed.remaining(), None);
+        assert!(!elapsed.propagate());
     }
 
     #[test]

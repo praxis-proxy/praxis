@@ -440,7 +440,7 @@ pub struct PingoraRequestCtx {
     /// Reselector for alternate-host selection on retry.
     pub endpoint_reselector: Option<Arc<praxis_filter::EndpointReselector>>,
 
-    /// Pending backoff delay to apply before the next `upstream_peer` call.
+    /// Retry delay retained until dispatch so local expiry can refund the admission.
     pub pending_backoff: Option<std::time::Duration>,
 
     /// SNI the failed attempt presented, kept when a retry clears
@@ -492,9 +492,7 @@ pub struct PingoraRequestCtx {
     /// series that is never removed.
     pub(crate) upstream_is_forward_destination: bool,
 
-    /// The proxy stopped this request at its own deadline. Record the
-    /// cause when it happens. The clock at completion cannot tell whether
-    /// a genuine upstream error happened first.
+    /// The local deadline ended the request before an upstream failure.
     pub(in crate::http) local_deadline_expired: bool,
 
     /// Set in the logging phase when the client went away before the
@@ -579,9 +577,7 @@ macro_rules! filter_context {
 }
 
 impl PingoraRequestCtx {
-    /// A deadline can interrupt delivery after the upstream status was
-    /// captured. Replace that status for completion observers. Calls with
-    /// no status keep the access log's incomplete-request policy.
+    /// Replace an undelivered status while keeping incomplete calls without a status.
     pub(in crate::http) fn record_local_expiry(&mut self) {
         self.local_deadline_expired = true;
         let deadline = self.extensions.get::<praxis_core::grpc::GrpcDeadline>();
@@ -682,9 +678,7 @@ impl PingoraRequestCtx {
         Some((filter_context!(self, pipeline, request, None), response_header))
     }
 
-    /// Lend request state to an async filter hook. The guard restores it
-    /// before retry, error mapping or completion can observe the request,
-    /// even if the hook is dropped at a deadline.
+    /// Restore request state on return or cancellation of a filter hook.
     pub(crate) fn lend_filter_context<'a>(
         &'a mut self,
         pipeline: &'a FilterPipeline,
@@ -764,9 +758,7 @@ impl PingoraRequestCtx {
     }
 }
 
-/// A filter context whose moved fields return to the request on drop.
-/// The snapshot is borrowed, so the guard must borrow the other fields
-/// individually instead of borrowing the entire request.
+/// Borrows fields separately so the snapshot stays available while the hook runs.
 pub(crate) struct FilterContextLoan<'a> {
     /// Context for the current hook.
     pub(crate) context: praxis_filter::HttpFilterContext<'a>,
