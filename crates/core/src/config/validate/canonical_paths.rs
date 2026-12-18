@@ -256,7 +256,10 @@ fn fix(rule: &RulePath, err: PathCanonError) -> String {
         PathCanonError::EscapedSeparator => match canonicalize_path(&rule.path, EscapedSlashes::Keep) {
             Ok(Cow::Borrowed(_)) => "set 'escaped_slashes: keep' on the listener to accept it".to_owned(),
             Ok(Cow::Owned(canonical)) => {
-                format!("set 'escaped_slashes: keep' on the listener and use '{canonical}' instead")
+                format!(
+                    "set 'escaped_slashes: keep' on the listener; {}",
+                    replacement(rule, &canonical)
+                )
             },
             Err(keep_err) => format!("'escaped_slashes: keep' still refuses this path: {keep_err}"),
         },
@@ -371,13 +374,31 @@ mod tests {
         let route = router("path_prefix: \"/groups/team%2fproject\"");
         let err = load_err(&config(&[CANONICAL], &route));
         assert!(
-            err.contains("set 'escaped_slashes: keep' on the listener and use '/groups/team%2Fproject' instead"),
+            err.contains("set 'escaped_slashes: keep' on the listener; use '/groups/team%2Fproject' instead"),
             "the first refusal gives the spelling keep needs: {err}"
         );
         let keep_err = load_err(&config(&[KEEP], &route));
         assert!(
             keep_err.contains("use '/groups/team%2Fproject' instead"),
             "keep wants uppercase hex: {keep_err}"
+        );
+    }
+
+    #[test]
+    fn escaped_slash_hint_keeps_the_prefix_safeguard() {
+        let route = router("path_prefix: \"/a%2F//\"");
+        let err = load_err(&config(&[CANONICAL], &route));
+        assert!(
+            err.contains("set 'escaped_slashes: keep' on the listener; no path_prefix matches the same requests")
+                && err.contains("path: '/a%2F/'")
+                && err.contains("path_prefix: '/a%2F'")
+                && !err.contains("use '/a%2F/' instead"),
+            "the reject hint does not suggest a broader prefix: {err}"
+        );
+        let keep_err = load_err(&config(&[KEEP], &route));
+        assert!(
+            keep_err.contains("no path_prefix matches the same requests"),
+            "keep gives the same guidance: {keep_err}"
         );
     }
 
