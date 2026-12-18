@@ -341,16 +341,14 @@ impl Relaying {
     async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<Delivery>) -> Option<Ended> {
         let mut due = None;
         let ended = race_deadline(end, Box::pin(self.pump(&mut due))).await;
-        let Some(end) = end else {
-            return ended;
-        };
+        let Some(end) = end else { return ended };
         match (ended, ack) {
             (Some(Ended::Finished), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
                 Ok(Ok(())) => Some(Ended::Finished),
                 Ok(Err(_)) => None,
                 Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
             },
-            (failure @ Some(Ended::Upstream(_) | Ended::Filter(_)), _) => failure,
+            (failure @ Some(Ended::Upstream(_) | Ended::Filter(_) | Ended::Downstream(_)), _) => failure,
             (result, ack) => match ack.and_then(|mut receiver| receiver.try_recv().ok()) {
                 Some(Ok(())) => Some(Ended::Finished),
                 Some(Err(_)) => due
@@ -898,6 +896,17 @@ mod tests {
         let result = relay.transfer(Some(end), Some(received)).await;
         assert_eq!(events.lock().unwrap().as_slice(), ["eof"]);
         assert!(matches!(result, Some(Ended::Filter(_))));
+    }
+
+    #[tokio::test]
+    async fn length_acknowledgment_preserves_rejected_request_trailers() {
+        let mut fixture = progress_fixture().await;
+        let (ack, received) = oneshot::channel();
+        ack.send(Ok(())).unwrap();
+        fixture.writer.write_all(b"0\r\nx-client: value\r\n\r\n").await.unwrap();
+        let end = std::time::Instant::now().checked_add(Duration::from_secs(2));
+        let result = fixture.relaying.transfer(end, Some(received)).await;
+        assert!(matches!(result, Some(Ended::Downstream(failure)) if failure.kind == FailureKind::BadRequest));
     }
 
     #[tokio::test]
