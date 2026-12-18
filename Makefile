@@ -1065,6 +1065,17 @@ test-security-suite: ## security suite
 test-resilience: build-test-proxy ## resilience suite
 	$(call require-features,$(call package-features,praxis-tests-resilience))
 	PRAXIS_BIN="$(TEST_PROXY_BIN)" cargo test --features $(call package-features,praxis-tests-resilience) -p praxis-tests-resilience $(_NOCAPTURE)
+
+# Package the same Pingora binaries as test-resilience for the manual timing trial.
+.PHONY: build-payload-trial
+build-payload-trial: build-test-proxy
+	$(call require-features,$(call package-features,praxis-tests-resilience))
+	mkdir -p target/payload-trial
+	cargo test --features $(call package-features,praxis-tests-resilience) -p praxis-tests-resilience \
+		--test suite --no-run --message-format=json-render-diagnostics > target/payload-suite.jsonl
+	cp "$(TEST_PROXY_BIN)" target/payload-trial/praxis
+	cp "$$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "suite") | .executable // empty' \
+		target/payload-suite.jsonl)" target/payload-trial/suite
 endif
 
 # Compile the benchmark harness without running it, to catch bench
