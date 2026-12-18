@@ -124,6 +124,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Updated Tokio to 1.54.2.
+
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.
 
