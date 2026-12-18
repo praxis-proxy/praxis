@@ -371,12 +371,20 @@ fn dotted_subscripts(value: &str) -> String {
 }
 
 /// The key of a `['key']` or `["key"]` subscript at the start of `text`, and
-/// the text after it.
+/// the text after it. Only identifier keys qualify: a key such as `x-result`
+/// is no attribute path, so it stays quoted and the scan skips it.
 fn quoted_subscript(text: &str) -> Option<(&str, &str)> {
-    let inner = text.strip_prefix('[')?;
+    let inner = text.strip_prefix('[')?.trim_start();
     let quote = inner.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
     let (key, after) = inner.get(1..)?.split_once(quote)?;
-    Some((key, after.strip_prefix(']')?))
+    let identifier = !key.is_empty()
+        && key
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_');
+    if !identifier {
+        return None;
+    }
+    Some((key, after.trim_start().strip_prefix(']')?))
 }
 
 /// Whether a policy attribute belongs to the unavailable response body.
@@ -600,7 +608,11 @@ routes:
         assert_eq!(dotted_subscripts("llm['output'].tokens"), "llm.output.tokens");
         assert_eq!(dotted_subscripts(r#"completion["text"]"#), "completion.text");
         assert_eq!(dotted_subscripts("list[0] + x['a"), "list[0] + x['a");
+        assert_eq!(dotted_subscripts("llm[ 'output' ].text"), "llm.output.text");
         assert!(!unquoted_tokens_read_response_content("http.request_headers['result']"));
+        assert!(!unquoted_tokens_read_response_content(
+            "http.response_headers['x-result'] == 'limited'"
+        ));
     }
 
     #[test]

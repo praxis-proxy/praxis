@@ -92,5 +92,9 @@ fn policy_conditional_auth_two_credentials_are_rejected() {
 #[test]
 fn policy_conditional_auth_missing_credential_is_rejected() {
     let raw = send(&[]);
-    assert_eq!(parse_status(&raw), 401, "a request with no key should be rejected: {raw}");
+    assert_eq!(
+        parse_status(&raw),
+        401,
+        "a request with no key should be rejected: {raw}"
+    );
 }
