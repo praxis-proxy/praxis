@@ -227,7 +227,7 @@ impl Flight {
             let bytes = u64::try_from(reply.body.as_ref().map_or(0, Bytes::len)).unwrap_or(u64::MAX);
             praxis_filter::reserve_generated_download(&mut self.ctx.extensions, bytes);
         }
-        if praxis_filter::download_grants_pending(&self.ctx.extensions) {
+        if self.ctx.local_deadline_expired || praxis_filter::download_grants_pending(&self.ctx.extensions) {
             return self.reply_after_head(reply);
         }
         let response = self.local_response(reply);
@@ -531,6 +531,19 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK, "the reply is answered");
         assert_eq!(lease.active_requests.load(Ordering::Relaxed), 0, "completion ran");
+    }
+
+    #[tokio::test]
+    async fn deadline_reply_precedes_cleanup_and_returns_the_lease() {
+        let (mut flight, lease) = leased_flight();
+        flight.ctx.record_local_expiry();
+        let mut reply = LocalReply::status(200);
+        reply.headers.insert("grpc-status", HeaderValue::from_static("4"));
+        let response = flight.reply(reply).await;
+        assert_eq!(response.headers().get("grpc-status").unwrap(), "4");
+        // This single-thread runtime cannot start a background task until we yield.
+        assert_eq!(lease.active_requests.load(Ordering::Relaxed), 1);
+        assert!(eventually(|| lease.active_requests.load(Ordering::Relaxed) == 0).await);
     }
 
     #[tokio::test]
