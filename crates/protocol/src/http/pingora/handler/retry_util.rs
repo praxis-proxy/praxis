@@ -113,6 +113,8 @@ type Expiry<E> = fn(&mut PingoraRequestCtx) -> E;
 pub(in crate::http) fn check_deadline<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
     #[cfg(any(test, feature = "test-support"))]
     super::upstream_peer::wait_for_upstream_retry_gate(ctx.retries);
+    #[cfg(test)]
+    deadline_tests::expire_on_resolution(ctx);
     if request_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
         if let Some(state) = ctx.pending_backoff.take().and_then(|_| budget_state(ctx)) {
             state.refund_retry();
@@ -386,7 +388,18 @@ pub(in crate::http) mod deadline_tests {
         }
     }
 
-    /// Hold the retry gate until the timer expires, with an early-error control.
+    /// Advance just the marked request to its deadline after resolving a peer.
+    struct ExpireOnResolution;
+
+    /// Consume the marker at the dispatch check, never during the backoff.
+    pub(super) fn expire_on_resolution(ctx: &mut PingoraRequestCtx) {
+        if ctx.extensions.remove::<ExpireOnResolution>().is_some() {
+            assert!(ctx.upstream_contacted, "resolution was attempted");
+            ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
+        }
+    }
+
+    /// Exercise the resolution error with and without expiry at the dispatch check.
     pub(in crate::http) fn failed_resolution(run: impl Fn(bool, Box<PingoraRequestCtx>) -> Box<PingoraRequestCtx>) {
         for late in [false, true] {
             let (state, mut ctx) = retry_context(Duration::ZERO);
@@ -394,20 +407,11 @@ pub(in crate::http) mod deadline_tests {
             ctx.upstream = Some(missing_port());
             assert!(state.try_admit_retry());
             assert!(state.try_admit_retry());
-            let (_lock, gate) = super::super::upstream_peer::arm_upstream_retry_gate();
-            let end = Instant::now() + Duration::from_millis(if late { 50 } else { 0 });
             if late {
-                ctx.extensions.insert(GrpcDeadline::new(end, false, false));
+                ctx.extensions.insert(ExpireOnResolution);
             }
-            let ctx = std::thread::scope(|scope| {
-                let _release = scope.spawn(move || {
-                    while let Some(delay) = end.checked_duration_since(Instant::now()) {
-                        std::thread::park_timeout(delay);
-                    }
-                    drop(gate);
-                });
-                run(late, ctx)
-            });
+            let ctx = run(late, ctx);
+            assert!(ctx.extensions.get::<ExpireOnResolution>().is_none());
             assert!(ctx.upstream_contacted, "resolution was attempted");
             assert_eq!(ctx.local_deadline_expired, late);
             drop(ctx);
