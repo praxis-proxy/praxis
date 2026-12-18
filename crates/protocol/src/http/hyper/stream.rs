@@ -16,6 +16,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::FutureExt as _;
 use http::Version;
 use praxis_core::egress::{
     Completion, Session as _,
@@ -354,6 +355,7 @@ impl Relaying {
                 Some(Ok(())) => Some(Ended::Finished),
                 Some(Err(_)) => due
                     .filter(|timer| timer.at.into_std() < end)
+                    .filter(|_| self.session.read_response_body().now_or_never().is_none())
                     .map(|timer| Ended::Upstream(Failure::read_timeout(timer.limit))),
                 None => result.filter(|_| std::time::Instant::now() < end),
             },
@@ -1256,6 +1258,65 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(matches!(fixture.body.frame().await, Some(Err(BodyAborted))));
         assert!(matches!(work.await, Some(Ended::Upstream(failure)) if failure.kind == FailureKind::ReadTimeout));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinate DATA readiness, deadline expiry and the delayed relay poll"
+    )]
+    async fn reader_expiry_preserves_health_when_the_upstream_was_ready() {
+        let (sent, mut accepted) = tokio::sync::mpsc::channel(1);
+        let upstream = Upstream::listen(move |mut stream| {
+            let sent = sent.clone();
+            async move {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n")
+                    .await
+                    .unwrap();
+                sent.send(stream).await.unwrap();
+            }
+        })
+        .await;
+        let (connector, mut session) = session_to(&upstream, Method::GET).await;
+        session.read_response_head().await.unwrap();
+        let mut sender = accepted.recv().await.unwrap();
+        let (mut relay, mut body) = relaying(connector, empty_pipeline(), session, Start::Fresh, true).await;
+        let end = std::time::Instant::now()
+            .checked_add(Duration::from_millis(400))
+            .unwrap();
+        relay
+            .flight
+            .ctx
+            .extensions
+            .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+        relay.read_timeout = Some(Duration::from_millis(300));
+        let ack = body.track_delivery(end, None);
+        let mut work = Box::pin(relay.transfer(Some(end), ack));
+        let wake = Arc::new(BodyWake(tokio::sync::Notify::new()));
+        let waker = std::task::Waker::from(Arc::clone(&wake));
+        assert!(
+            work.as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        sender.write_all(b"ready").await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), wake.0.notified())
+            .await
+            .expect("ready DATA wakes the read");
+        tokio::time::sleep_until(end.into()).await;
+        assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
+        assert!(work.await.is_none(), "the available DATA prevents an upstream timeout");
+        assert!(body.frame().await.is_none());
+    }
+
+    /// Resume the test independently of the blocked relay.
+    struct BodyWake(tokio::sync::Notify);
+
+    impl std::task::Wake for BodyWake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
     }
 
     #[tokio::test]
