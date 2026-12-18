@@ -221,11 +221,12 @@ impl Relaying {
         if due.is_none() {
             *due = self.read_timeout.and_then(Due::within);
         }
+        let read = due.filter(|timer| grpc_deadline(&self.flight.ctx).is_none_or(|end| timer.at.into_std() < end));
         let step = tokio::select! {
             biased;
             () = self.relay.closed() => Step::ClientGone,
             chunk = self.session.read_response_body() => Step::Upstream(chunk.map_err(|err| Failure::exchange(&err))),
-            limit = overdue(*due) => Step::Upstream(Err(Failure::read_timeout(limit))),
+            limit = overdue(read) => Step::Upstream(Err(Failure::read_timeout(limit))),
             upload = next_upload(&mut self.upload, upload_release_at(&self.flight.ctx.extensions), upload_progress) => Step::Upload(upload),
         };
         if matches!(step, Step::Upstream(_)) {
@@ -337,19 +338,25 @@ impl Relaying {
 
     /// Keep the deadline active until hyper takes the last frame.
     async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<oneshot::Receiver<()>>) -> Option<Ended> {
-        let ended = within_grpc_deadline(end, Box::pin(self.pump())).await;
-        match (ended, end, ack) {
-            (Some(Ended::Finished), Some(end), Some(ack)) => {
-                match tokio::time::timeout_at(end.into(), ack).await.ok()? {
-                    Ok(()) => Some(Ended::Finished),
-                    Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
-                }
+        let Some(end) = end else {
+            return Some(Box::pin(self.pump()).await);
+        };
+        // When both timers are ready, retain an earlier upstream failure.
+        let ended = if std::time::Instant::now() < end {
+            tokio::time::timeout_at(end.into(), Box::pin(self.pump())).await.ok()
+        } else {
+            None
+        };
+        match (ended, ack) {
+            (Some(Ended::Finished), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
+                Ok(()) => Some(Ended::Finished),
+                Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
             },
-            // The reader can finish before the producer resumes from its last send.
-            (outcome @ (None | Some(Ended::ClientGone)), _, Some(mut ack)) => {
-                ack.try_recv().ok().map(|()| Ended::Finished).or(outcome)
-            },
-            (ended, ..) => ended,
+            (failure @ Some(Ended::Upstream(_)), _) => failure,
+            (result, ack) => ack
+                .and_then(|mut receiver| receiver.try_recv().ok())
+                .map(|()| Ended::Finished)
+                .or_else(|| result.filter(|_| std::time::Instant::now() < end)),
         }
     }
 
@@ -1214,6 +1221,33 @@ mod tests {
             !reused_after_release(&connector, &upstream).await,
             "a connection still owed part of the request body cannot serve another"
         );
+    }
+
+    #[tokio::test]
+    async fn earlier_read_timeout_survives_a_late_poll() {
+        for (read, upstream) in [(10, true), (150, false)] {
+            let mut fixture = progress_fixture().await;
+            let relay = &mut fixture.relaying;
+            let end = std::time::Instant::now()
+                .checked_add(Duration::from_millis(80))
+                .unwrap();
+            relay
+                .flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            relay.read_timeout = Some(Duration::from_millis(read));
+            let mut work = Box::pin(relay.transfer(Some(end), None));
+            assert!(futures::poll!(&mut work).is_pending());
+            // Leave the relay unpolled until both timers have elapsed.
+            tokio::time::sleep(Duration::from_millis(170)).await;
+            let result = work.await;
+            assert_eq!(
+                matches!(&result, Some(Ended::Upstream(failure)) if failure.kind == FailureKind::ReadTimeout),
+                upstream
+            );
+            assert_eq!(result.is_none(), !upstream);
+        }
     }
 
     #[tokio::test]
