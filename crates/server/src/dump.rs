@@ -250,7 +250,7 @@ fn redact_sensitive_keys(value: &mut serde_yaml::Value) {
 /// A header may carry a sensitive value when its name exactly matches a
 /// well-known name (e.g. `cookie` or `x-session-id`) or
 /// when it contains a sensitive substring (`token`, `secret`, `key`, `auth`,
-/// `password`, `credential`). The substring rule catches the many vendor
+/// `pass`, `credential`, `jwt`, `session`). The substring rule catches the many vendor
 /// header names (`X-Vault-Token`, `X-Functions-Key`, `X-Gitlab-Token`, …) that
 /// a fixed allow-list cannot enumerate. Over-redaction of a benign header is a
 /// harmless dump artifact; leaking a token is not.
@@ -780,6 +780,34 @@ filter_chains:
             yaml.contains("trace-123"),
             "a non-credential header value must remain visible: {yaml}"
         );
+    }
+
+    #[test]
+    fn passwd_jwt_and_session_header_values_redacted_in_dump() {
+        let config = Config::from_yaml(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: headers
+        request_set:
+          - name: X-Passwd
+            value: "passwd-value"
+          - name: X-JWT
+            value: "jwt-value"
+          - name: X-Session
+            value: "session-value"
+"#,
+        )
+        .unwrap();
+        let yaml = serde_yaml::to_string(&build_dump(&config, "test.yaml").unwrap()).unwrap();
+        for value in ["passwd-value", "jwt-value", "session-value"] {
+            assert!(!yaml.contains(value), "{value} must be redacted: {yaml}");
+        }
     }
 
     #[test]
