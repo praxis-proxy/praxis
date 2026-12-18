@@ -110,6 +110,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
+- The `json_body_field` filter spends less CPU time extracting fields from
+  requests with long strings, including chat prompts. It still waits for
+  the complete body and uses the last occurrence of each field.
+
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`
   runtime. Other connections and HTTP/2 streams on that worker, including

@@ -3,34 +3,27 @@
 
 //! Field extraction logic and header-value validation.
 //!
-//! Walks the complete top-level JSON object with a serde map visitor:
-//! mapped keys are converted to header text, unmapped values are skipped
-//! via [`IgnoredAny`], duplicate keys are last-wins (matching
-//! `serde_json` and typical backend parsers), and trailing non-whitespace
-//! content after the document is rejected so a value is only promoted
-//! from a body the backend will parse the same way.
+//! Preserve the last occurrence of each mapped field, including escaped
+//! spellings. Only publish headers after validating the entire document.
 
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    fmt,
 };
 
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
-use serde_json::value::RawValue;
 use tracing::{debug, trace, warn};
 
 use super::super::MAX_DYNAMIC_VALUE_LEN;
-use crate::builtins::http::value_safety::contains_control_chars;
+use crate::{
+    builtins::http::value_safety::contains_control_chars,
+    json_ops::{JsonError, visit_object},
+};
 
 // -----------------------------------------------------------------------------
 // Field Extraction
 // -----------------------------------------------------------------------------
 
-/// Extract mapped top-level JSON fields into request headers.
-///
-/// Returns `true` if any field was promoted. Invalid or non-object JSON,
-/// or a parse error before all needed fields are found, yields `false`.
+/// Promote safe mapped fields in configuration order, returning whether any were emitted.
 pub(super) fn extract_fields(
     mappings: &[(String, String)],
     needed: &HashSet<String>,
@@ -40,178 +33,86 @@ pub(super) fn extract_fields(
     if mappings.is_empty() {
         return false;
     }
-    // Serde's IgnoredAny skips strings without validating their UTF-8.
-    if std::str::from_utf8(bytes).is_err() {
+    // Skipped values can contain strings that are never decoded.
+    let Ok(body) = std::str::from_utf8(bytes) else {
         debug!(body_len = bytes.len(), "JSON body is not valid UTF-8; not promoting");
         return false;
-    }
-
-    let mut found: HashMap<String, String> = HashMap::with_capacity(needed.len());
-
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let seed = RootSeed {
-        needed,
-        found: &mut found,
     };
 
-    match seed.deserialize(&mut de) {
-        // Reject trailing content: only promote from a body the backend will
-        // also accept as a single JSON value, so the proxy's promoted header
-        // cannot disagree with what the backend parses.
-        Ok(()) => {
-            if de.end().is_err() {
-                debug!(body_len = bytes.len(), "JSON body has trailing content; not promoting");
-                return false;
-            }
-        },
-        Err(err) => {
-            debug!(error = %err, body_len = bytes.len(), "JSON field extraction failed");
-            return false;
-        },
-    }
+    let Ok(mut found) = collect_fields(mappings, needed, body) else {
+        debug!(body_len = bytes.len(), "JSON field extraction failed");
+        return false;
+    };
 
-    emit_headers(mappings, &found, headers)
-}
-
-/// Promote collected field values in config mapping order.
-fn emit_headers(
-    mappings: &[(String, String)],
-    found: &HashMap<String, String>,
-    headers: &mut Vec<(Cow<'static, str>, String)>,
-) -> bool {
-    let mut found_any = false;
+    let before = headers.len();
     for (field, header) in mappings {
-        let Some(text) = found.get(field.as_str()) else {
-            continue;
-        };
-        if !is_safe_header_value(text, field, header) {
-            continue;
+        if let Some(text) = found.for_header(field)
+            && is_safe_header_value(&text, field, header)
+        {
+            trace!(%field, %header, value_len = text.len(), "promoting JSON field to header");
+            headers.push((Cow::Owned(header.clone()), text.into_owned()));
         }
-        trace!(
-            field = %field,
-            header = %header,
-            value_len = text.len(),
-            "promoting JSON field to header"
-        );
-        headers.push((Cow::Owned(header.clone()), text.clone()));
-        found_any = true;
     }
-    found_any
+    headers.len() != before
 }
 
-// -----------------------------------------------------------------------------
-// Root + Map Visitors
-// -----------------------------------------------------------------------------
-
-/// `DeserializeSeed` entry that dispatches on the JSON root value kind.
-struct RootSeed<'a> {
-    /// Field names that still need to be collected.
-    needed: &'a HashSet<String>,
-    /// Field name → header text collected so far (last-wins on duplicates).
-    found: &'a mut HashMap<String, String>,
+/// Last values of the configured fields in a validated body.
+enum Fields<'config, 'body> {
+    /// The sole mapping has at most one result.
+    Single(Option<Cow<'body, str>>),
+    /// Multiple mappings may send the same field to different headers.
+    Multiple(HashMap<&'config str, Cow<'body, str>>),
 }
 
-impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(RootVisitor {
-            needed: self.needed,
-            found: self.found,
-        })
+impl Fields<'_, '_> {
+    /// Take the sole mapping's text or borrow a value that later mappings may need.
+    fn for_header(&mut self, field: &str) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Single(value) => value.take(),
+            Self::Multiple(values) => values.get(field).map(|text| Cow::Borrowed(text.as_ref())),
+        }
     }
 }
 
-/// Visitor that extracts mapped top-level object fields and ignores other roots.
-struct RootVisitor<'a> {
-    /// Field names that still need to be collected.
-    needed: &'a HashSet<String>,
-    /// Field name → header text collected so far (last-wins on duplicates).
-    found: &'a mut HashMap<String, String>,
-}
-
-impl<'de> Visitor<'de> for RootVisitor<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        // Scan every top-level entry (no early exit) and keep the LAST value
-        // for a duplicated key, matching standard JSON parsers (serde_json,
-        // Python, JS). Taking the first value while the backend takes the last
-        // desynchronizes the proxy's promoted routing/classification header
-        // from what the backend actually processes.
-        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
-            if self.needed.contains(key.as_ref()) {
-                let raw: Box<RawValue> = map.next_value()?;
-                let text = header_text_from_raw(&raw).map_err(de::Error::custom)?;
-                self.found.insert(key.into_owned(), text);
-            } else {
-                map.next_value::<IgnoredAny>()?;
+/// Decode every mapped occurrence so an invalid string cannot be hidden by a later duplicate.
+fn collect_fields<'config, 'body>(
+    mappings: &[(String, String)],
+    needed: &'config HashSet<String>,
+    body: &'body str,
+) -> Result<Fields<'config, 'body>, JsonError> {
+    if let [(field, _)] = mappings {
+        let mut value = None;
+        visit_object(body, |key, raw| {
+            if header_text(key)? == field.as_str() {
+                value = Some(header_text(raw)?);
             }
+            Ok(())
+        })?;
+        return Ok(Fields::Single(value));
+    }
+
+    let mut values = HashMap::with_capacity(needed.len());
+    visit_object(body, |key, raw| {
+        if let Some(field) = needed.get(header_text(key)?.as_ref()) {
+            values.insert(field.as_str(), header_text(raw)?);
         }
         Ok(())
-    }
-
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_string<E: de::Error>(self, _: String) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-    where
-        A: de::SeqAccess<'de>,
-    {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(())
-    }
+    })?;
+    Ok(Fields::Multiple(values))
 }
 
-/// Convert a single JSON value's raw bytes into header text.
-///
-/// Strings are unescaped; objects, arrays, and scalars use the raw token text
-/// (`null`, `true`, numbers, or the original object/array JSON).
-fn header_text_from_raw(raw: &RawValue) -> Result<String, String> {
-    let s = raw.get();
-    match s.as_bytes().first() {
-        Some(b'"') => serde_json::from_str::<String>(s).map_err(|e| e.to_string()),
-        _ => Ok(s.to_owned()),
+/// Decode a JSON string token and preserve all other tokens verbatim.
+fn header_text(raw: &str) -> Result<Cow<'_, str>, JsonError> {
+    let Some(quoted) = raw.strip_prefix('"') else {
+        return Ok(Cow::Borrowed(raw));
+    };
+    let text = quoted.strip_suffix('"').ok_or(JsonError::InvalidJson)?;
+    if text.contains('\\') {
+        return serde_json::from_str(raw)
+            .map(Cow::Owned)
+            .map_err(|_error| JsonError::InvalidJson);
     }
+    Ok(Cow::Borrowed(text))
 }
 
 /// Reject values that are too long or contain control characters.
@@ -242,19 +143,9 @@ fn is_safe_header_value(text: &str, field: &str, header: &str) -> bool {
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
+    use proptest::{prop_assert_eq, proptest};
+
     use super::*;
-
-    /// Promoted headers collected by [`extract_one`].
-    type PromotedHeaders = Vec<(Cow<'static, str>, String)>;
-
-    /// Run extraction of `field` -> `x-field` over `body`.
-    fn extract_one(body: &str) -> (bool, PromotedHeaders) {
-        let mappings = vec![("field".to_owned(), "x-field".to_owned())];
-        let mut headers = Vec::new();
-        let needed: HashSet<String> = mappings.iter().map(|(f, _)| f.clone()).collect();
-        let found = extract_fields(&mappings, &needed, body.as_bytes(), &mut headers);
-        (found, headers)
-    }
 
     #[test]
     fn empty_mappings_extract_nothing() {
@@ -330,5 +221,110 @@ mod tests {
         let (found, headers) = extract_one("{\"other\":1,\"fie");
         assert!(!found, "truncated JSON must not promote fields");
         assert!(headers.is_empty(), "no headers should be emitted");
+    }
+
+    #[test]
+    fn unescaped_tokens_borrow_the_body() -> Result<(), JsonError> {
+        for (raw, expected) in [
+            (r#""plain""#, "plain"),
+            ("-0.000E+42", "-0.000E+42"),
+            ("[ 1, 2 ]", "[ 1, 2 ]"),
+        ] {
+            assert!(matches!(header_text(raw)?, Cow::Borrowed(text) if text == expected));
+        }
+        assert_eq!(header_text(r#""a\u0062""#)?, "ab");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_members_discard_every_pending_header() {
+        for body in [
+            r#"{"field":"\ud800","field":"safe"}"#,
+            r#"{"field":"safe","\ud800":1}"#,
+            r#"{"field":"safe","other":{"x":0,}}"#,
+            r#"{"field":"safe","other":[1,]}"#,
+            r#"{"field":"safe","other":"\n\t\q"}"#,
+            r#"{"field":"safe","other":01}"#,
+            r#"{"field":"safe","other":1e-}"#,
+            r#"{"field":"safe" "other":1}"#,
+            r#"{"field":"safe","other" 1}"#,
+            "\u{feff}{\"field\":\"safe\"}",
+        ] {
+            let (found, headers) = extract_one(body);
+            assert!(!found && headers.is_empty(), "bad document promoted a field: {body}");
+        }
+    }
+
+    #[test]
+    fn deep_ignored_values_must_end_cleanly_before_promotion() {
+        let open = "[".repeat(512);
+        let close = "]".repeat(512);
+        let input = format!(r#"{{"field":"first","nested":{open}0{close},"field":"last"}}"#);
+        let (found, headers) = extract_one(&input);
+        assert!(found, "ignored arrays may be deeper than the rewrite limit");
+        assert_eq!(headers.first().map(|(_, value)| value.as_str()), Some("last"));
+
+        let invalid = format!(r#"{{"field":"first","nested":{open}0,{close}}}"#);
+        let (found, headers) = extract_one(&invalid);
+        assert!(
+            !found && headers.is_empty(),
+            "a malformed deep array must prevent promotion"
+        );
+    }
+
+    #[test]
+    fn repeated_mappings_preserve_order_and_raw_json() {
+        let mappings = [
+            ("field".to_owned(), "X-First".to_owned()),
+            ("scalar".to_owned(), "X-Number".to_owned()),
+            ("field".to_owned(), "X-Last".to_owned()),
+        ];
+        let needed = mappings.iter().map(|(field, _)| field.clone()).collect();
+        let body = br#" { "scalar": -0.000E+42, "field":0, "f\u0069eld" : [ 1, 2 ] } "#;
+        let mut headers = Vec::new();
+        assert!(extract_fields(&mappings, &needed, body, &mut headers));
+        assert_eq!(
+            headers,
+            [
+                (Cow::Borrowed("X-First"), "[ 1, 2 ]".to_owned()),
+                (Cow::Borrowed("X-Number"), "-0.000E+42".to_owned()),
+                (Cow::Borrowed("X-Last"), "[ 1, 2 ]".to_owned()),
+            ]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn last_equivalent_key_promotes_exactly_the_safe_decoded_text(
+            value in "(?s).{0,320}", ignored in "(?s).{0,100}"
+        ) {
+            let encoded = serde_json::to_string(&value)?;
+            let nested = serde_json::json!([{"field": ignored}]);
+            let body = format!(r#"{{"field":"first","nested":{nested},"fi\u0065ld":{encoded}}}"#);
+            let (found, headers) = extract_one(&body);
+            let safe = value.len() <= MAX_DYNAMIC_VALUE_LEN && http::HeaderValue::from_bytes(value.as_bytes()).is_ok();
+            prop_assert_eq!(found, safe, "the final value determines promotion");
+            prop_assert_eq!(headers.len(), usize::from(safe), "at most one header per mapping");
+            prop_assert_eq!(
+                headers.first().map(|(_, text)| text.as_str()), safe.then_some(value.as_str()),
+                "promotion must preserve decoded text"
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test Utilities
+    // ---------------------------------------------------------------------------
+
+    /// Promoted headers collected by [`extract_one`].
+    type PromotedHeaders = Vec<(Cow<'static, str>, String)>;
+
+    /// Run extraction of `field` -> `x-field` over `body`.
+    fn extract_one(body: &str) -> (bool, PromotedHeaders) {
+        let mappings = vec![("field".to_owned(), "x-field".to_owned())];
+        let mut headers = Vec::new();
+        let needed: HashSet<String> = mappings.iter().map(|(f, _)| f.clone()).collect();
+        let found = extract_fields(&mappings, &needed, body.as_bytes(), &mut headers);
+        (found, headers)
     }
 }
