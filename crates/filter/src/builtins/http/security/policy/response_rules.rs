@@ -322,6 +322,7 @@ fn yaml_reads_response_content(value: &Value) -> bool {
 
 /// Check attribute-like tokens outside quoted string literals.
 fn unquoted_tokens_read_response_content(value: &str) -> bool {
+    let value = dotted_subscripts(value);
     let mut token = String::new();
     let mut quote = None;
     for character in value.chars() {
@@ -346,6 +347,36 @@ fn unquoted_tokens_read_response_content(value: &str) -> bool {
         }
     }
     content_key(&token)
+}
+
+/// Rewrite quoted subscripts such as `llm['output']` as `llm.output`, so the
+/// token scan sees the attribute path CEL reads.
+fn dotted_subscripts(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(open) = rest.find('[') {
+        let (before, from_open) = rest.split_at(open);
+        out.push_str(before);
+        if let Some((key, after)) = quoted_subscript(from_open) {
+            out.push('.');
+            out.push_str(key);
+            rest = after;
+        } else {
+            out.push('[');
+            rest = from_open.get(1..).unwrap_or_default();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The key of a `['key']` or `["key"]` subscript at the start of `text`, and
+/// the text after it.
+fn quoted_subscript(text: &str) -> Option<(&str, &str)> {
+    let inner = text.strip_prefix('[')?;
+    let quote = inner.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
+    let (key, after) = inner.get(1..)?.split_once(quote)?;
+    Some((key, after.strip_prefix(']')?))
 }
 
 /// Whether a policy attribute belongs to the unavailable response body.
@@ -532,6 +563,44 @@ routes:
             .expect("metadata rule remains");
         assert!(filtered.contains("custom.phase"));
         assert!(filtered.contains("run(metadata)"));
+    }
+
+    #[test]
+    fn drops_cel_when_rules_that_read_content() {
+        let yaml = format!(
+            r#"{PLUGINS}
+global:
+  pdp:
+    - kind: cel
+routes:
+  - llm: "*"
+    authorization:
+      post_invocation:
+        - when: {{ cel: "result.x == 1" }}
+          do: [deny]
+        - when: {{ cel: "llm['output'].tokens.total > 10" }}
+          do: [deny]
+        - when: {{ cel: "'x-tenant' in http.request_headers" }}
+          do: ["run(metadata)"]
+"#,
+        );
+        let filtered = metadata_only_policy(&yaml)
+            .expect("filter policy")
+            .expect("metadata rule remains");
+        assert!(!filtered.contains("result.x"), "a `result` condition needs the body");
+        assert!(
+            !filtered.contains("llm['output']"),
+            "a subscripted `llm.output` needs the body"
+        );
+        assert!(filtered.contains("x-tenant"), "a header condition stays: {filtered}");
+    }
+
+    #[test]
+    fn subscripts_read_as_dotted_paths() {
+        assert_eq!(dotted_subscripts("llm['output'].tokens"), "llm.output.tokens");
+        assert_eq!(dotted_subscripts(r#"completion["text"]"#), "completion.text");
+        assert_eq!(dotted_subscripts("list[0] + x['a"), "list[0] + x['a");
+        assert!(!unquoted_tokens_read_response_content("http.request_headers['result']"));
     }
 
     #[test]
