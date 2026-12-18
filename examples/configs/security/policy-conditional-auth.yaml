@@ -6,6 +6,14 @@
 # the other's is CEL. A request presenting both is refused with HTTP 401
 # (`auth.ambiguous_credential`), as is one presenting neither.
 #
+# Setup: install the policy document and the key directory it names, starting
+# from the test fixtures. The fixture directory maps the test key
+# `sk-test-alice` to subject `alice`; replace it with your own key digests:
+#
+#   sudo install -d /etc/praxis
+#   sudo install -m 0644 tests/integration/fixtures/conditional-auth-policy.yaml /etc/praxis/conditional-auth-policy.yaml
+#   sudo install -m 0644 tests/integration/fixtures/api-keys.yaml /etc/praxis/api-keys.yaml
+#
 # Usage:
 #   cargo run -p praxis-proxy -- -c examples/configs/security/policy-conditional-auth.yaml
 
