@@ -105,7 +105,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   request (praxis-proxy/policy#379). A `when:`/`do:` step runs its resolvers
   only when an APL or CEL condition on the request holds, and a
   `first_applicable:` group runs the first branch whose condition holds;
-  with `exclusive: true` a request presenting two of the group's credentials
+  with `exclusive: true` a request matching more than one branch's condition
   is refused. Conditions read only `http.*`. The filter's checks of
   `config:` overrides, such as the `DPoP` base URL, the JWKS sources, the
   forwarded query credential refusal and the caller credential headers
@@ -129,14 +129,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   on Linux. Use the same tool versions when comparing benchmark runs.
 
 - **Breaking:** with PPE 0.9.0, a `policy` filter config fails to load when
-  an `identity/jwt` resolver runs in a mode other than `sequential`, when an
-  `oauth/introspection` resolver sets neither `audiences` nor
-  `skip_audience_validation: true`, or when an APL rule names a header in
-  mixed case, such as `http.request_headers['X-Api-Key']`. Such a rule never
-  matched, because header names are lowercase. Set `mode: sequential` (or
-  omit `mode`), list the audiences the service accepts, and write header
-  names in lowercase. A CEL rule now reads a header whose name contains a
-  dot as one key, `http.request_headers['foo.bar']`.
+  an `identity/jwt` resolver runs in a mode other than `sequential` or
+  `disabled`, when an `oauth/introspection` resolver sets neither
+  `audiences` nor `skip_audience_validation: true`, or when an APL rule names
+  a header in mixed case, such as `http.request_headers.Authorization`. Such
+  a rule never matched, because header names are lowercase. Set
+  `mode: sequential` (or omit `mode`), list the audiences the service
+  accepts, and write header names in lowercase. A CEL rule now reads a
+  header whose name contains a dot as one key,
+  `http.request_headers['foo.bar']`. A `role: user` `identity/jwt` or
+  `oauth/introspection` resolver now reads the RFC 8693 `act` claim, and a
+  malformed `act` denies with 401 (`auth.mapping_failed`). A
+  `ratelimit/limitador` condition that reads a missing map key is now
+  false, so the limit no longer applies to that request; check that
+  conditions name keys every request carries.
 
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
