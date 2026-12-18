@@ -157,7 +157,8 @@ async fn finish_empty(listener: &ListenerShared, flight: &mut Flight, mut answer
     match Box::pin(final_frames(flight, &mut answer.session)).await {
         Ok(frames) => {
             let length = answer.response.headers.get(http::header::CONTENT_LENGTH);
-            let empty = length.is_some_and(|len| len == "0") && frames == super::stream::FinalFrames::default();
+            let zero = length.is_some_and(|len| !len.is_empty() && len.as_bytes().iter().all(|byte| *byte == b'0'));
+            let empty = zero && frames == super::stream::FinalFrames::default();
             answer.bodyless = empty && flight.ctx.extensions.get::<praxis_core::grpc::GrpcDeadline>().is_some();
             answer.start = Start::Ended(frames);
             Outcome::Answered(Box::new(answer))
@@ -1052,6 +1053,10 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\ngrpc-status: 0\r\n\r\n".as_slice(),
                 true,
             ),
+            (
+                b"HTTP/1.1 200 OK\r\ncontent-length: 00\r\ngrpc-status: 0\r\n\r\n".as_slice(),
+                true,
+            ),
             (b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".as_slice(), false),
         ] {
             let mut flight = get_flight(empty_pipeline());
@@ -1069,10 +1074,7 @@ mod tests {
                 let data = response.body_mut().frame().await.unwrap().unwrap().into_data().unwrap();
                 assert_eq!(data, "ok");
             }
-            assert!(
-                response.body().is_end_stream(),
-                "HTTP/1 needs no extra poll, empty={empty}"
-            );
+            assert!(response.body().is_end_stream(), "unexpected extra poll, empty={empty}");
         }
     }
 
