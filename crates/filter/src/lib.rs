@@ -80,6 +80,7 @@ mod registration;
 mod registry;
 mod results;
 mod route_decision;
+mod services;
 pub mod sse;
 mod tcp_filter;
 mod trace_context;
@@ -224,6 +225,11 @@ pub use results::{FilterResultSet, matches_filter_result};
 pub use route_decision::{
     CredentialReference, CredentialRequirement, CredentialStrategy, KubernetesSecretReference, RouteDecision,
     RouteDecisionError, RouteDecisionPublisher,
+};
+pub use services::{
+    ConfigChange, MAX_SERVICE_DEPTH, MigrationFuture, NamespaceKey, Service, ServiceCtx, ServiceDeps, ServiceError,
+    ServiceFactory, ServiceFactoryRegistry, ServiceFuture, ServiceRef, ServiceSchema, StartupMigration,
+    ValidatedServices,
 };
 #[cfg(feature = "bandwidth")]
 pub use tcp_filter::TcpConnectState;
