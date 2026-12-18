@@ -629,6 +629,27 @@ fn a_query_credential_beside_delegation_is_refused_at_construction() {
     );
 }
 
+#[test]
+fn a_query_credential_in_a_when_step_beside_delegation_is_refused() {
+    let nested = format!(
+        "  authentication:\n    - when: \"http.method == 'GET'\"\n      do:\n        - name: api-keys\n          config:\n            credential: {QUERY_CREDENTIAL}\n"
+    );
+    let yaml = API_KEY_POLICY
+        .replace("{credential}", HEADER_CREDENTIAL)
+        .replace("{rules}", AUTHENTICATED)
+        .replace("{keys}", "/unused.yaml")
+        .replace("  authentication: [api-keys]\n", &nested)
+        .replace("global:\n", &format!("{DELEGATOR}global:\n"));
+    let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+    let error = refuse_forwarded_query_credentials(&parsed)
+        .expect_err("a query credential in a `when:` step must be refused")
+        .to_string();
+    assert!(
+        error.contains("'api-keys'"),
+        "the refusal must name the plugin: {error}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "test fixture: the YAML literal is the bulk")]
 async fn a_dpop_proof_for_a_spoofed_host_is_denied() {

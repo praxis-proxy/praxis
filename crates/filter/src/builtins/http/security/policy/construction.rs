@@ -435,7 +435,7 @@ fn authentication_configs(policy: &PolicyConfig) -> impl Iterator<Item = (&str, 
 pub(super) fn credential_source_headers(policy: &PolicyConfig) -> BTreeSet<String> {
     authentication_configs(policy)
         .filter_map(|(_, config)| {
-            let Some(credential) = config.get("credential") else {
+            let Some(credential) = configured_credential(config) else {
                 return config.get("header")?.as_str();
             };
             match credential.get("kind")?.as_str()? {
@@ -448,10 +448,17 @@ pub(super) fn credential_source_headers(policy: &PolicyConfig) -> BTreeSet<Strin
         .collect()
 }
 
-/// Whether a plugin config names a `query_param` credential.
-fn reads_query_credential(config: &serde_json::Value) -> bool {
+/// The credential source a plugin config names: top-level `credential`, or
+/// `identity.credential` as `oauth/introspection` writes it.
+fn configured_credential(config: &serde_json::Value) -> Option<&serde_json::Value> {
     config
         .get("credential")
+        .or_else(|| config.get("identity")?.get("credential"))
+}
+
+/// Whether a plugin config names a `query_param` credential.
+fn reads_query_credential(config: &serde_json::Value) -> bool {
+    configured_credential(config)
         .and_then(|credential| credential.get("kind"))
         .and_then(serde_json::Value::as_str)
         == Some(QUERY_CREDENTIAL_KIND)
@@ -473,7 +480,8 @@ mod tests {
             filter::PolicyFilter,
             register_policy_plugin_factory,
         },
-        PluginError, engine_error, refuse_fips_blockers, require_dpop_external_base_url, require_file_secret_base_dir,
+        PluginError, credential_source_headers, engine_error, refuse_fips_blockers, require_dpop_external_base_url,
+        require_file_secret_base_dir,
     };
 
     // -----------------------------------------------------------------------------
@@ -637,6 +645,48 @@ routes:
                         decoding_key: { kind: pem_file, path: /unused.pem }
                         dpop: { mode: required }
 ",
+        );
+    }
+
+    #[test]
+    fn a_header_named_inside_a_branch_override_is_a_credential_source() {
+        let yaml = policy(
+            "",
+            "routes:
+  - tool: echo
+    authentication:
+      - first_applicable:
+          steps:
+            - when: \"http.authorization.scheme == 'bearer'\"
+              do: [jwt-user]
+            - when: { cel: \"'x-alt-key' in http.request_headers\" }
+              do:
+                - name: jwt-user
+                  config:
+                    credential: { kind: header, name: X-Alt-Key }
+",
+        );
+        let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+        assert!(
+            credential_source_headers(&parsed).contains("x-alt-key"),
+            "a branch override's header must be stripped before a routed bind"
+        );
+    }
+
+    #[test]
+    fn an_introspection_credential_under_identity_is_a_credential_source() {
+        let yaml = "plugins:
+  - name: introspect
+    kind: oauth/introspection
+    hooks: [identity.resolve]
+    config:
+      identity:
+        credential: { kind: header, name: X-Introspect-Token }
+";
+        let parsed = ppe::praxis_policy_core::config::parse_config(yaml).expect("the fixture parses");
+        assert!(
+            credential_source_headers(&parsed).contains("x-introspect-token"),
+            "introspection names its credential under `identity`"
         );
     }
 

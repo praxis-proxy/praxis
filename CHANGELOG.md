@@ -106,12 +106,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   only when an APL or CEL condition on the request holds, and a
   `first_applicable:` group runs the first branch whose condition holds;
   with `exclusive: true` a request matching more than one branch's condition
-  is refused. Conditions read only `http.*`. The filter's checks of
-  `config:` overrides, such as the `DPoP` base URL, the JWKS sources, the
-  forwarded query credential refusal and the caller credential headers
-  removed before a routed credential is bound, now cover resolvers inside
-  `when:` steps and `first_applicable:` branches. This needs `praxis-policy`
-  0.9.0, which Praxis now uses.
+  is refused. Conditions read only request headers, the `Authorization`
+  scheme and credentials, the path, the method and the host. The filter's
+  checks of `config:` overrides, such as the `DPoP` base URL, the JWKS
+  sources, the forwarded query credential refusal and the caller credential
+  headers removed before a routed credential is bound, now cover resolvers
+  inside
+  `when:` steps and `first_applicable:` branches, and the last two also see
+  an `oauth/introspection` credential set under `identity:`. This needs
+  `praxis-policy` 0.9.0, which Praxis now uses.
 
 - Experimental `udp-proxy` builds support unicast UDP listeners, bounded
   per-session or per-packet load balancing, and UDP access logs. Existing Rust
