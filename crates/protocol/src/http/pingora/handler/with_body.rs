@@ -458,7 +458,7 @@ impl ProxyHttp for PingoraHttpHandler {
 
     async fn upstream_response_trailer_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_trailers: &mut http::HeaderMap,
         ctx: &mut Self::CTX,
     ) -> Result<()>
@@ -466,9 +466,25 @@ impl ProxyHttp for PingoraHttpHandler {
         Self::CTX: Send + Sync,
     {
         let span = ctx.request_span.clone();
-        let _entered = span.enter();
-        hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
-        response_trailers::capture(upstream_trailers, ctx);
+        span.in_scope(|| {
+            hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
+            response_trailers::capture(upstream_trailers, ctx);
+        });
+        // Pingora propagates errors from this hook. Its downstream trailer
+        // hook logs them and forwards the trailers anyway. Run deadline-bound
+        // work here so expiry drops the exchange without awaiting shutdown.
+        if let Some(deadline) = retry_util::grpc_deadline(ctx) {
+            let pipeline = ctx.pipeline(&self.pipeline);
+            let work = Box::pin(deliver_trailers(&pipeline, session, upstream_trailers, ctx).instrument(span));
+            let Some(result) = retry_util::within_grpc_deadline(Some(deadline), work).await else {
+                praxis_filter::cancel_download_pace(&mut ctx.extensions);
+                ctx.response_delivery_complete = false;
+                return Err(upstream_peer::local_expiry(ctx));
+            };
+            if let Some(body) = result? {
+                ctx.extensions.insert(PreparedTrailerBody(body));
+            }
+        }
         Ok(())
     }
 
@@ -481,16 +497,15 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        if retry_util::grpc_deadline(ctx).is_some() {
+            return Ok(ctx
+                .extensions
+                .remove::<PreparedTrailerBody>()
+                .map(|prepared| prepared.0));
+        }
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
-        let deadline = retry_util::grpc_deadline(ctx);
-        let work = Box::pin(deliver_trailers(&pipeline, session, upstream_trailers, ctx).instrument(span));
-        if let Some(result) = retry_util::within_grpc_deadline(deadline, work).await {
-            return result;
-        }
-        ctx.local_deadline_expired = true;
-        abort_trailer_delivery(session, ctx).await;
-        Ok(None)
+        Box::pin(deliver_trailers(&pipeline, session, upstream_trailers, ctx).instrument(span)).await
     }
 
     async fn response_body_filter(
@@ -828,7 +843,11 @@ fn retry_is_final(session: &Session, error: &pingora_core::Error, ctx: &PingoraR
         || session.response_written().is_some_and(fail_to_proxy::is_final_response)
 }
 
-/// Run trailer hooks and finish the downstream write under one deadline.
+/// Body bytes produced by deadline-bound trailer hooks for Pingora's
+/// downstream trailer callback. Ordinary forwarded trailers need no copy.
+struct PreparedTrailerBody(Bytes);
+
+/// Run trailer hooks and finish the downstream write.
 async fn deliver_trailers(
     pipeline: &FilterPipeline,
     session: &mut Session,

@@ -69,6 +69,29 @@ impl HttpFilter for Pause {
         Ok(FilterAction::Continue)
     }
 
+    fn response_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadOnly(BodyRequirement::Optional)
+    }
+
+    fn response_trailer_access(&self) -> bool {
+        true
+    }
+
+    async fn on_response_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        _body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        if end_of_stream
+            && ctx.request.uri.path() == "/trailers"
+            && ctx.extensions.get::<praxis_filter::ResponseTrailersPending>().is_some()
+        {
+            self.first_call().await;
+        }
+        Ok(FilterAction::Continue)
+    }
+
     fn observes_request_completion(&self) -> bool {
         true
     }
@@ -197,4 +220,11 @@ fn local_expiry_keeps_a_progressing_endpoint_healthy() {
     let frames = raw.matches("\0\0\0\0\0").count();
     assert!((1..51).contains(&frames), "received {frames} frames");
     assert!(healthy, "locally cancelled after {frames} frames");
+}
+
+#[test]
+fn deadline_cancels_the_final_body_hook_before_trailers() {
+    let (raw, healthy) = cancelled_call("/trailers", 0, GrpcBackend::ok());
+    assert!(!raw.to_ascii_lowercase().contains("grpc-status: 0"), "{raw}");
+    assert!(healthy, "trailer cancellation must not eject the endpoint");
 }
