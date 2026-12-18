@@ -59,69 +59,6 @@ pub struct PraxisProcess {
 }
 
 impl PraxisProcess {
-    /// Spawn `praxis` with `config_yaml` and wait until `ready_addr` accepts
-    /// TCP connections.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process cannot be spawned or never becomes ready.
-    pub fn spawn(config_yaml: &str, ready_addr: &str) -> Self {
-        Self::spawn_with_ulimit(config_yaml, ready_addr, None)
-    }
-
-    /// Like [`PraxisProcess::spawn`], first running the shell `ulimit`
-    /// arguments in `ulimit` (for example `"-S -n 512"`) so the child
-    /// starts with those resource limits.
-    /// Set each resource in a separate invocation, for example
-    /// `"-v 4194304 && ulimit -t 120"`: not every `sh` supports multiple
-    /// resources in one invocation. A failed limit prevents startup.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process cannot be spawned or never becomes ready.
-    pub fn spawn_with_ulimit(config_yaml: &str, ready_addr: &str, ulimit: Option<&str>) -> Self {
-        Self::spawn_inner(config_yaml, ready_addr, ulimit, &[])
-    }
-
-    /// Like [`PraxisProcess::spawn`], with each `(name, value)` in `env` set
-    /// in the child's environment.
-    ///
-    /// Use it for config that reads the environment at startup: the test
-    /// process's own environment cannot be changed safely while other tests
-    /// run, and the values given here override anything the developer has
-    /// exported under the same names.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process cannot be spawned or never becomes ready.
-    pub fn spawn_with_env(config_yaml: &str, ready_addr: &str, env: &[(&str, &str)]) -> Self {
-        Self::spawn_inner(config_yaml, ready_addr, None, env)
-    }
-
-    /// Like [`PraxisProcess::spawn_with_ulimit`], also setting the child's
-    /// environment as in [`PraxisProcess::spawn_with_env`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process cannot be spawned or never becomes ready.
-    pub fn spawn_with_ulimit_and_env(
-        config_yaml: &str,
-        ready_addr: &str,
-        ulimit: Option<&str>,
-        env: &[(&str, &str)],
-    ) -> Self {
-        Self::spawn_inner(config_yaml, ready_addr, ulimit, env)
-    }
-
-    /// Process ID of the running `praxis`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process was already terminated.
-    pub fn pid(&self) -> u32 {
-        self.child.as_ref().expect("process was terminated").id()
-    }
-
     /// Captured stdout and stderr, with ANSI escapes removed.
     pub fn logs(&self) -> String {
         let read = |name: &str| fs::read_to_string(self.dir.path().join(name)).unwrap_or_default();
@@ -143,77 +80,6 @@ impl PraxisProcess {
             max_bytes - stdout.len(),
         )?;
         Ok(ProcessLogChunk { stdout, stderr })
-    }
-
-    /// Send SIGTERM, wait for exit, and return the exit status. Buffered
-    /// logs are flushed by the graceful shutdown.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process was already terminated or cannot be signalled.
-    pub fn terminate(&mut self) -> ExitStatus {
-        let mut child = self.child.take().expect("process was terminated");
-        let _signalled = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status()
-            .expect("send SIGTERM");
-        child.wait().expect("wait for praxis")
-    }
-
-    /// Send `signal`, a signal name `kill` accepts such as `INT` or `TERM`,
-    /// without waiting for the process to exit.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process was already terminated or cannot be signalled.
-    pub fn signal(&self, signal: &str) {
-        let pid = self.pid().to_string();
-        let status = Command::new("kill")
-            .args([format!("-{signal}").as_str(), pid.as_str()])
-            .status()
-            .expect("run kill");
-        assert!(status.success(), "kill -{signal} {pid} failed");
-    }
-
-    /// Wait up to `timeout` for the process to exit and return its status,
-    /// or `None` if it is still running then.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process was already terminated or cannot be waited on.
-    pub fn wait_for_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let child = self.child.as_mut().expect("process was terminated");
-            if let Some(status) = child.try_wait().expect("wait for praxis") {
-                self.child = None;
-                return Some(status);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Wait for exit until `timeout`, then kill and reap the child. The
-    /// boolean reports whether the deadline forced termination.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the process was already terminated or cannot be killed or reaped.
-    pub fn wait_or_kill(&mut self, timeout: Duration) -> (ExitStatus, bool) {
-        if let Some(status) = self.wait_for_exit(timeout) {
-            return (status, false);
-        }
-        let mut child = self.child.take().expect("process was terminated");
-        if let Err(error) = child.kill() {
-            if let Some(status) = child.try_wait().expect("wait after failed kill") {
-                return (status, false);
-            }
-            panic!("kill timed-out praxis process: {error}");
-        }
-        (child.wait().expect("reap timed-out praxis process"), true)
     }
 
     /// Number of descriptors the process holds open right now.
@@ -267,6 +133,137 @@ impl PraxisProcess {
         (peak.max(self.open_fds()), result)
     }
 
+    /// Process ID of the running `praxis`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process was already terminated.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().expect("process was terminated").id()
+    }
+
+    /// Send `signal`, a signal name `kill` accepts such as `INT` or `TERM`,
+    /// without waiting for the process to exit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process was already terminated or cannot be signalled.
+    pub fn signal(&self, signal: &str) {
+        let pid = self.pid().to_string();
+        let status = Command::new("kill")
+            .args([format!("-{signal}").as_str(), pid.as_str()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -{signal} {pid} failed");
+    }
+
+    /// Spawn `praxis` with `config_yaml` and wait until `ready_addr` accepts
+    /// TCP connections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process cannot be spawned or never becomes ready.
+    pub fn spawn(config_yaml: &str, ready_addr: &str) -> Self {
+        Self::spawn_with_ulimit(config_yaml, ready_addr, None)
+    }
+
+    /// Spawn a proxy and wait for a tagged datagram exchange with the recording backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns process setup errors or a UDP readiness timeout.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`praxis_bin`] cannot locate or build a compatible proxy binary.
+    #[cfg(feature = "udp-proxy")]
+    pub fn spawn_udp(config_yaml: &str, ready_addr: std::net::SocketAddr) -> io::Result<Self> {
+        let process = Self::launch(config_yaml, None, &[])?;
+        crate::udp::wait_ready(ready_addr)?;
+
+        Ok(process)
+    }
+
+    /// Like [`PraxisProcess::spawn`], with each `(name, value)` in `env` set
+    /// in the child's environment.
+    ///
+    /// Use it for config that reads the environment at startup: the test
+    /// process's own environment cannot be changed safely while other tests
+    /// run, and the values given here override anything the developer has
+    /// exported under the same names.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process cannot be spawned or never becomes ready.
+    pub fn spawn_with_env(config_yaml: &str, ready_addr: &str, env: &[(&str, &str)]) -> Self {
+        Self::spawn_inner(config_yaml, ready_addr, None, env)
+    }
+
+    /// Like [`PraxisProcess::spawn`], first running the shell `ulimit`
+    /// arguments in `ulimit` (for example `"-S -n 512"`) so the child
+    /// starts with those resource limits.
+    /// Set each resource in a separate invocation, for example
+    /// `"-v 4194304 && ulimit -t 120"`: not every `sh` supports multiple
+    /// resources in one invocation. A failed limit prevents startup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process cannot be spawned or never becomes ready.
+    pub fn spawn_with_ulimit(config_yaml: &str, ready_addr: &str, ulimit: Option<&str>) -> Self {
+        Self::spawn_inner(config_yaml, ready_addr, ulimit, &[])
+    }
+
+    /// Like [`PraxisProcess::spawn_with_ulimit`], also setting the child's
+    /// environment as in [`PraxisProcess::spawn_with_env`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process cannot be spawned or never becomes ready.
+    pub fn spawn_with_ulimit_and_env(
+        config_yaml: &str,
+        ready_addr: &str,
+        ulimit: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> Self {
+        Self::spawn_inner(config_yaml, ready_addr, ulimit, env)
+    }
+
+    /// Send SIGTERM, wait for exit, and return the exit status. Buffered
+    /// logs are flushed by the graceful shutdown.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process was already terminated or cannot be signalled.
+    pub fn terminate(&mut self) -> ExitStatus {
+        let mut child = self.child.take().expect("process was terminated");
+        let _signalled = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("send SIGTERM");
+        child.wait().expect("wait for praxis")
+    }
+
+    /// Wait up to `timeout` for the process to exit and return its status,
+    /// or `None` if it is still running then.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process was already terminated or cannot be waited on.
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let child = self.child.as_mut().expect("process was terminated");
+            if let Some(status) = child.try_wait().expect("wait for praxis") {
+                self.child = None;
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Poll until [`PraxisProcess::open_fds`] is at most `ceiling`, returning
     /// the last count seen.
     #[cfg(target_os = "linux")]
@@ -281,6 +278,26 @@ impl PraxisProcess {
         }
     }
 
+    /// Wait for exit until `timeout`, then kill and reap the child. The
+    /// boolean reports whether the deadline forced termination.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process was already terminated or cannot be killed or reaped.
+    pub fn wait_or_kill(&mut self, timeout: Duration) -> (ExitStatus, bool) {
+        if let Some(status) = self.wait_for_exit(timeout) {
+            return (status, false);
+        }
+        let mut child = self.child.take().expect("process was terminated");
+        if let Err(error) = child.kill() {
+            if let Some(status) = child.try_wait().expect("wait after failed kill") {
+                return (status, false);
+            }
+            panic!("kill timed-out praxis process: {error}");
+        }
+        (child.wait().expect("reap timed-out praxis process"), true)
+    }
+
     /// Rewrite the running process's config file to trigger hot reload.
     ///
     /// # Panics
@@ -290,14 +307,13 @@ impl PraxisProcess {
         fs::write(self.dir.path().join("praxis.yaml"), config_yaml).expect("write config");
     }
 
-    /// Write `config_yaml` to a temp dir and start `praxis` on it, applying
-    /// `ulimit` and `env` to the child, then wait for `ready_addr`.
-    fn spawn_inner(config_yaml: &str, ready_addr: &str, ulimit: Option<&str>, env: &[(&str, &str)]) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+    /// Launch the binary with the requested resource limits and environment.
+    fn launch(config_yaml: &str, ulimit: Option<&str>, env: &[(&str, &str)]) -> io::Result<Self> {
+        let dir = tempfile::tempdir()?;
         let config_path = dir.path().join("praxis.yaml");
-        fs::write(&config_path, config_yaml).expect("write config");
-        let stdout = fs::File::create(dir.path().join("stdout.log")).expect("create stdout log");
-        let stderr = fs::File::create(dir.path().join("stderr.log")).expect("create stderr log");
+        fs::write(&config_path, config_yaml)?;
+        let stdout = fs::File::create(dir.path().join("stdout.log"))?;
+        let stderr = fs::File::create(dir.path().join("stderr.log"))?;
 
         let prefix = ulimit.map_or_else(String::new, |args| format!("ulimit {args} && "));
         let child = Command::new("sh")
@@ -310,12 +326,17 @@ impl PraxisProcess {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
-            .spawn()
-            .expect("spawn praxis");
-        let mut process = Self {
+            .spawn()?;
+        Ok(Self {
             child: Some(child),
             dir,
-        };
+        })
+    }
+
+    /// Write `config_yaml` to a temp dir and start `praxis` on it, applying
+    /// `ulimit` and `env` to the child, then wait for `ready_addr`.
+    fn spawn_inner(config_yaml: &str, ready_addr: &str, ulimit: Option<&str>, env: &[(&str, &str)]) -> Self {
+        let mut process = Self::launch(config_yaml, ulimit, env).expect("spawn praxis");
         process.wait_ready(ready_addr);
         process
     }

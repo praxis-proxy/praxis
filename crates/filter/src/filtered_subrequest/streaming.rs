@@ -337,10 +337,7 @@ impl FilteredStreamingBody {
     /// Run one hook pass, marked so a pull dropped mid-hook cancels the body.
     ///
     /// A pass that ends because the step expired, whether the timer fired or
-    /// a hook reported it, gives up the output it held back. A bounded pass
-    /// that returns after the deadline has expired too: a hook that blocks its
-    /// thread cannot be preempted, and the timer accepts a result that is
-    /// ready when it is polled.
+    /// a hook reported it, gives up the output it held back.
     async fn run_marked_body_hooks(
         &mut self,
         body: &mut Option<Bytes>,
@@ -352,17 +349,15 @@ impl FilteredStreamingBody {
             let marked = HookPassMark::start(self);
             let pass = marked.body.run_step_body_hooks(body, end_of_stream);
             let pass = if bounded {
-                tokio::time::timeout_at(std_instant_to_tokio(step_deadline), pass)
-                    .await
-                    .ok()
+                let timed = tokio::time::timeout_at(std_instant_to_tokio(step_deadline), pass).await;
+                super::on_time(timed, step_deadline)
             } else {
                 Some(pass.await)
             };
             marked.finish();
             pass
         };
-        let late = bounded && Instant::now() >= step_deadline;
-        self.settle_hook_pass(pass.filter(|_| !late))
+        self.settle_hook_pass(pass)
     }
 
     /// Turn a pass that did not finish in time into step expiry, and

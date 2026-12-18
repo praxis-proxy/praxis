@@ -58,6 +58,7 @@ protocol_parsing::request_target_exceeding_parser_limit_rejected
 
 # Hedged requests: the hyper data path does not race hedges.
 examples::hedged_requests::hedged_request_returns_the_faster_endpoint
+route_decision::a_hedged_copy_stays_in_the_decided_cluster
 
 # Address fallback: the hyper data path dials only an endpoint name's first
 # address.

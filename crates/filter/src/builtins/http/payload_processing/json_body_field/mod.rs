@@ -87,18 +87,47 @@ struct Promoted;
 ///
 /// # Example
 ///
-/// ```ignore
-/// use praxis_filter::JsonBodyFieldFilter;
+/// ```rust
+/// # fn main() -> Result<(), praxis_filter::FilterError> {
+/// # tokio::runtime::Builder::new_current_thread().build()?.block_on(async {
+/// # use praxis_filter::{BodyMode, HttpFilterContext, Request, SubRequestResponseMode};
+/// # let req = Request { method: http::Method::POST, uri: "/".parse()?, headers: http::HeaderMap::new() };
+/// # let ids = praxis_core::id::IdGenerator::with_seed(0);
+/// # let mut ctx = HttpFilterContext {
+/// #   buffered_request_body: None, body_done_indices: vec![], branch_iterations: Default::default(),
+/// #   client_addr: None, client_socket_addr: None, local_socket_addr: None, cluster: None,
+/// #   current_filter_id: Some(0), downstream_tls: false, metrics_route: None, peer_identity: None,
+/// #   extensions: Default::default(), executed_branch_filters: vec![], executed_filter_indices: vec![],
+/// #   extra_request_headers: vec![], request_headers_to_remove: vec![], request_headers_to_set: vec![],
+/// #   request_header_mutations: vec![], filter_metadata: Default::default(), prior_pre_read_mutations: vec![],
+/// #   grpc_completion: None, pre_read_mutations: vec![], structured_metadata: Default::default(),
+/// #   filter_results: Default::default(), filter_state: Default::default(), health_registry: None,
+/// #   id_generator: &ids, kv_stores: None, session_stores: None, subrequest_client: None, job_handle: None,
+/// #   subrequest_response_mode: SubRequestResponseMode::Buffered, request: &req, request_body_bytes: 0,
+/// #   request_body_mode: BodyMode::Stream, request_start: std::time::Instant::now(), response_body_bytes: 0,
+/// #   response_delivery_complete: None, response_body_mode: BodyMode::Stream, response_header: None,
+/// #   response_headers_modified: false, rewritten_path: None, selected_endpoint_index: None,
+/// #   attempted_endpoints: vec![], retry_policy: None, route_retry_policy: None, hedge_policy: None,
+/// #   cluster_admission: None, endpoint_lease: None, endpoint_reselector: None, pinned_endpoint_address: None,
+/// #   time_source: &praxis_core::time::SystemTimeSource, upstream: None, upstream_reached: false,
+/// # };
+/// use bytes::Bytes;
+/// use praxis_filter::{FilterAction, builtins::JsonBodyFieldFilter};
 ///
-/// let yaml: serde_yaml::Value = serde_yaml::from_str(
-///     r#"
-/// field: model
-/// header: X-Model
-/// "#,
-/// )
-/// .unwrap();
-/// let filter = JsonBodyFieldFilter::from_config(&yaml).unwrap();
-/// assert_eq!(filter.name(), "json_body_field");
+/// let config = serde_yaml::from_str("field: model\nheader: x-praxis-model")?;
+/// let filter = JsonBodyFieldFilter::from_config(&config)?;
+/// let mut invalid = Some(Bytes::from_static(br#"{"model":"first"}{}"#));
+/// let action = filter.on_request_body(&mut ctx, &mut invalid, true).await?;
+/// assert!(matches!(action, FilterAction::Continue));
+/// assert!(ctx.extra_request_headers.is_empty());
+///
+/// let mut body = Some(Bytes::from_static(br#"{"model":"first","m\u006fdel":"last"}"#));
+/// let action = filter.on_request_body(&mut ctx, &mut body, true).await?;
+/// assert!(matches!(action, FilterAction::BodyDone));
+/// assert_eq!(ctx.extra_request_headers, [(std::borrow::Cow::Borrowed("x-praxis-model"), "last".to_owned())]);
+/// # Ok(())
+/// # })
+/// # }
 /// ```
 ///
 /// [`StreamBuffer`]: crate::BodyMode::StreamBuffer
@@ -119,21 +148,21 @@ impl JsonBodyFieldFilter {
     /// Accepts either single-field (`field`/`header`) or multi-field
     /// (`fields` list) syntax.
     ///
-    /// ```ignore
-    /// use praxis_filter::JsonBodyFieldFilter;
+    /// ```rust
+    /// use praxis_filter::builtins::JsonBodyFieldFilter;
     ///
-    /// let yaml: serde_yaml::Value = serde_yaml::from_str(
-    ///     r#"
-    /// fields:
-    ///   - field: model
-    ///     header: X-Model
-    ///   - field: user_id
-    ///     header: X-User-Id
-    /// "#,
-    /// )
-    /// .unwrap();
-    /// let filter = JsonBodyFieldFilter::from_config(&yaml).unwrap();
+    /// let config = serde_yaml::from_str(
+    ///     "fields:\n  - {field: model, header: X-Model}\n  - {field: user_id, header: X-User-Id}",
+    /// )?;
+    /// let filter = JsonBodyFieldFilter::from_config(&config)?;
     /// assert_eq!(filter.name(), "json_body_field");
+    ///
+    /// let empty = serde_yaml::from_str("fields: []")?;
+    /// let error = JsonBodyFieldFilter::from_config(&empty)
+    ///     .err()
+    ///     .ok_or("expected an empty list error")?;
+    /// assert!(error.to_string().contains("must not be empty"));
+    /// # Ok::<(), praxis_filter::FilterError>(())
     /// ```
     ///
     /// # Errors
@@ -162,6 +191,12 @@ impl HttpFilter for JsonBodyFieldFilter {
 
     fn may_end_request(&self) -> bool {
         false
+    }
+
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.mappings
+            .iter()
+            .any(|(_, header)| header.eq_ignore_ascii_case(name))
     }
 
     fn request_body_access(&self) -> BodyAccess {

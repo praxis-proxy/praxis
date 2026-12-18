@@ -50,11 +50,6 @@ pub(super) struct PolicyHttpTransport {
     /// Built on first call from [`Self::shared`].
     client: OnceLock<SubRequestClient>,
 
-    /// Built on first call made from the response-hook dispatch runtime. A
-    /// pooled connection is driven by the runtime that opened it, and that
-    /// can be a worker blocked waiting for the very hook making the call.
-    dispatch_client: OnceLock<SubRequestClient>,
-
     /// HTTP client with a pool reserved for secret refreshes.
     refresh_client: OnceLock<SubRequestClient>,
 
@@ -81,42 +76,36 @@ impl PolicyHttpTransport {
         Self {
             shared,
             client: OnceLock::new(),
-            dispatch_client: OnceLock::new(),
             refresh_client: OnceLock::new(),
             allow_private,
             private_allowlist,
         }
     }
 
-    /// The client for the calling runtime, built lazily. Calls from the
-    /// response-hook dispatch runtime and from a secret refresh thread each
-    /// get a pool of their own.
+    /// The client for the calling runtime, built lazily: the shared
+    /// request-time client, or a pool of its own for a secret refresh thread.
     fn client(&self) -> &SubRequestClient {
-        if super::dispatch::on_dispatch_runtime() {
-            return self.dispatch_client.get_or_init(|| self.isolated_client(true));
-        }
         if super::secret_refresh::on_refresh_thread() {
             // Refresh runtimes are idle between passes; their pooled connections
             // must never be reused by request-time calls.
             // Refresh never queues for an admission slot behind request-time
             // calls: with every slot busy its read fails for this pass.
-            return self.refresh_client.get_or_init(|| self.isolated_client(false));
+            return self.refresh_client.get_or_init(|| self.isolated_client());
         }
         self.client.get_or_init(|| build_client(self.shared.clone()))
     }
 
-    /// A client with a separate pool and shared admission and circuit breakers.
-    /// Waits for busy admission slots only when `waits` is `true`.
-    fn isolated_client(&self, waits: bool) -> SubRequestClient {
-        let connector = self.shared.as_ref().map_or_else(
-            || SubRequestConnector::new(DEFAULT_SUBREQUEST_POOL_SIZE, None),
-            |shared| shared.with_separate_pool(DEFAULT_SUBREQUEST_POOL_SIZE),
-        );
-        let connector = if waits {
-            connector
-        } else {
-            connector.without_admission_wait()
-        };
+    /// A client with a separate pool and shared admission and circuit breakers
+    /// that never waits for a busy admission slot.
+    fn isolated_client(&self) -> SubRequestClient {
+        let connector = self
+            .shared
+            .as_ref()
+            .map_or_else(
+                || SubRequestConnector::new(DEFAULT_SUBREQUEST_POOL_SIZE, None),
+                |shared| shared.with_separate_pool(DEFAULT_SUBREQUEST_POOL_SIZE),
+            )
+            .without_admission_wait();
         SubRequestClient::with_max_response_bytes(connector, DEFAULT_MAX_RESPONSE_BYTES)
     }
 

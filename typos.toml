@@ -19,6 +19,8 @@ extend-ignore-re = [
     '\.contains\("fitlers"\)',
     # The documentation issue template shows an example spelling correction.
     '"recieve" → "receive"',
+    # Reviewer's name in MAINTAINERS.md.
+    '\bNoy Itzikowitz\b',
     # Compound words where "mis" is a prefix.
     'mis-(gate|detected|indented)\b',
     # Encoded café examples, including their Unicode, URL and byte escapes.
@@ -38,6 +40,9 @@ extend-ignore-re = [
     '"abd"',
     # The PII test contains a German sentence.
     'Grüße, meine Nummer ist',
+    # The path.rs tests contain percent-encoded UTF-8 paths.
+    '/caf%c3%a9',
+    'caf%c3%a9',
 ]
 
 [default.extend-identifiers]

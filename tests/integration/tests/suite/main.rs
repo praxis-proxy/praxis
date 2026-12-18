@@ -105,6 +105,8 @@ mod pipelines_admin;
 mod policy_boundary;
 #[cfg(feature = "policy-engine")]
 mod policy_limit_headers;
+#[cfg(feature = "policy-builtins")]
+mod policy_response_hook;
 mod process_logging;
 mod prometheus_metrics;
 mod query;
@@ -112,9 +114,11 @@ mod rate_limit;
 #[cfg(feature = "pingora")]
 mod rejection_lifecycle;
 mod request_header_change;
+mod response_body_cancellation;
 mod response_body_end_of_stream;
 mod response_framing;
 mod retry;
+mod route_decision;
 mod route_templates;
 mod routing;
 mod security;
@@ -143,6 +147,8 @@ mod tcp_load_balancer;
 mod tls;
 mod tls_handshake_logging;
 mod trace_context_propagation;
+#[cfg(feature = "udp-proxy")]
+mod udp;
 mod upstream_http2;
 mod upstream_requests_total;
 mod url_rewrite;
