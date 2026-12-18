@@ -21,11 +21,11 @@ use praxis_core::egress::{
     Completion, Session as _,
     hyper::{HyperConnector, HyperSession},
 };
-use tokio::{sync::oneshot, time::Instant};
+use tokio::time::Instant;
 use tracing::{Instrument as _, debug, error};
 
 use super::{
-    body::Relay,
+    body::{Delivery, Relay},
     downstream::DownstreamFrame,
     failure::{Failure, FailureKind},
     service::Flight,
@@ -39,7 +39,7 @@ use crate::http::pingora::{
         hop_by_hop::strip_reserved_internal_header_map,
         response_body_filter::run_response_body,
         response_trailer_filter, response_trailers,
-        retry_util::{grpc_deadline, within_grpc_deadline},
+        retry_util::{grpc_deadline, race_deadline, within_grpc_deadline},
     },
     metrics,
 };
@@ -236,14 +236,14 @@ impl Relaying {
     }
 
     /// Relay until the body ends, fails, or the client goes away.
-    async fn pump(&mut self) -> Ended {
+    async fn pump(&mut self, due: &mut Option<Due>) -> Ended {
         if let Some(ended) = self.resume().await {
             return ended;
         }
-        let mut due = self.read_timeout.and_then(Due::within);
+        *due = self.read_timeout.and_then(Due::within);
         loop {
             let progressed = self.advance_upload().await;
-            let step = Box::pin(self.next_step(&mut due, progressed)).await;
+            let step = Box::pin(self.next_step(due, progressed)).await;
             if let Some(ended) = Box::pin(self.take_step(step)).await {
                 return ended;
             }
@@ -337,31 +337,31 @@ impl Relaying {
     }
 
     /// Keep the deadline active until hyper takes the last frame.
-    async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<oneshot::Receiver<()>>) -> Option<Ended> {
+    async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<Delivery>) -> Option<Ended> {
+        let mut due = None;
+        let ended = race_deadline(end, Box::pin(self.pump(&mut due))).await;
         let Some(end) = end else {
-            return Some(Box::pin(self.pump()).await);
-        };
-        // When both timers are ready, retain an earlier upstream failure.
-        let ended = if std::time::Instant::now() < end {
-            tokio::time::timeout_at(end.into(), Box::pin(self.pump())).await.ok()
-        } else {
-            None
+            return ended;
         };
         match (ended, ack) {
             (Some(Ended::Finished), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
-                Ok(()) => Some(Ended::Finished),
+                Ok(Ok(())) => Some(Ended::Finished),
+                Ok(Err(_)) => None,
                 Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
             },
             (failure @ Some(Ended::Upstream(_) | Ended::Filter(_)), _) => failure,
-            (result, ack) => ack
-                .and_then(|mut receiver| receiver.try_recv().ok())
-                .map(|()| Ended::Finished)
-                .or_else(|| result.filter(|_| std::time::Instant::now() < end)),
+            (result, ack) => match ack.and_then(|mut receiver| receiver.try_recv().ok()) {
+                Some(Ok(())) => Some(Ended::Finished),
+                Some(Err(_)) => due
+                    .filter(|timer| timer.at.into_std() < end)
+                    .map(|timer| Ended::Upstream(Failure::read_timeout(timer.limit))),
+                None => result.filter(|_| std::time::Instant::now() < end),
+            },
         }
     }
 
     /// Relay the body, then release the connection and complete.
-    async fn run(mut self, delivered: Option<oneshot::Receiver<()>>) {
+    async fn run(mut self, delivered: Option<Delivery>) {
         let deadline = grpc_deadline(&self.flight.ctx);
         let ended = self.transfer(deadline, delivered).await.unwrap_or_else(|| {
             praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
@@ -704,7 +704,7 @@ mod tests {
     use http_body_util::BodyExt as _;
     use praxis_core::egress::Connector as _;
     use praxis_filter::{BodyMode, FilterAction, FilterPipeline};
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::{io::AsyncWriteExt as _, sync::oneshot};
 
     use super::*;
     use crate::http::hyper::{
@@ -891,7 +891,7 @@ mod tests {
         let pipeline = scripted_pipeline(failing_eof_script(false, &events));
         let (mut relay, _body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
         let (ack, received) = oneshot::channel();
-        ack.send(()).unwrap();
+        ack.send(Ok(())).unwrap();
         let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
         let result = relay.transfer(Some(end), Some(received)).await;
         assert_eq!(events.lock().unwrap().as_slice(), ["eof"]);
@@ -904,7 +904,7 @@ mod tests {
         let (mut relay, _body) = relaying(connector, empty_pipeline(), session, Start::Fresh, true).await;
         // Hyper consumed the terminal frame while the producer was descheduled.
         let (ack, received) = oneshot::channel();
-        ack.send(()).unwrap();
+        ack.send(Ok(())).unwrap();
         let end = std::time::Instant::now();
         assert!(matches!(
             relay.transfer(Some(end), Some(received)).await,
@@ -1238,6 +1238,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reader_expiry_preserves_an_earlier_upstream_timeout() {
+        let mut fixture = progress_fixture().await;
+        let end = std::time::Instant::now()
+            .checked_add(Duration::from_millis(100))
+            .unwrap();
+        let relay = &mut fixture.relaying;
+        relay
+            .flight
+            .ctx
+            .extensions
+            .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+        relay.read_timeout = Some(Duration::from_millis(10));
+        let ack = fixture.body.track_delivery(end, None);
+        let mut work = Box::pin(relay.transfer(Some(end), ack));
+        assert!(futures::poll!(&mut work).is_pending());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(matches!(fixture.body.frame().await, Some(Err(BodyAborted))));
+        assert!(matches!(work.await, Some(Ended::Upstream(failure)) if failure.kind == FailureKind::ReadTimeout));
+    }
+
+    #[tokio::test]
+    async fn disconnected_reader_does_not_report_a_later_upstream_timeout() {
+        let mut fixture = progress_fixture().await;
+        let end = std::time::Instant::now()
+            .checked_add(Duration::from_millis(100))
+            .unwrap();
+        let relay = &mut fixture.relaying;
+        relay
+            .flight
+            .ctx
+            .extensions
+            .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+        relay.read_timeout = Some(Duration::from_millis(50));
+        let ack = fixture.body.track_delivery(end, None);
+        let mut work = Box::pin(relay.transfer(Some(end), ack));
+        assert!(futures::poll!(&mut work).is_pending());
+        drop(fixture.body);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!matches!(work.await, Some(Ended::Upstream(_))));
+    }
+
+    #[tokio::test]
     async fn earlier_read_timeout_survives_a_late_poll() {
         for (read, upstream) in [(10, true), (150, false)] {
             let mut fixture = progress_fixture().await;
@@ -1277,7 +1319,7 @@ mod tests {
         relaying.read_timeout = Some(Duration::from_millis(200));
         queue_unread_body(&mut relaying.upload, &mut relaying.flight).await;
 
-        let ended = tokio::time::timeout(Duration::from_secs(3), relaying.pump()).await;
+        let ended = tokio::time::timeout(Duration::from_secs(3), relaying.pump(&mut None)).await;
 
         assert!(
             matches!(&ended, Ok(Ended::Upstream(failure)) if failure.kind == FailureKind::ReadTimeout),
@@ -1394,7 +1436,7 @@ mod tests {
         // keeps the pump alive until the distinct two-second watchdog fails.
         tokio::time::pause();
         let started = Instant::now();
-        let pumping = tokio::spawn(async move { relaying.pump().await });
+        let pumping = tokio::spawn(async move { relaying.pump(&mut None).await });
         let writing = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(50)).await;

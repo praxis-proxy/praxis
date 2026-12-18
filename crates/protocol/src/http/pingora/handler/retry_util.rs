@@ -124,35 +124,31 @@ pub(in crate::http) fn grpc_deadline(ctx: &PingoraRequestCtx) -> Option<Instant>
 }
 
 /// Bound the entire operation even when individual frames keep arriving.
-pub(in crate::http) async fn within_grpc_deadline<T>(
-    deadline: Option<Instant>,
-    work: impl Future<Output = T>,
-) -> Option<T> {
-    match deadline {
+pub(in crate::http) async fn within_grpc_deadline<F: Future>(end: Option<Instant>, work: F) -> Option<F::Output> {
+    race_deadline(end, work)
+        .await
+        .filter(|_| end.is_none_or(|at| Instant::now() < at))
+}
+
+/// Return the final poll's result for callers that distinguish an earlier timer from local expiry.
+pub(in crate::http) async fn race_deadline<F: Future>(end: Option<Instant>, work: F) -> Option<F::Output> {
+    match end {
         None => Some(work.await),
-        Some(end) if Instant::now() >= end => None,
-        Some(end) => tokio::time::timeout_at(end.into(), work)
-            .await
-            .ok()
-            .filter(|_| Instant::now() < end),
+        Some(at) if Instant::now() >= at => None,
+        Some(at) => tokio::time::timeout_at(at.into(), work).await.ok(),
     }
 }
 
 /// Wait only as long as the request permits. A retry admitted before
 /// backoff may lose its window before it claims another endpoint.
 pub(super) async fn attempt_ready(ctx: &mut PingoraRequestCtx) -> bool {
-    let deadline = request_deadline(ctx);
     let backoff = ctx.pending_backoff.take();
     if let Some(delay) = backoff.filter(|delay| !delay.is_zero()) {
-        let wait = deadline.map_or(delay, |end| delay.min(end.saturating_duration_since(Instant::now())));
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
+        let _elapsed = race_deadline(request_deadline(ctx), tokio::time::sleep(delay)).await;
     }
-    if deadline.is_none_or(|end| Instant::now() < end) {
+    if check_deadline(ctx, || ()).is_ok() {
         return true;
     }
-    ctx.record_local_expiry();
     if backoff.is_some()
         && let Some(state) = budget_state(ctx)
     {

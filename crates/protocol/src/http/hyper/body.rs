@@ -41,6 +41,12 @@ const FLUSH_POLLS: u32 = 50; // checks, about 50 ms
 // ProxyBody
 // -----------------------------------------------------------------------------
 
+/// The outcome reported by a reader that reached its terminal poll.
+type DeliveryResult = Result<(), BodyAborted>;
+
+/// The reader either took the last frame or aborted delivery. Dropping the sender means the client left.
+pub(super) type Delivery = oneshot::Receiver<DeliveryResult>;
+
 /// The body hyper writes to the client.
 #[derive(Debug)]
 pub(super) struct ProxyBody {
@@ -50,7 +56,7 @@ pub(super) struct ProxyBody {
 
 impl ProxyBody {
     /// Stop a relay at the absolute deadline and acknowledge terminal delivery.
-    pub(super) fn track_delivery(&mut self, end: Instant, length: Option<usize>) -> Option<oneshot::Receiver<()>> {
+    pub(super) fn track_delivery(&mut self, end: Instant, length: Option<usize>) -> Option<Delivery> {
         let Source::Relay { ack, .. } = &mut self.source else {
             return None;
         };
@@ -107,9 +113,12 @@ impl Body for ProxyBody {
                     *ended = *left == 0;
                 }
                 if matches!(frame, Poll::Ready(Some(Err(_)))) {
+                    if !*ended && let Some((_, sent, _)) = ack.take() {
+                        let _sent = sent.send(Err(BodyAborted));
+                    }
                     *source = Source::Full(None);
                 } else if *ended && let Some((_, sent, None | Some(0))) = ack.take() {
-                    let _sent = sent.send(());
+                    let _sent = sent.send(Ok(()));
                 }
                 frame
             },
@@ -154,7 +163,7 @@ enum Source {
         ended: bool,
 
         /// Deadline, terminal acknowledgment and remaining HTTP/1 bytes.
-        ack: Option<(Instant, oneshot::Sender<()>, Option<usize>)>,
+        ack: Option<(Instant, oneshot::Sender<DeliveryResult>, Option<usize>)>,
 
         /// The frames the relay sends.
         frames: mpsc::Receiver<Piece>,
@@ -438,7 +447,7 @@ mod tests {
             assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
             assert!(body.is_end_stream());
             assert!(body.frame().await.is_none());
-            assert!(received.await.is_err());
+            assert!(matches!(received.await, Ok(Err(BodyAborted))));
         }
     }
 
@@ -473,7 +482,7 @@ mod tests {
 
         assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
         assert!(body.is_end_stream());
-        assert!(received.await.is_err());
+        assert!(matches!(received.await, Ok(Err(BodyAborted))));
         assert!(pacer.reserve_download(8).delay().is_zero());
     }
 
@@ -487,7 +496,7 @@ mod tests {
         assert!(body.frame().await.unwrap().unwrap().is_data());
         assert!(matches!(received.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         assert!(body.frame().await.unwrap().unwrap().is_trailers());
-        received.try_recv().unwrap();
+        received.try_recv().unwrap().unwrap();
         assert!(body.frame().await.is_none());
     }
 
@@ -515,12 +524,12 @@ mod tests {
             assert!(matches!(received.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
             if disconnect {
                 drop(body);
-                assert!(received.await.is_err());
+                received.await.unwrap_err();
             } else {
                 relay.data(Bytes::from_static(b"ok")).await.unwrap();
                 assert!(body.frame().await.unwrap().unwrap().is_data());
                 assert!(body.is_end_stream());
-                received.try_recv().unwrap();
+                received.try_recv().unwrap().unwrap();
             }
         }
     }
@@ -532,7 +541,7 @@ mod tests {
         let received = body.track_delivery(end, Some(1)).unwrap();
         relay.end().await.unwrap();
         assert!(body.frame().await.is_none());
-        assert!(received.await.is_err());
+        received.await.unwrap_err();
     }
 
     #[tokio::test]
@@ -542,7 +551,7 @@ mod tests {
         let received = body.track_delivery(end, None).unwrap();
         drop(relay);
         assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
-        assert!(received.await.is_err());
+        received.await.unwrap_err();
     }
 
     #[tokio::test]
