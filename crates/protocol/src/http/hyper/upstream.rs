@@ -38,7 +38,7 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
-        retry_util::{connect_failure_retry, grpc_deadline, request_deadline, within_grpc_deadline},
+        retry_util::{check_deadline, connect_failure_retry, grpc_deadline, within_grpc_deadline},
         upstream_peer::{AttemptError, prepare_attempt},
         upstream_request::reseed_retry_body,
     },
@@ -167,19 +167,11 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
     let mut peer = PeerSpec::from_upstream(target.upstream, target.allow_private)
         .await
         .map_err(|err| Failure::peer(&err))?;
-    check_deadline(&mut flight.ctx)?;
+    check_deadline(&mut flight.ctx, expired)?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
     peer.trust_anchors.clone_from(&listener.trust_anchors);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
     Ok(peer)
-}
-
-/// Stop dispatch after resolution or connection checkout used the remaining time.
-fn check_deadline(ctx: &mut PingoraRequestCtx) -> Result<(), Failure> {
-    if request_deadline(ctx).is_some_and(|end| std::time::Instant::now() >= end) {
-        return Err(local_expiry(ctx));
-    }
-    Ok(())
 }
 
 /// Record the local timer firing separately from a transport timeout.
@@ -266,7 +258,7 @@ async fn exchange(
         .clear_request_body_done(&mut flight.ctx.cached_body_done_indices);
     reseed_retry_body(&mut flight.ctx);
     let h2 = session.negotiated_version() == Version::HTTP_2;
-    check_deadline(&mut flight.ctx).map_err(UploadEnd::Upstream)?;
+    check_deadline(&mut flight.ctx, expired).map_err(UploadEnd::Upstream)?;
     let head = forward::request_head(&flight.ctx, h2).map_err(UploadEnd::Upstream)?;
     session.send_request_head(head).await.map_err(UploadEnd::upstream)?;
     if let Some(upstream) = flight.ctx.upstream_for_retry.as_ref() {

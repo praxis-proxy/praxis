@@ -133,7 +133,7 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     }
     let dial = resolve_upstream(&mut target, budget).await?;
     if dial.remaining.is_zero() {
-        check_deadline(ctx)?;
+        super::retry_util::check_deadline(ctx, expired)?;
         // A fallback approved just before its time ran out: a connect
         // started now would start after the deadline, so end the request.
         return Err(pingora_core::Error::create(
@@ -146,7 +146,7 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     Arc::make_mut(&mut connection).limit_connect_to(dial.remaining);
     let mut peer = peer_at(target.upstream, &connection, dial.address)?;
     observe_dial(ctx, dial, &connection, &mut peer);
-    check_deadline(ctx)?;
+    super::retry_util::check_deadline(ctx, expired)?;
     Ok(peer)
 }
 
@@ -176,15 +176,6 @@ pub(in crate::http) enum AttemptError {
     Expired,
     /// No filter provided a destination.
     Missing(String),
-}
-
-/// Reject an expired request even after DNS resolution or pool checkout.
-#[cfg(feature = "pingora")]
-pub(super) fn check_deadline(ctx: &mut PingoraRequestCtx) -> pingora_core::Result<()> {
-    if super::retry_util::request_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
-        return Err(local_expiry(ctx));
-    }
-    Ok(())
 }
 
 /// Remember why the attempt stopped before handing the timeout to Pingora.

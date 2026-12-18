@@ -109,6 +109,15 @@ pub(in crate::http) fn request_deadline(ctx: &PingoraRequestCtx) -> Option<Insta
     timeout.into_iter().chain(grpc).min()
 }
 
+/// Recheck after DNS and pool checkout before dispatching on either adapter.
+pub(in crate::http) fn check_deadline<E>(ctx: &mut PingoraRequestCtx, expired: fn() -> E) -> Result<(), E> {
+    if request_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
+        ctx.record_local_expiry();
+        return Err(expired());
+    }
+    Ok(())
+}
+
 /// Read the absolute RPC deadline once before borrowing the request for I/O.
 pub(in crate::http) fn grpc_deadline(ctx: &PingoraRequestCtx) -> Option<Instant> {
     ctx.extensions.get::<GrpcDeadline>().map(|deadline| deadline.deadline())

@@ -584,11 +584,8 @@ impl PingoraRequestCtx {
     /// no status keep the access log's incomplete-request policy.
     pub(in crate::http) fn record_local_expiry(&mut self) {
         self.local_deadline_expired = true;
-        if self
-            .extensions
-            .get::<praxis_core::grpc::GrpcDeadline>()
-            .is_some_and(|deadline| deadline.is_expired())
-        {
+        let deadline = self.extensions.get::<praxis_core::grpc::GrpcDeadline>();
+        if deadline.is_some_and(|deadline| deadline.is_expired()) {
             self.response_delivery_complete = false;
             if let Some(completion) = &mut self.grpc_completion {
                 *completion = praxis_core::grpc::GrpcStatusCode::DeadlineExceeded.into();
