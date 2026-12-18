@@ -166,6 +166,13 @@ impl DialPlan {
             .unwrap_or(self.first)
     }
 
+    /// Absolute end of the current fallback dial, after applying the
+    /// request deadline. The first dial of a new attempt has no fallback.
+    #[must_use]
+    pub fn fallback_deadline(&self) -> Option<Instant> {
+        self.deadline.filter(|_| self.cursor != 0)
+    }
+
     /// Start the next dial at `now`, returning its address and what is left
     /// of the attempt's budget.
     ///
@@ -426,6 +433,7 @@ mod tests {
         let budget = Duration::from_secs(10);
         plan.next_dial(start, budget);
 
+        assert_eq!(plan.fallback_deadline(), None);
         let request_deadline = Some(start + Duration::from_secs(4));
         assert!(plan.fall_back(start + Duration::from_secs(1), request_deadline));
         assert_eq!(
@@ -433,6 +441,7 @@ mod tests {
             Duration::from_secs(3),
             "the request has less time left than the attempt's budget"
         );
+        assert_eq!(plan.fallback_deadline(), request_deadline);
         assert!(
             !plan.fall_back(start + Duration::from_secs(4), request_deadline),
             "no address is dialed once the request's time is up, though the budget lasts"

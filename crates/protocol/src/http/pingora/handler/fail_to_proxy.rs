@@ -488,7 +488,7 @@ mod tests {
         opts.total_connection_timeout = Some(phase_timeout);
         opts.read_timeout = Some(phase_timeout);
         opts.write_timeout = Some(phase_timeout);
-        limit.record_dial(opts);
+        limit.record_dial(opts, Some(budget));
         ctx.extensions.insert(limit);
         ctx.upstream_for_retry = Some(upstream);
         ctx
@@ -626,7 +626,7 @@ mod tests {
         ctx.extensions
             .get_mut::<super::super::upstream_peer::GrpcDeadlineAttemptBudget>()
             .unwrap()
-            .record_dial(&dial);
+            .record_dial(&dial, Some(budget));
         assert!(!should_wait_for_deadline_timeout(&ErrorType::ReadTimedout, &ctx, near));
         assert!(!should_wait_for_deadline_timeout(
             &ErrorType::ConnectTimedout,
