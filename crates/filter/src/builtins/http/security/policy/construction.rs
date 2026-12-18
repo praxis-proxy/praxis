@@ -135,7 +135,7 @@ pub(super) fn require_dpop_external_base_url(policy: &PolicyConfig) -> Result<()
     for plugin in policy.plugins.iter().filter(|plugin| plugin.kind == JWT_KIND) {
         check_issuers(&plugin.name, plugin.config.as_ref())?;
     }
-    for step in authentication_blocks(policy).flat_map(|block| block.steps.iter()) {
+    for step in authentication_blocks(policy).flat_map(RouteIdentityConfig::resolver_steps) {
         if jwt_plugins.contains(&step.name.as_str()) {
             check_issuers(&step.name, step.config_override.as_ref())?;
         }
@@ -155,7 +155,7 @@ pub(super) fn validate_jwks_sources(engine: &ppe::PolicyEngine, policy: &PolicyC
             )?;
         }
     }
-    for step in authentication_blocks(policy).flat_map(|block| &block.steps) {
+    for step in authentication_blocks(policy).flat_map(RouteIdentityConfig::resolver_steps) {
         if let Some(plugin) = engine.get_plugin(&step.name) {
             let config = plugin.trusted_config();
             if config.kind == JWT_KIND {
@@ -417,7 +417,7 @@ pub(super) fn require_file_secret_base_dir(policy: &PolicyConfig, host_file: boo
 /// name.
 fn authentication_configs(policy: &PolicyConfig) -> impl Iterator<Item = (&str, &serde_json::Value)> {
     let overrides = authentication_blocks(policy)
-        .flat_map(|block| block.steps.iter())
+        .flat_map(RouteIdentityConfig::resolver_steps)
         .map(|step| (step.name.as_str(), step.config_override.as_ref()));
     policy
         .plugins
@@ -435,7 +435,7 @@ fn authentication_configs(policy: &PolicyConfig) -> impl Iterator<Item = (&str, 
 pub(super) fn credential_source_headers(policy: &PolicyConfig) -> BTreeSet<String> {
     authentication_configs(policy)
         .filter_map(|(_, config)| {
-            let Some(credential) = config.get("credential") else {
+            let Some(credential) = configured_credential(config) else {
                 return config.get("header")?.as_str();
             };
             match credential.get("kind")?.as_str()? {
@@ -448,10 +448,17 @@ pub(super) fn credential_source_headers(policy: &PolicyConfig) -> BTreeSet<Strin
         .collect()
 }
 
-/// Whether a plugin config names a `query_param` credential.
-fn reads_query_credential(config: &serde_json::Value) -> bool {
+/// The credential source a plugin config names: top-level `credential`, or
+/// `identity.credential` as `oauth/introspection` writes it.
+fn configured_credential(config: &serde_json::Value) -> Option<&serde_json::Value> {
     config
         .get("credential")
+        .or_else(|| config.get("identity")?.get("credential"))
+}
+
+/// Whether a plugin config names a `query_param` credential.
+fn reads_query_credential(config: &serde_json::Value) -> bool {
+    configured_credential(config)
         .and_then(|credential| credential.get("kind"))
         .and_then(serde_json::Value::as_str)
         == Some(QUERY_CREDENTIAL_KIND)
@@ -473,7 +480,8 @@ mod tests {
             filter::PolicyFilter,
             register_policy_plugin_factory,
         },
-        PluginError, engine_error, refuse_fips_blockers, require_dpop_external_base_url, require_file_secret_base_dir,
+        PluginError, credential_source_headers, engine_error, refuse_fips_blockers, require_dpop_external_base_url,
+        require_file_secret_base_dir,
     };
 
     // -----------------------------------------------------------------------------
@@ -599,6 +607,90 @@ routes:
     }
 
     #[test]
+    fn an_override_inside_a_when_do_step_is_checked_too() {
+        assert_nested_override_refused(
+            "routes:
+  - tool: echo
+    authentication:
+      - when: \"http.authorization.scheme == 'dpop'\"
+        do:
+          - name: jwt-user
+            config:
+              trusted_issuers:
+                - issuer: https://nested.test.local
+                  audiences: [api]
+                  algorithms: [RS256]
+                  decoding_key: { kind: pem_file, path: /unused.pem }
+                  dpop: { mode: required }
+",
+        );
+    }
+
+    #[test]
+    fn an_override_inside_a_first_applicable_branch_is_checked_too() {
+        assert_nested_override_refused(
+            "routes:
+  - tool: echo
+    authentication:
+      - first_applicable:
+          steps:
+            - when: \"http.authorization.scheme == 'dpop'\"
+              do:
+                - name: jwt-user
+                  config:
+                    trusted_issuers:
+                      - issuer: https://nested.test.local
+                        audiences: [api]
+                        algorithms: [RS256]
+                        decoding_key: { kind: pem_file, path: /unused.pem }
+                        dpop: { mode: required }
+",
+        );
+    }
+
+    #[test]
+    fn a_header_named_inside_a_branch_override_is_a_credential_source() {
+        let yaml = policy(
+            "",
+            "routes:
+  - tool: echo
+    authentication:
+      - first_applicable:
+          steps:
+            - when: \"http.authorization.scheme == 'bearer'\"
+              do: [jwt-user]
+            - when: { cel: \"'x-alt-key' in http.request_headers\" }
+              do:
+                - name: jwt-user
+                  config:
+                    credential: { kind: header, name: X-Alt-Key }
+",
+        );
+        let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+        assert!(
+            credential_source_headers(&parsed).contains("x-alt-key"),
+            "a branch override's header must be stripped before a routed bind"
+        );
+    }
+
+    #[test]
+    fn an_introspection_credential_under_identity_is_a_credential_source() {
+        let yaml = "plugins:
+  - name: introspect
+    kind: oauth/introspection
+    hooks: [identity.resolve]
+    config:
+      identity:
+        credential: { kind: header, name: X-Introspect-Token }
+";
+        let parsed = ppe::praxis_policy_core::config::parse_config(yaml).expect("the fixture parses");
+        assert!(
+            credential_source_headers(&parsed).contains("x-introspect-token"),
+            "introspection names its credential under `identity`"
+        );
+    }
+
+    #[test]
     fn construction_refuses_a_dpop_issuer_without_an_external_base_url() {
         let (_dir, path) = write_policy(&policy("dpop: { mode: required }", ""));
         let Err(error) = PolicyFilter::new(filter_config(path), None) else {
@@ -715,6 +807,16 @@ routes:
           {dpop}
 {extra}"
         )
+    }
+
+    /// Assert that `route`, whose nested override enables `DPoP` for
+    /// `https://nested.test.local` without a base URL, is refused.
+    fn assert_nested_override_refused(route: &str) {
+        let error = refusal(&policy("", route)).expect("a nested override enabling DPoP must be checked");
+        assert!(
+            error.contains("'https://nested.test.local'"),
+            "the refusal must name the nested override's issuer: {error}"
+        );
     }
 
     /// The refusal for `yaml`, if any.
