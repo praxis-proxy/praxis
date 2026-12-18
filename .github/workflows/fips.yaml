@@ -103,7 +103,7 @@ jobs:
       # this exact image, not a rebuild: it is saved with its id.
       - name: Build, report and scan the FIPS image
         id: save
-        uses: praxis-proxy/cargo-fips-check@a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79 # main
+        uses: praxis-proxy/cargo-fips-check@b55bdc15318b77f1c3f82a1675192852154b9daa # CMVP #5573 evidence
         with:
           base-images: ${{ steps.pins.outputs.base-images }}
           image: ${{ steps.pins.outputs.image }}

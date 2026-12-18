@@ -24,9 +24,9 @@ inputs:
     default: "true"
   require-certified:
     description: >-
-      Fail the attestation unless the module build the host and the image
-      carry is on an active CMVP certificate; otherwise a build in
-      validation is a warning.
+      Fail the attestation unless the host and image module builds are
+      covered by an active CMVP certificate. By default, other builds
+      produce a warning.
     default: "false"
 
 runs:
