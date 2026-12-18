@@ -98,11 +98,7 @@ impl Body for ProxyBody {
                 Poll::Ready(None)
             },
             Source::Relay { ended, frames, ack } => {
-                if ack.as_ref().is_some_and(|(end, ..)| Instant::now() >= *end) {
-                    *source = Source::Full(None);
-                    return Poll::Ready(Some(Err(BodyAborted)));
-                }
-                let frame = poll_relay(frames, ended, cx);
+                let frame = poll_relay(frames, ended, cx, ack.as_ref().map(|(end, ..)| *end));
                 if let Some((_, _, Some(left))) = ack.as_mut()
                     && let Poll::Ready(Some(Ok(data))) = &frame
                     && let Some(bytes) = data.data_ref()
@@ -111,7 +107,7 @@ impl Body for ProxyBody {
                     *ended = *left == 0;
                 }
                 if matches!(frame, Poll::Ready(Some(Err(_)))) {
-                    *ack = None;
+                    *source = Source::Full(None);
                 } else if *ended && let Some((_, sent, None | Some(0))) = ack.take() {
                     let _sent = sent.send(());
                 }
@@ -300,14 +296,16 @@ fn poll_relay(
     frames: &mut mpsc::Receiver<Piece>,
     ended: &mut bool,
     cx: &mut Context<'_>,
+    deadline: Option<Instant>,
 ) -> Poll<Option<Result<Frame<Bytes>, BodyAborted>>> {
     if *ended {
         return Poll::Ready(None);
     }
-    let Poll::Ready(piece) = frames.poll_recv(cx) else {
-        return Poll::Pending;
-    };
-    Poll::Ready(match piece {
+    let piece = frames.poll_recv(cx);
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Poll::Ready(Some(Err(BodyAborted)));
+    }
+    Poll::Ready(match std::task::ready!(piece) {
         #[cfg(feature = "bandwidth")]
         Some(Piece::Paced(chunk, permit)) => {
             permit.commit_bytes(chunk.len());
@@ -442,6 +440,41 @@ mod tests {
             assert!(body.frame().await.is_none());
             assert!(received.await.is_err());
         }
+    }
+
+    /// Waking a waiting producer pauses the reader inside the channel receive.
+    #[cfg(feature = "bandwidth")]
+    struct DelayedWake(Instant);
+
+    #[cfg(feature = "bandwidth")]
+    impl std::task::Wake for DelayedWake {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Wake must pause the receive synchronously inside poll_recv"
+        )]
+        fn wake(self: std::sync::Arc<Self>) {
+            std::thread::sleep(self.0.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn expiry_during_dequeue_refunds_the_frame_without_acknowledging_it() {
+        let pacer = praxis_filter::TcpBandwidthPacer::new(None, Some(1), 8);
+        let (relay, mut body) = Relay::new();
+        let (_, permit) = pacer.reserve_download(8).acquire_prefix(8, None).await.unwrap();
+        relay.paced(Bytes::from_static(b"abcdefgh"), permit).await.unwrap();
+        relay.end().await.unwrap();
+        let deadline = Instant::now().checked_add(Duration::from_millis(50)).unwrap();
+        let received = body.track_delivery(deadline, Some(8)).unwrap();
+        let waker = std::task::Waker::from(std::sync::Arc::new(DelayedWake(deadline)));
+        let mut waiting = std::pin::pin!(relay.frames.reserve());
+        assert!(waiting.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+        assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
+        assert!(body.is_end_stream());
+        assert!(received.await.is_err());
+        assert!(pacer.reserve_download(8).delay().is_zero());
     }
 
     #[tokio::test]
