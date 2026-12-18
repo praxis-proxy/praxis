@@ -315,6 +315,7 @@ mod host_plugins;
 mod host_secret_providers;
 mod json_rpc;
 mod llm;
+mod llm_rewrite;
 mod request_context;
 mod request_facts;
 mod request_headers;
