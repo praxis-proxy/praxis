@@ -102,6 +102,7 @@ pub(super) fn skip_string_with_meta(input: &[u8], pos: &mut usize) -> Result<boo
     let delimiter = string_delimiter(content).ok_or(JsonError::InvalidJson)?;
     let rest = after_delimiter(delimiter).ok_or(JsonError::InvalidJson)?;
     *pos = input.len().saturating_sub(rest.len());
+    // Validation ruled out control bytes, so a quote as the first delimiter means the key had no escapes.
     Ok(delimiter.first() == Some(&b'\\'))
 }
 
@@ -151,6 +152,7 @@ pub(super) fn skip_value(input: &[u8], pos: &mut usize, depth: u32) -> Result<()
 }
 
 /// Consume one value starting at its first non-whitespace byte.
+// Inlining dispatch into the container loops avoids a per-element call on dense numeric arrays.
 #[inline(always)]
 fn after_value(input: &[u8], depth: u32) -> Result<&[u8], JsonError> {
     match input {
