@@ -59,6 +59,13 @@ impl HttpFilter for Pause {
         }
         Ok(FilterAction::Continue)
     }
+
+    async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        if ctx.request.uri.path() == "/head" && ctx.response_header.is_some() {
+            self.first_call().await;
+        }
+        Ok(FilterAction::Continue)
+    }
 }
 
 fn config(port: u16, retries: u32) -> Config {
@@ -141,4 +148,9 @@ fn pending_upload_preserves_deadline_status() {
 #[test]
 fn pending_upload_expiry_never_retries_a_reset() {
     expect_deadline("/upload", 1);
+}
+
+#[test]
+fn pending_response_head_preserves_deadline_status() {
+    expect_deadline("/head", 0);
 }

@@ -302,57 +302,25 @@ async fn run_response_pipeline(
 /// back to `ctx`, returning the result plus whether a filter reported a
 /// header change; `None` when no request snapshot exists. The
 /// backend-neutral core of `run_response_pipeline`.
-#[expect(clippy::too_many_lines, reason = "writeback destructuring")]
 pub(in crate::http) async fn run_response_filters(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
     resp: &mut praxis_filter::Response,
 ) -> Option<(Result<FilterAction, FilterError>, bool)> {
     let baseline_response_body_mode = ctx.response_body_mode;
-    let (
-        r,
-        headers_modified,
-        response_body_mode,
-        cluster,
-        extensions,
-        filter_metadata,
-        filter_state,
-        executed_branch_filters,
-        executed_indices,
-        body_done,
-        attempted_endpoints,
-        endpoint_lease,
-    ) = {
-        let mut fctx = ctx.filter_context_for(pipeline, Some(resp))?;
-        let r = pipeline.execute_http_response(&mut fctx).await;
+    let (result, headers_modified, response_body_mode) = {
+        let mut loan = ctx.lend_filter_context(pipeline, Some(resp))?;
+        let result = pipeline.execute_http_response(&mut loan.context).await;
         (
-            r,
-            fctx.response_headers_modified,
-            fctx.response_body_mode,
-            fctx.cluster,
-            fctx.extensions,
-            fctx.filter_metadata,
-            fctx.filter_state,
-            fctx.executed_branch_filters,
-            fctx.executed_filter_indices,
-            fctx.body_done_indices,
-            fctx.attempted_endpoints,
-            fctx.endpoint_lease,
+            result,
+            loan.context.response_headers_modified,
+            loan.context.response_body_mode,
         )
     };
     let headers_modified = strip_no_content_framing(resp) || headers_modified;
-    ctx.cluster = cluster;
     ctx.response_body_mode =
         clamp_body_mode_to_ceiling(response_body_mode, baseline_response_body_mode, pipeline.buffer_cap());
-    ctx.extensions = extensions;
-    ctx.filter_metadata = filter_metadata;
-    ctx.filter_state = filter_state;
-    ctx.cached_executed_branch_filters = executed_branch_filters;
-    ctx.cached_executed_filter_indices = executed_indices;
-    ctx.cached_body_done_indices = body_done;
-    ctx.attempted_endpoints = attempted_endpoints;
-    ctx.endpoint_lease = endpoint_lease;
-    Some((r, headers_modified))
+    Some((result, headers_modified))
 }
 
 /// Remove forbidden switching and 204 framing after filters have had their last header edit.

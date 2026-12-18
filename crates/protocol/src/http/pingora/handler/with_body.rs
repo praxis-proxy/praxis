@@ -121,6 +121,41 @@ pub struct PingoraHttpHandler {
 }
 
 impl PingoraHttpHandler {
+    /// Filter the head and deliver any end-of-stream hook before commitment.
+    async fn process_response_head(
+        &self,
+        session: &mut Session,
+        upstream_response: &mut pingora_http::ResponseHeader,
+        ctx: &mut PingoraRequestCtx,
+    ) -> Result<()> {
+        // Taken before a status retry can return, so it never reaches the next attempt.
+        let ended_at_head = std::mem::take(&mut ctx.upstream_head_ended_stream);
+        close_keepalive_under_overload(session, ctx.overload.as_deref());
+        let pipeline = ctx.pipeline(&self.pipeline);
+        let upstream_ver = upstream_response.version;
+        let result = response_filter::execute(&pipeline, upstream_response, ctx).await;
+        close_keepalive_under_overload(session, ctx.overload.as_deref());
+        result?;
+        add_drain_connection_close(session, upstream_response, ctx, &self.lifecycle)?;
+        // RFC 9110 §7.6.3: the response Via received-protocol is the leg this
+        // proxy received the response on — the upstream connection — not the
+        // downstream client's version, captured before filters can rebuild
+        // the header.
+        via::append_response_via(upstream_response, upstream_ver);
+        adjust_compression(session, upstream_response, pipeline.compression_config());
+        #[cfg(feature = "bandwidth")]
+        if !ended_at_head {
+            bandwidth::prepare_response_head(session, upstream_response, ctx);
+        }
+        if ctx.connection_upgraded {
+            super::logging_util::log_accepted_upgrade(&pipeline, ctx);
+        }
+        if ended_at_head {
+            response_body_filter::end_at_head(session, &pipeline, upstream_response.status, ctx).await?;
+        }
+        Ok(())
+    }
+
     /// Create a handler with body filter support.
     #[expect(
         clippy::too_many_arguments,
@@ -660,41 +695,16 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
-        // Taken before a status retry can return, so it never reaches the next attempt.
-        let ended_at_head = std::mem::take(&mut ctx.upstream_head_ended_stream);
-        close_keepalive_under_overload(session, ctx.overload.as_deref());
-        let pipeline = ctx.pipeline(&self.pipeline);
+        let deadline = retry_util::grpc_deadline(ctx);
         let span = ctx.request_span.clone();
         let client_span = ctx.upstream_client_span.clone();
         let exchange_span = ctx.upstream_exchange_span.clone();
-        let upstream_ver = upstream_response.version;
-        async {
-            let result = response_filter::execute(&pipeline, upstream_response, ctx).await;
-            close_keepalive_under_overload(session, ctx.overload.as_deref());
-            result?;
-            add_drain_connection_close(session, upstream_response, ctx, &self.lifecycle)?;
-            // RFC 9110 §7.6.3: the response Via received-protocol is the leg this
-            // proxy received the response on — the upstream connection — not the
-            // downstream client's version, captured before filters can rebuild
-            // the header.
-            via::append_response_via(upstream_response, upstream_ver);
-            adjust_compression(session, upstream_response, pipeline.compression_config());
-            #[cfg(feature = "bandwidth")]
-            if !ended_at_head {
-                bandwidth::prepare_response_head(session, upstream_response, ctx);
-            }
-            if ctx.connection_upgraded {
-                super::logging_util::log_accepted_upgrade(&pipeline, ctx);
-            }
-            if ended_at_head {
-                response_body_filter::end_at_head(session, &pipeline, upstream_response.status, ctx).await?;
-            }
-            Ok(())
-        }
-        .instrument(exchange_span)
-        .instrument(client_span)
-        .instrument(span)
-        .await
+        let result = {
+            let head = std::pin::pin!(self.process_response_head(session, upstream_response, ctx));
+            let work = head.instrument(exchange_span).instrument(client_span).instrument(span);
+            retry_util::within_grpc_deadline(deadline, work).await
+        };
+        result.ok_or_else(upstream_peer::expired)?
     }
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {

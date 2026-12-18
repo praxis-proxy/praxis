@@ -351,7 +351,7 @@ It skips when `connection_upgraded` is set (WebSocket frames) or when
 `!caps.needs_response_body` (no filter needs the response body). Otherwise
 the body mode dispatch (SizeLimit, StreamBuffer, Stream) matches
 `request_body_filter`, in the response direction.
-Request and response body hooks use `lend_filter_context`. Its guard
+Upload, response header and response body hooks use `lend_filter_context`. Its guard
 returns the original deadline, endpoint lease, byte counts and filter state
 even when the proxy cancels a pending hook. Response body conditions also
 see the saved response header snapshot.

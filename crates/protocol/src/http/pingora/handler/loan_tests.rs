@@ -42,6 +42,21 @@ async fn pending_upload_returns_lent_state_and_counts_the_chunk_once() {
 }
 
 #[tokio::test]
+async fn pending_response_head_returns_lent_state() {
+    let pipeline = probe_pipeline(AtEndOfStream::Pend);
+    let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
+    let mut head = ok_response();
+    {
+        let mut call = std::pin::pin!(super::response_filter::run_response_filters(
+            &pipeline, &mut ctx, &mut head
+        ));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+    }
+    assert_restored(&ctx, 0);
+    drop(ctx);
+}
+
+#[tokio::test]
 async fn response_body_returns_lent_state_on_return_and_unwind() {
     let pipeline = unwinding_pipeline();
     let mut ctx = Box::pin(lent_ctx(&pipeline)).await;
@@ -257,6 +272,10 @@ impl HttpFilter for EndOfStreamProbe {
 
     async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         Ok(FilterAction::Continue)
+    }
+
+    async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        self.on_response_body(ctx, &mut None, true).await
     }
 
     fn request_body_access(&self) -> BodyAccess {
