@@ -76,6 +76,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the router. A fallback step may route to a cluster other than the one the
   request is bound to, and `policy` binds that cluster's credential.
 
+- Contributors can run `cargo xtask repomap` to explore modules, test suites
+  and static estimates in an interactive SVG.
 - Embedded servers can validate and dump effective configuration through
   `ServerComposition`. The opt-in `composition-config` feature lets a
   distribution bundle fallback YAML. An explicit config file or local
@@ -86,6 +88,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keyed on the resolved model and identity. Denial is HTTP 429 with
   `Retry-After`; a request the content policy denies is not counted by this
   stage (`ratelimit.post_identity` may still count it earlier).
+- Wire `ratelimit.llm_output` into the policy filter: a token limiter now
+  settles its budget on the tokens the model reports, so `llm_input` returns
+  429 once the budget is used up. The report runs before `cmf.llm_output`, on
+  2xx responses that are not event streams, and never changes the response.
+  It needs `body_access: read_write`; a token limiter under `read_only` fails
+  to load. Uncharged, for now: event streams, a request that ends before its
+  response body does (such as a client disconnect), a response over
+  `max_buffer_bytes`, and extra hedge or retry attempts.
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a
@@ -112,7 +122,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
+  on Linux. Use the same tool versions when comparing benchmark runs.
+
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
+- The `json_body_field` filter spends less CPU time extracting fields from
+  requests with long strings, including chat prompts. It still waits for
+  the complete body and uses the last occurrence of each field.
 
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`

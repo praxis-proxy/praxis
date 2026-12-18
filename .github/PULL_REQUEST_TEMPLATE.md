@@ -1,10 +1,10 @@
-## Why are we doing this?
-
-<!-- Explain the motivation and user or operational need. -->
-
 ## What are we fixing?
 
 <!-- Describe the current problem or gap, including its impact. -->
+
+## Why are we doing this?
+
+<!-- Explain the motivation and user or operational need. -->
 
 ## How are we fixing it?
 

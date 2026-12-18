@@ -464,7 +464,11 @@ async fn response_shrink_is_padded() {
 async fn response_removal_preserves_nested_bytes_and_removes_every_matching_key() -> Result<(), crate::FilterError> {
     let filter = parse_filter("response_remove: [/tag]");
     let req = crate::test_utils::make_request(http::Method::GET, "/");
-    let records = r#"[ { "tag" : "a\"é\\\u0041", "n": -0.50e+02 }, [], {}, null, false, true ]"#;
+    let records = format!(
+        r#"[ {{ "tag" : "a\"é\\\u0041", "n": -0.50e+02 }}, [], {{}}, null, false, true, "{}\"", "{}\"" ]"#,
+        "a".repeat(15),
+        "b".repeat(31),
+    );
     let expected = format!(r#"{{"records":{records}}}"#);
     for input in [
         format!(r#"{{"tag":0, "records": {records}, "t\u0061g": [1, 2]}}"#),
@@ -487,7 +491,7 @@ async fn invalid_kept_or_removed_subtrees_prevent_redaction_and_capture() -> Res
         "on_invalid: reject\nresponse_remove: [/tag]\nresponse_extract: [{pointer: /id, metadata: captured}]",
     );
     let req = crate::test_utils::make_request(http::Method::GET, "/");
-    for invalid in [
+    let invalid_values = [
         r#"{"x":true,}"#,
         r#"{"x" false}"#,
         "[1, ]",
@@ -497,16 +501,17 @@ async fn invalid_kept_or_removed_subtrees_prevent_redaction_and_capture() -> Res
         r#"["a\"b\q"]"#,
         "[nul]",
         r#"{"x":[1}}"#,
-    ] {
-        for key in ["tag", "records"] {
-            let input = Bytes::from(format!(r#"{{"id":"new","tag":0,"{key}":{invalid}}}"#));
+    ];
+    for key in ["tag", "records"] {
+        let prefix = format!(r#"{{"id":"new","tag":0,"{key}":"#);
+        let wrapped = invalid_values.iter().map(|value| format!("{prefix}{value}}}"));
+        let truncated = format!(r#"{prefix}["\u00"#);
+        for input in wrapped.chain([truncated]).map(Bytes::from) {
             let mut body = Some(input.clone());
             let mut ctx = crate::test_utils::make_filter_context(&req);
             let action = filter.on_response_body(&mut ctx, &mut body, true).await?;
-            assert!(
-                matches!(action, FilterAction::Reject(reply) if reply.status == 400),
-                "{input:?}"
-            );
+            let bad_request = matches!(action, FilterAction::Reject(reply) if reply.status == 400);
+            assert!(bad_request, "expected rejection for {input:?}");
             assert_eq!(body, Some(input));
             assert_eq!(ctx.filter_metadata.get("captured"), None);
         }

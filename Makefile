@@ -34,7 +34,8 @@ RUST_TARGETS := all build release check \
 	test-schema test-integration test-conformance \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
-	bench build-benches check-features check-library-consumer \
+	bench bench-integration-threads build-benches \
+	check-features check-features-pingora check-features-policy check-library-consumer \
 	lint fmt doc audit coverage coverage-check \
 	build-fips release-fips check-fips lint-fips test-fips fips-deps fips-report \
 	build-hyper check-hyper lint-hyper test-hyper \
@@ -49,7 +50,7 @@ CMAKE_TARGETS := all build release check \
 	test-integration-hyper \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
-	bench \
+	bench bench-integration-threads \
 	lint doc coverage coverage-check \
 	run-echo run-debug
 
@@ -69,12 +70,13 @@ endif
 # Meta-lint tools checked by lint-extra.
 LINT_EXTRA_CMDS := typos taplo shellcheck actionlint
 
-.PHONY: all build build-dev release check check-features check-library-consumer clean \
+.PHONY: all build build-dev release check check-features \
+	check-features-pingora check-features-policy check-library-consumer clean \
 	test test-unit test-harness test-harness-hyper \
 	test-schema test-integration test-conformance \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
-	bench build-benches \
+	bench bench-integration-threads build-benches \
 	fuzz fuzz-build \
 	lint lint-containers lint-extra generate-filter-docs fmt doc audit semver publish-dry-run publish \
 	mutants \
@@ -177,7 +179,9 @@ check-library-consumer: ## check a standalone default library consumer
 # inter-feature dependency (a feature that only compiles when another is also
 # enabled) is caught on every PR rather than only in the all-on or all-off
 # build.
-check-features: ## check each optional feature on its own
+check-features: check-features-pingora check-features-policy ## check each optional feature on its own
+
+check-features-pingora: ## check components and individual Pingora features
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
@@ -189,6 +193,8 @@ check-features: ## check each optional feature on its own
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
 		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \
 	done
+
+check-features-policy: ## check Policy combinations and Hyper on its own
 	# Policy needs exactly one shared crypto backend, so each granular
 	# selection is checked with the ordinary one.
 	@for f in policy-engine policy-api-key policy-jwt policy-oauth policy-metadata-http policy-delegator-vault \
@@ -220,7 +226,7 @@ BINUTILS_PATH  := $(abspath $(BINUTILS_DIR))
 
 H2SPEC_VERSION := 2.6.0
 VEGETA_VERSION := 12.13.0
-FORTIO_VERSION := 1.75.1
+FORTIO_VERSION := 1.77.0
 
 H2SPEC := $(BINUTILS_DIR)/h2spec
 VEGETA := $(BINUTILS_DIR)/vegeta
@@ -278,16 +284,24 @@ $(VEGETA): | $(BINUTILS_DIR)
 	tar xz -C $(BINUTILS_DIR) -f $(BINUTILS_DIR)/vegeta.tar.gz vegeta
 	rm -f $(BINUTILS_DIR)/vegeta.tar.gz
 
-FORTIO_SHA256_linux_amd64  := 92da34238dee258191a9dc6691c8bc75305b308951e934e2c3b4e658db0d77d1
-FORTIO_SHA256_linux_arm64  := f66275a56ef41e9a5afb2ea8181eb53ca36b34c6d19a201b58aec17dbe95a853
+FORTIO_SHA256_linux_amd64  := 30f126c7107efe90056b8343bf1db1e32e59c8fcd982e0383605e2fdf6de98d7
+FORTIO_SHA256_linux_arm64  := ee441a3e9070db49e8bab6416f87a1030fe4f2d267ea2dc0eae4c2a7345bb4a1
 FORTIO_SHA256 := $(FORTIO_SHA256_$(UNAME_S)_$(ARCH_GO))
+
+# The executable has no version in its name. Refresh an older installation
+# when the pinned archive changes, including across architecture switches.
+ifneq ($(shell cat "$(FORTIO).sha256" 2>/dev/null),$(FORTIO_SHA256))
+.PHONY: $(FORTIO)
+endif
 
 $(FORTIO): | $(BINUTILS_DIR)
 	curl -sSfL -o $(BINUTILS_DIR)/fortio.tgz \
 		https://github.com/fortio/fortio/releases/download/v$(FORTIO_VERSION)/fortio-$(UNAME_S)_$(ARCH_GO)-$(FORTIO_VERSION).tgz
 	$(if $(FORTIO_SHA256),echo "$(FORTIO_SHA256)  $(BINUTILS_DIR)/fortio.tgz" | $(SHA256SUM) -c,$(error no pinned SHA256 for fortio on $(UNAME_S)/$(ARCH_GO); refusing to use an unverified download))
+	rm -f "$@.sha256"
 	tar xz -C $(BINUTILS_DIR) -f $(BINUTILS_DIR)/fortio.tgz usr/bin/fortio --strip-components=2
 	rm -f $(BINUTILS_DIR)/fortio.tgz
+	echo "$(FORTIO_SHA256)" > "$@.sha256"
 
 # Fortio builds are not available on GitHub for Darwin (Mac OSX).
 # On Mac, use `brew install fortio` so it is on $PATH at bench time.
@@ -430,7 +444,7 @@ FIPS_HOST_THROUGHPUT_SCALE ?= 0.5
 # Red Hat's scanner reads the crate list that `cargo auditable` embeds in the
 # binary (the .dep-v0 section); without it a binary is graded inconclusive.
 # `make release-fips` embeds it when cargo-auditable is installed (`cargo
-# install cargo-auditable --version 0.7.6 --locked`); the report says so when
+# install cargo-auditable --version 0.7.8 --locked`); the report says so when
 # it was not.
 #
 # The list must be exactly the crates compiled in. On a stable toolchain
@@ -516,7 +530,7 @@ ifeq ($(CARGO_AUDITABLE),cargo auditable)
 	cargo clean --release -p praxis-proxy --target-dir "$(FIPS_TARGET_DIR)"
 	$(FIPS_SBOM_ENV) cargo auditable $(FIPS_SBOM_ARGS) build --release $(FIPS_CARGO_ARGS)
 else
-	@echo "warning: cargo-auditable is not installed; no crate manifest will be embedded (cargo install cargo-auditable --version 0.7.6 --locked)"
+	@echo "warning: cargo-auditable is not installed; no crate manifest will be embedded (cargo install cargo-auditable --version 0.7.8 --locked)"
 	cargo build --release $(FIPS_CARGO_ARGS)
 endif
 
@@ -1052,6 +1066,17 @@ test-security-suite: ## security suite
 test-resilience: build-test-proxy ## resilience suite
 	$(call require-features,$(call package-features,praxis-tests-resilience))
 	PRAXIS_BIN="$(TEST_PROXY_BIN)" cargo test --features $(call package-features,praxis-tests-resilience) -p praxis-tests-resilience $(_NOCAPTURE)
+
+# Package the same Pingora binaries as test-resilience for the manual timing trial.
+.PHONY: build-payload-trial
+build-payload-trial: build-test-proxy
+	$(call require-features,$(call package-features,praxis-tests-resilience))
+	mkdir -p target/payload-trial
+	cargo test --features $(call package-features,praxis-tests-resilience) -p praxis-tests-resilience \
+		--test suite --no-run --message-format=json-render-diagnostics > target/payload-suite.jsonl
+	cp "$(TEST_PROXY_BIN)" target/payload-trial/praxis
+	cp "$$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "suite") | .executable // empty' \
+		target/payload-suite.jsonl)" target/payload-trial/suite
 endif
 
 # Compile the benchmark harness without running it, to catch bench
@@ -1096,6 +1121,16 @@ test-container-run: test-container ## run the test suites in the test container
 ##@ Bench
 bench: $(VEGETA) $(FORTIO_DEP) ## Criterion microbenchmarks
 	PATH="$(BINUTILS_PATH):$(PATH)" cargo bench -p praxis-tests-benches
+
+# Cargo runs the driver in tests/integration with the suite's normal environment.
+bench-integration-threads: ## compare two thread counts on the Pingora integration suite
+	$(call require-features,$(call package-features,praxis-tests-integration))
+	$(call require-features,$(call package-features,praxis-proxy))
+	$(call build-test-binary,-p praxis-proxy --features $(call package-features,praxis-proxy)) \
+	cargo test -p praxis-tests-integration --test suite \
+		--features $(call package-features,praxis-tests-integration) \
+		--config "target.$$(rustc --print host-tuple).runner = ['python3', '../benches/compare_test_threads.py']" \
+		-- --compare-threads "$${BENCH_THREADS:-}"
 
 # -------------------------------------------------------------------
 # Fuzz

@@ -469,6 +469,11 @@ mod rate_limit_tests;
 
 #[cfg(test)]
 #[cfg(feature = "policy-builtins")]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+mod output_report_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
 #[expect(clippy::unwrap_used, clippy::panic, reason = "tests")]
 mod bodyless_tests;
 
