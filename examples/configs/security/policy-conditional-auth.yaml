@@ -8,7 +8,9 @@
 #
 # Setup: install the policy document and the key directory it names, starting
 # from the test fixtures. The fixture directory maps the test key
-# `sk-test-alice` to subject `alice`; replace it with your own key digests:
+# `sk-test-alice` to subject `alice`; replace it with your own key digests.
+# Both resolvers accept only keys starting with `sk-test-`, so keep that
+# prefix or change it in both:
 #
 #   sudo install -d /etc/praxis
 #   sudo install -m 0644 tests/integration/fixtures/conditional-auth-policy.yaml /etc/praxis/conditional-auth-policy.yaml
