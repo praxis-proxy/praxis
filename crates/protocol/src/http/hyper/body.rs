@@ -41,8 +41,8 @@ const FLUSH_POLLS: u32 = 50; // checks, about 50 ms
 // ProxyBody
 // -----------------------------------------------------------------------------
 
-/// The outcome reported by a reader that reached its terminal poll.
-type DeliveryResult = Result<(), BodyAborted>;
+/// Success is true for EOF or trailers and false for the last declared HTTP/1 byte.
+type DeliveryResult = Result<bool, BodyAborted>;
 
 /// The reader either took the last frame or aborted delivery. Dropping the sender means the client left.
 pub(super) type Delivery = oneshot::Receiver<DeliveryResult>;
@@ -105,6 +105,7 @@ impl Body for ProxyBody {
             },
             Source::Relay { ended, frames, ack } => {
                 let frame = poll_relay(frames, ended, cx, ack.as_ref().map(|(end, ..)| *end));
+                let terminal = *ended;
                 if let Some((_, _, Some(left))) = ack.as_mut()
                     && let Poll::Ready(Some(Ok(data))) = &frame
                     && let Some(bytes) = data.data_ref()
@@ -118,7 +119,7 @@ impl Body for ProxyBody {
                     }
                     *source = Source::Full(None);
                 } else if *ended && let Some((_, sent, None | Some(0))) = ack.take() {
-                    let _sent = sent.send(Ok(()));
+                    let _sent = sent.send(Ok(terminal));
                 }
                 frame
             },
@@ -496,7 +497,7 @@ mod tests {
         assert!(body.frame().await.unwrap().unwrap().is_data());
         assert!(matches!(received.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         assert!(body.frame().await.unwrap().unwrap().is_trailers());
-        received.try_recv().unwrap().unwrap();
+        assert!(received.try_recv().unwrap().unwrap());
         assert!(body.frame().await.is_none());
     }
 
@@ -529,7 +530,7 @@ mod tests {
                 relay.data(Bytes::from_static(b"ok")).await.unwrap();
                 assert!(body.frame().await.unwrap().unwrap().is_data());
                 assert!(body.is_end_stream());
-                received.try_recv().unwrap().unwrap();
+                assert!(!received.try_recv().unwrap().unwrap());
             }
         }
     }

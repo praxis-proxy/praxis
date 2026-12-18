@@ -344,13 +344,13 @@ impl Relaying {
         let Some(end) = end else { return ended };
         match (ended, ack) {
             (Some(Ended::Finished), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
-                Ok(Ok(())) => Some(Ended::Finished),
+                Ok(Ok(_)) => Some(Ended::Finished),
                 Ok(Err(_)) => None,
                 Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
             },
             (failure @ Some(Ended::Upstream(_) | Ended::Filter(_) | Ended::Downstream(_)), _) => failure,
             (result, ack) => match ack.and_then(|mut receiver| receiver.try_recv().ok()) {
-                Some(Ok(())) => Some(Ended::Finished),
+                Some(Ok(terminal)) => (terminal || result.is_some()).then_some(Ended::Finished),
                 Some(Err(_)) => due
                     .filter(|timer| timer.at.into_std() < end)
                     .filter(|_| self.session.read_response_body().now_or_never().is_none())
@@ -891,7 +891,7 @@ mod tests {
         let pipeline = scripted_pipeline(failing_eof_script(false, &events));
         let (mut relay, _body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
         let (ack, received) = oneshot::channel();
-        ack.send(Ok(())).unwrap();
+        ack.send(Ok(false)).unwrap();
         let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
         let result = relay.transfer(Some(end), Some(received)).await;
         assert_eq!(events.lock().unwrap().as_slice(), ["eof"]);
@@ -902,11 +902,61 @@ mod tests {
     async fn length_acknowledgment_preserves_rejected_request_trailers() {
         let mut fixture = progress_fixture().await;
         let (ack, received) = oneshot::channel();
-        ack.send(Ok(())).unwrap();
+        ack.send(Ok(false)).unwrap();
         fixture.writer.write_all(b"0\r\nx-client: value\r\n\r\n").await.unwrap();
         let end = std::time::Instant::now().checked_add(Duration::from_secs(2));
         let result = fixture.relaying.transfer(end, Some(received)).await;
         assert!(matches!(result, Some(Ended::Downstream(failure)) if failure.kind == FailureKind::BadRequest));
+    }
+
+    /// One more failure ejects this endpoint unless a successful transfer clears the streak.
+    fn prior_failure() -> (FilterPipeline, Arc<praxis_core::health::ClusterHealthEntry>) {
+        use praxis_core::health::{ClusterHealthEntry, EndpointHealth};
+
+        let health = Arc::new(ClusterHealthEntry::new(
+            vec![EndpointHealth::new()],
+            vec![Arc::from("127.0.0.1:9")],
+            Some(2),
+            Some(1),
+        ));
+        assert!(health.observe_passive(0, true).is_none());
+        let mut pipeline = empty_pipeline();
+        let registry = std::collections::HashMap::from([(Arc::from("api"), Arc::clone(&health))]);
+        pipeline.set_health_registry(Arc::new(registry));
+        (pipeline, health)
+    }
+
+    #[tokio::test]
+    async fn length_acknowledgment_needs_a_finished_pump_to_clear_prior_failures() {
+        use hyper::body::Body as _;
+
+        for finished in [false, true] {
+            let wire = if finished {
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".as_slice()
+            } else {
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n".as_slice()
+            };
+            let (pipeline, health) = prior_failure();
+            let (_upstream, connector, mut session) = answered(wire).await;
+            let data = session.read_response_body().await.unwrap().unwrap();
+            let (mut relay, mut body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
+            relay.flight.ctx.cluster = Some(Arc::from("api"));
+            relay.flight.ctx.selected_endpoint_index = Some(0);
+            relay.flight.ctx.upstream_contacted = true;
+            relay.flight.ctx.upstream_response_status = Some(200);
+            let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+            let ack = body.track_delivery(end, Some(5));
+            relay.relay.data(data).await.unwrap();
+            assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "hello");
+            assert!(body.is_end_stream());
+            // Model the pump resuming after expiry without a scheduling race.
+            let end = if finished { end } else { std::time::Instant::now() };
+            let deadline = praxis_core::grpc::GrpcDeadline::new(end, false, true);
+            relay.flight.ctx.extensions.insert(deadline);
+            relay.run(ack).await;
+            assert!(health.endpoints().first().unwrap().is_healthy());
+            assert_eq!(health.observe_passive(0, true).is_none(), finished);
+        }
     }
 
     #[tokio::test]
@@ -915,7 +965,7 @@ mod tests {
         let (mut relay, _body) = relaying(connector, empty_pipeline(), session, Start::Fresh, true).await;
         // Hyper consumed the terminal frame while the producer was descheduled.
         let (ack, received) = oneshot::channel();
-        ack.send(Ok(())).unwrap();
+        ack.send(Ok(true)).unwrap();
         let end = std::time::Instant::now();
         assert!(matches!(
             relay.transfer(Some(end), Some(received)).await,
