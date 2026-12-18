@@ -197,12 +197,7 @@ pub(super) fn local_expiry(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Err
 /// Use the normal pre-commit timeout response, including gRPC status 4.
 #[cfg(feature = "pingora")]
 pub(super) fn expired() -> Box<pingora_core::Error> {
-    pingora_core::Error::create(
-        pingora_core::ErrorType::ConnectTimedout,
-        pingora_core::ErrorSource::Upstream,
-        Some("request deadline expired".into()),
-        None,
-    )
+    pingora_core::Error::explain(pingora_core::ErrorType::ConnectTimedout, "request deadline expired").into_up()
 }
 
 /// What one upstream attempt dials.
@@ -316,7 +311,10 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
     {
         apply_grpc_deadline(remaining, upstream);
         #[cfg(feature = "pingora")]
-        ctx.extensions.insert(GrpcDeadlineAttemptBudget::new(remaining));
+        ctx.extensions.insert(GrpcDeadlineAttemptBudget {
+            remaining,
+            ..GrpcDeadlineAttemptBudget::default()
+        });
     }
 
     let upstream = ctx.upstream_for_retry.as_ref().ok_or_else(|| {
@@ -373,27 +371,22 @@ fn apply_grpc_deadline(remaining: std::time::Duration, upstream: &mut Upstream) 
 /// The absolute deadline's remaining budget when this attempt selected its
 /// upstream. A phase timeout equal to this budget was capped by gRPC.
 #[cfg(feature = "pingora")]
+#[derive(Default)]
 pub(super) struct GrpcDeadlineAttemptBudget {
     /// Remaining time before overload scaling and address fallback.
     pub(super) remaining: std::time::Duration,
-    /// Whether the actual dial used the whole deadline budget.
+    /// Whether the TCP and TLS phase timers use the deadline budget.
     pub(super) connect_capped: bool,
+    /// Whether the outer timer across both phases uses that budget.
+    pub(super) total_capped: bool,
 }
 
 #[cfg(feature = "pingora")]
 impl GrpcDeadlineAttemptBudget {
-    /// No dial has started at selection time.
-    pub(super) fn new(remaining: std::time::Duration) -> Self {
-        Self {
-            remaining,
-            connect_capped: false,
-        }
-    }
-
     /// Use the effective limits after overload scaling and address fallback.
     pub(super) fn record_dial(&mut self, options: &ConnectionOptions, cap: Option<std::time::Duration>) {
-        self.connect_capped =
-            cap.is_some() && options.connection_timeout == cap && options.total_connection_timeout == cap;
+        self.total_capped = cap.is_some() && options.total_connection_timeout == cap;
+        self.connect_capped = self.total_capped && options.connection_timeout == cap;
     }
 }
 
@@ -1196,6 +1189,7 @@ mod tests {
             execute(&mut ctx).await.unwrap();
             let limit = ctx.extensions.get::<GrpcDeadlineAttemptBudget>().unwrap();
             assert_eq!(limit.connect_capped, capped, "connect {connect:?}, total {total:?}");
+            assert_eq!(limit.total_capped, total.is_none());
         }
     }
 
