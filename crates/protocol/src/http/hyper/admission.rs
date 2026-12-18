@@ -7,8 +7,9 @@
 //! pressure, file descriptors, the process-wide and per-listener connection
 //! limits, each refused with a `503` and `Retry-After`. Validation is the
 //! start of its `request_filter`: the shared inbound admission (transfer
-//! codings, `Host`, traversal, header normalization, reserved headers) over
-//! the parsed request head, then `Max-Forwards` on `TRACE` and `OPTIONS`.
+//! codings, `Host`, traversal, header normalization, reserved headers, `Via`
+//! loops) over the parsed request head, then `Max-Forwards` on `TRACE` and
+//! `OPTIONS`.
 
 use std::sync::Arc;
 

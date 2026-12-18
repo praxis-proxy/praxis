@@ -296,7 +296,8 @@ Pingora connects to the backend.
    `apply_mutated_content_length` stamps the adapted length when present
    (from the selected-upstream body phase).
 5. **Via injection**: appends `Via: <version> praxis` per RFC 9110
-   Section 7.6.3.
+   Section 7.6.3. Inbound admission rejects with 508 Loop Detected a request
+   whose `Via` already names `praxis` three or more times.
 
 Source: `upstream_request.rs`, `hop_by_hop.rs`,
 `via.rs`; reserved prefixes:

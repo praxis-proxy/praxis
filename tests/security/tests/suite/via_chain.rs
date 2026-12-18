@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024 Praxis Contributors
 
-//! Long request Via chains are preserved and extended at the forwarding boundary.
+//! Long request Via chains are preserved and extended at the forwarding boundary,
+//! and a chain that already names this proxy three times is rejected.
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
@@ -41,5 +42,20 @@ fn long_request_via_chain_preserved_and_extended() {
         forwarded.split(',').count(),
         65,
         "every incoming hop must survive forwarding"
+    );
+}
+
+#[test]
+fn request_via_naming_proxy_three_times_rejected_with_508() {
+    let backend = start_header_echo_backend();
+    let config = Config::from_yaml(&simple_proxy_yaml(free_port(), backend.port())).unwrap();
+    let proxy = start_proxy(&config);
+    let request =
+        "GET / HTTP/1.1\r\nHost: localhost\r\nVia: 1.1 praxis, 1.1 praxis, 1.1 praxis\r\nConnection: close\r\n\r\n";
+    let raw = super::test_utils::send_text(proxy.addr(), request);
+    assert_eq!(
+        parse_status(&raw),
+        508,
+        "a request looping through the proxy must not be forwarded"
     );
 }

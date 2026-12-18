@@ -86,7 +86,8 @@ loop, the replay buffer, and error classification.
    matching sees no value.
 2. **Admission and validation.** Memory, file-descriptor, global and
    per-listener limits, then the request-validation rules (Host, duplicate
-   framing headers, obs-fold, reserved headers, `..` paths, `Max-Forwards`).
+   framing headers, obs-fold, reserved headers, `..` paths, `Via` loops,
+   `Max-Forwards`).
 3. **Request pipeline** in the configured body mode: a `StreamBuffer` filter
    pre-reads the whole body before upstream selection, `SizeLimit` counts and
    rejects, `Stream` forwards chunk by chunk.

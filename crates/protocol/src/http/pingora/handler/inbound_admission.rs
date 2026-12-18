@@ -4,8 +4,8 @@
 //! Pre-pipeline inbound HTTP admission per [RFC 9110] and [RFC 9112].
 //!
 //! Rejects or canonicalizes malformed requests before filter execution:
-//! transfer codings, `Host`, path traversal, header normalization, and
-//! reserved internal header names.
+//! transfer codings, `Host`, path traversal, header normalization,
+//! reserved internal header names, and `Via` forwarding loops.
 //!
 //! [RFC 9110]: https://datatracker.ietf.org/doc/html/rfc9110
 //! [RFC 9112]: https://datatracker.ietf.org/doc/html/rfc9112
@@ -15,7 +15,7 @@ use pingora_proxy::Session;
 use praxis_filter::Rejection;
 use tracing::{debug, warn};
 
-use super::path_traversal::has_dot_dot_traversal;
+use super::{path_traversal::has_dot_dot_traversal, via::is_via_loop};
 
 /// Headers that MUST NOT appear with conflicting duplicate values.
 const SINGLE_VALUE_HEADERS: &[http::header::HeaderName] = &[http::header::CONTENT_LENGTH, http::header::CONTENT_TYPE];
@@ -83,6 +83,7 @@ pub(in crate::http) fn admit_inbound(request: &mut impl AdmissionRequest) -> Opt
         .or_else(|| reject_dot_dot_path(request.path()))
         .or_else(|| normalize_request_headers(request))
         .or_else(|| reject_reserved_client_headers(request.headers()))
+        .or_else(|| reject_via_loop(request.headers()))
 }
 
 // -----------------------------------------------------------------------------
@@ -368,6 +369,18 @@ fn reject_reserved_client_headers(headers: &http::HeaderMap) -> Option<Rejection
         "rejecting request with client-supplied reserved internal headers"
     );
     Some(Rejection::status(400))
+}
+
+// -----------------------------------------------------------------------------
+// Via
+// -----------------------------------------------------------------------------
+
+/// Reject with 508 a request whose `Via` shows it looping through this proxy.
+fn reject_via_loop(headers: &http::HeaderMap) -> Option<Rejection> {
+    is_via_loop(headers).then(|| {
+        debug!("rejecting request whose Via shows a forwarding loop");
+        Rejection::status(508)
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -725,6 +738,18 @@ mod tests {
         assert!(
             admit(http::Version::HTTP_11, "/", &mut headers).is_some_and(|r| r.status == 400),
             "client reserved header must reject"
+        );
+    }
+
+    #[test]
+    fn via_loop_rejected_with_508() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::HOST, "x".parse().unwrap());
+        headers.insert(http::header::VIA, "1.1 praxis, 1.1 praxis, 1.1 praxis".parse().unwrap());
+
+        assert!(
+            admit(http::Version::HTTP_11, "/", &mut headers).is_some_and(|r| r.status == 508),
+            "a request looping through this proxy must reject with 508"
         );
     }
 
