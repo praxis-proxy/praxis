@@ -196,6 +196,8 @@ fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, b
         .expect("completion after passive health observation");
     if path == "/trailers" {
         assert_eq!(code, Some(4), "trailer completion must report DEADLINE_EXCEEDED");
+    } else if path == "/stream" {
+        assert_ne!(code, Some(0), "a cancelled stream cannot complete successfully");
     }
     (raw, healthy)
 }
@@ -230,6 +232,7 @@ fn pending_response_head_preserves_deadline_status() {
 fn local_expiry_keeps_a_progressing_endpoint_healthy() {
     let (raw, healthy) = cancelled_call("/stream", 0, GrpcBackend::ok().repeat(50, Duration::from_millis(40)));
     let frames = raw.matches("\0\0\0\0\0").count();
+    // One immediate message plus 50 delayed repeats.
     assert!((1..51).contains(&frames), "received {frames} frames");
     assert!(healthy, "locally cancelled after {frames} frames");
 }
