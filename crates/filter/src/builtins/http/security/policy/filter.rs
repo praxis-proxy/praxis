@@ -397,6 +397,14 @@ pub(super) enum ResponseCustomState {
 /// merge role and permission collections, and can deny when required claims
 /// are missing. See [OIDC claim mapping].
 ///
+/// The identity provider can establish a policy session by issuing a verified
+/// JWT with a mapped, nonempty `session_id` claim. PPE binds that claim to the
+/// authenticated subject.
+/// Without the claim, PPE derives the session from the authenticated subject
+/// and the resolved caller and gateway workload identities, when available.
+/// A request without a resolved subject has no policy session.
+/// The filter ignores `X-Session-Id` for session selection.
+///
 /// Header assertions project verified identity and mapped claims onto the wire.
 /// `assertions.request` sets upstream headers; `assertions.response` controls
 /// headers sent to the client. Incoming values for asserted names are removed
@@ -1947,8 +1955,7 @@ impl PolicyFilter {
 
     /// Build the CMF `Extensions` from an already-resolved identity,
     /// stamping `MetaExtension.entity_type` / `entity_name` for route
-    /// resolution and threading the `X-Session-Id` header into
-    /// `agent.session_id`.
+    /// resolution.
     ///
     /// Pure field-mapping — no token validation, no network — so it is
     /// safe to call in the response phase against the identity resolved
@@ -1977,8 +1984,7 @@ impl PolicyFilter {
     }
 
     /// Stamp operator-supplied context onto extensions: `context_meta`
-    /// (scope, tags, properties), the dedicated `agent.session_id`
-    /// binding, and `context_headers` (header → extension field
+    /// (scope, tags, properties) and `context_headers` (header → extension field
     /// mapping). When `entity` is `Some`, the entity coordinates are
     /// assigned in the same metadata clone. Called from both
     /// `extensions_from_identity` (normal path, with entity) and the
@@ -2008,13 +2014,6 @@ impl PolicyFilter {
                 .extend(cfg.context_meta.properties.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         ext.meta = Some(Arc::new(meta));
-
-        // -- agent.session_id: dedicated handling (bound to subject) --
-        if let Some(session_id) = headers.get("x-session-id").filter(|value| !value.is_empty()).cloned() {
-            let mut agent = ext.agent.as_ref().map(|arc| (**arc).clone()).unwrap_or_default();
-            agent.session_id = Some(session_id);
-            ext.agent = Some(Arc::new(agent));
-        }
 
         // -- context_headers: map reserved-prefix headers → extension fields --
         if !cfg.context_headers.is_empty() {
