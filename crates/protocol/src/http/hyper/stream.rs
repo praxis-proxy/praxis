@@ -334,13 +334,19 @@ impl Relaying {
 
     /// Keep the deadline active until hyper takes the last frame.
     async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<oneshot::Receiver<()>>) -> Option<Ended> {
-        let ended = within_grpc_deadline(end, Box::pin(self.pump())).await?;
+        let ended = within_grpc_deadline(end, Box::pin(self.pump())).await;
         match (ended, end, ack) {
-            (Ended::Finished, Some(end), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
-                Ok(()) => Some(Ended::Finished),
-                Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
+            (Some(Ended::Finished), Some(end), Some(ack)) => {
+                match tokio::time::timeout_at(end.into(), ack).await.ok()? {
+                    Ok(()) => Some(Ended::Finished),
+                    Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
+                }
             },
-            (ended, ..) => Some(ended),
+            // The reader can finish before the producer resumes from its last send.
+            (outcome @ (None | Some(Ended::ClientGone)), _, Some(mut ack)) => {
+                ack.try_recv().ok().map(|()| Ended::Finished).or(outcome)
+            },
+            (ended, ..) => ended,
         }
     }
 
@@ -866,6 +872,20 @@ mod tests {
         let body = run_and_collect(relaying, body).await;
 
         assert_eq!(body.unwrap(), "ok", "the filtered whole body is delivered and ended");
+    }
+
+    #[tokio::test]
+    async fn timely_terminal_ack_survives_a_late_wakeup() {
+        let (_upstream, connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let (mut relay, _body) = relaying(connector, empty_pipeline(), session, Start::Fresh, true).await;
+        // Hyper consumed the terminal frame while the producer was descheduled.
+        let (ack, received) = oneshot::channel();
+        ack.send(()).unwrap();
+        let end = std::time::Instant::now();
+        assert!(matches!(
+            relay.transfer(Some(end), Some(received)).await,
+            Some(Ended::Finished)
+        ));
     }
 
     #[tokio::test]

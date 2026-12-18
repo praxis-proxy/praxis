@@ -127,46 +127,31 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
         Ok(peer) => peer,
         Err(failure) => return Outcome::Failed(failure),
     };
-    let session = match Box::pin(connect(listener, flight, upload, &peer)).await {
+    let mut session = match Box::pin(connect(listener, flight, upload, &peer)).await {
         Ok(session) => session,
         Err(outcome) => return outcome,
     };
+    // Reads are paced here from now on, so a read timeout is told apart
+    // from every other exchange failure.
+    session.clear_read_timeout();
     let timeouts = Timeouts {
         read: peer.connection.read_timeout,
         write: peer.connection.write_timeout,
     };
-    exchange_until_head(listener, flight, upload, session, timeouts).await
-}
-
-/// Limit both the exchange and response head processing to the same RPC deadline.
-async fn exchange_until_head(
-    listener: &ListenerShared,
-    flight: &mut Flight,
-    upload: &mut Upload,
-    mut session: HyperSession,
-    timeouts: Timeouts,
-) -> Outcome {
-    // Reads are paced here from now on, so a read timeout is told apart
-    // from every other exchange failure.
-    session.clear_read_timeout();
     let deadline = grpc_deadline(&flight.ctx);
     let work = Box::pin(exchange(flight, &mut session, upload, timeouts));
-    match within_grpc_deadline(deadline, work).await {
-        Some(Ok(())) => {
-            let head = Box::pin(response::head(listener, flight, session, upload, timeouts.read));
-            within_grpc_deadline(deadline, head)
-                .await
-                .unwrap_or_else(|| Outcome::Failed(local_expiry(&mut flight.ctx)))
-        },
-        Some(Err(end)) => {
-            release(&listener.connector, session, false);
-            exchange_failed(flight, upload, end)
-        },
-        None => {
-            release(&listener.connector, session, false);
-            Outcome::Failed(local_expiry(&mut flight.ctx))
-        },
+    let Some(result) = within_grpc_deadline(deadline, work).await else {
+        release(&listener.connector, session, false);
+        return Outcome::Failed(local_expiry(&mut flight.ctx));
+    };
+    if let Err(end) = result {
+        release(&listener.connector, session, false);
+        return exchange_failed(flight, upload, end);
     }
+    let head = Box::pin(response::head(listener, flight, session, upload, timeouts.read));
+    within_grpc_deadline(deadline, head)
+        .await
+        .unwrap_or_else(|| Outcome::Failed(local_expiry(&mut flight.ctx)))
 }
 
 /// Choose this attempt's upstream and resolve it into a peer to dial.
