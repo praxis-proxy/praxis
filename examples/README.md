@@ -185,6 +185,7 @@ Options are in
 | [policy-api-key.yaml](configs/security/policy-api-key.yaml) | Authenticates generic HTTP traffic with API keys using the Praxis Policy Engine |
 | [policy-assertions.yaml](configs/security/policy-assertions.yaml) | Projects policy-derived identity into request headers and removes credentials that should not reach the upstream |
 | [policy-basic.yaml](configs/security/policy-basic.yaml) | Authenticates generic HTTP traffic with usernames and passwords using the Praxis Policy Engine |
+| [policy-conditional-auth.yaml](configs/security/policy-conditional-auth.yaml) | Accepts an API key either as `Authorization: Bearer <key>` or in `X-Api-Key`, choosing the resolver per request with an exclusive `first_applicable:` group in the policy |
 | [policy-context.yaml](configs/security/policy-context.yaml) | Demonstrates the host-supplied context surface: `context_headers` maps reserved-prefix HTTP headers to agent / framework extension fields so APL rules can reference them; `context_meta` stamps operator-defined scope, tags, and properties onto every policy evaluation |
 | [policy-file-secret.yaml](configs/security/policy-file-secret.yaml) | Injects an upstream API key read from a file, such as a mounted Kubernetes Secret, so the key never appears in the proxy or policy configuration |
 | [policy-http.yaml](configs/security/policy-http.yaml) | Generic-HTTP authorization for non-MCP traffic using the Praxis Policy Engine |
