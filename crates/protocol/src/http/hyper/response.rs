@@ -125,7 +125,10 @@ pub(super) async fn head(
 /// after the head instead. Any bandwidth wait for this chunk is left
 /// pending: the relay sleeps after the response head is available.
 async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
-    let read = read_chunk(&mut answer.session, answer.read_timeout);
+    let read = read_chunk(
+        &mut answer.session,
+        answer.read_timeout.filter(|limit| *limit < FIRST_CHUNK_GRACE),
+    );
     let Ok(first) = tokio::time::timeout(FIRST_CHUNK_GRACE, read).await else {
         return Outcome::Answered(Box::new(answer));
     };
@@ -511,12 +514,7 @@ fn is_bodyless(ctx: &PingoraRequestCtx, status: StatusCode) -> bool {
 /// Read the next upstream body chunk within `read_timeout`.
 async fn read_chunk(session: &mut HyperSession, read_timeout: Option<Duration>) -> Result<Option<Bytes>, Failure> {
     let read = session.read_response_body();
-    let result = match read_timeout {
-        Some(limit) => tokio::time::timeout(limit, read)
-            .await
-            .map_err(|_elapsed| Failure::read_timeout(limit))?,
-        None => read.await,
-    };
+    let result = Failure::timed_read(read_timeout, read).await?;
     result.map_err(|err| Failure::exchange(&err))
 }
 
@@ -1385,6 +1383,32 @@ mod tests {
             200,
             "another HTTP/2 stream must answer"
         );
+    }
+
+    #[tokio::test]
+    async fn first_read_tracks_only_a_timer_before_the_preread_grace() {
+        for limit in [Duration::from_millis(2), Duration::from_millis(25)] {
+            let (_upstream, _connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n").await;
+            let mut flight = get_flight(empty_pipeline());
+            let (upload, _client) = streaming_upload(&flight.ctx).await;
+            let listener = listener_shared();
+            let end = std::time::Instant::now()
+                .checked_add(Duration::from_millis(75))
+                .unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let mut work = Box::pin(head(&listener, &mut flight, session, &upload, Some(limit)));
+            assert!(futures::poll!(&mut work).is_pending());
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let result = work.await;
+            if limit < FIRST_CHUNK_GRACE {
+                assert!(matches!(result, Outcome::Failed(failure) if failure.read_due.is_some_and(|at| at < end)));
+            } else {
+                assert!(matches!(result, Outcome::Answered(_)));
+            }
+        }
     }
 
     #[tokio::test]

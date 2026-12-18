@@ -40,6 +40,8 @@ pub(super) struct Failure {
 
     /// What kind of failure it was.
     pub(super) kind: FailureKind,
+    /// Absolute expiry of an upstream read timer, independent of the poll time.
+    pub(super) read_due: Option<std::time::Instant>,
 }
 
 impl Failure {
@@ -48,6 +50,7 @@ impl Failure {
         Self {
             detail: detail.into(),
             kind,
+            read_due: None,
         }
     }
 
@@ -128,6 +131,18 @@ impl Failure {
             UpstreamPeerError::Resolve(_) => FailureKind::Internal,
         };
         Self::new(kind, err.to_string())
+    }
+
+    /// Keep the timer that fired so a delayed poll can order it against the RPC deadline.
+    pub(super) async fn timed_read<T>(limit: Option<Duration>, read: impl Future<Output = T>) -> Result<T, Self> {
+        let due = limit.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+        let (Some(at), Some(limit)) = (due, limit) else {
+            return Ok(read.await);
+        };
+        tokio::time::timeout_at(at, read).await.map_err(|_elapsed| Self {
+            read_due: Some(at.into_std()),
+            ..Self::read_timeout(limit)
+        })
     }
 
     /// An upstream read that outlasted the cluster's read timeout.

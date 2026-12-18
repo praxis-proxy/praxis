@@ -9,7 +9,7 @@
 //! `error_while_proxy` hooks: the retry policy for connect and exchange
 //! failures, and no retry once the replay copy of the body is truncated.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use http::{Response, Version};
 use praxis_core::{
@@ -38,7 +38,7 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
-        retry_util::{check_deadline, connect_failure_retry, grpc_deadline, within_grpc_deadline},
+        retry_util::{check_deadline, connect_failure_retry, grpc_deadline, race_deadline, within_grpc_deadline},
         upstream_peer::{AttemptError, prepare_attempt},
         upstream_request::reseed_retry_body,
     },
@@ -140,18 +140,23 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
     };
     let deadline = grpc_deadline(&flight.ctx);
     let work = Box::pin(exchange(flight, &mut session, upload, timeouts));
-    let Some(result) = within_grpc_deadline(deadline, work).await else {
+    let result = race_deadline(deadline, work).await;
+    let outcome = if matches!(result, Some(Ok(()))) {
+        let head = response::head(listener, flight, session, upload, timeouts.read);
+        race_deadline(deadline, Box::pin(head)).await
+    } else {
         release(&listener.connector, session, false);
-        return Outcome::Failed(local_expiry(&mut flight.ctx));
+        let error = result.and_then(Result::err);
+        error.map(|end| exchange_failed(flight, upload, end))
     };
-    if let Err(end) = result {
-        release(&listener.connector, session, false);
-        return exchange_failed(flight, upload, end);
-    }
-    let head = Box::pin(response::head(listener, flight, session, upload, timeouts.read));
-    within_grpc_deadline(deadline, head)
-        .await
+    outcome
+        .filter(|result| deadline.is_none_or(|end| timely(result, end)))
         .unwrap_or_else(|| Outcome::Failed(local_expiry(&mut flight.ctx)))
+}
+
+/// A read timer can fire before the RPC cutoff even when both timers are polled late.
+fn timely(outcome: &Outcome, end: Instant) -> bool {
+    Instant::now() < end || matches!(outcome, Outcome::Failed(failure) if failure.read_due.is_some_and(|at| at < end))
 }
 
 /// Choose this attempt's upstream and resolve it into a peer to dial.
@@ -608,10 +613,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_head_preserves_only_a_strictly_earlier_read_timeout() {
+        use tokio::io::AsyncReadExt as _;
+
+        for (read_ms, local) in [(50, false), (500, true)] {
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut flight, mut upload, _client) = routed_to_two_endpoints().await;
+            let target = flight.ctx.upstream.as_mut().unwrap();
+            target.address = Arc::from(backend.local_addr().unwrap().to_string());
+            Arc::make_mut(&mut target.connection).read_timeout = Some(Duration::from_millis(read_ms));
+            let listener = listener_shared();
+            let end = Instant::now().checked_add(Duration::from_millis(200)).unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let mut work = Box::pin(attempt(&listener, &mut flight, &mut upload));
+            let received = async {
+                let (mut socket, _peer) = backend.accept().await.unwrap();
+                socket.read_exact(&mut [0; 1]).await.unwrap();
+                socket
+            };
+            let _socket = tokio::select! {
+                socket = received => Some(socket),
+                _result = &mut work => None,
+            }
+            .expect("the head read must still be pending");
+            tokio::time::sleep(Duration::from_millis(225)).await;
+            assert!(matches!(work.await, Outcome::Failed(failure) if failure.kind == FailureKind::ReadTimeout));
+            assert_eq!(flight.ctx.local_deadline_expired, local);
+            assert_eq!(flight.ctx.retries, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn fresh_connection_takes_its_connect_timing() {
         let upstream = Upstream::stalled().await;
         let mut flight = Flight::for_tests(empty_pipeline());
-        flight.ctx.upstream_connect_start = Some(std::time::Instant::now());
+        flight.ctx.upstream_connect_start = Some(Instant::now());
         let (upload, _client) = streaming_upload(&flight.ctx).await;
 
         let connected = connect(&listener_shared(), &mut flight, &upload, &upstream.peer()).await;

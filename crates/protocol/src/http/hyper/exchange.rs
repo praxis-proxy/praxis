@@ -123,12 +123,9 @@ pub(super) async fn read_final_head(
             return Ok(());
         }
         let read = session.read_response_head();
-        let result = match read_timeout {
-            Some(limit) => tokio::time::timeout(limit, read)
-                .await
-                .map_err(|_elapsed| UploadEnd::Upstream(Failure::read_timeout(limit)))?,
-            None => read.await,
-        };
+        let result = Failure::timed_read(read_timeout, read)
+            .await
+            .map_err(UploadEnd::Upstream)?;
         result.map_err(UploadEnd::upstream)?;
         if is_final(session) {
             return Ok(());
