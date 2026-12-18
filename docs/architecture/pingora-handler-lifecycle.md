@@ -418,8 +418,9 @@ The `logging` hook records the outcome of every completed request:
 
 1. Looks up the cluster name and selected endpoint index from the context.
 2. Gets the `ClusterHealthEntry` from the pipeline's health registry.
-3. Counts upstream errors and status >= 500 as failures, everything else as
-   success.
+3. Counts upstream errors and status >= 500 as failures. A local gRPC
+   deadline leaves both counters unchanged, even after successful messages.
+   An upstream 5xx still counts if the deadline later interrupts its body.
 4. Calls `record_failure` or `record_success` with the configured threshold.
    When consecutive failures reach `passive_unhealthy_threshold`, the
    endpoint is marked unhealthy; when consecutive successes reach
@@ -428,7 +429,7 @@ The `logging` hook records the outcome of every completed request:
 The cluster name falls back from `ctx.cluster` to `ctx.metrics_cluster`,
 because filter context construction may have consumed `ctx.cluster`.
 
-Source: `mod.rs` (`record_passive_health`,
+Source: `health_util.rs` (`record_passive_health`,
 `apply_passive_threshold`)
 
 ## Retry Logic

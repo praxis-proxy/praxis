@@ -79,7 +79,11 @@ pub(in crate::http) fn record_passive_health_outcome(
         return;
     }
     let upstream_failed = ctx.upstream_response_status.is_some_and(|status| status >= 500);
-    if ctx.upgrade_failure == Some(crate::http::pingora::context::UpgradeFailure::Local) && !upstream_failed {
+    // A local cancellation provides no sample, even after a successful
+    // head. Recording success here would erase a real failure streak.
+    let local =
+        ctx.local_deadline_expired || ctx.upgrade_failure == Some(crate::http::pingora::context::UpgradeFailure::Local);
+    if local && !upstream_failed {
         return;
     }
 

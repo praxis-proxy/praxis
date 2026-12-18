@@ -143,6 +143,7 @@ pub(super) async fn attempt_ready(ctx: &mut PingoraRequestCtx) -> bool {
     if deadline.is_none_or(|end| Instant::now() < end) {
         return true;
     }
+    ctx.local_deadline_expired = true;
     if backoff.is_some()
         && let Some(state) = budget_state(ctx)
     {

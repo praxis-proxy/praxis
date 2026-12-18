@@ -144,13 +144,21 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     }
     Arc::make_mut(&mut connection).limit_connect_to(dial.remaining);
     let mut peer = peer_at(target.upstream, &connection, dial.address)?;
+    observe_dial(ctx, &connection, &mut peer);
     check_deadline(ctx)?;
-    // Mark when this dial's TCP connect completes, so a failure after it (in
-    // the TLS handshake) is not taken for a dead address.
+    Ok(peer)
+}
+
+/// Track this dial's effective timeout and whether it completed TCP before
+/// failing, so a later TLS failure cannot trigger an address fallback.
+#[cfg(feature = "pingora")]
+fn observe_dial(ctx: &mut PingoraRequestCtx, connection: &ConnectionOptions, peer: &mut HttpPeer) {
+    if let Some(limit) = ctx.extensions.get_mut::<GrpcDeadlineAttemptBudget>() {
+        limit.record_dial(connection);
+    }
     let probe = super::retry::TcpConnectProbe::default();
     peer.options.tracer = Some(probe.tracer());
     ctx.tcp_connect_probe = Some(probe);
-    Ok(peer)
 }
 
 /// Why the proxy could not start an attempt.
@@ -164,11 +172,18 @@ pub(in crate::http) enum AttemptError {
 
 /// Reject an expired request even after DNS resolution or pool checkout.
 #[cfg(feature = "pingora")]
-pub(super) fn check_deadline(ctx: &PingoraRequestCtx) -> pingora_core::Result<()> {
+pub(super) fn check_deadline(ctx: &mut PingoraRequestCtx) -> pingora_core::Result<()> {
     if super::retry_util::request_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
-        return Err(expired());
+        return Err(local_expiry(ctx));
     }
     Ok(())
+}
+
+/// Remember why the attempt stopped before handing the timeout to Pingora.
+#[cfg(feature = "pingora")]
+pub(super) fn local_expiry(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
+    ctx.local_deadline_expired = true;
+    expired()
 }
 
 /// Use the normal pre-commit timeout response, including gRPC status 4.
@@ -293,7 +308,7 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
     {
         apply_grpc_deadline(remaining, upstream);
         #[cfg(feature = "pingora")]
-        ctx.extensions.insert(GrpcDeadlineAttemptBudget(remaining));
+        ctx.extensions.insert(GrpcDeadlineAttemptBudget::new(remaining));
     }
 
     let upstream = ctx.upstream_for_retry.as_ref().ok_or_else(|| {
@@ -350,7 +365,29 @@ fn apply_grpc_deadline(remaining: std::time::Duration, upstream: &mut Upstream) 
 /// The absolute deadline's remaining budget when this attempt selected its
 /// upstream. A phase timeout equal to this budget was capped by gRPC.
 #[cfg(feature = "pingora")]
-pub(in crate::http) struct GrpcDeadlineAttemptBudget(pub(in crate::http) std::time::Duration);
+pub(super) struct GrpcDeadlineAttemptBudget {
+    /// Remaining time before overload scaling and address fallback.
+    pub(super) remaining: std::time::Duration,
+    /// Whether the actual dial used the whole deadline budget.
+    pub(super) connect_capped: bool,
+}
+
+#[cfg(feature = "pingora")]
+impl GrpcDeadlineAttemptBudget {
+    /// No dial has started at selection time.
+    pub(super) fn new(remaining: std::time::Duration) -> Self {
+        Self {
+            remaining,
+            connect_capped: false,
+        }
+    }
+
+    /// Use the effective limits after overload scaling and address fallback.
+    pub(super) fn record_dial(&mut self, options: &ConnectionOptions) {
+        let cap = Some(self.remaining);
+        self.connect_capped = options.connection_timeout == cap && options.total_connection_timeout == cap;
+    }
+}
 
 /// The shorter of a configured timeout and the remaining deadline.
 fn shorter(configured: Option<std::time::Duration>, remaining: std::time::Duration) -> std::time::Duration {

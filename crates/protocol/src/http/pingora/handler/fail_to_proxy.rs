@@ -82,12 +82,13 @@ pub(super) async fn execute(
     // deadline firing, not a generic 504: the client asked for the call to
     // be abandoned, and it expects DEADLINE_EXCEEDED rather than a
     // transport error.
-    if !final_response_written(session)
-        && let Some(rejection) = deadline_timeout_rejection(&etype, ctx).await
-    {
-        warn!("upstream attempt cancelled by the gRPC deadline");
-        crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection).await;
-        return done(200);
+    if let Some(rejection) = deadline_timeout_rejection(&etype, ctx).await {
+        ctx.local_deadline_expired |= deadline_caps_phase(&etype, ctx);
+        if !final_response_written(session) {
+            warn!("upstream attempt cancelled by the gRPC deadline");
+            crate::http::pingora::grpc_trailers::send_grpc_rejection(session, &rejection).await;
+            return done(200);
+        }
     }
 
     let err = classify_error(&etype, source);
@@ -149,9 +150,13 @@ fn should_wait_for_deadline_timeout(
     ctx: &PingoraRequestCtx,
     remaining: std::time::Duration,
 ) -> bool {
-    if remaining > std::time::Duration::from_millis(1) {
-        return false;
-    }
+    remaining <= std::time::Duration::from_millis(1) && deadline_caps_phase(etype, ctx)
+}
+
+/// An earlier transport limit remains an upstream failure even if the
+/// deadline has also elapsed by the time the error reaches the client.
+#[cfg(feature = "pingora")]
+fn deadline_caps_phase(etype: &ErrorType, ctx: &PingoraRequestCtx) -> bool {
     let Some(budget) = ctx.extensions.get::<super::upstream_peer::GrpcDeadlineAttemptBudget>() else {
         return false;
     };
@@ -159,11 +164,11 @@ fn should_wait_for_deadline_timeout(
         return false;
     };
     let opts = &upstream.connection;
-    let cap = Some(budget.0);
+    let cap = Some(budget.remaining);
     match etype {
         ErrorType::ReadTimedout => opts.read_timeout == cap,
         ErrorType::WriteTimedout => opts.write_timeout == cap,
-        ErrorType::ConnectTimedout => opts.connection_timeout == cap && opts.total_connection_timeout == cap,
+        ErrorType::ConnectTimedout => budget.connect_capped,
         _ => false,
     }
 }
@@ -470,8 +475,7 @@ mod tests {
             false,
             true,
         ));
-        ctx.extensions
-            .insert(super::super::upstream_peer::GrpcDeadlineAttemptBudget(budget));
+        let mut limit = super::super::upstream_peer::GrpcDeadlineAttemptBudget::new(budget);
         let mut upstream = praxis_core::connectivity::Upstream {
             address: std::sync::Arc::from("127.0.0.1:8080"),
             authority: None,
@@ -484,6 +488,8 @@ mod tests {
         opts.total_connection_timeout = Some(phase_timeout);
         opts.read_timeout = Some(phase_timeout);
         opts.write_timeout = Some(phase_timeout);
+        limit.record_dial(opts);
+        ctx.extensions.insert(limit);
         ctx.upstream_for_retry = Some(upstream);
         ctx
     }
@@ -542,6 +548,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wire_deadline_does_not_hide_a_shorter_transport_timeout_from_health() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let budget = std::time::Duration::from_secs(1);
+        for limit in [budget, std::time::Duration::from_millis(10)] {
+            let mut ctx = deadline_context(budget, limit);
+            ctx.extensions.insert(praxis_core::grpc::GrpcDeadline::new(
+                std::time::Instant::now(),
+                false,
+                true,
+            ));
+            let (mut client, server) = tokio::io::duplex(1024);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let error = pingora_core::Error::new_up(ErrorType::ReadTimedout);
+            let result = execute(&mut session, &error, &mut ctx).await;
+            assert_eq!(result.error_code, 200);
+            assert_eq!(ctx.local_deadline_expired, limit == budget);
+            drop(ctx);
+        }
+    }
+
+    #[tokio::test]
     async fn expired_deadline_wins_even_when_another_limit_was_shorter() {
         let mut ctx = deadline_context(std::time::Duration::from_secs(1), std::time::Duration::from_millis(10));
         ctx.extensions.insert(praxis_core::grpc::GrpcDeadline::new(
@@ -561,7 +594,7 @@ mod tests {
     #[test]
     fn early_wait_requires_the_deadline_to_cap_that_phase_within_one_millisecond() {
         let budget = std::time::Duration::from_secs(1);
-        let mut ctx = deadline_context(budget, budget);
+        let ctx = deadline_context(budget, budget);
         let near = std::time::Duration::from_micros(800);
         assert!(should_wait_for_deadline_timeout(&ErrorType::ReadTimedout, &ctx, near));
         assert!(should_wait_for_deadline_timeout(&ErrorType::WriteTimedout, &ctx, near));
@@ -576,10 +609,24 @@ mod tests {
             std::time::Duration::from_micros(1_001)
         ));
 
+        drop(ctx);
+    }
+
+    #[test]
+    fn shorter_read_and_dial_timeouts_do_not_wait_for_the_grpc_deadline() {
+        let budget = std::time::Duration::from_secs(1);
+        let mut ctx = deadline_context(budget, budget);
+        let near = std::time::Duration::from_micros(800);
         let upstream = ctx.upstream_for_retry.as_mut().unwrap();
         let opts = std::sync::Arc::make_mut(&mut upstream.connection);
         opts.read_timeout = Some(std::time::Duration::from_millis(10));
-        opts.connection_timeout = Some(std::time::Duration::from_millis(10));
+        // The actual dial may be shorter than the saved upstream limits.
+        let mut dial = opts.clone();
+        dial.limit_connect_to(std::time::Duration::from_millis(10));
+        ctx.extensions
+            .get_mut::<super::super::upstream_peer::GrpcDeadlineAttemptBudget>()
+            .unwrap()
+            .record_dial(&dial);
         assert!(!should_wait_for_deadline_timeout(&ErrorType::ReadTimedout, &ctx, near));
         assert!(!should_wait_for_deadline_timeout(
             &ErrorType::ConnectTimedout,

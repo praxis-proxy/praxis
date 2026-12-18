@@ -7,6 +7,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -24,6 +25,7 @@ use praxis_test_utils::{
 /// Hold the first matching hook open until its caller cancels it.
 struct Pause {
     calls: Arc<AtomicUsize>,
+    health: mpsc::Sender<bool>,
 }
 
 impl Pause {
@@ -66,6 +68,21 @@ impl HttpFilter for Pause {
         }
         Ok(FilterAction::Continue)
     }
+
+    fn observes_request_completion(&self) -> bool {
+        true
+    }
+
+    fn on_request_complete(&self, ctx: &mut HttpFilterContext<'_>, _status: u16) {
+        if ctx.request.uri.path() != "/" {
+            let healthy = ctx
+                .health_registry
+                .and_then(|registry| registry.get("rpc"))
+                .and_then(|cluster| cluster.endpoints().first())
+                .is_some_and(praxis_core::health::EndpointHealth::is_healthy);
+            let _sent = self.health.send(healthy);
+        }
+    }
 }
 
 fn config(port: u16, retries: u32) -> Config {
@@ -79,6 +96,11 @@ listeners:
 clusters:
   - name: rpc
     endpoints: ["127.0.0.1:{port}"]
+    health_check:
+      type: tcp
+      interval_ms: 60000
+      timeout_ms: 1000
+      passive_unhealthy_threshold: 1
 filter_chains:
   - name: main
     filters:
@@ -100,15 +122,17 @@ filter_chains:
               allow_non_idempotent: true
 insecure_options:
   allow_private_endpoints: true
+  allow_private_health_checks: true
 "#
     ))
     .unwrap()
 }
 
-fn expect_deadline(path: &str, retries: u32) {
-    let backend = start_grpc_backend(GrpcBackend::ok());
+fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, bool) {
+    let backend = start_grpc_backend(response);
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
+    let (health, completed) = mpsc::channel();
     let mut registry = FilterRegistry::with_builtins();
     registry
         .register(
@@ -116,6 +140,7 @@ fn expect_deadline(path: &str, retries: u32) {
             FilterFactory::Http(Arc::new(move |_| {
                 Ok(Box::new(Pause {
                     calls: Arc::clone(&count),
+                    health: health.clone(),
                 }))
             })),
         )
@@ -135,8 +160,19 @@ fn expect_deadline(path: &str, retries: u32) {
     );
     let attempts = backend.seen_timeouts();
     assert_eq!(attempts.len(), 1, "expected a single RPC, saw {attempts:?}: {raw}");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "{raw}");
+    if path != "/stream" {
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{raw}");
+    }
     assert_eq!(parse_status(&raw), 200, "{raw}");
+    let healthy = completed
+        .recv_timeout(Duration::from_secs(3))
+        .expect("completion after passive health observation");
+    (raw, healthy)
+}
+
+fn expect_deadline(path: &str, retries: u32) {
+    let (raw, healthy) = cancelled_call(path, retries, GrpcBackend::ok());
+    assert!(healthy, "local expiry during {path} must not eject the endpoint");
     assert!(raw.to_ascii_lowercase().contains("\r\ngrpc-status: 4\r\n"), "{raw}");
 }
 
@@ -153,4 +189,12 @@ fn pending_upload_expiry_never_retries_a_reset() {
 #[test]
 fn pending_response_head_preserves_deadline_status() {
     expect_deadline("/head", 0);
+}
+
+#[test]
+fn local_expiry_keeps_a_progressing_endpoint_healthy() {
+    let (raw, healthy) = cancelled_call("/stream", 0, GrpcBackend::ok().repeat(50, Duration::from_millis(40)));
+    let frames = raw.matches("\0\0\0\0\0").count();
+    assert!((1..51).contains(&frames), "received {frames} frames");
+    assert!(healthy, "locally cancelled after {frames} frames");
 }

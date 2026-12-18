@@ -863,6 +863,25 @@ mod tests {
     }
 
     #[test]
+    fn local_deadline_neither_increments_nor_clears_a_failure_streak() {
+        let (pipeline, mut ctx) = make_passive_scenario(Some(2), Some(1));
+        let endpoint = &pipeline.health_registry().unwrap()["test-cluster"].endpoints()[0];
+        let timeout = pingora_core::Error::new_up(pingora_core::ErrorType::ReadTimedout);
+        health_util::record_passive_health(&pipeline, Some(&timeout), &ctx);
+        ctx.local_deadline_expired = true;
+        for status in [None, Some(200)] {
+            ctx.upstream_response_status = status;
+            health_util::record_passive_health(&pipeline, Some(&timeout), &ctx);
+            assert!(endpoint.is_healthy(), "local cancellation must not count as failure");
+        }
+        // Trailer cancellation can end without a transport error.
+        health_util::record_passive_health(&pipeline, None, &ctx);
+        ctx.upstream_response_status = Some(503);
+        health_util::record_passive_health(&pipeline, None, &ctx);
+        assert!(!endpoint.is_healthy(), "the 503 must count as the second real failure");
+    }
+
+    #[test]
     fn passive_health_downstream_error_does_not_reset_failure_streak() {
         let (pipeline, ctx) = make_passive_scenario(Some(2), Some(1));
         let mut upstream_err = make_error();

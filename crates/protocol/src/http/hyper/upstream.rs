@@ -156,7 +156,7 @@ async fn exchange_until_head(
             let head = Box::pin(response::head(listener, flight, session, upload, timeouts.read));
             within_grpc_deadline(deadline, head)
                 .await
-                .unwrap_or_else(|| Outcome::Failed(expired()))
+                .unwrap_or_else(|| Outcome::Failed(local_expiry(&mut flight.ctx)))
         },
         Some(Err(end)) => {
             release(&listener.connector, session, false);
@@ -164,7 +164,7 @@ async fn exchange_until_head(
         },
         None => {
             release(&listener.connector, session, false);
-            Outcome::Failed(expired())
+            Outcome::Failed(local_expiry(&mut flight.ctx))
         },
     }
 }
@@ -182,7 +182,7 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
     let mut peer = PeerSpec::from_upstream(target.upstream, target.allow_private)
         .await
         .map_err(|err| Failure::peer(&err))?;
-    check_deadline(&flight.ctx)?;
+    check_deadline(&mut flight.ctx)?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
     peer.trust_anchors.clone_from(&listener.trust_anchors);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
@@ -190,15 +190,21 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
 }
 
 /// Stop dispatch after resolution or connection checkout used the remaining time.
-fn check_deadline(ctx: &PingoraRequestCtx) -> Result<(), Failure> {
+fn check_deadline(ctx: &mut PingoraRequestCtx) -> Result<(), Failure> {
     if request_deadline(ctx).is_some_and(|end| std::time::Instant::now() >= end) {
-        return Err(expired());
+        return Err(local_expiry(ctx));
     }
     Ok(())
 }
 
+/// Record the local timer firing separately from a transport timeout.
+pub(super) fn local_expiry(ctx: &mut PingoraRequestCtx) -> Failure {
+    ctx.local_deadline_expired = true;
+    expired()
+}
+
 /// Keep the same wire response as other deadline timeouts.
-pub(super) fn expired() -> Failure {
+fn expired() -> Failure {
     Failure::new(FailureKind::ReadTimeout, "request deadline expired")
 }
 
@@ -209,7 +215,11 @@ async fn connect(
     upload: &Upload,
     peer: &PeerSpec,
 ) -> Result<HyperSession, Outcome> {
-    match Box::pin(listener.connector.connect(peer, peer.connection.connect_budget())).await {
+    let dial = Box::pin(listener.connector.connect(peer, peer.connection.connect_budget()));
+    let Some(result) = within_grpc_deadline(grpc_deadline(&flight.ctx), dial).await else {
+        return Err(Outcome::Failed(local_expiry(&mut flight.ctx)));
+    };
+    match result {
         Ok(mut session) => {
             if listener.overload.is_enabled() {
                 session.set_idle_overload(Arc::clone(&listener.overload));
@@ -271,7 +281,7 @@ async fn exchange(
         .clear_request_body_done(&mut flight.ctx.cached_body_done_indices);
     reseed_retry_body(&mut flight.ctx);
     let h2 = session.negotiated_version() == Version::HTTP_2;
-    check_deadline(&flight.ctx).map_err(UploadEnd::Upstream)?;
+    check_deadline(&mut flight.ctx).map_err(UploadEnd::Upstream)?;
     let head = forward::request_head(&flight.ctx, h2).map_err(UploadEnd::Upstream)?;
     session.send_request_head(head).await.map_err(UploadEnd::upstream)?;
     if let Some(upstream) = flight.ctx.upstream_for_retry.as_ref() {

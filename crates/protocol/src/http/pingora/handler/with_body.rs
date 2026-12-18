@@ -488,6 +488,7 @@ impl ProxyHttp for PingoraHttpHandler {
         if let Some(result) = retry_util::within_grpc_deadline(deadline, work).await {
             return result;
         }
+        ctx.local_deadline_expired = true;
         abort_trailer_delivery(session, ctx).await;
         Ok(None)
     }
@@ -504,7 +505,7 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         let deadline = retry_util::grpc_deadline(ctx);
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-            return Err(upstream_peer::expired());
+            return Err(upstream_peer::local_expiry(ctx));
         }
         // Same silent fast path as the request side, keeping execute's
         // delivery-complete bookkeeping.
@@ -525,7 +526,7 @@ impl ProxyHttp for PingoraHttpHandler {
         let hooks = Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span));
         retry_util::within_grpc_deadline(deadline, hooks)
             .await
-            .ok_or_else(upstream_peer::expired)?
+            .ok_or_else(|| upstream_peer::local_expiry(ctx))?
     }
 
     fn fail_to_connect(
@@ -704,7 +705,7 @@ impl ProxyHttp for PingoraHttpHandler {
             let work = head.instrument(exchange_span).instrument(client_span).instrument(span);
             retry_util::within_grpc_deadline(deadline, work).await
         };
-        result.ok_or_else(upstream_peer::expired)?
+        result.ok_or_else(|| upstream_peer::local_expiry(ctx))?
     }
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
@@ -803,7 +804,7 @@ async fn filter_response_body(
 /// the exchange and deliver status 4 once the upstream has been released.
 fn expired_upload(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
     ctx.pending_rejection = Some(fail_to_proxy::deadline_rejection());
-    upstream_peer::expired().into_down()
+    upstream_peer::local_expiry(ctx).into_down()
 }
 
 /// Whether a mid-proxy error must not be retried, whatever the policy says.
@@ -819,6 +820,7 @@ fn expired_upload(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
 /// is not a reason to ask the upstream again.
 fn retry_is_final(session: &Session, error: &pingora_core::Error, ctx: &PingoraRequestCtx) -> bool {
     matches!(error.esource(), pingora_core::ErrorSource::Downstream)
+        || ctx.local_deadline_expired
         || ctx.upgrade_failure.is_some()
         || ctx.pending_rejection.is_some()
         || super::retry::streaming_writer_cannot_replay(ctx)
@@ -1083,6 +1085,7 @@ mod replay_tests {
             .await
             .unwrap_err();
         assert!(!ctx.response_delivery_complete);
+        assert!(ctx.local_deadline_expired);
         assert!(retry_is_final(&session, &upload, &ctx));
         assert!(ctx.pending_rejection.is_some());
         drop(ctx);

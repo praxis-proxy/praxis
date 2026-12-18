@@ -332,7 +332,7 @@ impl Relaying {
             .await
             .unwrap_or_else(|| {
                 praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
-                Ended::Upstream(super::upstream::expired())
+                Ended::Upstream(super::upstream::local_expiry(&mut self.flight.ctx))
             });
         let Self {
             connector,

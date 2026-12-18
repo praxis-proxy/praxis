@@ -491,6 +491,11 @@ pub struct PingoraRequestCtx {
     /// series that is never removed.
     pub(crate) upstream_is_forward_destination: bool,
 
+    /// The proxy stopped this request at its own deadline. Record the
+    /// cause when it happens. The clock at completion cannot tell whether
+    /// a genuine upstream error happened first.
+    pub(in crate::http) local_deadline_expired: bool,
+
     /// Set in the logging phase when the client went away before the
     /// upstream answered, so the cleanup response pass does not report the
     /// upstream as reached and a circuit breaker releases instead of
@@ -555,7 +560,7 @@ macro_rules! filter_context {
             response_body_mode: $ctx.response_body_mode,
             response_header: $response_header,
             response_headers_modified: false,
-            upstream_reached: $ctx.upstream_contacted && !$ctx.ended_by_client,
+            upstream_reached: $ctx.upstream_contacted && !$ctx.ended_by_client && !$ctx.local_deadline_expired,
             rewritten_path: $ctx.rewritten_path.take(),
             selected_endpoint_index: $ctx.selected_endpoint_index,
             attempted_endpoints: std::mem::take(&mut $ctx.attempted_endpoints),
@@ -915,6 +920,7 @@ impl Default for PingoraRequestCtx {
             tcp_connect_probe: None,
             upstream_contacted: false,
             upstream_is_forward_destination: false,
+            local_deadline_expired: false,
             ended_by_client: false,
         }
     }
