@@ -648,7 +648,6 @@ dependencies = [
 name = "praxis-proxy-core"
 version = "0.9.0-beta"
 dependencies = [
- "async-trait",
  "bytes",
  "chrono",
  "dashmap",

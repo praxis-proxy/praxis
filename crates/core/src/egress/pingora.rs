@@ -123,7 +123,6 @@ impl Connector for PingoraConnector {
     }
 
     #[expect(
-        clippy::large_stack_frames,
         clippy::large_futures,
         reason = "Pingora's session future is large and the caller already boxes the connect"
     )]
@@ -146,7 +145,6 @@ impl Connector for PingoraConnector {
         })
     }
 
-    #[expect(clippy::large_stack_frames, reason = "Pingora's session types are large")]
     async fn release(&self, session: PingoraSession, keepalive: bool) {
         let PingoraSession { mut inner, peer, .. } = session;
         let Some(pool) = self.inner.as_ref() else {

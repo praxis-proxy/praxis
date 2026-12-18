@@ -249,9 +249,9 @@ fn read_exact_until(stream: &mut TcpStream, bytes: &mut [u8], deadline: Instant,
 
 /// Validate the constrained values of standard SETTINGS entries.
 fn validate_settings(payload: &[u8]) -> io::Result<()> {
-    for setting in payload.chunks_exact(6) {
-        let id = u16::from_be_bytes([setting[0], setting[1]]);
-        let value = u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]]);
+    for &[id_hi, id_lo, value_a, value_b, value_c, value_d] in payload.as_chunks::<6>().0 {
+        let id = u16::from_be_bytes([id_hi, id_lo]);
+        let value = u32::from_be_bytes([value_a, value_b, value_c, value_d]);
         let valid = match id {
             2 => value <= 1,
             4 => value <= 2_147_483_647,

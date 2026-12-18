@@ -124,6 +124,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Standard release and test images build with Rust 1.100.1.
 - Updated Tokio to 1.54.2.
 - FIPS attestation recognizes the Red Hat OpenSSL provider build on active
   CMVP certificate #5573 and reports certificate #4857 as historical.

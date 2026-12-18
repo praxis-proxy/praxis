@@ -724,10 +724,6 @@ impl FilteredSubrequestExecutor {
     /// [`ChainBindingContext::bind_chain`]: crate::ChainBindingContext::bind_chain
     /// [`HttpFilterContext`]: crate::HttpFilterContext
     #[expect(clippy::large_futures, reason = "delegates to the full step future")]
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "delegates to execute, which reconstructs a full filter context"
-    )]
     pub async fn run(
         &self,
         pipeline: &Arc<FilterPipeline>,
@@ -835,10 +831,6 @@ impl FilteredSubrequestExecutor {
     /// });
     /// ```
     #[expect(clippy::large_futures, reason = "delegates to the full step future")]
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "delegates to execute, which reconstructs a full filter context"
-    )]
     pub async fn run_classified(
         &self,
         pipeline: &Arc<FilterPipeline>,
@@ -864,10 +856,6 @@ impl FilteredSubrequestExecutor {
     /// Returns [`FilterError`] under the same conditions as
     /// [`run_classified`](Self::run_classified).
     #[expect(clippy::large_futures, reason = "delegates to the full step future")]
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "delegates to execute, which reconstructs a full filter context"
-    )]
     pub async fn run_classified_detailed(
         &self,
         pipeline: &Arc<FilterPipeline>,

@@ -47,7 +47,6 @@ pub(in crate::http) struct ProxyError {
 /// timeout) receive a structured 400 response.
 #[cfg(feature = "pingora")]
 #[expect(
-    clippy::large_stack_frames,
     clippy::too_many_lines,
     reason = "linear error classification inlines each response-writing branch and adds structured error fields"
 )]

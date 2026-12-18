@@ -22,10 +22,8 @@ pub(super) trait FdAtomic {
     /// Subtract from the count and return its previous value.
     fn fetch_sub(&self, value: u64, order: Ordering) -> u64;
 
-    /// Apply an atomic update, retrying its closure on contention.
-    fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, update: F) -> Result<u64, u64>
-    where
-        F: FnMut(u64) -> Option<u64>;
+    /// Attempt to replace an observed value and return the current count.
+    fn compare_exchange_weak(&self, current: u64, new: u64, success: Ordering, failure: Ordering) -> Result<u64, u64>;
 }
 
 impl FdAtomic for AtomicU64 {
@@ -45,11 +43,8 @@ impl FdAtomic for AtomicU64 {
         AtomicU64::fetch_sub(self, value, order)
     }
 
-    fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, update: F) -> Result<u64, u64>
-    where
-        F: FnMut(u64) -> Option<u64>,
-    {
-        AtomicU64::fetch_update(self, set_order, fetch_order, update)
+    fn compare_exchange_weak(&self, current: u64, new: u64, success: Ordering, failure: Ordering) -> Result<u64, u64> {
+        AtomicU64::compare_exchange_weak(self, current, new, success, failure)
     }
 }
 
@@ -117,11 +112,15 @@ impl<'counter, A: FdAtomic> Accounting<'counter, A> {
         let absorbed = self.connected.load(Ordering::Relaxed);
         if let Some(open) = count() {
             self.cached_open.store(open, Ordering::Relaxed);
-            _ = self
-                .connected
-                .fetch_update(Ordering::Release, Ordering::Relaxed, |charged| {
-                    Some(charged.saturating_sub(absorbed))
-                });
+            let mut charged = self.connected.load(Ordering::Relaxed);
+            while let Err(observed) = self.connected.compare_exchange_weak(
+                charged,
+                charged.saturating_sub(absorbed),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                charged = observed;
+            }
         }
     }
 }
@@ -144,11 +143,8 @@ impl FdAtomic for loom::sync::atomic::AtomicU64 {
         loom::sync::atomic::AtomicU64::fetch_sub(self, value, order)
     }
 
-    fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, update: F) -> Result<u64, u64>
-    where
-        F: FnMut(u64) -> Option<u64>,
-    {
-        loom::sync::atomic::AtomicU64::fetch_update(self, set_order, fetch_order, update)
+    fn compare_exchange_weak(&self, current: u64, new: u64, success: Ordering, failure: Ordering) -> Result<u64, u64> {
+        loom::sync::atomic::AtomicU64::compare_exchange_weak(self, current, new, success, failure)
     }
 }
 
