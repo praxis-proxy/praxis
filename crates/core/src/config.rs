@@ -137,8 +137,7 @@ pub struct Config {
     /// Background job queue settings. Absent means no job runtime is started.
     ///
     /// Requires the `jobs-config` Cargo feature, which is off by default:
-    /// without it the key is unknown, and a build that enables the feature
-    /// warns at startup because nothing reads the section yet.
+    /// without it the key is unknown. Changing these limits requires a restart.
     #[cfg_attr(not(feature = "jobs-config"), serde(skip))]
     #[serde(default)]
     pub jobs: Option<JobsConfig>,

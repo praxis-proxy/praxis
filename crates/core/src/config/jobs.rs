@@ -239,8 +239,8 @@ impl TryFrom<u64> for JobQueuedBytes {
 /// - `workers` bounds *concurrent executions*. It does not limit how many jobs may be waiting; `queue_size` does that.
 /// - `timeout_secs` starts when *execution begins*, not when the job is submitted. A job may wait in the queue
 ///   arbitrarily long without consuming any of its timeout.
-/// - `max_queued_bytes` is reserved for a future shared byte limit on waiting jobs. The runtime currently enforces
-///   queue slots only, even when the default byte limit is selected.
+/// - `max_queued_bytes` limits the sum of payload sizes declared by waiting jobs. The runtime releases a job's charge
+///   on dequeue or cancellation. Running jobs and runtime overhead fall outside this limit.
 ///
 /// ```
 /// use praxis_core::config::JobsConfig;
@@ -273,7 +273,7 @@ pub struct JobsConfig {
     /// rather than from submission. Defaults to 300 seconds.
     pub timeout_secs: JobTimeoutSecs,
 
-    /// Reserved byte limit for waiting job payloads. Defaults to 4 MiB and is currently unenforced.
+    /// Shared limit on declared payload bytes waiting in the queue. Defaults to 4 MiB.
     pub max_queued_bytes: JobQueuedBytes,
 }
 
@@ -294,8 +294,7 @@ const BUILT_IN_QUEUE: &str = "default";
 ///
 /// A typo such as `defualt` must fail here rather than silently never
 /// matching a queue, and a listener cannot opt into job submission when no
-/// `jobs` section configures the runtime. Runtime enforcement of what a
-/// queue admits is separate and lands with the runtime.
+/// `jobs` section configures the runtime.
 ///
 /// # Errors
 ///

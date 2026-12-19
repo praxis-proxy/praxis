@@ -2285,6 +2285,7 @@ runtime:
                 handle
                     .submit(praxis_filter::jobs::JobSpec {
                         label: "example".to_owned(),
+                        payload_bytes: 0,
                         timeout: None,
                         task: Box::pin(async move { Ok(completed.send(())?) }),
                     })
