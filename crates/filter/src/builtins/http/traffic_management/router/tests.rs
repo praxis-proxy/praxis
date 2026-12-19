@@ -599,6 +599,33 @@ async fn on_request_clears_stale_route_retry_policy_on_reroute() {
     );
 }
 
+#[cfg(not(feature = "hedged-requests"))]
+#[test]
+fn hedge_policy_needs_the_hedged_requests_feature() {
+    let config: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+routes:
+  - path_prefix: "/"
+    cluster: "a"
+    hedge_policy:
+      initial_requests: 2
+      max_attempts: 2
+      budget_percent: 10
+"#,
+    )
+    .unwrap();
+
+    let error = RouterFilter::from_config(&config)
+        .map(drop)
+        .expect_err("a hedge policy is rejected without the feature");
+
+    assert!(
+        error.to_string().contains("needs the hedged-requests build feature"),
+        "the error names the missing feature instead of running one attempt: {error}"
+    );
+}
+
+#[cfg(feature = "hedged-requests")]
 #[tokio::test]
 async fn on_request_sets_and_clears_hedge_policy() {
     let with_policy = RouterFilter::from_config(

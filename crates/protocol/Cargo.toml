@@ -64,9 +64,9 @@ otel = ["praxis-core/otel", "dep:opentelemetry", "dep:tracing-opentelemetry"]
 # Test-only hooks (the upstream retry gate) for the integration suites. Off
 # by default so release builds carry no test synchronization on the data path.
 test-support = []
-# Hedged requests. Off by default. The server feature of the same name also
-# turns on `experimental`.
-hedged-requests = []
+# Hedged requests. Off by default; turns on the router's `hedge_policy` in the
+# filter crate. The server feature of the same name also turns on `experimental`.
+hedged-requests = ["praxis-filter/hedged-requests"]
 # The HTTP CONNECT forward-proxy runtime for listeners with a `forward_proxy`
 # block. Off by default; turns on the config key in the core crate. The server
 # feature of the same name also turns on `experimental`.

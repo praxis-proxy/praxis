@@ -95,6 +95,11 @@ iterative-request-router = ["upstream-binding"]
 # experimental and not yet wired into request routing.
 router-json-aliases = []
 
+# A route's `hedge_policy`. Off by default; experimental. Without it the
+# router rejects the field at load time. The protocol crate's
+# `hedged-requests` (the hedging runtime) turns it on.
+hedged-requests = []
+
 # Per-cluster slow start. Off by default; experimental. The config field is
 # accepted only with this feature. Weighted strategies apply the ramp. Hash
 # strategies do not.

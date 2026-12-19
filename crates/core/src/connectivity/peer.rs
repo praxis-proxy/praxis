@@ -60,12 +60,13 @@ const MAX_ABANDONED_PER_CALL_DNS_LOOKUPS: usize = 192;
 const PER_CALL_DNS_LOOKUP_CAP: Duration = Duration::from_secs(5); // one RES_TIMEOUT
 
 /// How long a positive answer may be served past its TTL while re-resolution
-/// keeps failing for lack of a local resource.
+/// keeps failing.
 const MAX_STALE_SECS: u64 = 300; // 5 min
 
-/// Re-resolution backoff after a local resource failure, so a stale answer is
-/// served from cache instead of retried by every request.
-const LOCAL_FAILURE_RETRY_SECS: u64 = 1;
+/// Re-resolution backoff after a failed lookup, so a stale answer is served
+/// from cache instead of retried by every request. A failing resolver is
+/// queried no more often than when the failure is cached.
+const STALE_RETRY_SECS: u64 = NEGATIVE_DNS_TTL_SECS;
 
 /// `EMFILE`: per-process descriptor table full.
 const EMFILE: i32 = 24;
@@ -257,10 +258,9 @@ fn cache_key(host: &str) -> String {
 /// The blocking name lookup beneath the cache + single-flight. Production uses
 /// `getaddrinfo`; tests inject a controllable double.
 ///
-/// A *resolver* failure (NXDOMAIN, etc.) returns `Err`. An *infrastructure*
-/// failure (the blocking thread panicked / `JoinError`) MUST panic, so the
-/// owner task drops its result channel without publishing — the failure is
-/// never cached and the next caller re-resolves.
+/// A *resolver* failure (NXDOMAIN, etc.) returns `Err`. A failure of the
+/// blocking task itself returns [`AddressResolutionError::Task`], which is
+/// never cached, so the next caller re-resolves.
 pub(crate) trait BlockingLookup: Clone + Send + Sync + 'static {
     /// Resolve `host` to its complete address set, or an [`AddressResolutionError`].
     fn lookup(&self, host: String) -> impl Future<Output = Result<Vec<IpAddr>, AddressResolutionError>> + Send;
@@ -280,17 +280,13 @@ impl BlockingLookup for SystemLookup {
                 .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
         })
         .await;
-        let resolved = match joined {
-            Ok(resolved) => resolved,
-            // Blocking thread panicked: propagate so the owner drops the
-            // channel without poisoning the entry.
-            #[expect(
-                clippy::panic,
-                reason = "infrastructure panic (not resolver failure) must propagate to prevent poisoning"
-            )]
-            Err(join_err) => panic!("DNS resolver task panicked for '{host}': {join_err}"),
-        };
-        resolved.map_err(|source| AddressResolutionError::Resolve { address: host, source })
+        joined
+            .inspect_err(|join_err| tracing::error!(%host, error = %join_err, "DNS resolver task failed"))
+            .map_err(|join_err| AddressResolutionError::Task {
+                address: host.clone(),
+                message: join_err.to_string(),
+            })?
+            .map_err(|source| AddressResolutionError::Resolve { address: host, source })
     }
 }
 
@@ -748,20 +744,23 @@ async fn owner_resolve<L: BlockingLookup>(
         }
     });
 
-    // Running out of descriptors or memory is this process's problem, not the
-    // hostname's: never cache it as a negative answer, and keep serving the last
-    // good answer so a local shortage cannot black out a healthy upstream.
+    // Keep serving the last good answer while it is recent enough, so one
+    // failed lookup cannot black out a healthy upstream. Without one, running
+    // out of descriptors or memory, or losing the resolver task, is this
+    // process's problem, not the hostname's: never cache it as a negative answer.
     let outcome = match outcome {
-        Err(err) if err.is_local_resource_exhaustion() => {
-            let payload = if let Some(stale) = serve_stale(&host) {
-                tracing::warn!(%host, error = %err, "local resource exhaustion during DNS; serving last good answer");
-                Ok(stale)
-            } else {
-                tracing::debug!(%host, error = %err, "local resource exhaustion during DNS; not cached");
-                Err(Arc::new(err))
-            };
-            drop(tx.send(Some(payload)));
-            return;
+        Err(err) => match serve_stale(&host) {
+            Some(stale) => {
+                tracing::warn!(%host, error = %err, "DNS resolution failed; serving last good answer");
+                drop(tx.send(Some(Ok(stale))));
+                return;
+            },
+            None if err.is_local_resource_exhaustion() || matches!(err, AddressResolutionError::Task { .. }) => {
+                tracing::debug!(%host, error = %err, "local failure during DNS; not cached");
+                drop(tx.send(Some(Err(Arc::new(err)))));
+                return;
+            },
+            None => Err(err),
         },
         other => other,
     };
@@ -970,15 +969,16 @@ fn insert_cached(host: &str, outcome: Result<Arc<[IpAddr]>, String>) {
 }
 
 /// The last positive answer for `host`, if one was resolved within
-/// [`MAX_STALE_SECS`], re-armed for a short backoff so the next requests take
-/// it from cache instead of retrying the failing resolver.
+/// [`MAX_STALE_SECS`], re-armed for a short backoff (never past that limit) so
+/// the next requests take it from cache instead of retrying the failing
+/// resolver.
 fn serve_stale(host: &str) -> Option<Arc<[IpAddr]>> {
     let mut entry = dns_cache().get_mut(&cache_key(host))?;
     let ips = entry.outcome.as_ref().ok().map(Arc::clone)?;
     if entry.resolved_at.elapsed().as_secs() >= MAX_STALE_SECS {
         return None;
     }
-    entry.fresh_until = later(Instant::now(), LOCAL_FAILURE_RETRY_SECS);
+    entry.fresh_until = later(Instant::now(), STALE_RETRY_SECS).min(later(entry.resolved_at, MAX_STALE_SECS));
     drop(entry);
     Some(ips)
 }
@@ -2238,25 +2238,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolver_failure_still_replaces_a_stale_answer() {
+    async fn resolver_failure_serves_the_last_good_answer() {
         let host = "servfail-stale.praxis-sf-test.invalid";
         insert_aged(host, "5.6.7.8", Duration::from_secs(DNS_TTL_SECS + 1));
 
         let failing = ControlledLookup::new(Behavior::Fail);
         failing.release.notify_one();
-        let err = resolve_host_cached_with(host, &failing)
+        let ips = resolve_host_cached_with(host, &failing)
             .await
-            .expect_err("a DNS failure must surface");
+            .expect("the last good answer must be served when DNS fails");
+        assert_eq!(ips, vec!["5.6.7.8".parse::<IpAddr>().unwrap()], "stale answer");
         assert!(
-            !err.is_local_resource_exhaustion(),
-            "precondition: not a local shortage"
+            matches!(lookup_cached(host), Some(Ok(_))),
+            "a DNS failure must not replace a recent answer with a negative entry"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_answer_is_not_re_armed_past_max_stale() {
+        let host = "servfail-near-limit.praxis-sf-test.invalid";
+        insert_aged(host, "5.6.7.8", Duration::from_secs(MAX_STALE_SECS - 1));
+
+        let failing = ControlledLookup::new(Behavior::Fail);
+        failing.release.notify_one();
+        resolve_host_cached_with(host, &failing)
+            .await
+            .expect("an answer inside the stale limit is still served");
+        let (fresh_until, resolved_at) = dns_cache()
+            .get(&cache_key(host))
+            .map(|entry| (entry.fresh_until, entry.resolved_at))
+            .unwrap();
+        assert!(
+            fresh_until <= later(resolved_at, MAX_STALE_SECS),
+            "the retry backoff must not keep the answer servable past the stale limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_failure_past_max_stale_is_negatively_cached() {
+        let host = "servfail-too-old.praxis-sf-test.invalid";
+        insert_aged(host, "5.6.7.8", Duration::from_secs(MAX_STALE_SECS + 1));
+
+        let failing = ControlledLookup::new(Behavior::Fail);
+        failing.release.notify_one();
+        resolve_host_cached_with(host, &failing)
+            .await
+            .expect_err("an answer older than the stale limit must not be served");
         assert!(
             matches!(
                 lookup_cached(host),
                 Some(Err(AddressResolutionError::RecentFailure { .. }))
             ),
-            "a DNS failure must still be negatively cached"
+            "a DNS failure must be negatively cached once the last answer is too old"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_task_failure_is_not_negatively_cached() {
+        let host = "task-failure.praxis-sf-test.invalid";
+        let failing = ControlledLookup::new(Behavior::FailTask);
+        failing.release.notify_one();
+        let err = resolve_host_cached_with(host, &failing)
+            .await
+            .expect_err("with nothing cached the task failure must surface");
+        assert!(
+            matches!(err, AddressResolutionError::Task { .. }),
+            "caller must see the task failure, got {err}"
+        );
+        assert!(
+            lookup_cached(host).is_none(),
+            "a failed resolver task must not be cached as a negative answer"
+        );
+        assert!(
+            !dns_inflight().contains_key(&cache_key(host)),
+            "inflight entry removed after the task failure"
         );
     }
 
@@ -2299,6 +2354,7 @@ mod tests {
         Empty,
         Fail,
         FailOs(i32),
+        FailTask,
         Panic,
     }
 
@@ -2333,6 +2389,10 @@ mod tests {
                     source: std::io::Error::from_raw_os_error(111),
                 }),
                 Behavior::FailOs(code) => Err(os_resolve_error(&host, code)),
+                Behavior::FailTask => Err(AddressResolutionError::Task {
+                    address: host,
+                    message: "resolver task panicked".to_owned(),
+                }),
                 #[expect(clippy::panic, reason = "test double intentionally panics to verify cleanup guard")]
                 Behavior::Panic => panic!("controlled lookup panic for {host}"),
             }

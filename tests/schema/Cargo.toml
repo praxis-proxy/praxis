@@ -21,6 +21,7 @@ slow-start = ["praxis-core/slow-start"]
 forward-proxy = ["praxis-core/forward-proxy"]
 jobs-config = ["praxis-core/jobs-config"]
 cloud-events-filter = ["praxis-filter/cloud-events-filter"]
+hedged-requests = ["praxis-filter/hedged-requests"]
 
 [lints]
 workspace = true
