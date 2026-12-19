@@ -62,6 +62,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `http:` route on the MCP path opts them in. See
   `policy-routed-credential.yaml` and `policy-mcp-routed-credential.yaml`.
 
+- `praxis_policy_credential_binds_total` counts routed credential binds by
+  declared secret name, cluster and outcome. Later filters can read the applied
+  credential alias through `HttpFilterContext::bound_credential_name()`.
+
 - The `policy` filter can run in an `iterative_request_router` step. Steps
   after the first carry no caller headers, so authenticate the caller ahead of
   the router. A fallback step may route to a cluster other than the one the

@@ -12,14 +12,17 @@ use std::collections::BTreeSet;
 
 use http::{HeaderName, HeaderValue};
 use ppe::{
-    CredentialAudit, CredentialBinding, CredentialPlan, CredentialReference as PolicyReference, CredentialSelector,
+    CredentialBinding, CredentialPlan, CredentialReference as PolicyReference, CredentialSelector,
     CredentialStrategy as PolicyStrategy,
     praxis_policy_core::{
         assertions::Direction,
         config::PolicyConfig,
         credential_plan::{
-            CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_CLUSTER_MISMATCH_CODE, CREDENTIAL_REFERENCE_UNDECLARED_CODE,
-            CREDENTIAL_ROUTE_NOT_ENABLED_CODE, CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+            CREDENTIAL_BIND_UNAVAILABLE_CODE, CREDENTIAL_CLUSTER_MISMATCH_CODE, CREDENTIAL_DECISION_MISSING_CODE,
+            CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE, CREDENTIAL_REFERENCE_AMBIGUOUS_CODE,
+            CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE, CREDENTIAL_REFERENCE_UNDECLARED_CODE,
+            CREDENTIAL_ROUTE_NOT_ENABLED_CODE, CREDENTIAL_SECRET_UNAVAILABLE_CODE, CREDENTIAL_STRATEGY_MISMATCH_CODE,
+            CredentialBindResult,
         },
         error::PluginViolation,
     },
@@ -34,7 +37,7 @@ use super::{
 };
 use crate::{
     CredentialReference, CredentialRequirement, CredentialStrategy, FilterError, HttpFilterContext, Rejection,
-    RouteDecision,
+    RouteDecision, route_decision,
 };
 
 // -----------------------------------------------------------------------------
@@ -43,6 +46,24 @@ use crate::{
 
 /// Fixed client text: a credential denial never says which credential.
 const REFUSED_REASON: &str = "the provider credential could not be used";
+
+/// Metric for completed routed credential binding decisions.
+const BINDS_TOTAL: &str = "praxis_policy_credential_binds_total";
+
+/// The selected credential was applied to the request.
+const BOUND: &str = "bound";
+
+/// No credential was required by the selected route.
+pub(super) const NOT_REQUIRED: &str = "not_required";
+
+/// A bind plugin returned a code outside the standard credential outcomes.
+const BIND_DENIED: &str = "credential.bind_denied";
+
+/// A bind did not resolve a policy secret alias.
+const NO_SECRET: &str = "<none>";
+
+/// No configured cluster could be attributed to this bind.
+const NO_CLUSTER: &str = "<unknown>";
 
 /// Header prefix the AI extension filters own.
 const MCP_HEADER_PREFIX: &str = "x-mcp-";
@@ -197,32 +218,21 @@ pub(super) fn check_cluster(ctx: &HttpFilterContext<'_>) -> Result<(), Refusal> 
     };
     let bound = ctx
         .bound_cluster()
-        .filter(|_| crate::route_decision::published_binds(&ctx.extensions));
+        .filter(|_| route_decision::published_binds(&ctx.extensions));
     if ctx.cluster.as_deref() == Some(decided) && bound.is_none_or(|cluster| cluster == decided) {
         return Ok(());
     }
-    tracing::warn!(
-        target: "policy.filter",
-        outcome = CREDENTIAL_CLUSTER_MISMATCH_CODE,
-        decided,
-        selected = ctx.cluster.as_deref(),
-        bound,
-        "the router's decision does not match the request's cluster; refusing its credential"
-    );
     Err(refused(CREDENTIAL_CLUSTER_MISMATCH_CODE))
 }
 
 /// The denial for a bind this filter could not prepare.
-pub(super) fn bind_unavailable(cause: &str) -> Refusal {
-    log_refusal(CREDENTIAL_BIND_UNAVAILABLE_CODE, cause)
+pub(super) fn bind_unavailable() -> Refusal {
+    refused(CREDENTIAL_BIND_UNAVAILABLE_CODE)
 }
 
 /// The denial for a router that needs a credential where no route allows one.
 pub(super) fn route_not_enabled() -> Refusal {
-    log_refusal(
-        CREDENTIAL_ROUTE_NOT_ENABLED_CODE,
-        "the router requires a credential that no allow covers here; an MCP session method needs an http route that allows one",
-    )
+    refused(CREDENTIAL_ROUTE_NOT_ENABLED_CODE)
 }
 
 /// Put the router's choice in the engine's terms.
@@ -245,12 +255,8 @@ pub(super) fn selector(decision: Option<&RouteDecision>) -> Result<CredentialSel
 fn policy_reference(reference: &CredentialReference) -> Result<PolicyReference, Refusal> {
     match reference {
         CredentialReference::KubernetesSecret(secret) => {
-            PolicyReference::kubernetes_secret(secret.name(), secret.namespace(), secret.key()).map_err(|_error| {
-                log_refusal(
-                    CREDENTIAL_REFERENCE_UNDECLARED_CODE,
-                    "the engine cannot express the reference",
-                )
-            })
+            PolicyReference::kubernetes_secret(secret.name(), secret.namespace(), secret.key())
+                .map_err(|_error| refused(CREDENTIAL_REFERENCE_UNDECLARED_CODE))
         },
     }
 }
@@ -263,12 +269,6 @@ fn policy_strategy(strategy: CredentialStrategy) -> PolicyStrategy {
     }
 }
 
-/// Log a refusal the engine never saw, under the field its audit records use.
-fn log_refusal(code: &'static str, cause: &str) -> Refusal {
-    tracing::warn!(target: "policy.filter", outcome = code, cause, "refusing the provider credential");
-    refused(code)
-}
-
 /// A 503 denial that names no credential.
 fn refused(code: &str) -> Refusal {
     let details = [("http.status".to_owned(), serde_json::json!(503))].into();
@@ -279,21 +279,36 @@ fn refused(code: &str) -> Refusal {
 // Outcome
 // -----------------------------------------------------------------------------
 
+/// Apply the engine's result, then record the effective outcome and alias.
+pub(super) fn finish(ctx: &mut HttpFilterContext<'_>, result: CredentialBindResult) -> Result<(), Refusal> {
+    state_mut(ctx).restore_table(result.context_table);
+    let applied = result
+        .outcome
+        .map_err(Box::new)
+        .and_then(|binding| apply(ctx, &binding));
+    let outcome = match &applied {
+        Ok(Some(_)) => BOUND,
+        Ok(None) => NOT_REQUIRED,
+        Err(refusal) => denial_outcome(&refusal.code),
+    };
+    record(ctx, result.audit.secret.as_deref(), outcome);
+    let header = applied?;
+    if let Some(name) = result.audit.secret.filter(|_| header.is_some()) {
+        route_decision::publish_bound_credential_name(&mut ctx.extensions, name);
+    }
+    state_mut(ctx).credential.header = header;
+    Ok(())
+}
+
 /// Remove the caller's credentials, then set the provider's, returning the
 /// header it was set in.
-pub(super) fn apply(
-    ctx: &mut HttpFilterContext<'_>,
-    binding: &CredentialBinding,
-) -> Result<Option<HeaderName>, Refusal> {
+fn apply(ctx: &mut HttpFilterContext<'_>, binding: &CredentialBinding) -> Result<Option<HeaderName>, Refusal> {
     remove_all(ctx, binding.removals());
     let Some((name, value)) = binding.header() else {
         return Ok(None);
     };
     let (Ok(name), Ok(mut value)) = (HeaderName::try_from(name), HeaderValue::try_from(value)) else {
-        return Err(log_refusal(
-            CREDENTIAL_SECRET_UNAVAILABLE_CODE,
-            "the value is not a legal header",
-        ));
+        return Err(refused(CREDENTIAL_SECRET_UNAVAILABLE_CODE));
     };
     value.set_sensitive(true);
     request_headers::set(ctx, name.clone(), value);
@@ -331,22 +346,33 @@ fn remove_all(ctx: &mut HttpFilterContext<'_>, names: &BTreeSet<String>) {
     }
 }
 
-/// Log which credential a request was given or refused, never its value.
-pub(super) fn log_audit(decision: Option<&RouteDecision>, audit: &CredentialAudit) {
-    tracing::info!(
-        target: "policy.filter",
-        outcome = %audit.outcome,
-        generation = audit.generation,
-        router = decision.map(RouteDecision::router),
-        cluster = decision.map(RouteDecision::cluster),
-        candidate = decision.map(RouteDecision::candidate),
-        overlay_revision = decision.and_then(RouteDecision::overlay_revision),
-        reference = audit.reference.as_deref(),
-        secret = audit.secret.as_deref(),
-        provider_kind = audit.provider_kind.as_deref(),
-        provider_ref = audit.provider_ref.as_deref(),
-        refused_by = audit.refused_by.as_ref().map(|violation| violation.code.as_str()),
-        refused_reason = audit.refused_by.as_ref().map(|violation| violation.reason.as_str()),
-        "routed provider credential"
-    );
+/// Record an early refusal that occurred before the engine selected a secret.
+pub(super) fn record_refusal(ctx: &HttpFilterContext<'_>, refusal: &PluginViolation) {
+    record(ctx, None, denial_outcome(&refusal.code));
+}
+
+/// Bound arbitrary plugin denial codes to the host's fixed outcome set.
+fn denial_outcome(code: &str) -> &'static str {
+    match code {
+        CREDENTIAL_BIND_UNAVAILABLE_CODE => CREDENTIAL_BIND_UNAVAILABLE_CODE,
+        CREDENTIAL_CLUSTER_MISMATCH_CODE => CREDENTIAL_CLUSTER_MISMATCH_CODE,
+        CREDENTIAL_DECISION_MISSING_CODE => CREDENTIAL_DECISION_MISSING_CODE,
+        CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE => CREDENTIAL_DESTINATION_NOT_ALLOWED_CODE,
+        CREDENTIAL_REFERENCE_AMBIGUOUS_CODE => CREDENTIAL_REFERENCE_AMBIGUOUS_CODE,
+        CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE => CREDENTIAL_REFERENCE_NOT_ALLOWED_CODE,
+        CREDENTIAL_REFERENCE_UNDECLARED_CODE => CREDENTIAL_REFERENCE_UNDECLARED_CODE,
+        CREDENTIAL_ROUTE_NOT_ENABLED_CODE => CREDENTIAL_ROUTE_NOT_ENABLED_CODE,
+        CREDENTIAL_SECRET_UNAVAILABLE_CODE => CREDENTIAL_SECRET_UNAVAILABLE_CODE,
+        CREDENTIAL_STRATEGY_MISMATCH_CODE => CREDENTIAL_STRATEGY_MISMATCH_CODE,
+        _ => BIND_DENIED,
+    }
+}
+
+/// Count and audit the final bind outcome using only configured names and fixed outcomes.
+pub(super) fn record(ctx: &HttpFilterContext<'_>, secret: Option<&str>, outcome: &'static str) {
+    let cluster = route_decision::credential_metric_cluster(&ctx.extensions)
+        .map_or_else(|| metrics::SharedString::from(NO_CLUSTER), metrics::SharedString::from);
+    let secret = secret.map_or_else(|| metrics::SharedString::from(NO_SECRET), |name| name.to_owned().into());
+    tracing::info!(target: "policy.filter", outcome, cluster = cluster.as_ref(), secret = secret.as_ref(), "routed provider credential");
+    metrics::counter!(BINDS_TOTAL, "cluster" => cluster, "secret" => secret, "outcome" => outcome).increment(1);
 }

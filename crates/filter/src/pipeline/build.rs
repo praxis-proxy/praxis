@@ -181,6 +181,14 @@ impl FilterPipeline {
             let catalog = build_cluster_application_catalog(&filters);
             enable_upstream_binding(&mut filters, &catalog);
         }
+        #[cfg(feature = "policy-engine")]
+        for pf in &filters {
+            if let AnyFilter::Http(filter) = &pf.filter
+                && let Some(publisher) = filter.route_decision_publisher()
+            {
+                publisher.configure_credential_metric_clusters(filter.selected_clusters());
+            }
+        }
         let body_capabilities = compute_body_capabilities(&filters);
         let has_request_completion_observer = super::pipeline_has_request_completion_observer(&filters);
         let compression = extract_compression_config(&filters);
