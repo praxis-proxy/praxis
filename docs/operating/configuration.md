@@ -92,8 +92,10 @@ watch exists) is applied on the watcher's first pass.
 - Health check configuration
 - Log level overrides (`runtime.log_overrides`)
 
-**Requires restart (logged as warning):**
+**Requires restart (logged as a warning except for `telemetry`):**
 
+- Top-level [`telemetry` settings](tracing.md#configure-otlp-export),
+  including values from environment variables
 - `runtime.logging` destination or buffering
 - Listener add, remove, or address rebind
 - Listener `max_connections`, `downstream_read_timeout_ms`, and
