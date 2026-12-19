@@ -618,22 +618,6 @@ fn cookie_response_skips_store_when_no_response_header() {
     );
 }
 
-/// A sticky session filter and the local store bound to its cluster.
-type SessionFixture = (Box<dyn HttpFilter>, Arc<SessionStore>);
-
-/// Bind the filter and its test to the same local store.
-fn session_filter_and_store(mode: &str) -> Result<SessionFixture, FilterError> {
-    let config = serde_yaml::from_str(&format!(
-        "clusters: [{{name: app, type: {mode}, cookie_name: route, max_entries: 100, ttl_secs: 60, storage: local}}]"
-    ))
-    .unwrap();
-    let filter = StickySessionsFilter::from_config(&config)?;
-    let stores = Arc::new(SessionStoreRegistry::new());
-    filter.bind_session_stores(&stores);
-    let store = stores.get_or_create("app", 100, Duration::from_secs(60), config::EvictionPolicy::Lru);
-    Ok((filter, store))
-}
-
 #[tokio::test]
 async fn uncontacted_cluster_ignores_existing_affinity() -> Result<(), FilterError> {
     let (filter, store) = session_filter_and_store("cookie")?;
@@ -1291,4 +1275,22 @@ async fn nested_fallback_binds_the_address_that_forwarded_the_request() {
         }
         backend.abort();
     }
+}
+
+// Test Utilities
+
+/// A sticky session filter and the local store bound to its cluster.
+type SessionFixture = (Box<dyn HttpFilter>, Arc<SessionStore>);
+
+/// Bind the filter and its test to the same local store.
+fn session_filter_and_store(mode: &str) -> Result<SessionFixture, FilterError> {
+    let config = serde_yaml::from_str(&format!(
+        "clusters: [{{name: app, type: {mode}, cookie_name: route, max_entries: 100, ttl_secs: 60, storage: local}}]"
+    ))
+    .unwrap();
+    let filter = StickySessionsFilter::from_config(&config)?;
+    let stores = Arc::new(SessionStoreRegistry::new());
+    filter.bind_session_stores(&stores);
+    let store = stores.get_or_create("app", 100, Duration::from_secs(60), config::EvictionPolicy::Lru);
+    Ok((filter, store))
 }
