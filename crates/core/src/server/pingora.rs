@@ -5,9 +5,9 @@
 
 use std::{
     pin::Pin,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -31,8 +31,11 @@ use crate::config::Config;
 // Constants
 // -----------------------------------------------------------------------------
 
-/// Upper bound on the pre-drain grace period of a graceful shutdown.
-const SHUTDOWN_GRACE_CAP_SECS: u64 = 5; // 5 s pre-drain grace before runtime shutdown
+/// Give the connection drivers a turn to flush final frames after the last request.
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Time allowed for blocking work after the request drain.
+const RUNTIME_SHUTDOWN_SECS: u64 = 5; // 5 s
 
 // -----------------------------------------------------------------------------
 // PingoraServerRuntime
@@ -71,11 +74,10 @@ impl PingoraServerRuntime {
     #[must_use]
     pub fn new(config: &Config) -> Self {
         let opts = RuntimeOptions::from(&config.runtime);
-        let shutdown_budget = config
-            .shutdown_timeout_secs
-            .saturating_sub(config.shutdown_drain_delay_secs);
-        let server = build_http_server(shutdown_budget, &opts);
+        let mut server = build_http_server(config.shutdown_timeout_secs, &opts);
         let lifecycle = LifecycleHandle::new();
+        let drain = lifecycle.clone();
+        server.set_graceful_shutdown_idle(Arc::new(move |remaining| wait_for_idle(&drain, remaining)));
 
         Self {
             embedding_services: Vec::new(),
@@ -546,7 +548,9 @@ async fn wait_for_pingora_drain_delay(delay: Duration) -> ShutdownSignal {
 // Server Factory
 // -----------------------------------------------------------------------------
 
-/// Build a new Pingora server.
+/// Build a raw Pingora server with the given request drain window.
+///
+/// Use [`PingoraServerRuntime`] to end the wait when its listeners are idle.
 ///
 /// ```no_run
 /// use praxis_core::server::RuntimeOptions;
@@ -618,25 +622,36 @@ impl ShutdownSignalWatch for FutureShutdown {
 // Server Configuration
 // -----------------------------------------------------------------------------
 
-/// Build a [`ServerConf`] from runtime options.
-///
-/// A graceful shutdown runs in two phases: Pingora first sleeps for
-/// the grace period while listeners stop accepting and in-flight
-/// requests finish, then shuts the runtimes down with the graceful
-/// shutdown timeout. The grace period is capped at
-/// [`SHUTDOWN_GRACE_CAP_SECS`] and the timeout gets the remainder, so
-/// the two phases sum to the shutdown budget left after the drain delay.
-///
-/// Runtime shutdown drops async tasks at their next yield and only
-/// waits on blocking threads, so requests still in flight when the
-/// grace period ends are cut; the timeout bounds the exit, not a
-/// request drain.
+/// Wait for an idle interval after Pingora stops accepting connections.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Pingora runs the idle callback on a dedicated synchronous thread"
+)]
+fn wait_for_idle(lifecycle: &LifecycleHandle, budget: Duration) -> bool {
+    let drain = lifecycle.drain_signal();
+    let started = Instant::now();
+    let mut idle = drain.is_closed();
+    loop {
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            drain.send_replace(true);
+            return false;
+        }
+
+        std::thread::sleep(remaining.min(IDLE_CHECK_INTERVAL));
+        let now_idle = drain.is_closed();
+        if idle && now_idle {
+            return true;
+        }
+        idle = now_idle;
+    }
+}
+
+/// Keep the full drain window before runtime shutdown cancels async tasks.
 fn build_server_conf(shutdown_timeout_secs: u64, threads: usize, runtime: &RuntimeOptions) -> ServerConf {
-    let grace = shutdown_timeout_secs.min(SHUTDOWN_GRACE_CAP_SECS);
-    let drain = shutdown_timeout_secs.saturating_sub(grace);
     let mut conf = ServerConf {
-        grace_period_seconds: Some(grace),
-        graceful_shutdown_timeout_seconds: Some(drain),
+        grace_period_seconds: Some(shutdown_timeout_secs),
+        graceful_shutdown_timeout_seconds: Some(RUNTIME_SHUTDOWN_SECS),
         // Every dial is one turn of Pingora's proxy loop, so the loop is
         // sized for the address fallbacks within each allowed attempt. The
         // handler still starts at most `MAX_ATTEMPTS_PER_REQUEST` attempts.
@@ -691,12 +706,8 @@ fn warn_unsupported_global_queue_interval(runtime: &RuntimeOptions) {
 )]
 mod tests {
     use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::atomic::{AtomicBool, Ordering},
         thread,
-        time::Instant,
     };
 
     use super::*;
@@ -709,49 +720,57 @@ mod tests {
     const PHASE_DEADLINE: Duration = Duration::from_secs(10); // 10 s
 
     #[test]
-    fn build_http_server_returns_bootstrapped_server() {
-        let server = build_http_server(30, &RuntimeOptions::default());
-        assert_eq!(
-            server.configuration.grace_period_seconds,
-            Some(5),
-            "grace period should be capped at 5 s"
-        );
-        assert_eq!(
-            server.configuration.graceful_shutdown_timeout_seconds,
-            Some(25),
-            "drain should get the remainder of the shutdown timeout"
-        );
+    fn full_drain_window_precedes_a_fixed_runtime_timeout() {
+        for timeout in [1, 5, 30, 3_600] {
+            let conf = build_server_conf(timeout, 1, &RuntimeOptions::default());
+            assert_eq!(conf.grace_period_seconds, Some(timeout), "full request drain");
+            assert_eq!(conf.graceful_shutdown_timeout_seconds, Some(5), "bounded blocking work");
+        }
     }
 
     #[test]
-    /// The drain delay is subtracted from the shutdown budget.
-    fn new_subtracts_drain_delay_from_shutdown_budget() {
-        let yaml = format!(
-            "{}\nshutdown_timeout_secs: 30\nshutdown_drain_delay_secs: 10\n",
-            crate::config::DEFAULT_CONFIG
-        );
-        let config = Config::from_yaml(&yaml).unwrap();
+    fn readiness_handoff_is_separate_from_the_drain_window() -> Result<(), crate::ProxyError> {
+        let mut config = Config::from_yaml(crate::config::DEFAULT_CONFIG)?;
+        config.shutdown_drain_delay_secs = 10;
+
         let runtime = PingoraServerRuntime::new(&config);
-        assert_eq!(runtime.server.configuration.grace_period_seconds, Some(5));
+        assert_eq!(runtime.shutdown_drain_delay, Duration::from_secs(10), "readiness delay");
+        assert_eq!(
+            runtime.server.configuration.grace_period_seconds,
+            Some(30),
+            "default drain"
+        );
         assert_eq!(
             runtime.server.configuration.graceful_shutdown_timeout_seconds,
-            Some(15),
-            "the drain delay must come out of the shutdown budget"
+            Some(5),
+            "runtime timeout is independent of the readiness delay"
         );
+        Ok(())
     }
 
     #[test]
-    fn build_server_conf_short_timeout_has_no_drain() {
-        let conf = build_server_conf(3, 1, &RuntimeOptions::default());
-        let grace = conf.grace_period_seconds.unwrap();
-        let drain = conf.graceful_shutdown_timeout_seconds.unwrap();
-        assert_eq!(grace, 3, "grace should take the whole short timeout");
-        assert_eq!(drain, 0, "drain should be zero for a short timeout");
-        assert_eq!(
-            grace.saturating_add(drain),
-            3,
-            "grace plus drain should equal shutdown_timeout_secs"
+    fn drain_tracks_work_per_runtime_until_the_last_receiver_drops() {
+        let lifecycle = LifecycleHandle::new();
+        let first = lifecycle.track_work();
+        let second = lifecycle.clone().track_work();
+        lifecycle.begin_drain();
+
+        assert!(
+            wait_for_idle(&LifecycleHandle::new(), PHASE_DEADLINE),
+            "independent runtime"
         );
+        drop(first);
+        assert!(!lifecycle.drain_signal().is_closed(), "another operation is active");
+        drop(second);
+        assert!(wait_for_idle(&lifecycle, PHASE_DEADLINE), "all work completed");
+    }
+
+    #[test]
+    fn exhausted_drain_budget_signals_remaining_work() {
+        let lifecycle = LifecycleHandle::new();
+        let session = lifecycle.track_work();
+        assert!(!wait_for_idle(&lifecycle, Duration::ZERO), "no budget remains");
+        assert!(*session.borrow(), "a session outliving the drain should stop");
     }
 
     #[test]

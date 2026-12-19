@@ -205,6 +205,10 @@ pub(crate) struct PingoraTcpProxy {
     /// Shared group, process and descriptor admission gate.
     admission_gate: Arc<TcpAdmissionGate>,
 
+    /// Server drain for registered Pingora sessions.
+    #[cfg(feature = "pingora")]
+    pub(super) lifecycle: Option<praxis_core::server::LifecycleHandle>,
+
     /// TLS handshakes admitted before Pingora's shared serving callback.
     #[cfg(feature = "pingora")]
     pending: Arc<PendingAdmissions>,
@@ -255,6 +259,8 @@ impl PingoraTcpProxy {
             allow_private_upstreams,
             cluster,
             admission_gate: Arc::new(TcpAdmissionGate::new(connection_semaphore, max_duration)),
+            #[cfg(feature = "pingora")]
+            lifecycle: None,
             #[cfg(feature = "pingora")]
             pending: Arc::new(PendingAdmissions::new()),
             default_listener_name,
@@ -669,7 +675,14 @@ impl ServerApp for PingoraTcpProxy {
             warn!(remote = %remote_addr, "TLS admission handoff missing or TCP admission rejected");
             return None;
         };
-        Box::pin(self.serve_connection(session, (&remote_addr, &local_addr), shutdown, admission)).await;
+        // Pingora broadcasts shutdown when listeners stop accepting. Existing
+        // sessions can still forward until the runtime's drain expires.
+        let drain = self
+            .lifecycle
+            .as_ref()
+            .map(praxis_core::server::LifecycleHandle::track_work);
+        let stop = drain.as_ref().unwrap_or(shutdown);
+        Box::pin(self.serve_connection(session, (&remote_addr, &local_addr), stop, admission)).await;
         None
     }
 }
