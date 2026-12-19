@@ -131,7 +131,7 @@ impl StickySessionsFilter {
         }))
     }
 
-    /// Skip session lookup and binding when the adapter bypasses the selected cluster.
+    /// Only bind sessions for a cluster the adapter contacted.
     fn cluster_config<'a>(&'a self, ctx: &HttpFilterContext<'_>) -> Option<&'a Arc<ClusterSessionConfig>> {
         self.configs.get(ctx.attributed_cluster_name()?)
     }
@@ -379,7 +379,11 @@ impl HttpFilter for StickySessionsFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let Some(cfg) = self.cluster_config(ctx) else {
+        let Some(cfg) = ctx.cluster_name().and_then(|name| self.configs.get(name)) else {
+            return Ok(FilterAction::Continue);
+        };
+        // Header lookups refresh sliding expiry even when CONNECT bypasses the cluster.
+        if !matches!(cfg.persistence, PersistenceConfig::Header { .. }) && ctx.attributed_cluster_name().is_none() {
             return Ok(FilterAction::Continue);
         };
 
