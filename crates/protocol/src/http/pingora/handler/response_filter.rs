@@ -48,6 +48,7 @@ pub(super) async fn execute(
     let is_final = super::fail_to_proxy::is_final_response(upstream_response);
     if is_final {
         ctx.upstream_response_status = Some(upstream_response.status.as_u16());
+        ctx.response_endpoint_index = ctx.selected_endpoint_index;
         praxis_core::subrequest::record_http_client_status(
             &ctx.upstream_client_span,
             upstream_response.status.as_u16(),
@@ -302,57 +303,22 @@ async fn run_response_pipeline(
 /// back to `ctx`, returning the result plus whether a filter reported a
 /// header change; `None` when no request snapshot exists. The
 /// backend-neutral core of `run_response_pipeline`.
-#[expect(clippy::too_many_lines, reason = "writeback destructuring")]
 pub(in crate::http) async fn run_response_filters(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
     resp: &mut praxis_filter::Response,
 ) -> Option<(Result<FilterAction, FilterError>, bool)> {
     let baseline_response_body_mode = ctx.response_body_mode;
-    let (
-        r,
-        headers_modified,
-        response_body_mode,
-        cluster,
-        extensions,
-        filter_metadata,
-        filter_state,
-        executed_branch_filters,
-        executed_indices,
-        body_done,
-        attempted_endpoints,
-        endpoint_lease,
-    ) = {
-        let mut fctx = ctx.filter_context_for(pipeline, Some(resp))?;
-        let r = pipeline.execute_http_response(&mut fctx).await;
-        (
-            r,
-            fctx.response_headers_modified,
-            fctx.response_body_mode,
-            fctx.cluster,
-            fctx.extensions,
-            fctx.filter_metadata,
-            fctx.filter_state,
-            fctx.executed_branch_filters,
-            fctx.executed_filter_indices,
-            fctx.body_done_indices,
-            fctx.attempted_endpoints,
-            fctx.endpoint_lease,
-        )
-    };
+    let mut loan = ctx.lend_filter_context(pipeline, Some(resp))?;
+    let result = pipeline.execute_http_response(&mut loan.context).await;
+    loan.context.response_header = None;
+    let headers_modified = loan.context.response_headers_modified;
+    let response_body_mode = loan.context.response_body_mode;
+    drop(loan);
     let headers_modified = strip_no_content_framing(resp) || headers_modified;
-    ctx.cluster = cluster;
     ctx.response_body_mode =
         clamp_body_mode_to_ceiling(response_body_mode, baseline_response_body_mode, pipeline.buffer_cap());
-    ctx.extensions = extensions;
-    ctx.filter_metadata = filter_metadata;
-    ctx.filter_state = filter_state;
-    ctx.cached_executed_branch_filters = executed_branch_filters;
-    ctx.cached_executed_filter_indices = executed_indices;
-    ctx.cached_body_done_indices = body_done;
-    ctx.attempted_endpoints = attempted_endpoints;
-    ctx.endpoint_lease = endpoint_lease;
-    Some((r, headers_modified))
+    Some((result, headers_modified))
 }
 
 /// Remove forbidden switching and 204 framing after filters have had their last header edit.
@@ -747,6 +713,24 @@ mod tests {
         let result = execute(&pipeline, &mut upstream_response, &mut ctx).await;
 
         assert!(result.is_ok(), "empty pipeline should pass through without error");
+    }
+
+    #[tokio::test]
+    async fn reselected_expiry_retains_the_endpoint_of_the_last_final_status() {
+        let pipeline = make_pipeline();
+        let mut ctx = make_ctx();
+        let mut first = pingora_http::ResponseHeader::build(503, None).unwrap();
+        ctx.selected_endpoint_index = Some(0);
+        execute(&pipeline, &mut first, &mut ctx).await.unwrap();
+        ctx.selected_endpoint_index = Some(1);
+        let mut interim = pingora_http::ResponseHeader::build(103, None).unwrap();
+        execute(&pipeline, &mut interim, &mut ctx).await.unwrap();
+        assert_eq!(ctx.upstream_response_status, Some(503));
+        assert_eq!(ctx.response_endpoint_index, Some(0));
+        let mut final_head = pingora_http::ResponseHeader::build(502, None).unwrap();
+        execute(&pipeline, &mut final_head, &mut ctx).await.unwrap();
+        assert_eq!(ctx.upstream_response_status, Some(502));
+        assert_eq!(ctx.response_endpoint_index, Some(1));
     }
 
     #[tokio::test]

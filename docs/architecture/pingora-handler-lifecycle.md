@@ -351,9 +351,10 @@ It skips when `connection_upgraded` is set (WebSocket frames) or when
 `!caps.needs_response_body` (no filter needs the response body). Otherwise
 the body mode dispatch (SizeLimit, StreamBuffer, Stream) matches
 `request_body_filter`, in the response direction.
-`lend_response_body_context` lends request state and the saved response
-header snapshot to the hooks; the returned `ResponseBodyLoan` gives them back
-when it drops, including when a hook is cancelled.
+Upload, response header and response body hooks use `lend_filter_context`.
+Its guard returns the original deadline, endpoint lease, byte counts and filter
+state even when the proxy cancels a pending hook. Response body conditions also
+see the saved response header snapshot.
 
 The hooks race `run_response_until_downstream_closes`: on HTTP/2 it watches
 the stream for a reset, and on HTTP/1.x it probes with `read_body_or_idle`
@@ -417,8 +418,9 @@ The `logging` hook records the outcome of every completed request:
 
 1. Looks up the cluster name and selected endpoint index from the context.
 2. Gets the `ClusterHealthEntry` from the pipeline's health registry.
-3. Counts upstream errors and status >= 500 as failures, everything else as
-   success.
+3. Counts upstream errors and status >= 500 as failures. A local gRPC
+   deadline leaves both counters unchanged, even after successful messages.
+   An upstream 5xx still counts if the deadline later interrupts its body.
 4. Calls `record_failure` or `record_success` with the configured threshold.
    When consecutive failures reach `passive_unhealthy_threshold`, the
    endpoint is marked unhealthy; when consecutive successes reach
@@ -427,7 +429,7 @@ The `logging` hook records the outcome of every completed request:
 The cluster name falls back from `ctx.cluster` to `ctx.metrics_cluster`,
 because filter context construction may have consumed `ctx.cluster`.
 
-Source: `mod.rs` (`record_passive_health`,
+Source: `health_util.rs` (`record_passive_health`,
 `apply_passive_threshold`)
 
 ## Retry Logic

@@ -366,7 +366,10 @@ pub struct PingoraRequestCtx {
     /// for passive health recording in the `logging` hook.
     pub upstream_response_status: Option<u16>,
 
-    /// How the upstream gRPC call ended.
+    /// Endpoint that supplied the retained status, even after retry reselection.
+    pub(in crate::http) response_endpoint_index: Option<usize>,
+
+    /// How the gRPC call ended, including expiry before status delivery.
     ///
     /// Captured from the response trailers, or from the response header
     /// block of a Trailers-Only response. Held here rather than in the
@@ -491,6 +494,9 @@ pub struct PingoraRequestCtx {
     /// series that is never removed.
     pub(crate) upstream_is_forward_destination: bool,
 
+    /// The local deadline ended the request before an upstream failure.
+    pub(in crate::http) local_deadline_expired: bool,
+
     /// Set in the logging phase when the client went away before the
     /// upstream answered, so the cleanup response pass does not report the
     /// upstream as reached and a circuit breaker releases instead of
@@ -555,7 +561,7 @@ macro_rules! filter_context {
             response_body_mode: $ctx.response_body_mode,
             response_header: $response_header,
             response_headers_modified: false,
-            upstream_reached: $ctx.upstream_contacted && !$ctx.ended_by_client,
+            upstream_reached: $ctx.upstream_contacted && !$ctx.ended_by_client && !$ctx.local_deadline_expired,
             rewritten_path: $ctx.rewritten_path.take(),
             selected_endpoint_index: $ctx.selected_endpoint_index,
             attempted_endpoints: std::mem::take(&mut $ctx.attempted_endpoints),
@@ -573,6 +579,28 @@ macro_rules! filter_context {
 }
 
 impl PingoraRequestCtx {
+    /// Return an admission if the next attempt has yet to dispatch.
+    pub(in crate::http) fn refund_pending_retry(&mut self) {
+        if let Some(lease) = self.pending_backoff.take().and(self.cluster_admission.as_ref()) {
+            lease.state().refund_retry();
+        }
+    }
+
+    /// Replace an undelivered status while keeping incomplete calls without a status.
+    pub(in crate::http) fn record_local_expiry(&mut self) {
+        self.local_deadline_expired = true;
+        self.refund_pending_retry();
+        if matches!(self.extensions.get::<praxis_core::grpc::GrpcDeadline>(), Some(end) if end.is_expired()) {
+            self.response_delivery_complete = false;
+            if self.grpc_completion.is_some() {
+                let mut trailers = http::HeaderMap::new();
+                let code = praxis_core::grpc::GrpcStatusCode::DeadlineExceeded;
+                trailers.insert("grpc-status", code.as_header_value());
+                self.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
+            }
+        }
+    }
+
     /// Record the downstream connection's client and local addresses.
     ///
     /// IPv4-mapped IPv6 addresses are normalized to IPv4, and `client_addr`
@@ -662,23 +690,17 @@ impl PingoraRequestCtx {
         Some((filter_context!(self, pipeline, request, None), response_header))
     }
 
-    /// Lend request state to a response-body filter context until the loan drops.
-    ///
-    /// Like [`response_body_context_for`], but every field the context takes
-    /// from `self` goes back when the returned [`ResponseBodyLoan`] drops,
-    /// whether the body hooks returned, unwound, or were cancelled.
-    ///
-    /// Returns `None` when `request_snapshot` is not set.
-    ///
-    /// [`response_body_context_for`]: Self::response_body_context_for
-    pub(crate) fn lend_response_body_context<'a>(
+    /// Restore request state on return or cancellation of a filter hook.
+    pub(crate) fn lend_filter_context<'a>(
         &'a mut self,
         pipeline: &'a FilterPipeline,
-    ) -> Option<ResponseBodyLoan<'a>> {
+        response_header: Option<&'a mut Response>,
+    ) -> Option<FilterContextLoan<'a>> {
         let request = self.request_snapshot.as_ref()?;
-        let context = filter_context!(self, pipeline, request, None);
-        Some(ResponseBodyLoan {
+        let context = filter_context!(self, pipeline, request, response_header);
+        Some(FilterContextLoan {
             context,
+            pipeline,
             response_header: self.response_header_snapshot.as_ref(),
             home: LoanHome {
                 attempted_endpoints: &mut self.attempted_endpoints,
@@ -692,6 +714,7 @@ impl PingoraRequestCtx {
                 filter_results: &mut self.filter_results,
                 filter_state: &mut self.filter_state,
                 pre_read_mutations: &mut self.pre_read_mutations,
+                request_body_bytes: &mut self.request_body_bytes,
                 response_body_bytes: &mut self.response_body_bytes,
                 rewritten_path: &mut self.rewritten_path,
                 structured_metadata: &mut self.structured_metadata,
@@ -748,25 +771,25 @@ impl PingoraRequestCtx {
     }
 }
 
-/// A response-body filter context holding state lent by [`PingoraRequestCtx`].
-///
-/// The context borrows the request snapshot, so the fields it takes are
-/// borrowed one by one beside it rather than through `&mut` on the whole
-/// request context. `Drop` is the only write-back: a body hook that
-/// unwinds (or, once body hooks await, a cancelled call) still returns
-/// the state that `logging()`, completion observers, and bandwidth
-/// accounting read afterwards.
-pub(crate) struct ResponseBodyLoan<'a> {
-    /// Filter context the body hooks run against.
+/// Borrows fields separately so the snapshot stays available while the hook runs.
+pub(crate) struct FilterContextLoan<'a> {
+    /// Context for the current hook.
     pub(crate) context: praxis_filter::HttpFilterContext<'a>,
     /// Response head saved during the response phase, for `response_conditions`.
     pub(crate) response_header: Option<&'a Response>,
+    /// Pipeline to consult if the response hook is cancelled.
+    pipeline: &'a FilterPipeline,
     /// Where each lent field returns on drop.
     home: LoanHome<'a>,
 }
 
-impl Drop for ResponseBodyLoan<'_> {
+impl Drop for FilterContextLoan<'_> {
     fn drop(&mut self) {
+        if let Some(head) = self.context.response_header.take()
+            && matches!(self.context.extensions.get::<praxis_core::grpc::GrpcDeadline>(), Some(end) if end.is_expired())
+        {
+            praxis_filter::CircuitBreakerFilter::settle_cancelled(self.pipeline, &mut self.context, head);
+        }
         self.home.restore(&mut self.context);
     }
 }
@@ -795,6 +818,8 @@ struct LoanHome<'a> {
     filter_state: &'a mut std::collections::HashMap<usize, Box<dyn std::any::Any + Send + Sync>>,
     /// Home of [`PingoraRequestCtx::pre_read_mutations`].
     pre_read_mutations: &'a mut Vec<TrustedHeaderMutation>,
+    /// Home of [`PingoraRequestCtx::request_body_bytes`].
+    request_body_bytes: &'a mut u64,
     /// Home of [`PingoraRequestCtx::response_body_bytes`].
     response_body_bytes: &'a mut u64,
     /// Home of [`PingoraRequestCtx::rewritten_path`].
@@ -819,6 +844,7 @@ impl LoanHome<'_> {
         *self.filter_results = std::mem::take(&mut context.filter_results);
         *self.filter_state = std::mem::take(&mut context.filter_state);
         *self.pre_read_mutations = std::mem::take(&mut context.pre_read_mutations);
+        *self.request_body_bytes = context.request_body_bytes;
         *self.response_body_bytes = context.response_body_bytes;
         *self.rewritten_path = context.rewritten_path.take();
         *self.structured_metadata = std::mem::take(&mut context.structured_metadata);
@@ -891,6 +917,7 @@ impl Default for PingoraRequestCtx {
             response_body_released: false,
             response_header_snapshot: None,
             upstream_response_status: None,
+            response_endpoint_index: None,
             grpc_completion: None,
             response_phase_done: false,
             response_delivery_complete: false,
@@ -921,6 +948,7 @@ impl Default for PingoraRequestCtx {
             tcp_connect_probe: None,
             upstream_contacted: false,
             upstream_is_forward_destination: false,
+            local_deadline_expired: false,
             ended_by_client: false,
         }
     }
@@ -947,6 +975,33 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    #[test]
+    fn local_expiry_replaces_only_a_captured_grpc_completion() {
+        use praxis_core::grpc::{GrpcCompletion, GrpcDeadline, GrpcStatusCode};
+
+        let mut ctx = default_ctx();
+        ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
+        ctx.record_local_expiry();
+        assert!(
+            ctx.grpc_completion.is_none(),
+            "an incomplete call has no captured status"
+        );
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", "0".parse().unwrap());
+        trailers.insert("grpc-message", "upstream".parse().unwrap());
+        trailers.insert("grpc-status-details-bin", "YQ==".parse().unwrap());
+        ctx.grpc_completion = GrpcCompletion::from_headers(&trailers);
+        ctx.response_delivery_complete = true;
+        ctx.record_local_expiry();
+        assert!(!ctx.response_delivery_complete);
+        let completion = ctx.grpc_completion.unwrap();
+        assert_eq!(completion.code(), Some(GrpcStatusCode::DeadlineExceeded));
+        assert_eq!(completion.raw_code(), 4);
+        assert!(completion.message().is_none());
+        assert!(completion.status_details_bin().is_none());
+    }
 
     #[test]
     fn default_state_has_no_client_addr() {

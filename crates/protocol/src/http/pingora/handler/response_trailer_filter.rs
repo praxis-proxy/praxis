@@ -46,7 +46,7 @@ pub(in crate::http) async fn filter_trailers(
     }?;
     // The loan returns every durable channel when it drops, as the body
     // phase does, so a filter's results and metadata reach the logging phase.
-    let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
+    let Some(mut loan) = ctx.lend_filter_context(pipeline, None) else {
         return Ok((synthetic_body, None));
     };
     let original_trailers = trailers.clone();
@@ -277,6 +277,61 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(result, TrailerOutcome::Convert(bytes) if bytes.as_ref() == b"tailconverted"));
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn deadline_bound_trailers_abort_before_forwarding_or_convert_once() {
+        use arc_swap::ArcSwap;
+        use pingora_proxy::{ProxyHttp as _, Session};
+        use praxis_core::{grpc::GrpcDeadline, server::LifecycleHandle};
+
+        let handler = super::super::PingoraHttpHandler::new(
+            Arc::new(ArcSwap::from_pointee(probe_pipeline(ProbeMode::Convert))),
+            None,
+            None,
+            None,
+            "test".into(),
+            #[cfg(feature = "forward-proxy")]
+            None,
+            LifecycleHandle::new(),
+        );
+        for seconds in [0, 60] {
+            let mut ctx = probe_context();
+            let (mut client, server) = tokio::io::duplex(1024);
+            tokio::io::AsyncWriteExt::write_all(&mut client, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut session = Session::new_h1(Box::new(server));
+            assert!(session.read_request().await.unwrap());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            ctx.extensions.insert(GrpcDeadline::new(deadline, false, false));
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            let result = handler
+                .upstream_response_trailer_filter(&mut session, &mut trailers, &mut ctx)
+                .await;
+            if seconds == 0 {
+                assert!(result.is_err());
+                assert!(ctx.local_deadline_expired);
+                assert!(!ctx.response_delivery_complete);
+            } else {
+                result.unwrap();
+                let body = handler
+                    .response_trailer_filter(&mut session, &mut trailers, &mut ctx)
+                    .await
+                    .unwrap();
+                assert_eq!(body.as_deref(), Some(&b"tailconverted"[..]));
+                assert!(
+                    handler
+                        .response_trailer_filter(&mut session, &mut trailers, &mut ctx)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            drop(ctx);
+        }
     }
 
     #[test]

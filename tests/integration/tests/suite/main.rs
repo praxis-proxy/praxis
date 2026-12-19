@@ -81,6 +81,7 @@ mod fips;
 #[cfg(feature = "forward-proxy")]
 mod forward_proxy;
 mod grpc_access_log;
+mod grpc_deadline;
 mod guardrails;
 mod health_check;
 mod hot_reload;

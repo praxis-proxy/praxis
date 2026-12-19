@@ -432,7 +432,7 @@ pub struct HttpFilterContext<'a> {
     /// [`filter_results`]: Self::filter_results
     pub filter_metadata: FilterMetadata,
 
-    /// How the upstream gRPC call ended.
+    /// How the gRPC call ended, including local expiry during status delivery.
     ///
     /// Read from the response trailers, or from the response header
     /// block of a Trailers-Only response. `None` for a non-gRPC
@@ -1099,10 +1099,7 @@ impl HttpFilterContext<'_> {
         self.extensions.insert(PendingStreamChunks::new(max_retained_bytes));
     }
 
-    /// How the upstream gRPC call ended, if this was a gRPC call.
-    ///
-    /// Only populated once the upstream response trailers have been
-    /// seen, so it is always `None` during the request phase.
+    /// The gRPC completion, including local expiry that superseded an undelivered status.
     pub fn grpc_completion(&self) -> Option<&praxis_core::grpc::GrpcCompletion> {
         self.grpc_completion.as_ref()
     }

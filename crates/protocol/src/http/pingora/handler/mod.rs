@@ -863,6 +863,27 @@ mod tests {
     }
 
     #[test]
+    fn local_deadline_neither_increments_nor_clears_a_failure_streak() {
+        let (pipeline, mut ctx) = make_passive_scenario(Some(2), Some(1));
+        let endpoint = &pipeline.health_registry().unwrap()["test-cluster"].endpoints()[0];
+        let timeout = pingora_core::Error::new_up(pingora_core::ErrorType::ReadTimedout);
+        health_util::record_passive_health(&pipeline, Some(&timeout), &ctx);
+        ctx.local_deadline_expired = true;
+        for status in [None, Some(200)] {
+            ctx.upstream_response_status = status;
+            health_util::record_passive_health(&pipeline, Some(&timeout), &ctx);
+            assert!(endpoint.is_healthy(), "local cancellation must not count as failure");
+        }
+        health_util::record_passive_health(&pipeline, None, &ctx);
+        ctx.upstream_response_status = Some(503);
+        health_util::record_passive_health(&pipeline, None, &ctx);
+        assert!(
+            !endpoint.is_healthy(),
+            "trailer cancellation without a transport error must preserve the first failure so the 503 counts as the second"
+        );
+    }
+
+    #[test]
     fn passive_health_downstream_error_does_not_reset_failure_streak() {
         let (pipeline, ctx) = make_passive_scenario(Some(2), Some(1));
         let mut upstream_err = make_error();
@@ -1312,7 +1333,7 @@ mod tests {
 
     #[test]
     fn write_back_transfers_fields() {
-        let mut ctx = PingoraRequestCtx::default();
+        let mut ctx = make_fallback_ctx();
 
         let mut extensions = RequestExtensions::new();
         extensions.insert(42_u32);
@@ -1325,25 +1346,24 @@ mod tests {
             .insert("key", "val")
             .expect("entry must fit in the filter's metadata");
 
-        let output = body_util::BodyFilterOutput {
-            cluster: Some(Arc::from("test-cluster")),
-            upstream: Some(Upstream {
-                address: Arc::from("10.0.0.1:80"),
-                authority: None,
-                base_path: None,
-                connection: Arc::new(ConnectionOptions::default()),
-                tls: None,
-            }),
-            extensions,
-            attempted_endpoints: Vec::new(),
-            endpoint_lease: None,
-            filter_metadata,
-            filter_state,
-            executed_branch_filters: vec![false, true, true],
-            executed_filter_indices: vec![true, false],
-            body_done_indices: vec![false, true],
-        };
-        output.write_back(&mut ctx);
+        let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+        let mut loan = ctx.lend_filter_context(&pipeline, None).unwrap();
+        let output = &mut loan.context;
+        output.cluster = Some(Arc::from("test-cluster"));
+        output.upstream = Some(Upstream {
+            address: Arc::from("10.0.0.1:80"),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(ConnectionOptions::default()),
+            tls: None,
+        });
+        output.extensions = extensions;
+        output.filter_metadata = filter_metadata;
+        output.filter_state = filter_state;
+        output.executed_branch_filters = vec![false, true, true];
+        output.executed_filter_indices = vec![true, false];
+        output.body_done_indices = vec![false, true];
+        drop(loan);
 
         assert_eq!(ctx.cluster.as_deref(), Some("test-cluster"));
         assert!(ctx.upstream.is_some(), "upstream should transfer");

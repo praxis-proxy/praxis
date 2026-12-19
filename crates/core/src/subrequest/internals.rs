@@ -556,6 +556,7 @@ pub(super) fn ensure_host_header(headers: &mut HeaderMap, address: SocketAddr) -
 /// [`SubRequestError::Io`] and its class recorded on `progress`.
 pub(super) fn transport_error(err: EgressError, progress: Option<&RequestProgress>) -> SubRequestError {
     let failure = match &err {
+        EgressError::SetupTimeout(..) => None,
         EgressError::Refused(_) => Some(ExchangeFailure::Refused),
         EgressError::Aborted(_) => Some(ExchangeFailure::Aborted),
         EgressError::InvalidRequest(_) | EgressError::Connect(_) | EgressError::Io(_) | EgressError::Unavailable => {
@@ -567,7 +568,7 @@ pub(super) fn transport_error(err: EgressError, progress: Option<&RequestProgres
     }
     match err {
         EgressError::InvalidRequest(message) => SubRequestError::InvalidRequest(message),
-        EgressError::Connect(message) => SubRequestError::Connect(message),
+        EgressError::Connect(message) | EgressError::SetupTimeout(_, message) => SubRequestError::Connect(message),
         EgressError::Io(message) | EgressError::Refused(message) | EgressError::Aborted(message) => {
             SubRequestError::Io(message)
         },

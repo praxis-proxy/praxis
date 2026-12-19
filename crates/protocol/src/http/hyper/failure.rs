@@ -40,6 +40,8 @@ pub(super) struct Failure {
 
     /// What kind of failure it was.
     pub(super) kind: FailureKind,
+    /// Absolute expiry of an upstream read timer, independent of the poll time.
+    pub(super) read_due: Option<std::time::Instant>,
 }
 
 impl Failure {
@@ -48,6 +50,7 @@ impl Failure {
         Self {
             detail: detail.into(),
             kind,
+            read_due: None,
         }
     }
 
@@ -61,6 +64,7 @@ impl Failure {
     pub(super) fn connect(err: &EgressError) -> Self {
         let kind = match err {
             EgressError::Connect(message) => connect_kind(message),
+            EgressError::SetupTimeout(..) => FailureKind::ConnectTimeout,
             EgressError::Io(message) | EgressError::Refused(message) | EgressError::Aborted(message) => {
                 exchange_kind(message)
             },
@@ -88,6 +92,7 @@ impl Failure {
                 exchange_kind(message)
             },
             EgressError::Connect(message) => connect_kind(message),
+            EgressError::SetupTimeout(..) => FailureKind::ConnectTimeout,
             EgressError::InvalidRequest(_) | EgressError::Unavailable => FailureKind::Internal,
             _ => FailureKind::ReadError,
         };
@@ -131,11 +136,13 @@ impl Failure {
     }
 
     /// An upstream read that outlasted the cluster's read timeout.
-    pub(super) fn read_timeout(limit: Duration) -> Self {
-        Self::new(
+    pub(super) fn read_timeout(limit: Duration, read_due: Option<std::time::Instant>) -> Self {
+        let mut failure = Self::new(
             FailureKind::ReadTimeout,
             format!("upstream read timeout ({} ms) expired", limit.as_millis()),
-        )
+        );
+        failure.read_due = read_due;
+        failure
     }
 
     /// How the retry policy classifies the failure.
@@ -531,7 +538,7 @@ mod tests {
     #[test]
     fn metric_error_types_follow_the_failure_kind() {
         let refused = Failure::connect(&EgressError::Connect("connection refused".to_owned()));
-        let timeout = Failure::read_timeout(Duration::from_millis(5));
+        let timeout = Failure::read_timeout(Duration::from_millis(5), None);
         let client = Failure::downstream(FailureKind::DownstreamClosed, "gone");
 
         assert_eq!(

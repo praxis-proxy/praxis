@@ -1164,7 +1164,7 @@ fn bind_pipeline_slow_start(filters: &[PipelineFilter], registry: &Arc<crate::Sl
 /// detection, terminal-filter detection, referenced-file discovery, insecure
 /// option application) so a filter buried in a branch is treated exactly like a
 /// top-level one rather than silently skipped.
-fn for_each_pipeline_filter(filters: &[PipelineFilter], visit: &mut dyn FnMut(&PipelineFilter)) {
+pub(crate) fn for_each_pipeline_filter(filters: &[PipelineFilter], visit: &mut dyn FnMut(&PipelineFilter)) {
     for pf in filters {
         visit(pf);
         for branch in &pf.branches {

@@ -1424,14 +1424,16 @@ fn deferred_record_gates_grpc_by_mapped_status_class() {
     let req = grpc_request();
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.grpc_completion = grpc_completion("13");
-    let logged_error = capture_logs(|| {
-        let _claimed = filter.emit_deferred_record(&ctx, 200);
-    });
-    assert!(
-        logged_error.contains("access"),
-        "a gRPC INTERNAL error maps to 5xx and must log despite the HTTP 200: {logged_error:?}"
-    );
+    for completion in [grpc_completion("13"), grpc_completion("4")] {
+        ctx.grpc_completion = completion;
+        let logged_error = capture_logs(|| {
+            let _claimed = filter.emit_deferred_record(&ctx, 200);
+        });
+        assert!(
+            logged_error.contains("access"),
+            "gRPC INTERNAL and DEADLINE_EXCEEDED map to 5xx despite HTTP 200: {logged_error:?}"
+        );
+    }
 
     ctx.grpc_completion = grpc_completion("0");
     let logged_ok = capture_logs(|| {

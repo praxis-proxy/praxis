@@ -79,6 +79,10 @@ pub enum EgressError {
     #[error("connect failed: {0}")]
     Connect(String),
 
+    /// The TCP or total setup timer expired at this instant.
+    #[error("connect failed: {1}")]
+    SetupTimeout(std::time::Instant, String),
+
     /// The exchange failed after the connection was established.
     #[error("exchange failed: {0}")]
     Io(String),

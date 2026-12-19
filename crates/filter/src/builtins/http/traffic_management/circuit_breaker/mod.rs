@@ -253,6 +253,21 @@ pub struct CircuitBreakerFilter {
 }
 
 impl CircuitBreakerFilter {
+    /// Settle eligible server errors when a deadline interrupts the reverse response walk.
+    pub fn settle_cancelled(pipeline: &crate::FilterPipeline, ctx: &mut HttpFilterContext<'_>, head: &crate::Response) {
+        crate::pipeline::for_each_pipeline_filter(&pipeline.filters, &mut |entry| {
+            if head.status.is_server_error()
+                && let Some(state) = ctx.filter_state.get_mut(&entry.filter_id)
+                && let Some(active) = state.downcast_mut::<ActiveCircuitToken>()
+                && active.nested_outcome.is_none()
+                && crate::condition::should_execute_response_ref(&entry.response_conditions, head.status, &head.headers)
+                && let Some(token) = active.token.take()
+            {
+                active.breaker.record_failure(token);
+            }
+        });
+    }
+
     /// Create a circuit breaker filter from parsed YAML config.
     ///
     /// # Errors
@@ -351,6 +366,7 @@ impl HttpFilter for CircuitBreakerFilter {
         };
         let breaker = &active.breaker;
 
+        let skipped = ctx.extensions.get::<crate::UnprocessedServerError>().is_some();
         match ctx.response_header.as_ref() {
             Some(resp) if resp.status.is_server_error() => {
                 warn!(cluster = %active.cluster, "recording upstream failure");
@@ -360,7 +376,7 @@ impl HttpFilter for CircuitBreakerFilter {
                 debug!(cluster = %active.cluster, "recording upstream success");
                 breaker.record_success(token);
             },
-            None if ctx.upstream_reached => {
+            None if ctx.upstream_reached || (skipped && active.nested_outcome.is_none()) => {
                 // Reached the upstream but received no response header (a
                 // connect or read failure): a genuine upstream failure.
                 warn!(cluster = %active.cluster, "recording upstream failure (no response header)");
