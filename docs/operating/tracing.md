@@ -55,6 +55,16 @@ and private roots must hold both. Praxis never falls back to disabling peer
 or hostname verification. These settings apply to OTLP/gRPC only; the
 HTTP/protobuf exporter follows its URL scheme.
 
+### Export failures
+
+Look for `BatchSpanProcessor.ExportError` at error level in the configured
+Praxis process log. It means a batch of spans could not be sent to the
+collector. Check the collector endpoint, connectivity, and credentials.
+Praxis reports the first failure and emits at most one of these errors per
+minute. It omits the exporter error text, which can contain collector
+responses or echoed credentials. Normal log-level filtering applies to the
+`opentelemetry_sdk` target.
+
 ## Context propagation
 
 With `otel` enabled and an exporter configured, Praxis validates a single
