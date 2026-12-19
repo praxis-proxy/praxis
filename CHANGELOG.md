@@ -132,6 +132,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   praxis-proxy/policy commit, and `deny.toml` no longer allows a git source.
   See the [PPE 0.9.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.9.0/CHANGELOG.md#090---2026-12-17).
 
+- **Breaking:** the `policy` filter no longer fills `agent.session_id` from
+  `X-Session-Id`. To keep separate policy sessions, issue verified JWTs with
+  distinct mapped `session_id` claims. Otherwise PPE uses the authenticated
+  identity to derive the session. Calls that resolve to the same policy
+  session share its labels. Praxis does not migrate labels from earlier
+  session keys.
+
 - **Breaking:** a `policy` filter config fails to load when an
   `identity/jwt` resolver runs in a mode other than `sequential` or
   `disabled`, when an `oauth/introspection` resolver sets neither

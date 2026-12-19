@@ -200,14 +200,10 @@
 //!
 //! # Sessions and taint
 //!
-//! `taint(label, session)` records a label that persists across requests
-//! in the same session; a later route reads it with
-//! `security.labels contains "label"` and acts on it — a cross-tool,
-//! cross-request data-flow control. The session is identified by the
-//! `X-Session-Id` header, which the filter maps to `agent.session_id`;
-//! the engine binds it to the resolved subject as `H(subject : session_id)`, so
-//! the same id under a different subject is a different bucket and taint
-//! never crosses principals.
+//! `taint(label, session)` records a label that persists across requests in
+//! the same session. A later route can read it with
+//! `security.labels contains "label"`. See [`PolicyFilter`] for how PPE
+//! selects a session.
 //!
 //! # Admission at the request head
 //!
