@@ -141,6 +141,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_size_limit_only_charges_an_actual_upstream_failure() {
+        use crate::http::{body_limit::ResponseBodyError, hyper::failure::Failure};
+
+        let failure = Failure::from(ResponseBodyError::SizeLimit);
+        for (upstream, healthy) in [(200, true), (503, false)] {
+            let mut flight = Flight::for_tests(health_pipeline(1));
+            failed_attempt(&mut flight);
+            flight.error = Some(failure.origin());
+            flight.ctx.upstream_response_status = Some(upstream);
+            flight.written_status = failure.classified().status;
+
+            flight.complete().await;
+
+            assert_eq!(
+                endpoint_healthy(&flight.pipeline),
+                healthy,
+                "upstream status {upstream}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn completion_runs_once_however_often_it_is_asked() {
         let mut flight = Flight::for_tests(health_pipeline(2));
         failed_attempt(&mut flight);

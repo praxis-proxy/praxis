@@ -24,6 +24,7 @@ use super::{
         suppress_stream_buffer_chunk,
     },
 };
+use crate::http::body_limit::ResponseBodyError;
 
 // -----------------------------------------------------------------------------
 // Response Body Filters
@@ -53,7 +54,7 @@ pub(super) async fn execute(
             },
         }
     };
-    filtered.map_err(|reason| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason))
+    filtered.map_err(ResponseBodyError::into_pingora)
 }
 
 /// Run the end-of-stream body filters for a response whose upstream head
@@ -105,7 +106,7 @@ pub(in crate::http) async fn run_response_body(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
     ctx: &mut PingoraRequestCtx,
-) -> Result<(), String> {
+) -> Result<(), ResponseBodyError> {
     if ctx.connection_upgraded {
         return Ok(());
     }
@@ -127,13 +128,13 @@ pub(in crate::http) async fn run_response_body(
     if !matches!(ctx.response_body_mode, BodyMode::SizeLimit { .. })
         && exceeds_body_ceiling(pipeline.response_body_ceiling(), ctx.response_body_bytes, body.as_ref())
     {
-        return Err("response body exceeds global body limit".to_owned());
+        return Err(ResponseBodyError::SizeLimit);
     }
 
     match ctx.response_body_mode {
         BodyMode::SizeLimit { max_bytes } => {
             if check_body_size_limit(body.as_ref(), &mut ctx.response_body_bytes, max_bytes) {
-                return Err("response body exceeds maximum size".to_owned());
+                return Err(ResponseBodyError::SizeLimit);
             }
             mark_delivered_at_eos(ctx, end_of_stream);
             return Ok(());
@@ -141,7 +142,7 @@ pub(in crate::http) async fn run_response_body(
 
         BodyMode::StreamBuffer { max_bytes } if !ctx.response_body_released => {
             if accumulate_stream_buffer(body, &mut ctx.response_body_buffer, end_of_stream, max_bytes) {
-                return Err("response body exceeds stream_buffer size limit".to_owned());
+                return Err(ResponseBodyError::SizeLimit);
             }
             if end_of_stream {
                 // The mid-stream chunks were already counted incrementally,
@@ -157,9 +158,9 @@ pub(in crate::http) async fn run_response_body(
     }
 
     let result = {
-        let mut loan = ctx
-            .lend_response_body_context(pipeline)
-            .ok_or_else(|| "request snapshot not set when response body hooks are active".to_owned())?;
+        let mut loan = ctx.lend_response_body_context(pipeline).ok_or_else(|| {
+            ResponseBodyError::Filter("request snapshot not set when response body hooks are active".to_owned())
+        })?;
         let response_header = loan.response_header;
         pipeline
             .execute_http_response_body_with_response_header(&mut loan.context, body, end_of_stream, response_header)
@@ -192,21 +193,21 @@ pub(in crate::http) async fn run_response_body(
             cancel_download_pace(&mut ctx.extensions);
             if let Some(reason) = praxis_filter::connection_close_reason(&ctx.extensions) {
                 tracing::warn!(%reason, "closing connection");
-                return Err(reason.to_owned());
+                return Err(ResponseBodyError::Filter(reason.to_owned()));
             }
             debug!(
                 status = rejection.status,
                 "response body filter rejected response; aborting connection"
             );
-            Err(format!(
+            Err(ResponseBodyError::Filter(format!(
                 "response body filter rejected response with status {}",
                 rejection.status
-            ))
+            )))
         },
         Err(e) => {
             cancel_download_pace(&mut ctx.extensions);
             error!(error = %e, "filter pipeline error during response body");
-            Err(format!("response body filter error: {e}"))
+            Err(ResponseBodyError::Filter(format!("response body filter error: {e}")))
         },
     }
 }
@@ -363,9 +364,10 @@ mod tests {
 
         let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
-        assert!(result.is_err(), "should fail when exceeding size limit");
-        let err = result.unwrap_err();
-        assert!(err.contains("exceeds maximum size"), "error should mention size limit");
+        assert!(
+            matches!(result, Err(ResponseBodyError::SizeLimit)),
+            "the counter must report a local cap"
+        );
     }
     #[tokio::test]
     async fn size_limit_mode_cumulative_exceeds() {
@@ -378,7 +380,10 @@ mod tests {
 
         let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
-        assert!(result.is_err(), "should fail when cumulative size exceeds limit");
+        assert!(
+            matches!(result, Err(ResponseBodyError::SizeLimit)),
+            "cumulative overflow is a local cap"
+        );
     }
 
     #[tokio::test]
@@ -417,11 +422,9 @@ mod tests {
 
         let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
-        assert!(result.is_err(), "should fail when stream buffer exceeds limit");
-        let err = result.unwrap_err();
         assert!(
-            err.contains("stream_buffer size limit"),
-            "error should mention stream_buffer limit"
+            matches!(result, Err(ResponseBodyError::SizeLimit)),
+            "buffer overflow is a local cap"
         );
     }
 
@@ -540,7 +543,7 @@ mod tests {
 
         let result = run_response_body(&pipeline, &mut tail, true, &mut ctx).await;
         assert!(
-            matches!(&result, Err(error) if error.contains("global body limit")),
+            matches!(result, Err(ResponseBodyError::SizeLimit)),
             "a streamed tail cannot bypass the global ceiling"
         );
         assert_eq!(ctx.response_body_bytes, 2, "rejected bytes are not counted");

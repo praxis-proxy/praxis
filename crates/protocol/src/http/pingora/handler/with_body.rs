@@ -34,7 +34,7 @@ use super::connect;
 use super::{
     compression::{adjust_compression, configure_compression},
     connected_to_upstream, fail_to_proxy,
-    health_util::{ended_by_client, record_passive_health},
+    health_util::{ErrorOrigin, ended_by_client, error_origin, record_passive_health},
     hop_by_hop::{self, RemoveHeader as _},
     logging_util::{emit_completion_observers, logging_cleanup},
     metrics_util::emit_request_metrics,
@@ -455,14 +455,14 @@ impl ProxyHttp for PingoraHttpHandler {
                 },
                 Ok(Err(error)) => {
                     debug!(%error, "synthetic response EOF failed; aborting downstream");
-                    abort_trailer_delivery(session, ctx).await;
+                    abort_trailer_delivery(session, ctx, error.error_type()).await;
                     return Ok(None);
                 },
             };
             hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
             let delivery = complete_trailer_task(session, upstream_trailers, ctx, produced).await;
             if delivery.is_err() {
-                abort_trailer_delivery(session, ctx).await;
+                abort_trailer_delivery(session, ctx, metrics::ERROR_TYPE_INTERNAL).await;
             }
             delivery
         }
@@ -589,9 +589,10 @@ impl ProxyHttp for PingoraHttpHandler {
     }
 
     fn suppress_error_log(&self, session: &Session, ctx: &Self::CTX, error: &pingora_core::Error) -> bool {
-        ctx.rejection_cleanup_pending
-            && fail_to_proxy::expected_filter_rejection(error, ctx)
-            && session.response_written().is_some_and(fail_to_proxy::is_final_response)
+        error_origin(error) == ErrorOrigin::Local
+            || (ctx.rejection_cleanup_pending
+                && fail_to_proxy::expected_filter_rejection(error, ctx)
+                && session.response_written().is_some_and(fail_to_proxy::is_final_response))
     }
 
     async fn upstream_request_filter(
@@ -802,10 +803,10 @@ async fn filter_response_body(
 /// oversized original or final body. An empty retained adaptation can be
 /// just a phase marker when its output exceeded the buffer cap. Invalid
 /// upgrades also remain final because Pingora may already have switched
-/// the downstream to opaque tunnel mode after a 101. A downstream that left
-/// is not a reason to ask the upstream again.
+/// the downstream to opaque tunnel mode after a 101. A local size limit
+/// or client disconnect also makes another attempt pointless.
 fn retry_is_final(session: &Session, error: &pingora_core::Error, ctx: &PingoraRequestCtx) -> bool {
-    matches!(error.esource(), pingora_core::ErrorSource::Downstream)
+    error_origin(error) != ErrorOrigin::Other
         || ctx.upgrade_failure.is_some()
         || ctx.pending_rejection.is_some()
         || super::retry::streaming_writer_cannot_replay(ctx)
@@ -819,7 +820,7 @@ async fn run_trailer_hooks(
     pipeline: &FilterPipeline,
     trailers: &mut http::HeaderMap,
     ctx: &mut PingoraRequestCtx,
-) -> std::result::Result<response_trailer_filter::TrailerOutcome, String> {
+) -> std::result::Result<response_trailer_filter::TrailerOutcome, crate::http::body_limit::ResponseBodyError> {
     if pipeline.needs_response_trailers() {
         Box::pin(response_trailer_filter::execute(pipeline, trailers, ctx)).await
     } else {
@@ -878,7 +879,7 @@ async fn complete_trailer_task(
     Ok(match outcome {
         response_trailer_filter::TrailerOutcome::Forward(Some(bytes)) if !bytes.is_empty() && !trailers.is_empty() => {
             debug!("synthetic EOF bytes and trailers require separate Pingora tasks; aborting downstream");
-            abort_trailer_delivery(session, ctx).await;
+            abort_trailer_delivery(session, ctx, metrics::ERROR_TYPE_INTERNAL).await;
             None
         },
         response_trailer_filter::TrailerOutcome::Forward(Some(bytes)) if bytes.is_empty() => None,
@@ -888,10 +889,10 @@ async fn complete_trailer_task(
 }
 
 /// Mark trailer delivery incomplete and terminate the downstream message.
-async fn abort_trailer_delivery(session: &mut Session, ctx: &mut PingoraRequestCtx) {
+async fn abort_trailer_delivery(session: &mut Session, ctx: &mut PingoraRequestCtx, error_type: &'static str) {
     praxis_filter::cancel_download_pace(&mut ctx.extensions);
     ctx.response_delivery_complete = false;
-    ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
+    ctx.stamp_error_type(error_type);
     session.as_downstream_mut().shutdown().await;
 }
 
@@ -1151,7 +1152,7 @@ mod tests {
 
     use super::*;
 
-    #[cfg(feature = "bandwidth")]
+    /// A parsed request ready to receive an HTTP/1 response.
     async fn http1_session() -> (Session, tokio::io::DuplexStream) {
         use tokio::io::AsyncWriteExt as _;
 
@@ -1195,6 +1196,37 @@ mod tests {
             ..PingoraRequestCtx::default()
         };
         (pipeline, ctx)
+    }
+
+    #[tokio::test]
+    async fn response_size_limit_replaces_only_an_uncommitted_response() {
+        let mut pipeline = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
+        pipeline.apply_body_limits(None, Some(1), false).unwrap();
+        for (prior, expected) in [(103, 502), (201, 201)] {
+            let (mut session, _client) = http1_session().await;
+            let header = pingora_http::ResponseHeader::build(prior, None).unwrap();
+            session.write_response_header(Box::new(header), false).await.unwrap();
+            let mut ctx = PingoraRequestCtx {
+                response_body_mode: pipeline.body_capabilities().response_body_mode,
+                ..PingoraRequestCtx::default()
+            };
+            let mut body = Some(Bytes::from_static(b"ab"));
+            let error = filter_response_body(&mut session, &pipeline, &mut body, true, &mut ctx)
+                .await
+                .expect_err("the body must exceed the limit");
+            assert_eq!(
+                error.etype(),
+                &pingora_core::ErrorType::CustomCode("response_size_limit", 502)
+            );
+            let result = fail_to_proxy::execute(&mut session, &error, &mut ctx).await;
+
+            assert_eq!(ctx.error_type, Some("response_size_limit"));
+            assert!(!ctx.response_delivery_complete);
+            drop(ctx);
+            assert_eq!(result.error_code, expected);
+            assert!(!result.can_reuse_downstream);
+            assert_eq!(session.response_written().unwrap().status.as_u16(), expected);
+        }
     }
 
     #[cfg(feature = "bandwidth")]

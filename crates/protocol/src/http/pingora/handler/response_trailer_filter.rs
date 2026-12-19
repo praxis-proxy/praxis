@@ -9,7 +9,7 @@ use bytes::BytesMut;
 use praxis_filter::FilterPipeline;
 use tracing::debug;
 
-use crate::http::pingora::context::PingoraRequestCtx;
+use crate::http::{body_limit::ResponseBodyError, pingora::context::PingoraRequestCtx};
 
 /// Outcome of processing the final body callback and upstream trailers.
 #[cfg(any(feature = "pingora", test))]
@@ -26,7 +26,7 @@ pub(in crate::http) async fn execute(
     pipeline: &FilterPipeline,
     trailers: &mut http::HeaderMap,
     ctx: &mut PingoraRequestCtx,
-) -> Result<TrailerOutcome, String> {
+) -> Result<TrailerOutcome, ResponseBodyError> {
     let (body, replacement) = filter_trailers(pipeline, trailers, ctx).await?;
     Ok(match replacement {
         Some(suffix) => TrailerOutcome::Convert(combine_body_bytes(body, suffix)),
@@ -39,7 +39,7 @@ pub(in crate::http) async fn filter_trailers(
     pipeline: &FilterPipeline,
     trailers: &mut http::HeaderMap,
     ctx: &mut PingoraRequestCtx,
-) -> Result<(Option<Bytes>, Option<Bytes>), String> {
+) -> Result<(Option<Bytes>, Option<Bytes>), ResponseBodyError> {
     let synthetic_body = {
         let pending = TrailersPending::mark(ctx);
         dispatch_synthetic_eof(pipeline, pending.ctx).await
@@ -91,7 +91,7 @@ impl Drop for TrailersPending<'_> {
 pub(super) async fn dispatch_synthetic_eof(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
-) -> Result<Option<Bytes>, String> {
+) -> Result<Option<Bytes>, ResponseBodyError> {
     if !ctx.response_delivery_complete && pipeline.body_capabilities().needs_response_body {
         let mut body = None;
         super::response_body_filter::run_response_body(pipeline, &mut body, true, ctx).await?;

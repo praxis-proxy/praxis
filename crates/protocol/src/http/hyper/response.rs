@@ -31,18 +31,21 @@ use super::{
     upload::Upload,
     upstream::{Outcome, after_failure, record_attempt_failure, release},
 };
-use crate::http::pingora::{
-    context::{PingoraRequestCtx, UpgradeFailure},
-    handler::{
-        health_util::ErrorOrigin,
-        hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
-        response_body_filter::run_response_body,
-        response_filter::{restore_http11_framing, run_response_filters, successful_connect_tunnel},
-        response_trailers,
-        retry_util::response_status_retry,
-        via::append_map_via,
+use crate::http::{
+    body_limit::ResponseBodyError,
+    pingora::{
+        context::{PingoraRequestCtx, UpgradeFailure},
+        handler::{
+            health_util::ErrorOrigin,
+            hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
+            response_body_filter::run_response_body,
+            response_filter::{restore_http11_framing, run_response_filters, successful_connect_tunnel},
+            response_trailers,
+            retry_util::response_status_retry,
+            via::append_map_via,
+        },
+        metrics,
     },
-    metrics,
 };
 
 // -----------------------------------------------------------------------------
@@ -167,15 +170,17 @@ async fn finish_empty(listener: &ListenerShared, flight: &mut Flight, mut answer
 }
 
 /// Honor a filter's close decision before any downstream response was committed.
-fn first_body_filter_failure(flight: &Flight, reason: String) -> Outcome {
+fn first_body_filter_failure(flight: &Flight, reason: ResponseBodyError) -> Outcome {
     if reply::drops_connection(&flight.ctx) {
         return Outcome::Close;
     }
-    error!(
-        reason = reason.as_str(),
-        "response body filter failed before the response was committed"
-    );
-    Outcome::Failed(Failure::internal(reason))
+    if let ResponseBodyError::Filter(detail) = &reason {
+        error!(
+            reason = detail.as_str(),
+            "response body filter failed before the response was committed"
+        );
+    }
+    Outcome::Failed(reason.into())
 }
 
 /// The upstream's head on its way to the client.
@@ -960,6 +965,31 @@ mod tests {
             "the whole body was read and filtered ahead of the commit: {:?}",
             answer.start
         );
+    }
+
+    #[tokio::test]
+    async fn response_size_limit_on_first_chunk_is_a_local_non_retryable_bad_gateway() -> Result<(), &'static str> {
+        let mut pipeline = empty_pipeline();
+        pipeline.apply_body_limits(None, Some(1), false).unwrap();
+        let mut flight = get_flight(pipeline);
+        flight.ctx.response_body_mode = flight.pipeline.body_capabilities().response_body_mode;
+        flight.ctx.retry_policy = Some(retrying_503());
+
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        let (outcome, _client) = head_outcome(&mut flight, response).await;
+
+        let Outcome::Failed(failure) = outcome else {
+            return Err("a first-chunk overflow must be answered without retry");
+        };
+        assert_eq!(failure.origin(), ErrorOrigin::Local);
+        assert_eq!(failure.retry_outcome(), praxis_core::retry::RetryOutcome::Other);
+        assert_eq!(failure.error_type(), Some("response_size_limit"));
+        assert_eq!(failure.classified().code, "response_size_limit");
+        let reply = reply::failure(&failure, &flight.ctx, flight.version).expect("a local reply");
+        assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(flight.ctx.upstream_response_status, Some(200));
+        assert_eq!(flight.ctx.retries, 0);
+        Ok(())
     }
 
     #[tokio::test]

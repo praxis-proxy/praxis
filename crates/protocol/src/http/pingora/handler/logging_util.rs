@@ -20,6 +20,13 @@ use crate::http::pingora::context::PingoraRequestCtx;
 /// record fallback covers only requests whose normal access-log completion
 /// hook did not run; it bypasses sampling for incomplete requests.
 pub(in crate::http) fn emit_completion_observers(pipeline: &FilterPipeline, status: u16, ctx: &mut PingoraRequestCtx) {
+    if ctx.error_type == Some(super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT) {
+        tracing::warn!(
+            error_code = super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
+            status,
+            "response body exceeds configured size limit"
+        );
+    }
     let needs_access_fallback =
         !ctx.response_delivery_complete && !ctx.connection_upgraded && pipeline.contains_filter("access_log");
     let pending_bodyless = FilterPipeline::has_pending_bodyless_access_log(&ctx.extensions);

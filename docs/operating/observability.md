@@ -144,7 +144,15 @@ Proxy errors, by cause in the `type` label.
 | `upstream_unavailable` | The upstream could not be reached |
 | `upstream_protocol` | The upstream was reached but the exchange failed |
 | `downstream` | The client connection failed |
+| `response_size_limit` | A response exceeded a transfer or buffering limit |
 | `internal` | An internal proxy fault |
+
+A response limit can interrupt a successful HTTP response. For example, if
+the client already received `200`, the request counter and access log keep
+that status. The warning and request span report `response_size_limit`. Before
+the final status is sent, the proxy can return a complete `502` instead.
+The local limit never triggers a retry or changes passive health. An upstream
+`5xx` still counts as an upstream failure.
 
 The type is set first-write-wins on the request context at the sites that end
 a request (the terminal failure hook and the request- and body-filter

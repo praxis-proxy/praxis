@@ -29,6 +29,7 @@ use super::super::{
     body_util::clamp_body_mode_to_ceiling,
     hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
 };
+use crate::http::body_limit::ResponseBodyError;
 
 /// Run response filters on a buffered terminal response and send it downstream.
 #[cfg(feature = "pingora")]
@@ -386,7 +387,7 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut body = Some(chunk);
                 let filtered = filter_terminal_body(pipeline, session, ctx, &resp, &mut body, false).await;
-                if !matches!(filtered, Some(Ok(()))) || streaming_size_limit_exceeded(ctx, pipeline) {
+                if !matches!(filtered, Some(Ok(()))) || check_streaming_size(ctx, pipeline).is_err() {
                     praxis_filter::settle_download_write(&mut ctx.extensions, false);
                     streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
@@ -540,7 +541,14 @@ fn build_streaming_terminal_header(resp: &praxis_filter::Response) -> Option<pin
 }
 
 /// Enforce an incremental response size limit after raw bytes are counted.
-pub(in crate::http) fn streaming_size_limit_exceeded(ctx: &PingoraRequestCtx, pipeline: &FilterPipeline) -> bool {
+///
+/// # Errors
+///
+/// Records and returns a local overflow when the terminal stream exceeds its limit.
+pub(in crate::http) fn check_streaming_size(
+    ctx: &mut PingoraRequestCtx,
+    pipeline: &FilterPipeline,
+) -> Result<(), ResponseBodyError> {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "BodyMode is non_exhaustive; every other mode has no incremental limit"
@@ -550,18 +558,12 @@ pub(in crate::http) fn streaming_size_limit_exceeded(ctx: &PingoraRequestCtx, pi
         BodyMode::Stream => pipeline.response_body_ceiling(),
         _ => None,
     };
-    let Some(max_bytes) = max_bytes else {
-        return false;
-    };
-    if ctx.response_body_bytes <= max_bytes as u64 {
-        return false;
+    if max_bytes.is_some_and(|limit| ctx.response_body_bytes > u64::try_from(limit).unwrap_or(u64::MAX)) {
+        let error = ResponseBodyError::SizeLimit;
+        ctx.stamp_error_type(error.error_type());
+        return Err(error);
     }
-    warn!(
-        actual = ctx.response_body_bytes,
-        limit = max_bytes,
-        "streaming terminal response exceeded response body limit"
-    );
-    true
+    Ok(())
 }
 
 /// Build a Pingora response header from filter-modified state.
@@ -845,7 +847,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 1024 };
         ctx.response_body_bytes = 512;
 
-        assert!(!streaming_size_limit_exceeded(&ctx, &empty_pipeline()));
+        check_streaming_size(&mut ctx, &empty_pipeline()).unwrap();
     }
 
     #[test]
@@ -854,7 +856,11 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 100 };
         ctx.response_body_bytes = 101;
 
-        assert!(streaming_size_limit_exceeded(&ctx, &empty_pipeline()));
+        assert!(matches!(
+            check_streaming_size(&mut ctx, &empty_pipeline()),
+            Err(ResponseBodyError::SizeLimit)
+        ));
+        assert_eq!(ctx.error_type, Some("response_size_limit"));
     }
 
     #[test]
@@ -863,7 +869,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::Stream;
         ctx.response_body_bytes = 999_999;
 
-        assert!(!streaming_size_limit_exceeded(&ctx, &empty_pipeline()));
+        check_streaming_size(&mut ctx, &empty_pipeline()).unwrap();
     }
 
     #[test]
@@ -872,7 +878,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 100 };
         ctx.response_body_bytes = 100;
 
-        assert!(!streaming_size_limit_exceeded(&ctx, &empty_pipeline()));
+        check_streaming_size(&mut ctx, &empty_pipeline()).unwrap();
     }
 
     #[test]
@@ -1030,10 +1036,7 @@ mod tests {
 
         // StreamBuffer mode doesn't enforce limit during streaming terminal responses
         // The limit is enforced during pre-read phase, not here
-        assert!(
-            !streaming_size_limit_exceeded(&ctx, &empty_pipeline()),
-            "StreamBuffer mode does not enforce limit in streaming terminal context"
-        );
+        check_streaming_size(&mut ctx, &empty_pipeline()).unwrap();
     }
 
     #[test]
@@ -1043,7 +1046,10 @@ mod tests {
         ctx.response_body_bytes = 501;
 
         assert!(
-            streaming_size_limit_exceeded(&ctx, &empty_pipeline()),
+            matches!(
+                check_streaming_size(&mut ctx, &empty_pipeline()),
+                Err(ResponseBodyError::SizeLimit)
+            ),
             "SizeLimit mode should enforce limit"
         );
     }
