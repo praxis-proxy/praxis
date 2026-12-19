@@ -527,6 +527,9 @@ impl ProxyHttp for PingoraHttpHandler {
             e.set_retry(true);
             return e;
         }
+        #[cfg(feature = "connect-failure-reselection")]
+        return super::connect_failure::handle(session, ctx, e);
+        #[cfg(not(feature = "connect-failure-reselection"))]
         handle_connect_failure(ctx, e)
     }
 

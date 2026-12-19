@@ -13,6 +13,8 @@ readme.workspace = true
 name = "praxis_protocol"
 
 [features]
+# Opt-in application destination replacement on admitted connection retries.
+connect-failure-reselection = ["pingora", "praxis-filter/connect-failure-reselection"]
 chain-binding = ["praxis-filter/chain-binding"]
 # Experimental unicast UDP listeners. Off by default.
 udp-proxy = ["praxis-filter/udp-proxy", "dep:datagram-socket", "dep:nix", "tokio/net", "tokio/rt"]

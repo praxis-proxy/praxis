@@ -33,6 +33,10 @@ use tracing::debug;
 
 use super::metrics;
 
+/// Optional application reselection after an admitted connect failure.
+#[cfg(feature = "connect-failure-reselection")]
+mod connect_failure;
+
 /// Safe per-request compression configuration.
 #[cfg(feature = "pingora")]
 mod compression;

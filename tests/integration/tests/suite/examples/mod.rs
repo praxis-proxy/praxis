@@ -36,6 +36,8 @@ mod cluster_references;
 #[cfg(feature = "composition-config")]
 mod composition_config;
 mod conditional_filters;
+#[cfg(feature = "connect-failure-reselection")]
+mod connect_failure;
 mod credential_injection;
 mod credential_injection_env_vars;
 mod csrf;

@@ -17,6 +17,8 @@ name = "json_size_heap"
 harness = false
 
 [features]
+# Request-scoped connection-failure callback API. Off by default.
+connect-failure-reselection = []
 # Experimental unicast UDP listeners. Off by default.
 udp-proxy = ["praxis-core/udp-proxy"]
 default = ["policy-builtins"]

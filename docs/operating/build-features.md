@@ -153,6 +153,7 @@ connection, so lean-build checks work. Library consumers that depend on
 | `bound-upstream-request-body` | off (experimental) | The `HttpFilter::on_bound_upstream_request_body` hook. | For out-of-tree filters that inspect or rewrite the request body against the bound upstream. Pulls in `upstream-binding`. |
 | `chain-binding` | off (experimental) | The `register_chain_binding` outbound-callout API, deferred credentials, and cluster-staged callouts. | For out-of-tree callout filters. |
 | `composition-config` | off (experimental) | Bundled YAML fallback through `ServerComposition::with_fallback_config`. | For embedded distributions. |
+| `connect-failure-reselection` | off (experimental) | One application destination replacement after an admitted connection retry, before upstream forwarding. | Requires Pingora. For embedded routers such as AI Grid; see [connection-failure reselection](../developing/connect-failure-reselection.md). |
 | `spiffe` | off (experimental) | SPIFFE X.509-SVID mTLS peer identity and the `peer_identity_trust` filter. | On for mTLS peer-identity authorization. Adds `spiffe` and `x509-parser`. |
 | `access-log-syslog` | off (experimental) | The `access_log` filter's syslog sink. | On to ship access logs to a syslog collector. Adds the optional `syslog` crate. |
 | `managed-websocket` (protocol crate) | off (experimental) | Local HTTP/1.1 WebSocket transport. Enables the protocol crate’s `pingora` feature. | For library integration. Listener configuration support is planned separately. |

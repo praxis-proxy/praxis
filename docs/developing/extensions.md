@@ -524,6 +524,12 @@ Built-in filter reference pages are generated from source. After changing a
 filter config struct, run `cargo xtask generate-filter-docs`. `make lint`
 runs `cargo xtask lint-filter-docs` in CI.
 
+## Advanced: Connection-Failure Reselection
+
+For a compatible alternative after a connection failure, an embedded router can
+use the experimental [connection-failure reselection API](connect-failure-reselection.md).
+It selects once within the admitted retry budget, before any upstream forwarding.
+
 ## Advanced: Iterative Request Router
 
 The `iterative_request_router` filter runs named step chains. Each step is a

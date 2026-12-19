@@ -482,7 +482,8 @@ pub struct PingoraRequestCtx {
     /// retry decision clears to force reselection, this stays set once the
     /// upstream has been reached, so response-phase health accounting (passive
     /// health, circuit breaker) can tell a genuine connect/read failure from a
-    /// request that never reached the cluster. Reset per request.
+    /// request that never reached the cluster. Reset per request and when an
+    /// application handoff changes destinations, until the replacement is contacted.
     pub upstream_contacted: bool,
 
     /// Whether `upstream` is a client-chosen forward-proxy destination rather

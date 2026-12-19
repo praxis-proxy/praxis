@@ -55,6 +55,8 @@ mod client_address;
 #[cfg(feature = "chain-binding")]
 mod cluster_ref;
 mod condition;
+#[cfg(feature = "connect-failure-reselection")]
+mod connect_failure;
 mod context;
 #[cfg(feature = "chain-binding")]
 mod credentials;
@@ -178,6 +180,10 @@ pub(crate) use bandwidth_absent::HeldOutput;
 #[cfg(feature = "chain-binding")]
 pub use cluster_ref::ClusterRef;
 pub use condition::{should_execute, should_execute_response, should_execute_response_ref};
+#[cfg(feature = "connect-failure-reselection")]
+pub use connect_failure::{
+    ConnectFailureContext, ConnectFailureHandler, ConnectFailureHandlerHandle, ConnectFailureTarget,
+};
 pub use context::{
     HttpFilterContext, PendingHeaderResult, Request, Response, StreamTermination, StreamTerminationCause,
     SubRequestResponseMode, TrustedHeaderMutation,
