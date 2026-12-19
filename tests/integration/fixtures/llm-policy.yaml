@@ -34,13 +34,17 @@ global:
           # Response policy cannot evaluate SSE frames, so reject streaming first.
           - "custom.llm.stream: deny('streaming is not permitted', 'stream_not_allowed')"
 
-routes:
-  # Model discovery for any authenticated caller.
-  - http:
-      path_prefix: /v1/models
+groups:
+  upstream-response:
     authorization:
-      pre_invocation:
-        - "require(authenticated)"
+      post_invocation:
+        - "http.status == 503: deny('upstream response unavailable', 'response_unavailable')"
+
+routes:
+  # Response admission uses the HTTP path even after a model route runs.
+  - http:
+      path_prefix: /v1/chat/completions
+    groups: upstream-response
 
   # Open to any authenticated caller.
   - llm: gpt-4o-mini

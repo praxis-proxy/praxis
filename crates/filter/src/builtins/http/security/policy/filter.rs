@@ -55,7 +55,8 @@ use super::{
     config::{BodyAccessMode, PolicyFilterConfig},
     construction::{
         FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
-        refuse_forwarded_query_credentials, require_dpop_external_base_url, require_file_secret_base_dir,
+        refuse_forwarded_query_credentials, refuse_http_admission_rules, require_dpop_external_base_url,
+        require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
     error::{
@@ -694,11 +695,11 @@ pub(super) enum ResponseCustomState {
 /// On a policy with `llm:` routes, a bodyless request (a `GET`, `HEAD`,
 /// `OPTIONS`, `TRACE` or `CONNECT` with no body), such as `GET /v1/models`,
 /// runs the policy's HTTP authorization, delegation and request assertions
-/// before it is admitted: a matching `http:` route, the `global` rules
-/// otherwise. It carries no inference request, so a global rule that reads
-/// `llm.request` denies it; keep such rules in `llm:` routes or
-/// `global.defaults.llm`. A policy with neither HTTP rules nor request
-/// assertions admits it on identity. A body with no usable `model` under
+/// before it is admitted. The HTTP coordinates can match a route for request
+/// assertions or routed credentials. It carries no inference request, so a
+/// global rule that reads `llm.request` denies it; keep such rules in `llm:`
+/// routes or `global.defaults.llm`. A policy with neither HTTP request rules
+/// nor request assertions admits it on identity. A body with no usable `model` under
 /// `llm.require_model: false` runs the same HTTP admission after parsing and
 /// classification checks. On a policy with MCP entity routes, no inference routes and
 /// `require_protocol_metadata: true`, a request of any method whose body is
@@ -785,9 +786,17 @@ pub(super) enum ResponseCustomState {
 /// Valid JSON-RPC errors reach prompt and resource hooks without result
 /// content; tool errors continue unchanged.
 ///
-/// Policies with MCP entity routes cannot declare `authorization:` on an
-/// `http:` route. Use `global` for shared authorization; route-scoped
-/// `authentication:` remains supported.
+/// A policy with MCP or model routes fails to load if an `http:` route has
+/// `authorization.pre_invocation` or changes the authentication resolver list.
+/// The check includes rules inherited from a group or `global.defaults.http`.
+/// Put shared authentication and request authorization in `global`. A global
+/// rule can use `http.path` to apply only on a specific path. Put per-entity rules
+/// on the corresponding `tool:`, `prompt:`, `resource:` or `llm:` route. Use a
+/// separate policy filter for HTTP-only admission rules.
+///
+/// An `http:` route can still declare `authorization.post_invocation`. The HTTP
+/// response hook evaluates a matching route's response rules for classified
+/// requests too.
 ///
 /// Response-body hooks are awaited on the worker, for at most twice the
 /// engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60
@@ -1183,6 +1192,9 @@ impl PolicyFilter {
             || limit_llm_input
             || (opted_in && policy_config.routes.iter().any(|route| route.llm.is_some()));
         let entity_routes = mcp_routes || llm_routes;
+        if entity_routes && policy_config.routes.iter().any(|route| route.http.is_some()) {
+            refuse_http_admission_rules(&yaml, &policy_config)?;
+        }
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         let response_context_mgr = if llm_post {
@@ -1217,11 +1229,6 @@ impl PolicyFilter {
         Self::warn_on_inert_inference_defaults(&policy_config, llm_routes);
         warn_on_rate_limits(&policy_config, &cfg.config_path);
         Self::warn_on_entity_response_gaps(&cfg, mcp_post_tool, mcp_post_prompt_resource);
-
-        // Reject an `http:` route that no classified request can reach.
-        if let Some(message) = Self::http_route_beside_entity_routes(&yaml, mcp_routes) {
-            return Err(message.into());
-        }
 
         // Reject controls that cannot reach the writable response-header phase.
         let unreachable = unreachable_response_levels(&policy_config);
@@ -1581,41 +1588,6 @@ impl PolicyFilter {
                  enable them.",
             );
         }
-    }
-
-    /// Return a load error for an `http:` authorization route alongside MCP
-    /// entity routes, or `None` when no such route exists.
-    pub(super) fn http_route_beside_entity_routes(yaml: &str, mcp_routes: bool) -> Option<String> {
-        if !mcp_routes {
-            return None;
-        }
-        // RouteEntry omits authorization steps, so inspect the raw YAML and
-        // reject a parse failure rather than skip this check.
-        let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
-            return Some(
-                "policy: praxis could not re-read the policy document to check the `http:` route \
-                 contract. Refusing to load, because an `http:` route whose `authorization:` \
-                 never runs cannot be ruled out."
-                    .to_owned(),
-            );
-        };
-        let routes = doc.get("routes").and_then(serde_yaml::Value::as_sequence)?;
-        let offenders = routes
-            .iter()
-            .filter(|route| route.get("http").is_some() && route.get("authorization").is_some())
-            .count();
-        if offenders == 0 {
-            return None;
-        }
-        Some(format!(
-            "policy: {offenders} `http:` route(s) declare `authorization:` alongside MCP entity \
-             routes. A tool, prompt, or resource call is evaluated against its entity route, so \
-             those steps never gate one, though they would gate MCP messages that name no entity, \
-             such as `initialize` or the server's stream. Move rules every MCP message must pass \
-             into the `global` block, which every route layers in, or front non-MCP traffic with \
-             a separate listener/filter. A route-scoped `authentication:` list or \
-             `assertions.request.credential` opt-in is unaffected and may stay."
-        ))
     }
 
     /// Warn when inference defaults have no route to apply them.
