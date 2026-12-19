@@ -31,6 +31,8 @@ Sections follow the order of a first deployment.
   validate a change and apply it to a running proxy
 - [Security Hardening](operating/security-hardening.md):
   production deployment guidance
+- [Praxis Core Threat Model](security/threat-model.md):
+  trust boundaries, deployment assumptions, and regression evidence
 - [TLS](operating/tls.md):
   certificates, mTLS, SNI, hot-reload
 - [Policy Enforcement](security/policy-enforcement.md):
