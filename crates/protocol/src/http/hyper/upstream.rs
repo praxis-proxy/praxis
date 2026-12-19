@@ -25,7 +25,7 @@ use super::{
     body::ProxyBody,
     downstream::DownstreamBody,
     exchange::Timeouts,
-    failure::{Failure, FailureSource},
+    failure::Failure,
     forward,
     listener::ListenerShared,
     reply::{self, LocalReply},
@@ -297,7 +297,7 @@ pub(super) fn record_attempt_failure(failure: &Failure, ctx: &mut PingoraRequest
     if ctx.upstream_client_span.is_disabled() {
         return;
     }
-    if failure.source() != FailureSource::Downstream {
+    if failure.origin() == ErrorOrigin::Other {
         let error_type = failure.span_error_type();
         for span in [&ctx.upstream_exchange_span, &ctx.upstream_client_span] {
             span.record("otel.status_code", "ERROR");

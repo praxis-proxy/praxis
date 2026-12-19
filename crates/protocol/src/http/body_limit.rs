@@ -1,9 +1,64 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Shared request-body limit diagnostics and declared-length admission.
+//! Shared HTTP body-limit errors and request admission.
 
 use praxis_filter::{BodyMode, FilterPipeline, Rejection};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Local response overflow before the final head commits.
+pub(super) const RESPONSE_SIZE_LIMIT: (u16, &str, &str) = (
+    502,
+    super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
+    "Response body exceeds the configured size limit",
+);
+
+/// Keep a local overflow distinct from a retryable HTTP status across Pingora hooks.
+#[cfg(feature = "pingora")]
+pub(super) const PINGORA_RESPONSE_SIZE_LIMIT: pingora_core::ErrorType =
+    pingora_core::ErrorType::CustomCode(RESPONSE_SIZE_LIMIT.1, RESPONSE_SIZE_LIMIT.0);
+
+// -----------------------------------------------------------------------------
+// Response Body
+// -----------------------------------------------------------------------------
+
+/// Why response body processing stopped.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ResponseBodyError {
+    /// A response hook failed or rejected delivery.
+    #[error("{0}")]
+    Filter(String),
+
+    /// The local transfer or buffering limit was exceeded.
+    #[error("response body exceeds configured size limit")]
+    SizeLimit,
+}
+
+impl ResponseBodyError {
+    /// The bounded cause recorded if the response can only be aborted.
+    pub(super) fn error_type(&self) -> &'static str {
+        match self {
+            Self::Filter(_) => super::metrics::ERROR_TYPE_INTERNAL,
+            Self::SizeLimit => super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
+        }
+    }
+
+    /// Preserve the cause across the proxy error boundary.
+    #[cfg(feature = "pingora")]
+    pub(super) fn into_pingora(self) -> Box<pingora_core::Error> {
+        match self {
+            Self::Filter(reason) => pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason),
+            Self::SizeLimit => pingora_core::Error::new_in(PINGORA_RESPONSE_SIZE_LIMIT),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Request Body
+// -----------------------------------------------------------------------------
 
 /// The stage that refused a request body.
 #[derive(Clone, Copy, Debug)]
