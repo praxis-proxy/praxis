@@ -131,6 +131,8 @@ fn each_bind_counts_once_with_only_declared_labels() {
         bind_sample("<unknown>", "<none>", "not_required"),
         bind_sample("anthropic", "<none>", "credential.reference_not_allowed"),
         bind_sample("openai", "<none>", "credential.cluster_mismatch"),
+        bind_sample("openai", "<none>", "credential.route_not_enabled"),
+        bind_sample("openai", "<none>", "not_required"),
         bind_sample("openai", "openai_secret", "bound"),
         bind_sample("openai", "openai_secret", "credential.bind_denied"),
     ];
@@ -947,8 +949,26 @@ fn context(req: &crate::Request) -> HttpFilterContext<'_> {
     ctx
 }
 
+/// A route without a credential plan counts only published decisions.
+async fn record_no_plan_outcomes() {
+    let no_plan = policy(&format!("{LLM_ROUTE}  - llm: \"gpt-*\"\n"));
+    for decision in [Some(openai("openai")), Some(keyless("openai")), None] {
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&no_plan, &mut ctx, COMPLETION).await;
+        if let Some(decision) = decision {
+            let publisher = RouteDecisionPublisher::new();
+            publisher.configure_credential_metric_clusters(vec!["openai".to_owned()]);
+            publisher.publish(&mut ctx, decision).expect("one route decision");
+        }
+        let _action = no_plan.filter.on_request(&mut ctx).await.expect("bind must not error");
+        assert_eq!(ctx.bound_credential_name(), None);
+    }
+}
+
 /// Exercise completed binds, a plugin denial and a host refusal.
 async fn record_bind_outcomes() {
+    record_no_plan_outcomes().await;
     let _seen = register_bind_step("test/bind-deny-metric", true);
     let custom_deny = format!(
         "{}{LLM_ROUTE}    credential_bind: [quota]\n",
