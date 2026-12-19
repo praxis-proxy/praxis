@@ -196,6 +196,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- On the Pingora backend, a filter that buffers a bounded response body
+  (`StreamBuffer` with a `max_bytes` cap) and rejects the response at or
+  after end of stream now delivers its own rejection status, headers, and
+  body to the client. Before, the proxy committed the upstream status line
+  as soon as the response headers passed the filters, so a split-delivery
+  upstream left the client with a truncated `200` instead of the rejection
+  (#1620). A truncated upstream response during a buffered rewrite now
+  surfaces as an explicit `502` instead of a committed `200` that dies
+  mid-body, and a retryable upstream failure during buffered delivery no
+  longer prepends the failed attempt's partial body to the retried response.
+
+- A `json_body` filter in `reject` mode now blames the right party: a
+  malformed request body rejects with `400`, a malformed upstream response
+  with `500`. Both previously surfaced as `400` on the response side.
+
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
   beside delegation or routed credentials, and a header credential there is
