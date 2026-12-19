@@ -46,12 +46,10 @@ pub enum MatchType {
 
 /// A single key-value store backend.
 ///
-/// **This is a runtime cache, not durable storage.**
-///
-/// Data lives in memory for the lifetime of the process.
-/// Alternative backends like Redis do not change the
-/// semantic: this is an operational cache for runtime
-/// overrides, not a database.
+/// Use stores for runtime overrides that can be rebuilt on restart.
+/// [`InMemoryKvBackend`] keeps entries in one process. Embedders can
+/// [register] a custom backend. The [`state.kv` proposal] tracks shared
+/// storage through Valkey. Praxis has no such configuration option yet.
 ///
 /// Implementations must be thread-safe (`Send + Sync`) and
 /// optimized for concurrent reads. Writes may occur from
@@ -100,6 +98,9 @@ pub enum MatchType {
 /// }
 /// ```
 ///
+/// [`InMemoryKvBackend`]: memory::InMemoryKvBackend
+/// [register]: KvStoreRegistry::register
+/// [`state.kv` proposal]: https://github.com/praxis-proxy/praxis/issues/1299
 /// [`get`]: KvStoreRegistry::get
 /// [`get_or_create_memory`]: KvStoreRegistry::get_or_create_memory
 /// [`Arc<str>`]: std::sync::Arc

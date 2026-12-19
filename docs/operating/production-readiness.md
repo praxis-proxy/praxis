@@ -77,6 +77,9 @@ launch that are easy to miss, not every option in the configuration.
 
 ## Traffic and lifecycle
 
+- [ ] On Kubernetes, replace one replica under traffic and verify that the
+  remaining pods can serve requests within their local limits.
+  [High availability on Kubernetes](high-availability.md)
 - [ ] Configure active or passive health checks for every cluster that needs
   them. [Health checking](health-checking.md)
 - [ ] Wire `/healthy` and `/ready` into the orchestrator, and confirm readiness
