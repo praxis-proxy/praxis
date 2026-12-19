@@ -224,8 +224,9 @@ mod tests {
             if let Some(request) = pass.headers.request() {
                 let mut hook = std::pin::pin!(async {
                     let mut scoped = pass.ctx.lend_pre_read_request(request);
-                    scoped.extensions.insert(42_u64);
-                    scoped
+                    let hook_ctx = scoped.as_mut();
+                    hook_ctx.extensions.insert(42_u64);
+                    hook_ctx
                         .request_headers_to_remove
                         .push(HeaderName::from_static("x-example"));
                     pending::<()>().await;

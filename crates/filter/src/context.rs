@@ -8,7 +8,6 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
-    ops::{Deref, DerefMut},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -697,16 +696,8 @@ impl<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> Drop for PreReadContextLoan
     }
 }
 
-impl<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> Deref for PreReadContextLoan<'a, Restore> {
-    type Target = HttpFilterContext<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.context
-    }
-}
-
-impl<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> DerefMut for PreReadContextLoan<'a, Restore> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+impl<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> AsMut<HttpFilterContext<'a>> for PreReadContextLoan<'a, Restore> {
+    fn as_mut(&mut self) -> &mut HttpFilterContext<'a> {
         &mut self.context
     }
 }
@@ -797,7 +788,7 @@ impl HttpFilterContext<'_> {
     pub(crate) fn lend_pre_read_request<'hook>(
         &'hook mut self,
         request: &'hook Request,
-    ) -> impl DerefMut<Target = HttpFilterContext<'hook>> + Send + 'hook {
+    ) -> impl AsMut<HttpFilterContext<'hook>> + Send + 'hook {
         lend_pre_read_request!(self, request)
     }
 

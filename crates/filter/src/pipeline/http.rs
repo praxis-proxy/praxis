@@ -669,7 +669,7 @@ impl FilterPipeline {
                 Some(request) => {
                     Box::pin(async {
                         let mut scoped = ctx.lend_pre_read_request(request);
-                        run(&mut scoped).await
+                        run(scoped.as_mut()).await
                     })
                     .await
                 },

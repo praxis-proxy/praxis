@@ -15,7 +15,7 @@ use ppe::praxis_policy_core::{
 };
 
 use super::{
-    filter::{AssertedSecretHeaders, PolicyFilter},
+    filter::AssertedSecretHeaders,
     request_headers,
     routed_credential::{self, CredentialContract},
 };
@@ -134,6 +134,9 @@ fn queue_remove(ctx: &mut HttpFilterContext<'_>, lowercase: &str) -> bool {
 
 /// Apply rendered request assertions and return the queued set and remove counts.
 ///
+/// Compare plugin edits with the headers supplied to the hook. The pre-read
+/// request can already contain unrelated changes made after policy captured it.
+///
 /// Governed names are set unconditionally to replace duplicate inbound values.
 /// Pending mutations are purged because later queue stages could otherwise
 /// override the contract.
@@ -143,6 +146,7 @@ fn queue_remove(ctx: &mut HttpFilterContext<'_>, lowercase: &str) -> bool {
 /// this can run in the body pre-read, before the header phase of an earlier
 /// filter that authenticates the caller.
 pub(super) fn apply_request_assertions(
+    inbound: &HashMap<String, String>,
     ctx: &mut HttpFilterContext<'_>,
     extensions: Option<&Extensions>,
     governed: &GovernedNames,
@@ -153,7 +157,6 @@ pub(super) fn apply_request_assertions(
     };
     ctx.extensions
         .insert(AssertedSecretHeaders(asserted.secret_headers.clone()));
-    let inbound = PolicyFilter::snapshot_headers(ctx);
     // Folding names makes policy-authored and wire casing equivalent.
     let rendered: HashMap<String, String> = asserted
         .request_headers
@@ -162,7 +165,7 @@ pub(super) fn apply_request_assertions(
         .collect();
 
     let (mut set, mut removed) = govern_request(ctx, governed, &rendered);
-    let (diffed_set, diffed_removed) = diff_request(ctx, governed, &inbound, &rendered, binding);
+    let (diffed_set, diffed_removed) = diff_request(ctx, governed, inbound, &rendered, binding);
     set += diffed_set;
     removed += diffed_removed;
     (set, removed)

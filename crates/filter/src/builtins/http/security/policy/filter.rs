@@ -1685,15 +1685,6 @@ impl PolicyFilter {
         Self::build(cfg, subrequest_connector, validation_only)
     }
 
-    /// The current request's headers, lowercased, duplicate field lines
-    /// comma-joined. Identity and policy input read [`RequestFacts`] instead;
-    /// this is for comparing against what the upstream will receive.
-    ///
-    /// [`RequestFacts`]: RequestFacts
-    pub(super) fn snapshot_headers(ctx: &HttpFilterContext<'_>) -> std::collections::HashMap<String, String> {
-        super::request_facts::snapshot_headers(&ctx.request.headers)
-    }
-
     /// Capture this pipeline instance's [`RequestFacts`] at its first callback.
     ///
     /// [`RequestFacts`]: RequestFacts
@@ -1748,17 +1739,8 @@ impl PolicyFilter {
         RequestView::new(facts, headers, secret_headers)
     }
 
-    /// Overlay effective header values for `context_headers` targets onto
-    /// a pre-built snapshot. [`snapshot_headers`] reads only the original
-    /// request; a filter ahead of `policy` that sets a reserved-prefix
-    /// header in `on_request` (or promotes one during pre-read) writes to
-    /// the pending-mutation queues, not to `ctx.request.headers`. This
-    /// method reads those pending writes through [`EffectiveHeaders`] for
-    /// the specific header names referenced by `context_headers`, so the
-    /// body-phase `extensions_from_identity` sees them.
-    ///
-    /// [`snapshot_headers`]: Self::snapshot_headers
-    /// [`EffectiveHeaders`]: crate::context::EffectiveHeaders
+    /// Overlay pending writes to the configured context headers on the captured
+    /// request so policy sees the values produced by earlier filters.
     fn overlay_effective_context_headers(
         ctx: &HttpFilterContext<'_>,
         snapshot: &mut std::collections::HashMap<String, String>,
@@ -2440,6 +2422,7 @@ impl PolicyFilter {
         }
         // Apply assertions after delegation so strip rules govern delegated headers.
         let (set, removed) = apply_request_assertions(
+            view.headers(),
             ctx,
             cmf_result.modified_extensions.as_ref(),
             &self.request_assertions,
@@ -3076,7 +3059,7 @@ impl PolicyFilter {
                 result.violation.as_ref(),
             )));
         }
-        if let Some(rejection) = self.apply_http_grants(ctx, &result) {
+        if let Some(rejection) = self.apply_http_grants(ctx, view, &result) {
             return Ok(FilterAction::Reject(rejection));
         }
         // Reuse the admitted identity so mid-exchange token expiry cannot cause a late deny.
@@ -3088,7 +3071,12 @@ impl PolicyFilter {
 
     /// Attach delegated tokens, then apply request assertions, so strip rules
     /// govern delegated headers.
-    fn apply_http_grants(&self, ctx: &mut HttpFilterContext<'_>, result: &PipelineResult) -> Option<Rejection> {
+    fn apply_http_grants(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        view: &RequestView,
+        result: &PipelineResult,
+    ) -> Option<Rejection> {
         let extensions = result.modified_extensions.as_ref();
         let attached = match attach_delegated_tokens(ctx, extensions) {
             Ok(attached) => attached,
@@ -3097,7 +3085,9 @@ impl PolicyFilter {
         if attached > 0 {
             tracing::debug!(target: "policy.filter", count = attached, "attached delegated tokens (http authz)");
         }
-        let (set, removed) = apply_request_assertions(ctx, extensions, &self.request_assertions, self.binding(result));
+        let binding = self.binding(result);
+        let (set, removed) =
+            apply_request_assertions(view.headers(), ctx, extensions, &self.request_assertions, binding);
         if set > 0 || removed > 0 {
             tracing::debug!(target: "policy.filter", set, removed, "applied request assertions (http authz)");
         }
@@ -4257,6 +4247,7 @@ impl HttpFilter for PolicyFilter {
         }
         // Apply assertions after delegation so strip rules govern delegated headers.
         let (set, removed) = apply_request_assertions(
+            view.headers(),
             ctx,
             cmf_result.modified_extensions.as_ref(),
             &self.request_assertions,
@@ -4798,7 +4789,7 @@ fn inbound_source_header(source: &Credential) -> Option<&str> {
 mod tests {
     use std::sync::Mutex;
 
-    use super::{InitCounts, InitTicket, PolicyFilter, await_init, init_key, response_dispatch_timeout};
+    use super::{InitCounts, InitTicket, await_init, init_key, response_dispatch_timeout};
 
     #[test]
     fn the_bound_covers_two_handler_budgets() {
@@ -4975,9 +4966,7 @@ mod tests {
             http::header::HeaderName::from_static("x-role"),
             "admin".parse().unwrap(),
         );
-        let ctx = crate::test_utils::make_filter_context(&req);
-
-        let snapshot = PolicyFilter::snapshot_headers(&ctx);
+        let snapshot = super::super::request_facts::snapshot_headers(&req.headers);
         assert_eq!(
             snapshot.get("x-role").map(String::as_str),
             Some("user, admin"),
