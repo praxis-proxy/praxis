@@ -19,6 +19,7 @@ filter_chains:
     filters:
       # Place the protocol classifier here.
       - filter: policy
+        # Point this at the policy file you deploy alongside the proxy.
         config_path: /etc/praxis/mcp-request-policy.yaml
 
       - filter: router
