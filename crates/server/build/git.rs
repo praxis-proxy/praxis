@@ -32,6 +32,10 @@ pub(super) fn revision(root: &Path, command: impl Fn() -> Command) -> Option<(Op
 
     let mut inputs = vec![head.clone()];
     watch_existing(&mut inputs, &index);
+    // Unstaged source edits change the dirty suffix without touching the index.
+    for name in ["server", "core", "filter", "protocol", "tls"] {
+        inputs.push(root.join("..").join(name).join("src"));
+    }
     if let Ok(content) = fs::read_to_string(&head)
         && let Some(reference) = content.trim_end().strip_prefix("ref: refs/")
     {

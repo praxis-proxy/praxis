@@ -43,7 +43,9 @@ mod tests {
         fs::write(private.join("index"), "")?;
         fs::write(&branch, COMMIT)?;
 
-        assert_inputs(&linked, &[private.join("HEAD"), private.join("index"), branch])
+        let source = linked.join("../server/src");
+        fs::create_dir_all(&source)?;
+        assert_inputs(&linked, &[private.join("HEAD"), private.join("index"), source, branch])
     }
 
     #[test]
