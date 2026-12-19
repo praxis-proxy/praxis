@@ -310,7 +310,7 @@ async fn until_overdue(overdue: Option<(Instant, Duration)>) -> Failure {
     match overdue {
         Some((at, limit)) => {
             tokio::time::sleep_until(at).await;
-            Failure::overdue(at, limit)
+            Failure::read_timeout(limit, Some(at.into_std()))
         },
         None => std::future::pending().await,
     }

@@ -42,10 +42,7 @@ const FLUSH_POLLS: u32 = 50; // checks, about 50 ms
 // -----------------------------------------------------------------------------
 
 /// Success is true for EOF or trailers and false for the last declared HTTP/1 byte.
-type DeliveryResult = Result<bool, BodyAborted>;
-
-/// The reader either took the last frame or aborted delivery. Dropping the sender means the client left.
-pub(super) type Delivery = oneshot::Receiver<DeliveryResult>;
+pub(super) type Ack = Result<bool, BodyAborted>;
 
 /// The body hyper writes to the client.
 #[derive(Debug)]
@@ -56,12 +53,12 @@ pub(super) struct ProxyBody {
 
 impl ProxyBody {
     /// Stop a relay at the absolute deadline and acknowledge terminal delivery.
-    pub(super) fn track_delivery(&mut self, end: Instant, length: Option<usize>) -> Option<Delivery> {
+    pub(super) fn track_delivery(&mut self, end: Instant, len: Option<usize>) -> Option<oneshot::Receiver<Ack>> {
         let Source::Relay { ack, .. } = &mut self.source else {
             return None;
         };
         let (sent, received) = oneshot::channel();
-        *ack = Some((end, sent, length));
+        *ack = Some((end, sent, len));
         Some(received)
     }
 
@@ -164,7 +161,7 @@ enum Source {
         ended: bool,
 
         /// Deadline, terminal acknowledgment and remaining HTTP/1 bytes.
-        ack: Option<(Instant, oneshot::Sender<DeliveryResult>, Option<usize>)>,
+        ack: Option<(Instant, oneshot::Sender<Ack>, Option<usize>)>,
 
         /// The frames the relay sends.
         frames: mpsc::Receiver<Piece>,

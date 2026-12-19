@@ -406,7 +406,7 @@ impl Upload {
     pub(super) fn stalled_read(&self, limit: Option<Duration>) -> Option<Failure> {
         let limit = limit.filter(|limit| self.write_timeout.is_none_or(|write| *limit < write))?;
         let at = self.stalled_since?.checked_add(limit)?;
-        (Instant::now() >= at).then(|| Failure::overdue(at, limit))
+        (Instant::now() >= at).then(|| Failure::read_timeout(limit, Some(at.into_std())))
     }
 
     /// Advance the queue only after the upstream writer accepts this prefix.

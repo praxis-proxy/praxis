@@ -125,10 +125,8 @@ pub(super) async fn head(
 /// after the head instead. Any bandwidth wait for this chunk is left
 /// pending: the relay sleeps after the response head is available.
 async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
-    let read = read_chunk(
-        &mut answer.session,
-        answer.read_timeout.filter(|limit| *limit < FIRST_CHUNK_GRACE),
-    );
+    let timeout = answer.read_timeout.filter(|limit| *limit < FIRST_CHUNK_GRACE);
+    let read = read_chunk(&mut answer.session, timeout);
     let Ok(first) = tokio::time::timeout(FIRST_CHUNK_GRACE, read).await else {
         return Outcome::Answered(Box::new(answer));
     };

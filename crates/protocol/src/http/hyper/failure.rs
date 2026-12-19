@@ -135,19 +135,14 @@ impl Failure {
         Self::new(kind, err.to_string())
     }
 
-    /// Keep the original expiry even when polling resumes after the RPC deadline.
-    pub(super) fn overdue(at: tokio::time::Instant, limit: Duration) -> Self {
-        let mut failure = Self::read_timeout(limit);
-        failure.read_due = Some(at.into_std());
-        failure
-    }
-
     /// An upstream read that outlasted the cluster's read timeout.
-    pub(super) fn read_timeout(limit: Duration) -> Self {
-        Self::new(
+    pub(super) fn read_timeout(limit: Duration, read_due: Option<std::time::Instant>) -> Self {
+        let mut failure = Self::new(
             FailureKind::ReadTimeout,
             format!("upstream read timeout ({} ms) expired", limit.as_millis()),
-        )
+        );
+        failure.read_due = read_due;
+        failure
     }
 
     /// How the retry policy classifies the failure.
@@ -543,7 +538,7 @@ mod tests {
     #[test]
     fn metric_error_types_follow_the_failure_kind() {
         let refused = Failure::connect(&EgressError::Connect("connection refused".to_owned()));
-        let timeout = Failure::read_timeout(Duration::from_millis(5));
+        let timeout = Failure::read_timeout(Duration::from_millis(5), None);
         let client = Failure::downstream(FailureKind::DownstreamClosed, "gone");
 
         assert_eq!(

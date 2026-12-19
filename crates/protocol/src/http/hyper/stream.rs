@@ -22,11 +22,11 @@ use praxis_core::egress::{
     Completion, Session as _,
     hyper::{HyperConnector, HyperSession},
 };
-use tokio::time::Instant;
+use tokio::{sync::oneshot::Receiver, time::Instant};
 use tracing::{Instrument as _, debug, error};
 
 use super::{
-    body::{Delivery, Relay},
+    body::{Ack, Relay},
     downstream::DownstreamFrame,
     failure::{Failure, FailureKind},
     service::Flight,
@@ -227,7 +227,7 @@ impl Relaying {
             biased;
             () = self.relay.closed() => Step::ClientGone,
             chunk = self.session.read_response_body() => Step::Upstream(chunk.map_err(|err| Failure::exchange(&err))),
-            limit = overdue(read) => Step::Upstream(Err(Failure::read_timeout(limit))),
+            limit = overdue(read) => Step::Upstream(Err(Failure::read_timeout(limit, None))),
             upload = next_upload(&mut self.upload, upload_release_at(&self.flight.ctx.extensions), upload_progress) => Step::Upload(upload),
         };
         if matches!(step, Step::Upstream(_)) {
@@ -338,7 +338,7 @@ impl Relaying {
     }
 
     /// Keep the deadline active until hyper takes the last frame.
-    async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<Delivery>) -> Option<Ended> {
+    async fn transfer(&mut self, end: Option<std::time::Instant>, ack: Option<Receiver<Ack>>) -> Option<Ended> {
         let mut due = None;
         let ended = race_deadline(end, Box::pin(self.pump(&mut due))).await;
         let Some(end) = end else { return ended };
@@ -354,14 +354,14 @@ impl Relaying {
                 Some(Err(_)) => due
                     .filter(|timer| timer.at.into_std() < end)
                     .filter(|_| self.session.read_response_body().now_or_never().is_none())
-                    .map(|timer| Ended::Upstream(Failure::read_timeout(timer.limit))),
+                    .map(|timer| Ended::Upstream(Failure::read_timeout(timer.limit, Some(timer.at.into_std())))),
                 None => result.filter(|_| std::time::Instant::now() < end),
             },
         }
     }
 
     /// Relay the body, then release the connection and complete.
-    async fn run(mut self, delivered: Option<Delivery>) {
+    async fn run(mut self, delivered: Option<Receiver<Ack>>) {
         let deadline = grpc_deadline(&self.flight.ctx);
         let ended = self.transfer(deadline, delivered).await.unwrap_or_else(|| {
             praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);
@@ -827,7 +827,7 @@ mod tests {
     async fn upstream_failure_mid_body_is_counted_by_its_kind() {
         let (_upstream, _connector, mut session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
         let mut flight = Flight::for_tests(empty_pipeline());
-        let failure = Failure::read_timeout(Duration::from_millis(50));
+        let failure = Failure::read_timeout(Duration::from_millis(50), None);
 
         let reusable = settle(&mut flight, &mut session, &Ended::Upstream(failure));
 
