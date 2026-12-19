@@ -145,6 +145,23 @@ global:
     }
 
     #[test]
+    fn route_override_warns_when_only_the_default_header_is_stripped() {
+        let yaml = format!(
+            "{JWT_POLICY}  assertions:
+    request: {{strip: [Authorization]}}
+routes:
+  - http: {{path: /private}}
+    authentication:
+      - name: jwt-user
+        config:
+          credential: {{kind: header, name: X-Route}}
+"
+        );
+        let config = parse_config(&yaml).expect("route credential override fixture parses");
+        assert_eq!(uncovered_headers(&config), ["x-route".to_owned()].into());
+    }
+
+    #[test]
     fn route_only_strips_and_a_configured_delegator_do_not_cover_the_default_header() {
         let yaml = JWT_POLICY.replace(
             "global:",
