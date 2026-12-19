@@ -695,6 +695,7 @@ impl PingoraRequestCtx {
         let context = filter_context!(self, pipeline, request, response_header);
         Some(FilterContextLoan {
             context,
+            pipeline,
             response_header: self.response_header_snapshot.as_ref(),
             home: LoanHome {
                 attempted_endpoints: &mut self.attempted_endpoints,
@@ -771,12 +772,19 @@ pub(crate) struct FilterContextLoan<'a> {
     pub(crate) context: praxis_filter::HttpFilterContext<'a>,
     /// Response head saved during the response phase, for `response_conditions`.
     pub(crate) response_header: Option<&'a Response>,
+    /// Pipeline to consult if the response hook is cancelled.
+    pipeline: &'a FilterPipeline,
     /// Where each lent field returns on drop.
     home: LoanHome<'a>,
 }
 
 impl Drop for FilterContextLoan<'_> {
     fn drop(&mut self) {
+        if let Some(head) = self.context.response_header.take()
+            && matches!(self.context.extensions.get::<praxis_core::grpc::GrpcDeadline>(), Some(end) if end.is_expired())
+        {
+            praxis_filter::CircuitBreakerFilter::settle_cancelled(self.pipeline, &mut self.context, head);
+        }
         self.home.restore(&mut self.context);
     }
 }

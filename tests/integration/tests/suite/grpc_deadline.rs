@@ -110,8 +110,22 @@ impl HttpFilter for Pause {
     }
 }
 
-/// Configure HTTP/2 upstream, reset retries and a one-failure health threshold.
-fn config(port: u16, retries: u32) -> Config {
+/// Keep endpoint ejection independent when testing the cluster breaker.
+fn config(port: u16, retries: u32, breaker: Option<u16>) -> Config {
+    let threshold = if breaker.is_some() { 10 } else { 1 };
+    let circuit = breaker.map_or_else(String::new, |status| {
+        format!(
+            r#"
+      - filter: circuit_breaker
+        response_conditions:
+          - when:
+              status: [{status}]
+        clusters:
+          - name: rpc
+            consecutive_failures: 1
+            recovery_window_secs: 60"#
+        )
+    });
     let proxy = free_port();
     Config::from_yaml(&format!(
         r#"
@@ -126,17 +140,17 @@ clusters:
       type: tcp
       interval_ms: 60000
       timeout_ms: 1000
-      passive_unhealthy_threshold: 1
+      passive_unhealthy_threshold: {threshold}
 filter_chains:
   - name: main
     filters:
       - filter: grpc_timeout
         max_timeout_ms: 5000
-      - filter: pause
       - filter: router
         routes:
           - path_prefix: "/"
-            cluster: rpc
+            cluster: rpc{circuit}
+      - filter: pause
       - filter: load_balancer
         clusters:
           - name: rpc
@@ -156,6 +170,11 @@ insecure_options:
 
 /// Run one RPC and observe the endpoint after passive health accounting.
 fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, bool) {
+    observe_call(path, retries, response, None)
+}
+
+/// When a breaker is configured, make a successful health RPC after cancellation.
+fn observe_call(path: &str, retries: u32, response: GrpcBackend, breaker: Option<(u16, bool)>) -> (String, bool) {
     let backend = start_grpc_backend(response);
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
@@ -172,12 +191,17 @@ fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, b
             })),
         )
         .unwrap();
-    let proxy = start_full_proxy_with_registry(&config(backend.port(), retries), &registry);
-    praxis_test_utils::wait_for_http(proxy.addr());
-    assert!(
-        !backend.drain_seen_timeouts().is_empty(),
-        "the HTTP/2 readiness probe must reach the backend"
-    );
+    let config = config(backend.port(), retries, breaker.map(|(status, _)| status));
+    let proxy = start_full_proxy_with_registry(&config, &registry);
+    if breaker.is_some() {
+        praxis_test_utils::wait_for_tcp(proxy.addr());
+    } else {
+        praxis_test_utils::wait_for_http(proxy.addr());
+        assert!(
+            !backend.drain_seen_timeouts().is_empty(),
+            "the HTTP/2 readiness probe must reach the backend"
+        );
+    }
     let raw = http_send(
         proxy.addr(),
         &format!(
@@ -198,6 +222,19 @@ fn cancelled_call(path: &str, retries: u32, response: GrpcBackend) -> (String, b
         assert_eq!(code, Some(4), "trailer completion must report DEADLINE_EXCEEDED");
     } else if path == "/stream" {
         assert_ne!(code, Some(0), "a cancelled stream cannot complete successfully");
+    }
+    if let Some((_, open)) = breaker {
+        let probe = http_send(
+            proxy.addr(),
+            "GET /grpc.health.v1.Health/Check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(parse_status(&probe), if open { 503 } else { 200 }, "{probe}");
+        assert_eq!(
+            backend.seen_timeouts().len(),
+            if open { 1 } else { 2 },
+            "only an open breaker should block the probe"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the pending response hook ran once");
     }
     (raw, healthy)
 }
@@ -226,6 +263,16 @@ fn pending_upload_expiry_never_retries_a_reset() {
 #[test]
 fn pending_response_head_preserves_deadline_status() {
     expect_deadline("/head", 0);
+}
+
+#[test]
+fn cancelled_response_hook_settles_only_an_eligible_server_error() {
+    for (status, condition, open) in [(503, 503, true), (200, 200, false), (503, 200, false)] {
+        let backend = GrpcBackend::ok().http_status(status).serving();
+        let (raw, healthy) = observe_call("/head", 0, backend, Some((condition, open)));
+        assert!(raw.to_ascii_lowercase().contains("\r\ngrpc-status: 4\r\n"), "{raw}");
+        assert!(healthy, "the breaker must act independently of endpoint ejection");
+    }
 }
 
 #[test]

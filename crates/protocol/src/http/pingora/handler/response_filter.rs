@@ -311,6 +311,7 @@ pub(in crate::http) async fn run_response_filters(
     let baseline_response_body_mode = ctx.response_body_mode;
     let mut loan = ctx.lend_filter_context(pipeline, Some(resp))?;
     let result = pipeline.execute_http_response(&mut loan.context).await;
+    loan.context.response_header = None;
     let headers_modified = loan.context.response_headers_modified;
     let response_body_mode = loan.context.response_body_mode;
     drop(loan);
