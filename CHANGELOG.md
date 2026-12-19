@@ -65,6 +65,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `praxis_policy_credential_binds_total` counts routed credential binds by
   declared secret name, cluster and outcome. Later filters can read the applied
   credential alias through `HttpFilterContext::bound_credential_name()`.
+  Update queries for the `routed provider credential` log event to use
+  `cluster`, `secret` (the configured alias) and `outcome` (a fixed code).
+  Custom plugin denial codes now appear as `credential.bind_denied`.
+  The event no longer includes `generation`, `router`, `candidate`,
+  `overlay_revision`, `reference`, `provider_kind`, `provider_ref`,
+  `refused_by` or `refused_reason`.
 
 - The `policy` filter can run in an `iterative_request_router` step. Steps
   after the first carry no caller headers, so authenticate the caller ahead of
