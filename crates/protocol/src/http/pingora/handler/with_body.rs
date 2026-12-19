@@ -610,6 +610,7 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        record_downstream_expiry(ctx, e).await;
         let span = ctx.request_span.clone();
         fail_to_proxy::execute(session, e, ctx).instrument(span).await
     }
@@ -954,12 +955,37 @@ fn bound_downstream_write(
             ctx.response_delivery_complete = false;
             return Err(upstream_peer::local_expiry(ctx));
         }
-        let timeout = downstream
-            .get_write_timeout()
-            .map_or(remaining, |current| current.min(remaining));
+        let timeout = downstream_write_timeout(ctx, downstream.get_write_timeout(), remaining);
         downstream.set_write_timeout(Some(timeout));
     }
     Ok(())
+}
+
+/// Only the deadline-owned H2 timer can turn a client write failure into local expiry.
+struct DeadlineCappedWrite;
+
+/// Save which timer won when the body hook updates the downstream write limit.
+fn downstream_write_timeout(ctx: &mut PingoraRequestCtx, current: Option<Duration>, remaining: Duration) -> Duration {
+    if let Some(shorter) = current.filter(|timeout| *timeout < remaining) {
+        ctx.extensions.remove::<DeadlineCappedWrite>();
+        return shorter;
+    }
+    ctx.extensions.insert(DeadlineCappedWrite);
+    remaining
+}
+
+/// Account for a stalled H2 write before downstream error handling and passive health.
+async fn record_downstream_expiry(ctx: &mut PingoraRequestCtx, error: &pingora_core::Error) {
+    if matches!(error.esource(), pingora_core::ErrorSource::Downstream)
+        && matches!(error.etype(), pingora_core::ErrorType::WriteTimedout)
+        && ctx.extensions.get::<DeadlineCappedWrite>().is_some()
+        && let Some(end) = retry_util::grpc_deadline(ctx)
+        && end.saturating_duration_since(std::time::Instant::now()) <= Duration::from_millis(1)
+    {
+        // Pingora truncates to milliseconds. Wait for the exact deadline before reporting expiry.
+        tokio::time::sleep_until(end.into()).await;
+        ctx.record_local_expiry();
+    }
 }
 
 /// Mark trailer delivery incomplete and terminate the downstream message.
@@ -1074,6 +1100,32 @@ mod replay_tests {
         record_streaming_writer(&pipeline, body.as_ref(), false, &mut ctx);
         assert!(ctx.streaming_request_writer_ran);
         drop(ctx);
+    }
+
+    #[tokio::test]
+    async fn only_a_deadline_capped_downstream_write_timeout_is_local() {
+        use pingora_core::{Error, ErrorType};
+
+        let remaining = Duration::from_secs(1);
+        for configured in [None, Some(Duration::from_millis(10))] {
+            let mut ctx = PingoraRequestCtx::default();
+            ctx.upstream_response_status = Some(200);
+            ctx.response_delivery_complete = true;
+            let timeout = downstream_write_timeout(&mut ctx, configured, remaining);
+            assert_eq!(timeout, configured.unwrap_or(remaining));
+            ctx.extensions.insert(praxis_core::grpc::GrpcDeadline::new(
+                std::time::Instant::now(),
+                false,
+                true,
+            ));
+            record_downstream_expiry(&mut ctx, &Error::new_up(ErrorType::WriteTimedout)).await;
+            record_downstream_expiry(&mut ctx, &Error::new_down(ErrorType::ReadTimedout)).await;
+            assert!(!ctx.local_deadline_expired);
+            record_downstream_expiry(&mut ctx, &Error::new_down(ErrorType::WriteTimedout)).await;
+            assert_eq!(ctx.local_deadline_expired, configured.is_none());
+            assert_eq!(ctx.response_delivery_complete, configured.is_some());
+            drop(ctx);
+        }
     }
 
     #[tokio::test]
