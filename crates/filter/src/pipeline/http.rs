@@ -428,6 +428,8 @@ impl FilterPipeline {
                 return Ok(FilterAction::Reject(rejection));
             }
         }
+        #[cfg(feature = "policy-engine")]
+        crate::context::ResponseEncoding::finalize(ctx);
         Ok(FilterAction::Continue)
     }
 

@@ -165,7 +165,7 @@ scenarios.
 | MCP tool, prompt, and resource policy | Praxis AI classifier before `policy`; keep `require_protocol_metadata: true`. |
 | MCP body rewriting and response rules | `body_access: read_write`; tool results support field pipelines, prompt and resource results do not. |
 | Inference request authorization | A top-level `model` and matching `llm:` route; no MCP classifier required. |
-| Inference response content inspection | `body_access: read_write` and a non-streaming JSON response; inference bodies are not rewritten by field mutators. |
+| Inference response content inspection | `body_access: read_write` and a non-streaming JSON response. A plugin that changes an inference request or buffered response payload causes a policy denial. |
 | Streaming inference response metadata | A host filter supplies trusted metadata, evaluated at EOF after chunks are released. Denials are reported through `PolicyResponseOutput`; this path neither inspects nor blocks streamed content. |
 | Routed provider credentials | A router ahead of `policy` that publishes a route decision, such as a Praxis AI router. `credential_injection` cannot run in the same pipeline. |
 | Cross-call session labels | A configured session store; use persistent storage when labels must survive restarts. |
