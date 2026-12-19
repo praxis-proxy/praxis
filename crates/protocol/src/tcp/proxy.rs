@@ -1426,10 +1426,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<'_, S> {
 /// Connect to the upstream TCP address with a timeout.
 ///
 /// Resolves DNS before connecting so that the resolved IPs can be
-/// checked against private/reserved ranges (loopback, RFC 1918,
-/// link-local, CGNAT, IPv6 unique-local). This prevents DNS
-/// rebinding attacks where a hostname resolves to a public IP at
-/// config time but a private IP at connection time. The check is
+/// checked against private/reserved ranges ([`is_private_upstream_ip`]).
+/// This prevents DNS rebinding attacks where a hostname resolves to a
+/// public IP at config time but a private IP at connection time. The check is
 /// skipped when `allow_private` is `true`
 /// (`insecure_options.allow_private_upstreams`).
 ///

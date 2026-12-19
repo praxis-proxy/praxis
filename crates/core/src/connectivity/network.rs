@@ -80,8 +80,8 @@ pub fn normalize_mapped_socket_addr(addr: SocketAddr) -> SocketAddr {
 /// deliberately **narrower** than [`IpClassification::is_non_public`] (it does
 /// not flag multicast, documentation, benchmarking, or other special-use
 /// ranges). Unlike [`classify_ip`], it does **not** unwrap NAT64
-/// (`64:ff9b::/96`) wrappers, preserving its historical result set for
-/// `allow_private_upstreams`.
+/// (`64:ff9b::/96`) wrappers, preserving its historical result set. The
+/// runtime upstream gate is [`is_private_upstream_ip`].
 ///
 /// [`classify_ip`]: super::classify_ip
 /// [`IpClassification::is_non_public`]: super::IpClassification::is_non_public
@@ -129,20 +129,24 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
         || class.is_unspecified()
 }
 
-/// Like [`is_private_ip`] but classifies through NAT64 (`64:ff9b::/96`)
-/// wrappers, for the upstream DNS gate.
+/// Returns `true` if the runtime upstream gate refuses `ip`: any address
+/// that is not globally reachable ([`IpClassification::is_non_public`]).
 ///
-/// On a DNS64 network a public name that resolves to a private IPv4 address
-/// is synthesized as `64:ff9b::a.b.c.d`; unwrapping it keeps the runtime
-/// rebinding check from being bypassed that way.
+/// It classifies through NAT64 (`64:ff9b::/96`) wrappers: on a DNS64 network
+/// a public name that resolves to a private IPv4 address is synthesized as
+/// `64:ff9b::a.b.c.d`, and unwrapping it keeps the runtime rebinding check
+/// from being bypassed.
+///
+/// [`IpClassification::is_non_public`]: super::IpClassification::is_non_public
+///
+/// ```
+/// use praxis_core::connectivity::is_private_upstream_ip;
+///
+/// assert!(is_private_upstream_ip(&"198.18.0.1".parse().unwrap()));
+/// assert!(!is_private_upstream_ip(&"8.8.8.8".parse().unwrap()));
+/// ```
 pub fn is_private_upstream_ip(ip: &IpAddr) -> bool {
-    let class = classify_ip(ip);
-    class.is_loopback()
-        || class.is_private_network()
-        || class.is_link_local()
-        || class.is_shared_address_space()
-        || class.is_this_host()
-        || class.is_unspecified()
+    classify_ip(ip).is_non_public()
 }
 
 // -----------------------------------------------------------------------------
@@ -676,6 +680,22 @@ mod tests {
             !is_private_upstream_ip(&"64:ff9b::8.8.8.8".parse().unwrap()),
             "NAT64-wrapped public address is not private"
         );
+    }
+
+    #[test]
+    fn is_private_upstream_ip_refuses_non_public_ranges() {
+        for addr in ["198.18.0.1", "240.0.0.1", "224.0.0.1", "2002::1", "fec0::1", "ff02::1"] {
+            assert!(
+                is_private_upstream_ip(&addr.parse().unwrap()),
+                "{addr} is not globally reachable"
+            );
+        }
+        for addr in ["8.8.8.8", "2606:4700::1111"] {
+            assert!(
+                !is_private_upstream_ip(&addr.parse().unwrap()),
+                "{addr} is globally reachable"
+            );
+        }
     }
 
     #[test]

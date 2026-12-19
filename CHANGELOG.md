@@ -150,6 +150,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the limit does not apply to that request; check that conditions name keys
   every request carries.
 
+- **Breaking:** the runtime private-upstream check refuses every address
+  that is not globally reachable, not only loopback, RFC 1918, link-local,
+  CGNAT and unique-local. Newly refused: `198.18.0.0/15`, `240.0.0.0/4`,
+  broadcast, multicast, documentation ranges, 6to4 (`2002::/16`), Teredo,
+  IPv6 site-local (`fec0::/10`) and the other IANA special-use blocks, for
+  HTTP upstream DNS answers, TCP and UDP upstreams, and forward-proxy
+  destinations. To reach one, set
+  `insecure_options.allow_private_upstreams: true`, or list the IP in a
+  forward proxy's `allow_destinations`.
+
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
 - The `json_body_field` filter spends less CPU time extracting fields from
