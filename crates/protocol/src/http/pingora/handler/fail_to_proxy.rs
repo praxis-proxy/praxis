@@ -667,7 +667,6 @@ mod tests {
         let upstream = ctx.upstream_for_retry.as_mut().unwrap();
         let opts = std::sync::Arc::make_mut(&mut upstream.connection);
         opts.read_timeout = Some(std::time::Duration::from_millis(10));
-        // The actual dial may be shorter than the saved upstream limits.
         let mut dial = opts.clone();
         dial.limit_connect_to(std::time::Duration::from_millis(10));
         super::super::upstream_peer::observe_dial(&mut ctx, budget, &dial);
@@ -676,11 +675,10 @@ mod tests {
             &ctx,
             near
         ));
-        assert!(!deadline_owns_timeout(
-            &pingora_core::Error::new_up(ErrorType::ConnectTimedout),
-            &ctx,
-            near
-        ));
+        assert!(
+            !deadline_owns_timeout(&pingora_core::Error::new_up(ErrorType::ConnectTimedout), &ctx, near),
+            "the actual dial may be shorter than the saved upstream limits"
+        );
         assert!(deadline_owns_timeout(
             &pingora_core::Error::new_up(ErrorType::WriteTimedout),
             &ctx,

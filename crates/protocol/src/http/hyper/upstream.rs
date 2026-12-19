@@ -733,13 +733,12 @@ mod tests {
         for (setup_ms, local) in [(100, false), (800, true)] {
             let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut peer = PeerSpec::new(backend.local_addr().unwrap(), true, "localhost");
-            // Keep system trust-store loading out of the timed handshake.
             peer.tls_config = Some(
                 CachedClusterTls::try_from_config(&ClusterTls {
                     verify: false,
                     ..ClusterTls::default()
                 })
-                .unwrap(),
+                .expect("prepare TLS without loading the system trust store during the timed handshake"),
             );
             Arc::make_mut(&mut peer.connection).total_connection_timeout = Some(Duration::from_millis(setup_ms));
             let listener = listener_shared();

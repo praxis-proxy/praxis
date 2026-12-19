@@ -927,12 +927,14 @@ mod tests {
         (pipeline, health)
     }
 
-    /// Associate the response with the endpoint under passive health observation.
-    fn mark_accepted(relay: &mut Relaying) {
+    /// Arm the RPC deadline for the accepted response under passive health observation.
+    fn mark_accepted(relay: &mut Relaying, end: std::time::Instant) {
         relay.flight.ctx.cluster = Some(Arc::from("api"));
         relay.flight.ctx.selected_endpoint_index = Some(0);
         relay.flight.ctx.upstream_contacted = true;
         relay.flight.ctx.upstream_response_status = Some(200);
+        let deadline = praxis_core::grpc::GrpcDeadline::new(end, false, true);
+        relay.flight.ctx.extensions.insert(deadline);
     }
 
     #[tokio::test]
@@ -946,19 +948,17 @@ mod tests {
             let body = session.read_response_body().await.unwrap();
             let start = Start::Chunk { body, ends: false };
             let (mut relay, mut body) = relaying(connector, pipeline, session, start, true).await;
-            mark_accepted(&mut relay);
-            // The first poll only enqueues the pre-read chunk. Delay the producer after the last byte.
             let budget = Duration::from_secs(if late { 2 } else { 60 });
             let end = std::time::Instant::now().checked_add(budget).unwrap();
-            let deadline = praxis_core::grpc::GrpcDeadline::new(end, false, true);
-            relay.flight.ctx.extensions.insert(deadline);
+            mark_accepted(&mut relay, end);
             let mut run = Box::pin(relay.run(body.track_delivery(end, Some(5))));
             let frame = tokio::select! {
                 biased;
                 () = &mut run => None,
                 frame = body.frame() => frame,
             };
-            assert_eq!(frame.unwrap().unwrap().into_data().unwrap(), "hello");
+            let chunk = frame.expect("the first poll must offer the pre-read bytes").unwrap();
+            assert_eq!(chunk.into_data().unwrap(), "hello");
             assert!(body.is_end_stream());
             drop(body);
             if late {
@@ -984,19 +984,20 @@ mod tests {
             let (_upstream, connector, mut session) = answered(wire).await;
             let data = session.read_response_body().await.unwrap().unwrap();
             let (mut relay, mut body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
-            mark_accepted(&mut relay);
             let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
             let ack = body.track_delivery(end, Some(5));
             relay.relay.data(data).await.unwrap();
             assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), "hello");
             assert!(body.is_end_stream());
-            // Model the pump resuming after expiry without a scheduling race.
             let end = if finished { end } else { std::time::Instant::now() };
-            let deadline = praxis_core::grpc::GrpcDeadline::new(end, false, true);
-            relay.flight.ctx.extensions.insert(deadline);
+            mark_accepted(&mut relay, end);
             relay.run(ack).await;
             assert!(health.endpoints().first().unwrap().is_healthy());
-            assert_eq!(health.observe_passive(0, true).is_none(), finished);
+            assert_eq!(
+                health.observe_passive(0, true).is_none(),
+                finished,
+                "only a pump that finished before expiry clears the failure streak"
+            );
         }
     }
 
@@ -1004,14 +1005,13 @@ mod tests {
     async fn timely_terminal_ack_survives_a_late_wakeup() {
         let (_upstream, connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
         let (mut relay, _body) = relaying(connector, empty_pipeline(), session, Start::Fresh, true).await;
-        // Hyper consumed the terminal frame while the producer was descheduled.
         let (ack, received) = oneshot::channel();
         ack.send(Ok(true)).unwrap();
         let end = std::time::Instant::now();
-        assert!(matches!(
-            relay.transfer(Some(end), Some(received)).await,
-            Some(Ended::Finished)
-        ));
+        assert!(
+            matches!(relay.transfer(Some(end), Some(received)).await, Some(Ended::Finished)),
+            "Hyper took the terminal frame before the delayed producer woke"
+        );
     }
 
     #[tokio::test]
@@ -1455,8 +1455,10 @@ mod tests {
                 .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
             relay.read_timeout = Some(Duration::from_millis(read));
             let mut work = Box::pin(relay.transfer(Some(end), None));
-            assert!(futures::poll!(&mut work).is_pending());
-            // Leave the relay unpolled until both timers have elapsed.
+            assert!(
+                futures::poll!(&mut work).is_pending(),
+                "the relay must be waiting before both timers elapse"
+            );
             tokio::time::sleep(Duration::from_millis(170)).await;
             let result = work.await;
             assert_eq!(

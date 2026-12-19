@@ -541,8 +541,11 @@ mod tests {
         reply.headers.insert("grpc-status", HeaderValue::from_static("4"));
         let response = flight.reply(reply).await;
         assert_eq!(response.headers().get("grpc-status").unwrap(), "4");
-        // This single-thread runtime cannot start a background task until we yield.
-        assert_eq!(lease.active_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            lease.active_requests.load(Ordering::Relaxed),
+            1,
+            "background cleanup starts when this single-thread runtime yields"
+        );
         assert!(eventually(|| lease.active_requests.load(Ordering::Relaxed) == 0).await);
     }
 

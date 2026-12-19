@@ -439,10 +439,12 @@ pub(in crate::http) mod deadline_tests {
         let (state, mut ctx) = retry_context(Duration::from_secs(60));
         assert!(state.try_admit_retry());
         assert!(state.try_admit_retry());
-        // Prove the backoff is pending before arming the short deadline.
         {
             let mut wait = Box::pin(wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry));
-            assert!(futures::poll!(&mut wait).is_pending());
+            assert!(
+                futures::poll!(&mut wait).is_pending(),
+                "backoff must be pending before the deadline is armed"
+            );
             assert_eq!(state.budget().available(), 0);
         }
         assert_eq!(ctx.pending_backoff, Some(Duration::from_secs(60)));
