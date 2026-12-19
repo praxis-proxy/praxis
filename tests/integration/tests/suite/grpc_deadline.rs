@@ -233,8 +233,8 @@ fn local_expiry_keeps_a_progressing_endpoint_healthy() {
     let (raw, healthy) = cancelled_call("/stream", 0, GrpcBackend::ok().repeat(50, Duration::from_millis(40)));
     let frames = raw.matches("\0\0\0\0\0").count();
     assert!(
-        (1..51).contains(&frames),
-        "received {frames} of one immediate frame and 50 delayed repeats"
+        (1..=20).contains(&frames),
+        "400ms timeout allowed {frames} frames at 40ms intervals"
     );
     assert!(healthy, "locally cancelled after {frames} frames");
 }

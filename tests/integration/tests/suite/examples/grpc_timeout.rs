@@ -178,6 +178,9 @@ fn progressing_response_stops_at_the_absolute_deadline() {
     let raw = http_send(proxy.addr(), &grpc_request(Some("400m")));
     assert_eq!(parse_status(&raw), 200, "{raw}");
     let frames = raw.matches("\0\0\0\0\0").count();
-    assert!((1..51).contains(&frames), "received {frames} frames");
+    assert!(
+        (1..=20).contains(&frames),
+        "400ms timeout allowed {frames} frames at 40ms intervals"
+    );
     assert!(started.elapsed() < Duration::from_millis(1600));
 }
