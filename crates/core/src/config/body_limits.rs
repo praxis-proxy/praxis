@@ -102,6 +102,7 @@ pub struct BodyLimitsConfig {
     ///
     /// Defaults to 10 MiB. `None` (YAML `null`) disables the
     /// limit and requires `insecure_options.allow_unbounded_body`.
+    /// `usize::MAX` also requires that flag.
     #[serde(default = "default_max_body_bytes")]
     pub max_request_bytes: Option<usize>,
 
@@ -109,6 +110,7 @@ pub struct BodyLimitsConfig {
     ///
     /// Defaults to 10 MiB. `None` (YAML `null`) disables the
     /// limit and requires `insecure_options.allow_unbounded_body`.
+    /// `usize::MAX` also requires that flag.
     #[serde(default = "default_max_body_bytes")]
     pub max_response_bytes: Option<usize>,
 }

@@ -222,6 +222,33 @@ fn sighup_does_not_stop_the_proxy() {
 }
 
 #[test]
+#[cfg(not(feature = "hyper"))]
+#[cfg_attr(
+    coverage,
+    ignore = "spawns the praxis binary; deadlocks on exit under llvm-cov instrumentation"
+)]
+fn sigquit_drains_like_sigterm() {
+    let upstream = start_upstream(false);
+    let port = free_port();
+    let admin_port = free_port();
+    let admin = format!("127.0.0.1:{admin_port}");
+    let mut proxy = PraxisProcess::spawn(
+        &proxy_config_with_drain(port, admin_port, upstream.port(), PINGORA_DRAIN_DELAY_SECS),
+        &admin,
+    );
+
+    wait_for_ready(&admin, 200, "the proxy must serve before SIGQUIT");
+    proxy.signal("QUIT");
+    wait_for_ready(&admin, 503, "SIGQUIT must start the same drain as SIGTERM");
+
+    let status = proxy.wait_for_exit(Duration::from_secs(90));
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "SIGQUIT must exit cleanly"
+    );
+}
+
+#[test]
 #[cfg_attr(
     coverage,
     ignore = "spawns the praxis binary; deadlocks on exit under llvm-cov instrumentation"
