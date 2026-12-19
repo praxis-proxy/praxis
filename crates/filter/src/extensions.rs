@@ -47,12 +47,13 @@ pub struct ClientResponseHeadersCommitted;
 pub struct ResponseTrailersPending;
 
 /// Media type and framing of the original response head, before response filters can edit it.
-#[cfg(feature = "policy-engine")]
 #[derive(Default)]
 pub(crate) struct InferenceResponseHead {
     /// Whether the upstream declared SSE. No value until the response phase runs.
+    #[cfg(feature = "policy-engine")]
     event_stream: Option<bool>,
     /// Whether the upstream response was already complete before header edits.
+    #[cfg(feature = "policy-engine")]
     ended: bool,
     /// The listener is resuming the same nested stream, not a new response.
     pub(crate) handoff: bool,

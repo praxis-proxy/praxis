@@ -674,7 +674,6 @@ impl HttpFilterContext<'_> {
     /// Preserve the nested response's original headers when the listener
     /// resumes its stream. A later independent response captures a fresh head.
     pub fn resume_nested_response(&mut self) {
-        #[cfg(feature = "policy-engine")]
         if let Some(head) = self.extensions.get_mut::<crate::extensions::InferenceResponseHead>() {
             head.handoff = true;
         }
