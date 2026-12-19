@@ -95,6 +95,12 @@ Completed HTTP requests.
 Non-standard methods (e.g. `PURGE`) collapse to `OTHER` to bound cardinality.
 Status code `0` (no response written) maps to `unknown`.
 
+Forward-proxy `CONNECT` requests use `cluster="none"` and `route="unknown"`,
+including refusals and failed dials. A tunnel dials its own destination even
+when a catch-all route selects a cluster. The request span omits
+`upstream.cluster` and `http.route`, access records show `-` for `cluster` and
+`upstream`, and `cloud_events` has no `context.cluster` value.
+
 `status_class` cannot separate an auth rejection
 (`401`) from a rate limit (`429`): a gateway running
 both reports them as one `4xx` series. Enabling

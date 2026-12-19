@@ -131,10 +131,9 @@ impl StickySessionsFilter {
         }))
     }
 
-    /// Get the cluster config for the current request's cluster.
+    /// Skip session lookup and binding when the adapter bypasses the selected cluster.
     fn cluster_config<'a>(&'a self, ctx: &HttpFilterContext<'_>) -> Option<&'a Arc<ClusterSessionConfig>> {
-        let cluster_name = ctx.cluster.as_deref()?;
-        self.configs.get(cluster_name)
+        self.configs.get(ctx.attributed_cluster_name()?)
     }
 
     /// Find a cookie's value across all `Cookie` request headers.

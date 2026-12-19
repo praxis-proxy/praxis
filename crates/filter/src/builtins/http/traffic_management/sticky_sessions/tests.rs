@@ -618,6 +618,74 @@ fn cookie_response_skips_store_when_no_response_header() {
     );
 }
 
+/// A sticky session filter and the local store bound to its cluster.
+type SessionFixture = (Box<dyn HttpFilter>, Arc<SessionStore>);
+
+/// Bind the filter and its test to the same local store.
+fn session_filter_and_store(mode: &str) -> Result<SessionFixture, FilterError> {
+    let config = serde_yaml::from_str(&format!(
+        "clusters: [{{name: app, type: {mode}, cookie_name: route, max_entries: 100, ttl_secs: 60, storage: local}}]"
+    ))
+    .unwrap();
+    let filter = StickySessionsFilter::from_config(&config)?;
+    let stores = Arc::new(SessionStoreRegistry::new());
+    filter.bind_session_stores(&stores);
+    let store = stores.get_or_create("app", 100, Duration::from_secs(60), config::EvictionPolicy::Lru);
+    Ok((filter, store))
+}
+
+#[tokio::test]
+async fn uncontacted_cluster_ignores_existing_affinity() -> Result<(), FilterError> {
+    let (filter, store) = session_filter_and_store("cookie")?;
+    store.put("existing", Arc::from("127.0.0.1:8080"));
+    let mut request = crate::test_utils::make_request(http::Method::CONNECT, "localhost:443");
+    request
+        .headers
+        .insert(http::header::COOKIE, http::HeaderValue::from_static("route=existing"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.cluster = Some(Arc::from("app"));
+    ctx.extensions.insert(crate::ClusterNotContacted);
+
+    assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
+    assert!(ctx.pinned_endpoint_address.is_none());
+
+    assert!(ctx.extensions.remove::<crate::ClusterNotContacted>().is_some());
+    assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
+    assert_eq!(ctx.pinned_endpoint_address.as_deref(), Some("127.0.0.1:8080"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncontacted_cluster_neither_creates_nor_repins_sessions() -> Result<(), FilterError> {
+    for mode in ["cookie", "learn"] {
+        let (filter, store) = session_filter_and_store(mode)?;
+        store.put("existing", Arc::from("127.0.0.1:8080"));
+
+        let request = crate::test_utils::make_request(http::Method::CONNECT, "localhost:443");
+        let mut response = crate::test_utils::make_response();
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        ctx.extensions.insert(crate::ClusterNotContacted);
+        ctx.cluster = Some(Arc::from("app"));
+        ctx.upstream = Some(praxis_core::connectivity::Upstream {
+            address: Arc::from("127.0.0.1:8081"),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+            tls: None,
+        });
+        ctx.response_header = Some(&mut response);
+        if mode == "learn" {
+            ctx.filter_metadata.insert(META_SESSION_KEY, "existing").unwrap();
+        }
+
+        assert!(matches!(filter.on_response(&mut ctx).await?, FilterAction::Continue));
+        assert!(!response.headers.contains_key(http::header::SET_COOKIE));
+        assert_eq!(store.len(), 1, "a tunnel must not mint a new session");
+        assert_eq!(store.get("existing").as_deref(), Some("127.0.0.1:8080"));
+    }
+    Ok(())
+}
+
 #[test]
 fn learn_response_repins_existing_binding_after_failover() {
     let store = SessionStore::new(100, Duration::from_secs(3600), config::EvictionPolicy::Lru);

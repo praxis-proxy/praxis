@@ -43,6 +43,9 @@ use praxis_test_utils::{
     start_stateful_backend, start_tcp_echo_backend, wait_for_tcp,
 };
 
+#[cfg(feature = "cloud-events-filter")]
+mod attribution;
+
 // -----------------------------------------------------------------------------
 // Tests: mixed listener with a catch-all route and a circuit breaker
 // -----------------------------------------------------------------------------
@@ -691,24 +694,22 @@ fn tunnel_round_trip_on(proxy: &str, echo_port: u16, finish: impl FnOnce(&mut Tc
     finish(&mut stream);
 }
 
-/// Send `CONNECT target` and read the response head, one byte at a time so
-/// no tunnel bytes are consumed. Returns the stream and the status code.
+/// Return the stream and the status of a CONNECT request.
 fn send_connect(proxy: &str, target: &str) -> (TcpStream, u16) {
+    let (stream, head) = send_connect_head(proxy, target);
+    (stream, head.status.expect("CONNECT response status"))
+}
+
+/// Read only the CONNECT head so no tunnel bytes are consumed.
+fn send_connect_head(proxy: &str, target: &str) -> (TcpStream, praxis_test_utils::H1Response) {
     let mut stream = TcpStream::connect(proxy).expect("connect to proxy");
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(stream, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").unwrap();
-    let mut head = Vec::new();
-    let mut byte = [0_u8; 1];
-    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-        head.push(byte[0]);
-    }
-    let head = String::from_utf8_lossy(&head);
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("malformed CONNECT response head: {head:?}"));
-    (stream, status)
+    let mut reader = std::io::BufReader::with_capacity(1, &mut stream);
+    let head = praxis_test_utils::read_h1_response(&mut reader, true, 0, |_| Ok(()));
+    assert!(head.abort.is_none(), "incomplete CONNECT response head");
+    (stream, head)
 }
 
 /// Start a forward-proxy listener that allows `localhost:port`, with the

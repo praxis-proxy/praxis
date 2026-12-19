@@ -226,6 +226,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
 
+- On mixed listeners, forward-proxy `CONNECT` requests no longer count
+  toward the reverse-proxy cluster's metrics or name it in spans, access
+  logs or CloudEvents. Tunnels no longer create or move sticky sessions
+  or set a session cookie (#1581).
+
 - HTTP upstreams fall back across the addresses their name resolves to. When
   a TCP connect is refused, has no route, or times out, the next checked
   address is dialed within the attempt's connect budget
