@@ -283,3 +283,272 @@ fn handle_upload(stream: TcpStream, outcomes: &mpsc::Sender<bool>) {
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
         .expect("upload backend response");
 }
+
+/// Exercises the HTTP/2 `StreamBuffer` body read deadline against the Pingora backend.
+#[cfg(feature = "pingora")]
+mod h2 {
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+    use h2::client::{ResponseFuture, SendRequest};
+    use praxis_core::config::Config;
+    use praxis_filter::{
+        BodyAccess, BodyMode, BodyRequirement, FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter,
+        HttpFilterContext,
+    };
+    use praxis_test_utils::{ProxyGuard, free_port, read_h2_response, start_echo_backend, start_proxy_with_registry};
+    use tokio::{
+        sync::Notify,
+        time::{sleep, timeout},
+    };
+
+    /// Configured idle budget for one downstream read.
+    const IDLE: Duration = Duration::from_millis(1_500);
+
+    /// Upper bound for each test exchange, including cleanup probes.
+    const DEADLINE: Duration = Duration::from_secs(8);
+
+    #[tokio::test]
+    async fn h2_pre_read_times_out_without_interrupting_a_sibling() {
+        let backend = start_echo_backend();
+        let (proxy, started) = start_upload_proxy(backend.port(), Some(IDLE), 2);
+
+        timeout(DEADLINE, async {
+            let mut client = connect(proxy.addr()).await;
+            let (mut stalled, upload) = partial_upload(&mut client, &started).await;
+            tokio::select! {
+                biased;
+                response = &mut stalled => panic!("stalled upload completed before its sibling: {response:?}"),
+                status = probe(&mut client) => assert_eq!(status, 200, "a healthy sibling completes during pre-read"),
+            }
+            timeout(IDLE * 2, assert_response(stalled, 408, b""))
+                .await
+                .expect("the response should arrive within two configured idle periods");
+            drop(upload);
+            assert_eq!(probe(&mut client).await, 200, "the H2 connection remains usable");
+        })
+        .await
+        .expect("timeout and healthy requests must complete");
+    }
+
+    #[tokio::test]
+    async fn h2_pre_read_timeout_releases_listener_capacity() {
+        let backend = start_echo_backend();
+        let (proxy, started) = start_upload_proxy(backend.port(), Some(IDLE), 1);
+
+        timeout(DEADLINE, async {
+            let mut client = connect(proxy.addr()).await;
+            let (response, upload) = partial_upload(&mut client, &started).await;
+            assert_eq!(probe(&mut client).await, 503, "the upload holds the listener permit");
+            timeout(IDLE * 2, assert_response(response, 408, b""))
+                .await
+                .expect("the response should arrive within two configured idle periods");
+            wait_for_capacity(&mut client).await;
+            drop(upload);
+        })
+        .await
+        .expect("timing out a pre-read must return its admission permit");
+    }
+
+    #[tokio::test]
+    async fn h2_pre_read_makes_progress_past_one_idle_budget() {
+        let backend = start_echo_backend();
+        let (proxy, started) = start_upload_proxy(backend.port(), Some(IDLE), 1);
+
+        timeout(DEADLINE, async {
+            let mut client = connect(proxy.addr()).await;
+            let (response, mut upload) = partial_upload(&mut client, &started).await;
+            for chunk in [b"l".as_slice(), b"o", b"\"}"] {
+                sleep(IDLE / 2).await;
+                upload
+                    .send_data(Bytes::from_static(chunk), chunk.ends_with(b"}"))
+                    .expect("write paced upload");
+            }
+            assert_response(response, 200, br#"{"model":"hello"}"#).await;
+        })
+        .await
+        .expect("progress before each deadline must refresh the read budget");
+    }
+
+    #[tokio::test]
+    async fn h2_pre_read_without_timeout_waits_and_releases_capacity_on_reset() {
+        let backend = start_echo_backend();
+        let (proxy, started) = start_upload_proxy(backend.port(), None, 1);
+
+        timeout(DEADLINE, async {
+            let mut client = connect(proxy.addr()).await;
+            let (mut response, mut upload) = partial_upload(&mut client, &started).await;
+            assert_eq!(probe(&mut client).await, 503, "the upload holds the listener permit");
+            let _elapsed = timeout(IDLE + Duration::from_millis(200), &mut response)
+                .await
+                .expect_err("an unset timeout must leave the pre-read pending");
+            upload.send_reset(h2::Reason::CANCEL);
+            wait_for_capacity(&mut client).await;
+        })
+        .await
+        .expect("resetting a pre-read must return its admission permit");
+    }
+
+    /// Signals when the request holds its permit and has reached the body hook.
+    struct UploadStarted {
+        /// Acknowledgment for the client fixture.
+        started: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpFilter for UploadStarted {
+        fn name(&self) -> &'static str {
+            "upload_started"
+        }
+
+        fn request_body_access(&self) -> BodyAccess {
+            BodyAccess::ReadOnly(BodyRequirement::Required)
+        }
+
+        fn request_body_mode(&self) -> BodyMode {
+            BodyMode::StreamBuffer { max_bytes: Some(128) }
+        }
+
+        async fn on_request(&self, _context: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            Ok(FilterAction::Continue)
+        }
+
+        async fn on_request_body(
+            &self,
+            _context: &mut HttpFilterContext<'_>,
+            body: &mut Option<Bytes>,
+            end_of_stream: bool,
+        ) -> Result<FilterAction, FilterError> {
+            if !end_of_stream && body.as_ref().is_some_and(|body| !body.is_empty()) {
+                self.started.notify_one();
+            }
+            Ok(FilterAction::Continue)
+        }
+    }
+
+    /// Start the filter fixture with an acknowledgment for its first body read.
+    fn start_upload_proxy(
+        backend_port: u16,
+        idle: Option<Duration>,
+        max_connections: u16,
+    ) -> (ProxyGuard, Arc<Notify>) {
+        let started = Arc::new(Notify::new());
+        let signal = Arc::clone(&started);
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register(
+                "upload_started",
+                FilterFactory::Http(Arc::new(move |_| {
+                    Ok(Box::new(UploadStarted {
+                        started: Arc::clone(&signal),
+                    }))
+                })),
+            )
+            .expect("register the test body filter");
+        let proxy = start_proxy_with_registry(&config(backend_port, idle, max_connections), &registry);
+        (proxy, started)
+    }
+
+    /// Configure the body inspector and echo backend on an H2-capable listener.
+    fn config(backend_port: u16, idle: Option<Duration>, max_connections: u16) -> Config {
+        let port = free_port();
+        let read_timeout = idle.map_or_else(String::new, |idle| {
+            format!("    downstream_read_timeout_ms: {}\n", idle.as_millis())
+        });
+        Config::from_yaml(&format!(
+            r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{port}"
+    max_connections: {max_connections}
+{read_timeout}    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: upload_started
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:{backend_port}"
+insecure_options:
+  allow_private_endpoints: true
+"#
+        ))
+        .expect("valid pre-read test config")
+    }
+
+    /// Open and drive one loopback HTTP/2 connection for the life of the test runtime.
+    async fn connect(address: &str) -> SendRequest<Bytes> {
+        let tcp = tokio::net::TcpStream::connect(address).await.expect("connect to proxy");
+        let (client, connection) = h2::client::handshake(tcp).await.expect("H2 client handshake");
+        drop(tokio::spawn(connection));
+        client.ready().await.expect("H2 client ready")
+    }
+
+    /// Start a small JSON upload and wait for the proxy to consume the first chunk.
+    async fn partial_upload(
+        client: &mut SendRequest<Bytes>,
+        started: &Notify,
+    ) -> (ResponseFuture, h2::SendStream<Bytes>) {
+        let payload = br#"{"model":"hello"}"#;
+        let request = http::Request::post("http://localhost/upload")
+            .header("content-type", "application/json")
+            .header("content-length", payload.len())
+            .body(())
+            .expect("valid upload request");
+        let (mut response, mut upload) = client.send_request(request, false).expect("start H2 upload");
+        upload
+            .send_data(Bytes::from_static(br#"{"model":"hel"#), false)
+            .expect("send first upload chunk");
+        tokio::select! {
+            result = &mut response => panic!("upload ended before the proxy consumed the first chunk: {result:?}"),
+            () = started.notified() => {},
+        }
+        (response, upload)
+    }
+
+    /// Consume a response and check its status, body and end-of-stream.
+    async fn assert_response(response: ResponseFuture, status: u16, expected_body: &[u8]) {
+        let mut body = Vec::new();
+        let observed = read_h2_response(response.await, 256, |part| {
+            body.extend_from_slice(part);
+            Ok(())
+        })
+        .await;
+        assert_eq!(observed.status, Some(status), "{observed:?}");
+        assert!(observed.end_stream, "{observed:?}");
+        assert_eq!(
+            body, expected_body,
+            "the response body must match the completed exchange"
+        );
+    }
+
+    /// Send a small request on a sibling stream and return its status.
+    async fn probe(client: &mut SendRequest<Bytes>) -> u16 {
+        std::future::poll_fn(|context| client.poll_ready(context))
+            .await
+            .expect("H2 client ready for sibling");
+        let request = http::Request::get("http://localhost/probe")
+            .body(())
+            .expect("valid probe request");
+        let (response, _) = client.send_request(request, true).expect("send sibling request");
+        response.await.expect("sibling response").status().as_u16()
+    }
+
+    /// Wait for the permit transition without assuming when another stream runs.
+    async fn wait_for_capacity(client: &mut SendRequest<Bytes>) {
+        loop {
+            let status = probe(client).await;
+            if status == 200 {
+                return;
+            }
+            assert_eq!(status, 503, "unexpected status while waiting for capacity");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+}

@@ -257,6 +257,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
 
+- The Pingora backend now honors `downstream_read_timeout_ms` for HTTP/2
+  uploads pre-read by `StreamBuffer` body filters. An idle read returns
+  HTTP 408. Ordinary HTTP/2 forwarding still needs native Pingora support.
+  (#1352)
+
 ## [0.9.0-beta] - 2026-12-14
 
 This beta is for testing ahead of 0.9.0. In a same-host benchmark, a request

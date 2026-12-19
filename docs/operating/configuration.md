@@ -326,10 +326,12 @@ affinity, source addresses, reload and observability.
 
 ### Downstream Read Timeout
 
-`downstream_read_timeout_ms` sets how long the proxy waits for data from a
-downstream client during body reads, which mitigates slow-body attacks on HTTP
-listeners. Initial request header reads on fresh connections use Pingora's own
-60s default.
+`downstream_read_timeout_ms` limits each wait for data from the downstream
+client during a request body read. On the Pingora backend, it applies to
+HTTP/1.x and to HTTP/2 uploads pre-read by `StreamBuffer` body filters.
+Ordinary HTTP/2 forwarding still needs native support in Pingora.
+Pingora uses its 60s default for initial HTTP/1.x request headers on fresh
+connections.
 
 ```yaml
 listeners:

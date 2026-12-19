@@ -144,6 +144,7 @@ pub(super) async fn pre_read_body(
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
     request: &Request,
+    downstream_read_timeout: Option<std::time::Duration>,
 ) -> Result<PreReadMutations, PreReadError> {
     let Some(mut pass) = PreReadPass::new(pipeline, ctx.request_body_mode) else {
         return Ok(PreReadMutations { mutations: Vec::new() });
@@ -157,10 +158,12 @@ pub(super) async fn pre_read_body(
     // Pingora's fixed retry buffer and are guarded in `handle_connect_failure`.
     session.downstream_session.enable_retry_buffering();
 
+    // Pingora 0.11.4 ignores the configured H2 read timeout.
+    let fallback_timeout = downstream_read_timeout
+        .filter(|_| session.is_http2() && session.downstream_session.get_read_timeout().is_none());
+
     loop {
-        let chunk = session
-            .downstream_session
-            .read_request_body()
+        let chunk = read_body_chunk(session, fallback_timeout)
             .await
             .map_err(PreReadError::Io)?;
         let ended = if chunk.is_none() {
@@ -180,6 +183,26 @@ pub(super) async fn pre_read_body(
     }
 
     Ok(pass.finish(pipeline, ctx))
+}
+
+/// Read one downstream body chunk with a fresh fallback idle budget.
+#[cfg(feature = "pingora")]
+async fn read_body_chunk(
+    session: &mut Session,
+    fallback_timeout: Option<std::time::Duration>,
+) -> pingora_core::Result<Option<bytes::Bytes>> {
+    let read = session.downstream_session.read_request_body();
+    match fallback_timeout {
+        Some(timeout) => tokio::time::timeout(timeout, read).await.map_err(|elapsed| {
+            pingora_core::Error::because(
+                pingora_core::ErrorType::ReadTimedout,
+                "waiting for downstream request body data",
+                elapsed,
+            )
+            .into_down()
+        })?,
+        None => read.await,
+    }
 }
 
 /// One `StreamBuffer` pre-read of a request body: the chunks seen so far
