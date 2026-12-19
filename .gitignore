@@ -32,12 +32,13 @@ coverage.json
 # VIM
 *.swp
 
-# Dotdirs (allow .github/, .cargo/, .hooks/, and .claude/CLAUDE.md)
+# Project-owned dot directories
 .*/
 !.cargo/
 !.github/
 !.claude/
 !.hooks/
+!/.oss-scanner/
 .claude/*
 !.claude/CLAUDE.md
 
