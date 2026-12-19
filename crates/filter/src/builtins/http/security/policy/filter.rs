@@ -2622,6 +2622,11 @@ impl PolicyFilter {
             Self::publish_response_output(ctx, host_custom.as_ref(), custom_state, violation.cloned());
         }
 
+        if let Some(rewrite) = rewrite_violation.as_ref()
+            && crate::context::ResponseEncoding::encoded(ctx)
+        {
+            return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
+        }
         if !cmf_result.continue_processing || rewrite_violation.is_some() {
             tracing::warn!(
                 target: "policy.filter",
@@ -2725,7 +2730,7 @@ impl PolicyFilter {
         if let Some(rewrite) = rewrite_violation.as_ref()
             && let Some(body) = buffered_body
         {
-            if state(ctx).is_some_and(|state| state.inference_response_encoded) {
+            if crate::context::ResponseEncoding::encoded(ctx) {
                 // The head may already be on the wire. Rejecting here aborts the stream.
                 return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
             }
@@ -2957,23 +2962,6 @@ impl PolicyFilter {
     fn response_is_event_stream(ctx: &HttpFilterContext<'_>) -> bool {
         Self::response_header_value(ctx, &http::header::CONTENT_TYPE)
             .is_some_and(|value| media_type_is(value, "text/event-stream"))
-    }
-
-    /// Whether every Content-Encoding field names only identity codings.
-    fn response_encoding_is_readable(ctx: &HttpFilterContext<'_>) -> bool {
-        ctx.response_header.as_ref().is_none_or(|response| {
-            response
-                .headers
-                .get_all(http::header::CONTENT_ENCODING)
-                .iter()
-                .all(|value| {
-                    value.to_str().ok().is_some_and(|value| {
-                        value
-                            .split(',')
-                            .all(|token| token.trim().eq_ignore_ascii_case("identity"))
-                    })
-                })
-        })
     }
 
     /// Reject an inference request over its configured body limit.
@@ -3569,8 +3557,7 @@ impl PolicyFilter {
         }
         let kind = self.classify_inference_response(ctx);
         state_mut(ctx).inference_response_kind = kind;
-        let encoded = !Self::response_encoding_is_readable(ctx);
-        state_mut(ctx).inference_response_encoded = encoded;
+        let encoded = crate::context::ResponseEncoding::capture(ctx);
         if kind == InferenceResponseKind::DeclaredJson && encoded {
             let violation = PluginViolation::new(
                 "llm.response_unreadable",

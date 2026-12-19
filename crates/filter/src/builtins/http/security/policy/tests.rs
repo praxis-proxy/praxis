@@ -7879,7 +7879,8 @@ async fn metadata_mutation_withholds_a_still_buffered_inference_response() {
     );
     std::fs::write(&path, yaml).expect("enable the metadata-only hook");
     let filter = build_read_write_filter(path);
-    assert_encoded_metadata_mutation_aborts(&filter).await;
+    assert_encoded_metadata_mutation_aborts(&filter, false).await;
+    assert_encoded_metadata_mutation_aborts(&filter, true).await;
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
     admit_inference(&filter, &mut ctx).await;
@@ -7905,7 +7906,7 @@ async fn metadata_mutation_withholds_a_still_buffered_inference_response() {
 }
 
 /// A delayed body arrives after the gzip head is no longer available to the filter.
-async fn assert_encoded_metadata_mutation_aborts(filter: &PolicyFilter) {
+async fn assert_encoded_metadata_mutation_aborts(filter: &PolicyFilter, late: bool) {
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
     admit_inference(filter, &mut ctx).await;
@@ -7914,11 +7915,21 @@ async fn assert_encoded_metadata_mutation_aborts(filter: &PolicyFilter) {
     response
         .headers
         .insert("content-type", HeaderValue::from_static("audio/mpeg"));
-    response
-        .headers
-        .insert("content-encoding", HeaderValue::from_static("gzip"));
+    if !late {
+        response
+            .headers
+            .insert("content-encoding", HeaderValue::from_static("gzip"));
+    }
     ctx.response_header = Some(&mut response);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
+    if late {
+        ctx.response_header
+            .as_mut()
+            .unwrap()
+            .headers
+            .insert("content-encoding", HeaderValue::from_static("gzip"));
+        crate::context::ResponseEncoding::finalize(&mut ctx);
+    }
     ctx.response_header = None;
     let original = bytes::Bytes::from_static(b"opaque");
     let mut body = Some(original.clone());

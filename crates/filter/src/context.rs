@@ -1966,6 +1966,60 @@ pub struct Response {
     pub status: StatusCode,
 }
 
+#[cfg(feature = "policy-engine")]
+/// Opt-in snapshot for body filters that cannot access the committed head.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResponseEncoding(bool);
+
+#[cfg(feature = "policy-engine")]
+impl ResponseEncoding {
+    /// Record whether a plain replacement would conflict with the response coding.
+    pub(crate) fn capture(ctx: &mut HttpFilterContext<'_>) -> bool {
+        let encoded = !Self::response_encoding_is_readable(ctx);
+        ctx.extensions.insert(Self(encoded));
+        encoded
+    }
+
+    /// Refresh after later response hooks have finished editing the final head.
+    pub(crate) fn finalize(ctx: &mut HttpFilterContext<'_>) {
+        if ctx.extensions.get::<Self>().is_some()
+            && ctx
+                .response_header
+                .as_ref()
+                .is_some_and(|head| !head.status.is_informational())
+        {
+            Self::capture(ctx);
+        }
+    }
+
+    /// Prefer a live head when the caller supplies one.
+    pub(crate) fn encoded(ctx: &HttpFilterContext<'_>) -> bool {
+        if ctx.response_header.is_some() {
+            !Self::response_encoding_is_readable(ctx)
+        } else {
+            ctx.extensions.get::<Self>().is_some_and(|encoding| encoding.0)
+        }
+    }
+
+    /// Whether every Content-Encoding field names only identity codings.
+    fn response_encoding_is_readable(ctx: &HttpFilterContext<'_>) -> bool {
+        ctx.response_header.as_ref().is_none_or(|response| {
+            response
+                .headers
+                .get_all(http::header::CONTENT_ENCODING)
+                .iter()
+                .all(|value| {
+                    value.to_str().ok().is_some_and(|value| {
+                        value
+                            .split(',')
+                            .all(|token| token.trim().eq_ignore_ascii_case("identity"))
+                    })
+                })
+        })
+    }
+}
+
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
