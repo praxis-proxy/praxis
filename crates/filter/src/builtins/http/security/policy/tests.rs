@@ -8037,6 +8037,29 @@ async fn a_type_sharing_the_sse_prefix_is_not_treated_as_sse() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sse_completion_policy_respects_http2_end_stream_on_headers() {
+    let (_dir, path) = write_llm_post_config();
+    let filter = build_read_write_filter(path);
+    for (ended, zero_length) in [(true, false), (true, true), (false, false)] {
+        let req = request_for_alice();
+        let mut ctx = make_filter_context(&req);
+        admit_inference(&filter, &mut ctx).await;
+        let mut response = sse_response(http::StatusCode::OK);
+        if zero_length {
+            response.headers.insert("content-length", HeaderValue::from_static("0"));
+        }
+        ctx.upstream_head_ended_stream = ended;
+        ctx.response_header = Some(&mut response);
+        let action = filter.on_response(&mut ctx).await.expect("response head");
+        if ended {
+            assert!(matches!(action, FilterAction::Continue));
+        } else {
+            assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 403));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sse_with_parameters_or_mixed_case_is_rejected_at_headers() {
     let (_dir, path) = write_llm_post_config();
     for filter in [build_read_write_filter(path.clone()), build_filter(path)] {

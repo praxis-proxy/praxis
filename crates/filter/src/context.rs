@@ -554,6 +554,8 @@ pub struct HttpFilterContext<'a> {
     /// The upstream response headers, available during `on_response`.
     /// `None` during the request phase.
     pub response_header: Option<&'a mut Response>,
+    /// The upstream ended the response stream on the final headers.
+    pub upstream_head_ended_stream: bool,
 
     /// Optional hint that a filter modified the response headers during
     /// `on_response`, used by the protocol layer to skip unnecessary work.

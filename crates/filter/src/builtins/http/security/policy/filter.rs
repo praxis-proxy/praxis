@@ -3538,7 +3538,7 @@ impl PolicyFilter {
         if response.status.is_informational() {
             return false;
         }
-        if crate::bodyless_response(response.status, &ctx.request.method) {
+        if ctx.upstream_head_ended_stream || crate::bodyless_response(response.status, &ctx.request.method) {
             return true;
         }
         if response.headers.contains_key(http::header::TRANSFER_ENCODING) {
