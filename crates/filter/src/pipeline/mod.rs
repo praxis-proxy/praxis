@@ -45,6 +45,7 @@ mod http;
 mod http_utils;
 /// Public pipeline introspection snapshots for admin surfaces.
 pub(crate) mod introspection;
+mod pre_read_headers;
 /// Sub-request execution for iterative request routing.
 pub(crate) mod subrequest;
 mod tcp;
@@ -83,6 +84,7 @@ use praxis_core::{
     kv::KvStoreRegistry,
     time::TimeSource,
 };
+pub use pre_read_headers::PreReadRequestHeaders;
 use tracing::{error, warn};
 pub use upgrade::RequiredBodyProcessing;
 

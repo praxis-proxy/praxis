@@ -34,6 +34,7 @@ use super::{
         run_response_body_filter, run_response_filter, run_selected_upstream_request_body_filter,
         skip_by_response_conditions,
     },
+    pre_read_headers::{PreReadHeaderMode, PreReadHeaderPass, PreReadHeaders, PreReadRequestHeaders},
 };
 use crate::{
     FilterError, FilterResultSet,
@@ -550,16 +551,64 @@ impl FilterPipeline {
     ///
     /// [`BodyDone`]: FilterAction::BodyDone
     /// [`FilterError`]: crate::FilterError
-    #[expect(clippy::too_many_lines, reason = "body hook loop with metrics dispatch")]
     pub async fn execute_http_request_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
+        if request_phase_tracked(ctx, self.filters.len()) {
+            return self.run_request_body_hooks(ctx, body, end_of_stream, None).await;
+        }
+        self.execute_http_proxy_pre_read(ctx, body, end_of_stream, &mut PreReadRequestHeaders::default())
+            .await
+    }
+
+    /// Read a buffered body chunk, reusing the header snapshot from the previous chunk.
+    ///
+    /// Use one `headers` instance for one request. Apply the returned context's
+    /// mutation log to the original request after pre-read completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FilterError`] if a body hook fails.
+    #[doc(hidden)]
+    pub async fn execute_http_proxy_pre_read(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        headers: &mut PreReadRequestHeaders,
+    ) -> Result<FilterAction, FilterError> {
+        let mut pass = PreReadHeaderPass::new(ctx, PreReadHeaderMode::Proxy, headers);
+        self.run_request_body_hooks(pass.ctx, body, end_of_stream, Some(&mut pass.headers))
+            .await
+    }
+
+    /// Pre-read a filtered subrequest before selecting its upstream.
+    pub(crate) async fn execute_http_subrequest_pre_read(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> Result<FilterAction, FilterError> {
+        let mut headers = PreReadRequestHeaders::default();
+        let mut pass = PreReadHeaderPass::new(ctx, PreReadHeaderMode::FilteredSubrequest, &mut headers);
+        self.run_request_body_hooks(pass.ctx, body, true, Some(&mut pass.headers))
+            .await
+    }
+
+    /// Run one body pass, publishing pre-read changes between hooks.
+    #[expect(clippy::too_many_lines, reason = "body hook loop with metrics dispatch")]
+    async fn run_request_body_hooks(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        mut pre_read: Option<&mut PreReadHeaders>,
+    ) -> Result<FilterAction, FilterError> {
         ensure_body_done_indices(ctx, self.filters.len());
         accumulate_body_bytes(&mut ctx.request_body_bytes, body.as_ref());
-        let request_phase_tracked = request_phase_tracked(ctx, self.filters.len());
+        let request_phase_tracked = pre_read.is_none();
         if !request_phase_tracked && ctx.extensions.get::<HeldRejection>().is_some() {
             return Ok(FilterAction::Continue);
         }
@@ -603,19 +652,32 @@ impl FilterPipeline {
             {
                 super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
             }
-            let mut invocation = pf.enter(ctx);
-            let outcome = run_request_body_filter(
-                http_filter,
-                &mut invocation,
-                body,
-                end_of_stream,
-                pf.failure_mode,
-                self.record_filter_duration_metrics,
-            )
-            .await;
-            drop(invocation);
-            if !request_phase_tracked {
+            let mut run = async |ctx: &mut HttpFilterContext<'_>| {
+                let mut invocation = pf.enter(ctx);
+                run_request_body_filter(
+                    http_filter,
+                    &mut invocation,
+                    body,
+                    end_of_stream,
+                    pf.failure_mode,
+                    self.record_filter_duration_metrics,
+                )
+                .await
+            };
+            let outcome = match pre_read.as_deref().and_then(PreReadHeaders::request) {
+                // Keep the loan out of the common request-body future's stack frame.
+                Some(request) => {
+                    Box::pin(async {
+                        let mut scoped = ctx.lend_pre_read_request(request);
+                        run(&mut scoped).await
+                    })
+                    .await
+                },
+                None => run(ctx).await,
+            };
+            if let Some(pre_read) = pre_read.as_deref_mut() {
                 capture_pre_request_results(ctx, pf);
+                pre_read.commit_hook(ctx);
             }
             match outcome? {
                 BodyFilterOutcome::Continue => {},

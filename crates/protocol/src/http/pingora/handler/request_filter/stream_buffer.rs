@@ -10,7 +10,8 @@ use pingora_proxy::Session;
 #[cfg(test)]
 use praxis_core::config::DEFAULT_MAX_BUFFER_BYTES;
 use praxis_filter::{
-    BodyBuffer, BodyMode, FilterAction, FilterError, FilterPipeline, Rejection, Request, TrustedHeaderMutation,
+    BodyBuffer, BodyMode, FilterAction, FilterError, FilterPipeline, PreReadRequestHeaders, Rejection, Request,
+    TrustedHeaderMutation,
 };
 use tracing::debug;
 
@@ -145,7 +146,7 @@ pub(super) async fn pre_read_body(
     ctx: &mut PingoraRequestCtx,
     request: &Request,
 ) -> Result<PreReadMutations, PreReadError> {
-    let Some(mut pass) = PreReadPass::new(pipeline, ctx.request_body_mode) else {
+    let Some(mut pass) = PreReadPass::new(pipeline, ctx.request_body_mode).map(Box::new) else {
         return Ok(PreReadMutations { mutations: Vec::new() });
     };
 
@@ -201,6 +202,9 @@ pub(in crate::http) struct PreReadPass {
     /// Buffering cap from the pipeline's `StreamBuffer` mode.
     max_bytes: usize,
 
+    /// Effective request headers, reused across chunks.
+    headers: PreReadRequestHeaders,
+
     /// Ordered trusted header mutations the passes emitted.
     mutation_log: Vec<TrustedHeaderMutation>,
 
@@ -228,6 +232,7 @@ impl PreReadPass {
             buffer: BodyBuffer::new(max_bytes),
             eos_body: None,
             max_bytes,
+            headers: PreReadRequestHeaders::default(),
             mutation_log: Vec::new(),
             original_body_bytes: 0,
             released: false,
@@ -294,25 +299,12 @@ impl PreReadPass {
         filter_ctx.prior_pre_read_mutations = std::mem::take(&mut self.mutation_log);
 
         let action = pipeline
-            .execute_http_request_body(&mut filter_ctx, &mut body, end_of_stream)
+            .execute_http_proxy_pre_read(&mut filter_ctx, &mut body, end_of_stream, &mut self.headers)
             .await;
 
-        // Restore the prior log (filters never write it) and append this
-        // pass's mutations, before the copy-backs partially move filter_ctx.
+        // Body hooks already normalized this pass to one ordered log.
         self.mutation_log = std::mem::take(&mut filter_ctx.prior_pre_read_mutations);
-        if filter_ctx.pre_read_mutations.is_empty() {
-            // Fallback for filters that only populate the legacy grouped
-            // mutation queues. This preserves their existing remove -> set
-            // -> add application order.
-            //
-            // A pre-read chain must use one mutation mechanism for forwarded
-            // header provenance: either the ordered pre_read_mutations log or
-            // these legacy grouped queues. Mixing them would make ordering
-            // ambiguous, so the ordered log takes precedence when present.
-            self.mutation_log.extend(filter_ctx.grouped_queue_mutations());
-        } else {
-            self.mutation_log.extend(filter_ctx.pre_read_mutations);
-        }
+        self.mutation_log.extend(filter_ctx.pre_read_mutations);
 
         ctx.request_body_bytes = self.original_body_bytes;
         ctx.cluster = filter_ctx.cluster;

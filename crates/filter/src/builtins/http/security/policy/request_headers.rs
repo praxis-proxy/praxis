@@ -10,9 +10,7 @@ use crate::{HttpFilterContext, TrustedHeaderMutation};
 /// Names written by pending ordered sets and adds: the header-phase log and
 /// both pre-read passes.
 pub(super) fn pending_names<'ctx>(ctx: &'ctx HttpFilterContext<'_>) -> impl Iterator<Item = &'ctx HeaderName> {
-    ctx.prior_pre_read_mutations
-        .iter()
-        .chain(&ctx.pre_read_mutations)
+    ctx.trusted_mutations()
         .chain(&ctx.request_header_mutations)
         .filter_map(|mutation| match mutation {
             TrustedHeaderMutation::Remove(_) => None,

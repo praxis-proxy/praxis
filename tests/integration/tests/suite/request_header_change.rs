@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! A filter reads the request headers earlier filters changed during the body
-//! pre-read through [`HttpFilterContext::request_header_change`].
+//! Later body hooks see pre-read changes through bulk and single-header reads.
 
 use std::sync::{Arc, Mutex};
 
-use http::{HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue};
 use praxis_core::config::Config;
 use praxis_filter::{
     BodyAccess, BodyMode, BodyRequirement, FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter,
@@ -19,7 +18,7 @@ use praxis_test_utils::{free_port, http_send, parse_status, start_header_echo_ba
 // -----------------------------------------------------------------------------
 
 #[test]
-fn a_later_body_hook_reads_headers_changed_on_an_earlier_pre_read_pass() {
+fn later_body_hooks_and_upstream_see_each_pre_read_header_mutation_once() {
     let backend = start_header_echo_backend();
     let seen = Seen::default();
     let proxy = start_proxy_with_registry(&config(free_port(), backend.port()), &registry(&seen));
@@ -28,24 +27,43 @@ fn a_later_body_hook_reads_headers_changed_on_an_earlier_pre_read_pass() {
         proxy.addr(),
         &format!(
             "POST /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer inbound\r\nX-User: spoofed\r\n\
-             X-Kept: original\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
+             X-Kept: original\r\nX-List: original\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
              close\r\n\r\n{body}",
             body.len()
         ),
     );
     assert_eq!(parse_status(&raw), 200, "{raw}");
-    let seen = seen.lock().unwrap().clone();
-    assert_eq!(
-        seen.as_slice(),
-        [
-            ("authorization", Ok(PendingHeaderResult::Removed)),
-            ("x-user", Ok(PendingHeaderResult::Value("alice".to_owned()))),
-            ("x-added", Ok(PendingHeaderResult::Value("yes".to_owned()))),
-            ("x-kept", Ok(PendingHeaderResult::Absent)),
-            ("x-late", Ok(PendingHeaderResult::Absent)),
-        ],
-        "the reader's end-of-stream body hook; `x-late` is set only in on_request, which runs later"
-    );
+    let echoed = raw.to_ascii_lowercase();
+    assert!(!echoed.contains("authorization:"), "{raw}");
+    assert!(echoed.contains("x-user: alice"), "{raw}");
+    assert_eq!(echoed.matches("x-list: extra").count(), 1, "{raw}");
+    let observed = std::mem::take(&mut *seen.lock().unwrap());
+    for end_of_stream in [false, true] {
+        let read = observed
+            .iter()
+            .find(|read| read.end_of_stream == end_of_stream)
+            .unwrap();
+        assert_eq!(
+            read.changes,
+            [
+                Ok(PendingHeaderResult::Removed),
+                Ok(PendingHeaderResult::Value("alice".to_owned())),
+                Ok(PendingHeaderResult::Value("yes".to_owned())),
+                Ok(PendingHeaderResult::Absent),
+                Ok(PendingHeaderResult::Absent),
+            ],
+            "end of stream = {end_of_stream}"
+        );
+        assert!(!read.headers.contains_key("authorization"));
+        assert_eq!(read.headers.get("x-user").unwrap(), "alice");
+        assert_eq!(read.headers.get("x-kept").unwrap(), "original");
+        let values = read.headers.get_all("x-list").iter().collect::<Vec<_>>();
+        assert_eq!(values, ["original", "extra"]);
+        assert!(
+            read.replay_queues_empty,
+            "callout helpers must not replay committed changes"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -53,7 +71,19 @@ fn a_later_body_hook_reads_headers_changed_on_an_earlier_pre_read_pass() {
 // -----------------------------------------------------------------------------
 
 /// What the reader observed, per header.
-type Seen = Arc<Mutex<Vec<(&'static str, Result<PendingHeaderResult, String>)>>>;
+type Seen = Arc<Mutex<Vec<Observation>>>;
+
+/// Request headers a local reader or bulk callout can copy during pre-read.
+struct Observation {
+    /// Whether this follows a previous chunk.
+    end_of_stream: bool,
+    /// The results of reading each changed header individually.
+    changes: [Result<PendingHeaderResult, String>; READ.len()],
+    /// The same headers read as a single map.
+    headers: HeaderMap,
+    /// Whether an overlay caller would replay any previously applied changes.
+    replay_queues_empty: bool,
+}
 
 /// Headers the reader looks up.
 const READ: [&str; 5] = ["authorization", "x-user", "x-added", "x-kept", "x-late"];
@@ -95,12 +125,14 @@ impl HttpFilter for Mutator {
             ctx.request_headers_to_set
                 .push((HeaderName::from_static("x-user"), HeaderValue::from_static("alice")));
             ctx.extra_request_headers.push(("x-added".into(), "yes".to_owned()));
+            ctx.extra_request_headers.push(("x-list".into(), "extra".to_owned()));
+            return Ok(FilterAction::BodyDone);
         }
         Ok(FilterAction::Continue)
     }
 }
 
-/// Records [`READ`] at the end of the body.
+/// Records [`READ`] and a bulk copy on every body pass.
 struct Reader(Seen);
 
 #[async_trait::async_trait]
@@ -129,13 +161,18 @@ impl HttpFilter for Reader {
         _body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if end_of_stream {
-            let mut seen = self.0.lock().unwrap();
-            seen.clear();
-            for name in READ {
-                seen.push((name, ctx.request_header_change(&HeaderName::from_static(name))));
-            }
+        if ctx.request.method != http::Method::POST || !ctx.executed_filter_indices.is_empty() {
+            return Ok(FilterAction::Continue);
         }
+        let read = Observation {
+            end_of_stream,
+            changes: READ.map(|name| ctx.request_header_change(&HeaderName::from_static(name))),
+            headers: ctx.request.headers.clone(),
+            replay_queues_empty: ctx.prior_pre_read_mutations.is_empty()
+                && ctx.pre_read_mutations.is_empty()
+                && ctx.extra_request_headers.is_empty(),
+        };
+        self.0.lock().unwrap().push(read);
         Ok(FilterAction::Continue)
     }
 }
