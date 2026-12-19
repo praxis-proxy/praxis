@@ -11,7 +11,7 @@ use std::{
 
 use praxis_core::config::{
     AdminConfig, BodyLimitsConfig, Cluster, Config, Endpoint, FailureMode, FilterChainConfig, FilterEntry,
-    InsecureOptions, Listener, MetricsConfig, RuntimeConfig, TelemetryConfig,
+    InsecureOptions, Listener, MetricsConfig, RuntimeConfig, ServicesConfig, TelemetryConfig,
 };
 
 use super::specialized::{
@@ -461,6 +461,7 @@ fn build_config(address: &str, clusters: Vec<Cluster>, filters: Vec<FilterEntry>
         listeners: vec![backend_listener(address)],
         metrics: MetricsConfig::default(),
         runtime: RuntimeConfig::default(),
+        services: ServicesConfig::default(),
         shutdown_drain_delay_secs: 0,
         shutdown_timeout_secs: 5,
         telemetry: TelemetryConfig::default(),
