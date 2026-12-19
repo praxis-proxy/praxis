@@ -99,7 +99,9 @@ Forward-proxy `CONNECT` requests use `cluster="none"` and `route="unknown"`,
 including refusals and failed dials. A tunnel dials its own destination even
 when a catch-all route selects a cluster. The request span omits
 `upstream.cluster` and `http.route`, access records show `-` for `cluster` and
-`upstream`, and `cloud_events` has no `context.cluster` value.
+`upstream`, and `cloud_events` has no `context.cluster` value. If that mapping
+is required, the filter suppresses the entire event. Leave it optional to
+receive tunnel completion events with the cluster field omitted.
 
 `status_class` cannot separate an auth rejection
 (`401`) from a rate limit (`429`): a gateway running

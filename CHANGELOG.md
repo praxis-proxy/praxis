@@ -228,7 +228,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - On mixed listeners, forward-proxy `CONNECT` requests no longer count
   toward the reverse-proxy cluster's metrics or name it in spans, access
-  logs or CloudEvents. Tunnels no longer create or move sticky sessions
+  logs or CloudEvents. A required `context.cluster` mapping suppresses the
+  entire event. Tunnels no longer create or move sticky sessions
   or set a session cookie (#1581).
 
 - HTTP upstreams fall back across the addresses their name resolves to. When
