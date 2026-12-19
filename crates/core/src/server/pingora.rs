@@ -117,11 +117,10 @@ impl PingoraServerRuntime {
 
     /// Start all registered services. Blocks forever.
     ///
-    /// Ends in `process::exit(0)` once a graceful shutdown or an upgrade
-    /// hand-off completes, so the caller's destructors never run. Prefer
-    /// [`run_until_shutdown`] when something held by the caller, such as the
-    /// tracing guard that flushes buffered logs and spans, must run on the
-    /// way out.
+    /// Ends in `process::exit(0)` once a graceful shutdown completes, so the
+    /// caller's destructors never run. Prefer [`run_until_shutdown`] when
+    /// something held by the caller, such as the tracing guard that flushes
+    /// buffered logs and spans, must run on the way out.
     ///
     /// [`run_until_shutdown`]: ServerRuntime::run_until_shutdown
     pub fn run(self) -> ! {
@@ -463,9 +462,9 @@ impl ServerRuntime for PingoraServerRuntime {
         Self::new(config)
     }
 
-    /// Returns once a graceful shutdown (or an upgrade hand-off to a new
-    /// process) completes; daemon and upgrade handling are unchanged from
-    /// [`run`], which exits the process at that point instead.
+    /// Returns once a graceful shutdown completes; signal and daemon handling
+    /// are unchanged from [`run`], which exits the process at that point
+    /// instead.
     ///
     /// [`run`]: PingoraServerRuntime::run
     fn run_until_shutdown(self) {
@@ -487,6 +486,9 @@ impl ServerRuntime for PingoraServerRuntime {
 }
 
 /// Pingora signal watcher that fails readiness before delayed graceful stop.
+///
+/// SIGQUIT drains like SIGTERM: Praxis never runs in Pingora's upgrade mode,
+/// so no process could take the listening sockets.
 #[cfg(unix)]
 struct DelayedShutdownWatch {
     /// Delay before returning the graceful termination signal.
@@ -499,10 +501,6 @@ struct DelayedShutdownWatch {
 #[cfg(unix)]
 impl ShutdownSignalWatch for DelayedShutdownWatch {
     /// Wait for the next shutdown signal.
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "ShutdownSignal is non_exhaustive; unknown signals pass through unchanged"
-    )]
     fn recv<'watch, 'fut>(&'watch self) -> Pin<Box<dyn Future<Output = ShutdownSignal> + Send + 'fut>>
     where
         'watch: 'fut,
@@ -512,11 +510,11 @@ impl ShutdownSignalWatch for DelayedShutdownWatch {
         let lifecycle = self.lifecycle.clone();
         Box::pin(async move {
             match UnixShutdownSignalWatch.recv().await {
-                ShutdownSignal::GracefulTerminate => {
+                ShutdownSignal::GracefulTerminate | ShutdownSignal::GracefulUpgrade => {
                     _ = lifecycle.begin_drain();
                     wait_for_pingora_drain_delay(delay).await
                 },
-                signal => signal,
+                ShutdownSignal::FastShutdown => ShutdownSignal::FastShutdown,
             }
         })
     }
@@ -535,8 +533,9 @@ async fn wait_for_pingora_drain_delay(delay: Duration) -> ShutdownSignal {
             () = tokio::time::sleep_until(deadline) => return ShutdownSignal::GracefulTerminate,
             signal = UnixShutdownSignalWatch.recv() => match signal {
                 ShutdownSignal::FastShutdown => return ShutdownSignal::FastShutdown,
-                ShutdownSignal::GracefulUpgrade => return ShutdownSignal::GracefulUpgrade,
-                ShutdownSignal::GracefulTerminate => tracing::warn!("repeated SIGTERM received during shutdown drain delay; continuing"),
+                ShutdownSignal::GracefulTerminate | ShutdownSignal::GracefulUpgrade => {
+                    tracing::warn!("repeated SIGTERM or SIGQUIT received during shutdown drain delay; continuing");
+                },
             },
         }
     }

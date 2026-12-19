@@ -236,8 +236,9 @@ pub struct InsecureOptions {
     pub allow_tls_without_sni: bool,
 
     /// Allow startup without `body_limits.max_request_bytes` or
-    /// `body_limits.max_response_bytes` configured. Without this
-    /// flag, missing body limits are a hard validation error.
+    /// `body_limits.max_response_bytes` configured, or set to
+    /// `usize::MAX`. Without this flag, such limits are a hard
+    /// validation error.
     pub allow_unbounded_body: bool,
 
     /// Run the CSRF filter in log-only mode: evaluate all rules

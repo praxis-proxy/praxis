@@ -206,9 +206,12 @@ fn warn_active_pipeline_checks(checks: &SkipPipelineChecks) {
 // -----------------------------------------------------------------------------
 
 /// Require both body limits unless the operator opts out.
+///
+/// `usize::MAX` counts as unset: in practice it limits nothing.
 fn validate_body_limits(limits: &BodyLimitsConfig, allow_unbounded: bool) -> Result<(), ProxyError> {
-    let missing_request = limits.max_request_bytes.is_none();
-    let missing_response = limits.max_response_bytes.is_none();
+    let unset = |limit: Option<usize>| matches!(limit, None | Some(usize::MAX));
+    let missing_request = unset(limits.max_request_bytes);
+    let missing_response = unset(limits.max_response_bytes);
 
     if !missing_request && !missing_response {
         return Ok(());
@@ -225,13 +228,15 @@ fn validate_body_limits(limits: &BodyLimitsConfig, allow_unbounded: bool) -> Res
 
     Err(ProxyError::Config(format!(
         "body_limits.max_request_bytes ({}) and body_limits.max_response_bytes ({}) \
-         must both be set; use insecure_options.allow_unbounded_body: true to override",
+         must both be set below {max}; \
+         use insecure_options.allow_unbounded_body: true to override",
         limits
             .max_request_bytes
             .map_or_else(|| "none".to_owned(), |bytes| bytes.to_string()),
         limits
             .max_response_bytes
             .map_or_else(|| "none".to_owned(), |bytes| bytes.to_string()),
+        max = usize::MAX,
     )))
 }
 
@@ -1255,6 +1260,8 @@ filter_chains:
                 ("67108865", false, true),
                 ("null", false, false),
                 ("null", true, true),
+                ("18446744073709551615", false, false),
+                ("18446744073709551615", true, true),
                 ("-1", false, false),
                 ("18446744073709551616", false, false),
             ] {
@@ -1283,7 +1290,7 @@ filter_chains:
                 } else {
                     let error = result.unwrap_err().to_string();
                     let expected = match value {
-                        "null" => "allow_unbounded_body".to_owned(),
+                        "null" | "18446744073709551615" => "allow_unbounded_body".to_owned(),
                         _ => "invalid YAML".to_owned(),
                     };
                     assert!(error.contains(&expected), "{field}={value}: {error}");
