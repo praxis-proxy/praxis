@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! Git inputs for the server's build-time version.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// Return the short commit ID and the files Cargo should watch.
+///
+/// A linked worktree has a private HEAD and index, but shares branch
+/// references with the main checkout. Git resolves both kinds of paths.
+pub(super) fn revision(root: &Path, command: impl Fn() -> Command) -> Option<(Option<String>, Vec<PathBuf>)> {
+    let output = command()
+        .current_dir(root)
+        .args(["rev-parse", "--git-path", "HEAD", "--git-path", "index"])
+        .arg("--git-common-dir")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    let mut lines = stdout.lines();
+    let head = root.join(lines.next()?);
+    let index = root.join(lines.next()?);
+    let common = root.join(lines.next()?);
+    if lines.next().is_some() {
+        return None;
+    }
+
+    let mut inputs = vec![head.clone()];
+    watch_existing(&mut inputs, &index);
+    watch_reftable(&mut inputs, &common, &head);
+    // Unstaged source edits change the dirty suffix without touching the index.
+    for name in ["server", "core", "filter", "protocol", "tls"] {
+        inputs.push(root.join("..").join(name).join("src"));
+    }
+    if let Ok(content) = fs::read_to_string(&head)
+        && let Some(reference) = content.trim_end().strip_prefix("ref: refs/")
+    {
+        watch_branch(&mut inputs, &common, reference);
+    }
+
+    // Cargo treats a missing input as dirty on every invocation.
+    inputs.retain(|path| path.exists());
+    Some((short_sha(command(), root), inputs))
+}
+
+/// Resolve the commit independently of the watch paths.
+fn short_sha(mut git: Command, root: &Path) -> Option<String> {
+    git.current_dir(root)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|sha| sha.trim_end().to_owned())
+}
+
+/// Track a packed reference and its transition back to a loose one.
+fn watch_branch(inputs: &mut Vec<PathBuf>, common: &Path, reference: &str) {
+    let branch = common.join("refs").join(reference);
+    if !branch.is_file() {
+        inputs.push(common.join("packed-refs"));
+    }
+    watch_existing(inputs, &branch);
+}
+
+/// Watch an existing directory when a file may be created later.
+fn watch_existing(inputs: &mut Vec<PathBuf>, path: &Path) {
+    if let Some(existing) = path.ancestors().find(|candidate| candidate.exists()) {
+        inputs.push(existing.to_path_buf());
+    }
+}
+
+/// Watch shared and worktree-specific reference stores.
+fn watch_reftable(inputs: &mut Vec<PathBuf>, common: &Path, head: &Path) {
+    // Reftable updates can leave HEAD and the index untouched.
+    inputs.push(common.join("reftable/tables.list"));
+    if let Some(private) = head.parent().filter(|path| *path != common) {
+        inputs.push(private.join("reftable/tables.list"));
+    }
+}
