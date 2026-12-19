@@ -30,7 +30,7 @@ direct dispatch branch, or an
 | **Cluster catalog** | A metadata-only map, built once at pipeline construction from the load balancers' cluster declarations, that resolves a cluster name to its application protocol and provider. |
 | **Freeze** | The point right after the first binding router publishes. From then on the binding cannot change for the rest of the request. |
 | **Bound-consuming load balancer** | A `load_balancer` with `cluster_source: bound_upstream`. It reads the frozen binding and selects an endpoint with no router in front of it. |
-| **Bound condition** | A `when` or `unless` clause of the form `bound_upstream: { application_protocol: ..., application_provider: ... }`, matched against the binding's metadata. |
+| **Bound condition** | A `when` or `unless` clause of the form `bound_upstream: { cluster: ..., application_protocol: ..., application_provider: ... }`, matched against the logical cluster name and its metadata. |
 
 ## When a pipeline binds
 
@@ -90,11 +90,12 @@ A filter entry can gate itself on the binding:
   conditions:
     - when:
         bound_upstream:
-          application_provider: openai
-  # ...runs only when the bound cluster is tagged provider=openai
+          cluster: reasoning
+  # ...runs for the reasoning pool, even without application tags
 ```
 
-Both fields are optional and ANDed. A cluster without a tag never matches a
+Specify at least one of `cluster`, `application_protocol`, or `application_provider`.
+Every specified field must match the same binding. Cluster names match exactly. A cluster without a tag never matches a
 `when` on that tag, so provider-specific filters skip an untagged catch-all
 cluster, and an `unless` on it runs the filter. A filter's condition also
 gates its branch sub-chains, which makes a bound condition the usual way to
@@ -223,7 +224,9 @@ with a strategy. A filter that sets the upstream credential reads it, so the
 credential always belongs to the chosen upstream. The record is available in
 every build; only binding the upstream with it needs `upstream-binding`.
 
-A router from any crate takes part by embedding a `RouteDecisionPublisher`,
+Enable `upstream-binding` for both the routing filter to publish a logical
+binding and the consuming filter to match on it. Setting `ctx.cluster` alone
+does not publish a binding. A router from any crate takes part by embedding a `RouteDecisionPublisher`,
 returning it from `HttpFilter::route_decision_publisher`, and calling
 `publish`. One publication sets `ctx.cluster`, stores the record and, when the
 pipeline reads the logical binding, binds the same cluster. If anything

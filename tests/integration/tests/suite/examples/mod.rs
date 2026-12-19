@@ -113,6 +113,8 @@ mod policy_assertions;
 #[cfg(feature = "policy-builtins")]
 mod policy_basic;
 #[cfg(feature = "policy-builtins")]
+mod policy_conditional_auth;
+#[cfg(feature = "policy-builtins")]
 mod policy_context;
 #[cfg(feature = "policy-builtins")]
 mod policy_dpop;
@@ -132,6 +134,8 @@ mod policy_llm_input;
 mod policy_llm_rate_limit;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_request;
+#[cfg(feature = "policy-builtins")]
+mod policy_llm_token_rate_limit;
 #[cfg(feature = "policy-builtins")]
 mod policy_mcp_response;
 #[cfg(feature = "policy-builtins")]

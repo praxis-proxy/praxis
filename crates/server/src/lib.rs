@@ -47,6 +47,8 @@ pub mod allocator;
 mod composition;
 mod dump;
 mod fd_limit;
+#[cfg(test)]
+mod host_checks;
 #[cfg(feature = "jobs-config")]
 pub(crate) mod jobs;
 pub(crate) mod pipelines;

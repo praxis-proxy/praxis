@@ -61,6 +61,25 @@ global:
   authentication: [api-keys]
 "#;
 
+/// A `metadata/http` source; nothing calls it here.
+const METADATA_HTTP_POLICY: &str = "plugins:
+  - name: account
+    kind: metadata/http
+    hooks: [metadata.fetch]
+    mode: sequential
+    on_error: fail
+    capabilities: [perform_http]
+    config:
+      require_authenticated: false
+      request:
+        method: GET
+        url: https://metadata.example
+        path_segments: [v1, accounts]
+global:
+  authorization:
+    pre_invocation: [\"fetch(account)\"]
+";
+
 /// A pre-identity limiter on the client address, listed globally.
 const LIMITER_POLICY: &str = "plugins:
   - name: edge-limits
@@ -157,6 +176,24 @@ fn a_build_without_api_key_rejects_an_api_key_policy_by_kind() {
 fn a_build_with_api_key_loads_an_api_key_policy() {
     let (_dir, path) = write_api_key_policy();
     PolicyFilter::new(filter_config(path), None).expect("an API-key build must register `identity/api-key`");
+}
+
+#[cfg(not(any(feature = "policy-builtins", feature = "policy-metadata-http")))]
+#[test]
+fn a_build_without_metadata_http_rejects_a_metadata_policy_by_kind() {
+    let (_dir, path) = write_policy(METADATA_HTTP_POLICY);
+    let error = construction_error(path);
+    assert!(
+        error.contains("metadata/http") && error.contains("no factory registered"),
+        "a policy naming a kind the build lacks must fail to load and name the kind: {error}"
+    );
+}
+
+#[cfg(any(feature = "policy-builtins", feature = "policy-metadata-http"))]
+#[test]
+fn a_build_with_metadata_http_loads_a_metadata_policy() {
+    let (_dir, path) = write_policy(METADATA_HTTP_POLICY);
+    PolicyFilter::new(filter_config(path), None).expect("a metadata build must register `metadata/http`");
 }
 
 #[cfg(feature = "policy-experimental-ratelimit")]

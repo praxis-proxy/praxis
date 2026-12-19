@@ -3,9 +3,12 @@
 
 //! Integration tests for the `json_body_field` filter.
 
+use std::time::Duration;
+
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    free_port, http_send, json_post, parse_body, parse_status, start_header_echo_backend, start_proxy,
+    PayloadSpec, free_port, http_send, json_post, parse_body, parse_status, start_counting_backend, start_full_proxy,
+    start_header_echo_backend, start_proxy, wait_for_tcp,
 };
 
 // -----------------------------------------------------------------------------
@@ -26,6 +29,36 @@ fn extracts_string_field_to_header() {
     );
     assert_eq!(parse_status(&raw), 200, "string field extraction should return 200");
     assert_echoed_header_once(&parse_body(&raw), "X-Model", "model-alpha-1");
+}
+
+#[test]
+fn only_a_complete_object_promotes_the_last_equivalent_field() -> Result<(), Box<dyn std::error::Error>> {
+    let prefix = br#"{"model":"early","messages":[{"model":"nested","content":""#;
+    for (trailing, expected) in [("", Some("late")), ("{}", None)] {
+        let suffix = format!(r#""}}],"m\u006fdel":"l\u0061te"}}{trailing}"#);
+        let spec = PayloadSpec::padded(65_536, prefix, suffix.as_bytes(), b'x').ok_or("invalid fixture size")?;
+        let backend = start_counting_backend(spec.clone(), "model", spec.len());
+        let yaml = proxy_yaml(free_port(), backend.port, "model", "X-Model");
+        let proxy = start_full_proxy(&Config::from_yaml(&yaml)?);
+        wait_for_tcp(proxy.addr());
+
+        let body = String::from_utf8(spec.chunk(0, usize::try_from(spec.len())?))?;
+        let response = http_send(proxy.addr(), &json_post("/v1/chat", &body));
+        assert_eq!(parse_status(&response), 200, "both requests should pass through");
+        let receipt = backend.receipt.recv_timeout(Duration::from_secs(10))?;
+        assert_eq!(receipt.verified_bytes, spec.len(), "preserve the entire request body");
+        let promoted = receipt
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "x-model")
+            .map(|(_, value)| value.as_str());
+        assert!(
+            promoted.eq(expected),
+            "unexpected model headers for suffix {trailing:?}"
+        );
+        backend.join();
+    }
+    Ok(())
 }
 
 #[test]

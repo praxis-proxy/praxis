@@ -235,8 +235,8 @@ fn validate_condition_paths(
 /// Reject a `bound_upstream` predicate that sets no field or carries a
 /// non-canonical identifier.
 ///
-/// A `bound_upstream: {}` with neither `application_protocol` nor
-/// `application_provider` imposes no constraint (vacuously true), which
+/// A `bound_upstream: {}` without a cluster name or an application tag
+/// imposes no constraint (vacuously true), which
 /// silently disables its filter under `unless`, the same accident class
 /// the empty-predicate check guards elsewhere. Each present value must be
 /// a canonical application identifier so it can name a valid cluster tag;
@@ -259,11 +259,11 @@ fn validate_condition_bound_upstream(
         )))
     }
     #[cfg(feature = "upstream-binding")]
-    if bound.application_protocol.is_none() && bound.application_provider.is_none() {
+    if bound.cluster.is_none() && bound.application_protocol.is_none() && bound.application_provider.is_none() {
         return Err(ProxyError::Config(format!(
             "filter '{filter}' in chain '{chain_name}': condition {idx} \
              bound_upstream is empty; set at least one of \
-             application_protocol or application_provider"
+             cluster, application_protocol or application_provider"
         )));
     }
     #[cfg(feature = "upstream-binding")]
@@ -520,17 +520,23 @@ fn validate_condition_list_application(
         let matcher = match condition {
             Condition::When(inner) | Condition::Unless(inner) => inner,
         };
+        let location = |axis, protocol, provider| ApplicationMatcherLocation {
+            chain_name,
+            filter,
+            index: idx,
+            axis,
+            protocol,
+            provider,
+        };
         if let Some(selected) = &matcher.selected_upstream {
-            check_application_match_values(
-                &ApplicationMatcherLocation::new(chain_name, filter, idx, "selected_upstream", selected),
-                &declared.selected,
-            )?;
+            let protocol = selected.application_protocol.as_deref();
+            let provider = selected.application_provider.as_deref();
+            check_application_match_values(&location("selected_upstream", protocol, provider), &declared.selected)?;
         }
         if let Some(bound) = &matcher.bound_upstream {
-            check_application_match_values(
-                &ApplicationMatcherLocation::new(chain_name, filter, idx, "bound_upstream", bound),
-                &declared.bound,
-            )?;
+            let protocol = bound.application_protocol.as_deref();
+            let provider = bound.application_provider.as_deref();
+            check_application_match_values(&location("bound_upstream", protocol, provider), &declared.bound)?;
         }
     }
     Ok(())
@@ -568,29 +574,10 @@ struct ApplicationMatcherLocation<'cfg> {
     index: usize,
     /// Application-metadata axis (`selected_upstream` or `bound_upstream`).
     axis: &'static str,
-    /// Predicate values to validate.
-    matcher: &'cfg SelectedUpstreamMatch,
-}
-
-impl<'cfg> ApplicationMatcherLocation<'cfg> {
-    /// Build a matcher location from its filter label. Per-filter callers pass
-    /// the entry's `filter_type`; the chain-level caller passes
-    /// [`CHAIN_CONDITIONS_LABEL`].
-    fn new(
-        chain_name: &'cfg str,
-        filter: &'cfg str,
-        index: usize,
-        axis: &'static str,
-        matcher: &'cfg SelectedUpstreamMatch,
-    ) -> Self {
-        Self {
-            chain_name,
-            filter,
-            index,
-            axis,
-            matcher,
-        }
-    }
+    /// Optional protocol constraint.
+    protocol: Option<&'cfg str>,
+    /// Optional provider constraint.
+    provider: Option<&'cfg str>,
 }
 
 /// Reject a single application matcher that no upstream can satisfy: a
@@ -601,16 +588,8 @@ fn check_application_match_values(
     declared: &AxisDeclarations<'_>,
 ) -> Result<(), ProxyError> {
     for (field, value, set) in [
-        (
-            "application_protocol",
-            location.matcher.application_protocol.as_deref(),
-            &declared.protocols,
-        ),
-        (
-            "application_provider",
-            location.matcher.application_provider.as_deref(),
-            &declared.providers,
-        ),
+        ("application_protocol", location.protocol, &declared.protocols),
+        ("application_provider", location.provider, &declared.providers),
     ] {
         if let Some(value) = value
             && !set.contains(value)
@@ -635,10 +614,8 @@ fn check_application_match_pair(
     location: &ApplicationMatcherLocation<'_>,
     declared: &AxisDeclarations<'_>,
 ) -> Result<(), ProxyError> {
-    if let (Some(protocol), Some(provider)) = (
-        location.matcher.application_protocol.as_deref(),
-        location.matcher.application_provider.as_deref(),
-    ) && !declared.pairs.contains(&(protocol, provider))
+    if let (Some(protocol), Some(provider)) = (location.protocol, location.provider)
+        && !declared.pairs.contains(&(protocol, provider))
     {
         return Err(ProxyError::Config(format!(
             "filter '{filter}' in chain '{chain_name}': condition {index} \
@@ -822,7 +799,7 @@ filter_chains:
       - filter: router
         routes: [{path_prefix: "/", cluster: backend}]
       - filter: headers
-        conditions: [{when: {bound_upstream: {application_provider: openai}}}]
+        conditions: [{when: {bound_upstream: {cluster: backend}}}]
         response_set: [{name: x-provider, value: openai}]
       - filter: load_balancer
         clusters: [{name: backend, endpoints: ["127.0.0.1:9"]}]

@@ -1,0 +1,49 @@
+# Conditional authentication
+#
+# Accepts an API key either as `Authorization: Bearer <key>` or in
+# `X-Api-Key`, choosing the resolver per request with an exclusive
+# `first_applicable:` group in the policy. One branch's condition is APL and
+# the other's is CEL. A request presenting both is refused with HTTP 401
+# (`auth.ambiguous_credential`), as is one presenting neither.
+#
+# Setup: install the policy document and the key directory it names, starting
+# from the test fixtures. The fixture directory maps the test key
+# `sk-test-alice` to subject `alice`; replace it with your own key digests.
+# Both resolvers accept only keys starting with `sk-test-`, so keep that
+# prefix or change it in both:
+#
+#   sudo install -d /etc/praxis
+#   sudo install -m 0644 tests/integration/fixtures/conditional-auth-policy.yaml /etc/praxis/conditional-auth-policy.yaml
+#   sudo install -m 0644 tests/integration/fixtures/api-keys.yaml /etc/praxis/api-keys.yaml
+#
+# Usage:
+#   cargo run -p praxis-proxy -- -c examples/configs/security/policy-conditional-auth.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      # `config_path` points at the policy document, which declares one
+      # `identity/api-key` resolver per credential location and a `global`
+      # `authentication:` group that picks between them.
+      - filter: policy
+        config_path: /etc/praxis/conditional-auth-policy.yaml
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

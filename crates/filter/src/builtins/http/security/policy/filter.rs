@@ -26,15 +26,22 @@ use ppe::{
             },
         },
         config::{PolicyConfig, RouteEntry},
+        context::PluginContextTable,
         delegation::HOOK_TOKEN_DELEGATE,
         engine::PolicyEngine,
         error::{PluginError, PluginViolation},
         executor::PipelineResult,
-        extensions::{Credential, LLMExtension, LlmRequestDocument, MetaExtension, http::SecretHeaderProvenance},
+        extensions::{
+            CompletionExtension, Credential, LLMExtension, LlmRequestDocument, MetaExtension,
+            http::SecretHeaderProvenance,
+        },
         hooks::{Extensions, HookTypeDef},
         http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
         identity::{HOOK_IDENTITY_RESOLVE, IdentityHook, IdentityPayload, TokenSource},
-        ratelimit_hook::{HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_POST_IDENTITY, HOOK_RATELIMIT_PRE_IDENTITY},
+        ratelimit_hook::{
+            HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
+            HOOK_RATELIMIT_PRE_IDENTITY,
+        },
     },
 };
 use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
@@ -347,8 +354,8 @@ pub(super) enum ResponseCustomState {
 /// kind, including `ratelimit/limitador`. A narrower build names `policy-engine` or individual `policy-*` builtins plus
 /// one crypto backend; a policy naming a plugin kind the build did not compile in
 /// fails to load. `identity/basic`, `identity/kubernetes-token-review`,
-/// `oauth/introspection`, `metadata/http` and the `kubernetes-sar` PDP have no
-/// `policy-*` feature of their own and come only with `policy-builtins`.
+/// `oauth/introspection` and the `kubernetes-sar` PDP have no `policy-*`
+/// feature of their own and come only with `policy-builtins`.
 /// `--no-default-features` leaves the filter out.
 ///
 /// Authentication uses `identity/jwt` for verified JWTs, including OIDC tokens
@@ -525,6 +532,26 @@ pub(super) enum ResponseCustomState {
 /// it. It does not run for requests that never reach `cmf.llm_input`, such
 /// as an unmatched model or a classified JSON-RPC call. Its denials use the
 /// same surface as the other stages.
+///
+/// `ratelimit.llm_output` settles a token limiter (`ratelimit/limitador` with
+/// `unit: tokens`) on the tokens the model reports. It runs once per request
+/// that `ratelimit.llm_input` admitted and whose upstream answered 2xx other
+/// than an event stream, before `cmf.llm_output`. It only reports: a timeout,
+/// error or denial is logged and never changes the response, and `failure_mode`
+/// does not apply. The report reads `usage` from the buffered response, so a
+/// token limiter needs `body_access: read_write` and the filter refuses to load
+/// it under `read_only`. That buffering holds the first byte until the body
+/// ends, and a body over `max_buffer_bytes` is aborted; an event stream is
+/// passed through as it arrives. A body with no readable usage, or a usage of
+/// zero, is charged the limiter's `missing_usage_charge`. The filter sets
+/// `Accept-Encoding: identity` on the upstream request so the body is readable.
+/// Response filters run in reverse, so a filter listed after `policy` sees the
+/// response first: one that removes `usage` from the body leaves every request
+/// on `missing_usage_charge`, and one that replaces the response, such as
+/// `timeout`, skips the report. These responses are never charged: event
+/// streams, non-2xx, locally generated responses, a response aborted at the
+/// buffer cap, a request that ends before the body does (such as a client
+/// disconnect), and the extra attempts of a hedged or retried call.
 ///
 /// A route's `fetch(name)` step runs a `metadata/http` source, which calls an
 /// endpoint whose scheme, host and port are fixed at load, through the policy
@@ -865,6 +892,8 @@ pub struct PolicyFilter {
     limit_post: bool,
     /// Whether a limiter runs at `ratelimit.llm_input`.
     limit_llm_input: bool,
+    /// Whether a limiter reports at `ratelimit.llm_output`.
+    limit_llm_output: bool,
     /// Request-head admission mode.
     head: HeadAdmission,
     /// Whether identity resolution requires the matched route.
@@ -944,6 +973,24 @@ impl HeadAdmission {
             cfg.config_path,
         );
     }
+}
+
+/// The rate-limit stages a policy declares, for tests.
+#[cfg(all(test, feature = "policy-builtins"))]
+#[derive(Debug, Default, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent fact per stage; a policy can declare any combination"
+)]
+pub(super) struct DeclaredStages {
+    /// A limiter runs at `ratelimit.pre_identity`.
+    pub(super) pre: bool,
+    /// A limiter runs at `ratelimit.post_identity`.
+    pub(super) post: bool,
+    /// A limiter runs at `ratelimit.llm_input`.
+    pub(super) llm_input: bool,
+    /// A limiter reports at `ratelimit.llm_output`.
+    pub(super) llm_output: bool,
 }
 
 impl PolicyFilter {
@@ -1127,6 +1174,8 @@ impl PolicyFilter {
         let mcp_routes = mcp_pre || mcp_post || (opted_in && policy_config.routes.iter().any(selects_mcp_entity));
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
+        let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
+        Self::refuse_read_only_report(&cfg, limit_llm_output)?;
         // A limiter-only policy must still take the inference path or it never runs.
         // A post-only route still needs request state for response dispatch.
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
@@ -1230,6 +1279,7 @@ impl PolicyFilter {
             limit_pre,
             limit_post,
             limit_llm_input,
+            limit_llm_output,
             head,
             route_judges_identity: blocker.is_some(),
             http_request_policy,
@@ -1424,10 +1474,15 @@ impl PolicyFilter {
         (self.http_request_policy, self.entity_routes)
     }
 
-    /// Return `(limit_pre, limit_post, limit_llm_input)` for tests.
+    /// Return the rate-limit stages this policy declares, for tests.
     #[cfg(all(test, feature = "policy-builtins"))]
-    pub(super) fn limit_stages(&self) -> (bool, bool, bool) {
-        (self.limit_pre, self.limit_post, self.limit_llm_input)
+    pub(super) fn limit_stages(&self) -> DeclaredStages {
+        DeclaredStages {
+            pre: self.limit_pre,
+            post: self.limit_post,
+            llm_input: self.limit_llm_input,
+            llm_output: self.limit_llm_output,
+        }
     }
 
     /// Return `(llm_routes, llm_post)` for tests.
@@ -1465,6 +1520,24 @@ impl PolicyFilter {
         if llm_post {
             Self::warn_on_inference_response_gaps(cfg);
         }
+    }
+
+    /// Refuse a token limiter that reports usage under `body_access: read_only`.
+    ///
+    /// The report reads `usage` out of the buffered response, and `read_only`
+    /// leaves the response streaming. Buffering it for the report would change
+    /// delivery for every filter in the pipeline, and a report only observes, so
+    /// the combination is refused instead of letting the budget silently never settle.
+    fn refuse_read_only_report(cfg: &PolicyFilterConfig, limit_llm_output: bool) -> Result<(), FilterError> {
+        if limit_llm_output && matches!(cfg.body_access, BodyAccessMode::ReadOnly) {
+            return Err(format!(
+                "policy: {}: a token rate limit reports usage from the response body, which \
+                 `body_access: read_only` does not buffer: set `body_access: read_write`",
+                cfg.config_path,
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Report inference response rules that cannot cover every response.
@@ -1821,6 +1894,7 @@ impl PolicyFilter {
             .invoke::<CmfHook>(ctx, HOOK_RATELIMIT_LLM_INPUT, payload, extensions.clone())
             .await?;
         if result.continue_processing {
+            state_mut(ctx).limits.llm_input_admitted = true;
             return Ok(None);
         }
         tracing::debug!(target: "policy.filter", "rate limit deny (llm-input)");
@@ -2035,6 +2109,7 @@ impl PolicyFilter {
             feature = "policy-jwt",
             feature = "policy-jwt-openssl-fips",
             feature = "policy-oauth",
+            feature = "policy-metadata-http",
             feature = "policy-delegator-vault",
             feature = "policy-elicitation-ciba",
             feature = "policy-cedar",
@@ -2063,6 +2138,7 @@ impl PolicyFilter {
             feature = "policy-jwt",
             feature = "policy-jwt-openssl-fips",
             feature = "policy-oauth",
+            feature = "policy-metadata-http",
             feature = "policy-delegator-vault",
             feature = "policy-elicitation-ciba",
             feature = "policy-cedar",
@@ -2392,9 +2468,13 @@ impl PolicyFilter {
             );
         }
 
-        // Response policy requires readable JSON, so do not request compression.
-        if self.llm_post {
-            ctx.request_headers_to_remove.push(http::header::ACCEPT_ENCODING);
+        // Response policy and the token report read the JSON body. Without the
+        // header any coding is acceptable (RFC 9110 §12.5.3), so ask for identity.
+        if self.reads_inference_response() {
+            ctx.request_headers_to_set.push((
+                http::header::ACCEPT_ENCODING,
+                http::header::HeaderValue::from_static("identity"),
+            ));
         }
 
         tracing::trace!(target: "policy.filter", model = %model, "inference allow");
@@ -2459,6 +2539,7 @@ impl PolicyFilter {
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
+        parsed: Option<ParsedLlmResponse>,
     ) -> Result<FilterAction, FilterError> {
         let Some(model) = Self::llm_response_model(ctx) else {
             return Ok(FilterAction::Continue);
@@ -2466,7 +2547,7 @@ impl PolicyFilter {
 
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
 
-        let parsed = ParsedLlmResponse::parse(&body_bytes);
+        let parsed = parsed.unwrap_or_else(|| ParsedLlmResponse::parse(&body_bytes));
         if !parsed.is_object() {
             if ctx.extensions.get::<PolicyResponseContext>().is_some() {
                 return Box::pin(self.dispatch_llm_response_context(ctx)).await;
@@ -2634,14 +2715,7 @@ impl PolicyFilter {
         };
         let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
         let mut extensions = Self::extensions_from_identity(&view, &identity, ENTITY_LLM, &model, &self.cfg);
-        if let Some(http) = extensions.http.as_ref() {
-            let mut http = (**http).clone();
-            if let Some(state) = state(ctx) {
-                http.response_headers.clone_from(&state.response_headers);
-                http.status = state.response_status;
-            }
-            extensions.http = Some(Arc::new(http));
-        }
+        Self::overlay_response_facts(ctx, &mut extensions);
         extensions.llm = Some(Arc::new(LLMExtension {
             model_id: Some(model),
             provider: self.cfg.llm.provider.clone(),
@@ -2691,6 +2765,160 @@ impl PolicyFilter {
         Ok(FilterAction::Continue)
     }
 
+    /// Put the response status and headers captured at the final head onto
+    /// the HTTP extension, which until then describes only the request.
+    fn overlay_response_facts(ctx: &HttpFilterContext<'_>, extensions: &mut Extensions) {
+        let (Some(http), Some(state)) = (extensions.http.as_ref(), state(ctx)) else {
+            return;
+        };
+        let mut http = (**http).clone();
+        http.response_headers.clone_from(&state.response_headers);
+        http.status = state.response_status;
+        extensions.http = Some(Arc::new(http));
+    }
+
+    /// Decide at the final response head whether a `ratelimit.llm_output`
+    /// report is owed. Everything after only reads that decision.
+    ///
+    /// The report is owed when `llm_input` admitted the request, the upstream
+    /// answered, and the answer is a 2xx that is not an event stream. A 2xx
+    /// without a body counts. An informational head is not final, so it never
+    /// arms.
+    fn arm_llm_output_report(&self, ctx: &mut HttpFilterContext<'_>) {
+        let owed = self.limit_llm_output
+            && ctx.upstream_reached
+            && ctx
+                .response_header
+                .as_ref()
+                .is_some_and(|response| response.status.is_success())
+            && !Self::response_is_event_stream(ctx)
+            && state(ctx).is_some_and(|state| state.limits.llm_input_admitted);
+        if owed {
+            state_mut(ctx).limits.llm_output.arm();
+        }
+    }
+
+    /// Extensions for the `ratelimit.llm_output` report: the model's entity
+    /// coordinates and the identity `llm_input` saw, the response status and
+    /// headers, and `completion` when the body reported usage.
+    ///
+    /// `None` when the request-phase model or identity is gone.
+    fn output_report_extensions(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        completion: Option<CompletionExtension>,
+    ) -> Option<Extensions> {
+        let model = state(ctx)?.inference_model.clone()?;
+        let identity = Self::admitted_identity(ctx)?;
+        let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
+        let mut extensions = Self::extensions_from_identity(&view, identity, ENTITY_LLM, &model, &self.cfg);
+        Self::overlay_response_facts(ctx, &mut extensions);
+        extensions.llm = Some(Arc::new(LLMExtension {
+            model_id: Some(model),
+            provider: self.cfg.llm.provider.clone(),
+            capabilities: Vec::new(),
+        }));
+        extensions.completion = completion.map(Arc::new);
+        Some(extensions)
+    }
+
+    /// Send the `ratelimit.llm_output` report, once, when one is owed.
+    ///
+    /// A report tells the limiter what the model already spent, so it never
+    /// changes the response: a timeout, error, or deny is logged and
+    /// dropped, and `failure_mode` does not apply. The table is cloned first
+    /// so a failed report leaves later hooks, `cmf.llm_output` among them,
+    /// their context.
+    async fn report_llm_output(&self, ctx: &mut HttpFilterContext<'_>, completion: Option<CompletionExtension>) {
+        if !state_mut(ctx).limits.llm_output.claim() {
+            return;
+        }
+        let Some(extensions) = self.output_report_extensions(ctx, completion) else {
+            tracing::warn!(
+                target: "policy.filter",
+                "ratelimit.llm_output not reported: the request's model or identity is unavailable; usage is uncharged",
+            );
+            return;
+        };
+        let backup = match state(ctx).map(RequestState::clone_table) {
+            Some(Ok(table)) => table,
+            Some(Err(error)) => {
+                tracing::warn!(target: "policy.filter", %error, "ratelimit.llm_output not reported; usage is uncharged");
+                return;
+            },
+            None => return,
+        };
+        self.send_llm_output_report(ctx, extensions, backup).await;
+    }
+
+    /// Dispatch the report and log how it went. `backup` is the table to put
+    /// back when the dispatch fails and loses the one it took.
+    async fn send_llm_output_report(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        extensions: Extensions,
+        backup: Option<PluginContextTable>,
+    ) {
+        let payload = MessagePayload {
+            message: Message::with_content(Role::Assistant, Vec::new()),
+        };
+        match Box::pin(self.dispatch_response_cmf(ctx, HOOK_RATELIMIT_LLM_OUTPUT, payload, extensions)).await {
+            Ok(result) if result.continue_processing && result.errors.is_empty() => {},
+            Ok(result) => tracing::warn!(
+                target: "policy.filter",
+                violation = ?result.violation,
+                errors = result.errors.len(),
+                "ratelimit.llm_output report was denied or errored; not enforced",
+            ),
+            Err(error) => {
+                if let Some(table) = backup {
+                    state_mut(ctx).restore_table(table);
+                }
+                tracing::warn!(target: "policy.filter", %error, "ratelimit.llm_output report failed; not enforced");
+            },
+        }
+    }
+
+    /// Send the `ratelimit.llm_output` report at end of stream, with the usage
+    /// the buffered body carries. Does nothing unless a report is owed.
+    ///
+    /// Only a body still in `StreamBuffer` mode is the whole response. Once any
+    /// filter released the buffer, the body is just the last chunk and its usage
+    /// would be a guess, so the report goes without tokens and nothing is parsed.
+    /// Returns the parse so response policy reads the same one.
+    ///
+    /// Boxed here so `on_response_body`, already near the stack-frame limit,
+    /// holds a pointer instead of the report's future.
+    fn report_llm_output_at_end_of_stream<'a>(
+        &'a self,
+        ctx: &'a mut HttpFilterContext<'_>,
+        body: Option<&'a Bytes>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<ParsedLlmResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            if !state(ctx).is_some_and(|state| state.limits.llm_output.is_due()) {
+                return None;
+            }
+            let parsed = matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. })
+                .then(|| ParsedLlmResponse::parse(&body.cloned().unwrap_or_default()));
+            self.report_llm_output(ctx, parsed.as_ref().map(ParsedLlmResponse::completion))
+                .await;
+            parsed
+        })
+    }
+
+    /// Report without completion data, for a response that is replaced or
+    /// ends at its head, before any body reaches this filter.
+    ///
+    /// Does nothing unless a report is owed, so a policy without the hook
+    /// pays nothing on these paths.
+    async fn report_llm_output_at_head(&self, ctx: &mut HttpFilterContext<'_>) {
+        if !state(ctx).is_some_and(|state| state.limits.llm_output.is_due()) {
+            return;
+        }
+        Self::snapshot_response_context(ctx);
+        self.report_llm_output(ctx, None).await;
+    }
+
     /// Publish host-visible response output without erasing an earlier denial.
     pub(super) fn publish_response_output(
         ctx: &mut HttpFilterContext<'_>,
@@ -2737,9 +2965,16 @@ impl PolicyFilter {
 
     /// Whether inference response evaluation will skip this stream.
     fn inference_response_is_streamed(&self, ctx: &HttpFilterContext<'_>) -> bool {
-        self.llm_post
+        self.reads_inference_response()
             && state(ctx).is_some_and(|state| state.inference_model.is_some())
             && state(ctx).is_some_and(|state| state.inference_response_kind == InferenceResponseKind::Streamed)
+    }
+
+    /// Whether response policy or the token report reads inference responses.
+    ///
+    /// Either one forces a buffered response body, so both release event streams.
+    fn reads_inference_response(&self) -> bool {
+        self.llm_post || self.limit_llm_output
     }
 
     /// Whether the upstream is streaming this response as server-sent events.
@@ -3262,11 +3497,7 @@ impl PolicyFilter {
     }
 
     /// Re-key private state for same-named plugin instances in two engines.
-    fn remap_plugin_local_states(
-        source: &PolicyEngine,
-        destination: &PolicyEngine,
-        table: &mut ppe::praxis_policy_core::context::PluginContextTable,
-    ) {
+    fn remap_plugin_local_states(source: &PolicyEngine, destination: &PolicyEngine, table: &mut PluginContextTable) {
         for name in destination.plugin_names() {
             let Some((source_id, destination_id)) = source
                 .get_plugin(&name)
@@ -3374,12 +3605,12 @@ impl PolicyFilter {
 
     /// Select the response representation that controls body-phase policy.
     fn classify_inference_response(&self, ctx: &HttpFilterContext<'_>) -> InferenceResponseKind {
-        let inferred = self.llm_post && state(ctx).is_some_and(|state| state.inference_model.is_some());
-        let streamed = inferred && Self::response_is_event_stream(ctx);
-        if streamed {
+        let model = state(ctx).is_some_and(|state| state.inference_model.is_some());
+        if model && self.reads_inference_response() && Self::response_is_event_stream(ctx) {
             return InferenceResponseKind::Streamed;
         }
-        let json = inferred
+        let json = model
+            && self.llm_post
             && matches!(self.cfg.body_access, BodyAccessMode::ReadWrite)
             && ctx
                 .response_header
@@ -4087,22 +4318,35 @@ impl HttpFilter for PolicyFilter {
         if let Some(header) = state(ctx).and_then(|state| state.credential.header.clone()) {
             routed_credential::strip_echo(ctx, &header);
         }
-        if let Some(action) = self.dispatch_http_response_hook(ctx).await? {
+        self.arm_llm_output_report(ctx);
+        // The model ran whatever happens to the response, so a replaced or
+        // failed response still reports before it is returned.
+        let hook = self.dispatch_http_response_hook(ctx).await;
+        if !matches!(hook, Ok(None)) {
+            self.report_llm_output_at_head(ctx).await;
+        }
+        if let Some(action) = hook? {
             return Ok(action);
         }
         if let Some(rejection) = self.record_final_inference_response(ctx) {
+            self.report_llm_output_at_head(ctx).await;
             return Ok(FilterAction::Reject(rejection));
         }
         Self::snapshot_response_context(ctx);
-        if Self::response_ends_at_headers(ctx) && self.entity_routes && self.llm_post {
-            return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+        if Self::response_ends_at_headers(ctx) {
+            self.report_llm_output(ctx, None).await;
+            if self.entity_routes && self.llm_post {
+                return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+            }
         }
         Ok(FilterAction::Continue)
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite); splitting obscures it"
+        clippy::large_stack_frames,
+        reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite); splitting obscures it, \
+                  and it awaits several large dispatch futures"
     )]
     async fn on_response_body(
         &self,
@@ -4121,6 +4365,8 @@ impl HttpFilter for PolicyFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
+        // Before any response policy, so a deny there cannot lose the report.
+        let parsed = self.report_llm_output_at_end_of_stream(ctx, body.as_ref()).await;
         // Response-phase entity work only applies to entity-aware policies;
         // a pure L7 (or identity-only) policy has no per-entity post hook.
         if !self.entity_routes {
@@ -4138,7 +4384,7 @@ impl HttpFilter for PolicyFilter {
         }
 
         if self.llm_post && state(ctx).is_some_and(|state| state.inference_model.is_some()) {
-            return Box::pin(self.dispatch_llm_response(ctx, body)).await;
+            return Box::pin(self.dispatch_llm_response(ctx, body, parsed)).await;
         }
 
         // The protocol classifier filter stashes method/name during the request
