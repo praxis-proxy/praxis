@@ -36,6 +36,8 @@ pub(super) struct RequestState {
     pub(super) inference_model: Option<String>,
     /// Representation selected from this instance's final response head.
     pub(super) inference_response_kind: InferenceResponseKind,
+    /// The committed response encoding precludes a plain denial body.
+    pub(super) inference_response_encoded: bool,
     /// The routed provider credential between evaluation and routing.
     pub(super) credential: CredentialState,
     /// Upstream response headers captured after this filter's header-phase work.

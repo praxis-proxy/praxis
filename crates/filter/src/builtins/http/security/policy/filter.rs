@@ -2725,6 +2725,10 @@ impl PolicyFilter {
         if let Some(rewrite) = rewrite_violation.as_ref()
             && let Some(body) = buffered_body
         {
+            if state(ctx).is_some_and(|state| state.inference_response_encoded) {
+                // The head may already be on the wire. Rejecting here aborts the stream.
+                return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
+            }
             *body = llm_deny_body(Some(rewrite), body.len(), "inference payload rewrite");
         }
         if !result.continue_processing || result.payload_modified {
@@ -3565,7 +3569,9 @@ impl PolicyFilter {
         }
         let kind = self.classify_inference_response(ctx);
         state_mut(ctx).inference_response_kind = kind;
-        if kind == InferenceResponseKind::DeclaredJson && !Self::response_encoding_is_readable(ctx) {
+        let encoded = !Self::response_encoding_is_readable(ctx);
+        state_mut(ctx).inference_response_encoded = encoded;
+        if kind == InferenceResponseKind::DeclaredJson && encoded {
             let violation = PluginViolation::new(
                 "llm.response_unreadable",
                 "declared JSON inference response is content-encoded and cannot be evaluated",
