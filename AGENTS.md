@@ -106,9 +106,10 @@ and put `#![forbid(unsafe_code)]` at the crate root. Test-only crates use
 - Follow [Type Design](docs/developing/type-design.md). Use enums for fixed
   choices, `#[serde(deny_unknown_fields)]` for known keys, `#[serde(default)]`
   for defaults and `#[serde(try_from)]` for constrained numbers.
-- Put cross-field checks in `crates/core/src/config/validate/`. Name the
-  invalid key and explain what would be valid. Test defaults and rejections
-  in `tests/schema/`.
+- Put cross-field checks for core configuration in
+  `crates/core/src/config/validate/`. Validate relationships among a filter’s
+  settings when constructing it. Name the invalid key and explain what would
+  be valid. Test core defaults and rejections in `tests/schema/`.
 - Document new fields and their [reload behavior]. Check whether a change
   applies live, needs a restart warning or rejects the reload. See
   `crates/server/src/reload_diagnostics.rs`. Preserve live state on failure.
