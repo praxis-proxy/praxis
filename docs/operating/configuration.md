@@ -507,6 +507,20 @@ Reloads apply to new requests; in-flight requests keep their pinned limits.
 These limits bound accumulated bytes, not parsed-object memory or aggregate
 memory across concurrent requests.
 
+### Limits on Live Responses
+
+Praxis counts upstream response body bytes as they arrive, before response
+filters change the body. The limit counts encoded bytes when the upstream sends
+a content encoding such as gzip. Bytes exactly at the cap are allowed.
+
+Live responses such as server-sent events can deliver data before the upstream
+finishes. When a later chunk crosses the cap after Praxis has sent the status,
+Praxis stops forwarding the body. An HTTP/1.1 client detects an incomplete
+chunked or fixed-length response. An HTTP/2 client receives a stream reset.
+Clients should treat either outcome as an interrupted response, even after
+receiving a 200 status. Praxis forwards opaque content as bytes and emits no
+synthetic error event.
+
 ### Rejections and Unread Uploads
 
 A request-body limit failure logs a warning with the limit,
