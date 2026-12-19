@@ -7929,15 +7929,7 @@ async fn assert_encoded_metadata_mutation_aborts(filter: &PolicyFilter, late: bo
     let mut ctx = make_filter_context(&req);
     admit_inference(filter, &mut ctx).await;
     ctx.extensions.insert(PolicyResponseContext::default());
-    let mut response = crate::test_utils::make_response();
-    response
-        .headers
-        .insert("content-type", HeaderValue::from_static("audio/mpeg"));
-    if !late {
-        response
-            .headers
-            .insert("content-encoding", HeaderValue::from_static("gzip"));
-    }
+    let mut response = audio_response(!late);
     ctx.response_header = Some(&mut response);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     if late {
@@ -8435,15 +8427,23 @@ async fn assert_encoding_case(filter: &PolicyFilter, values: Vec<HeaderValue>, r
     }
 }
 
-/// Encoded binary output remains outside the declared JSON contract.
-async fn assert_encoded_binary_response_allowed(filter: &PolicyFilter) {
+/// Audio fixture with an optional gzip coding on the upstream head.
+fn audio_response(encoded: bool) -> crate::context::Response {
     let mut response = crate::test_utils::make_response();
     response
         .headers
         .insert("content-type", HeaderValue::from_static("audio/mpeg"));
+    if encoded {
+        response
+            .headers
+            .insert("content-encoding", HeaderValue::from_static("gzip"));
+    }
     response
-        .headers
-        .insert("content-encoding", HeaderValue::from_static("gzip"));
+}
+
+/// Encoded binary output remains outside the declared JSON contract.
+async fn assert_encoded_binary_response_allowed(filter: &PolicyFilter) {
+    let response = audio_response(true);
     let result = evaluate_inference_response(filter, response, b"opaque", None).await;
     assert!(
         matches!(result.head, FilterAction::Continue),
