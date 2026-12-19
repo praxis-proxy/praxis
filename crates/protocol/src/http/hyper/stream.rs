@@ -342,6 +342,7 @@ impl Relaying {
         let mut due = None;
         let ended = race_deadline(end, Box::pin(self.pump(&mut due))).await;
         let Some(end) = end else { return ended };
+        let allow_length = self.flight.ctx.response_delivery_complete || std::time::Instant::now() < end;
         match (ended, ack) {
             (Some(Ended::Finished), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
                 Ok(Ok(_)) => Some(Ended::Finished),
@@ -350,7 +351,7 @@ impl Relaying {
             },
             (failure @ Some(Ended::Upstream(_) | Ended::Filter(_) | Ended::Downstream(_)), _) => failure,
             (result, ack) => match ack.and_then(|mut receiver| receiver.try_recv().ok()) {
-                Some(Ok(terminal)) => (terminal || result.is_some()).then_some(Ended::Finished),
+                Some(Ok(terminal)) => (terminal || (allow_length && result.is_some())).then_some(Ended::Finished),
                 Some(Err(_)) => due
                     .filter(|timer| timer.at.into_std() < end)
                     .filter(|_| self.session.read_response_body().now_or_never().is_none())
@@ -926,6 +927,49 @@ mod tests {
         (pipeline, health)
     }
 
+    /// Associate the response with the endpoint under passive health observation.
+    fn mark_accepted(relay: &mut Relaying) {
+        relay.flight.ctx.cluster = Some(Arc::from("api"));
+        relay.flight.ctx.selected_endpoint_index = Some(0);
+        relay.flight.ctx.upstream_contacted = true;
+        relay.flight.ctx.upstream_response_status = Some(200);
+    }
+
+    #[tokio::test]
+    async fn length_acknowledgment_with_an_unfinished_reader_drop_is_neutral_at_expiry() {
+        use hyper::body::Body as _;
+
+        for late in [false, true] {
+            let (pipeline, health) = prior_failure();
+            let wire = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
+            let (_upstream, connector, mut session) = answered(wire).await;
+            let body = session.read_response_body().await.unwrap();
+            let start = Start::Chunk { body, ends: false };
+            let (mut relay, mut body) = relaying(connector, pipeline, session, start, true).await;
+            mark_accepted(&mut relay);
+            // The first poll only enqueues the pre-read chunk. Delay the producer after the last byte.
+            let budget = Duration::from_secs(if late { 2 } else { 60 });
+            let end = std::time::Instant::now().checked_add(budget).unwrap();
+            let deadline = praxis_core::grpc::GrpcDeadline::new(end, false, true);
+            relay.flight.ctx.extensions.insert(deadline);
+            let mut run = Box::pin(relay.run(body.track_delivery(end, Some(5))));
+            let frame = tokio::select! {
+                biased;
+                () = &mut run => None,
+                frame = body.frame() => frame,
+            };
+            assert_eq!(frame.unwrap().unwrap().into_data().unwrap(), "hello");
+            assert!(body.is_end_stream());
+            drop(body);
+            if late {
+                tokio::time::sleep_until(end.into()).await;
+            }
+            run.await;
+            assert!(health.endpoints().first().unwrap().is_healthy());
+            assert_eq!(health.observe_passive(0, true).is_some(), late);
+        }
+    }
+
     #[tokio::test]
     async fn length_acknowledgment_needs_a_finished_pump_to_clear_prior_failures() {
         use hyper::body::Body as _;
@@ -940,10 +984,7 @@ mod tests {
             let (_upstream, connector, mut session) = answered(wire).await;
             let data = session.read_response_body().await.unwrap().unwrap();
             let (mut relay, mut body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
-            relay.flight.ctx.cluster = Some(Arc::from("api"));
-            relay.flight.ctx.selected_endpoint_index = Some(0);
-            relay.flight.ctx.upstream_contacted = true;
-            relay.flight.ctx.upstream_response_status = Some(200);
+            mark_accepted(&mut relay);
             let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
             let ack = body.track_delivery(end, Some(5));
             relay.relay.data(data).await.unwrap();
