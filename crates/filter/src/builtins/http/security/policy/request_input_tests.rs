@@ -31,6 +31,7 @@ use super::{
     construction::refuse_forwarded_query_credentials,
     feature_tests::{filter_config, write_policy},
     filter::{PolicyFilter, attach_delegated_tokens},
+    request_facts::snapshot_headers,
 };
 use crate::{
     AuthenticatedIdentity, FilterAction, Rejection,
@@ -535,7 +536,13 @@ fn ordered_delegation_strips_inbound_and_yields_to_assertions() {
         http: Some(Arc::new(HttpExtension::default())),
         ..Default::default()
     };
-    apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+    apply_request_assertions(
+        &snapshot_headers(&req.headers),
+        &mut ctx,
+        Some(&rendered),
+        &governed,
+        None,
+    );
     assert!(
         ctx.request_headers_to_set.is_empty(),
         "assertions govern delegated headers"
@@ -589,7 +596,7 @@ global:
         attach_delegated_tokens(&mut ctx, Some(&ext)).expect("delegation attaches"),
         1
     );
-    apply_request_assertions(&mut ctx, Some(&ext), &governed, None);
+    apply_request_assertions(&snapshot_headers(&req.headers), &mut ctx, Some(&ext), &governed, None);
 
     assert!(
         matches!(ctx.request_headers_to_set.as_slice(), [(name, value)]
@@ -709,6 +716,35 @@ global:
 }
 
 #[test]
+fn assertion_diff_preserves_unrelated_pre_read_changes() {
+    use super::assertions::apply_request_assertions;
+
+    let (governed, mut rendered) = removal_assertion_contract(None);
+    let mut captured = make_request(Method::GET, "/widgets");
+    captured.headers.insert("x-earlier", HeaderValue::from_static("old"));
+    captured.headers.insert("x-plugin", HeaderValue::from_static("remove"));
+    let input = snapshot_headers(&captured.headers);
+    let http = Arc::make_mut(rendered.http.as_mut().expect("HTTP extension"));
+    http.request_headers.clone_from(&input);
+    http.request_headers.remove("x-plugin");
+
+    let mut current = captured;
+    current.headers.remove("x-earlier");
+    current
+        .headers
+        .insert("x-ordered-note", HeaderValue::from_static("present"));
+    let mut ctx = make_filter_context(&current);
+    let counts = apply_request_assertions(&input, &mut ctx, Some(&rendered), &governed, None);
+    assert_eq!(counts, (0, 1), "only the plugin removal is a policy edit");
+    assert_eq!(
+        ctx.request_headers_to_remove,
+        ["x-plugin"],
+        "the plugin removal is applied"
+    );
+    assert!(ctx.request_headers_to_set.is_empty(), "the removed header stays absent");
+}
+
+#[test]
 fn assertion_removal_does_not_repeat_remove_only_mutations() {
     let (governed, rendered) = removal_assertion_contract(None);
     let name = http::HeaderName::from_static("x-secret-token");
@@ -721,7 +757,13 @@ fn assertion_removal_does_not_repeat_remove_only_mutations() {
             &mut ctx.pre_read_mutations
         };
         log.push(crate::TrustedHeaderMutation::Remove(name.clone()));
-        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+        let counts = super::assertions::apply_request_assertions(
+            &snapshot_headers(&req.headers),
+            &mut ctx,
+            Some(&rendered),
+            &governed,
+            None,
+        );
         assert_eq!(counts, (0, 0), "an existing removal alone needs no policy operation");
         assert!(ctx.request_headers_to_remove.is_empty(), "no redundant grouped removal");
         assert_eq!(ctx.resolve_trusted_header(&name).expect("valid header"), None);
@@ -741,7 +783,13 @@ fn assertion_removal_strips_values_reintroduced_after_a_prior_removal() {
         ctx.prior_pre_read_mutations
             .push(crate::TrustedHeaderMutation::Remove(name.clone()));
         ctx.pre_read_mutations.push(mutation);
-        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+        let counts = super::assertions::apply_request_assertions(
+            &snapshot_headers(&req.headers),
+            &mut ctx,
+            Some(&rendered),
+            &governed,
+            None,
+        );
         assert_eq!(counts, (0, 1), "the reintroduced value needs a policy removal");
         assert_eq!(
             ctx.resolve_trusted_header(&name).expect("valid header"),
@@ -760,7 +808,13 @@ fn assertion_removal_still_governs_original_headers_after_a_prior_removal() {
     let mut ctx = make_filter_context(&req);
     ctx.prior_pre_read_mutations
         .push(crate::TrustedHeaderMutation::Remove(name.clone()));
-    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+    let counts = super::assertions::apply_request_assertions(
+        &snapshot_headers(&req.headers),
+        &mut ctx,
+        Some(&rendered),
+        &governed,
+        None,
+    );
     assert_eq!(counts, (0, 1), "the original header remains governed");
     assert_eq!(ctx.request_headers_to_remove, vec![name.clone()]);
     assert_eq!(ctx.resolve_trusted_header(&name).expect("valid header"), None);
@@ -781,7 +835,13 @@ fn assertion_removal_covers_a_header_whose_value_is_not_text() {
             ctx.request_header_mutations
                 .push(crate::TrustedHeaderMutation::Remove(name.clone()));
         }
-        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+        let counts = super::assertions::apply_request_assertions(
+            &snapshot_headers(&req.headers),
+            &mut ctx,
+            Some(&rendered),
+            &governed,
+            None,
+        );
         assert_eq!(counts, (0, 1), "removed_earlier={removed_earlier}");
         assert_eq!(ctx.request_headers_to_remove, vec![name.clone()]);
     }
@@ -794,7 +854,13 @@ fn an_assertion_that_cannot_be_sent_removes_the_inbound_header() {
     let mut req = make_request(Method::GET, "/widgets");
     req.headers.insert(name.clone(), HeaderValue::from_static("spoofed"));
     let mut ctx = make_filter_context(&req);
-    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+    let counts = super::assertions::apply_request_assertions(
+        &snapshot_headers(&req.headers),
+        &mut ctx,
+        Some(&rendered),
+        &governed,
+        None,
+    );
     assert_eq!(counts, (0, 1));
     assert_eq!(ctx.request_headers_to_remove, vec![name]);
 }
@@ -807,7 +873,13 @@ fn assertion_removal_does_not_suppress_a_rendered_replacement() {
     let mut ctx = make_filter_context(&req);
     ctx.pre_read_mutations
         .push(crate::TrustedHeaderMutation::Remove(name.clone()));
-    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+    let counts = super::assertions::apply_request_assertions(
+        &snapshot_headers(&req.headers),
+        &mut ctx,
+        Some(&rendered),
+        &governed,
+        None,
+    );
     assert_eq!(counts, (1, 0), "rendered assertions still replace earlier removals");
     assert_eq!(
         ctx.resolve_trusted_header(&name).expect("valid header").as_deref(),

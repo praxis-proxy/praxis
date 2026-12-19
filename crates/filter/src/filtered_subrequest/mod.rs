@@ -1187,7 +1187,7 @@ impl FilteredSubrequestExecutor {
 
             if pre_read_body {
                 let action = pipeline
-                    .execute_http_request_body(&mut filter_ctx, &mut request_body, true)
+                    .execute_http_subrequest_pre_read(&mut filter_ctx, &mut request_body)
                     .await?;
                 if let FilterAction::Reject(rejection) = action {
                     return Ok(RawResponse::Rejected(rejection));

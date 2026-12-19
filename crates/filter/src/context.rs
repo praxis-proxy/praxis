@@ -442,17 +442,20 @@ pub struct HttpFilterContext<'a> {
 
     /// Trusted header mutations recorded by *earlier* pre-read passes.
     ///
-    /// Read-only for filters: the protocol layer seeds it before each
-    /// pre-read pass so condition evaluation can see headers a promoter
-    /// wrote on a previous chunk. Empty during the request phase.
+    /// The protocol layer seeds this before each pass. During a pre-read
+    /// hook, the request already includes these changes, and this queue is
+    /// empty. Use [`resolve_trusted_header`] for provenance.
+    ///
+    /// [`resolve_trusted_header`]: Self::resolve_trusted_header
     pub prior_pre_read_mutations: Vec<TrustedHeaderMutation>,
 
-    /// Ordered log of trusted header mutations written during the current
-    /// pass (or, in the request phase, the full accumulated log). Replayed
-    /// by the protocol layer after the request-phase pipeline runs.
+    /// Ordered trusted header mutations waiting to be applied. During a body
+    /// pre-read hook, this contains only that hook's writes. At the end of a
+    /// pass it carries that pass's changes to the adapter. During the request
+    /// phase it retains pre-read provenance after the adapter applied it.
     ///
     /// During body pre-read, a non-empty log replaces the grouped header
-    /// queues for the entire pass. Before adding the first ordered mutation,
+    /// queues for the current hook. Before adding the first ordered mutation,
     /// preserve any queued removals, sets, and adds in this log, in that order.
     /// Once the log is non-empty, subsequent header mutations must also be
     /// recorded here; writes only to the grouped queues will not be replayed.
@@ -521,7 +524,8 @@ pub struct HttpFilterContext<'a> {
     /// [`Buffered`]: SubRequestResponseMode::Buffered
     pub subrequest_response_mode: SubRequestResponseMode,
 
-    /// Transport-agnostic request headers, URI, and method.
+    /// Transport-agnostic request headers, URI, and method. During a body
+    /// pre-read hook, the headers include changes made by earlier body hooks.
     pub request: &'a Request,
 
     /// Accumulated request body bytes seen so far.
@@ -668,7 +672,126 @@ impl StreamDeadlineCap {
     }
 }
 
+/// Reserved filter state slot for pre-read header provenance.
+///
+/// Real filter IDs are vector indices and cannot reach this value. This state
+/// stays with its request context when extensions are loaned to subrequests.
+const PRE_READ_HEADERS_STATE: usize = usize::MAX;
+
+/// Mutations already visible in the request passed to the current body hook.
+#[derive(Clone)]
+pub(crate) struct AppliedPreReadHeaders(pub(crate) Vec<TrustedHeaderMutation>);
+
+/// Return the context state when a hook completes or its future is cancelled.
+struct PreReadContextLoan<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> {
+    /// The context borrowing the effective pre-read request.
+    context: HttpFilterContext<'a>,
+    /// Copies state back into the context that holds the adapter's request.
+    restore: Restore,
+}
+
+impl<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> Drop for PreReadContextLoan<'a, Restore> {
+    fn drop(&mut self) {
+        (self.restore)(&mut self.context);
+    }
+}
+
+impl<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> AsMut<HttpFilterContext<'a>> for PreReadContextLoan<'a, Restore> {
+    fn as_mut(&mut self) -> &mut HttpFilterContext<'a> {
+        &mut self.context
+    }
+}
+
+/// Lend owned state to a context whose request borrow lasts only for one hook.
+macro_rules! lend_pre_read_request {
+    ($context:ident, $request:ident) => {
+        lend_pre_read_request!(@fields
+            $context,
+            $request,
+            [
+                buffered_request_body,
+                body_done_indices,
+                branch_iterations,
+                cluster,
+                metrics_route,
+                peer_identity,
+                extensions,
+                executed_branch_filters,
+                executed_filter_indices,
+                extra_request_headers,
+                request_headers_to_remove,
+                request_headers_to_set,
+                request_header_mutations,
+                filter_metadata,
+                grpc_completion,
+                prior_pre_read_mutations,
+                pre_read_mutations,
+                structured_metadata,
+                filter_results,
+                filter_state,
+                attempted_endpoints,
+                retry_policy,
+                route_retry_policy,
+                hedge_policy,
+                cluster_admission,
+                endpoint_lease,
+                endpoint_reselector,
+                pinned_endpoint_address,
+                rewritten_path,
+                upstream,
+            ],
+            [
+                client_addr,
+                client_socket_addr,
+                local_socket_addr,
+                current_filter_id,
+                downstream_tls,
+                subrequest_response_mode,
+                request_body_bytes,
+                request_body_mode,
+                request_start,
+                response_body_bytes,
+                response_body_mode,
+                response_delivery_complete,
+                response_headers_modified,
+                upstream_reached,
+                selected_endpoint_index,
+            ]
+        )
+    };
+    (@fields $context:ident, $request:ident, [$($owned:ident),* $(,)?], [$($copied:ident),* $(,)?]) => {{
+        let scoped = HttpFilterContext {
+            request: $request,
+            response_header: $context.response_header.as_deref_mut(),
+            health_registry: $context.health_registry,
+            id_generator: $context.id_generator,
+            kv_stores: $context.kv_stores,
+            session_stores: $context.session_stores,
+            subrequest_client: $context.subrequest_client,
+            job_handle: $context.job_handle,
+            time_source: $context.time_source,
+            $($owned: std::mem::take(&mut $context.$owned),)*
+            $($copied: $context.$copied,)*
+        };
+        PreReadContextLoan {
+            context: scoped,
+            restore: |scoped: &mut HttpFilterContext<'_>| {
+                $($context.$owned = std::mem::take(&mut scoped.$owned);)*
+                $($context.$copied = scoped.$copied;)*
+            },
+        }
+    }};
+}
+
 impl HttpFilterContext<'_> {
+    /// Lend a filter context to a pre-read hook that uses an effective request snapshot.
+    pub(crate) fn lend_pre_read_request<'hook>(
+        &'hook mut self,
+        request: &'hook Request,
+    ) -> impl AsMut<HttpFilterContext<'hook>> + Send + 'hook {
+        lend_pre_read_request!(self, request)
+    }
+
     /// Get an owned client for this invocation's configured outbound chain.
     /// An unconfigured invocation can continue using its direct transport.
     #[cfg(feature = "chain-binding")]
@@ -1317,10 +1440,10 @@ impl HttpFilterContext<'_> {
         }
     }
 
-    /// This pass's trusted header mutations in application order.
+    /// Pending trusted header mutations in application order.
     ///
     /// Uses [`pre_read_mutations`] when nonempty, otherwise the grouped queues.
-    /// A pass must use only one of these mutation mechanisms.
+    /// A body pre-read hook uses one of these mutation mechanisms.
     ///
     /// [`pre_read_mutations`]: Self::pre_read_mutations
     pub fn pass_header_mutations(&self) -> Vec<TrustedHeaderMutation> {
@@ -1343,10 +1466,15 @@ impl HttpFilterContext<'_> {
         }
     }
 
-    /// The grouped header queues in application order: removes, then
-    /// sets, then adds. A promoted header with an invalid name or value is
-    /// skipped with a warning.
+    /// The grouped header queues in application order: removes, sets,
+    /// ordered request mutations, then adds. Invalid header names and values
+    /// are skipped with a warning.
     pub fn grouped_queue_mutations(&self) -> Vec<TrustedHeaderMutation> {
+        self.grouped_pre_read_mutations(false)
+    }
+
+    /// Normalize queued mutations, preserving replacement extras on filtered subrequests.
+    pub(crate) fn grouped_pre_read_mutations(&self, replace_extras: bool) -> Vec<TrustedHeaderMutation> {
         let removes = self
             .request_headers_to_remove
             .iter()
@@ -1356,28 +1484,60 @@ impl HttpFilterContext<'_> {
             .request_headers_to_set
             .iter()
             .map(|(name, value)| TrustedHeaderMutation::Set(name.clone(), value.clone()));
-        let adds = self.extra_request_headers.iter().filter_map(|(name, value)| {
-            let valid = HeaderName::from_bytes(name.as_bytes())
-                .ok()
-                .filter(|_| http::header::HeaderValue::from_bytes(value.as_bytes()).is_ok());
-            if valid.is_none() {
-                tracing::warn!(header = %name, "skipping invalid promoted header");
+        let extras = self.extra_request_headers.iter().filter_map(|(name, value)| {
+            match (
+                HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_bytes(value.as_bytes()),
+            ) {
+                (Ok(name), Ok(header_value)) if replace_extras => Some(TrustedHeaderMutation::Set(name, header_value)),
+                (Ok(name), Ok(_)) => Some(TrustedHeaderMutation::Add(name, value.clone())),
+                _ => {
+                    tracing::warn!(header = %name, "skipping invalid promoted header");
+                    None
+                },
             }
-            valid.map(|name| TrustedHeaderMutation::Add(name, value.clone()))
         });
-        removes.chain(sets).chain(adds).collect()
+        removes
+            .chain(sets)
+            .chain(self.request_header_mutations.iter().cloned())
+            .chain(extras)
+            .collect()
     }
 
-    /// Iterator over trusted mutations in application order: prior passes
-    /// first, then the current pass.
-    fn trusted_mutations(&self) -> impl Iterator<Item = &TrustedHeaderMutation> {
+    /// Retrieve provenance for the active pre-read, when a hook changed headers.
+    fn applied_pre_read_headers(&self) -> Option<&AppliedPreReadHeaders> {
+        self.filter_state
+            .get(&PRE_READ_HEADERS_STATE)?
+            .downcast_ref::<Arc<AppliedPreReadHeaders>>()
+            .map(Arc::as_ref)
+    }
+
+    /// Expose the completed pre-read writes to header and provenance lookups.
+    pub(crate) fn set_applied_pre_read_headers(&mut self, mutations: Arc<AppliedPreReadHeaders>) {
+        self.filter_state.insert(PRE_READ_HEADERS_STATE, Box::new(mutations));
+    }
+
+    /// Whether the active pre-read has exposed its completed writes to this context.
+    pub(crate) fn has_applied_pre_read_headers(&self) -> bool {
+        self.applied_pre_read_headers().is_some()
+    }
+
+    /// Remove the pre-read provenance before returning the context to the caller.
+    pub(crate) fn clear_applied_pre_read_headers(&mut self) {
+        self.filter_state.remove(&PRE_READ_HEADERS_STATE);
+    }
+
+    /// Trusted mutations in application order, including completed pre-read hooks.
+    pub(crate) fn trusted_mutations(&self) -> impl Iterator<Item = &TrustedHeaderMutation> {
+        let applied = self.applied_pre_read_headers();
         self.prior_pre_read_mutations
             .iter()
-            .chain(self.pre_read_mutations.iter())
+            .chain(applied.into_iter().flat_map(|applied| applied.0.iter()))
+            .chain(&self.pre_read_mutations)
     }
 
-    /// Resolve the effective pending value of a header from the
-    /// mutation lists (not the original request).
+    /// Resolve the effective pending value of a request header. During a body
+    /// pre-read hook, this also accounts for changes earlier hooks applied.
     ///
     /// Returns a tri-state [`PendingHeaderResult`] so callers can
     /// distinguish "not mentioned" from "explicitly removed."
@@ -1386,9 +1546,8 @@ impl HttpFilterContext<'_> {
     /// the pre-read phase's remove/set/add contract.
     ///
     /// Multiple distinct values are rejected as ambiguous. This is
-    /// intentionally stricter than the normal pipeline's last-write-wins
-    /// semantics because routing-critical headers (used by
-    /// `endpoint_selector`) must have a single unambiguous value.
+    /// ensures routing-critical headers used by `endpoint_selector` have a
+    /// single unambiguous value.
     ///
     /// # Errors
     ///
@@ -1396,6 +1555,14 @@ impl HttpFilterContext<'_> {
     /// non-text bytes, or if the final state has multiple
     /// distinct values.
     pub fn pending_header_value(&self, name: &HeaderName) -> Result<PendingHeaderResult, String> {
+        if self.applied_pre_read_headers().is_some() {
+            return self.request_header_change(name);
+        }
+        self.queued_header_value(name)
+    }
+
+    /// Resolve the current grouped queues without consulting applied pre-read mutations.
+    fn queued_header_value(&self, name: &HeaderName) -> Result<PendingHeaderResult, String> {
         let (all, touched) = collect_pending_request_values(self, name);
         if all.is_empty() {
             return Ok(if touched {
@@ -1418,16 +1585,11 @@ impl HttpFilterContext<'_> {
     /// What earlier filters did to request header `name`, with every change
     /// they made so far applied in order.
     ///
-    /// `ctx.request.headers` is the request as it arrived; a set, replace or
-    /// remove by an earlier filter is held as a pending change until the
-    /// request is forwarded. This applies those changes the way forwarding
-    /// will. During the body pre-read, that is every earlier pre-read pass
-    /// followed by this one; an add keeps the values before it. From the
-    /// request phase on, the pre-read changes are already in
-    /// `ctx.request.headers`, and this reports the current phase's changes
-    /// ([`pending_header_value`]). Use it whenever a filter copies a request
-    /// header somewhere, such as onto its own outbound call, and must see
-    /// what the upstream will receive.
+    /// During body pre-read, `ctx.request.headers` includes earlier hooks'
+    /// changes. This also accounts for pending changes from the current hook
+    /// and distinguishes a removal from an untouched header. An add keeps
+    /// the values before it. From the request phase on, this reports pending
+    /// changes in that phase ([`pending_header_value`]).
     ///
     /// - [`Value`]: an earlier filter set or added it; this is the value.
     /// - [`Removed`]: an earlier filter removed it.
@@ -1471,7 +1633,7 @@ impl HttpFilterContext<'_> {
     pub fn request_header_change(&self, name: &HeaderName) -> Result<PendingHeaderResult, String> {
         // The request phase sizes this before its first hook; the pre-read runs before it.
         if !self.executed_filter_indices.is_empty() {
-            return self.pending_header_value(name);
+            return self.queued_header_value(name);
         }
         let pass = self.pass_header_mutations();
         let replayed = replay_header_values(
@@ -1479,7 +1641,21 @@ impl HttpFilterContext<'_> {
             self.prior_pre_read_mutations.iter().chain(&pass),
             name,
         );
-        replayed.map_or(Ok(PendingHeaderResult::Absent), |values| replayed_result(values, name))
+        if let Some(values) = replayed {
+            return replayed_result(values, name);
+        }
+        let applied = self.applied_pre_read_headers();
+        if applied.is_some_and(|applied| applied.0.iter().any(|mutation| mutation.matches_header(name))) {
+            let values = self
+                .request
+                .headers
+                .get_all(name)
+                .iter()
+                .map(http::HeaderValue::as_bytes)
+                .collect();
+            return replayed_result(values, name);
+        }
+        Ok(PendingHeaderResult::Absent)
     }
 
     /// Set a structured metadata value under a namespace.
@@ -1760,7 +1936,7 @@ impl EffectiveHeaders<'_, '_> {
     fn overlay_state(&self, name: &HeaderName) -> Result<TrustedHeaderState, ConditionError> {
         let ctx = self.0;
         // This pass's grouped queues are the last writer this pass.
-        match ctx.pending_header_value(name).map_err(|_e| ambiguous(name))? {
+        match ctx.queued_header_value(name).map_err(|_e| ambiguous(name))? {
             PendingHeaderResult::Removed => Ok(TrustedHeaderState::Removed),
             PendingHeaderResult::Value(v) => Ok(TrustedHeaderState::Value(v)),
             PendingHeaderResult::Absent => ctx.resolve_trusted_header_state(name).map_err(|_e| ambiguous(name)),
