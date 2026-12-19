@@ -11,7 +11,9 @@
 //!
 //! [`HttpFilterContext::route_decision`]: crate::HttpFilterContext::route_decision
 
-#[cfg(feature = "upstream-binding")]
+#[cfg(feature = "policy-engine")]
+use std::collections::HashSet;
+#[cfg(any(feature = "policy-engine", feature = "upstream-binding"))]
 use std::sync::OnceLock;
 use std::{fmt, sync::Arc};
 
@@ -267,6 +269,10 @@ pub struct RouteDecisionPublisher {
     /// logical binding.
     #[cfg(feature = "upstream-binding")]
     catalog: OnceLock<Arc<ClusterApplicationCatalog>>,
+
+    /// Configured clusters this router can select, for bounded policy metrics.
+    #[cfg(feature = "policy-engine")]
+    credential_metric_clusters: OnceLock<HashSet<String>>,
 }
 
 impl RouteDecisionPublisher {
@@ -290,8 +296,11 @@ impl RouteDecisionPublisher {
     /// holds it. In a pipeline that reads no binding, an inherited one is
     /// ignored, as the built-in `router` ignores it.
     #[cfg_attr(
-        not(feature = "upstream-binding"),
-        expect(clippy::unused_self, reason = "the handle holds state only when it can bind")
+        not(any(feature = "upstream-binding", feature = "policy-engine")),
+        expect(
+            clippy::unused_self,
+            reason = "the handle holds state only for binding or credential telemetry"
+        )
     )]
     pub fn publish(&self, ctx: &mut HttpFilterContext<'_>, decision: RouteDecision) -> Result<(), RouteDecisionError> {
         if let Some(existing) = ctx.route_decision() {
@@ -300,27 +309,55 @@ impl RouteDecisionPublisher {
             });
         }
         #[cfg(feature = "upstream-binding")]
-        let binds = if let Some(catalog) = self.catalog.get() {
-            if let Some(bound) = ctx.bound_cluster().filter(|bound| *bound != decision.cluster()) {
-                return Err(RouteDecisionError::BindingConflict {
-                    attempted: Arc::clone(&decision.cluster),
-                    bound: Arc::from(bound),
-                });
-            }
-            ctx.bind_upstream(Arc::clone(&decision.cluster), catalog)
-                .map_err(|frozen| RouteDecisionError::BindingConflict {
-                    attempted: frozen.attempted,
-                    bound: frozen.frozen,
-                })?;
-            true
-        } else {
-            false
-        };
+        let binds = self.try_bind_upstream(ctx, &decision)?;
         #[cfg(not(feature = "upstream-binding"))]
         let binds = false;
         ctx.cluster = Some(Arc::clone(&decision.cluster));
-        ctx.extensions.insert(PublishedRouteDecision { decision, binds });
+        #[cfg(feature = "policy-engine")]
+        let configured_cluster = self
+            .credential_metric_clusters
+            .get()
+            .is_some_and(|clusters| clusters.contains(decision.cluster()));
+        ctx.extensions.insert(PublishedRouteDecision {
+            decision,
+            binds,
+            #[cfg(feature = "policy-engine")]
+            configured_cluster,
+            #[cfg(feature = "policy-engine")]
+            bound_credential_name: None,
+        });
         Ok(())
+    }
+
+    /// Pin the router's declared cluster names when building its pipeline.
+    #[cfg(feature = "policy-engine")]
+    pub(crate) fn configure_credential_metric_clusters(&self, clusters: Vec<String>) {
+        self.credential_metric_clusters
+            .get_or_init(|| clusters.into_iter().collect());
+    }
+
+    /// Publish the logical upstream if this pipeline uses a binding.
+    #[cfg(feature = "upstream-binding")]
+    fn try_bind_upstream(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        decision: &RouteDecision,
+    ) -> Result<bool, RouteDecisionError> {
+        let Some(catalog) = self.catalog.get() else {
+            return Ok(false);
+        };
+        if let Some(bound) = ctx.bound_cluster().filter(|bound| *bound != decision.cluster()) {
+            return Err(RouteDecisionError::BindingConflict {
+                attempted: Arc::clone(&decision.cluster),
+                bound: Arc::from(bound),
+            });
+        }
+        ctx.bind_upstream(Arc::clone(&decision.cluster), catalog)
+            .map_err(|frozen| RouteDecisionError::BindingConflict {
+                attempted: frozen.attempted,
+                bound: frozen.frozen,
+            })?;
+        Ok(true)
     }
 
     /// Whether a publication also binds the logical upstream.
@@ -355,6 +392,14 @@ pub(crate) struct PublishedRouteDecision {
         expect(dead_code, reason = "read only by the policy filter")
     )]
     binds: bool,
+
+    /// Whether the selected cluster is among the router's declared choices.
+    #[cfg(feature = "policy-engine")]
+    configured_cluster: bool,
+
+    /// The policy alias for the credential actually applied to this exchange.
+    #[cfg(feature = "policy-engine")]
+    bound_credential_name: Option<String>,
 }
 
 /// The decision stored for the current pipeline run.
@@ -372,6 +417,31 @@ pub(crate) fn published_binds(extensions: &RequestExtensions) -> bool {
     extensions
         .get::<PublishedRouteDecision>()
         .is_some_and(|stored| stored.binds)
+}
+
+/// The decision's cluster, if the router declared it at pipeline build time.
+#[cfg(feature = "policy-engine")]
+pub(crate) fn credential_metric_cluster(extensions: &RequestExtensions) -> Option<Arc<str>> {
+    extensions
+        .get::<PublishedRouteDecision>()
+        .filter(|stored| stored.configured_cluster)
+        .map(|stored| Arc::clone(&stored.decision.cluster))
+}
+
+/// Publish the alias for a credential successfully applied by the policy filter.
+#[cfg(feature = "policy-engine")]
+pub(crate) fn publish_bound_credential_name(extensions: &mut RequestExtensions, name: String) {
+    if let Some(stored) = extensions.get_mut::<PublishedRouteDecision>() {
+        stored.bound_credential_name = Some(name);
+    }
+}
+
+/// Read the current pipeline run's applied credential alias.
+#[cfg(feature = "policy-engine")]
+pub(crate) fn bound_credential_name(extensions: &RequestExtensions) -> Option<&str> {
+    extensions
+        .get::<PublishedRouteDecision>()
+        .and_then(|stored| stored.bound_credential_name.as_deref())
 }
 
 /// Decisions set aside while nested pipelines run, outermost first.
@@ -627,10 +697,7 @@ mod tests {
     #[test]
     fn nested_scopes_hide_and_restore_the_parent_decision() {
         let mut extensions = RequestExtensions::default();
-        extensions.insert(PublishedRouteDecision {
-            decision: required("parent"),
-            binds: false,
-        });
+        extensions.insert(stored_decision("parent"));
 
         enter_nested_scope(&mut extensions);
         assert_eq!(
@@ -638,10 +705,7 @@ mod tests {
             None,
             "a nested pipeline must start undecided"
         );
-        extensions.insert(PublishedRouteDecision {
-            decision: required("child"),
-            binds: false,
-        });
+        extensions.insert(stored_decision("child"));
         enter_nested_scope(&mut extensions);
         assert_eq!(stored_cluster(&extensions), None, "so must one nested inside it");
 
@@ -653,6 +717,23 @@ mod tests {
         );
         restore_parent_scope(&mut extensions);
         assert_eq!(stored_cluster(&extensions), Some("parent"), "then the outer one");
+    }
+
+    #[cfg(feature = "policy-engine")]
+    #[test]
+    fn nested_scopes_hide_and_restore_the_applied_credential_alias() {
+        let mut extensions = RequestExtensions::default();
+        extensions.insert(stored_decision("parent"));
+        publish_bound_credential_name(&mut extensions, "parent_alias".to_owned());
+
+        enter_nested_scope(&mut extensions);
+        assert_eq!(bound_credential_name(&extensions), None);
+        extensions.insert(stored_decision("child"));
+        publish_bound_credential_name(&mut extensions, "child_alias".to_owned());
+
+        assert_eq!(bound_credential_name(&extensions), Some("child_alias"));
+        restore_parent_scope(&mut extensions);
+        assert_eq!(bound_credential_name(&extensions), Some("parent_alias"));
     }
 
     #[cfg(feature = "upstream-binding")]
@@ -744,6 +825,19 @@ mod tests {
         .unwrap()
     }
 
+    /// An unpublished test fixture for simulating nested scope state.
+    fn stored_decision(cluster: &str) -> PublishedRouteDecision {
+        PublishedRouteDecision {
+            decision: required(cluster),
+            binds: false,
+            #[cfg(feature = "policy-engine")]
+            configured_cluster: false,
+            #[cfg(feature = "policy-engine")]
+            bound_credential_name: None,
+        }
+    }
+
+    /// The cluster in the current route decision fixture.
     fn stored_cluster(extensions: &RequestExtensions) -> Option<&str> {
         extensions
             .get::<PublishedRouteDecision>()

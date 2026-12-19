@@ -15,8 +15,8 @@ use praxis_filter::{
     FilterRegistry, HttpFilter, HttpFilterContext, RouteDecision, RouteDecisionPublisher,
 };
 use praxis_test_utils::{
-    BackendGuard, RequestLog, example_config_path, free_port, http_send, parse_body, parse_status, patch_yaml,
-    start_full_proxy_with_registry, start_recording_backend,
+    BackendGuard, RequestLog, example_config_path, free_port, http_get, http_send, parse_body, parse_status,
+    patch_yaml, start_full_proxy_with_registry, start_recording_backend, wait_for_tcp,
 };
 use serde::Deserialize;
 
@@ -73,6 +73,33 @@ fn each_provider_receives_only_its_own_key() {
 
         assert_eq!(parse_status(&raw), 200, "{model} must be forwarded: {raw}");
         assert_eq!(gateway.credentials_at(cluster), [expected], "{model}");
+    }
+}
+
+#[test]
+fn later_filters_read_the_alias_and_metrics_report_the_bind_outcomes() {
+    let gateway = Gateway::start_with("- filter: load_balancer", |_| {
+        "- filter: observe_bound_alias\n      - filter: load_balancer".to_owned()
+    });
+    for (model, expected) in [("gpt-4o", "openai_key"), ("local-llama", "<none>")] {
+        let raw = gateway.complete(model, &[]);
+        assert_eq!(parse_status(&raw), 200);
+        assert!(
+            raw.lines()
+                .any(|line| { line.eq_ignore_ascii_case(&format!("x-fixture-bound-credential: {expected}")) }),
+            "the later filter must observe the policy's alias for {model}"
+        );
+    }
+    assert_eq!(parse_status(&gateway.complete("claude-sonnet", &["contractor"])), 403);
+    wait_for_tcp(&gateway.metrics_addr);
+    let (status, scrape) = http_get(&gateway.metrics_addr, "/metrics", None);
+    assert_eq!(status, 200);
+    for (cluster, secret, outcome) in [
+        ("openai", "openai_key", "bound"),
+        ("local", "<none>", "not_required"),
+        ("anthropic", "<none>", "credential.reference_not_allowed"),
+    ] {
+        assert_bind_sample(&scrape, cluster, secret, outcome);
     }
 }
 
@@ -228,10 +255,25 @@ fn a_retry_sends_the_key_only_within_the_chosen_cluster() {
 // Test Utilities
 // -----------------------------------------------------------------------------
 
+/// Check for a bind outcome without depending on scrape label ordering.
+fn assert_bind_sample(scrape: &str, cluster: &str, secret: &str, outcome: &str) {
+    let labels = [("cluster", cluster), ("secret", secret), ("outcome", outcome)]
+        .map(|(name, value)| format!(r#"{name}="{value}""#));
+    assert!(
+        scrape.lines().any(|line| {
+            line.starts_with("praxis_policy_credential_binds_total{") && labels.iter().all(|label| line.contains(label))
+        }),
+        "the scrape must contain the {outcome} bind for {cluster}"
+    );
+}
+
 /// The example running in front of one recording backend per provider.
 struct Gateway {
     /// Each cluster's backend and what it received.
     backends: HashMap<&'static str, (BackendGuard, RequestLog)>,
+
+    /// The example's Prometheus scrape listener.
+    metrics_addr: String,
 
     /// The running proxy.
     proxy: praxis_test_utils::ProxyGuard,
@@ -246,18 +288,26 @@ impl Gateway {
         Self::start_with("- \"127.0.0.1:3001\"", |live| format!("- \"127.0.0.1:{live}\""))
     }
 
-    /// Start the example with the `OpenAI` endpoint line replaced.
+    /// Start the example with a configuration fragment replaced.
     fn start_with<F: FnOnce(u16) -> String>(endpoint: &str, replacement: F) -> Self {
         let secrets = provider_secrets();
         let backends = HashMap::from(["openai", "anthropic", "local"].map(|name| (name, recording_backend(200))));
         let port = |name: &str| backends[name].0.port();
-        let ports = HashMap::from([("127.0.0.1:3002", port("anthropic")), ("127.0.0.1:3003", port("local"))]);
-        let yaml =
-            example_yaml(secrets.policy(FIXTURE), free_port(), &ports).replace(endpoint, &replacement(port("openai")));
+        let metrics_port = free_port();
+        let ports = HashMap::from([
+            ("127.0.0.1:9902", metrics_port),
+            ("127.0.0.1:3002", port("anthropic")),
+            ("127.0.0.1:3003", port("local")),
+        ]);
+        let openai = port("openai");
+        let yaml = example_yaml(secrets.policy(FIXTURE), free_port(), &ports)
+            .replace(endpoint, &replacement(openai))
+            .replace("127.0.0.1:3001", &format!("127.0.0.1:{openai}"));
         let config = Config::from_yaml(&yaml).expect("the example must parse");
         let proxy = start_full_proxy_with_registry(&config, &registry());
         Self {
             backends,
+            metrics_addr: format!("127.0.0.1:{metrics_port}"),
             proxy,
             _secrets: secrets,
         }
@@ -435,7 +485,37 @@ fn registry() -> FilterRegistry {
         }))
     }));
     registry.register("provider_router", factory).expect("a unique name");
+    let observer = FilterFactory::Http(Arc::new(|_| Ok(Box::new(ObserveBoundAlias))));
     registry
+        .register("observe_bound_alias", observer)
+        .expect("a unique name");
+    registry
+}
+
+/// An embedding filter that reads the alias through the consumer API.
+struct ObserveBoundAlias;
+
+#[async_trait::async_trait]
+impl HttpFilter for ObserveBoundAlias {
+    fn name(&self) -> &'static str {
+        "observe_bound_alias"
+    }
+
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        ctx.filter_metadata
+            .insert("bound_credential_name", "synthetic-caller-text")?;
+        ctx.extensions.insert("synthetic-caller-text".to_owned());
+        Ok(FilterAction::Continue)
+    }
+
+    async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        let alias = http::HeaderValue::from_str(ctx.bound_credential_name().unwrap_or("<none>"))?;
+        if let Some(response) = &mut ctx.response_header {
+            response.headers.insert("x-fixture-bound-credential", alias);
+            ctx.response_headers_modified = true;
+        }
+        Ok(FilterAction::Continue)
+    }
 }
 
 /// Sends each model to its one candidate.

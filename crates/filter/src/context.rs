@@ -945,6 +945,25 @@ impl HttpFilterContext<'_> {
         crate::route_decision::published(&self.extensions)
     }
 
+    /// The declared name of the provider credential applied to this exchange.
+    ///
+    /// Available to filters after a successful `policy` bind. Each nested
+    /// pipeline reads its own alias. A bind refusal or a keyless exchange
+    /// leaves the value absent.
+    ///
+    /// ```
+    /// use praxis_filter::HttpFilterContext;
+    ///
+    /// fn credential_for_usage(ctx: &HttpFilterContext<'_>) -> Option<String> {
+    ///     ctx.bound_credential_name().map(str::to_owned)
+    /// }
+    /// ```
+    #[cfg(feature = "policy-engine")]
+    #[must_use]
+    pub fn bound_credential_name(&self) -> Option<&str> {
+        crate::route_decision::bound_credential_name(&self.extensions)
+    }
+
     /// Resolve `cluster` through the pipeline `catalog` and publish the binding.
     ///
     /// The built-in router and `RouteDecisionPublisher` call this before they
