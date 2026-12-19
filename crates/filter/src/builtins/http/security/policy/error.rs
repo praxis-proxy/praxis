@@ -4,7 +4,10 @@
 //! Maps the engine's `PluginViolation`s to praxis `Rejection`s.
 
 use bytes::Bytes;
-use ppe::praxis_policy_core::error::PluginViolation;
+use ppe::{
+    praxis_policy_apl_runtime::{ELICITATION_APPROVED_CODE, ELICITATION_PENDING_CODE, ELICITATION_UNAVAILABLE_CODE},
+    praxis_policy_core::error::PluginViolation,
+};
 
 use crate::Rejection;
 
@@ -36,6 +39,9 @@ pub(super) const VIOLATION_HEADER: &str = "X-Policy-Violation";
 /// specific violation goes in `data.violation` so clients can switch
 /// on a single code while still seeing the underlying reason.
 const GATEWAY_DENIED_CODE: i64 = -32001;
+
+/// HTTP status for an inference or generic HTTP denial without a usable status.
+const DEFAULT_DENY_STATUS: u16 = 403;
 
 /// Static, always-valid JSON-RPC deny envelope used only if
 /// serializing the dynamic envelope in
@@ -216,7 +222,13 @@ pub(super) fn json_rpc_error_envelope_bytes(
 pub(super) fn http_authz_rejection(violation: Option<&PluginViolation>) -> Rejection {
     let (code, reason) = deny_identity(violation);
     let default_body = Bytes::from(format!("{code}: {reason}").into_bytes());
-    deny_with_rejection(&code, violation.map(|v| &v.details), default_body, None)
+    deny_with_rejection(
+        &code,
+        violation.map(|v| &v.details),
+        default_body,
+        None,
+        DEFAULT_DENY_STATUS,
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -225,6 +237,7 @@ pub(super) fn http_authz_rejection(violation: Option<&PluginViolation>) -> Rejec
 
 /// Build an HTTP rejection with an OpenAI-compatible error envelope.
 /// Policy `denyWith` values override its status, body, and headers.
+/// Without a status override, use the supported PPE HTTP status or 403.
 pub(super) fn llm_deny_rejection(violation: Option<&PluginViolation>) -> Rejection {
     let (code, _reason) = deny_identity(violation);
     deny_with_rejection(
@@ -232,6 +245,24 @@ pub(super) fn llm_deny_rejection(violation: Option<&PluginViolation>) -> Rejecti
         violation.map(|v| &v.details),
         llm_error_envelope_bytes(violation),
         Some("application/json"),
+        violation.and_then(inference_http_status).unwrap_or(DEFAULT_DENY_STATUS),
+    )
+}
+
+/// Match the quota plugin's HTTP status contract. The same protocol field also
+/// carries JSON-RPC codes, so the numeric value alone cannot identify HTTP.
+fn inference_http_status(violation: &PluginViolation) -> Option<u16> {
+    match (violation.code.as_str(), violation.proto_error_code) {
+        ("quota.exhausted", Some(429)) => Some(429),
+        _ => None,
+    }
+}
+
+/// Whether the engine supplied an approval signal with client retry details.
+fn is_approval_signal(violation: &PluginViolation) -> bool {
+    matches!(
+        violation.proto_error_code,
+        Some(ELICITATION_PENDING_CODE | ELICITATION_APPROVED_CODE | ELICITATION_UNAVAILABLE_CODE)
     )
 }
 
@@ -241,11 +272,10 @@ pub(super) fn llm_deny_rejection(violation: Option<&PluginViolation>) -> Rejecti
 /// {"error":{"message":"<reason>","type":"policy_violation","code":"<violation code>"}}
 /// ```
 ///
-/// Violations with a protocol error code use `policy_pending` and include
-/// their details for retrying suspended approvals.
+/// Approval signals use `policy_pending` and carry their retry details.
 pub(super) fn llm_error_envelope_bytes(violation: Option<&PluginViolation>) -> Bytes {
     let (code, reason) = deny_identity(violation);
-    let pending = violation.is_some_and(|v| v.proto_error_code.is_some());
+    let pending = violation.is_some_and(is_approval_signal);
     let details = pending
         .then(|| violation.map(|v| &v.details).filter(|d| !d.is_empty()))
         .flatten();
@@ -261,7 +291,7 @@ pub(super) fn llm_error_envelope_bytes_within(violation: Option<&PluginViolation
     }
 
     let (code, reason) = deny_identity(violation);
-    let pending = violation.is_some_and(|v| v.proto_error_code.is_some());
+    let pending = violation.is_some_and(is_approval_signal);
 
     // Drop `details` first: the elicitation bundle is the largest optional
     // part and a client can re-fetch it.
@@ -361,13 +391,17 @@ fn deny_with_rejection(
     details: Option<&std::collections::HashMap<String, serde_json::Value>>,
     default_body: Bytes,
     default_content_type: Option<&str>,
+    default_status: u16,
 ) -> Rejection {
     let status = details
         .and_then(|d| d.get("http.status"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|s| (100..=599).contains(s))
-        .unwrap_or(403);
+        .map_or(default_status, |value| {
+            value
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|s| (100..=599).contains(s))
+                .unwrap_or(DEFAULT_DENY_STATUS)
+        });
 
     let body = details
         .and_then(|d| d.get("http.body"))
@@ -715,19 +749,76 @@ mod tests {
     }
 
     #[test]
-    fn llm_envelope_marks_a_pending_approval_and_carries_its_bundle() {
-        let mut details = HashMap::new();
-        details.insert("elicitation_id".to_owned(), serde_json::json!("e-1"));
-        let mut v = PluginViolation::new("approval.pending", "awaiting approval");
-        v.details = details;
-        v.proto_error_code = Some(-32120);
+    fn llm_envelope_carries_the_approval_bundle_for_each_approval_signal() {
+        for code in [
+            ELICITATION_PENDING_CODE,
+            ELICITATION_APPROVED_CODE,
+            ELICITATION_UNAVAILABLE_CODE,
+        ] {
+            let violation = PluginViolation::new("elicitation.test", "approval signal")
+                .with_proto_error_code(code)
+                .with_details(HashMap::from([("elicitation_id".to_owned(), serde_json::json!("e-1"))]));
+            let env = llm_envelope_json(Some(&violation));
+            assert_eq!(env["error"]["type"], "policy_pending", "{code}");
+            assert_eq!(env["error"]["details"]["elicitation_id"], "e-1", "{code}");
+        }
+    }
 
-        let env = llm_envelope_json(Some(&v));
+    #[test]
+    fn llm_explicit_denial_status_overrides_quota_status() {
+        let violation = PluginViolation::new("quota.exhausted", "token budget exhausted")
+            .with_proto_error_code(429)
+            .with_details(HashMap::from([
+                ("http.status".to_owned(), serde_json::json!(503)),
+                ("http.body".to_owned(), serde_json::json!("try later")),
+                ("http.headers".to_owned(), serde_json::json!({"Retry-After": "30"})),
+            ]));
+        let rejection = llm_deny_rejection(Some(&violation));
+        assert_eq!(rejection.status, 503);
+        assert_eq!(rejection.body, Some(Bytes::from_static(b"try later")));
+        assert_eq!(header(&rejection, "Retry-After"), Some("30"));
+    }
+
+    #[test]
+    fn llm_invalid_explicit_denial_status_falls_back_to_forbidden() {
+        for invalid in [
+            serde_json::json!(700),
+            serde_json::json!("429"),
+            serde_json::Value::Null,
+        ] {
+            let violation = PluginViolation::new("quota.exhausted", "token budget exhausted")
+                .with_proto_error_code(429)
+                .with_details(HashMap::from([("http.status".to_owned(), invalid)]));
+            assert_eq!(llm_deny_rejection(Some(&violation)).status, 403);
+        }
+    }
+
+    #[test]
+    fn llm_absent_or_unrecognized_http_status_falls_back_to_forbidden() {
+        assert_eq!(llm_deny_rejection(None).status, 403);
+        for (code, proto_error) in [
+            ("quota.exhausted", None),
+            ("quota.exhausted", Some(200)),
+            ("quota.exhausted", Some(503)),
+            ("rpc.application_error", Some(429)),
+            ("rpc.internal_error", Some(-32603)),
+            ("elicitation.pending", Some(ELICITATION_PENDING_CODE)),
+        ] {
+            let mut violation = PluginViolation::new(code, "denied");
+            violation.proto_error_code = proto_error;
+            assert_eq!(llm_deny_rejection(Some(&violation)).status, 403, "{code}");
+        }
+    }
+
+    #[test]
+    fn llm_quota_status_does_not_change_generic_denial_statuses() {
+        let violation = PluginViolation::new("quota.exhausted", "token budget exhausted").with_proto_error_code(429);
+        assert_eq!(llm_deny_rejection(Some(&violation)).status, 429);
+        assert_eq!(http_authz_rejection(Some(&violation)).status, 403);
         assert_eq!(
-            env["error"]["type"], "policy_pending",
-            "a retryable suspension must not read as a flat deny",
+            json_rpc_error_rejection(Some(&violation), &serde_json::json!(1)).status,
+            200
         );
-        assert_eq!(env["error"]["details"]["elicitation_id"], "e-1");
     }
 
     #[test]

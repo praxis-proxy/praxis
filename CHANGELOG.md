@@ -201,6 +201,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   beside delegation or routed credentials, and a header credential there is
   removed before a routed credential is bound.
 
+- The `policy` filter preserves HTTP 429 from a typed quota denial on an
+  inference request. An explicit `denyWith` status still takes precedence.
+  (#1529)
+
 - The metadata-only response view leaves out a rule that reads response
   content through a quoted subscript, such as `llm['output'].tokens.total`,
   as it already did for the dotted form.
