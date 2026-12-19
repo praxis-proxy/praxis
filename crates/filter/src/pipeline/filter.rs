@@ -113,7 +113,7 @@ impl PreviousInvocation {
 ///
 /// Restoring on drop keeps the caller's scope intact when the hook future is
 /// cancelled at an `.await`, not only when it completes.
-pub(super) struct InvocationScope<'s, 'c> {
+pub(crate) struct InvocationScope<'s, 'c> {
     /// Context the hook runs against.
     ctx: &'s mut crate::HttpFilterContext<'c>,
     /// Scope to put back on drop; always `Some` until then.
@@ -145,7 +145,7 @@ impl Drop for InvocationScope<'_, '_> {
 impl PipelineFilter {
     /// Make this instance and its outbound chain active until the returned
     /// scope drops.
-    pub(super) fn enter<'s, 'c>(&self, ctx: &'s mut crate::HttpFilterContext<'c>) -> InvocationScope<'s, 'c> {
+    pub(crate) fn enter<'s, 'c>(&self, ctx: &'s mut crate::HttpFilterContext<'c>) -> InvocationScope<'s, 'c> {
         let previous = PreviousInvocation {
             filter_id: ctx.current_filter_id.replace(self.filter_id),
             #[cfg(feature = "chain-binding")]
