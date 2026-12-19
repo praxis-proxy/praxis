@@ -156,3 +156,44 @@ filter_chains:
         "the startup line must name the {backend} backend this suite runs on:\n{logs}"
     );
 }
+
+#[cfg(feature = "policy-builtins")]
+#[test]
+fn policy_validation_warns_with_only_the_credential_header_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let policy = dir.path().join("policy.yaml");
+    let config = dir.path().join("praxis.yaml");
+    let marker = "synthetic-fixture-value-for-redaction";
+    fs::write(
+        &policy,
+        format!(
+            "plugins:\n  - name: jwt-user\n    kind: identity/jwt\n    hooks: [identity.resolve]\n    config:\n      trusted_issuers:\n        - issuer: https://idp.example.com\n          audiences: [example]\n          algorithms: [HS256]\n          decoding_key: {{kind: secret, secret: {marker}}}\nglobal:\n  authentication: [jwt-user]\n"
+        ),
+    )
+    .expect("write policy fixture");
+    fs::write(
+        &config,
+        format!(
+            "listeners:\n  - name: web\n    address: 127.0.0.1:8080\n    filter_chains: [main]\nfilter_chains:\n  - name: main\n    filters:\n      - filter: policy\n        config_path: {}\n      - filter: static_response\n        status: 200\n        body: ok\n",
+            policy.display(),
+        ),
+    )
+    .expect("write proxy fixture");
+
+    let output = Command::new(praxis_bin())
+        .arg("--validate")
+        .arg("--config")
+        .arg(config)
+        .env("RUST_LOG", "warn")
+        .output()
+        .expect("run offline validation");
+    assert!(output.status.success(), "the policy fixture must validate");
+    let logs = String::from_utf8_lossy(&output.stderr);
+    let diagnostic = logs.lines().find(|line| line.contains("may be forwarded upstream"));
+    assert!(
+        diagnostic
+            .is_some_and(|line| line.contains("authorization") && line.contains("global.assertions.request.strip")),
+        "the warning must name the header and the global strip setting"
+    );
+    assert!(!logs.contains(marker), "diagnostics must omit credential values");
+}
