@@ -1269,8 +1269,16 @@ LLVM_COV_ARGS := --workspace \
 coverage: ## HTML coverage report in target/coverage
 	PRAXIS_TEST_READY_TIMEOUT_MS=30000 cargo llvm-cov $(LLVM_COV_ARGS) --html --output-dir target/coverage
 
+# Actions discards the runner's JSON file. Print the totals and uncovered lines
+# in the job log so a failed threshold can be diagnosed from the run.
+ifeq ($(GITHUB_ACTIONS),true)
+COVERAGE_CHECK_OUTPUT := --show-missing-lines
+else
+COVERAGE_CHECK_OUTPUT := --json --output-path target/coverage.json
+endif
+
 coverage-check: ## fail if line coverage is under COVERAGE_MIN
-	PRAXIS_TEST_READY_TIMEOUT_MS=30000 cargo llvm-cov $(LLVM_COV_ARGS) --json --output-path target/coverage.json
+	PRAXIS_TEST_READY_TIMEOUT_MS=30000 cargo llvm-cov $(LLVM_COV_ARGS) $(COVERAGE_CHECK_OUTPUT)
 
 # -------------------------------------------------------------------
 # Dev Setup
