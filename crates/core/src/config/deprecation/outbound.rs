@@ -79,3 +79,26 @@ impl InlineChainDeprecations {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::deprecation::MAX_SCAN_VISITS;
+
+    /// All inline bindings in one build draw on the same traversal budget.
+    #[test]
+    fn outbound_deprecations_stop_at_the_shared_visit_limit() -> Result<(), serde_yaml::Error> {
+        let chain = serde_yaml::from_str("name: audit\nfilters: [{filter: basic_auth}]")?;
+        let mut warnings = InlineChainDeprecations::default();
+        warnings.scanner.visits = MAX_SCAN_VISITS.saturating_sub(1);
+        warnings.warn(&chain);
+        assert_eq!(warnings.scanner.usages.len(), 1);
+        assert!(!warnings.scanner.truncated);
+
+        warnings.warn(&chain);
+        assert!(warnings.scanner.truncated);
+        warnings.warn(&chain);
+        assert_eq!(warnings.scanner.usages.len(), 1);
+        Ok(())
+    }
+}

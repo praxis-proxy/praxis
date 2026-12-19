@@ -2849,6 +2849,72 @@ pub(crate) mod tests {
         drop(body);
     }
 
+    #[tokio::test]
+    async fn expired_completion_discards_the_terminal_frame_and_reports_the_deadline() -> Result<(), crate::FilterError>
+    {
+        use super::super::{
+            FilteredSubrequestInput, OpenedResponse,
+            tests::{callout_registry, spawn_raw_backend},
+        };
+        use crate::StreamingResponseBody as _;
+
+        let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx").await;
+        let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str("- filter: test_terminal_event")?;
+        let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &callout_registry())?);
+        let request = SubRequest {
+            method: http::Method::GET,
+            uri: http::Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        };
+        let mut extensions = crate::RequestExtensions::default();
+        extensions.insert(crate::StagedResponseMode(crate::SubRequestResponseMode::Streaming));
+        extensions.insert(crate::StagedUpstream(praxis_core::connectivity::Upstream {
+            address: Arc::from(addr.to_string()),
+            authority: None,
+            base_path: None,
+            connection: Arc::default(),
+            tls: None,
+        }));
+        let budget = Duration::from_secs(5);
+        let executor = crate::FilteredSubrequestExecutor::for_callout(
+            SubRequestClient::new(crate::test_support::connector(1, None)),
+            crate::SubrequestRuntime::new(None, false, None, Instant::now()),
+            0,
+            1024,
+            budget,
+        );
+        let input = FilteredSubrequestInput::callout(&pipeline, &request, Instant::now() + budget, extensions);
+        let mut callout = {
+            let opened = Box::pin(executor.execute(input))
+                .await
+                .map_err(|error| error.into_parts().0)?;
+            let OpenedResponse::Streaming { body, .. } = opened.kind else {
+                return Err("expected a streaming callout".into());
+            };
+            CalloutStreamingBody::new(FilteredStreamingBody::new(body, opened.continuation), 1024)
+        };
+        assert_eq!(callout.next_chunk().await?.as_deref(), Some(b"x".as_slice()));
+        backend.abort();
+
+        // The last byte arrived in time. Exhaust the hook budget at EOF
+        // without racing a wall-clock timer against the network.
+        callout
+            .inner
+            .as_mut()
+            .ok_or("expected an active stream")?
+            .continuation
+            .step_deadline = Instant::now();
+        let error = callout.next_chunk().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::StreamTerminationCause>(),
+            Some(&crate::StreamTerminationCause::DeadlineExceeded)
+        );
+        assert!(callout.next_chunk().await?.is_none());
+        drop(callout);
+        Ok(())
+    }
+
     struct ExpiredDeadlineFilter;
 
     #[async_trait]

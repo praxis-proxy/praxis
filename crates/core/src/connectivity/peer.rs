@@ -3175,6 +3175,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_lookup_diagnostics_keep_the_cause_and_each_callers_port() {
+        let task = AddressResolutionError::Task {
+            address: "host".to_owned(),
+            message: "worker stopped".to_owned(),
+        };
+        let cached = AddressResolutionError::RecentFailure {
+            address: "host".to_owned(),
+            message: "no answer".to_owned(),
+        };
+        for caller in ["host:443", "host:8443"] {
+            assert!(matches!(
+                readdress(owned_from_arc(&task), caller),
+                AddressResolutionError::Task { address, message } if address == caller && message == "worker stopped"
+            ));
+            assert!(matches!(
+                readdress(owned_from_arc(&cached), caller),
+                AddressResolutionError::RecentFailure { address, message } if address == caller && message == "no answer"
+            ));
+        }
+    }
+
+    #[test]
     fn stalled_and_saturated_survive_fan_out_and_readdress() {
         let stalled = AddressResolutionError::Stalled {
             address: "host".to_owned(),

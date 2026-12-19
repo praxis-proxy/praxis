@@ -646,6 +646,39 @@ mod tests {
     }
 
     #[test]
+    fn ramped_retry_uses_the_remaining_endpoint_even_at_zero_weight() {
+        use praxis_core::health::{ClusterHealthEntry, EndpointHealth};
+
+        let first = "10.0.0.1:80";
+        let second = "10.0.0.2:80";
+        let weights = EffectiveWeights::from_scaled(&[(first, 1_000_000), (second, 0)]);
+        let health = Arc::new(ClusterHealthEntry::new(
+            vec![EndpointHealth::new(), EndpointHealth::new()],
+            vec![Arc::from(first), Arc::from(second)],
+            None,
+            None,
+        ));
+        for kind in [
+            SimpleStrategy::RoundRobin,
+            SimpleStrategy::LeastConnections,
+            SimpleStrategy::PowerOfTwoChoices,
+            SimpleStrategy::Random,
+        ] {
+            let strategy = build_simple_strategy(&kind, make_endpoints());
+            let initial = strategy
+                .select_weighted(None, Some(&health), &[], Some(&weights))
+                .unwrap();
+            assert_eq!(&*initial, first, "{kind:?}");
+            strategy.release(&initial);
+            let retry = strategy
+                .select_weighted(None, Some(&health), &[initial], Some(&weights))
+                .unwrap();
+            assert_eq!(&*retry, second, "{kind:?}");
+            strategy.release(&retry);
+        }
+    }
+
+    #[test]
     fn hash_selection_ignores_ramp_weights() {
         let endpoints = make_endpoints();
         let strategy = build_strategy(
