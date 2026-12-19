@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 use rcgen::{CertificateParams, DnType, IsCa, Issuer, KeyPair};
 
+#[cfg(feature = "tunnel-intercept")]
+pub mod intercept;
+
 // -----------------------------------------------------------------------------
 // Crypto Provider
 // -----------------------------------------------------------------------------

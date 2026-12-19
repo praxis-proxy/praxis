@@ -22,7 +22,9 @@
 //! - Peer identity extracted from client certificates ([`TlsPeerIdentity`]).
 //!
 //! Certificate hot-reload support (the `reload` and `watcher`
-//! modules) is gated behind the `config-reload` feature.
+//! modules) is gated behind the `config-reload` feature, and certificate
+//! minting for intercepted tunnels (the `intercept` module) behind
+//! `tunnel-intercept`.
 
 mod cached;
 mod client_auth;
@@ -30,6 +32,8 @@ mod config;
 pub mod dns;
 mod error;
 mod identity;
+#[cfg(feature = "tunnel-intercept")]
+pub mod intercept;
 pub mod provider;
 #[cfg(feature = "config-reload")]
 pub mod reload;

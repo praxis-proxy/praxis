@@ -360,8 +360,7 @@ fn validate_destination_rule(rule: &DestinationRule) -> Result<(), ProxyError> {
     if let Some(ip) = ip_literal(host) {
         return validate_ip_rule(host, &ip, rule.port);
     }
-    let last_label = host.rsplit('.').next().unwrap_or_default();
-    if last_label.starts_with(|first: char| first.is_ascii_digit()) {
+    if praxis_tls::dns::ends_in_numeric_label(host) {
         return Err(ProxyError::Config(format!(
             "forward_proxy: destination '{host}' ends in a numeric label; \
              host patterns must be DNS names, not IP addresses"
