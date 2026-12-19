@@ -342,10 +342,16 @@ impl Relaying {
         match ack {
             Some(Ok(terminal)) => (terminal || (ended.is_some() && (complete || timely))).then_some(Ended::Finished),
             Some(Err(std::io::ErrorKind::UnexpectedEof)) => Some(Ended::Short),
-            Some(Err(_)) => due
-                .filter(|timer| timer.at.into_std() < end)
-                .filter(|_| self.session.read_response_body().now_or_never().is_none())
-                .map(|timer| Ended::Upstream(Failure::read_timeout(timer.limit, Some(timer.at.into_std())))),
+            Some(Err(_)) => due.filter(|timer| timer.at.into_std() < end).and_then(|timer| {
+                match self.session.read_response_body().now_or_never() {
+                    Some(Ok(_)) => None,
+                    Some(Err(err)) => Some(Ended::Upstream(Failure::exchange(&err))),
+                    None => Some(Ended::Upstream(Failure::read_timeout(
+                        timer.limit,
+                        Some(timer.at.into_std()),
+                    ))),
+                }
+            }),
             None => (timely && ended.is_some()).then_some(Ended::ClientGone),
         }
     }
@@ -1388,11 +1394,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reader_expiry_preserves_health_when_the_upstream_was_ready() {
+        let ended = reader_expiry_with_ready_read(false).await;
+        assert!(ended.is_none(), "the available DATA prevents an upstream timeout");
+    }
+
+    #[tokio::test]
+    async fn reader_expiry_preserves_a_ready_upstream_error() {
+        let ended = reader_expiry_with_ready_read(true).await;
+        assert!(matches!(ended, Some(Ended::Upstream(failure)) if !failure.is_timeout()));
+    }
+
+    /// Wake the upstream read before the deadline, then delay the relay until the reader expires.
     #[expect(
         clippy::too_many_lines,
-        reason = "coordinate DATA readiness, deadline expiry and the delayed relay poll"
+        reason = "coordinate read readiness, deadline expiry and the delayed relay poll"
     )]
-    async fn reader_expiry_preserves_health_when_the_upstream_was_ready() {
+    async fn reader_expiry_with_ready_read(truncated: bool) -> Option<Ended> {
         let (sent, mut accepted) = tokio::sync::mpsc::channel(1);
         let upstream = Upstream::listen(move |mut stream| {
             let sent = sent.clone();
@@ -1427,14 +1445,19 @@ mod tests {
                 .poll(&mut std::task::Context::from_waker(&waker))
                 .is_pending()
         );
-        sender.write_all(b"ready").await.unwrap();
+        if truncated {
+            sender.shutdown().await.unwrap();
+        } else {
+            sender.write_all(b"ready").await.unwrap();
+        }
         tokio::time::timeout(Duration::from_millis(200), wake.0.notified())
             .await
-            .expect("ready DATA wakes the read");
+            .expect("ready DATA or premature EOF wakes the read");
         tokio::time::sleep_until(end.into()).await;
         assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
-        assert!(work.await.is_none(), "the available DATA prevents an upstream timeout");
+        let ended = work.await;
         assert!(body.frame().await.is_none());
+        ended
     }
 
     /// Resume the test independently of the blocked relay.
