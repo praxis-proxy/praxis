@@ -455,7 +455,7 @@ impl ProxyHttp for PingoraHttpHandler {
         Self::CTX: Send + Sync,
     {
         if let Some(prepared) = ctx.extensions.remove::<PreparedTrailerBody>() {
-            return Ok(prepared.0);
+            return deliver_prepared_trailers(session, upstream_trailers, ctx, prepared).await;
         }
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
@@ -509,6 +509,7 @@ impl ProxyHttp for PingoraHttpHandler {
         if let Some(pinned) = &ctx.pinned_pipeline
             && !pinned.body_capabilities().needs_response_body
         {
+            bound_downstream_write(session, ctx, deadline)?;
             if end_of_stream {
                 ctx.response_delivery_complete = true;
             }
@@ -519,7 +520,9 @@ impl ProxyHttp for PingoraHttpHandler {
         // Boxed so the fast path above, taken per chunk, keeps a small future.
         let hooks = Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span));
         let result = retry_util::within_grpc_deadline(deadline, hooks).await;
-        result.ok_or_else(|| upstream_peer::local_expiry(ctx))?
+        let delay = result.ok_or_else(|| upstream_peer::local_expiry(ctx))??;
+        bound_downstream_write(session, ctx, deadline)?;
+        Ok(delay)
     }
 
     fn fail_to_connect(
@@ -919,6 +922,44 @@ async fn complete_trailer_task(
         response_trailer_filter::TrailerOutcome::Forward(bytes) => bytes,
         response_trailer_filter::TrailerOutcome::Convert(bytes) => Some(bytes),
     })
+}
+
+/// Pingora ignores errors from the downstream trailer hook, so reset an expired stream before returning.
+async fn deliver_prepared_trailers(
+    session: &mut Session,
+    upstream_trailers: &mut http::HeaderMap,
+    ctx: &mut PingoraRequestCtx,
+    prepared: PreparedTrailerBody,
+) -> Result<Option<Bytes>> {
+    let deadline = retry_util::grpc_deadline(ctx);
+    if let Err(error) = bound_downstream_write(session, ctx, deadline) {
+        upstream_trailers.clear();
+        session.as_downstream_mut().shutdown().await;
+        return Err(error);
+    }
+    Ok(prepared.0)
+}
+
+/// Cap the H2 write that Pingora performs after the response hook returns.
+fn bound_downstream_write(
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    if let Some(end) = deadline
+        && let pingora_core::protocols::http::ServerSession::H2(downstream) = session.as_downstream_mut()
+    {
+        let remaining = end.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            ctx.response_delivery_complete = false;
+            return Err(upstream_peer::local_expiry(ctx));
+        }
+        let timeout = downstream
+            .get_write_timeout()
+            .map_or(remaining, |current| current.min(remaining));
+        downstream.set_write_timeout(Some(timeout));
+    }
+    Ok(())
 }
 
 /// Mark trailer delivery incomplete and terminate the downstream message.
