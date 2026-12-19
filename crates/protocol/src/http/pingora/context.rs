@@ -579,12 +579,17 @@ macro_rules! filter_context {
 }
 
 impl PingoraRequestCtx {
-    /// Replace an undelivered status while keeping incomplete calls without a status.
-    pub(in crate::http) fn record_local_expiry(&mut self) {
-        self.local_deadline_expired = true;
+    /// Return an admission if the next attempt has yet to dispatch.
+    pub(in crate::http) fn refund_pending_retry(&mut self) {
         if let Some(lease) = self.pending_backoff.take().and(self.cluster_admission.as_ref()) {
             lease.state().refund_retry();
         }
+    }
+
+    /// Replace an undelivered status while keeping incomplete calls without a status.
+    pub(in crate::http) fn record_local_expiry(&mut self) {
+        self.local_deadline_expired = true;
+        self.refund_pending_retry();
         if matches!(self.extensions.get::<praxis_core::grpc::GrpcDeadline>(), Some(end) if end.is_expired()) {
             self.response_delivery_complete = false;
             if self.grpc_completion.is_some() {

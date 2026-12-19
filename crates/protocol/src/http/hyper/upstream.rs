@@ -39,7 +39,7 @@ use crate::http::pingora::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
         retry_util::{
-            check_deadline, connect_failure_retry, grpc_deadline, race_deadline, request_deadline, wait_for_retry,
+            check_time_left, connect_failure_retry, grpc_deadline, race_deadline, request_deadline, wait_for_retry,
         },
         upstream_peer::prepare_attempt,
         upstream_request::reseed_retry_body,
@@ -141,7 +141,7 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
         write: peer.connection.write_timeout,
     };
     let deadline = grpc_deadline(&flight.ctx);
-    let result = race_deadline(deadline, Box::pin(exchange(flight, &mut session, upload, timeouts))).await;
+    let result = Box::pin(exchange_by_deadline(flight, &mut session, upload, timeouts)).await;
     let outcome = if matches!(result, Some(Ok(()))) {
         let head = response::head(listener, flight, session, upload, timeouts.read);
         race_deadline(deadline, Box::pin(head)).await
@@ -172,8 +172,11 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
     )
     .await
     .ok_or_else(|| local_expiry(&mut flight.ctx))?;
-    check_deadline(&mut flight.ctx, local_expiry)?;
-    let mut peer = resolved.map_err(|err| Failure::peer(&err))?;
+    check_time_left(&mut flight.ctx, local_expiry)?;
+    let mut peer = resolved.map_err(|err| {
+        flight.ctx.pending_backoff = None;
+        Failure::peer(&err)
+    })?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
     peer.trust_anchors.clone_from(&listener.trust_anchors);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
@@ -191,6 +194,21 @@ fn setup_timely(result: &Result<HyperSession, EgressError>, end: Instant) -> boo
     Instant::now() < end || matches!(result, Err(EgressError::SetupTimeout(at, _)) if *at < end)
 }
 
+/// A fresh dial spends the retry on first poll, even if setup later times out.
+/// A pooled connection spends it only when the request is dispatched.
+async fn acquire(
+    connector: &HyperConnector,
+    ctx: &mut PingoraRequestCtx,
+    peer: &PeerSpec,
+) -> Result<HyperSession, EgressError> {
+    let reservation = ctx.pending_backoff.take();
+    let session = connector.connect(peer, peer.connection.connect_budget()).await?;
+    if session.reused() {
+        ctx.pending_backoff = reservation;
+    }
+    Ok(session)
+}
+
 /// Dial `peer` through the shared connector.
 async fn connect(
     listener: &ListenerShared,
@@ -198,8 +216,8 @@ async fn connect(
     upload: &Upload,
     peer: &PeerSpec,
 ) -> Result<HyperSession, Outcome> {
-    let dial = Box::pin(listener.connector.connect(peer, peer.connection.connect_budget()));
-    let end = grpc_deadline(&flight.ctx);
+    let end = request_deadline(&flight.ctx);
+    let dial = Box::pin(acquire(&listener.connector, &mut flight.ctx, peer));
     let result = race_deadline(end, dial).await;
     let Some(result) = result.filter(|result| end.is_none_or(|at| setup_timely(result, at))) else {
         return Err(Outcome::Failed(local_expiry(&mut flight.ctx)));
@@ -252,6 +270,45 @@ fn connected(ctx: &mut PingoraRequestCtx, session: &HyperSession) {
     }
 }
 
+/// A pooled connection stages the head before dispatch. Settle the reservation
+/// even when expiry cancels the exchange between those two steps.
+async fn exchange_by_deadline(
+    flight: &mut Flight,
+    session: &mut HyperSession,
+    upload: &mut Upload,
+    timeouts: Timeouts,
+) -> Option<Result<(), UploadEnd>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dispatched = flight.ctx.pending_backoff.map(|_| {
+        let sent = Arc::new(AtomicBool::new(false));
+        session.track_request_dispatch(Arc::clone(&sent));
+        sent
+    });
+    let deadline = grpc_deadline(&flight.ctx);
+    let result = race_deadline(deadline, Box::pin(exchange(flight, session, upload, timeouts))).await;
+    if let Some(sent) = dispatched {
+        if sent.load(Ordering::Acquire) {
+            flight.ctx.pending_backoff = None;
+        } else {
+            flight.ctx.refund_pending_retry();
+        }
+    }
+    result
+}
+
+/// Hyper waits for readiness before staging the head. Recheck the budget
+/// after that wait, while the request can still be refused without dispatch.
+async fn stage_request_head(ctx: &mut PingoraRequestCtx, session: &mut HyperSession) -> Result<(), UploadEnd> {
+    let h2 = session.negotiated_version() == Version::HTTP_2;
+    check_time_left(ctx, local_expiry).map_err(UploadEnd::Upstream)?;
+    let head = forward::request_head(ctx, h2).map_err(UploadEnd::Upstream)?;
+    session.send_request_head(head).await.map_err(UploadEnd::upstream)?;
+    #[cfg(test)]
+    tests::expire_after_staging(ctx);
+    check_time_left(ctx, local_expiry).map_err(UploadEnd::Upstream)
+}
+
 /// Send the request head and body, and read the final response head.
 async fn exchange(
     flight: &mut Flight,
@@ -265,10 +322,7 @@ async fn exchange(
         .pipeline
         .clear_request_body_done(&mut flight.ctx.cached_body_done_indices);
     reseed_retry_body(&mut flight.ctx);
-    let h2 = session.negotiated_version() == Version::HTTP_2;
-    check_deadline(&mut flight.ctx, local_expiry).map_err(UploadEnd::Upstream)?;
-    let head = forward::request_head(&flight.ctx, h2).map_err(UploadEnd::Upstream)?;
-    session.send_request_head(head).await.map_err(UploadEnd::upstream)?;
+    stage_request_head(&mut flight.ctx, session).await?;
     if let Some(upstream) = flight.ctx.upstream_for_retry.as_ref() {
         flight
             .ctx
@@ -862,8 +916,10 @@ mod tests {
         flight.ctx.upstream_connect_start = Some(Instant::now());
         let (upload, _client) = streaming_upload(&flight.ctx).await;
 
+        flight.ctx.pending_backoff = Some(Duration::ZERO);
         let connected = connect(&listener_shared(), &mut flight, &upload, &upstream.peer()).await;
 
+        assert_eq!(flight.ctx.pending_backoff, None, "the dial spent the retry");
         assert!(
             connected.is_ok_and(|session| !session.reused()),
             "the upstream is dialed on a new connection"
@@ -872,6 +928,73 @@ mod tests {
             flight.ctx.upstream_connect_start.is_none(),
             "a fresh connection's setup time is taken for the connect metric"
         );
+    }
+
+    #[tokio::test]
+    async fn expiry_after_resolution_refunds_an_undispatched_retry() {
+        use crate::http::pingora::handler::retry_util::deadline_tests::retry_context;
+
+        let (mut flight, upload, _client) = routed_to_two_endpoints().await;
+        let listener = listener_shared();
+        let (state, mut ctx) = retry_context(Duration::ZERO);
+        assert!(state.try_admit_retry());
+        assert!(state.try_admit_retry());
+        ctx.upstream = flight.ctx.upstream.take();
+        flight.ctx = ctx;
+
+        let peer = select_peer(&listener, &mut flight).await.unwrap();
+        assert_eq!(state.budget().available(), 0);
+        flight
+            .ctx
+            .extensions
+            .insert(praxis_core::grpc::GrpcDeadline::new(Instant::now(), false, true));
+        let result = connect(&listener, &mut flight, &upload, &peer).await;
+        assert!(matches!(result, Err(Outcome::Failed(failure)) if failure.kind == FailureKind::ReadTimeout));
+        assert_eq!(state.budget().available(), 1);
+    }
+
+    /// Force expiry after Hyper has staged a request on a pooled connection.
+    struct ExpireAfterStaging;
+
+    /// Advance the marked request's deadline between readiness and dispatch.
+    pub(super) fn expire_after_staging(ctx: &mut PingoraRequestCtx) {
+        if ctx.extensions.remove::<ExpireAfterStaging>().is_some() {
+            ctx.extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(Instant::now(), false, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_checkout_spends_the_reservation_only_on_dispatch() {
+        use crate::http::pingora::handler::retry_util::deadline_tests::retry_context;
+
+        for expire in [true, false] {
+            let (mut flight, mut upload, _client) = routed_to_two_endpoints().await;
+            let (upstream, connector, mut session) =
+                super::super::test_utils::answered(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            assert!(session.read_response_body().await.unwrap().is_none());
+            connector.release(session, true).await;
+            let (state, mut ctx) = retry_context(Duration::ZERO);
+            assert!(state.try_admit_retry());
+            assert!(state.try_admit_retry());
+            ctx.request_snapshot = flight.ctx.request_snapshot.take();
+            flight.ctx = ctx;
+            let mut pooled = acquire(&connector, &mut flight.ctx, &upstream.peer()).await.unwrap();
+            assert!(pooled.reused());
+            assert_eq!(flight.ctx.pending_backoff, Some(Duration::ZERO));
+            if expire {
+                flight.ctx.extensions.insert(ExpireAfterStaging);
+            }
+            let timeouts = Timeouts {
+                read: Some(Duration::from_millis(20)),
+                write: None,
+            };
+            let result = exchange_by_deadline(&mut flight, &mut pooled, &mut upload, timeouts).await;
+            assert!(matches!(result, Some(Err(UploadEnd::Upstream(_)))));
+            assert_eq!(flight.ctx.local_deadline_expired, expire);
+            assert_eq!(flight.ctx.pending_backoff, None);
+            assert_eq!(state.budget().available(), u64::from(expire));
+        }
     }
 
     #[tokio::test]

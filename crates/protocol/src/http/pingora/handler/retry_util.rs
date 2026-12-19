@@ -109,8 +109,16 @@ pub(in crate::http) fn request_deadline(ctx: &PingoraRequestCtx) -> Option<Insta
 /// Convert a local expiry to the adapter's native error.
 type Expiry<E> = fn(&mut PingoraRequestCtx) -> E;
 
-/// Recheck after DNS and pool checkout before dispatching on either adapter.
+/// Commit a Pingora retry reservation only when dispatch can proceed.
+#[cfg(any(feature = "pingora", test))]
 pub(in crate::http) fn check_deadline<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
+    check_time_left(ctx, expired)?;
+    ctx.pending_backoff = None;
+    Ok(())
+}
+
+/// Recheck before a dial or send without spending the retry reservation.
+pub(in crate::http) fn check_time_left<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
     #[cfg(any(test, feature = "test-support"))]
     super::upstream_peer::wait_for_upstream_retry_gate(ctx.retries);
     #[cfg(test)]
@@ -118,7 +126,6 @@ pub(in crate::http) fn check_deadline<E>(ctx: &mut PingoraRequestCtx, expired: E
     if request_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
         return Err(expired(ctx));
     }
-    ctx.pending_backoff = None;
     Ok(())
 }
 
@@ -361,7 +368,7 @@ pub(in crate::http) mod deadline_tests {
     use super::*;
 
     /// A two-token budget with a single admitted request.
-    fn retry_context(delay: Duration) -> (Arc<ClusterRetryState>, Box<PingoraRequestCtx>) {
+    pub(in crate::http) fn retry_context(delay: Duration) -> (Arc<ClusterRetryState>, Box<PingoraRequestCtx>) {
         let state = Arc::new(ClusterRetryState::new(Some(&RetryBudgetConfig {
             min_retries_per_second: 2,
             ..RetryBudgetConfig::default()
