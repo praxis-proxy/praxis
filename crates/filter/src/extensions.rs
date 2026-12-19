@@ -55,7 +55,7 @@ pub(crate) struct InferenceResponseHead {
     /// Whether the upstream response was already complete before header edits.
     ended: bool,
     /// The listener is resuming the same nested stream, not a new response.
-    handoff: bool,
+    pub(crate) handoff: bool,
 }
 
 #[cfg(feature = "policy-engine")]
@@ -133,17 +133,6 @@ impl InferenceResponseHead {
                 .and_then(|value| value.split(';').next())
                 .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/event-stream"))
         })
-    }
-}
-
-impl crate::HttpFilterContext<'_> {
-    /// Preserve the nested response's original headers when the listener
-    /// resumes its stream. A later independent response captures a fresh head.
-    pub fn resume_nested_response(&mut self) {
-        #[cfg(feature = "policy-engine")]
-        if let Some(head) = self.extensions.get_mut::<InferenceResponseHead>() {
-            head.handoff = true;
-        }
     }
 }
 
