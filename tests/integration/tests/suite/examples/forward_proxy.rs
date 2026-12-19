@@ -12,12 +12,13 @@
 //! `localhost` on the backends' ports, and turn on
 //! `insecure_options.allow_private_upstreams` because `localhost` resolves
 //! to loopback, which the runtime's private-address guard refuses otherwise.
+//! Hook tests use the listener's IPv4 address so a dial has only one target.
 //! The local-service example lists a loopback address itself, so its tests
 //! only move that address to a backend's port and leave the guard on.
 
 use std::{
     collections::HashMap,
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
     time::Duration,
 };
@@ -570,39 +571,45 @@ fn body_hook_rejection_refuses_the_connect_before_dialing() {
         &registry_with("test_hook", || Box::new(RejectingHook::Body)),
     );
 
-    let tunnel = connect_tunnel(proxy.addr(), &format!("localhost:{port}"));
+    let tunnel = connect_tunnel(proxy.addr(), &format!("127.0.0.1:{port}"));
     assert_eq!(tunnel.status, 418, "the body hook's refusal answers the CONNECT");
-    // A dial would have connected before the refusal was written.
-    destination.set_nonblocking(true).unwrap();
     assert!(
-        matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        matches!(accept_queued_dial(&destination), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
         "the refused CONNECT must not dial its destination"
     );
 }
 
 #[test]
-fn response_hook_rejection_refuses_the_tunnel() {
-    let destination = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = destination.local_addr().unwrap().port();
+fn response_hook_rejection_refuses_the_tunnel() -> io::Result<()> {
+    let (destination, port) = praxis_test_utils::bind_unique_port();
     let proxy = start_allowlist_example_with_registry(
         port,
         "      - filter: test_hook\n",
         &registry_with("test_hook", || Box::new(RejectingHook::Response)),
     );
 
-    let mut tunnel = connect_tunnel(proxy.addr(), &format!("localhost:{port}"));
+    let mut tunnel = connect_tunnel(proxy.addr(), &format!("127.0.0.1:{port}"));
     assert_eq!(tunnel.status, 418, "the response hook's refusal answers the CONNECT");
-    // A refused CONNECT closes the connection; no tunnel follows.
-    let mut rest = Vec::new();
-    tunnel.stream.read_to_end(&mut rest).unwrap();
-    // The proxy dialed and then dropped the destination: its read ends.
-    let (mut dialed, _peer) = destination.accept().unwrap();
-    dialed.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut byte = [0_u8; 1];
+    io::copy(&mut tunnel.stream, &mut io::sink())?;
+
+    let mut dialed = accept_queued_dial(&destination)
+        .unwrap_or_else(|error| panic!("expected a dial to 127.0.0.1:{port} before HTTP 418: {error}"));
+    dialed.set_read_timeout(Some(Duration::from_secs(5)))?;
     let read = dialed
-        .read(&mut byte)
-        .expect("the refused dial must end in EOF, not a read timeout on a socket the proxy kept");
-    assert_eq!(read, 0, "the refused dial is closed");
+        .read(&mut [0_u8; 1])
+        .expect("the refused dial must reach EOF within five seconds");
+    assert_eq!(read, 0, "the proxy must close the refused dial without relaying bytes");
+    Ok(())
+}
+
+#[test]
+fn missing_destination_dial_returns_would_block() {
+    let (destination, _port) = praxis_test_utils::bind_unique_port();
+    let result = accept_queued_dial(&destination);
+    assert!(
+        matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "an empty destination queue must fail immediately, got {result:?}"
+    );
 }
 
 #[test]
@@ -807,13 +814,21 @@ fn start_allowlist_example_with(echo_port: u16, extra_filters: &str) -> ProxyGua
     start_example(&allowlist_example_yaml(echo_port, extra_filters))
 }
 
-/// [`start_allowlist_example_with`] on a custom filter registry.
+/// The proxy finishes dialing before running response hooks. By the time
+/// the client sees the refusal, the connection must already be queued.
+fn accept_queued_dial(destination: &TcpListener) -> io::Result<TcpStream> {
+    destination.set_nonblocking(true)?;
+    praxis_test_utils::accept_blocking(destination).map(|(stream, _peer)| stream)
+}
+
+/// Pin the hook tests to IPv4. A `localhost` dial could reach a different
+/// listener on the same port on IPv6.
 fn start_allowlist_example_with_registry(
     echo_port: u16,
     extra_filters: &str,
     registry: &praxis_filter::FilterRegistry,
 ) -> ProxyGuard {
-    let yaml = allowlist_example_yaml(echo_port, extra_filters);
+    let yaml = allowlist_example_yaml_for("127.0.0.1", echo_port, extra_filters);
     let config = Config::from_yaml(&yaml).unwrap_or_else(|e| panic!("patched example should parse: {e}"));
     start_proxy_with_registry(&config, registry)
 }
@@ -837,6 +852,11 @@ fn start_allowlist_example_with_origin(echo_port: u16, extra_filters: &str) -> (
 /// `security/forward-proxy.yaml` patched for loopback destinations, with
 /// `extra_filters` appended to its chain.
 fn allowlist_example_yaml(echo_port: u16, extra_filters: &str) -> String {
+    allowlist_example_yaml_for("localhost", echo_port, extra_filters)
+}
+
+/// Point the example's exact host and port rule at the selected backend.
+fn allowlist_example_yaml_for(host: &str, echo_port: u16, extra_filters: &str) -> String {
     let proxy_port = free_port();
     let example = read_example("security/forward-proxy.yaml", proxy_port);
     assert!(
@@ -845,7 +865,7 @@ fn allowlist_example_yaml(echo_port: u16, extra_filters: &str) -> String {
     );
     let yaml = format!("{example}{extra_filters}").replacen(
         "- host: api.example.com\n          port: 443",
-        &format!("- host: localhost\n          port: {echo_port}"),
+        &format!("- host: {host}\n          port: {echo_port}"),
         1,
     );
     assert!(
