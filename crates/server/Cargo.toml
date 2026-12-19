@@ -99,6 +99,14 @@ bandwidth = ["praxis-filter/bandwidth", "praxis-protocol/bandwidth", "experiment
 # default; experimental. The bounds land before the background job runtime
 # that reads them, so an end-to-end review precedes promotion.
 jobs-config = ["praxis-core/jobs-config", "experimental"]
+# Listener request-path settings, request-path canonicalization in both
+# backends, and the rule-path checks. Off by default; experimental.
+path-normalization = [
+    "praxis-core/path-normalization",
+    "praxis-filter/path-normalization",
+    "praxis-protocol/path-normalization",
+    "experimental",
+]
 cloud-events-filter = ["praxis-filter/cloud-events-filter", "experimental"]
 # Graduated overload actions. Both runtime overload flags must also be enabled.
 overload-actions = ["dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys", "experimental"]

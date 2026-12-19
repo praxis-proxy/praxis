@@ -1194,6 +1194,13 @@ pub(super) fn set_forward_host(session: &mut Session) -> pingora_core::Result<()
     header.insert_header(http::header::HOST, parsed.host_header)
 }
 
+/// Whether the request target is HTTP/1 absolute-form, which the forward
+/// proxy egresses with its path and query as received.
+#[cfg(feature = "path-normalization")]
+pub(super) fn is_absolute_form(session: &Session) -> bool {
+    !matches!(forward_target(session), ForwardTarget::NotAbsolute)
+}
+
 /// Gate and forward an absolute-form request (`GET http://host/path`) on a
 /// forward-proxy listener.
 ///

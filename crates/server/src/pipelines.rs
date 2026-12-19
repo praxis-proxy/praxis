@@ -296,6 +296,8 @@ pub(crate) fn resolve_pipelines_with_composition(
             &config.clusters,
         )?;
         praxis_protocol::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline)?;
+        #[cfg(feature = "path-normalization")]
+        validate_filter_rule_paths(listener, &pipeline)?;
         let listener_session_stores = Arc::new(session_stores.candidate());
         pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
         let listener_job_handle = if listener.job_queue.is_some() { job_handle } else { None };
@@ -444,6 +446,26 @@ fn validate_terminal_position(
             )
             .into());
         }
+    }
+    Ok(())
+}
+
+/// Refuse a path a built filter matches, such as a managed-WebSocket
+/// reservation or a policy `http:` route, that `listener` would never deliver
+/// once request paths are canonical.
+#[cfg(feature = "path-normalization")]
+fn validate_filter_rule_paths(
+    listener: &praxis_core::config::Listener,
+    pipeline: &FilterPipeline,
+) -> Result<(), praxis_core::errors::ProxyError> {
+    for (filter, selector) in pipeline.request_path_selectors() {
+        praxis_core::config::validate_filter_rule_path(
+            listener,
+            filter,
+            &selector.key,
+            &selector.path,
+            selector.prefix,
+        )?;
     }
     Ok(())
 }
@@ -614,6 +636,44 @@ filter_chains:
             }
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "path-normalization", feature = "policy-builtins"))]
+    #[test]
+    fn resolve_pipelines_refuses_a_policy_route_a_canonical_listener_never_delivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("policy.yaml");
+        let build = |prefix: &str, normalization: &str| {
+            std::fs::write(
+                &policy,
+                format!("plugins: []\nroutes:\n  - http: {{ path_prefix: {prefix} }}\n"),
+            )
+            .unwrap();
+            let config = Config::from_yaml(&format!(
+                "listeners:\n  - name: web\n    address: \"127.0.0.1:8080\"\n    filter_chains: [main]\n    \
+                 path_normalization: {normalization}\nfilter_chains:\n  - name: main\n    filters:\n      \
+                 - filter: policy\n        config_path: \"{}\"\n      - filter: static_response\n        status: 200\n",
+                policy.display()
+            ))
+            .unwrap();
+            resolve_pipelines(
+                &config,
+                &FilterRegistry::with_builtins(),
+                &empty_health_registry(),
+                &empty_kv_stores(),
+                &empty_session_stores(),
+                &empty_subrequest_client(),
+            )
+            .map(drop)
+        };
+
+        let err = build("/%61dmin", "canonical").unwrap_err().to_string();
+        assert!(
+            err.contains("listener 'web', filter 'policy', routes[0].http.path_prefix: rule path '/%61dmin' is not canonical; use '/admin' instead"),
+            "the refusal names the policy route and its fix: {err}"
+        );
+        build("/admin", "canonical").expect("a canonical route builds");
+        build("/%61dmin", "none").expect("a listener that keeps paths as received checks nothing");
     }
 
     #[test]

@@ -40,6 +40,10 @@ fn all_example_configs_parse() {
         if entry.file_name().is_some_and(|n| n == "slow-start.yaml") {
             continue;
         }
+        #[cfg(not(feature = "path-normalization"))]
+        if entry.file_name().is_some_and(|n| n == "path-normalization.yaml") {
+            continue;
+        }
         #[cfg(not(feature = "forward-proxy"))]
         if entry.file_name().is_some_and(|n| {
             n == "forward-proxy.yaml" || n == "forward-proxy-ip-acl.yaml" || n == "forward-proxy-local-service.yaml"

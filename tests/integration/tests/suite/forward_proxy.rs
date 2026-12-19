@@ -388,6 +388,62 @@ fn allowed_destination_keeps_the_route() {
     );
 }
 
+#[cfg(feature = "path-normalization")]
+#[test]
+fn canonical_listener_forwards_absolute_form_as_received_and_canonicalizes_origin_form() {
+    // The forwarded target belongs to its destination, so its path and query
+    // reach the upstream byte for byte; an origin-form request on the same
+    // listener is a reverse-proxy request and is canonicalized.
+    let (backend, log) = start_recording_backend(|_request| ok_response());
+    let yaml = format!(
+        r#"
+listeners:
+  - name: mixed
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+    path_normalization: canonical
+    forward_proxy:
+      enabled: true
+      allow_destinations:
+        - host: localhost
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: app
+      - filter: load_balancer
+        clusters:
+          - name: app
+            endpoints: ["127.0.0.1:{port}"]
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true
+"#,
+        proxy_port = free_port(),
+        port = backend.port(),
+    );
+    let proxy = start_full_proxy(&Config::from_yaml(&yaml).unwrap());
+    wait_for_tcp(proxy.addr());
+
+    let target = format!("http://localhost:{}/a//b%2F/./%61?q=/./%61", backend.port());
+    let (status, response) = forward_get(proxy.addr(), &target);
+    assert_eq!(status, 200, "the forwarded request is served: {response:?}");
+    let (status, response) = send_raw(
+        proxy.addr(),
+        "GET /%61pp//x/./y?q=/./%61 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200, "the origin-form request is served: {response:?}");
+
+    let lines: Vec<String> = recorded(&log).into_iter().map(|request| request.request_line).collect();
+    assert_eq!(
+        lines,
+        ["GET /a//b%2F/./%61?q=/./%61 HTTP/1.1", "GET /app/x/y?q=/./%61 HTTP/1.1"],
+        "only the origin-form path is canonicalized, and neither query changes"
+    );
+}
+
 /// A route `hedge_policy` that starts both attempts at once.
 #[cfg(feature = "hedged-requests")]
 const HEDGE_BOTH: &str = "\n            hedge_policy:\n              initial_requests: 2\n              max_attempts: 2\n              budget_percent: 100";

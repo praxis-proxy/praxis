@@ -64,6 +64,11 @@ pub struct PingoraRequestCtx {
     #[cfg(feature = "pingora")]
     pub(crate) listener_name: ::metrics::SharedString,
 
+    /// The escaped-slash handling this request's path is canonicalized
+    /// under; `None` leaves the path as received.
+    #[cfg(feature = "path-normalization")]
+    pub(crate) path_slashes: Option<praxis_core::path::EscapedSlashes>,
+
     /// Valid client WebSocket handshake admitted by this request's pinned pipeline.
     #[cfg(feature = "pingora")]
     pub(crate) admitted_websocket: Option<Box<WebSocketOffer>>,
@@ -837,6 +842,8 @@ impl Default for PingoraRequestCtx {
             admitted_websocket: None,
             #[cfg(feature = "pingora")]
             listener_name: ::metrics::SharedString::const_str("unknown"),
+            #[cfg(feature = "path-normalization")]
+            path_slashes: None,
             overload: None,
             _connection_permit: None,
             _global_connection_permit: None,

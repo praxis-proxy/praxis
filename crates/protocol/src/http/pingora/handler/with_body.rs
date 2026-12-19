@@ -116,6 +116,11 @@ pub struct PingoraHttpHandler {
     /// Swappable filter pipeline.
     pipeline: Arc<ArcSwap<FilterPipeline>>,
 
+    /// The escaped-slash handling request paths are canonicalized under, on
+    /// a `path_normalization: canonical` listener.
+    #[cfg(feature = "path-normalization")]
+    path_slashes: Option<praxis_core::path::EscapedSlashes>,
+
     /// Shared lifecycle state used for downstream drain headers.
     lifecycle: LifecycleHandle,
 }
@@ -146,8 +151,29 @@ impl PingoraHttpHandler {
             #[cfg(feature = "forward-proxy")]
             forward_proxy,
             pipeline,
+            #[cfg(feature = "path-normalization")]
+            path_slashes: None,
             lifecycle,
         }
+    }
+
+    /// Attach the server-wide overload signal and `listener`'s request-path
+    /// settings.
+    #[cfg_attr(
+        not(feature = "path-normalization"),
+        expect(unused_variables, reason = "only the path settings read the listener")
+    )]
+    pub(super) fn for_listener(
+        mut self,
+        overload: &Arc<praxis_core::overload::Signal>,
+        listener: &praxis_core::config::Listener,
+    ) -> Self {
+        self.overload = Arc::clone(overload);
+        #[cfg(feature = "path-normalization")]
+        {
+            self.path_slashes = listener.canonical_slashes();
+        }
+        self
     }
 }
 
@@ -227,6 +253,8 @@ impl ProxyHttp for PingoraHttpHandler {
         PingoraRequestCtx {
             listener_name: self.listener_name.clone(),
             overload: Some(Arc::clone(&self.overload)),
+            #[cfg(feature = "path-normalization")]
+            path_slashes: self.path_slashes,
             ..PingoraRequestCtx::default()
         }
     }
@@ -361,6 +389,12 @@ impl ProxyHttp for PingoraHttpHandler {
                 return connect::handle(forward_proxy, &pipeline, session, ctx).await;
             }
             connect::set_forward_host(session)?;
+            // A forwarded target belongs to its destination: path and query
+            // go upstream as received.
+            #[cfg(feature = "path-normalization")]
+            if connect::is_absolute_form(session) {
+                ctx.path_slashes = None;
+            }
         }
         if Box::pin(request_filter::execute(&pipeline, session, ctx)).await? {
             return Ok(true);

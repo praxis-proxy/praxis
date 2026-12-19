@@ -67,6 +67,8 @@ pub use forward_proxy::{DestinationRule, ForwardProxyConfig};
 pub use hedge_policy::{HedgePolicy, MAX_HEDGE_ATTEMPTS};
 pub use insecure_options::{InsecureFlag, InsecureOptions, SkipPipelineChecks};
 pub use jobs::{JobQueueSize, JobQueuedBytes, JobTimeoutSecs, JobWorkers, JobsConfig};
+#[cfg(feature = "path-normalization")]
+pub use listener::PathNormalization;
 pub use listener::{Listener, ListenerTls, ProtocolKind, UpgradeAction, UpgradePolicy};
 pub use logging::{DEFAULT_BUFFER_SIZE_LINES, LogOutput, LoggingConfig};
 pub use metrics::{MetricLabel, MetricLabelsConfig, MetricsConfig, RouteTemplates};
@@ -80,6 +82,8 @@ pub use runtime::{DEFAULT_SUBREQUEST_POOL_SIZE, RuntimeConfig};
 pub(crate) use telemetry::OTLP_PROTOCOL_ENV_VAR;
 pub use telemetry::TelemetryConfig;
 pub use udp::{UdpConfig, UdpRoutingMode};
+#[cfg(feature = "path-normalization")]
+pub use validate::validate_filter_rule_path;
 pub use validate::{
     ClusterDeclarations, MAX_BRANCH_DEPTH, MAX_ITERATIONS_CEILING, TERMINAL_FILTERS, count_build_branches,
     is_ssrf_sensitive, resolve_chain_entries_references, validate_chain_entries_branch_chains,
@@ -713,6 +717,10 @@ filter_chains:
             }
             #[cfg(not(feature = "jobs-config"))]
             if entry.file_name().is_some_and(|n| n == "background-jobs.yaml") {
+                continue;
+            }
+            #[cfg(not(feature = "path-normalization"))]
+            if entry.file_name().is_some_and(|n| n == "path-normalization.yaml") {
                 continue;
             }
             #[cfg(not(feature = "udp-proxy"))]

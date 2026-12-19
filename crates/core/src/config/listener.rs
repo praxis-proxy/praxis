@@ -19,6 +19,8 @@ use serde::{
 };
 
 use super::forward_proxy::ForwardProxyConfig;
+#[cfg(feature = "path-normalization")]
+use crate::path::EscapedSlashes;
 
 // -----------------------------------------------------------------------------
 // Listener
@@ -86,6 +88,13 @@ pub struct Listener {
     /// Only applies to `protocol: http` listeners.
     #[serde(default)]
     pub downstream_read_timeout_ms: Option<u64>,
+
+    /// What a `path_normalization: canonical` listener does with escaped
+    /// path separators (`%2F`, `%5C`): `reject` (the default) or `keep`. No
+    /// effect under `path_normalization: none`. HTTP listeners only.
+    #[cfg(feature = "path-normalization")]
+    #[serde(default)]
+    pub escaped_slashes: Option<EscapedSlashes>,
 
     /// Accept only HTTP/1.x on this listener, including over TLS. Changing this requires a restart.
     #[serde(default)]
@@ -187,6 +196,15 @@ pub struct Listener {
     #[serde(default)]
     pub max_connections: Option<u32>,
 
+    /// Whether this listener canonicalizes request paths: `none` (the
+    /// default) or `canonical`, which rewrites each request path to its
+    /// canonical form before the filters run, answers a refused spelling with
+    /// `400`, and refuses a rule path the listener would never deliver. HTTP
+    /// listeners only.
+    #[cfg(feature = "path-normalization")]
+    #[serde(default)]
+    pub path_normalization: Option<PathNormalization>,
+
     /// Protocol this listener handles. Default: `http`.
     #[serde(default)]
     pub protocol: ProtocolKind,
@@ -235,6 +253,27 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// The configured path normalization, `none` when unset.
+    #[cfg(feature = "path-normalization")]
+    pub fn path_normalization(&self) -> PathNormalization {
+        self.path_normalization.unwrap_or_default()
+    }
+
+    /// The configured escaped-slash handling, `reject` when unset.
+    #[cfg(feature = "path-normalization")]
+    pub fn escaped_slashes(&self) -> EscapedSlashes {
+        self.escaped_slashes.unwrap_or_default()
+    }
+
+    /// The escaped-slash handling request admission canonicalizes paths
+    /// under, `None` unless this is a `path_normalization: canonical` HTTP
+    /// listener.
+    #[cfg(feature = "path-normalization")]
+    pub fn canonical_slashes(&self) -> Option<EscapedSlashes> {
+        (self.protocol == ProtocolKind::Http && self.path_normalization() == PathNormalization::Canonical)
+            .then(|| self.escaped_slashes())
+    }
+
     /// Build an HTTP listener with the same settings as a YAML entry containing only its name and address.
     #[must_use]
     pub fn new<Name, Address>(name: Name, address: Address) -> Self
@@ -248,11 +287,15 @@ impl Listener {
             cluster: None,
             downstream_keepalive_timeout_ms: None,
             downstream_read_timeout_ms: None,
+            #[cfg(feature = "path-normalization")]
+            escaped_slashes: None,
             filter_chains: Vec::new(),
             forward_proxy: None,
             http1_only: false,
             job_queue: None,
             max_connections: None,
+            #[cfg(feature = "path-normalization")]
+            path_normalization: None,
             protocol: ProtocolKind::default(),
             tcp_max_duration_secs: None,
             tcp_session_timeout_ms: None,
@@ -365,6 +408,29 @@ pub enum UpgradeAction {
 
     /// Allow the adapter to transparently forward the upgraded connection.
     Passthrough,
+}
+
+/// Whether a listener canonicalizes request paths into the form of
+/// [`crate::path::canonicalize_path`], and holds its rule paths to it.
+///
+/// ```
+/// use praxis_core::config::PathNormalization;
+///
+/// let mode: PathNormalization = serde_yaml::from_str("canonical").unwrap();
+/// assert_eq!(mode, PathNormalization::Canonical);
+/// assert_eq!(PathNormalization::default(), PathNormalization::None);
+/// ```
+#[cfg(feature = "path-normalization")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathNormalization {
+    /// Canonicalize each request path, answer a refused spelling with `400`,
+    /// and refuse a rule path that is not already canonical.
+    Canonical,
+
+    /// Check nothing; paths are matched as received.
+    #[default]
+    None,
 }
 
 /// Normalize an HTTP Upgrade protocol identifier as an RFC token or token/version.
@@ -721,6 +787,58 @@ cluster: db_pool
             listener.upstream.is_none(),
             "upstream should be None when cluster is set"
         );
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn path_settings_default_to_none_and_reject() {
+        let listener: Listener = serde_yaml::from_str("name: test\naddress: \"0.0.0.0:8080\"").unwrap();
+        assert_eq!(listener.path_normalization(), PathNormalization::None);
+        assert_eq!(listener.escaped_slashes(), EscapedSlashes::Reject);
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn path_settings_parse_canonical_and_keep() {
+        let yaml = "name: test\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\nescaped_slashes: keep\n";
+        let listener: Listener = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(listener.path_normalization(), PathNormalization::Canonical);
+        assert_eq!(listener.escaped_slashes(), EscapedSlashes::Keep);
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn canonical_slashes_is_set_only_on_canonical_http_listeners() {
+        let canonical = "name: a\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\nescaped_slashes: keep\n";
+        let listener: Listener = serde_yaml::from_str(canonical).unwrap();
+        assert_eq!(listener.canonical_slashes(), Some(EscapedSlashes::Keep));
+
+        let mut tcp = listener.clone();
+        tcp.protocol = ProtocolKind::Tcp;
+        assert_eq!(
+            tcp.canonical_slashes(),
+            None,
+            "only HTTP listeners canonicalize request paths"
+        );
+        assert_eq!(Listener::new("b", "0.0.0.0:8081").canonical_slashes(), None);
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn path_settings_reject_unknown_values_naming_the_accepted_ones() {
+        for (field, accepted) in [
+            ("path_normalization", ["`canonical`", "`none`"]),
+            ("escaped_slashes", ["`reject`", "`keep`"]),
+        ] {
+            for value in ["Canonical", "strict", "true"] {
+                let yaml = format!("name: test\naddress: \"0.0.0.0:8080\"\n{field}: {value}\n");
+                let error = serde_yaml::from_str::<Listener>(&yaml).unwrap_err().to_string();
+                assert!(
+                    accepted.iter().all(|name| error.contains(name)),
+                    "{field}: {value} should fail naming {accepted:?}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

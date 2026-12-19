@@ -5,6 +5,8 @@
 //! warnings, TLS key permission validation, and the FIPS capability check.
 
 use praxis_core::config::Config;
+#[cfg(feature = "path-normalization")]
+use praxis_core::{config::PathNormalization, path::EscapedSlashes};
 
 // -----------------------------------------------------------------------------
 // Overload gauge export
@@ -47,6 +49,24 @@ pub(crate) fn warn_insecure_options(config: &Config) {
         tracing::warn!("insecure_options.{}: {}", flag.name, flag.description);
     }
     warn_pipeline_check_skips(&opts.skip_pipeline_checks);
+}
+
+/// Warn for each `path_normalization: canonical` listener set to
+/// `escaped_slashes: keep`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_kept_escaped_slashes(config: &Config) {
+    let kept = config.listeners.iter().filter(|listener| {
+        listener.path_normalization() == PathNormalization::Canonical
+            && listener.escaped_slashes() == EscapedSlashes::Keep
+    });
+    for listener in kept {
+        tracing::warn!(
+            listener = %listener.name,
+            "listener '{}' sets escaped_slashes: keep; an upstream that decodes %2F into / \
+             sees more path segments than the rules judged",
+            listener.name
+        );
+    }
 }
 
 /// Emit startup warnings for active granular pipeline check skip flags.
@@ -431,6 +451,7 @@ const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
     ("iterative-request-router", cfg!(feature = "iterative-request-router")),
     ("jobs-config", cfg!(feature = "jobs-config")),
     ("overload-actions", cfg!(feature = "overload-actions")),
+    ("path-normalization", cfg!(feature = "path-normalization")),
     (
         "policy-experimental-ratelimit",
         cfg!(feature = "policy-experimental-ratelimit"),
@@ -1447,6 +1468,29 @@ filter_chains:
             .collect();
         marked.sort();
         marked
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn kept_escaped_slashes_warn_once_per_canonical_listener() {
+        let config = Config::from_yaml(
+            "listeners:\n  - name: kept\n    address: \"127.0.0.1:8080\"\n    filter_chains: [main]\n    \
+             path_normalization: canonical\n    escaped_slashes: keep\n  - name: inert\n    \
+             address: \"127.0.0.1:8081\"\n    filter_chains: [main]\n    escaped_slashes: keep\n  - name: strict\n    \
+             address: \"127.0.0.1:8082\"\n    filter_chains: [main]\n    path_normalization: canonical\n\
+             filter_chains:\n  - name: main\n    filters:\n      - filter: static_response\n        status: 200\n",
+        )
+        .expect("config with path settings should parse");
+        let warnings = capture_warnings(|| super::warn_kept_escaped_slashes(&config));
+        assert_eq!(
+            warnings.len(),
+            1,
+            "only the canonical keep listener warns: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("listener 'kept'"),
+            "the warning names the listener: {warnings:?}"
+        );
     }
 
     fn capture_warnings<F: FnOnce()>(run: F) -> Vec<String> {

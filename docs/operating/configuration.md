@@ -386,6 +386,68 @@ See [max-connections.yaml] for an example.
 
 [max-connections.yaml]: ../../examples/configs/operations/max-connections.yaml
 
+### Request Path Normalization
+
+Build with `--features path-normalization` (experimental). Without the
+feature, both keys below are unknown and the config fails to load.
+
+| Key | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `path_normalization` | `none`, `canonical` | `none` | `canonical` rewrites each request path to its canonical form and refuses rule paths that are not |
+| `escaped_slashes` | `reject`, `keep` | `reject` | `keep` accepts `%2F` and `%5C` in request and rule paths, in uppercase hex |
+
+Both keys apply only to `protocol: http` listeners and are refused on TCP and
+UDP listeners. `escaped_slashes` has no effect under `path_normalization:
+none`. Use `keep` only for upstreams that carry an escaped slash inside one
+segment, such as GitLab project IDs, npm scoped packages or the `RabbitMQ`
+`%2F` vhost.
+
+A `canonical` listener rewrites each request path to the canonical form of
+`praxis_core::path::canonicalize_path` before the first filter runs, on both
+network backends. The router, conditions, filters, access logs and the
+upstream all see the rewritten path; the query is kept as received. A path
+with no canonical form under the listener's `escaped_slashes` setting (an
+escaped slash under `reject`, a backslash, a malformed escape, a `..`
+segment in any spelling, or a target that is not UTF-8) is answered with
+`400` before any filter runs. On a
+`forward_proxy` listener, `CONNECT` and absolute-form requests keep their path
+and query as received, because the target belongs to the destination;
+origin-form requests on the same listener are rewritten.
+
+A `canonical` listener also checks its rule paths: router `path` and
+`path_prefix`, `head_classifier` rule `path_prefix`, and `when`/`unless`
+`path` and `path_prefix` in every chain the listener reaches, including branch
+chains and iterative-router steps, plus each managed-WebSocket reservation
+and the `path` and `path_prefix` of each policy `http:` route. A rule
+path fails when it is not already in the canonical form of
+`praxis_core::path::canonicalize_path` under the listener's `escaped_slashes`
+setting, or when it contains `?`. The error names the listener, the chain
+(or the filter, for a reservation or policy route), the key and the path, and
+gives the spelling to use. A `path_prefix` whose canonical form
+would match more requests gets no single suggestion: `/assets//` matches only
+`/assets/` and `/assets//...`, so the error offers `path: '/assets/'` and
+`path_prefix: '/assets'` instead. Router rules are not checked on a listener
+that reaches a `path_rewrite` or `url_rewrite`, because the router then
+matches the rewritten path.
+
+```yaml
+listeners:
+  - name: gitlab
+    address: "0.0.0.0:8080"
+    filter_chains: [main]
+    path_normalization: canonical
+    escaped_slashes: keep   # accept /api/v4/projects/group%2Fproject
+```
+
+The full example is
+[`security/path-normalization.yaml`](../../examples/configs/security/path-normalization.yaml).
+
+At startup, Praxis logs a warning for each `canonical` listener set to
+`escaped_slashes: keep`. A config that fails the check fails to load. A reload
+that fails it is refused and the old config keeps serving. A reload that moves
+a listener from `canonical` to `none`, or from `reject` to `keep` while it
+stays `canonical`, logs a warning naming the listener and still applies.
+
 ## Filter Chains
 
 Filter chains are defined at the top level, each with a `name` and an ordered
