@@ -8037,6 +8037,32 @@ async fn a_type_sharing_the_sse_prefix_is_not_treated_as_sse() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sse_completion_policy_preserves_nested_stream_during_listener_handoff() {
+    use crate::extensions::InferenceResponseHead;
+
+    let (_dir, path) = write_llm_post_config();
+    let filter = build_filter(path);
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    admit_inference(&filter, &mut ctx).await;
+    let mut response = sse_response(http::StatusCode::OK);
+    ctx.response_header = Some(&mut response);
+    InferenceResponseHead::capture(&mut ctx);
+    let headers = &mut ctx.response_header.as_mut().expect("response").headers;
+    headers.remove("content-type");
+    headers.insert("content-length", HeaderValue::from_static("0"));
+    ctx.resume_nested_response();
+    InferenceResponseHead::capture(&mut ctx);
+    let action = filter.on_response(&mut ctx).await.expect("response head");
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 403));
+
+    // The handoff applies only once. A new response must refresh both facts.
+    InferenceResponseHead::capture(&mut ctx);
+    assert!(!InferenceResponseHead::is_event_stream(&ctx));
+    assert!(InferenceResponseHead::ends_at_headers(&ctx));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sse_completion_policy_uses_original_framing_after_header_edits() {
     let (_dir, path) = write_llm_post_config();
     let filter = build_read_write_filter(path);
