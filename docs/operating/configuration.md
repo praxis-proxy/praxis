@@ -386,6 +386,51 @@ See [max-connections.yaml] for an example.
 
 [max-connections.yaml]: ../../examples/configs/operations/max-connections.yaml
 
+### Request Path Normalization
+
+Build with `--features path-normalization` (experimental). Without the
+feature, both keys below are unknown and the config fails to load.
+
+| Key | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `path_normalization` | `none`, `canonical` | `none` | `canonical` refuses a rule path the listener would never deliver |
+| `escaped_slashes` | `reject`, `keep` | `reject` | `keep` accepts `%2F` and `%5C` in rule paths, in uppercase hex |
+
+Both keys apply only to `protocol: http` listeners and are refused on TCP and
+UDP listeners. `escaped_slashes` has no effect under `path_normalization:
+none`. Use `keep` only for upstreams that carry an escaped slash inside one
+segment, such as GitLab project IDs, npm scoped packages or the `RabbitMQ`
+`%2F` vhost.
+
+Request paths are not rewritten yet. A `canonical` listener only checks its
+rule paths: router `path` and `path_prefix`, `head_classifier` rule
+`path_prefix`, and `when`/`unless` `path` and `path_prefix` in every chain the
+listener reaches, including branch chains and iterative-router steps. A rule
+path fails when it is not already in the canonical form of
+`praxis_core::path::canonicalize_path` under the listener's `escaped_slashes`
+setting, or when it contains `?`. The error names the listener, chain, key and
+path, and gives the spelling to use. A `path_prefix` whose canonical form
+would match more requests gets no single suggestion: `/assets//` matches only
+`/assets/` and `/assets//...`, so the error offers `path: '/assets/'` and
+`path_prefix: '/assets'` instead. Router rules are not checked on a listener
+that reaches a `path_rewrite` or `url_rewrite`, because the router then
+matches the rewritten path.
+
+```yaml
+listeners:
+  - name: gitlab
+    address: "0.0.0.0:8080"
+    filter_chains: [main]
+    path_normalization: canonical
+    escaped_slashes: keep   # accept /api/v4/projects/group%2Fproject
+```
+
+At startup, Praxis logs a warning for each `canonical` listener set to
+`escaped_slashes: keep`. A config that fails the check fails to load. A reload
+that fails it is refused and the old config keeps serving. A reload that moves
+a listener from `canonical` to `none`, or from `reject` to `keep` while it
+stays `canonical`, logs a warning naming the listener and still applies.
+
 ## Filter Chains
 
 Filter chains are defined at the top level, each with a `name` and an ordered

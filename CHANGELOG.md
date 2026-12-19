@@ -19,6 +19,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Experimental `path-normalization` feature: HTTP listeners take
+  `path_normalization: none | canonical` (default `none`) and
+  `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP
+  listeners. A `canonical` listener refuses, at load and on reload, a router,
+  `head_classifier` or `when`/`unless` rule path that is not already
+  canonical, and the error gives the spelling to use. Request paths are not
+  rewritten yet, and listeners that leave `path_normalization` unset are not
+  checked, so existing configs load unchanged.
+
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,
   escapes of unreserved characters decoded, other escapes in uppercase hex,

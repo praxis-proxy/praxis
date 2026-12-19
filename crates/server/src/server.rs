@@ -42,6 +42,8 @@ use crate::startup_checks::insecure_warn;
 use crate::startup_checks::warn_admin_configured_without_feature;
 #[cfg(feature = "experimental")]
 use crate::startup_checks::warn_experimental_features;
+#[cfg(feature = "path-normalization")]
+use crate::startup_checks::warn_kept_escaped_slashes;
 #[cfg(not(feature = "policy-engine"))]
 use crate::startup_checks::warn_policy_filter_without_feature;
 use crate::{
@@ -157,7 +159,8 @@ fn run_startup_checks(config: &Config) -> Result<(), StartupError> {
 /// Config validation already warned about each active insecure option, but
 /// that ran before [`init_tracing`] could install the configured subscriber,
 /// so the warning is repeated here so file, JSON and `OTel` sinks record it at
-/// startup as well as on every reload.
+/// startup as well as on every reload. Listener path-handling warnings are
+/// emitted only here, after the subscriber is installed.
 ///
 /// [`init_tracing`]: praxis_core::logging::init_tracing
 fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
@@ -167,6 +170,8 @@ fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
     warn_admin_configured_without_feature(config);
     enforce_root_check(config)?;
     warn_insecure_options(config);
+    #[cfg(feature = "path-normalization")]
+    warn_kept_escaped_slashes(config);
     init_runtime_limits(&config.runtime);
     if let Some(limit) = crate::fd_limit::apply(config) {
         praxis_core::fd::init(limit, config.runtime.shed_on_fd_pressure);
