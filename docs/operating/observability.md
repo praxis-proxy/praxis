@@ -479,6 +479,9 @@ pipeline routes to a cluster keeps that endpoint's configured address.
 #### `praxis_upstream_attempts_total` (counter)
 
 HTTP upstream attempts by `cluster` and `attempt` (`initial` or `retry`).
+This counter excludes requests handled by Pingora's hedge dispatcher,
+including the initial attempt.
+
 Each attempt counts when Praxis has a peer and is about to open or reuse a
 connection. A refused connection counts. [Address fallback] to a second IP
 of the same endpoint stays within that attempt. A retry that stops during
