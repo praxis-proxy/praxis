@@ -439,11 +439,16 @@ pub(in crate::http) mod deadline_tests {
         let (state, mut ctx) = retry_context(Duration::from_secs(60));
         assert!(state.try_admit_retry());
         assert!(state.try_admit_retry());
+        // Prove the backoff is pending before arming the short deadline.
+        {
+            let mut wait = Box::pin(wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry));
+            assert!(futures::poll!(&mut wait).is_pending());
+            assert_eq!(state.budget().available(), 0);
+        }
+        assert_eq!(ctx.pending_backoff, Some(Duration::from_secs(60)));
         let end = Instant::now() + Duration::from_millis(50);
         ctx.extensions.insert(GrpcDeadline::new(end, false, false));
-        let mut wait = Box::pin(wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry));
-        assert!(futures::poll!(&mut wait).is_pending());
-        assert_eq!(state.budget().available(), 0);
+        let wait = wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry);
         let result = tokio::time::timeout(Duration::from_secs(1), wait).await;
         assert!(matches!(result, Ok(Err(()))));
         assert!(ctx.local_deadline_expired);
