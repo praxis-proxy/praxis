@@ -133,7 +133,28 @@ jobs:
       - name: Install Tools
         run: make target/praxis-binutils/h2spec
 
+      - &fetch-dependencies
+        name: Fetch dependencies
+        env:
+          CARGO_NET_RETRY: "5"
+          CARGO_HTTP_MULTIPLEXING: "false"
+        # Cargo does not retry every curl error, including partial-file errors.
+        # Retry fetching separately so compiler and test failures remain visible.
+        run: |
+          for delay in 0 10 20; do
+            sleep "$delay"
+            if cargo fetch --locked; then
+              exit 0
+            else
+              status=$?
+            fi
+            echo "Dependency fetch failed (exit $status)."
+          done
+          exit "$status"
+
       - name: Conformance tests
+        env:
+          CARGO_NET_OFFLINE: "true"
         run: make test-conformance
 
   # ----------------------------------------------------------------------------
@@ -181,8 +202,6 @@ jobs:
       contents: read
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
-      CARGO_NET_RETRY: "5"
-      CARGO_HTTP_MULTIPLEXING: "false"
     strategy:
       fail-fast: false
       matrix:
@@ -201,20 +220,7 @@ jobs:
       - name: Install h2spec
         run: make target/praxis-binutils/h2spec
 
-      - name: Fetch dependencies
-        # Cargo does not retry every curl error, including partial-file errors.
-        # Retry fetching separately so compiler and test failures remain visible.
-        run: |
-          for delay in 0 10 20; do
-            sleep "$delay"
-            if cargo fetch --locked; then
-              exit 0
-            else
-              status=$?
-            fi
-            echo "Dependency fetch failed (exit $status)."
-          done
-          exit "$status"
+      - *fetch-dependencies
 
       - name: Check workspace
         run: cargo check --workspace --all-targets --locked --offline
