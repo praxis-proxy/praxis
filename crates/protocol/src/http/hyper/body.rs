@@ -42,7 +42,7 @@ const FLUSH_POLLS: u32 = 50; // checks, about 50 ms
 // -----------------------------------------------------------------------------
 
 /// Success is true for EOF or trailers and false for the last declared HTTP/1 byte.
-pub(super) type Ack = Result<bool, BodyAborted>;
+pub(super) type Ack = Result<bool, std::io::ErrorKind>;
 
 /// The body hyper writes to the client.
 #[derive(Debug)]
@@ -112,11 +112,12 @@ impl Body for ProxyBody {
                 }
                 if matches!(frame, Poll::Ready(Some(Err(_)))) {
                     if !*ended && let Some((_, sent, _)) = ack.take() {
-                        let _sent = sent.send(Err(BodyAborted));
+                        let _sent = sent.send(Err(std::io::ErrorKind::TimedOut));
                     }
                     *source = Source::Full(None);
-                } else if *ended && let Some((_, sent, None | Some(0))) = ack.take() {
-                    let _sent = sent.send(Ok(terminal));
+                } else if *ended && let Some((_, sent, left)) = ack.take() {
+                    let complete = left.unwrap_or_default() == 0;
+                    let _sent = sent.send(complete.then_some(terminal).ok_or(std::io::ErrorKind::UnexpectedEof));
                 }
                 frame
             },
@@ -445,7 +446,7 @@ mod tests {
             assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
             assert!(body.is_end_stream());
             assert!(body.frame().await.is_none());
-            assert!(matches!(received.await, Ok(Err(BodyAborted))));
+            assert!(matches!(received.await, Ok(Err(std::io::ErrorKind::TimedOut))));
         }
     }
 
@@ -480,7 +481,7 @@ mod tests {
 
         assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
         assert!(body.is_end_stream());
-        assert!(matches!(received.await, Ok(Err(BodyAborted))));
+        assert!(matches!(received.await, Ok(Err(std::io::ErrorKind::TimedOut))));
         assert!(pacer.reserve_download(8).delay().is_zero());
     }
 
@@ -539,7 +540,7 @@ mod tests {
         let received = body.track_delivery(end, Some(1)).unwrap();
         relay.end().await.unwrap();
         assert!(body.frame().await.is_none());
-        received.await.unwrap_err();
+        assert_eq!(received.await.unwrap(), Err(std::io::ErrorKind::UnexpectedEof));
     }
 
     #[tokio::test]

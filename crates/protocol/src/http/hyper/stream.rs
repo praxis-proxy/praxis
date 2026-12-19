@@ -336,12 +336,14 @@ impl Relaying {
         match (ended, ack) {
             (Some(Ended::Finished), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
                 Ok(Ok(_)) => Some(Ended::Finished),
+                Ok(Err(std::io::ErrorKind::UnexpectedEof)) => Some(Ended::Short),
                 Ok(Err(_)) => None,
                 Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
             },
-            (failure @ Some(Ended::Upstream(_) | Ended::Filter(_) | Ended::Downstream(_)), _) => failure,
+            (failure @ Some(Ended::Upstream(_) | Ended::Filter(_) | Ended::Downstream(_) | Ended::Short), _) => failure,
             (result, ack) => match ack.and_then(|mut receiver| receiver.try_recv().ok()) {
                 Some(Ok(terminal)) => (terminal || (allow_length && result.is_some())).then_some(Ended::Finished),
+                Some(Err(std::io::ErrorKind::UnexpectedEof)) => Some(Ended::Short),
                 Some(Err(_)) => due
                     .filter(|timer| timer.at.into_std() < end)
                     .filter(|_| self.session.read_response_body().now_or_never().is_none())
@@ -513,6 +515,9 @@ enum Ended {
     /// The body ended and the client has all of it.
     Finished,
 
+    /// The filtered body ended before its declared length.
+    Short,
+
     /// Reading the upstream body failed.
     Upstream(Failure),
 }
@@ -652,6 +657,12 @@ async fn overdue(due: Option<Due>) -> Duration {
 fn settle(flight: &mut Flight, session: &mut HyperSession, ended: &Ended) -> bool {
     match ended {
         Ended::Finished => matches!(session.completion(), Ok(Completion::Finished)),
+        Ended::Short => {
+            flight.ctx.response_delivery_complete = false;
+            flight.ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
+            error!("filtered response ended before its declared length");
+            false
+        },
         Ended::ClientGone => {
             debug!("client went away before the response body ended");
             flight.ctx.stamp_error_type(metrics::ERROR_TYPE_DOWNSTREAM);
@@ -988,6 +999,35 @@ mod tests {
                 finished,
                 "only a pump that finished before expiry clears the failure streak"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn premature_end_records_a_local_length_error_before_and_after_expiry() {
+        for late in [false, true] {
+            let wire = b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\nx";
+            let (_upstream, connector, mut session) = answered(wire).await;
+            assert_eq!(session.read_response_body().await.unwrap().unwrap(), "x");
+            let start = Start::Ended(FinalFrames::default());
+            let (mut relay, mut body) = relaying(connector, empty_pipeline(), session, start, true).await;
+            let end = std::time::Instant::now().checked_add(Duration::from_secs(60)).unwrap();
+            let ack = body.track_delivery(end, Some(1));
+            let result = if late {
+                relay.relay.trailers(HeaderMap::new()).await.unwrap();
+                assert!(body.frame().await.unwrap().unwrap().is_trailers());
+                relay.transfer(Some(std::time::Instant::now()), ack).await
+            } else {
+                let (result, frame) = tokio::join!(relay.transfer(Some(end), ack), body.frame());
+                assert!(frame.is_none());
+                result
+            };
+            let ended = result.expect("a short filtered response is not a local deadline");
+            assert!(matches!(ended, Ended::Short));
+            assert!(!settle(&mut relay.flight, &mut relay.session, &ended));
+            assert!(relay.flight.error.is_none(), "the upstream sent every byte");
+            assert_eq!(relay.flight.ctx.error_type, Some(metrics::ERROR_TYPE_INTERNAL));
+            assert!(!relay.flight.ctx.local_deadline_expired);
+            assert!(!relay.flight.ctx.response_delivery_complete);
         }
     }
 
