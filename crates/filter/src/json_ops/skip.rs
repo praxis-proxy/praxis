@@ -4,6 +4,7 @@
 //! Fast JSON structural skipping (SIMD string scan, recursive container walk).
 
 use bytes::Bytes;
+use serde::de::IgnoredAny;
 
 use super::{
     error::{JsonError, MAX_JSON_DEPTH},
@@ -102,6 +103,7 @@ pub(super) fn skip_string_with_meta(input: &[u8], pos: &mut usize) -> Result<boo
     let delimiter = string_delimiter(content).ok_or(JsonError::InvalidJson)?;
     let rest = after_delimiter(delimiter).ok_or(JsonError::InvalidJson)?;
     *pos = input.len().saturating_sub(rest.len());
+    // Validation ruled out control bytes, so a quote as the first delimiter means the key had no escapes.
     Ok(delimiter.first() == Some(&b'\\'))
 }
 
@@ -151,6 +153,7 @@ pub(super) fn skip_value(input: &[u8], pos: &mut usize, depth: u32) -> Result<()
 }
 
 /// Consume one value starting at its first non-whitespace byte.
+// Inlining dispatch into the container loops avoids a per-element call on dense numeric arrays.
 #[inline(always)]
 fn after_value(input: &[u8], depth: u32) -> Result<&[u8], JsonError> {
     match input {
@@ -166,18 +169,69 @@ fn after_value(input: &[u8], depth: u32) -> Result<&[u8], JsonError> {
     .ok_or(JsonError::InvalidJson)
 }
 
+/// Visit each raw key and value of a single top-level JSON object in wire order.
+///
+/// Keys include their quotes. Only commit the results after success, since later
+/// members or trailing content can invalidate the entire object.
+pub(crate) fn visit_object<'body, Visit>(body: &'body str, mut visit: Visit) -> Result<(), JsonError>
+where
+    Visit: FnMut(&'body str, &'body str) -> Result<(), JsonError>,
+{
+    let bytes = body.as_bytes();
+    let members = trim_ws(bytes).strip_prefix(b"{").ok_or(JsonError::InvalidJson)?;
+    let rest = walk_members(members, |key, after_key, value| {
+        let offset = |tail: &[u8]| body.len().saturating_sub(tail.len());
+        let key = body.get(offset(key)..offset(after_key)).ok_or(JsonError::InvalidJson)?;
+        let start = offset(value);
+        let rest = match after_value(value, 1) {
+            Err(JsonError::Depth) => bytes
+                .get(deep_value_end(body, start)?..)
+                .ok_or(JsonError::InvalidJson)?,
+            result => result?,
+        };
+        visit(key, body.get(start..offset(rest)).ok_or(JsonError::InvalidJson)?)?;
+        Ok(rest)
+    })?;
+    if !trim_ws(rest).is_empty() {
+        return Err(JsonError::InvalidJson);
+    }
+    Ok(())
+}
+
+/// Keep the extractor's support for values deeper than the rewrite limit.
+/// Serde's ignored-value parser tracks nesting iteratively.
+fn deep_value_end(body: &str, start: usize) -> Result<usize, JsonError> {
+    let tail = body.get(start..).ok_or(JsonError::InvalidJson)?;
+    let mut values = serde_json::Deserializer::from_str(tail).into_iter::<IgnoredAny>();
+    values
+        .next()
+        .ok_or(JsonError::InvalidJson)?
+        .map_err(|_error| JsonError::InvalidJson)?;
+    Ok(start.saturating_add(values.byte_offset()))
+}
+
 /// Consume an object after its opening brace. Only the first key is optional.
 fn after_object(input: &[u8], depth: u32) -> Result<&[u8], JsonError> {
     let depth = bump_depth(depth)?;
+    walk_members(input, |_, _, value| after_value(value, depth))
+}
+
+/// Pass the suffixes at the opening quote, after the key and at the value
+/// to the consumer, which returns the suffix after the value.
+fn walk_members<'a, Consume>(input: &'a [u8], mut consume: Consume) -> Result<&'a [u8], JsonError>
+where
+    Consume: FnMut(&'a [u8], &'a [u8], &'a [u8]) -> Result<&'a [u8], JsonError>,
+{
     let mut members = trim_ws(input);
     if let [b'}', rest @ ..] = members {
         return Ok(rest);
     }
     loop {
         let key = members.strip_prefix(b"\"").ok_or(JsonError::InvalidJson)?;
-        let colon = trim_ws(after_string(key).ok_or(JsonError::InvalidJson)?);
+        let after_key = after_string(key).ok_or(JsonError::InvalidJson)?;
+        let colon = trim_ws(after_key);
         let value = colon.strip_prefix(b":").ok_or(JsonError::InvalidJson)?;
-        let rest = after_value(trim_ws(value), depth)?;
+        let rest = consume(members, after_key, trim_ws(value))?;
         members = match trim_ws(rest) {
             [b'}', rest @ ..] => return Ok(rest),
             [b',', rest @ ..] => trim_ws(rest),
@@ -274,6 +328,20 @@ mod tests {
         let mut i = 0;
         assert!(skip_string_with_meta(input, &mut i).unwrap());
         assert_eq!(i, input.len());
+    }
+
+    #[test]
+    fn visit_object_preserves_raw_tokens_and_duplicate_keys() -> Result<(), JsonError> {
+        let mut pairs = Vec::new();
+        visit_object(r#" { "key" : "\t\n\u00ff", "key": {"nested":[]} } "#, |key, value| {
+            pairs.push((key, value));
+            Ok(())
+        })?;
+        assert_eq!(
+            pairs,
+            [(r#""key""#, r#""\t\n\u00ff""#), (r#""key""#, r#"{"nested":[]}"#)]
+        );
+        Ok(())
     }
 
     #[test]

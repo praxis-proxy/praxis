@@ -65,21 +65,8 @@ checks run from the boards.
 
 ## Pull Request Assignees
 
-Every pull request gets two assignees once it is ready for review: a
-maintainer from `core-maintainers` and a reviewer from `core-reviewers`. The
-pull request assignees workflow
-(`.github/workflows/pull-request-assignees.yaml`, shared from
-`praxis-proxy/conventions`) assigns them when the PR is opened, reopened, or
-marked ready for review, so drafts wait until they are marked ready.
-
-The workflow never picks the PR author, never gives both roles to the same
-person, and picks whoever is assigned to the fewest open PRs, to spread the
-review load. If someone from the right team is already assigned, it counts
-them and fills only the missing role.
-
-You can change the assignees by hand. The workflow never removes anyone,
-and runs again only if the PR is reopened, or goes back to draft and is
-marked ready.
+Automatic assignment is paused. Existing assignees stay in place, and you can
+still add or remove assignees by hand.
 
 ## Pull Request Metadata
 

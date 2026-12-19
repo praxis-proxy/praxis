@@ -1,0 +1,53 @@
+# Policy inference token rate limiting
+#
+# Limits inference by tokens per model with the Praxis Policy Engine's
+# in-process limiter (`ratelimit/limitador` with `unit: tokens`, experimental).
+# `ratelimit.llm_input` denies a request once the model's budget is used up, and
+# `ratelimit.llm_output` charges the tokens the response reports, so the budget
+# advances by what the model actually spent. A response without usage is charged
+# `missing_usage_charge`. A denial is HTTP 429 with `Retry-After` and never
+# reaches the backend.
+#
+# The report reads `usage` from the buffered response, so the filter needs
+# `body_access: read_write`; under the default `read_only` the config fails to
+# load. The first response byte waits for the whole body, up to
+# `max_buffer_bytes`.
+#
+# The policy document at /etc/praxis/llm-token-rate-limit-policy.yaml must be
+# provisioned before startup; see
+# tests/integration/fixtures/llm-token-rate-limit-policy.yaml for a reference.
+#
+# Usage:
+#   cargo xtask echo --address 127.0.0.1:3000
+#   cargo run -p praxis-proxy -- -c examples/configs/security/policy-llm-token-rate-limit.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      # `config_path` points at the policy document, which declares the `llm:`
+      # route and the limiter plugin bound to both LLM rate-limit hooks.
+      # Counters live in each limiter instance: they are per replica and reset
+      # when the configuration reloads.
+      - filter: policy
+        config_path: /etc/praxis/llm-token-rate-limit-policy.yaml
+        body_access: read_write
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

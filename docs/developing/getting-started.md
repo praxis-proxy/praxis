@@ -127,6 +127,12 @@ make test-integration
 make test-rollout # temporarily disabled; prints SKIPPED
 ```
 
+On Linux, the unit and integration suites warn when
+`fs.inotify.max_user_instances` is below 1024. File watchers share this
+limit with other processes running as your user. If reload tests time out
+or report "Too many open files", you can raise the limit until reboot
+with `sudo sysctl -w fs.inotify.max_user_instances=1024` on the host.
+
 KIND rollout acceptance is disabled in CI and in both `make test-rollout`
 and `cargo xtask rollout`: the four-node rootless cluster exhausts the host's
 shared inotify instance budget before Praxis starts. Move the suite to
@@ -373,6 +379,28 @@ every crate, but cache hits finish in milliseconds. Check hit rates with
 
 See [benchmarks.md](../benchmarks.md).
 
+### Compare integration test threads
+
+On a quiet host with Python 3, compare two thread counts for the main Pingora
+integration suite. Leave the checkout and target directory unchanged while it
+runs. Allow time for eleven full suite runs after compilation.
+
+```console
+make bench-integration-threads BENCH_THREADS=4,8
+```
+
+Omit `BENCH_THREADS` to compare half and all of the CPUs visible to Python
+(or half and all of `RUST_TEST_THREADS` if set). Use an explicit pair if
+your container has a lower CPU quota. The benchmark leaves Cargo jobs and
+normal test defaults unchanged.
+
+A three-case, single-thread baseline and a full warmup run precede five
+pairs in alternating order. Each pair uses the same suite and proxy.
+Compare the median elapsed time, child CPU seconds and failed runs. Only
+counts that pass all five runs qualify. Any failure makes the command exit
+nonzero. A failed baseline, failed warmup, changed binary or unexpected set
+of test names stops the comparison.
+
 ### Compare Rust CodeQL runners
 
 Get budget approval before a trial. Set the repository variable
@@ -387,3 +415,16 @@ were analyzed. Compare median time saved with the extra cost before proposing
 a default change. Remove the variable when the trial ends.
 
 Automatic runs and the Actions language always use the standard runner.
+
+### Compare payload test runners
+
+Run **Payload isolation trial** in Actions to measure the enabled Pingora
+resilience payload cases. The builder runs them serially, then sends the
+same proxy and test binary to two fresh runners. Each runs one group serially
+so other tests cannot disturb resource samples.
+
+Compare the slower group's time including overhead with the direct control.
+The clock starts before upload and includes queueing, setup and download.
+Check the logs for matching case names and comparable resource samples.
+Completion gaps include setup and shutdown. Rerun the entire workflow on the
+same commit for each comparison so both groups share a fresh control.

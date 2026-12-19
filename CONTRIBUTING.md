@@ -63,7 +63,6 @@ See the [PR conventions] section for details and override labels.
 
 ## Pull Request Review
 
-When a PR is ready for review, a bot assigns it a maintainer and a reviewer
-to ping. [Pull Request Assignees] explains how they are picked.
+Automatic [PR assignment] is paused.
 
-[Pull Request Assignees]: docs/developing/project-management.md#pull-request-assignees
+[PR assignment]: docs/developing/project-management.md#pull-request-assignees

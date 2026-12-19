@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
+  canonical form of a request path: `/` runs merged, `.` segments dropped,
+  escapes of unreserved characters decoded, other escapes in uppercase hex,
+  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
+  segment, or an escaped slash under `EscapedSlashes::Reject` has no
+  canonical form. Nothing calls them yet, so request handling and config
+  loading are unchanged.
+
 - `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
   build, so a policy can `fetch` metadata without the whole `policy-builtins`
   bundle.
@@ -71,6 +79,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keyed on the resolved model and identity. Denial is HTTP 429 with
   `Retry-After`; a request the content policy denies is not counted by this
   stage (`ratelimit.post_identity` may still count it earlier).
+- Wire `ratelimit.llm_output` into the policy filter: a token limiter now
+  settles its budget on the tokens the model reports, so `llm_input` returns
+  429 once the budget is used up. The report runs before `cmf.llm_output`, on
+  2xx responses that are not event streams, and never changes the response.
+  It needs `body_access: read_write`; a token limiter under `read_only` fails
+  to load. Uncharged, for now: event streams, a request that ends before its
+  response body does (such as a client disconnect), a response over
+  `max_buffer_bytes`, and extra hedge or retry attempts.
 - Background job runtime: filters can submit fire-and-forget async work
   through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
   bounded channel and fixed worker pool with per-job timeouts, runs on a
@@ -82,8 +98,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it
   (#1758). Header names outside these three and invalid values are dropped.
-  The headers appear once Praxis uses a `praxis-policy` release with
-  praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
+
+- A `policy` filter's `authentication:` list can choose its resolvers per
+  request (praxis-proxy/policy#379). A `when:`/`do:` step runs its resolvers
+  only when an APL or CEL condition on the request holds, and a
+  `first_applicable:` group runs the first branch whose condition holds;
+  with `exclusive: true` a request matching more than one branch's condition
+  is refused. Conditions read only request headers, the `Authorization`
+  scheme and credentials, the path, the method and the host. The filter's
+  checks of resolver `config:` overrides, such as the `DPoP` base URL, the
+  JWKS sources, the forwarded query credential refusal and the caller
+  credential headers removed before a routed credential is bound, cover
+  resolvers inside these steps and branches. See
+  `examples/configs/security/policy-conditional-auth.yaml`.
 
 - Experimental `udp-proxy` builds support unicast UDP listeners, bounded
   per-session or per-packet load balancing, and UDP access logs. Existing Rust
@@ -100,7 +127,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.
 
+- Update the policy engine from PPE 0.8.0 to 0.9.0, including Limitador
+  0.16.0. Praxis builds it from crates.io again instead of a
+  praxis-proxy/policy commit, and `deny.toml` no longer allows a git source.
+  See the [PPE 0.9.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.9.0/CHANGELOG.md#090---2026-12-17).
+
+- **Breaking:** a `policy` filter config fails to load when an
+  `identity/jwt` resolver runs in a mode other than `sequential` or
+  `disabled`, when an `oauth/introspection` resolver sets neither
+  `audiences` nor `skip_audience_validation: true`, or when an APL rule names
+  a header in mixed case, such as `http.request_headers.Authorization`. Such
+  a rule never matched, because header names are lowercase. Set
+  `mode: sequential` (or omit `mode`), list the audiences the service
+  accepts, and write header names in lowercase.
+
+- **Breaking:** some `policy` rules behave differently. A CEL rule reads a
+  header whose name contains a dot as one key,
+  `http.request_headers['foo.bar']`. A `role: user` `identity/jwt` or
+  `oauth/introspection` resolver reads the RFC 8693 `act` claim, and a
+  malformed `act` denies with 401 (`auth.mapping_failed`). A
+  `ratelimit/limitador` condition that reads a missing map key is false, so
+  the limit does not apply to that request; check that conditions name keys
+  every request carries.
+
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
+- The `json_body_field` filter spends less CPU time extracting fields from
+  requests with long strings, including chat prompts. It still waits for
+  the complete body and uses the last occurrence of each field.
 
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`
@@ -141,6 +195,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   budget. (#1599)
 
 ### Fixed
+
+- The `policy` filter finds an `oauth/introspection` resolver's credential
+  under `identity.credential`. A query parameter credential there is refused
+  beside delegation or routed credentials, and a header credential there is
+  removed before a routed credential is bound.
+
+- The metadata-only response view leaves out a rule that reads response
+  content through a quoted subscript, such as `llm['output'].tokens.total`,
+  as it already did for the dotted form.
 
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
   method: the bodyless `GET` that opens a server's stream, the bodyless
