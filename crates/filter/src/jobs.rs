@@ -9,6 +9,8 @@
 
 use std::{fmt, pin::Pin, sync::Arc, time::Duration};
 
+use tokio::sync::oneshot;
+
 // -----------------------------------------------------------------------------
 // JobId
 // -----------------------------------------------------------------------------
@@ -42,6 +44,76 @@ impl JobId {
 impl fmt::Display for JobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "job-{}", self.0)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Job outcomes
+// -----------------------------------------------------------------------------
+
+/// The terminal state of one accepted background job.
+///
+/// Outcomes omit error and panic payloads. A process abort (including a panic
+/// in a build with `panic = "abort"`) cannot deliver a result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobOutcome {
+    /// The runtime discarded the job or stopped it before it finished.
+    Cancelled,
+    /// The job returned an error.
+    Failed,
+    /// The worker panicked and unwound.
+    Panicked,
+    /// The job returned `Ok(())`.
+    Succeeded,
+    /// The job exceeded its execution timeout.
+    TimedOut,
+}
+
+/// The ID and single completion notification from [`JobHandle::submit_tracked`].
+///
+/// The runtime keeps no result history. Dropping a receipt abandons the
+/// notification and lets the job continue. Keep the receipt to wait for the
+/// result after the originating request ends.
+///
+/// ```
+/// use praxis_filter::jobs::{JobId, JobOutcome, JobReceipt};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let (sender, receiver) = tokio::sync::oneshot::channel();
+/// let receipt = JobReceipt::new(JobId::new(42), receiver);
+/// let id = receipt.id();
+/// sender.send(JobOutcome::Succeeded).unwrap();
+/// assert_eq!(receipt.wait().await, (id, JobOutcome::Succeeded));
+/// # }
+/// ```
+///
+/// [`JobHandle::submit_tracked`]: JobHandle::submit_tracked
+#[derive(Debug)]
+pub struct JobReceipt {
+    /// ID assigned at admission.
+    id: JobId,
+    /// The sole result slot, released when read or abandoned.
+    receiver: oneshot::Receiver<JobOutcome>,
+}
+
+impl JobReceipt {
+    /// Pair an accepted job with its result channel in a [`JobSubmitter`].
+    /// Dropping the sender without a result signals cancellation.
+    #[must_use]
+    pub const fn new(id: JobId, receiver: oneshot::Receiver<JobOutcome>) -> Self {
+        Self { id, receiver }
+    }
+
+    /// Identify the job before it finishes.
+    #[must_use]
+    pub const fn id(&self) -> JobId {
+        self.id
+    }
+
+    /// Consume the receipt and return the job ID alongside its outcome.
+    pub async fn wait(self) -> (JobId, JobOutcome) {
+        (self.id, self.receiver.await.unwrap_or(JobOutcome::Cancelled))
     }
 }
 
@@ -116,12 +188,22 @@ pub trait JobSubmitter: Send + Sync {
     /// Submit a job for background execution.
     ///
     /// Returns the assigned [`JobId`] on success. Submission is fire-and-forget.
-    /// The ID identifies admission and provides no completion status.
+    /// Use [`Self::submit_tracked`] to receive the outcome as well.
     ///
     /// # Errors
     ///
     /// Returns [`JobSubmissionError`] if the queue cannot accept the job.
     fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError>;
+
+    /// Submit work with a single completion notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobSubmissionError`] if admission fails. Submitters without
+    /// tracking support reject the job with [`JobSubmissionError::NoRuntime`].
+    fn submit_tracked(&self, _spec: JobSpec) -> Result<JobReceipt, JobSubmissionError> {
+        Err(JobSubmissionError::NoRuntime)
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -152,6 +234,16 @@ impl JobHandle {
     /// Returns [`JobSubmissionError`] if the queue cannot accept the job.
     pub fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError> {
         self.0.submit(spec)
+    }
+
+    /// Submit a job and keep its [`JobReceipt`] to observe the outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobSubmissionError`] if no runtime supports tracking or the
+    /// queue cannot accept the job.
+    pub fn submit_tracked(&self, spec: JobSpec) -> Result<JobReceipt, JobSubmissionError> {
+        self.0.submit_tracked(spec)
     }
 }
 
@@ -214,16 +306,28 @@ mod tests {
     #[test]
     fn null_submitter_returns_no_runtime() {
         let handle = JobHandle::new(Arc::new(NullJobSubmitter));
-        let spec = JobSpec {
+        let spec = || JobSpec {
             label: "noop".to_owned(),
             timeout: None,
             task: Box::pin(async { Ok(()) }),
         };
-        let err = handle.submit(spec).unwrap_err();
         assert!(
-            matches!(err, JobSubmissionError::NoRuntime),
+            matches!(handle.submit(spec()), Err(JobSubmissionError::NoRuntime)),
             "NullJobSubmitter should return NoRuntime"
         );
+        assert!(
+            matches!(handle.submit_tracked(spec()), Err(JobSubmissionError::NoRuntime)),
+            "a submitter without tracking cannot promise an outcome"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_sender_cancels_a_receipt() {
+        let id = JobId::new(9);
+        let (sender, receiver) = oneshot::channel();
+        let receipt = JobReceipt::new(id, receiver);
+        drop(sender);
+        assert_eq!(receipt.wait().await, (id, JobOutcome::Cancelled), "cancelled job");
     }
 
     #[test]

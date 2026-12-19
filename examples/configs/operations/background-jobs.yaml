@@ -1,8 +1,8 @@
 # Background Jobs
 #
-# Enable the background job runtime so filters can submit fire-and-forget
-# async work (response storage, deferred webhooks) without blocking the
-# request path.
+# Run background work and let filters observe the result after the request
+# ends. Use `JobHandle::submit_tracked` to keep a receipt or `submit` for
+# fire-and-forget work.
 #
 # `jobs:` configures the runtime: bounded queue, fixed worker pool, and
 # per-job timeouts. Submission is opt-in per listener through `job_queue`.

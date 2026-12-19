@@ -25,8 +25,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use praxis_filter::jobs::{JobHandle, JobId, JobSpec, JobSubmissionError, JobSubmitter};
-use tokio::{sync::mpsc, task::JoinSet};
+use praxis_filter::jobs::{JobHandle, JobId, JobOutcome, JobReceipt, JobSpec, JobSubmissionError, JobSubmitter};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -65,7 +68,7 @@ impl JobRuntime {
         let worker_count = usize::try_from(config.workers.get()).unwrap_or(usize::MAX);
         let default_timeout = Duration::from_secs(config.timeout_secs.get());
 
-        let (tx, rx) = mpsc::channel::<JobSpec>(queue_size);
+        let (tx, rx) = mpsc::channel::<QueuedJob>(queue_size);
         let shutdown = CancellationToken::new();
 
         let submitter = Arc::new(JobRuntimeSubmitter {
@@ -136,7 +139,7 @@ impl Drop for JobRuntime {
 
 /// Receive jobs from the channel and execute them with bounded concurrency.
 async fn run_workers(
-    mut rx: mpsc::Receiver<JobSpec>,
+    mut rx: mpsc::Receiver<QueuedJob>,
     max_workers: usize,
     default_timeout: Duration,
     shutdown: CancellationToken,
@@ -151,14 +154,10 @@ async fn run_workers(
                 debug!(pending = tasks.len(), "job runtime shutting down, draining workers");
                 break;
             }
-            spec = rx.recv(), if tasks.len() < max_workers => {
-                match spec {
-                    None => { debug!("job channel closed, draining workers"); break; }
-                    Some(spec) => {
-                        let timeout = spec.timeout.unwrap_or(default_timeout);
-                        tasks.spawn(execute_job(spec.label, spec.task, timeout));
-                    }
-                }
+            // A job can outlive the last submitter. Only the runtime owner stops the workers.
+            Some(QueuedJob { completion, spec }) = rx.recv(), if tasks.len() < max_workers => {
+                let timeout = spec.timeout.unwrap_or(default_timeout);
+                tasks.spawn(execute_job(completion, spec, timeout));
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 log_completion(&result);
@@ -169,10 +168,15 @@ async fn run_workers(
 }
 
 /// Close submission and stop remaining work within the server's cleanup budget.
-async fn finish_shutdown(mut rx: mpsc::Receiver<JobSpec>, mut tasks: JoinSet<()>, deadline: Option<Instant>) {
+async fn finish_shutdown(mut rx: mpsc::Receiver<QueuedJob>, mut tasks: JoinSet<()>, deadline: Option<Instant>) {
     rx.close();
     debug!(queued = rx.len(), "discarding waiting background jobs");
-    drop(rx);
+
+    // A submitter may still hold a slot reserved just before close.
+    while let Some(job) = rx.recv().await {
+        drop(job);
+    }
+
     if let Some(deadline) = deadline
         && tokio::time::timeout_at(deadline.into(), drain(&mut tasks))
             .await
@@ -196,13 +200,26 @@ async fn drain(tasks: &mut JoinSet<()>) {
 }
 
 /// Execute a single job with a per-job timeout.
-async fn execute_job(label: String, task: praxis_filter::jobs::JobFuture, timeout: Duration) {
-    debug!(label, timeout_secs = timeout.as_secs(), "executing job");
-    match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(())) => debug!(label, "job completed"),
-        Ok(Err(err)) => warn!(label, error = %err, "job failed"),
-        Err(_) => warn!(label, timeout_secs = timeout.as_secs(), "job timed out"),
-    }
+async fn execute_job(mut completion: Completion, spec: JobSpec, timeout: Duration) {
+    let id = completion.id;
+    let label = spec.label;
+    debug!(%id, label, timeout_secs = timeout.as_secs(), "executing job");
+
+    let outcome = match tokio::time::timeout(timeout, spec.task).await {
+        Ok(Ok(())) => {
+            debug!(%id, label, "job completed");
+            JobOutcome::Succeeded
+        },
+        Ok(Err(err)) => {
+            warn!(%id, label, error = %err, "job failed");
+            JobOutcome::Failed
+        },
+        Err(_) => {
+            warn!(%id, label, timeout_secs = timeout.as_secs(), "job timed out");
+            JobOutcome::TimedOut
+        },
+    };
+    completion.finish(outcome);
 }
 
 /// Log panics from worker tasks; normal completions are silent.
@@ -221,20 +238,71 @@ fn log_completion(result: &Result<(), tokio::task::JoinError>) {
 /// Channel-backed [`JobSubmitter`] implementation.
 struct JobRuntimeSubmitter {
     /// Bounded channel sender for job submission.
-    tx: mpsc::Sender<JobSpec>,
+    tx: mpsc::Sender<QueuedJob>,
     /// Monotonic job ID counter.
     next_id: AtomicU64,
 }
 
-impl JobSubmitter for JobRuntimeSubmitter {
-    fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError> {
-        self.tx.try_send(spec).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => JobSubmissionError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => JobSubmissionError::NoRuntime,
+impl JobRuntimeSubmitter {
+    /// Bind the ID and optional result slot before a worker can take the job.
+    fn enqueue(&self, spec: JobSpec, sender: Option<oneshot::Sender<JobOutcome>>) -> Result<JobId, JobSubmissionError> {
+        let slot = self.tx.try_reserve().map_err(|err| match err {
+            mpsc::error::TrySendError::Full(()) => JobSubmissionError::QueueFull,
+            mpsc::error::TrySendError::Closed(()) => JobSubmissionError::NoRuntime,
         })?;
+
         let id = JobId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let completion = Completion { id, sender };
+        slot.send(QueuedJob { completion, spec });
         debug!(%id, "job submitted");
         Ok(id)
+    }
+}
+
+impl JobSubmitter for JobRuntimeSubmitter {
+    fn submit(&self, spec: JobSpec) -> Result<JobId, JobSubmissionError> {
+        self.enqueue(spec, None)
+    }
+
+    fn submit_tracked(&self, spec: JobSpec) -> Result<JobReceipt, JobSubmissionError> {
+        let (sender, receiver) = oneshot::channel();
+        let id = self.enqueue(spec, Some(sender))?;
+        Ok(JobReceipt::new(id, receiver))
+    }
+}
+
+/// Work waiting for a worker, including its identity and result destination.
+struct QueuedJob {
+    /// Follows the job from admission through execution.
+    completion: Completion,
+    /// Work awaiting an available worker.
+    spec: JobSpec,
+}
+
+/// A tracked job owns the only sender until it finishes or is dropped.
+struct Completion {
+    /// ID returned to the submitter.
+    id: JobId,
+    /// Absent for fire-and-forget jobs and after delivery.
+    sender: Option<oneshot::Sender<JobOutcome>>,
+}
+
+impl Completion {
+    /// Deliver the outcome unless the submitter abandoned the receipt.
+    fn finish(&mut self, outcome: JobOutcome) {
+        if let Some(sender) = self.sender.take() {
+            let _abandoned = sender.send(outcome);
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        // Unwinding drops the worker future before JoinSet reports the panic.
+        // Ordinary drops close the channel and signal cancellation.
+        if std::thread::panicking() {
+            self.finish(JobOutcome::Panicked);
+        }
     }
 }
 
@@ -252,6 +320,8 @@ impl JobSubmitter for JobRuntimeSubmitter {
 )]
 mod tests {
     use super::*;
+
+    mod outcomes;
 
     fn test_config() -> praxis_core::config::JobsConfig {
         serde_yaml::from_str("queue_size: 4\nworkers: 2\ntimeout_secs: 5").unwrap()
@@ -275,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn submit_and_complete() {
         let (mut runtime, submitter) = JobRuntime::start(&test_config()).unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = oneshot::channel();
 
         let id = submitter
             .submit(JobSpec {
@@ -300,8 +370,8 @@ mod tests {
             serde_yaml::from_str("queue_size: 1\nworkers: 1\ntimeout_secs: 10").unwrap();
         let (mut runtime, submitter) = JobRuntime::start(&config).unwrap();
 
-        let (block_tx, block_rx) = tokio::sync::oneshot::channel::<()>();
-        let (started, ready) = tokio::sync::oneshot::channel();
+        let (block_tx, block_rx) = oneshot::channel::<()>();
+        let (started, ready) = oneshot::channel();
         submitter
             .submit(JobSpec {
                 label: "blocker".to_owned(),
@@ -343,7 +413,7 @@ mod tests {
             })
             .unwrap();
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         submitter
             .submit(JobSpec {
                 label: "follower".to_owned(),
