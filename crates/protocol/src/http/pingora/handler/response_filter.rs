@@ -309,15 +309,11 @@ pub(in crate::http) async fn run_response_filters(
     resp: &mut praxis_filter::Response,
 ) -> Option<(Result<FilterAction, FilterError>, bool)> {
     let baseline_response_body_mode = ctx.response_body_mode;
-    let (result, headers_modified, response_body_mode) = {
-        let mut loan = ctx.lend_filter_context(pipeline, Some(resp))?;
-        let result = pipeline.execute_http_response(&mut loan.context).await;
-        (
-            result,
-            loan.context.response_headers_modified,
-            loan.context.response_body_mode,
-        )
-    };
+    let mut loan = ctx.lend_filter_context(pipeline, Some(resp))?;
+    let result = pipeline.execute_http_response(&mut loan.context).await;
+    let headers_modified = loan.context.response_headers_modified;
+    let response_body_mode = loan.context.response_body_mode;
+    drop(loan);
     let headers_modified = strip_no_content_framing(resp) || headers_modified;
     ctx.response_body_mode =
         clamp_body_mode_to_ceiling(response_body_mode, baseline_response_body_mode, pipeline.buffer_cap());

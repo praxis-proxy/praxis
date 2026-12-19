@@ -23,7 +23,7 @@ use praxis_core::egress::{
     hyper::{HyperConnector, HyperSession},
 };
 use tokio::{sync::oneshot::Receiver, time::Instant};
-use tracing::{Instrument as _, debug, error};
+use tracing::{debug, error};
 
 use super::{
     body::{Ack, Relay},
@@ -112,16 +112,6 @@ pub(super) enum Start {
 }
 
 impl Relaying {
-    /// Start the relay inside the request span.
-    pub(super) fn spawn(self, body: &mut super::body::ProxyBody, length: Option<&http::HeaderValue>) {
-        let span = self.flight.ctx.request_span.clone();
-        let delivered = grpc_deadline(&self.flight.ctx).and_then(|end| {
-            let length = length.and_then(|value| value.to_str().ok()?.parse().ok());
-            body.track_delivery(end, length.filter(|_| self.flight.version != Version::HTTP_2))
-        });
-        drop(tokio::spawn(self.run(delivered).instrument(span)));
-    }
-
     /// Filter one upstream chunk and hand it to the client.
     async fn deliver(&mut self, chunk: Bytes) -> Result<(), Ended> {
         let mut body = Some(chunk);
@@ -362,7 +352,7 @@ impl Relaying {
     }
 
     /// Relay the body, then release the connection and complete.
-    async fn run(mut self, delivered: Option<Receiver<Ack>>) {
+    pub(super) async fn run(mut self, delivered: Option<Receiver<Ack>>) {
         let deadline = grpc_deadline(&self.flight.ctx);
         let ended = self.transfer(deadline, delivered).await.unwrap_or_else(|| {
             praxis_filter::cancel_download_pace(&mut self.flight.ctx.extensions);

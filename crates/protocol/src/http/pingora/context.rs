@@ -369,8 +369,7 @@ pub struct PingoraRequestCtx {
     /// Endpoint that supplied the retained status, even after retry reselection.
     pub(in crate::http) response_endpoint_index: Option<usize>,
 
-    /// How the gRPC call ended, including a deadline that interrupted
-    /// delivery of the captured upstream status.
+    /// How the gRPC call ended, including expiry before status delivery.
     ///
     /// Captured from the response trailers, or from the response header
     /// block of a Trailers-Only response. Held here rather than in the
@@ -583,11 +582,13 @@ impl PingoraRequestCtx {
     /// Replace an undelivered status while keeping incomplete calls without a status.
     pub(in crate::http) fn record_local_expiry(&mut self) {
         self.local_deadline_expired = true;
-        let deadline = self.extensions.get::<praxis_core::grpc::GrpcDeadline>();
-        if deadline.is_some_and(|deadline| deadline.is_expired()) {
+        if matches!(self.extensions.get::<praxis_core::grpc::GrpcDeadline>(), Some(end) if end.is_expired()) {
             self.response_delivery_complete = false;
-            if let Some(completion) = &mut self.grpc_completion {
-                *completion = praxis_core::grpc::GrpcStatusCode::DeadlineExceeded.into();
+            if self.grpc_completion.is_some() {
+                let mut trailers = http::HeaderMap::new();
+                let code = praxis_core::grpc::GrpcStatusCode::DeadlineExceeded;
+                trailers.insert("grpc-status", code.as_header_value());
+                self.grpc_completion = praxis_core::grpc::GrpcCompletion::from_headers(&trailers);
             }
         }
     }

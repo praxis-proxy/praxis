@@ -1424,10 +1424,7 @@ fn deferred_record_gates_grpc_by_mapped_status_class() {
     let req = grpc_request();
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    for completion in [
-        grpc_completion("13"),
-        Some(praxis_core::grpc::GrpcStatusCode::DeadlineExceeded.into()),
-    ] {
+    for completion in [grpc_completion("13"), grpc_completion("4")] {
         ctx.grpc_completion = completion;
         let logged_error = capture_logs(|| {
             let _claimed = filter.emit_deferred_record(&ctx, 200);

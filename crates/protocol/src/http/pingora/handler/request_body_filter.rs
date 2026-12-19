@@ -232,10 +232,9 @@ pub(in crate::http) async fn run_request_body(
         let mut loan = ctx.lend_filter_context(pipeline, None).ok_or_else(|| {
             RequestBodyHalt::internal("request snapshot not set when request body hooks are active", None)
         })?;
-        loan.context.request_body_bytes = pipeline_count;
-        pipeline
-            .execute_http_request_body(&mut loan.context, body, end_of_stream)
-            .await
+        let fctx = &mut loan.context;
+        fctx.request_body_bytes = pipeline_count;
+        pipeline.execute_http_request_body(fctx, body, end_of_stream).await
     };
 
     match result {

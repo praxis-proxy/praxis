@@ -161,8 +161,7 @@ fn deadline_owns_timeout(error: &pingora_core::Error, ctx: &PingoraRequestCtx, r
     match error.etype() {
         ErrorType::ReadTimedout => opts.read_timeout == cap,
         ErrorType::WriteTimedout => opts.write_timeout == cap,
-        // Pingora 0.11.4 uses ConnectTimedout for TCP, TLS and the outer
-        // timer. Only the outer timer has this final context component.
+        // Only the outer ConnectTimedout ends with Pingora 0.11.4's total-connection context.
         ErrorType::ConnectTimedout => {
             let context = error.context.as_ref().map_or("", |detail| detail.as_str());
             let timer = context.rsplit(", ").next().unwrap_or_default();

@@ -386,14 +386,11 @@ async fn setup_timer<T>(
     limit: Duration,
     work: impl Future<Output = Result<T, EgressError>>,
 ) -> Result<Result<T, EgressError>, std::time::Instant> {
-    let Some(at) = Instant::now().checked_add(limit) else {
-        return Ok(work.await);
-    };
+    let deadline = Instant::now().checked_add(limit);
+    let Some(at) = deadline else { return Ok(work.await) };
     let result = tokio::time::timeout_at(at, work).await.map_err(|_err| at.into_std())?;
-    if matches!(&result, Err(EgressError::SetupTimeout(inner, _)) if at.into_std() < *inner) {
-        return Err(at.into_std());
-    }
-    Ok(result)
+    let outer_first = matches!(&result, Err(EgressError::SetupTimeout(inner, _)) if at.into_std() < *inner);
+    (!outer_first).then_some(result).ok_or_else(|| at.into_std())
 }
 
 /// Open a new connection to `peer`.

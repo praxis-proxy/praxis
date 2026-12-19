@@ -1099,10 +1099,7 @@ impl HttpFilterContext<'_> {
         self.extensions.insert(PendingStreamChunks::new(max_retained_bytes));
     }
 
-    /// How the gRPC call ended, if this was a gRPC call.
-    ///
-    /// Populated after a status arrives in trailers or a trailers-only
-    /// response. Local deadline expiry can supersede an undelivered status.
+    /// The gRPC completion, including local expiry that superseded an undelivered status.
     pub fn grpc_completion(&self) -> Option<&praxis_core::grpc::GrpcCompletion> {
         self.grpc_completion.as_ref()
     }

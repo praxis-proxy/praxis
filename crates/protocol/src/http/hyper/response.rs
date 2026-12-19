@@ -39,7 +39,7 @@ use crate::http::pingora::{
         response_body_filter::run_response_body,
         response_filter::{restore_http11_framing, run_response_filters, successful_connect_tunnel},
         response_trailers,
-        retry_util::response_status_retry,
+        retry_util::{grpc_deadline, response_status_retry},
         via::append_map_via,
     },
     metrics,
@@ -160,7 +160,7 @@ async fn finish_empty(listener: &ListenerShared, flight: &mut Flight, mut answer
             let length = answer.response.headers.get(http::header::CONTENT_LENGTH);
             let zero = length.is_some_and(|len| !len.is_empty() && len.as_bytes().iter().all(|byte| *byte == b'0'));
             let empty = zero && frames == super::stream::FinalFrames::default();
-            answer.bodyless = empty && flight.ctx.extensions.get::<praxis_core::grpc::GrpcDeadline>().is_some();
+            answer.bodyless = empty && grpc_deadline(&flight.ctx).is_some();
             answer.start = Start::Ended(frames);
             Outcome::Answered(Box::new(answer))
         },
@@ -450,8 +450,8 @@ pub(super) async fn commit(
         return client_response(response.status, response.headers, body);
     }
 
-    let (relay, mut body) = Relay::new();
-    Relaying {
+    let (relay, body) = Relay::new();
+    let relaying = Relaying {
         connector: listener.connector.clone(),
         flight,
         read_timeout,
@@ -459,8 +459,19 @@ pub(super) async fn commit(
         session,
         start,
         upload,
-    }
-    .spawn(&mut body, response.headers.get(http::header::CONTENT_LENGTH));
+    };
+    spawn_relay(relaying, body, response)
+}
+
+/// Start the task relaying the body, inside the request span.
+fn spawn_relay(relaying: Relaying, mut body: ProxyBody, response: praxis_filter::Response) -> Response<ProxyBody> {
+    let span = relaying.flight.ctx.request_span.clone();
+    let delivered = grpc_deadline(&relaying.flight.ctx).and_then(|end| {
+        let header = response.headers.get(http::header::CONTENT_LENGTH);
+        let length = header.and_then(|value| value.to_str().ok()?.parse().ok());
+        body.track_delivery(end, length.filter(|_| relaying.flight.version != Version::HTTP_2))
+    });
+    drop(tokio::spawn(relaying.run(delivered).instrument(span)));
     client_response(response.status, response.headers, body)
 }
 
