@@ -196,6 +196,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- `trace_context` reuses an inbound `x-request-id` only when the `request_id`
+  filter would accept it (at most 128 bytes of ASCII alphanumerics, `-`, `_`,
+  `.` and `:`), and generates a fresh one otherwise.
+
+- The request span records at most 2,048 bytes of `url.path`,
+  `server.address` and `user_agent.original`, so an oversized client value is
+  not repeated on every log event of the request.
+
+- `--dump` and `/api/pipelines` redact header values whose names contain
+  `pass`, `jwt` or `session`, such as `X-Passwd`, `X-JWT` and `X-Session`.
+
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
   beside delegation or routed credentials, and a header credential there is
