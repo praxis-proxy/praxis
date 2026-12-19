@@ -290,10 +290,12 @@ fn policy_features() -> String {
 
 /// Return the git short SHA, optionally suffixed with `-dirty`.
 fn git_version_suffix() -> Option<String> {
-    let (sha, inputs) = git::revision(std::path::Path::new("."))?;
+    let (sha, inputs) = git::revision(std::path::Path::new("."), || std::process::Command::new("git"))?;
     for input in inputs {
         println!("cargo:rerun-if-changed={}", input.display());
     }
+
+    let sha = sha?;
 
     // A status refresh must not rewrite the index we just asked Cargo to watch.
     let dirty = std::process::Command::new("git")

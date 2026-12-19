@@ -13,11 +13,11 @@ use std::{
 ///
 /// A linked worktree has a private HEAD and index, but shares branch
 /// references with the main checkout. Git resolves both kinds of paths.
-pub(super) fn revision(root: &Path) -> Option<(String, Vec<PathBuf>)> {
-    let output = Command::new("git")
+pub(super) fn revision(root: &Path, command: impl Fn() -> Command) -> Option<(Option<String>, Vec<PathBuf>)> {
+    let output = command()
         .current_dir(root)
         .args(["rev-parse", "--git-path", "HEAD", "--git-path", "index"])
-        .args(["--git-common-dir", "--short", "HEAD"])
+        .arg("--git-common-dir")
         .output()
         .ok()
         .filter(|output| output.status.success())?;
@@ -26,37 +26,46 @@ pub(super) fn revision(root: &Path) -> Option<(String, Vec<PathBuf>)> {
     let head = root.join(lines.next()?);
     let index = root.join(lines.next()?);
     let common = root.join(lines.next()?);
-    let sha = lines.next()?;
     if lines.next().is_some() {
         return None;
     }
 
-    let mut inputs = vec![head.clone(), index];
+    let mut inputs = vec![head.clone()];
+    watch_existing(&mut inputs, &index);
     if let Ok(content) = fs::read_to_string(&head)
         && let Some(reference) = content.trim_end().strip_prefix("ref: refs/")
     {
-        watch_branch(&mut inputs, &common, reference, &head);
+        watch_branch(&mut inputs, &common, reference);
     }
 
     // Cargo treats a missing input as dirty on every invocation.
     inputs.retain(|path| path.exists());
-    Some((sha.to_owned(), inputs))
+    Some((short_sha(command(), root), inputs))
 }
 
-/// Track both a packed reference and its transition back to a loose one.
-/// Without a reflog, watch for the new file in its nearest existing directory.
-fn watch_branch(inputs: &mut Vec<PathBuf>, common: &Path, reference: &str, head: &Path) {
-    let branch = common.join("refs").join(reference);
-    if branch.is_file() {
-        inputs.push(branch);
-        return;
-    }
+/// Resolve the commit independently of the watch paths.
+fn short_sha(mut git: Command, root: &Path) -> Option<String> {
+    git.current_dir(root)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|sha| sha.trim_end().to_owned())
+}
 
-    inputs.push(common.join("packed-refs"));
-    let log = head.with_file_name("logs").join("HEAD");
-    if log.is_file() {
-        inputs.push(log);
-    } else if let Some(parent) = branch.ancestors().find(|parent| parent.is_dir()) {
-        inputs.push(parent.to_path_buf());
+/// Track a packed reference and its transition back to a loose one.
+fn watch_branch(inputs: &mut Vec<PathBuf>, common: &Path, reference: &str) {
+    let branch = common.join("refs").join(reference);
+    if !branch.is_file() {
+        inputs.push(common.join("packed-refs"));
+    }
+    watch_existing(inputs, &branch);
+}
+
+/// Watch an existing directory when a file may be created later.
+fn watch_existing(inputs: &mut Vec<PathBuf>, path: &Path) {
+    if let Some(existing) = path.ancestors().find(|candidate| candidate.exists()) {
+        inputs.push(existing.to_path_buf());
     }
 }

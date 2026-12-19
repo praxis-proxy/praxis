@@ -10,7 +10,7 @@ mod git;
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io, path::Path};
+    use std::{fs, io, path::Path, process::Command};
 
     use tempfile::TempDir;
 
@@ -47,14 +47,14 @@ mod tests {
     }
 
     #[test]
-    fn detached_checkout_needs_no_branch_or_missing_index() -> io::Result<()> {
+    fn detached_checkout_watches_for_missing_index_recreation() -> io::Result<()> {
         let checkout = checkout()?;
         let root = checkout.path();
         let head = root.join(".git/HEAD");
         fs::write(&head, COMMIT)?;
         fs::remove_file(root.join(".git/index"))?;
 
-        assert_inputs(root, &[head])
+        assert_inputs(root, &[head, root.join(".git")])
     }
 
     #[test]
@@ -77,17 +77,30 @@ mod tests {
 
         fs::create_dir(metadata.join("logs"))?;
         fs::write(&log, "")?;
-        assert_inputs(root, &[head.clone(), index.clone(), packed, log])?;
+        assert_inputs(
+            root,
+            &[head.clone(), index.clone(), packed, metadata.join("refs/heads")],
+        )?;
 
         fs::write(&branch, COMMIT)?;
         assert_inputs(root, &[head, index, branch])
     }
 
     #[test]
-    fn missing_revision_has_no_git_inputs() -> io::Result<()> {
+    fn unborn_branch_watches_for_first_commit() -> io::Result<()> {
         let checkout = checkout()?;
         fs::remove_file(checkout.path().join(".git/refs/heads/main"))?;
-        assert_eq!(git::revision(checkout.path()), None, "no commit on an unborn branch");
+        let root = checkout.path();
+        let (sha, inputs) = git::revision(root, fixture_git).ok_or_else(|| io::Error::other("Git metadata missing"))?;
+        assert_eq!(sha, None);
+        assert_eq!(
+            inputs,
+            [
+                root.join(".git/HEAD"),
+                root.join(".git/index"),
+                root.join(".git/refs/heads")
+            ]
+        );
         Ok(())
     }
 
@@ -107,9 +120,20 @@ mod tests {
         Ok(checkout)
     }
 
+    /// Keep fixture commands pointed at the temporary checkout.
+    fn fixture_git() -> Command {
+        let mut command = Command::new("git");
+        for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+            command.env_remove(variable);
+        }
+        command
+    }
+
     /// Require the complete set of version inputs so a missing path cannot keep Cargo dirty.
     fn assert_inputs(root: &Path, expected: &[std::path::PathBuf]) -> io::Result<()> {
-        let (sha, inputs) = git::revision(root).ok_or_else(|| io::Error::other("Git failed to resolve HEAD"))?;
+        let (sha, inputs) =
+            git::revision(root, fixture_git).ok_or_else(|| io::Error::other("Git failed to resolve HEAD"))?;
+        let sha = sha.ok_or_else(|| io::Error::other("HEAD has no commit"))?;
         assert!(!sha.is_empty() && COMMIT.starts_with(&sha), "unexpected short ID {sha}");
         assert_eq!(inputs, expected, "unexpected build script inputs");
         Ok(())
