@@ -199,7 +199,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The `policy` filter refuses inference routes that require payload rewriting
   at configuration load. A plugin that changes an inference request or a
   buffered completion causes a policy denial with
-  `llm.payload_rewrite_unsupported`, withholding the original payload (#1527).
+  `llm.payload_rewrite_unsupported`, withholding the original payload. If
+  the committed response encoding or length prevents delivery of the error
+  code, the proxy aborts the stream (#1527).
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused

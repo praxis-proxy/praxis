@@ -7871,6 +7871,24 @@ async fn mutated_inference_response_replaces_all_choices() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn short_inference_mutation_aborts_when_the_denial_code_cannot_fit() {
+    let (_dir, path) = write_inference_payload_mutator_config("cmf.llm_output", "post_invocation");
+    let filter = build_read_write_filter(path);
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    admit_inference(&filter, &mut ctx).await;
+    let mut response = json_response();
+    ctx.response_header = Some(&mut response);
+    assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
+    ctx.response_header = None;
+    let mut body = Some(bytes::Bytes::from_static(
+        br#"{"choices":[{"message":{"content":"x"}}]}"#,
+    ));
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await;
+    assert!(matches!(action, Ok(FilterAction::Reject(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn metadata_mutation_withholds_a_still_buffered_inference_response() {
     let (_dir, path) = write_inference_payload_mutator_config("cmf.llm_output", "post_invocation");
     let yaml = std::fs::read_to_string(&path).expect("read mutator policy").replace(

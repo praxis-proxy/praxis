@@ -2623,7 +2623,7 @@ impl PolicyFilter {
         }
 
         if let Some(rewrite) = rewrite_violation.as_ref()
-            && crate::context::ResponseEncoding::encoded(ctx)
+            && !rewrite_denial_fits(ctx, rewrite, body_bytes.len())
         {
             return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
         }
@@ -2730,7 +2730,7 @@ impl PolicyFilter {
         if let Some(rewrite) = rewrite_violation.as_ref()
             && let Some(body) = buffered_body
         {
-            if crate::context::ResponseEncoding::encoded(ctx) {
+            if !rewrite_denial_fits(ctx, rewrite, body.len()) {
                 // The head may already be on the wire. Rejecting here aborts the stream.
                 return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
             }
@@ -3729,6 +3729,11 @@ fn flatten_claim(value: &serde_json::Value) -> String {
 /// Without them, plugins and PDPs on those phases receive the credential
 /// instead of its redaction marker.
 pub(super) struct AssertedSecretHeaders(pub(super) SecretHeaderProvenance);
+
+/// A committed success response must carry at least the code-only denial.
+fn rewrite_denial_fits(ctx: &HttpFilterContext<'_>, rewrite: &PluginViolation, len: usize) -> bool {
+    !crate::context::ResponseEncoding::encoded(ctx) && len >= br#"{"error":{"code":""}}"#.len() + rewrite.code.len()
+}
 
 /// Build an inference denial body that fits the committed response size.
 fn llm_deny_body(violation: Option<&PluginViolation>, original_len: usize, reason: &str) -> Bytes {
