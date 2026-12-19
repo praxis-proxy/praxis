@@ -68,6 +68,9 @@ pub(super) struct Upload {
     /// Bytes in `replay`.
     replay_bytes: usize,
 
+    /// Write timer that fired before the early response grace period.
+    pending_write: Option<(Instant, Duration)>,
+
     /// When the upstream first refused the item at the front of the queue.
     stalled_since: Option<Instant>,
 
@@ -137,6 +140,7 @@ impl Upload {
             outgoing: VecDeque::new(),
             replay: Vec::new(),
             replay_bytes: 0,
+            pending_write: None,
             stalled_since: None,
             truncated: false,
             write_timeout: None,
@@ -234,6 +238,7 @@ impl Upload {
     ) -> Result<(), UploadEnd> {
         self.validate_trailers(h2)?;
         self.outgoing.clear();
+        self.pending_write = None;
         self.stalled_since = None;
         self.write_timeout = write_timeout;
         match self.mode {
@@ -397,9 +402,18 @@ impl Upload {
     fn stalled(&mut self) -> Result<Flush, UploadEnd> {
         let since = *self.stalled_since.get_or_insert_with(Instant::now);
         match self.write_timeout {
-            Some(limit) if since.elapsed() >= limit => Err(UploadEnd::Upstream(Failure::write_timeout(limit))),
+            Some(limit) if since.elapsed() >= limit => {
+                self.pending_write = since.checked_add(limit).map(|at| (at, limit));
+                Err(UploadEnd::Upstream(Failure::write_timeout(limit)))
+            },
             Some(_) | None => Ok(Flush::Blocked),
         }
+    }
+
+    /// Recover an earlier write timeout if the RPC deadline cut the answer wait short.
+    pub(super) fn take_write_before(&mut self, deadline: std::time::Instant) -> Option<Failure> {
+        let (at, limit) = self.pending_write.take()?;
+        (at.into_std() < deadline).then(|| Failure::write_timeout(limit))
     }
 
     /// An overdue read wins a stalled upload only if it came before the write timeout.
@@ -1071,6 +1085,9 @@ mod tests {
             matches!(&third, Err(UploadEnd::Upstream(failure)) if failure.kind == FailureKind::WriteTimeout),
             "past the bound it is the write timeout"
         );
+        let end = Instant::now().into_std();
+        assert!(upload.take_write_before(end).is_some());
+        assert!(upload.take_write_before(end).is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -136,25 +136,56 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
     // Reads are paced here from now on, so a read timeout is told apart
     // from every other exchange failure.
     session.clear_read_timeout();
-    let timeouts = Timeouts {
-        read: peer.connection.read_timeout,
-        write: peer.connection.write_timeout,
-    };
+    let timeouts = exchange_timeouts(&peer);
     let deadline = grpc_deadline(&flight.ctx);
     let result = Box::pin(exchange_by_deadline(flight, &mut session, upload, timeouts)).await;
+    if let Some(failure) = expired_write(upload, deadline, result.as_ref()) {
+        release(&listener.connector, session, false);
+        record_attempt_failure(&failure, &mut flight.ctx);
+        return Outcome::Failed(failure);
+    }
     let outcome = if matches!(result, Some(Ok(()))) {
         let head = response::head(listener, flight, session, upload, timeouts.read);
         race_deadline(deadline, Box::pin(head)).await
     } else {
         release(&listener.connector, session, false);
-        let error = result.and_then(Result::err);
-        error.map(|end| exchange_failed(flight, upload, end))
+        result
+            .and_then(Result::err)
+            .map(|end| exchange_failed(flight, upload, end))
     };
+    finish_exchange(flight, outcome, deadline)
+}
+
+/// Use the configured transport limits independently of the RPC deadline.
+fn exchange_timeouts(peer: &PeerSpec) -> Timeouts {
+    Timeouts {
+        read: peer.connection.read_timeout,
+        write: peer.connection.write_timeout,
+    }
+}
+
+/// Keep a transport timeout that preceded the deadline even on a late poll.
+fn finish_exchange(flight: &mut Flight, outcome: Option<Outcome>, deadline: Option<Instant>) -> Outcome {
     let earlier = |at: Instant| deadline.is_some_and(|end| at < end);
     let timed_out = matches!(&outcome, Some(Outcome::Failed(err)) if err.read_due.is_some_and(earlier));
     outcome
         .filter(|_| timed_out || deadline.is_none_or(|end| Instant::now() < end))
         .unwrap_or_else(|| Outcome::Failed(local_expiry(&mut flight.ctx)))
+}
+
+/// A timely answer supersedes a refused upload. Recover the write only
+/// when the deadline interrupted the grace period and no earlier read won.
+fn expired_write(
+    upload: &mut Upload,
+    deadline: Option<Instant>,
+    result: Option<&Result<(), UploadEnd>>,
+) -> Option<Failure> {
+    let end = deadline?;
+    let failure = upload.take_write_before(end)?;
+    if matches!(result, Some(Err(UploadEnd::Upstream(err))) if err.read_due.is_some()) {
+        return None;
+    }
+    (Instant::now() >= end).then_some(failure)
 }
 
 /// Choose this attempt's upstream and resolve it into a peer to dial.
