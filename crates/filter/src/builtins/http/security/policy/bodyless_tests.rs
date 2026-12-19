@@ -139,20 +139,15 @@ async fn body_first_admission_makes_the_header_phase_a_no_op() {
     assert_eq!(*count.lock().unwrap(), 1, "one resolution, one enforcement");
 }
 
-#[expect(clippy::too_many_lines, reason = "one fixture and its cases")]
 #[tokio::test(flavor = "multi_thread")]
-async fn an_http_route_governs_its_path_and_global_rules_the_rest() {
+async fn a_global_rule_can_scope_bodyless_admission_to_a_path() {
     let (_dir, path, _count) = policy(
         "test/bodyless-http-route",
         "  authorization:
     pre_invocation:
       - \"require(authenticated)\"
+      - \"http.path == '/v1/admin/keys' & subject.id != 'alice': deny\"
 routes:
-  - http:
-      path_prefix: /v1/admin
-    authorization:
-      pre_invocation:
-        - \"require(subject.id == 'alice')\"
   - llm: \"*\"
     authorization:
       pre_invocation:

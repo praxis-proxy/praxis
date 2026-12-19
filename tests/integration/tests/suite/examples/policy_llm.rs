@@ -117,6 +117,26 @@ fn an_allowed_model_reaches_the_backend() {
 }
 
 #[test]
+fn an_http_response_rule_applies_after_model_admission() {
+    let backend = start_stateful_backend(vec![(200, "ready".to_owned()), (503, "upstream reply".to_owned())]);
+    let proxy = start_proxy(&load_example(free_port(), backend_map(backend.port())));
+    let token = mint_fixture_jwt("support-bot", &["support"]);
+    let body = r#"{"model":"gpt-4o-mini","messages":[]}"#;
+
+    let allowed = post_completion(proxy.addr(), Some(&token), body);
+    assert_eq!(parse_status(&allowed), 200);
+    assert_eq!(parse_body(&allowed), "ready");
+
+    let refused = post_completion(proxy.addr(), Some(&token), body);
+    assert_eq!(parse_status(&refused), 403);
+    assert!(
+        refused
+            .to_ascii_lowercase()
+            .contains("x-policy-violation: response_unavailable")
+    );
+}
+
+#[test]
 fn a_reserved_model_passes_for_a_caller_with_the_role() {
     let backend = start_backend_with_shutdown("ok");
     let proxy_port = free_port();
