@@ -124,13 +124,7 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     let deadline = super::retry_util::request_deadline(ctx);
     let mut target = prepare_attempt(ctx)
         .map_err(|message| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, message))?;
-    // Scale the derived budget, so its 10 s default shrinks under pressure too.
-    let mut connection = Arc::clone(&target.upstream.connection);
-    let mut budget = connection.connect_budget();
-    if let Some(signal) = &signal {
-        crate::overload::scale_connection(&mut connection, signal);
-        budget = signal.scale_timeout(budget);
-    }
+    let (mut connection, budget) = dial_options(target.upstream, signal.as_deref());
     let dial = match super::retry_util::race_deadline(deadline, resolve_upstream(&mut target, budget)).await {
         Some(Ok(dial)) => dial,
         Some(Err(error)) => return super::retry_util::check_deadline(ctx, local_expiry).and(Err(error)),
@@ -143,9 +137,11 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
         let message = "no connect time left to dial the next address";
         return Err(pingora_core::Error::explain(pingora_core::ErrorType::ConnectTimedout, message).into_up());
     }
-    Arc::make_mut(&mut connection).limit_connect_to(dial.remaining);
+    // The connect budget starts after DNS, but the request clock kept running.
+    let remaining = deadline.map_or(dial.remaining, |end| end.saturating_duration_since(Instant::now()));
+    Arc::make_mut(&mut connection).limit_connect_to(dial.remaining.min(remaining));
     let mut peer = peer_at(target.upstream, &connection, dial.address)?;
-    observe_dial(ctx, dial.remaining, &connection);
+    observe_dial(ctx, remaining, &connection);
     super::retry_util::check_deadline(ctx, local_expiry)?;
     // Mark when this dial's TCP connect completes, so a failure after it (in
     // the TLS handshake) is not taken for a dead address.
@@ -154,15 +150,33 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     Ok(peer)
 }
 
+/// Scale the derived connect budget along with the explicit timeouts, so
+/// the 10 s default also shrinks under pressure.
+#[cfg(feature = "pingora")]
+fn dial_options(
+    upstream: &Upstream,
+    signal: Option<&praxis_core::overload::Signal>,
+) -> (Arc<ConnectionOptions>, std::time::Duration) {
+    let mut connection = Arc::clone(&upstream.connection);
+    let mut budget = connection.connect_budget();
+    if let Some(signal) = signal {
+        crate::overload::scale_connection(&mut connection, signal);
+        budget = signal.scale_timeout(budget);
+    }
+    (connection, budget)
+}
+
 /// A fallback resamples the clock, so compare absolute deadlines before matching limits.
 #[cfg(feature = "pingora")]
 pub(super) fn observe_dial(ctx: &mut PingoraRequestCtx, remaining: std::time::Duration, opts: &ConnectionOptions) {
-    let grpc = super::retry_util::grpc_deadline(ctx);
-    if let Some(limit) = ctx.extensions.get_mut::<GrpcDeadlineAttemptBudget>() {
-        let fallback = ctx.dial_plan.as_ref().and_then(DialPlan::fallback_deadline);
-        let cap = fallback.map_or(Some(limit.0), |end| (Some(end) == grpc).then_some(remaining));
-        limit.1 = (cap.is_some() && opts.total_connection_timeout == cap).then_some(opts.connection_timeout == cap);
-    }
+    let Some(end) = super::retry_util::request_deadline(ctx) else {
+        return;
+    };
+    let fallback = ctx.dial_plan.as_ref().and_then(DialPlan::fallback_deadline);
+    let capped = fallback.is_none_or(|at| at == end) && opts.total_connection_timeout == Some(remaining);
+    ctx.extensions.insert(RequestDialBudget(
+        capped.then_some(opts.connection_timeout == Some(remaining)),
+    ));
 }
 
 /// Remember why the attempt stopped before handing the timeout to Pingora.
@@ -276,7 +290,7 @@ pub(in crate::http) fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Result<At
     {
         apply_grpc_deadline(remaining, upstream);
         #[cfg(feature = "pingora")]
-        ctx.extensions.insert(GrpcDeadlineAttemptBudget(remaining, None));
+        ctx.extensions.insert(GrpcDeadlineAttemptBudget(remaining));
     }
 
     let upstream = ctx.upstream_for_retry.as_ref().ok_or_else(|| {
@@ -330,9 +344,12 @@ fn apply_grpc_deadline(remaining: std::time::Duration, upstream: &mut Upstream) 
 
 /// The absolute deadline's remaining budget when this attempt selected its
 /// upstream. A phase timeout equal to this budget was capped by gRPC.
-/// The second field is present for a capped total timeout and true when TCP and TLS were capped too.
 #[cfg(feature = "pingora")]
-pub(super) struct GrpcDeadlineAttemptBudget(pub(super) std::time::Duration, pub(super) Option<bool>);
+pub(super) struct GrpcDeadlineAttemptBudget(pub(super) std::time::Duration);
+
+/// Present for a total timeout capped by the request deadline, true when TCP and TLS were capped too.
+#[cfg(feature = "pingora")]
+pub(super) struct RequestDialBudget(pub(super) Option<bool>);
 
 /// The shorter of a configured timeout and the remaining deadline.
 fn shorter(configured: Option<std::time::Duration>, remaining: std::time::Duration) -> std::time::Duration {
@@ -1132,6 +1149,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_dial_uses_the_request_budget_left_after_resolution() {
+        use std::time::Duration;
+
+        let mut ctx = ctx_dialing("first.deadline.test:80", &["10.0.0.20"], ConnectionOptions::default());
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(5_000),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.request_start = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        let end = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+        ctx.extensions
+            .insert(praxis_core::grpc::GrpcDeadline::new(end, false, false));
+
+        let peer = execute(&mut ctx).await.unwrap();
+        let total = peer.options.total_connection_timeout.unwrap();
+        assert!(total <= Duration::from_secs(2), "only two seconds remain: {total:?}");
+        assert_eq!(peer.options.connection_timeout, Some(total));
+        assert_eq!(ctx.extensions.get::<RequestDialBudget>().unwrap().0, Some(true));
+    }
+
+    #[tokio::test]
     async fn fallback_dial_attributes_only_the_grpc_cap_to_local_expiry() {
         use std::time::Duration;
 
@@ -1146,9 +1184,11 @@ mod tests {
             ctx.extensions
                 .insert(praxis_core::grpc::GrpcDeadline::new(end, false, false));
             execute(&mut ctx).await.unwrap();
+            let first = ctx.extensions.get::<RequestDialBudget>().unwrap().0;
+            assert_eq!(first, total.is_none().then_some(capped), "first dial");
             assert!(super::super::retry_util::fall_back_to_next_address(&mut ctx));
             execute(&mut ctx).await.unwrap();
-            let cap = ctx.extensions.get::<GrpcDeadlineAttemptBudget>().unwrap().1;
+            let cap = ctx.extensions.get::<RequestDialBudget>().unwrap().0;
             assert_eq!(
                 cap,
                 total.is_none().then_some(capped),
