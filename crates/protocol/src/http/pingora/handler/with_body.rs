@@ -765,7 +765,7 @@ impl ProxyHttp for PingoraHttpHandler {
         .await;
         // Pingora has released the upstream; record completion before lingering.
         if std::mem::take(&mut ctx.rejection_cleanup_pending) {
-            crate::http::pingora::rejection_cleanup::finish_rejection(session).await;
+            crate::http::pingora::rejection_cleanup::finish_rejection(session, ctx).await;
         }
     }
 }

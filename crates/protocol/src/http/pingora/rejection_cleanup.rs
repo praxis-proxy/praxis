@@ -8,12 +8,16 @@ use std::time::Duration;
 use pingora_core::protocols::http::{ServerSession, v1::server::HttpSession};
 use pingora_proxy::Session;
 
+use super::context::PingoraRequestCtx;
+
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
 
 /// Total budget for shutdown and discarded upload data.
 const LINGER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Let in-flight bytes drain after the write half-close before checking capacity.
+const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// Upload discard budget, checked between Pingora body reads.
 const LINGER_BYTES: usize = 134_217_728; // 128 MiB
 
@@ -22,11 +26,13 @@ const LINGER_BYTES: usize = 134_217_728; // 128 MiB
 /// Uses Pingora's transport shutdown for plaintext and TLS. Reusable sessions,
 /// completed uploads, upgraded connections, and HTTP/2 streams are untouched.
 /// Called after completion logging, when Pingora has released the upstream.
+/// Once either connection limit fills, stop lingering at the next check.
+/// The request context keeps both permits until Pingora closes the connection.
 /// The byte budget can be exceeded by the final native body-read chunk.
 /// This stages the close as described by [RFC 9112 Section 9.6].
 ///
 /// [RFC 9112 Section 9.6]: https://datatracker.ietf.org/doc/html/rfc9112#section-9.6
-pub(super) async fn finish_rejection(session: &mut Session) {
+pub(super) async fn finish_rejection(session: &mut Session, ctx: &PingoraRequestCtx) {
     let ServerSession::H1(downstream) = session.downstream_session.as_mut() else {
         return;
     };
@@ -37,16 +43,44 @@ pub(super) async fn finish_rejection(session: &mut Session) {
     {
         return;
     }
-    match tokio::time::timeout(LINGER_TIMEOUT, discard_upload(downstream, LINGER_BYTES)).await {
+    match tokio::time::timeout(LINGER_TIMEOUT, linger(downstream, ctx)).await {
         Ok(Ok(())) => {},
         Ok(Err(error)) => tracing::debug!(%error, "rejected upload cleanup stopped"),
         Err(_elapsed) => tracing::debug!("rejected upload cleanup reached its deadline"),
     }
 }
 
+/// Finish the response before admission pressure can interrupt a pending read.
+async fn linger(session: &mut HttpSession, ctx: &PingoraRequestCtx) -> pingora_core::Result<()> {
+    session.shutdown().await;
+
+    let PingoraRequestCtx {
+        _connection_permit: listener,
+        _global_connection_permit: global,
+        ..
+    } = ctx;
+    let discard = discard_upload(session, LINGER_BYTES);
+    if listener.is_none() && global.is_none() {
+        return discard.await;
+    }
+
+    // A capacity check must not restart the native read timeout or byte budget.
+    let mut discard = std::pin::pin!(discard);
+    loop {
+        tokio::select! {
+            result = &mut discard => return result,
+            () = tokio::time::sleep(PRESSURE_CHECK_INTERVAL) => {
+                if listener.iter().chain(global).any(|permit| permit.semaphore().available_permits() == 0) {
+                    tracing::debug!("ending rejected upload cleanup at the connection limit");
+                    return Ok(());
+                }
+            },
+        }
+    }
+}
+
 /// Discard framed data after Pingora shuts down the response write side.
 async fn discard_upload(session: &mut HttpSession, budget: usize) -> pingora_core::Result<()> {
-    session.shutdown().await;
     let mut remaining = budget;
     while remaining > 0 {
         let Some(chunk) = session.read_body_bytes().await? else {
@@ -60,7 +94,12 @@ async fn discard_upload(session: &mut HttpSession, budget: usize) -> pingora_cor
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use std::sync::Arc;
+
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        sync::Semaphore,
+    };
 
     use super::*;
     use crate::http::pingora::convert::send_rejection;
@@ -96,6 +135,71 @@ mod tests {
             started.elapsed(),
             LINGER_TIMEOUT,
             "an unfinished upload must have a total deadline"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_pressure_preserves_delivery_and_both_permits_until_close()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let listener = Arc::new(Semaphore::new(1));
+        let global = Arc::new(Semaphore::new(2));
+        let ctx = PingoraRequestCtx {
+            _connection_permit: Some(Arc::clone(&listener).try_acquire_owned()?),
+            _global_connection_permit: Some(Arc::clone(&global).try_acquire_owned()?),
+            ..PingoraRequestCtx::default()
+        };
+        let (mut session, mut client) =
+            session_for(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n").await?;
+        let rejection = praxis_filter::Rejection::status(413).with_body("too large");
+        send_rejection(&mut session, rejection).await;
+        let started = tokio::time::Instant::now();
+        let mut response = Vec::new();
+        let receive = async {
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response)).await??;
+            Ok::<_, std::io::Error>(started.elapsed())
+        };
+        let ((), received) = tokio::join!(finish_rejection(&mut session, &ctx), receive);
+
+        assert_eq!(received?, Duration::ZERO, "response EOF must precede lingering");
+        assert!(response.starts_with(b"HTTP/1.1 413") && response.ends_with(b"too large"));
+        assert_eq!(started.elapsed(), PRESSURE_CHECK_INTERVAL);
+        assert_eq!(listener.available_permits(), 0);
+        assert_eq!(global.available_permits(), 1);
+        drop(session);
+        drop(ctx);
+        assert_eq!(listener.available_permits(), 1);
+        assert_eq!(global.available_permits(), 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_pressure_interrupts_an_already_pending_upload_read()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let global = Arc::new(Semaphore::new(2));
+        let ctx = PingoraRequestCtx {
+            _global_connection_permit: Some(Arc::clone(&global).try_acquire_owned()?),
+            ..PingoraRequestCtx::default()
+        };
+        let (mut session, _client) = session_for(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n").await?;
+        send_rejection(&mut session, praxis_filter::Rejection::status(403)).await;
+        {
+            let mut cleanup = std::pin::pin!(finish_rejection(&mut session, &ctx));
+
+            tokio::select! {
+                () = &mut cleanup => return Err("spare capacity must preserve the normal linger budget".into()),
+                () = tokio::time::sleep(Duration::from_secs(2)) => {},
+            }
+            let _active = Arc::clone(&global).try_acquire_owned()?;
+            tokio::time::timeout(Duration::from_secs(1), &mut cleanup).await?;
+            assert_eq!(global.available_permits(), 0, "cleanup must only borrow the permit");
+        }
+        drop(session);
+        drop(ctx);
+        assert_eq!(
+            global.available_permits(),
+            2,
+            "the closed session must release its slot"
         );
         Ok(())
     }
@@ -191,7 +295,7 @@ mod tests {
     /// Run response delivery and subsequent transport cleanup as distinct phases.
     async fn send_and_cleanup(session: &mut Session, rejection: praxis_filter::Rejection) {
         send_rejection(session, rejection).await;
-        finish_rejection(session).await;
+        finish_rejection(session, &PingoraRequestCtx::default()).await;
     }
 
     /// Parse an HTTP/1 request with a live downstream peer.
