@@ -116,9 +116,6 @@ pub(in crate::http) fn check_deadline<E>(ctx: &mut PingoraRequestCtx, expired: E
     #[cfg(test)]
     deadline_tests::expire_on_resolution(ctx);
     if request_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
-        if let Some(state) = ctx.pending_backoff.take().and_then(|_| budget_state(ctx)) {
-            state.refund_retry();
-        }
         return Err(expired(ctx));
     }
     ctx.pending_backoff = None;
@@ -419,6 +416,30 @@ pub(in crate::http) mod deadline_tests {
         }
     }
 
+    #[test]
+    fn expiry_refunds_a_retry_reservation_before_the_next_attempt() -> Result<(), String> {
+        let (state, mut ctx) = retry_context(Duration::ZERO);
+        ctx.pending_backoff = None;
+        ctx.request_is_idempotent = true;
+        ctx.retry_policy = Some(Arc::new(RetryPolicy {
+            retriable_status_codes: vec![503.try_into()?],
+            ..RetryPolicy::legacy_default()
+        }));
+        let end = Instant::now() + Duration::from_secs(60);
+        ctx.extensions.insert(GrpcDeadline::new(end, false, false));
+        assert!(state.try_admit_retry());
+        assert!(response_status_retry(&mut ctx, 503));
+        assert_eq!(state.budget().available(), 0);
+        assert!(ctx.pending_backoff.is_some());
+        ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
+        for _ in 0..2 {
+            ctx.record_local_expiry();
+            assert!(ctx.pending_backoff.is_none());
+            assert_eq!(state.budget().available(), 1);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn expiry_refunds_an_admitted_retry_only_once() {
         let (state, mut ctx) = retry_context(Duration::ZERO);
@@ -427,7 +448,11 @@ pub(in crate::http) mod deadline_tests {
         assert!(state.try_admit_retry());
         ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
         for _ in 0..2 {
-            assert!(wait_for_retry(&mut ctx, |_| ()).await.is_err());
+            assert!(
+                wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry)
+                    .await
+                    .is_err()
+            );
             assert_eq!(state.budget().available(), 1);
         }
         drop(ctx);
