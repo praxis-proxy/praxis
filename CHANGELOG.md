@@ -158,7 +158,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - The `policy` filter rejects an upstream server-sent event response before
   sending any event when inference output checks require a complete response.
-  Models without those checks can still stream (#1528).
+  Responses that end at the headers are exempt. Models without those
+  checks can still stream (#1528).
 
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`

@@ -746,6 +746,9 @@ pub(super) enum ResponseCustomState {
 /// check that needs a complete response, the filter returns HTTP 403 with
 /// `llm.streaming_response_unsupported` before sending any event. This also
 /// applies under `read_only` and when the request omits `stream`.
+/// Responses that end at the headers are exempt. For APL policies, the
+/// restriction covers the entire matched model route, even when a
+/// request condition would skip the completion check.
 ///
 /// Host filters can provide trusted response metadata through
 /// `PolicyResponseContext`. The `cmf.llm_output` hook evaluates `custom.*`
