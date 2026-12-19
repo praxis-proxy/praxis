@@ -785,10 +785,14 @@ in process memory and are lost on exit; a backend added with
 operational overrides (routing tables, feature flags, config knobs) that can
 be rebuilt from an external source of truth, not as a primary data store.
 
-### Pluggable Backends
+### Shared state
 
-The `KvBackend` trait allows other implementations (e.g. Redis). The trait is
-defined in the `praxis_core::kv` module docs.
+In-memory writes affect only the process that receives them. See
+[per-replica state](high-availability.md#plan-for-per-replica-state) for
+managing overrides across pods. The experimental [`state.kv` Valkey backend]
+is a proposal. The proxy does not accept `state.kv` in YAML.
+
+[`state.kv` Valkey backend]: https://github.com/praxis-proxy/praxis/issues/1299
 
 ## Graceful Shutdown
 
