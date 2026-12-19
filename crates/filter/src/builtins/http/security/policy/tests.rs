@@ -3091,7 +3091,26 @@ fn entity_for_protocol_method_covers_known_methods() {
     assert!(entity_for_protocol_method("resources/read").is_some());
     assert!(entity_for_protocol_method("service/list").is_none());
     assert!(entity_for_protocol_method("initialize").is_none());
+    assert!(entity_for_protocol_method("tools/list").is_none());
     assert!(entity_for_protocol_method("unknown/method").is_none());
+}
+
+#[test]
+fn mcp_extension_uses_the_selected_entity_coordinates() {
+    use super::common_message_format::{entity_for_protocol_method, mcp_entity_extension};
+
+    for (method, name, field) in [
+        ("tools/call", "echo", "/tool/name"),
+        ("prompts/get", "summarize", "/prompt/name"),
+        ("resources/read", "file:///report.csv", "/resource/uri"),
+    ] {
+        let (entity, _) = entity_for_protocol_method(method).expect("entity method");
+        let extension = mcp_entity_extension(entity, name).expect("MCP extension");
+        let value = serde_json::to_value(extension.as_ref()).expect("serializable MCP extension");
+        assert_eq!(value.pointer(field).and_then(serde_json::Value::as_str), Some(name));
+        assert_eq!(value.as_object().expect("MCP object").len(), 1);
+    }
+    assert!(mcp_entity_extension("http", "global").is_none());
 }
 
 #[test]
@@ -3119,6 +3138,28 @@ fn json_rpc_id_handles_string_numeric_and_malformed() {
     assert_eq!(ParsedEnvelope::parse(&num_id).id_string(), "42");
     assert_eq!(ParsedEnvelope::parse(&no_id).id_string(), "");
     assert_eq!(ParsedEnvelope::parse(&bad).id_string(), "");
+}
+
+#[test]
+fn json_rpc_message_id_requires_a_string_or_number() {
+    use super::json_rpc::ParsedEnvelope;
+
+    for (body, expected) in [
+        (r#"{"id":"request-1"}"#, true),
+        (r#"{"id":42}"#, true),
+        (r#"{"id":""}"#, true),
+        (r#"{"id":null}"#, false),
+        (r#"{"id":true}"#, false),
+        (r#"{"id":{}}"#, false),
+        (r#"{"id":[]}"#, false),
+        ("{}", false),
+        ("{", false),
+    ] {
+        assert_eq!(
+            ParsedEnvelope::parse(&bytes::Bytes::from_static(body.as_bytes())).has_message_id(),
+            expected
+        );
+    }
 }
 
 #[test]
