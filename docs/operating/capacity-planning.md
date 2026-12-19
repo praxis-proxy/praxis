@@ -40,8 +40,8 @@ container image.
   probes, DNS, logging, and the admin endpoint working.
   `runtime.shed_on_fd_pressure: false` turns this off.
 - It serves cached DNS answers up to five minutes old
-  when a lookup fails only for lack of descriptors or
-  memory, rather than failing every request to that
+  when a lookup fails, including for lack of descriptors
+  or memory, rather than failing every request to that
   upstream.
 
 ## Budget
