@@ -32,6 +32,7 @@ pub(super) fn revision(root: &Path, command: impl Fn() -> Command) -> Option<(Op
 
     let mut inputs = vec![head.clone()];
     watch_existing(&mut inputs, &index);
+    watch_reftable(&mut inputs, &common, &head);
     // Unstaged source edits change the dirty suffix without touching the index.
     for name in ["server", "core", "filter", "protocol", "tls"] {
         inputs.push(root.join("..").join(name).join("src"));
@@ -71,5 +72,14 @@ fn watch_branch(inputs: &mut Vec<PathBuf>, common: &Path, reference: &str) {
 fn watch_existing(inputs: &mut Vec<PathBuf>, path: &Path) {
     if let Some(existing) = path.ancestors().find(|candidate| candidate.exists()) {
         inputs.push(existing.to_path_buf());
+    }
+}
+
+/// Watch shared and worktree-specific reference stores.
+fn watch_reftable(inputs: &mut Vec<PathBuf>, common: &Path, head: &Path) {
+    // Reftable updates can leave HEAD and the index untouched.
+    inputs.push(common.join("reftable/tables.list"));
+    if let Some(private) = head.parent().filter(|path| *path != common) {
+        inputs.push(private.join("reftable/tables.list"));
     }
 }

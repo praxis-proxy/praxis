@@ -43,9 +43,15 @@ mod tests {
         fs::write(private.join("index"), "")?;
         fs::write(&branch, COMMIT)?;
 
+        let tables = private.join("reftable/tables.list");
+        fs::create_dir_all(private.join("reftable"))?;
+        fs::write(&tables, "")?;
         let source = linked.join("../server/src");
         fs::create_dir_all(&source)?;
-        assert_inputs(&linked, &[private.join("HEAD"), private.join("index"), source, branch])
+        assert_inputs(
+            &linked,
+            &[private.join("HEAD"), private.join("index"), tables, source, branch],
+        )
     }
 
     #[test]
