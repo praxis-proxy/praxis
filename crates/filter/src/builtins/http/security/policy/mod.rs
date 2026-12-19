@@ -306,6 +306,7 @@ mod common_message_format;
 mod config;
 mod construction;
 mod context;
+mod credential_warning;
 mod error;
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
