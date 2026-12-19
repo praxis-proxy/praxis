@@ -93,19 +93,27 @@ exporter credentials, but these three values can still identify people. Keep
 secrets and personal data out of URL paths, User-Agent values, and request
 IDs, and control access to and retention in the collector.
 
-Sampling may omit spans. A propagated unsampled context has no exported span
-IDs to inspect.
+To find a sampled request in your collector, add `trace_id` and `span_id` to
+the listener's [access log](observability.md#access-logging). They identify
+the HTTP `SERVER` span, including when `iterative_request_router` makes
+several upstream calls. If the request has no valid OpenTelemetry context,
+both fields render as `-`.
+
+A propagated unsampled context has no exported span IDs to inspect.
 
 ## Verification
 
-This test runs two local Praxis proxies through an OTLP test receiver:
+The integration suite sends requests through local Praxis proxies and
+checks the spans at a loopback OTLP receiver.
 
 ```console
-cargo test -p praxis-tests-integration --features otel,cloud-events-filter --test otel_cross_gateway -- --nocapture
+cargo test -p praxis-tests-integration --features otel,iterative-request-router,cloud-events-filter \
+  --test otel_cross_gateway -- --nocapture
 ```
 
 It parses the exported IDs and checks the chain
 `edge SERVER -> edge CLIENT -> provider SERVER -> provider CLIENT`, checks the
-client span ID the backend received, exercises missing, malformed, and
-unsampled contexts, and scans exported span data for body and credential
-sentinels.
+client span ID the backend received, and matches the iterative router's
+access record to the exported server span. It also exercises missing,
+malformed, and unsampled contexts and scans exported spans for body and
+credential sentinels.

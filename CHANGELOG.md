@@ -214,6 +214,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Filtered sub-requests now discard late hook results when a buffered step
   or recovery from an early transport failure exceeds its deadline (#1807).
 
+- For sampled requests handled by `iterative_request_router`, the `access_log`
+  fields `trace_id` and `span_id` now match the exported HTTP server span
+  (#1798).
+
 - A `policy` with entity routes (tool, prompt, resource) and no inference
   routes no longer rejects a request with a zero-byte body, of any method, as
   `config.missing_protocol_metadata` (#1752). Such a request skips entity

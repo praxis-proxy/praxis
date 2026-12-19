@@ -50,6 +50,7 @@
 use std::{
     io::Write as _,
     net::{SocketAddr, TcpStream},
+    path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -154,7 +155,13 @@ fn exported_parentage_links_edge_provider_and_backend() {
     let endpoint = format!("http://127.0.0.1:{collector_port}");
     let provider_config = proxy_config(provider_port.port(), backend.port(), &endpoint, "provider");
     let edge_config = proxy_config(edge_port.port(), provider_port.port(), &endpoint, "edge");
-    let routing_edge_config = routing_proxy_config(routing_edge_port.port(), subrequest_backend.port(), &endpoint);
+    let access_log = tempfile::NamedTempFile::new().expect("routing access log");
+    let routing_edge_config = routing_proxy_config(
+        routing_edge_port.port(),
+        subrequest_backend.port(),
+        &endpoint,
+        access_log.path(),
+    );
     let retry_edge_config = retry_proxy_config(
         retry_edge_port.port(),
         retry_dead_port,
@@ -224,6 +231,12 @@ fn exported_parentage_links_edge_provider_and_backend() {
         routing_edge.addr(),
         Some(&format!("00-{routed_trace_id}-6666666666666666-01")),
         Some("vendor=routed"),
+    );
+    let unsampled_route = "abababababababababababababababab";
+    let unsampled_routed_response = send_request(
+        routing_edge.addr(),
+        Some(&format!("00-{unsampled_route}-1212121212121212-00")),
+        None,
     );
     let retry_trace_id = "77777777777777777777777777777777";
     let retry_response = send_retry_request(retry_edge.addr(), &format!("00-{retry_trace_id}-8888888888888888-01"));
@@ -303,6 +316,25 @@ fn exported_parentage_links_edge_provider_and_backend() {
     let (routed_edge, routed_step, routed_client) =
         assert_routed_subrequest_trace(&spans, &routed_backend_headers, routed_trace_id, "6666666666666666");
     assert!(header(&routed_backend_headers, "x-api-key").is_none());
+    let records = access_records(access_log.path(), 2);
+    let [sampled, unsampled] = records.as_slice() else {
+        panic!("expected one access record per routed request");
+    };
+    assert_access_span(sampled, routed_edge);
+    let routed_headers = echoed_headers(&unsampled_routed_response);
+    let parent = header(&routed_headers, "traceparent").expect("unsampled router traceparent");
+    assert!(
+        parent.starts_with(&format!("00-{unsampled_route}-")),
+        "router preserves the incoming trace"
+    );
+    assert!(parent.ends_with("-00"), "router propagates the sampling decision");
+    assert_eq!(unsampled.status, "200", "unsampled request reaches the same route");
+    assert_eq!(unsampled.trace_id, "-", "no saved trace ID for the unsampled route");
+    assert_eq!(unsampled.span_id, "-", "no saved span ID for the unsampled route");
+    assert!(
+        spans.iter().all(|span| hex(&span.trace_id) != unsampled_route),
+        "an unsampled routed request must not export spans"
+    );
     let retry_trace = spans
         .iter()
         .filter(|span| hex(&span.trace_id) == retry_trace_id)
@@ -1055,12 +1087,13 @@ fn cloud_events_fallback_dispatch_keeps_the_request_span_as_parent() {
             .expect("write incomplete upstream response body");
     });
     let endpoint = format!("http://127.0.0.1:{collector_port}");
+    let access_log = tempfile::NamedTempFile::new().expect("fallback access log");
     let config = cloud_events_proxy_config(
         free_port(),
         truncated_port,
         event_port,
         &endpoint,
-        CloudEventsScenario::AbortedWithAccessLog,
+        CloudEventsScenario::AbortedWithAccessLog(access_log.path()),
     );
     let tracing_guard = praxis_core::logging::init_tracing(&config).expect("OTLP tracing setup");
     let proxy = start_full_proxy(&config);
@@ -1093,6 +1126,11 @@ fn cloud_events_fallback_dispatch_keeps_the_request_span_as_parent() {
         .copied()
         .find(|span| span.kind == SpanKind::Server as i32 && hex(&span.parent_span_id) == parent_id)
         .expect("request SERVER span with the supplied remote parent");
+    let records = access_records(access_log.path(), 1);
+    let [fallback] = records.as_slice() else {
+        panic!("expected one fallback access record");
+    };
+    assert_access_span(fallback, server);
     let delivery = trace_spans
         .iter()
         .copied()
@@ -1116,11 +1154,11 @@ fn cloud_events_fallback_dispatch_keeps_the_request_span_as_parent() {
 #[cfg(feature = "cloud-events-filter")]
 /// `CloudEvents` phase and access-log composition for the two tracing fixtures.
 #[derive(Clone, Copy)]
-enum CloudEventsScenario {
+enum CloudEventsScenario<'log> {
     /// A normal response reaches body end-of-stream.
     CompletedResponse,
     /// A response aborts after headers, with independent access logging.
-    AbortedWithAccessLog,
+    AbortedWithAccessLog(&'log Path),
 }
 
 #[cfg(feature = "cloud-events-filter")]
@@ -1129,11 +1167,11 @@ fn cloud_events_proxy_config(
     backend_port: u16,
     event_port: u16,
     endpoint: &str,
-    scenario: CloudEventsScenario,
+    scenario: CloudEventsScenario<'_>,
 ) -> Config {
     let (phase, access_log_filter) = match scenario {
-        CloudEventsScenario::CompletedResponse => ("response_complete", ""),
-        CloudEventsScenario::AbortedWithAccessLog => ("request_complete", "      - filter: access_log\n"),
+        CloudEventsScenario::CompletedResponse => ("response_complete", String::new()),
+        CloudEventsScenario::AbortedWithAccessLog(path) => ("request_complete", access_log_filter(path)),
     };
     let yaml = format!(
         r#"
@@ -1558,8 +1596,64 @@ telemetry:
     Config::from_yaml(&yaml).expect("valid retry proxy test config")
 }
 
+/// IDs and status projected by the listener's access log.
+#[derive(serde::Deserialize)]
+struct AccessRecord {
+    /// Request span ID or the missing-value marker.
+    span_id: String,
+    /// Written HTTP response status.
+    status: String,
+    /// Request trace ID or the missing-value marker.
+    trace_id: String,
+}
+
+/// Collect complete lines from the asynchronous file sink.
+fn access_records(path: &Path, count: usize) -> Vec<AccessRecord> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let contents = std::fs::read_to_string(path).expect("read fixture access log");
+        if contents.ends_with('\n') && contents.lines().count() >= count {
+            return contents
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSON access record"))
+                .collect();
+        }
+        assert!(Instant::now() < deadline, "missing access records");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Compare against the request SERVER span selected by trace and incoming parent.
+fn assert_access_span(record: &AccessRecord, server: &Span) {
+    assert_eq!(record.status, "200", "access log records the status sent to the client");
+    assert_eq!(
+        record.trace_id,
+        hex(&server.trace_id),
+        "access log identifies the exported trace"
+    );
+    assert_eq!(
+        record.span_id,
+        hex(&server.span_id),
+        "access log identifies the HTTP server span"
+    );
+}
+
+/// Project only the fields under test into an isolated file.
+fn access_log_filter(path: &Path) -> String {
+    let path = serde_json::to_string(path).expect("access log path");
+    format!(
+        "      - filter: access_log
+        fields: [trace_id, span_id, status]
+        sink:
+          type: file
+          path: {path}
+"
+    )
+}
+
 /// Build an edge config whose iterative-router step calls the provider proxy.
-fn routing_proxy_config(listener_port: u16, backend_port: u16, endpoint: &str) -> Config {
+fn routing_proxy_config(listener_port: u16, backend_port: u16, endpoint: &str, access_log: &Path) -> Config {
+    let access_log_filter = access_log_filter(access_log);
     let yaml = format!(
         r#"
 listeners:
@@ -1570,7 +1664,7 @@ filter_chains:
   - name: main
     filters:
       - filter: trace_context
-      - filter: iterative_request_router
+{access_log_filter}      - filter: iterative_request_router
         initial_step: provider
         steps:
           - name: provider
