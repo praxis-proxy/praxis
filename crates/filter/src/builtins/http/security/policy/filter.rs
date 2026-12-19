@@ -719,6 +719,11 @@ pub(super) enum ResponseCustomState {
 /// valid JSON is not refused for being malformed: it carries no usable
 /// `model`, so it is handled like any other body without one.
 ///
+/// An MCP call that names a tool, prompt or resource, such as `tools/call`,
+/// whose classified request carries no `mcp.name` (the classifier found no
+/// valid name) receives HTTP 400 with violation code `mcp.invalid_name`, as a
+/// JSON-RPC error carrying the request `id`.
+///
 /// A lone differently cased field such as `Tools` is not a duplicate.
 /// `llm.request` keeps the wire spelling, so a rule checking only `tools`
 /// will not see `Tools`. If an upstream accepts such aliases, cover them
@@ -3830,6 +3835,19 @@ fn duplicate_key_rejection() -> Rejection {
         .with_body(llm_error_envelope_bytes_within(Some(&violation), usize::MAX))
 }
 
+/// Build an HTTP 400 rejection for an entity-bound MCP call without a valid
+/// entity name, as a JSON-RPC error that keeps `request_id`.
+fn invalid_entity_name_rejection(request_id: &serde_json::Value) -> Rejection {
+    let violation = PluginViolation::new(
+        "mcp.invalid_name",
+        "request has a missing or invalid entity name (`mcp.name`)",
+    );
+    Rejection {
+        status: 400,
+        ..json_rpc_error_rejection(Some(&violation), request_id)
+    }
+}
+
 /// Build an unmatched inference route violation.
 fn no_route_violation() -> PluginViolation {
     PluginViolation::new("llm.no_route", "no policy route permits this model")
@@ -4174,13 +4192,17 @@ impl HttpFilter for PolicyFilter {
             }
             return self.complete_gated_admission(ctx).await;
         };
+        // The classifier leaves out a name it finds invalid, so this is
+        // usually the client's input: logged at debug, refused with 400.
         let Some(entity_name) = ctx.filter_metadata.get("mcp.name").map(str::to_owned) else {
-            tracing::error!(
+            tracing::debug!(
                 target: "policy.filter",
                 protocol_method = %method,
-                "entity-bound JSON-RPC method is missing mcp.name metadata; denying fail-closed",
+                "entity-bound JSON-RPC method has no mcp.name metadata (invalid name, or a classifier \
+                 that never sets it); denying (fail-closed)",
             );
-            return Ok(FilterAction::Reject(missing_protocol_metadata_rejection()));
+            let request_id = ParsedEnvelope::parse(body.as_ref().unwrap_or(&EMPTY_BODY)).id_value();
+            return Ok(FilterAction::Reject(invalid_entity_name_rejection(&request_id)));
         };
 
         let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
