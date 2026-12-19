@@ -18,6 +18,13 @@ telemetry:
 The [OTLP tracing example][otlp-tracing-config] shows the batching and header
 settings too.
 
+Praxis resolves `telemetry` and its environment variable fallbacks when it
+initializes tracing at startup. A successful config reload can update filter
+pipelines while the OTLP provider and sampler keep their startup settings.
+Restart the process to change the OTLP endpoint or headers, sampling rate,
+batch size or interval, or resource attributes such as service name, version,
+and deployment environment.
+
 Pass exporter credentials in `OTEL_EXPORTER_OTLP_HEADERS`, filled from a
 deployment-managed Secret or similar. `telemetry.otlp_headers` also works, but
 keep secret values out of checked-in YAML and routing overlays. Exporter
