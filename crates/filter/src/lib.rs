@@ -315,6 +315,7 @@ pub(crate) mod test_utils {
             response_delivery_complete: Some(false),
             response_body_mode: crate::body::BodyMode::Stream,
             response_header: None,
+            upstream_head_ended_stream: false,
             response_headers_modified: false,
             upstream_reached: false,
             rewritten_path: None,

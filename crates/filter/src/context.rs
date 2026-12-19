@@ -554,6 +554,8 @@ pub struct HttpFilterContext<'a> {
     /// The upstream response headers, available during `on_response`.
     /// `None` during the request phase.
     pub response_header: Option<&'a mut Response>,
+    /// The upstream ended the response stream on the final headers.
+    pub upstream_head_ended_stream: bool,
 
     /// Optional hint that a filter modified the response headers during
     /// `on_response`, used by the protocol layer to skip unnecessary work.
@@ -669,6 +671,14 @@ impl StreamDeadlineCap {
 }
 
 impl HttpFilterContext<'_> {
+    /// Preserve the nested response's original headers when the listener
+    /// resumes its stream. A later independent response captures a fresh head.
+    pub fn resume_nested_response(&mut self) {
+        if let Some(head) = self.extensions.get_mut::<crate::extensions::InferenceResponseHead>() {
+            head.handoff = true;
+        }
+    }
+
     /// Get an owned client for this invocation's configured outbound chain.
     /// An unconfigured invocation can continue using its direct transport.
     #[cfg(feature = "chain-binding")]

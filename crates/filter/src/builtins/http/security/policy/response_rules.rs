@@ -4,11 +4,24 @@
 //! Metadata-only response rules: the subset of a policy that runs without the
 //! response body.
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use ppe::praxis_policy_apl_core::{
-    parser::compile_policy_block_value,
-    rules::{Condition, Effect, Expression},
+use ppe::{
+    praxis_policy_apl_core::{
+        parser::compile_policy_block_value,
+        rules::{CompiledRoute, Condition, Effect, Expression},
+    },
+    praxis_policy_core::{
+        cmf::constants::ENTITY_LLM,
+        config::{PolicyConfig, RouteEntry, RouteQuery, resolve_route, route_bundle_names, route_entity_identity},
+        engine::PolicyEngine,
+        plugin::{PluginConfig, PluginMode},
+        registry::PluginRef,
+        revocation::HOOK_REVOCATION_CHECK,
+    },
 };
 use serde_yaml::Value;
 
@@ -18,6 +31,286 @@ const METADATA_ONLY_RESPONSE_CAPABILITY: &str = "metadata_only_response";
 const LLM_OUTPUT_HOOK: &str = "cmf.llm_output";
 
 use crate::FilterError;
+
+/// Response obligations for one policy snapshot, indexed like PPE's output annotations.
+#[derive(Default)]
+pub(super) struct StreamResponsePolicy {
+    /// Effective APL obligations by selector and declared scope.
+    routes: HashMap<String, RouteResponsePolicies>,
+    /// Hook-dispatch plugins that need an inspectable completion, with their declared conditions.
+    pub(super) hooks: Vec<Arc<PluginRef>>,
+    /// The engine can run a routed revocation check at the output boundary.
+    revocation: bool,
+}
+
+/// Post-phase annotations for one model selector.
+#[derive(Default)]
+struct RouteResponsePolicies {
+    /// An annotation that applies independently of request scope.
+    unscoped: Option<bool>,
+    /// Each scoped annotation's requirement for a non-streaming completion.
+    scoped: HashMap<String, bool>,
+}
+
+impl StreamResponsePolicy {
+    /// Resolve the output annotation in the same order as PPE 0.9.
+    pub(super) fn requires_completion(&self, config: &PolicyConfig, model: &str, scope: Option<&str>) -> bool {
+        let annotation = self.annotation(model, scope);
+        if annotation == Some(true) {
+            return true;
+        }
+        if !self.revocation && (self.routes.is_empty() || annotation.is_some()) {
+            return false;
+        }
+        let matched = resolve_route(config, RouteQuery::named(ENTITY_LLM, model).with_scope(scope));
+        if self.revocation && revocation_applies(config, matched.as_ref().map(|matched| matched.route)) {
+            return true;
+        }
+        annotation
+            .or_else(|| self.annotation(&matched?.name, scope))
+            .unwrap_or_default()
+    }
+
+    /// A scoped output annotation takes precedence over an unscoped one.
+    fn annotation(&self, name: &str, scope: Option<&str>) -> Option<bool> {
+        let policies = self.routes.get(name)?;
+        scope
+            .and_then(|scope| policies.scoped.get(scope).copied())
+            .or(policies.unscoped)
+    }
+}
+
+impl RouteResponsePolicies {
+    /// Record the annotation installed at this scope.
+    fn insert(&mut self, scope: Option<&str>, requires_completion: bool) {
+        if let Some(scope) = scope {
+            self.scoped.insert(scope.to_owned(), requires_completion);
+        } else {
+            self.unscoped = Some(requires_completion);
+        }
+    }
+}
+
+/// Follow PPE's structural revocation inheritance, including an empty replacement.
+fn revocation_applies(config: &PolicyConfig, route: Option<&RouteEntry>) -> bool {
+    let defaults = config
+        .global
+        .defaults
+        .get(ENTITY_LLM)
+        .and_then(|section| section.revocation.as_ref());
+    let groups = route.into_iter().flat_map(route_bundle_names).filter_map(|name| {
+        config
+            .global
+            .bundles
+            .get(&name)
+            .and_then(|section| section.revocation.as_ref())
+    });
+    config
+        .global
+        .revocation
+        .iter()
+        .chain(defaults)
+        .chain(groups)
+        .chain(route.and_then(|route| route.revocation.as_ref()))
+        .fold(false, |owed, layer| {
+            !layer.steps.is_empty() || (owed && !layer.replace_inherited)
+        })
+}
+
+/// Build the guard for the full engine alongside the independently filtered metadata engine.
+pub(super) fn stream_response_policy(
+    yaml: &str,
+    config: &PolicyConfig,
+    engine: &PolicyEngine,
+) -> Result<StreamResponsePolicy, FilterError> {
+    if !config.dispatch_mode().is_policy() {
+        return Ok(StreamResponsePolicy {
+            hooks: content_hooks(config, engine),
+            ..StreamResponsePolicy::default()
+        });
+    }
+    let document: Value = serde_yaml::from_str(yaml).map_err(|error| -> FilterError {
+        format!("policy: cannot classify streaming output rules: {error}").into()
+    })?;
+    let routes = stream_response_routes(&document, config)?;
+    Ok(StreamResponsePolicy {
+        routes,
+        revocation: engine.has_hooks_for(HOOK_REVOCATION_CHECK),
+        ..StreamResponsePolicy::default()
+    })
+}
+
+/// Use actual hook registrations, since factories can choose which handlers to install.
+fn content_hooks(config: &PolicyConfig, engine: &PolicyEngine) -> Vec<Arc<PluginRef>> {
+    config
+        .plugins
+        .iter()
+        .flat_map(|plugin| engine.find_plugin_entries(&plugin.name))
+        .filter(|(hook, _)| hook == LLM_OUTPUT_HOOK)
+        .filter_map(|(_, entry)| {
+            let plugin = entry.plugin_ref.trusted_config();
+            (plugin.mode != PluginMode::Disabled
+                && (!plugin.hooks.iter().any(|hook| hook == LLM_OUTPUT_HOOK)
+                    || !plugin.capabilities.contains(METADATA_ONLY_RESPONSE_CAPABILITY)))
+            .then_some(entry.plugin_ref)
+        })
+        .collect()
+}
+
+/// Compile and layer only the policy sections PPE can apply to inference output.
+fn stream_response_routes(
+    document: &Value,
+    config: &PolicyConfig,
+) -> Result<HashMap<String, RouteResponsePolicies>, FilterError> {
+    let global = document.get("global");
+    let defaults = global.and_then(|global| global.get("defaults"));
+    let mut inherited = compile_response_layer("global", global)?;
+    inherited.apply_layer(compile_response_layer(
+        "global.defaults.llm",
+        defaults.and_then(|defaults| defaults.get(ENTITY_LLM)),
+    )?);
+    let mut policies = HashMap::<String, RouteResponsePolicies>::new();
+    for (index, route) in config.routes.iter().enumerate() {
+        let Some((ENTITY_LLM, names)) = route_entity_identity(route) else {
+            continue;
+        };
+        let effective = effective_response_policy(document, &inherited, route, index)?;
+        if let Some(required) = route_requires_completion(&effective, config) {
+            let scope = route.meta.as_ref().and_then(|meta| meta.scope.as_deref());
+            for name in names {
+                policies.entry(name).or_default().insert(scope, required);
+            }
+        }
+    }
+    Ok(policies)
+}
+
+/// Add the selected route and its bundles in PPE's inheritance order.
+fn effective_response_policy(
+    document: &Value,
+    inherited: &CompiledRoute,
+    route: &RouteEntry,
+    index: usize,
+) -> Result<CompiledRoute, FilterError> {
+    let mut effective = inherited.clone();
+    let groups = document.get("groups");
+    for group in route_bundle_names(route) {
+        effective.apply_layer(compile_response_layer(
+            &group,
+            groups.and_then(|groups| groups.get(&group)),
+        )?);
+    }
+    effective.apply_layer(compile_response_layer(
+        "llm route",
+        document.get("routes").and_then(|routes| routes.get(index)),
+    )?);
+    Ok(effective)
+}
+
+/// Compile the same response steps, result fields and plugin overrides that PPE layers.
+fn compile_response_layer(source: &str, section: Option<&Value>) -> Result<CompiledRoute, FilterError> {
+    let mut block = serde_yaml::Mapping::new();
+    for key in ["authorization", "result", "plugins"] {
+        if let Some(value) = section.and_then(|section| section.get(key)) {
+            block.insert(Value::String(key.to_owned()), value.clone());
+        }
+    }
+    compile_policy_block_value(source, &Value::Mapping(block))
+        .map_err(|error| format!("policy: cannot classify streaming output at {source}: {error}").into())
+}
+
+/// An empty post phase installs no annotation and can fall back to another scope.
+fn route_requires_completion(route: &CompiledRoute, config: &PolicyConfig) -> Option<bool> {
+    if route.result.is_empty() && route.post_invocation.is_empty() {
+        return None;
+    }
+    let metadata_plugin = |name: &str| {
+        config
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == name)
+            .is_some_and(|plugin| plugin.mode == PluginMode::Disabled || route_supports_metadata_plugin(route, plugin))
+    };
+    Some(
+        !route.result.is_empty()
+            || route
+                .post_invocation
+                .iter()
+                .any(|effect| rejects_stream(effect, &metadata_plugin, false)),
+    )
+}
+
+/// The EOF engine must retain the plugin, and the effective route must still grant its capability.
+fn route_supports_metadata_plugin(route: &CompiledRoute, plugin: &PluginConfig) -> bool {
+    plugin.hooks.iter().any(|hook| hook == LLM_OUTPUT_HOOK)
+        && plugin.capabilities.contains(METADATA_ONLY_RESPONSE_CAPABILITY)
+        && route
+            .plugin_overrides
+            .get(&plugin.name)
+            .and_then(|overrides| overrides.capabilities.as_ref())
+            .is_none_or(|capabilities| {
+                capabilities
+                    .iter()
+                    .any(|capability| capability == METADATA_ONLY_RESPONSE_CAPABILITY)
+            })
+}
+
+
+/// A denial on request facts is enforcement. Denials scoped to host response
+/// metadata are published as observations by the existing EOF dispatcher.
+fn rejects_stream(effect: &Effect, metadata_plugin: &impl Fn(&str) -> bool, observation: bool) -> bool {
+    match effect {
+        Effect::Deny { .. } => !observation,
+        Effect::Plugin { name } => !metadata_plugin(name),
+        Effect::When { condition, body, .. } => {
+            expression_reads_response_content(condition)
+                || body.iter().any(|effect| {
+                    rejects_stream(
+                        effect,
+                        metadata_plugin,
+                        observation || reads_only_response_metadata(condition),
+                    )
+                })
+        },
+        Effect::Sequential(effects) | Effect::Parallel(effects) => effects
+            .iter()
+            .any(|effect| rejects_stream(effect, metadata_plugin, observation)),
+        Effect::FieldOp { path, .. } => content_key(path),
+        Effect::Allow | Effect::Taint { .. } | Effect::Restrict { .. } => false,
+        Effect::Pdp { .. } | Effect::WhenPdp { .. } | Effect::Fetch(_) | Effect::Delegate(_) | Effect::Elicit(_) => {
+            true
+        },
+    }
+}
+
+/// Recognize the trusted attributes filled in by the metadata-only response dispatcher.
+fn reads_only_response_metadata(expression: &Expression) -> bool {
+    match expression {
+        Expression::Condition(condition) => match condition {
+            Condition::Comparison { key, .. }
+            | Condition::IsTrue { key }
+            | Condition::IsFalse { key }
+            | Condition::Exists { key } => response_metadata_key(key),
+            Condition::InSet { value_key, set_key, .. } => {
+                response_metadata_key(value_key) && response_metadata_key(set_key)
+            },
+        },
+        Expression::And(parts) | Expression::Or(parts) => {
+            !parts.is_empty() && parts.iter().all(reads_only_response_metadata)
+        },
+        Expression::Not(inner) => reads_only_response_metadata(inner),
+        Expression::Always => false,
+    }
+}
+
+/// Fields supplied independently of the buffered inference completion.
+fn response_metadata_key(key: &str) -> bool {
+    key == "http.status"
+        || key == "custom"
+        || key == "http.response_headers"
+        || key.starts_with("custom.")
+        || key.starts_with("http.response_headers.")
+}
 
 /// Build a policy document whose post-invocation rules need no response body.
 pub(super) fn metadata_only_policy(yaml: &str) -> Result<Option<String>, FilterError> {
@@ -406,6 +699,135 @@ fn key_name(value: &Value) -> String {
 )]
 mod metadata_only_tests {
     use super::*;
+
+    /// A policy where exact, glob and scoped selectors share one namespace.
+    const SCOPED_RESPONSE_POLICY: &str = r#"
+groups:
+  protected:
+    authorization:
+      post_invocation:
+        - "require(completion.tokens.total < 20)"
+routes:
+  - llm: "protected-*"
+    groups: protected
+  - llm: protected-sibling
+    authorization:
+      pre_invocation:
+        - "allow"
+  - llm: protected-exact
+    meta: { scope: tenant }
+    groups: protected
+  - llm: protected-exact
+    authorization:
+      post_invocation:
+        - "require(http.status == 200)"
+"#;
+
+    #[test]
+    fn completion_checks_follow_scoped_selectors_and_joined_bundles() {
+        let config = ppe::praxis_policy_core::config::parse_config(SCOPED_RESPONSE_POLICY).expect("parse policy");
+        let guard =
+            stream_response_policy(SCOPED_RESPONSE_POLICY, &config, &PolicyEngine::default()).expect("classify policy");
+        for (model, scope, expected) in [
+            ("protected-glob", None, true),
+            ("protected-sibling", None, false),
+            ("protected-exact", None, false),
+            ("protected-exact", Some("tenant"), true),
+            ("unmatched", Some("tenant"), false),
+        ] {
+            assert_eq!(
+                guard.requires_completion(&config, model, scope),
+                expected,
+                "{model}, {scope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_pipeline_requires_completion_without_post_invocation_steps() {
+        let yaml = r#"
+routes:
+  - llm: protected
+    result:
+      content: "redact(authenticated)"
+  - llm: unprotected
+"#;
+        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
+        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        assert!(guard.requires_completion(&config, "protected", None));
+        assert!(!guard.requires_completion(&config, "unprotected", None));
+    }
+
+    #[test]
+    fn inference_defaults_require_completion_on_matched_routes() {
+        let yaml = r#"
+global:
+  defaults:
+    llm:
+      authorization:
+        post_invocation:
+          - "authenticated: deny('withheld', 'output_withheld')"
+routes:
+  - llm: [one, two]
+"#;
+        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
+        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        assert!(guard.requires_completion(&config, "one", None));
+        assert!(guard.requires_completion(&config, "two", None));
+        assert!(!guard.requires_completion(&config, "three", None));
+    }
+
+    #[test]
+    fn response_revocation_honors_replacement_in_the_matched_route() {
+        let yaml = "
+plugins:
+  - name: checker
+    kind: test/checker
+    hooks: [revocation.check]
+global:
+  defaults:
+    llm:
+      revocation: [checker]
+routes:
+  - llm: protected
+  - llm: exempt
+    revocation: { replace_inherited: true, steps: [] }
+";
+        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
+        let mut guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        guard.revocation = true;
+        assert!(guard.requires_completion(&config, "protected", None));
+        assert!(!guard.requires_completion(&config, "exempt", None));
+        assert!(guard.requires_completion(&config, "unmatched", None));
+    }
+
+    #[test]
+    fn effective_metadata_capability_can_be_removed_by_a_route_override() {
+        let yaml = r#"
+plugins:
+  - name: observer
+    kind: test/observer
+    hooks: [cmf.llm_output]
+    capabilities: [metadata_only_response]
+global:
+  defaults:
+    llm:
+      authorization:
+        post_invocation:
+          - "run(observer)"
+routes:
+  - llm: can-observe
+  - llm: needs-completion
+    plugins:
+      observer:
+        capabilities: []
+"#;
+        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
+        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        assert!(!guard.requires_completion(&config, "can-observe", None));
+        assert!(guard.requires_completion(&config, "needs-completion", None));
+    }
+
 
     const PLUGINS: &str = "
 plugins:
