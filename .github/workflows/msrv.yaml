@@ -20,4 +20,4 @@ jobs:
   msrv:
     permissions:
       contents: read
-    uses: praxis-proxy/conventions/.github/workflows/msrv.yaml@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+    uses: praxis-proxy/conventions/.github/workflows/msrv.yaml@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1

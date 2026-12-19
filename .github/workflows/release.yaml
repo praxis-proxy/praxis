@@ -152,7 +152,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
 
       - name: Install h2spec
         run: make target/praxis-binutils/h2spec
@@ -219,7 +219,7 @@ jobs:
           persist-credentials: false
 
       - name: Supply chain audit
-        uses: praxis-proxy/conventions/.github/actions/supply-chain-audit@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/supply-chain-audit@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
 
   # ----------------------------------------------------------------------------
   # Phase 1 (tag push): fallback coverage (skipped when already green)
@@ -242,7 +242,7 @@ jobs:
           persist-credentials: false
 
       - name: Coverage check
-        uses: praxis-proxy/conventions/.github/actions/coverage-check@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/coverage-check@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
 
   # ----------------------------------------------------------------------------
   # Phase 1 (tag push): verify crates package cleanly (publish dry run)
@@ -261,7 +261,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
 
       - name: Publish dry run
         run: make publish-dry-run
@@ -325,7 +325,7 @@ jobs:
       # signed by Red Hat before anything is pushed; see docs/developing/fips.md.
       - name: Set up Rust (for the Red Hat image verification)
         if: steps.guard.outputs.skip != 'true'
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
         with:
           # The restored target/ would otherwise be swept into the build context.
           cache-target: "false"
@@ -612,7 +612,7 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
 
       # The release event fires for any published release, and Phase 1's
       # validate job only runs on the tag push. So skip non-version releases

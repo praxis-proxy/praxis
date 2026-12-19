@@ -113,7 +113,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
         with:
           # Keep builds under target/fips from claiming the shared target/debug cache.
           cache-suffix: ${{ matrix.target == 'test-fips' && 'unit-fips-v1' || 'cargo' }}
@@ -160,7 +160,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@90a2c06c5e77d154178aae9d07844e2003ce5e6d # Rust 1.100.1
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
 
       - name: Check each optional feature in isolation
         env:
