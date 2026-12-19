@@ -1,0 +1,21 @@
+name: Set up Rust for lint and fuzzing
+description: Install stable Rust with Clippy and the Praxis nightly
+
+inputs:
+  cache-suffix:
+    description: Suffix for cache key uniqueness
+    default: cargo
+
+runs:
+  using: composite
+  steps:
+    - name: Install stable Rust with Clippy
+      uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
+      with:
+        components: clippy
+        cache-suffix: ${{ inputs.cache-suffix }}
+
+    - name: Install the Praxis nightly
+      # Keep in sync with NIGHTLY_VERSION in the Makefile.
+      run: rustup toolchain install nightly-2026-03-28 --profile minimal --component rustfmt
+      shell: bash

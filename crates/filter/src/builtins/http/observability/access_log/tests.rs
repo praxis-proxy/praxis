@@ -275,6 +275,27 @@ request_headers: [user-agent]
 }
 
 #[test]
+fn from_config_rejects_incomplete_projections_and_empty_conditions() {
+    for (input, field) in [
+        ("fields: [method, {header: user-agent}]", "fields"),
+        ("request_headers: []", "request_headers"),
+        ("response_headers: []", "response_headers"),
+        ("fields: [request_header.]", "request_header"),
+        ("fields: [response_header.]", "response_header"),
+        ("fields: [response_header.etag]", "response_headers"),
+        ("conditions: {}", "conditions"),
+        ("conditions: {paths: [], min_duration_ms: 5}", "paths"),
+        ("conditions: {status_classes: [], paths: [/api]}", "status_classes"),
+    ] {
+        let yaml = serde_yaml::from_str(input).unwrap();
+        let error = AccessLogFilter::from_config(&yaml)
+            .err()
+            .expect("invalid projection or condition");
+        assert!(error.to_string().contains(field), "{input}: {error}");
+    }
+}
+
+#[test]
 fn from_config_parses_emit_conditions() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         "
@@ -714,6 +735,28 @@ fn status_class_or_matching() {
     assert!(StatusClass::ServerError.matches(500));
     assert!(StatusClass::ClientError.matches(404));
     assert!(!StatusClass::ServerError.matches(200));
+}
+
+#[test]
+fn emit_conditions_require_duration_status_and_a_matching_path_segment() {
+    let yaml = serde_yaml::from_str("conditions: {min_duration_ms: 50, status_classes: [5xx], paths: [/api, /admin]}")
+        .unwrap();
+    let filter = test_filter(&yaml);
+    for (path, status, duration, expected) in [
+        ("/api", 503, 50, true),
+        ("/admin/metrics", 503, 51, true),
+        ("/apikeys", 503, 50, false),
+        ("/api", 503, 49, false),
+        ("/api", 200, 50, false),
+    ] {
+        let request = crate::test_utils::make_request(http::Method::GET, path);
+        let context = crate::test_utils::make_filter_context(&request);
+        assert_eq!(
+            filter.passes_emit_conditions(&context, status, duration),
+            expected,
+            "{path} {status} after {duration}ms"
+        );
+    }
 }
 
 #[test]
@@ -1241,6 +1284,25 @@ fn capture_logs<F: FnOnce()>(f: F) -> String {
     tracing::subscriber::with_default(subscriber, f);
     let bytes = buffer.0.lock().expect("buffer lock").clone();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[test]
+fn fallback_record_reports_final_status_and_body_sizes_without_query_parameters() {
+    let request = crate::test_utils::make_request(http::Method::POST, "/upload?part=3");
+    let mut context = crate::test_utils::make_filter_context(&request);
+    context.request_body_bytes = 128;
+    context.response_body_bytes = 16;
+    let log = capture_logs(|| emit_access_record(&context, 502));
+    for field in [
+        "method=POST",
+        "path=/upload",
+        "status=502",
+        "request_body_bytes=128",
+        "response_body_bytes=16",
+    ] {
+        assert!(log.contains(field), "missing {field} in {log}");
+    }
+    assert!(!log.contains("part=3"), "{log}");
 }
 
 #[test]
@@ -2101,6 +2163,29 @@ fn file_sink_shares_one_writer_per_path() {
         }
     }
     assert_eq!(lines, expected, "all records from both filters should be written");
+}
+
+#[test]
+fn full_sink_drops_new_records_and_recovers_after_drain() {
+    let (tx, rx) = sync_channel(1);
+    let sink = DirectSink::new(tx, Arc::from("test"));
+    sink.record("first".to_owned());
+    sink.record("overflow".to_owned());
+    assert_eq!(rx.try_recv().unwrap(), "first");
+    sink.record("after drain".to_owned());
+    assert_eq!(rx.try_recv().unwrap(), "after drain");
+    assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn failed_batch_warns_and_leaves_later_records_queued() {
+    let (tx, rx) = sync_channel(1);
+    tx.send("next".to_owned()).unwrap();
+    let mut throttle = WriteWarnThrottle::default();
+    let mut full_buffer = &mut [][..];
+    let log = capture_logs(|| flush_batch(&mut full_buffer, &rx, &mut throttle, "fixture", "first"));
+    assert!(log.contains("sink=fixture") && log.contains("write failed"), "{log}");
+    assert_eq!(rx.try_recv().unwrap(), "next");
 }
 
 #[test]

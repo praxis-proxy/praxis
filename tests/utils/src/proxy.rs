@@ -126,8 +126,8 @@ pub const PRAXIS_BIN_ENV: &str = "PRAXIS_BIN";
 
 /// Path to the `praxis` binary for subprocess integration tests.
 ///
-/// Uses [`PRAXIS_BIN_ENV`] when set. Coverage runs select a binary beside the
-/// running test executable. Other runs use `CARGO_BIN_EXE_praxis` or the
+/// Uses [`PRAXIS_BIN_ENV`] when set. Coverage runs select a binary in the
+/// running test's profile. Other runs use `CARGO_BIN_EXE_praxis` or the
 /// isolated `CARGO_TARGET_DIR` fallback. Every selected binary must match the
 /// harness's backend, UDP feature and Policy selection.
 ///
@@ -180,14 +180,18 @@ fn select_normal_bin(path: &Path, build: impl FnOnce() -> Result<PathBuf, String
 
 /// Canonical profile directory containing the running coverage test binary.
 fn coverage_profile_dir_for(executable: &Path) -> Result<PathBuf, String> {
-    let deps = executable
+    let directory = executable
         .parent()
         .ok_or_else(|| format!("{} has no parent", executable.display()))?;
-    if deps.file_name() != Some(OsStr::new("deps")) {
-        return Err(format!("{} is not in a profile/deps directory", executable.display()));
-    }
-    deps.parent()
-        .ok_or_else(|| format!("{} has no profile directory", executable.display()))?
+    // Cargo 1.100 runs tests from build/<package>/<hash>/out under the profile.
+    let artifacts = match directory.file_name().and_then(OsStr::to_str) {
+        Some("deps") => Some(directory),
+        Some("out") => directory.ancestors().nth(3).filter(|dir| dir.ends_with("build")),
+        _ => None,
+    };
+    artifacts
+        .and_then(Path::parent)
+        .ok_or_else(|| format!("unrecognized Cargo test path: {}", executable.display()))?
         .canonicalize()
         .map_err(|error| format!("canonicalize coverage profile: {error}"))
 }
@@ -1485,13 +1489,26 @@ mod tests {
     fn coverage_profile_follows_the_running_test_artifact() {
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path().join("custom-profile");
-        std::fs::create_dir_all(profile.join("deps")).unwrap();
-        let executable = profile.join("deps/suite-fixture");
-        assert_eq!(
-            coverage_profile_dir_for(&executable),
-            profile.canonicalize().map_err(|error| error.to_string())
-        );
-        coverage_profile_dir_for(&profile.join("suite-fixture")).unwrap_err();
+        for layout in ["deps", "build/praxis-tests-integration/795ccd08ccbae002/out"] {
+            let artifacts = profile.join(layout);
+            std::fs::create_dir_all(&artifacts).unwrap();
+            let executable = artifacts.join("suite-795ccd08ccbae002");
+            assert_eq!(
+                coverage_profile_dir_for(&executable).unwrap(),
+                profile.canonicalize().unwrap()
+            );
+        }
+        for layout in [
+            "",
+            "out",
+            "build/package/out",
+            "other/package/hash/out",
+            "build/package/hash/extra/out",
+        ] {
+            let artifacts = profile.join(layout);
+            std::fs::create_dir_all(&artifacts).unwrap();
+            coverage_profile_dir_for(&artifacts.join("suite-fixture")).unwrap_err();
+        }
     }
 
     #[cfg(unix)]

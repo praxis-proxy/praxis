@@ -1,17 +1,11 @@
 # FIPS 140-3
 
-Praxis does all of its cryptography in the system OpenSSL library. On a Red
-Hat Enterprise Linux 9 host in FIPS mode, that library's provider is the Red
-Hat Enterprise Linux 9 OpenSSL FIPS Provider. Module version
-`3.0.7-395c1a240fbfffd8` is validated (CMVP certificate #4857 at the time of
-writing; Red Hat keeps the current list at
-<https://access.redhat.com/compliance/fips>), and with it praxis's TLS,
-hashing and random numbers run inside a FIPS 140-3 validated boundary. The
-UBI 9.8 images the FIPS build pins ship module version
-`3.0.7-cda111b5812c30d4`, which is in validation, not yet on a certificate;
-see [What is validated, and what is not](#what-is-validated-and-what-is-not).
-Praxis itself is not a validated module and never turns FIPS mode on: the
-host does, and praxis reports it and, on request, enforces it.
+The Praxis FIPS build uses the system OpenSSL library for cryptography. On a
+Red Hat Enterprise Linux (RHEL) 9 host in FIPS mode, verify that OpenSSL
+loads the Red Hat Enterprise Linux 9 OpenSSL FIPS Provider. [CMVP
+certificate #5573][certificate-5573] covers module version
+`3.0.7-cda111b5812c30d4` in approved mode. The host enables FIPS mode.
+Praxis reports the mode and can require it at startup.
 
 This page is for operators deploying the FIPS build. How the build is checked
 is in [FIPS Tooling](../developing/fips.md).
@@ -40,9 +34,8 @@ OpenSSL bindings, which hand every primitive to the system library;
 
 ## Host prerequisites
 
-The module's Security Policy (section 11.2, "Crypto Officer guidance") sets
-the terms. A deployment that does not meet them is not running the validated
-module, whatever the image contains.
+Follow sections 11.1 and 11.2 of the [module security policy][security-policy]
+for installation and operation in approved mode.
 
 - A RHEL 9 host in FIPS mode, set either with `fips=1` on the kernel command
   line at installation or with `fips-mode-setup --enable` and a reboot. Red
@@ -51,11 +44,9 @@ module, whatever the image contains.
   `FIPS mode is enabled.`, `cat /proc/sys/crypto/fips_enabled` prints `1`,
   and the kernel command line carries `fips=1`.
 - The system-wide crypto policy left at `FIPS`, with no restrictions added.
-- `openssl list -providers` lists the `fips` provider as active, with the
-  version string the certificate names (`3.0.7-395c1a240fbfffd8` for
-  certificate #4857). The cryptographic boundary is that provider alone: a
-  different build of the module, or any other provider, is not the validated
-  module.
+- `openssl list -providers` lists the `fips` provider as active with version
+  `3.0.7-cda111b5812c30d4`. The provider is the cryptographic boundary
+  covered by certificate #5573.
 - A container runtime that passes the host's FIPS mode into the container, as
   podman and CRI-O on RHEL do: they bind-mount the FIPS crypto policy the
   image ships over the container's own, and the kernel flag is visible
@@ -170,10 +161,10 @@ What each proves:
   `FIPS` crypto policy, `fips-mode-setup --check`, and the provider the
   host's OpenSSL loads and its version. For the image, it checks that podman
   propagated the FIPS policy into the container, reads the build of `fips.so`
-  the image carries, and says whether that build is on a certificate, in
-  validation, or unknown. It writes the attestation to keep with the run. A
-  build in validation is a warning; `--require-certified`
-  (`FIPS_HOST_CHECK_ARGS`) makes it a failure.
+  the image carries, and checks both module versions against the tool's
+  certificate list. It writes the attestation to keep with the run. Builds
+  without an active certificate produce a warning by default. Set
+  `FIPS_HOST_CHECK_ARGS=--require-certified` to fail on those builds.
 - `test-fips-host` runs every suite as the FIPS binary, with the image's
   OpenSSL and module and the host's FIPS mode, and refuses to run unless the
   process really is in FIPS mode. The tests then prove that the listener
@@ -209,29 +200,19 @@ the policy.
 
 ## What is validated, and what is not
 
-FIPS 140-3 validates cryptographic modules, not applications. The accurate
-claim for praxis: the FIPS build performs all of its cryptography through the
-Red Hat Enterprise Linux 9 OpenSSL FIPS Provider, a FIPS 140-3 validated
-module (CMVP certificate #4857), when run on a RHEL 9 host in FIPS mode as
-described above. The checks on this page are the evidence. Any claim must
-also address three things the checks cannot supply:
+The attestation records the host and image module versions.
 
-- **The module build.** Certificate #4857 names module version
-  `3.0.7-395c1a240fbfffd8`, the build RHEL 9.2 through 9.6 and their UBI
-  images ship. The UBI 9.8 images the build currently pins ship
-  `openssl-fips-provider-so-3.0.7-11.el9_8`, a June 2026 rebuild for
-  CVE-2026-31790 whose module version is `3.0.7-cda111b5812c30d4`. NIST's
-  Modules In Process list shows a Red Hat submission for this module under
-  review; until it is on a certificate, the image carries a module in
-  validation, not the validated one. `fips-host-check` says so on every run
-  (the list it consults is compiled into `cargo fips-check`), and
-  `--require-certified` can make the release gate fail on it once that is
-  the policy.
-- **The operating environment.** The certificate's tested environments are
-  RHEL 9 on specific physical Intel, POWER and z machines. A virtual machine
-  or another processor is covered by the CMVP's porting rules for software
-  modules, not by testing; say "on RHEL 9 in FIPS mode", not "on a tested
-  platform".
+- **The module build.** The [module security policy][security-policy] lists
+  `openssl-fips-provider-3.0.7-11.el9_0` and
+  `openssl-fips-provider-3.0.7-11.el9_8` for module version
+  `3.0.7-cda111b5812c30d4`. The pinned UBI 9.8 runtime image carries
+  `openssl-fips-provider-so-3.0.7-11.el9_8`. Use `fips-host-check` to verify
+  the module inside the deployed image as well as the host's loaded module.
+  NIST moved [certificate #4857][certificate-4857], which covers the older
+  `3.0.7-395c1a240fbfffd8` build, to Historical.
+- **The operating environment.** The security policy identifies the tested
+  and vendor-affirmed RHEL 9 environments separately. Check the environment
+  against those lists.
 - **The architecture.** rustls runs the TLS protocol and calls the module for
   every primitive: hashes, HMAC, HKDF and the TLS 1.2 PRF, key exchange,
   signatures, AEAD and random bytes. The key schedule is composed from those
@@ -239,6 +220,10 @@ also address three things the checks cannot supply:
   provider. Whether that is acceptable is for the party the claim is made to
   (Red Hat for a Red Hat product, an assessor otherwise) to decide; settle it
   with them in writing.
+
+[certificate-4857]: https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4857
+[certificate-5573]: https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5573
+[security-policy]: https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5573.pdf
 
 ## The policy filter on FIPS
 

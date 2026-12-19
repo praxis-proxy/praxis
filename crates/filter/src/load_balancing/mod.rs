@@ -3,7 +3,7 @@
 
 //! Protocol-agnostic load-balancing strategies and endpoint types.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) mod consistent_hash;
 pub(crate) mod endpoint;
@@ -42,11 +42,15 @@ const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
 /// alternates), and callers reduce with `%`, so the state is passed
 /// through a finalizer that spreads the high bits into the low ones.
 fn next_random(rng: &AtomicU64) -> u64 {
-    let state = rng
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
-            Some(s.wrapping_mul(LCG_A).wrapping_add(LCG_C))
-        })
-        .unwrap_or(0);
+    let mut state = rng.load(Ordering::Relaxed);
+    while let Err(observed) = rng.compare_exchange_weak(
+        state,
+        state.wrapping_mul(LCG_A).wrapping_add(LCG_C),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        state = observed;
+    }
     let mixed = (state ^ (state >> 30)).wrapping_mul(MIX_A);
     let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(MIX_B);
     mixed ^ (mixed >> 31)
@@ -55,6 +59,16 @@ fn next_random(rng: &AtomicU64) -> u64 {
 // -----------------------------------------------------------------------------
 // Shared Utilities
 // -----------------------------------------------------------------------------
+
+/// Decrement an in-flight counter, saturating at zero.
+fn release_counter(counter: &AtomicUsize) {
+    let mut current = counter.load(Ordering::Relaxed);
+    while let Err(observed) =
+        counter.compare_exchange_weak(current, current.saturating_sub(1), Ordering::Release, Ordering::Relaxed)
+    {
+        current = observed;
+    }
+}
 
 /// Whether `addr` appears in a retry-exclusion list.
 ///

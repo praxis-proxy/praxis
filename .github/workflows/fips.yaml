@@ -75,7 +75,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
         with:
           # Nothing of the workspace is built on the host; keep this job off
           # the shared cache key and skip caching its target.
@@ -103,7 +103,7 @@ jobs:
       # this exact image, not a rebuild: it is saved with its id.
       - name: Build, report and scan the FIPS image
         id: save
-        uses: praxis-proxy/cargo-fips-check@a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79 # main
+        uses: praxis-proxy/cargo-fips-check@de65a319a9e6408536a094d645578dabb312a8e1 # CMVP #5573 evidence
         with:
           base-images: ${{ steps.pins.outputs.base-images }}
           image: ${{ steps.pins.outputs.image }}

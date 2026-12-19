@@ -14,7 +14,7 @@
 
 # NOTE: Keep base image version in sync with Containerfile builder stage
 # (`make lint` checks the Alpine release)
-FROM rust:1.96-alpine3.24
+FROM rust:1.100.1-alpine3.24
 
 # The full project directory is bind-mounted at /src. This includes
 # the host's target/ directory, but CARGO_TARGET_DIR redirects all

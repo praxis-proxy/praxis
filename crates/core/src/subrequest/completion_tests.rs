@@ -258,6 +258,39 @@ impl Session for FakeSession {
     }
 }
 
+/// Cancelling a speculative exchange releases admission. Its own deadline still trips the breaker.
+#[tokio::test(start_paused = true)]
+async fn abandoned_exchange_is_neutral_but_deadline_counts_against_the_peer() {
+    let backend = FakeConnector {
+        write_failure: Some(WriteFailure::Stall(UploadPhase::ResponseHead)),
+        ..FakeConnector::new(1)
+    };
+    let lifecycle = Arc::clone(&backend.lifecycle);
+    let breaker = crate::circuit::CircuitBreakerConfig {
+        threshold: 1,
+        recovery_window: EXCHANGE_TIMEOUT,
+        half_open_timeout: EXCHANGE_TIMEOUT,
+    };
+    let connector = SubRequestConnector::with_connector(backend, Some(1), Some(breaker)).without_admission_wait();
+    let client = SubRequestClient::new(connector);
+    let peer = PeerSpec::plain(([127, 0, 0, 1], 8080).into());
+    let request = SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::default(),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+    };
+    let attempt = || Box::pin(client.execute_abandon_neutral(&peer, &request, 64, EXCHANGE_TIMEOUT, None));
+    let mut cancelled = attempt();
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(cancelled.as_mut().poll(&mut context).is_pending());
+    assert_eq!(lifecycle.head_reads.load(Ordering::SeqCst), 1);
+    drop(cancelled);
+    assert!(matches!(attempt().await, Err(SubRequestError::DeadlineExceeded)));
+    assert!(matches!(attempt().await, Err(SubRequestError::CircuitOpen { .. })));
+    assert_eq!(lifecycle.head_reads.load(Ordering::SeqCst), 2);
+}
+
 /// Capture fields from tracing events emitted during an exchange.
 #[derive(Clone, Default)]
 struct EventCapture(Arc<Mutex<Vec<(String, String)>>>);

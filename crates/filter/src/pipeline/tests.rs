@@ -2602,6 +2602,35 @@ fn allow_open_forwarded_headers_with_insecure_flag() {
 }
 
 #[test]
+fn outbound_chains_cannot_run_connection_filters_supported_by_http_listeners() {
+    use praxis_core::config::ProtocolKind;
+
+    let registry = FilterRegistry::with_builtins();
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str("- filter: request_id").unwrap();
+    entries.push(tcp_access_log_entry());
+    let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+    assert!(pipeline.filters_unsupported_by(ProtocolKind::Http).is_empty());
+    assert_eq!(pipeline.filters_unsupported_by(ProtocolKind::Tcp), ["request_id"]);
+    assert_eq!(pipeline.non_http_filters(), ["tcp_access_log"]);
+}
+
+#[test]
+fn only_head_hooks_that_cannot_repeat_require_a_head_phase() {
+    let registry = FilterRegistry::with_builtins();
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str("- filter: grpc_status").unwrap();
+    let repeatable = FilterPipeline::build(&mut entries, &registry).unwrap();
+    assert!(repeatable.has_request_head_phase());
+    assert!(!repeatable.requires_request_head_phase());
+
+    let mut mixed: Vec<FilterEntry> = serde_yaml::from_str(
+        "- filter: grpc_status\n- filter: head_classifier\n  rules: [{path_prefix: /api, class: api}]",
+    )
+    .unwrap();
+    let required = FilterPipeline::build(&mut mixed, &registry).unwrap();
+    assert!(required.requires_request_head_phase());
+}
+
+#[test]
 fn build_rejects_conditions_on_a_tcp_filter() {
     let registry = FilterRegistry::with_builtins();
     let mut entries = vec![tcp_access_log_entry()];

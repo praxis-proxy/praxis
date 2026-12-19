@@ -241,8 +241,9 @@ Red Hat's release key, the `registries.d` entry for its signature store and
 the list of FIPS provider module builds with their standing at NIST are
 compiled into `cargo fips-check`; their provenance is in
 [its README](https://github.com/praxis-proxy/cargo-fips-check#bundled-data).
-To change any of them, change that tool and move `FIPS_CHECK_REV` (and
-`CARGO_FIPS_CHECK_REV` in `Containerfile.fips`).
+To update the bundled data, pin the same checker revision in the Makefile
+(`FIPS_CHECK_REV`), `Containerfile.fips` (`CARGO_FIPS_CHECK_REV`), and the
+FIPS workflow's `cargo-fips-check` action.
 
 The one file in this tree is `xtask/assets/fips/fips-provider.cnf`, an
 `OPENSSL_CONF` that activates the RHEL FIPS provider for one process, used by

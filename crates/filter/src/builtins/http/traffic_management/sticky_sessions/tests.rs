@@ -251,6 +251,117 @@ fn handle_learn_response_records_session() {
     assert_eq!(store.get("learned123").as_deref(), Some("10.0.0.1:80"));
 }
 
+/// Build a learn-mode filter whose bindings persist across requests.
+fn learn_filter(failover: bool) -> Box<dyn HttpFilter> {
+    let yaml = format!(
+        "clusters:
+  - name: backend
+    type: learn
+    cookie_name: sid
+    failover: {failover}
+    storage: local"
+    );
+    StickySessionsFilter::from_config(&serde_yaml::from_str(&yaml).unwrap()).unwrap()
+}
+
+/// The endpoint that served the response, including a possible failover.
+fn serving_endpoint(address: &str) -> praxis_core::connectivity::Upstream {
+    praxis_core::connectivity::Upstream {
+        address: Arc::from(address),
+        authority: None,
+        base_path: None,
+        connection: Arc::default(),
+        tls: None,
+    }
+}
+
+/// Return the request's pin and optionally feed the serving endpoint's response back through the filter.
+async fn learn_exchange(
+    filter: &dyn HttpFilter,
+    health: Option<&praxis_core::health::HealthRegistry>,
+    cookie: Option<&str>,
+    response: Option<(&str, &[&str])>,
+) -> Option<Arc<str>> {
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    if let Some(cookie) = cookie {
+        req.headers.insert(http::header::COOKIE, cookie.parse().unwrap());
+    }
+    let mut resp = crate::test_utils::make_response();
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("backend"));
+    ctx.health_registry = health;
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    let pin = ctx.pinned_endpoint_address.clone();
+    if let Some((address, cookies)) = response {
+        ctx.upstream = Some(serving_endpoint(address));
+        ctx.upstream_reached = true;
+        for value in cookies {
+            resp.headers.append(http::header::SET_COOKIE, value.parse().unwrap());
+        }
+        ctx.response_header = Some(&mut resp);
+        assert!(matches!(
+            filter.on_response(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert!(!ctx.response_headers_modified);
+    }
+    pin
+}
+
+#[tokio::test]
+async fn learn_keeps_existing_owner_and_finds_next_usable_cookie() {
+    let filter = learn_filter(true);
+    let first = "10.0.0.1:80";
+    let second = "10.0.0.2:80";
+    let initial = learn_exchange(&*filter, None, None, Some((first, &["sid=original; Path=/"]))).await;
+    assert!(initial.is_none());
+
+    let too_long = format!("sid={}", "x".repeat(MAX_SESSION_KEY_LEN + 1));
+    let cookies = ["theme=light", &too_long, "sid=original", "sid=new; Path=/"];
+    let fresh = learn_exchange(&*filter, None, None, Some((second, &cookies))).await;
+    assert!(fresh.is_none());
+
+    let original = learn_exchange(&*filter, None, Some("sid=original"), None).await;
+    let new = learn_exchange(&*filter, None, Some("sid=new"), None).await;
+    assert_eq!(original.as_deref(), Some(first));
+    assert_eq!(new.as_deref(), Some(second));
+}
+
+#[tokio::test]
+async fn learn_failover_repins_without_another_set_cookie_only_when_enabled() {
+    use praxis_core::health::{ClusterHealthEntry, EndpointHealth};
+
+    let first = "10.0.0.1:80";
+    let second = "10.0.0.2:80";
+    for failover in [true, false] {
+        let filter = learn_filter(failover);
+        let state = Arc::new(ClusterHealthEntry::new(
+            vec![EndpointHealth::new(), EndpointHealth::new()],
+            vec![Arc::from(first), Arc::from(second)],
+            None,
+            None,
+        ));
+        let health = Arc::new(HashMap::from([(Arc::from("backend"), Arc::clone(&state))]));
+        let cookie = Some("sid=existing");
+        let initial = learn_exchange(&*filter, Some(&health), None, Some((first, &["sid=existing"]))).await;
+        assert!(initial.is_none());
+        let healthy = learn_exchange(&*filter, Some(&health), cookie, None).await;
+        assert_eq!(healthy.as_deref(), Some(first));
+
+        let primary = state.endpoints().first().unwrap();
+        primary.mark_unhealthy();
+        let response: Option<(&str, &[&str])> = failover.then_some((second, &[]));
+        let pin = learn_exchange(&*filter, Some(&health), cookie, response).await;
+        assert_eq!(pin.as_deref(), (!failover).then_some(first));
+        primary.mark_healthy();
+        let recovered = learn_exchange(&*filter, Some(&health), cookie, None).await;
+        assert_eq!(recovered.as_deref(), Some(if failover { second } else { first }));
+    }
+}
+
 #[test]
 fn handle_header_response_records_session() {
     let store = SessionStore::new(100, Duration::from_secs(3600), config::EvictionPolicy::Lru);

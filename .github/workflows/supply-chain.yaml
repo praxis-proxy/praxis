@@ -21,7 +21,7 @@ jobs:
   audit:
     permissions:
       contents: read
-    uses: praxis-proxy/conventions/.github/workflows/supply-chain.yaml@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+    uses: praxis-proxy/conventions/.github/workflows/supply-chain.yaml@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
     secrets:
       PRAXIS_BOT_APP_ID: ${{ secrets.PRAXIS_BOT_APP_ID }}
       PRAXIS_BOT_APP_PRIVATE_KEY: ${{ secrets.PRAXIS_BOT_APP_PRIVATE_KEY }}

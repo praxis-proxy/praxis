@@ -138,7 +138,6 @@ pub(in crate::http) enum PreReadStop {
 /// The accumulated body is stored in `ctx.pre_read_body` for later
 /// forwarding by `request_body_filter`.
 #[cfg(feature = "pingora")]
-#[expect(clippy::large_stack_frames, reason = "Pingora session and filter state are large")]
 pub(super) async fn pre_read_body(
     pipeline: &FilterPipeline,
     session: &mut Session,

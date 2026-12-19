@@ -112,7 +112,6 @@ impl Drop for Release {
     clippy::too_many_lines,
     reason = "body capture, the race, and the client response stay on one path"
 )]
-#[expect(clippy::large_stack_frames, reason = "Pingora session types are large")]
 pub(in crate::http) async fn dispatch(
     pipeline: &FilterPipeline,
     session: &mut Session,
@@ -455,10 +454,6 @@ async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>, is_primary: bool
 /// response, including a 5xx, is classified from its status. Admission, an
 /// already-open circuit, a local request error, and a body that is too large
 /// to buffer are not evidence about that endpoint.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the exchange future is built on the stack before it is boxed"
-)]
 async fn exchange(
     plan: &AttemptPlan,
     upstream: &Upstream,

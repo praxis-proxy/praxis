@@ -532,7 +532,6 @@ fn start_h2_uploads(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    clippy::large_stack_frames,
     reason = "the coordinated H2 exchange keeps its stream handles together; its future is boxed by the caller"
 )]
 async fn paused_uploads(

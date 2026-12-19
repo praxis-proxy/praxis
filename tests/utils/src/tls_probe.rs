@@ -719,8 +719,11 @@ fn push_extension(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) {
 /// Decode a byte string of big-endian `u16`.
 fn u16s(bytes: &[u8]) -> Vec<u16> {
     bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_be_bytes)
         .collect()
 }
 

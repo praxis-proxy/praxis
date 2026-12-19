@@ -24,9 +24,9 @@ inputs:
     default: "true"
   require-certified:
     description: >-
-      Fail the attestation unless the module build the host and the image
-      carry is on an active CMVP certificate; otherwise a build in
-      validation is a warning.
+      Fail the attestation unless the host and image module builds are
+      covered by an active CMVP certificate. By default, other builds
+      produce a warning.
     default: "false"
 
 runs:
@@ -35,7 +35,7 @@ runs:
       # cargo-fips-check (make fips-host-check) and xtask (make
       # fips-runtime-probe) compile on the host; the suites do not.
     - name: Set up Rust
-      uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+      uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
       with:
         cache-suffix: fips-host
         cache-target: "false"
