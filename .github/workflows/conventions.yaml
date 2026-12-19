@@ -12,7 +12,7 @@ name: Coding Conventions
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, edited, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions: {}
 
@@ -25,10 +25,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@92a5d9e0f794d06aebeb92866bd8066cd3db4f7b # conventions PR #67
+    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@8c76b333791fccbc8fb437f031ce2cc0997ba41b # conventions PR #84
     with:
       max-additions: 500
-      conventions-doc: docs/developing/conventions.md
       commit-subject-pattern: '^(build|chore|ci|docs|feat|fix|perf|refactor|test)(\(.+\))?!?: .{1,72}$'
       commit-subject-max-length: 0
       dco-check: false
