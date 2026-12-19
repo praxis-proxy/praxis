@@ -387,6 +387,11 @@ bind, and uses only configured names and fixed values. Filters can read the
 applied alias for the current exchange through
 `HttpFilterContext::bound_credential_name()`.
 
+Anyone who can scrape the metrics listener can see configured secret
+aliases, cluster names and outcome counts for recorded binds. Review
+scrape access before upgrading and restrict it to readers authorized
+to see this metadata. The counter never includes credential values.
+
 #### Background refresh
 
 The `policy` filter publishes these after each background refresh of the
