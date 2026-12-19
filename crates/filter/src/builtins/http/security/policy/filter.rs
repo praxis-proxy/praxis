@@ -3530,32 +3530,6 @@ impl PolicyFilter {
         state.response_status = Some(status);
     }
 
-    /// Whether the final response is complete when its headers are delivered.
-    fn response_ends_at_headers(ctx: &HttpFilterContext<'_>) -> bool {
-        let Some(response) = ctx.response_header.as_ref() else {
-            return false;
-        };
-        if response.status.is_informational() {
-            return false;
-        }
-        if ctx.upstream_head_ended_stream || crate::bodyless_response(response.status, &ctx.request.method) {
-            return true;
-        }
-        if response.headers.contains_key(http::header::TRANSFER_ENCODING) {
-            return false;
-        }
-        let mut values = response.headers.get_all(http::header::CONTENT_LENGTH).iter();
-        let Some(first) = values.next() else {
-            return false;
-        };
-        std::iter::once(first).chain(values).all(|value| {
-            value
-                .to_str()
-                .ok()
-                .is_some_and(|value| value.split(',').all(|part| part.trim() == "0"))
-        })
-    }
-
     /// Run the configured generic HTTP response hook, when present.
     async fn dispatch_http_response_hook(
         &self,
@@ -3614,7 +3588,7 @@ impl PolicyFilter {
         let kind = self.classify_inference_response(ctx, event_stream);
         state_mut(ctx).inference_response_kind = kind;
         if kind == InferenceResponseKind::Streamed
-            && !Self::response_ends_at_headers(ctx)
+            && !InferenceResponseHead::ends_at_headers(ctx)
             && self.stream_requires_completion(ctx)
         {
             let violation = PluginViolation::new(
@@ -3669,7 +3643,7 @@ impl PolicyFilter {
                 .response_header
                 .as_ref()
                 .is_some_and(|response| response.status.is_success())
-            && !Self::response_ends_at_headers(ctx)
+            && !InferenceResponseHead::ends_at_headers(ctx)
             && Self::response_is_json(ctx);
         if json {
             InferenceResponseKind::DeclaredJson
@@ -4379,7 +4353,7 @@ impl HttpFilter for PolicyFilter {
             return Ok(FilterAction::Reject(rejection));
         }
         Self::snapshot_response_context(ctx);
-        if Self::response_ends_at_headers(ctx) {
+        if InferenceResponseHead::ends_at_headers(ctx) {
             self.report_llm_output(ctx, None).await;
             if self.entity_routes && self.llm_post {
                 return Box::pin(self.dispatch_llm_response_context(ctx)).await;

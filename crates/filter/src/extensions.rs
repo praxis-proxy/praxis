@@ -46,24 +46,65 @@ pub struct ClientResponseHeadersCommitted;
 #[derive(Clone, Copy, Debug)]
 pub struct ResponseTrailersPending;
 
-/// Media type of the original response head, before response filters can edit it.
+/// Media type and framing of the original response head, before response filters can edit it.
 #[cfg(feature = "policy-engine")]
 #[derive(Default)]
 pub(crate) struct InferenceResponseHead {
     /// Whether the upstream declared SSE. No value until the response phase runs.
     event_stream: Option<bool>,
+    /// Whether the upstream response was already complete before header edits.
+    ended: bool,
 }
 
 #[cfg(feature = "policy-engine")]
 impl InferenceResponseHead {
     /// Capture the original response when an inference filter requested it.
     pub(crate) fn capture(ctx: &mut crate::HttpFilterContext<'_>) {
+        if ctx.extensions.get::<Self>().is_none() {
+            return;
+        }
+        let ended = Self::original_ends_at_headers(ctx);
         if let Some(original) = ctx.extensions.get_mut::<Self>() {
+            original.ended = ended;
             original.event_stream = ctx
                 .response_header
                 .as_ref()
                 .map(|response| Self::headers_are_event_stream(&response.headers));
         }
+    }
+
+    /// Use original framing when the pipeline has captured the response.
+    pub(crate) fn ends_at_headers(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .filter(|head| head.event_stream.is_some())
+            .map_or_else(|| Self::original_ends_at_headers(ctx), |head| head.ended)
+    }
+
+    /// Whether the final response is complete when its headers are delivered.
+    fn original_ends_at_headers(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        let Some(response) = ctx.response_header.as_ref() else {
+            return false;
+        };
+        if response.status.is_informational() {
+            return false;
+        }
+        if ctx.upstream_head_ended_stream || crate::bodyless_response(response.status, &ctx.request.method) {
+            return true;
+        }
+        if response.headers.contains_key(http::header::TRANSFER_ENCODING) {
+            return false;
+        }
+        let mut values = response.headers.get_all(http::header::CONTENT_LENGTH).iter();
+        let Some(first) = values.next() else {
+            return false;
+        };
+        std::iter::once(first).chain(values).all(|value| {
+            value
+                .to_str()
+                .ok()
+                .is_some_and(|value| value.split(',').all(|part| part.trim() == "0"))
+        })
     }
 
     /// Use the original media type, or the current one when invoked directly.
