@@ -362,7 +362,8 @@ impl ProxyHttp for PingoraHttpHandler {
             }
             connect::set_forward_host(session)?;
         }
-        if Box::pin(request_filter::execute(&pipeline, session, ctx)).await? {
+        let read_timeout = self.downstream_read_timeout;
+        if Box::pin(request_filter::execute(&pipeline, session, ctx, read_timeout)).await? {
             return Ok(true);
         }
         // Forward-proxy egress for absolute-form plain requests; every other
