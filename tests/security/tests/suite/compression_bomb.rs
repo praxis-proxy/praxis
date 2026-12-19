@@ -107,10 +107,10 @@ fn encoded_response_ceiling_counts_gzip_bytes_not_decompressed_bytes() {
         } else {
             assert_eq!(
                 response.status,
-                Some(500),
-                "the upstream body failed before committing headers"
+                Some(502),
+                "the response limit was exceeded before headers were committed"
             );
-            assert_eq!(response.completion, Some(H1Completion::ContentLength));
+            praxis_test_utils::assert_buffered_response_rejected(&response, &received);
             assert!(response.headers.iter().all(|(name, _)| name != "content-encoding"));
             assert!(!received.starts_with(&GZIP_1MB_ZEROS[..2]));
             assert!(received.len() <= limit);
