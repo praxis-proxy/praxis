@@ -188,6 +188,17 @@ impl PipelineFilter {
         }
     }
 
+    /// Check request scope against the current binding and selected endpoint.
+    pub(super) fn request_matches(&self, ctx: &crate::HttpFilterContext<'_>) -> bool {
+        self.conditions.is_empty()
+            || crate::condition::should_execute_bound_selected(
+                &self.conditions,
+                ctx.request,
+                ctx.bound_upstream_view(),
+                super::http_utils::ctx_selected_upstream(ctx),
+            )
+    }
+
     /// Whether any request condition on this filter gates on `bound_upstream`.
     ///
     /// Only request-phase conditions are consulted: a response-phase

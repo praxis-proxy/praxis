@@ -424,6 +424,21 @@ async fn on_request(
 }
 ```
 
+### Record interrupted requests
+
+Return `true` from `HttpFilter::produces_deferred_records` and implement
+`emit_deferred_record` to record early failures and interrupted response
+streams. The hook receives a read-only context and the written status
+(`0` if none). Use a bounded queue with `try_send`. A failed enqueue leaves
+the response, other producers and the access log unchanged. If a body
+hook can emit before a later hook fails, keep a flag in the invocation's
+filter state and check it before emitting again.
+
+Request conditions apply even if an earlier filter stopped the request
+before your hook ran. A branch producer runs only for a branch invocation
+that executed. To observe both successful and failed requests for executed
+invocations, use `observes_request_completion` and `on_request_complete`.
+
 ### Bound and cancel-safe awaits in `on_response_body`
 
 `on_response_body` is async, but the proxy path puts no timeout on it: wrap

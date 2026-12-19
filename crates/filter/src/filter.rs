@@ -307,22 +307,34 @@ pub trait HttpFilter: Send + Sync {
         false
     }
 
-    /// Claim the request's deferred access record from the logging phase.
+    /// Opt into [deferred records] for incomplete listener requests.
     ///
-    /// The access log normally emits from its own completion hooks, but
-    /// some responses never reach them: a request rejected before the
-    /// upstream, a stream aborted mid-body, or a gRPC response whose
-    /// body ends with trailers rather than an end-of-stream body chunk.
-    /// The protocol logging phase supplies late facts such as `grpc-status`.
+    /// Use [request completion] instead to observe both success and failure
+    /// for invocations that actually ran.
     ///
-    /// The pipeline calls this only on the first top-level `access_log`
-    /// instance whose own request conditions match, with that instance's
-    /// `current_filter_id` bound for the call. Other filters, including
-    /// independent event publishers, do not participate in this dispatch.
+    /// [deferred records]: Self::emit_deferred_record
+    /// [request completion]: Self::on_request_complete
+    fn produces_deferred_records(&self) -> bool {
+        false
+    }
+
+    /// Emit a best-effort record when delivery ends before normal completion.
     ///
-    /// Return `true` when the access record is claimed, including when
-    /// sampling or emit conditions suppress it; `false` permits the protocol's
-    /// fixed-shape access-log fallback. Other filters leave the default.
+    /// The pipeline calls each [producer] whose request conditions match,
+    /// even if an early failure prevented its top-level request hook from
+    /// running. Branch producers must have run in the request phase.
+    /// Independent producers use the same [response scope] as completion
+    /// observers. The context carries this invocation's state and any late
+    /// gRPC status. A zero status means no response status was written.
+    ///
+    /// Do not block or panic. Use a bounded, nonblocking sink and return
+    /// `false` if it cannot accept a record. Neither result stops other
+    /// producers or changes the response. Only the first matching top-level
+    /// `access_log` can claim the shared access record. It returns `true`
+    /// even when sampling suppresses that record.
+    ///
+    /// [producer]: Self::produces_deferred_records
+    /// [response scope]: FilterPipeline::emit_request_completion
     fn emit_deferred_record(&self, _ctx: &HttpFilterContext<'_>, _status: u16) -> bool {
         false
     }

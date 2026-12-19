@@ -38,6 +38,7 @@ pub(crate) mod build_branch;
 pub(crate) mod catalog;
 mod checks;
 mod clusters;
+mod deferred;
 pub(crate) mod evaluate;
 mod extension;
 pub(crate) mod filter;
@@ -740,9 +741,7 @@ impl FilterPipeline {
     /// Whether any filter of `type_name` has request conditions matching the
     /// request carried by `ctx` (an unconditional entry always matches).
     ///
-    /// Used by protocol-level fallbacks that emit on a filter's behalf, so
-    /// an operator's `when`/`unless` scoping is honored outside the normal
-    /// request phase. Evaluates against both the request's bound-upstream view
+    /// Evaluates against both the request's bound-upstream view
     /// and the load balancer's published selection carried by `ctx`, so
     /// `bound_upstream` and `selected_upstream` predicates are honored on the
     /// fallback path exactly as during the normal request phase. The selection
@@ -752,33 +751,9 @@ impl FilterPipeline {
     /// predicate against an empty view and mis-gate the fallback record. Absent
     /// metadata still fails closed.
     pub fn filter_request_conditions_match(&self, type_name: &str, ctx: &crate::HttpFilterContext<'_>) -> bool {
-        let bound = ctx.bound_upstream_view();
-        let selected = http_utils::ctx_selected_upstream(ctx);
         self.filters
             .iter()
-            .filter(|pf| pf.filter.name() == type_name)
-            .any(|pf| crate::condition::should_execute_bound_selected(&pf.conditions, ctx.request, bound, selected))
-    }
-
-    /// Let the first eligible access-log instance claim an incomplete
-    /// request's one fallback record.
-    pub fn emit_deferred_access_record(&self, ctx: &mut crate::HttpFilterContext<'_>, status: u16) -> bool {
-        for entry in self.filters.iter().filter(|entry| entry.filter.name() == "access_log") {
-            let eligible = crate::condition::should_execute_bound_selected(
-                &entry.conditions,
-                ctx.request,
-                ctx.bound_upstream_view(),
-                http_utils::ctx_selected_upstream(ctx),
-            );
-            if !eligible {
-                continue;
-            }
-            let invocation = entry.enter(ctx);
-            let claimed = entry.filter.emit_deferred_record(&invocation, status);
-            drop(invocation);
-            return claimed;
-        }
-        false
+            .any(|entry| entry.filter.name() == type_name && entry.request_matches(ctx))
     }
 
     /// Whether a listener access log saw a bodyless response that still needs its final status.
@@ -1201,41 +1176,37 @@ fn pipeline_has_request_completion_observer(filters: &[PipelineFilter]) -> bool 
     has_observer
 }
 
-/// Deliver one terminal hook with the entry's invocation identity bound.
-#[expect(
-    clippy::too_many_lines,
-    reason = "final response evidence and fallback scope are checked together"
-)]
-fn emit_completion_entry(entry: &PipelineFilter, ctx: &mut crate::HttpFilterContext<'_>, status: u16) {
-    if !entry.filter.observes_request_completion() {
-        return;
-    }
-    let decision = ctx
+/// Match a terminal hook to its final response, or just the written status if available.
+fn completion_response_matches(entry: &PipelineFilter, ctx: &crate::HttpFilterContext<'_>, status: u16) -> bool {
+    if let Some(decision) = ctx
         .extensions
         .get::<CompletionResponseHooks>()
-        .and_then(|hooks| hooks.decision(entry.filter_id));
-    if decision == Some(false) {
-        return;
+        .and_then(|hooks| hooks.decision(entry.filter_id))
+    {
+        return decision;
     }
-    if decision.is_none() && !entry.response_conditions.is_empty() {
-        let needs_unknown_headers = entry.response_conditions.iter().any(|condition| {
-            let (praxis_core::config::ResponseCondition::When(scope)
-            | praxis_core::config::ResponseCondition::Unless(scope)) = condition;
-            scope.headers.is_some() || scope.headers_present.is_some()
-        });
-        if needs_unknown_headers {
-            return;
-        }
-        let Ok(written) = ::http::StatusCode::from_u16(status) else {
-            return;
-        };
-        if !crate::condition::should_execute_response_ref(
-            &entry.response_conditions,
-            written,
-            &::http::HeaderMap::new(),
-        ) {
-            return;
-        }
+    if entry.response_conditions.is_empty() {
+        return true;
+    }
+    let needs_unknown_headers = entry.response_conditions.iter().any(|condition| {
+        let (praxis_core::config::ResponseCondition::When(scope)
+        | praxis_core::config::ResponseCondition::Unless(scope)) = condition;
+        scope.headers.is_some() || scope.headers_present.is_some()
+    });
+    !needs_unknown_headers
+        && ::http::StatusCode::from_u16(status).is_ok_and(|written| {
+            crate::condition::should_execute_response_ref(
+                &entry.response_conditions,
+                written,
+                &::http::HeaderMap::new(),
+            )
+        })
+}
+
+/// Deliver one terminal hook with the entry's invocation identity bound.
+fn emit_completion_entry(entry: &PipelineFilter, ctx: &mut crate::HttpFilterContext<'_>, status: u16) {
+    if !entry.filter.observes_request_completion() || !completion_response_matches(entry, ctx, status) {
+        return;
     }
     let mut invocation = entry.enter(ctx);
     let _activity = crate::metrics::FilterActivity::new(entry.filter.name());

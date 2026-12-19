@@ -70,15 +70,8 @@ impl AnyFilter {
         self.http().is_some_and(HttpFilter::consumes_bound_upstream)
     }
 
-    /// Forward a deferred access-record claim to the selected HTTP filter.
-    ///
-    /// The pipeline selects only the first top-level `access_log` instance
-    /// whose own request conditions match and binds its invocation identity
-    /// before calling this method. This forwarding method does not select
-    /// eligible filters or bind their identity itself.
-    ///
-    /// Returns whether the access record was claimed, even if sampling or
-    /// emit conditions suppress it. Transport filters cannot claim an HTTP record.
+    /// Forward a deferred record with the invocation identity bound by the pipeline.
+    /// Transport filters produce no HTTP records.
     pub fn emit_deferred_record(&self, ctx: &crate::HttpFilterContext<'_>, status: u16) -> bool {
         self.http()
             .is_some_and(|filter| filter.emit_deferred_record(ctx, status))
@@ -99,6 +92,11 @@ impl AnyFilter {
         if let Self::Http(filter) = self {
             filter.on_request_complete(ctx, status);
         }
+    }
+
+    /// Whether this HTTP filter produces records when delivery is interrupted.
+    pub fn produces_deferred_records(&self) -> bool {
+        self.http().is_some_and(HttpFilter::produces_deferred_records)
     }
 
     /// The protocol level this filter operates at.
