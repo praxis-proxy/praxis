@@ -617,13 +617,19 @@ pub(in crate::http) async fn run_pipeline(
     // routing authority from a previous request phase.
     ctx.pre_read_mutations = Vec::new();
     ctx.structured_metadata = structured_metadata;
-    ctx.metrics_cluster_shared = cluster.as_ref().map(|c| ::metrics::SharedString::from(Arc::clone(c)));
-    ctx.metrics_cluster.clone_from(&cluster);
 
-    // Templating runs here, at the single point where the route label is
-    // set, so the OTel `http.route` attribute read from the same field
-    // later cannot disagree with the metric.
-    ctx.metrics_route = templated_route(pipeline, ctx, metrics_route);
+    // A CONNECT dials its own destination. Keep the selected peer for
+    // cleanup below, but omit the route and cluster from metrics and spans.
+    if ctx.extensions.get::<praxis_filter::ClusterNotContacted>().is_some() {
+        ctx.metrics_cluster_shared = None;
+        ctx.metrics_cluster = None;
+        ctx.metrics_route = None;
+    } else {
+        ctx.metrics_cluster_shared = cluster.as_ref().map(|c| ::metrics::SharedString::from(Arc::clone(c)));
+        ctx.metrics_cluster.clone_from(&cluster);
+        ctx.metrics_route = templated_route(pipeline, ctx, metrics_route);
+    }
+
     ctx.response_body_mode =
         clamp_body_mode_to_ceiling(response_body_mode, baseline_response_body_mode, pipeline.buffer_cap());
 
