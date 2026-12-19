@@ -23,7 +23,7 @@ the core crate and through the proxy.
 
 ```console
 cargo test -p praxis-proxy-core --lib reserved_headers
-cargo test -p praxis-tests-integration --test suite -- security::reserved_
+cargo test -p praxis-tests-integration --test suite -- security::reserved_ security::filter_
 ```
 
 Enable the feature under test and check that the intended tests ran.
