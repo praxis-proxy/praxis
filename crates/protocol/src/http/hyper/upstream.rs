@@ -38,6 +38,7 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
+        metrics_util::start_upstream_attempt,
         retry_util::connect_failure_retry,
         upstream_peer::prepare_attempt,
         upstream_request::reseed_retry_body,
@@ -159,6 +160,7 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
         .map_err(|err| Failure::peer(&err))?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
     peer.trust_anchors.clone_from(&listener.trust_anchors);
+    start_upstream_attempt(&mut flight.ctx);
     open_attempt_at(&peer.address.ip().to_string(), peer.address.port(), &mut flight.ctx);
     Ok(peer)
 }

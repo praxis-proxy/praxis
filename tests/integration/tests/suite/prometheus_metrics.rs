@@ -277,11 +277,14 @@ insecure_options:
 
     // Wait for the first refused connect, bind the backend, then release
     // the retry gate so the blocked retry can succeed.
-    drop(wait_for_metric(
+    let attempts = format!("praxis_upstream_attempts_total{{cluster=\"{CLUSTER}\"");
+    let before_retry = wait_for_metric(
         &admin,
         &format!("praxis_upstream_connect_failures_total{{cluster=\"{CLUSTER}\"}}"),
         Duration::from_secs(5),
-    ));
+    );
+    assert!(before_retry.contains(&format!("{attempts},attempt=\"initial\"}} 1")));
+    assert!(!before_retry.contains(&format!("{attempts},attempt=\"retry\"}}")));
     start_bind_tx.send(()).expect("start backend bind");
     bound_rx
         .recv_timeout(Duration::from_secs(2))

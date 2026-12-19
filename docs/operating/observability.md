@@ -476,6 +476,41 @@ names is labeled `endpoint="forward_proxy"`, because the client picks the
 destination and per-address labels would grow without bound. A request the
 pipeline routes to a cluster keeps that endpoint's configured address.
 
+#### `praxis_upstream_attempts_total` (counter)
+
+HTTP upstream attempts by `cluster` and `attempt` (`initial` or `retry`).
+This counter excludes requests handled by Pingora's hedge dispatcher,
+including the initial attempt.
+
+Each attempt counts when Praxis has a peer and is about to open or reuse a
+connection. A refused connection counts. [Address fallback] to a second IP
+of the same endpoint stays within that attempt. A retry that stops during
+backoff, endpoint selection, or DNS resolution adds nothing.
+
+[Address fallback]: ../architecture/pingora-handler-lifecycle.md#upstream_peer
+
+#### `praxis_http_retried_requests_total` (counter)
+
+Each HTTP request that started at least one retry counts once at completion,
+grouped by `cluster` and the client's `status_class`. The class is the same as
+for `praxis_http_requests_total`, including `unknown` when Praxis wrote no
+status. Requests that finish on the first attempt add nothing here.
+
+`praxis_upstream_retries_total{result="success"}` counts successful retry
+connections, including reused connections. Three consecutive `503` responses
+can therefore record two connection successes, two retry attempts and one
+retried request with `status_class="5xx"`.
+
+Try the [retry outcomes example]. To compare recoveries (`2xx`) with errors
+(`5xx`) for each cluster, keep the `cluster` and `status_class` labels enabled
+and group the request rate by both.
+
+[retry outcomes example]: ../../examples/configs/observability/retry-outcomes.yaml
+
+```promql
+sum by (cluster, status_class) (rate(praxis_http_retried_requests_total[5m]))
+```
+
 ### TCP Connection Metrics
 
 Recorded for every TCP connection. Every TCP metric carries `listener`
