@@ -148,14 +148,11 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
         let error = result.and_then(Result::err);
         error.map(|end| exchange_failed(flight, upload, end))
     };
+    let earlier = |at: Instant| deadline.is_some_and(|end| at < end);
+    let timed_out = matches!(&outcome, Some(Outcome::Failed(err)) if err.read_due.is_some_and(earlier));
     outcome
-        .filter(|result| deadline.is_none_or(|end| timely(result, end)))
+        .filter(|_| timed_out || deadline.is_none_or(|end| Instant::now() < end))
         .unwrap_or_else(|| Outcome::Failed(local_expiry(&mut flight.ctx)))
-}
-
-/// A read timer can fire before the RPC cutoff even when both timers are polled late.
-fn timely(outcome: &Outcome, end: Instant) -> bool {
-    Instant::now() < end || matches!(outcome, Outcome::Failed(failure) if failure.read_due.is_some_and(|at| at < end))
 }
 
 /// Choose this attempt's upstream and resolve it into a peer to dial.
@@ -270,7 +267,16 @@ async fn exchange(
             .extensions
             .insert(praxis_filter::UpstreamForwardedEndpoint(Arc::clone(&upstream.address)));
     }
-    Box::pin(super::exchange::send_until_head(upload, flight, session, timeouts)).await
+    Box::pin(super::exchange::send_until_head(upload, flight, session, timeouts)).await?;
+    // The next deadline check can skip response processing entirely.
+    #[cfg(test)]
+    tests::expire_at_head(&mut flight.ctx);
+    let status = session.response_head().map_err(UploadEnd::upstream)?.status;
+    if status >= 200 && grpc_deadline(&flight.ctx).is_some_and(|end| Instant::now() < end) {
+        flight.ctx.upstream_response_status = Some(status);
+        flight.ctx.response_endpoint_index = flight.ctx.selected_endpoint_index;
+    }
+    Ok(())
 }
 
 /// Decide what follows an exchange that ended before a usable head.
@@ -608,6 +614,65 @@ mod tests {
             matches!(&connected, Err(Outcome::Failed(failure)) if failure.kind == FailureKind::ConnectRefused),
             "a retry would resend part of the body, so the connect failure stands"
         );
+    }
+
+    /// Advance the request deadline to the moment the upstream head arrives.
+    #[derive(Clone, Copy)]
+    struct ExpireAtHead;
+
+    /// Simulate a delayed wake without relying on the network or a short sleep.
+    pub(super) fn expire_at_head(ctx: &mut PingoraRequestCtx) {
+        if ctx.extensions.remove::<ExpireAtHead>().is_some() {
+            let deadline = praxis_core::grpc::GrpcDeadline::new(Instant::now(), false, true);
+            ctx.extensions.insert(deadline);
+        }
+    }
+
+    /// Start a second attempt with a final status already recorded on the first endpoint.
+    async fn retrying_a_failure(late: bool) -> (Flight, Upload, Client) {
+        let (mut flight, upload, client) = routed_to_two_endpoints().await;
+        flight.ctx.upstream_for_retry = flight.ctx.upstream.take();
+        flight.ctx.selected_endpoint_index = Some(1);
+        flight.ctx.response_endpoint_index = Some(0);
+        flight.ctx.upstream_response_status = Some(502);
+        if late {
+            flight.ctx.extensions.insert(ExpireAtHead);
+        }
+        let end = Instant::now().checked_add(Duration::from_secs(60)).unwrap();
+        let deadline = praxis_core::grpc::GrpcDeadline::new(end, false, true);
+        flight.ctx.extensions.insert(deadline);
+        (flight, upload, client)
+    }
+
+    #[tokio::test]
+    async fn accepted_final_status_tracks_the_endpoint_before_the_response_gate() {
+        let unavailable = b"HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\n\r\n".as_slice();
+        let switching = b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: x\r\n\r\n".as_slice();
+        for (wire, late, status) in [
+            (unavailable, false, 503),
+            (unavailable, true, 502),
+            (switching, false, 502),
+        ] {
+            let (mut flight, mut upload, _client) = retrying_a_failure(late).await;
+            let listener = listener_shared();
+            let upstream = Upstream::answering(wire).await;
+            let mut session = listener
+                .connector
+                .connect(&upstream.peer(), Duration::from_secs(5))
+                .await
+                .unwrap();
+            let timeouts = Timeouts {
+                read: None,
+                write: None,
+            };
+            assert!(exchange(&mut flight, &mut session, &mut upload, timeouts).await.is_ok());
+            let head = response::head(&listener, &mut flight, session, &upload, None);
+            assert!(race_deadline(Some(Instant::now()), Box::pin(head)).await.is_none());
+            assert!(!flight.ctx.response_phase_done);
+            assert!(flight.ctx.extensions.get::<ExpireAtHead>().is_none());
+            assert_eq!(flight.ctx.upstream_response_status, Some(status));
+            assert_eq!(flight.ctx.response_endpoint_index, Some(usize::from(status == 503)));
+        }
     }
 
     #[tokio::test]
