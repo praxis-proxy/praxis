@@ -177,6 +177,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   client that only closes its write side still gets a terminal response.
   (#1780)
 
+- Custom HTTP filters can opt into `emit_deferred_record` with
+  `produces_deferred_records` to record interrupted requests. Each matching
+  producer runs independently of access logging and its sampling (#1228).
+
 - Custom filters can await I/O directly in `on_response_body`. Replace a
   `tokio::task::block_in_place` plus `Handle::block_on` bridge with an
   `.await` wrapped in `tokio::time::timeout`, one filter at a time: the proxy

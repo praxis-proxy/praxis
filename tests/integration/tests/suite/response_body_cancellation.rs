@@ -64,6 +64,9 @@ enum Event {
     /// The hook started waiting.
     Parked,
 
+    /// The deferred producer saw the request state after cancellation.
+    Deferred,
+
     /// The hook was dropped while waiting.
     Dropped,
 
@@ -112,6 +115,14 @@ struct ParkingFilter {
 impl HttpFilter for ParkingFilter {
     fn name(&self) -> &'static str {
         "parking"
+    }
+
+    fn emit_deferred_record(&self, ctx: &HttpFilterContext<'_>, _status: u16) -> bool {
+        ctx.extensions.get::<Marked>().is_some() && self.events.send(Event::Deferred).is_ok()
+    }
+
+    fn produces_deferred_records(&self) -> bool {
+        true
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
@@ -647,6 +658,11 @@ async fn assert_cancelled_with_state(events: &mut mpsc::UnboundedReceiver<Event>
             metadata: Some("kept".to_owned()),
         },
         "state set before the hook parked reaches completion observers"
+    );
+    assert_eq!(
+        next_event(events).await,
+        Event::Deferred,
+        "the interrupted request also reaches the deferred producer without an access log"
     );
 }
 

@@ -1,7 +1,7 @@
 # Access Logging
 #
-# Structured JSON logging with sampling; logs ~10% of
-# requests.
+# Logs about 10% of completed requests as structured JSON.
+# Interrupted requests bypass sampling.
 # request_id ensures each log line has a correlation ID.
 # access_log emits method, path, status, and timing.
 #

@@ -5,6 +5,7 @@
 
 mod activity_metrics;
 mod body_participation;
+mod deferred;
 
 use std::{
     collections::HashMap,

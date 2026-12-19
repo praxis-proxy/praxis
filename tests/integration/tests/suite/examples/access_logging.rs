@@ -7,13 +7,15 @@ use std::{
     collections::HashMap,
     io::{BufReader, Read as _, Write as _},
     net::TcpStream,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
+use praxis_filter::{FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter, HttpFilterContext};
 use praxis_test_utils::{
     PraxisProcess, ProcessLogCursor, free_port, http_get, http_send, parse_body, parse_header, parse_status,
     read_h1_response, read_http_request, spawn_raw_http_backend, start_backend_with_shutdown, start_full_proxy,
-    start_proxy, start_tcp_tagged_backend, wait_for_tcp,
+    start_full_proxy_with_registry, start_proxy, start_tcp_tagged_backend, wait_for_tcp,
 };
 
 // -----------------------------------------------------------------------------
@@ -23,7 +25,7 @@ use praxis_test_utils::{
 #[test]
 fn access_log_early_hints_then_aborted_final_response() {
     for abort in [false, true] {
-        let (release, received_prefix) = std::sync::mpsc::channel();
+        let (release, received_prefix) = mpsc::channel();
         let (backend_port, backend_thread) = spawn_raw_http_backend(move |mut stream| {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             read_http_request(&mut stream);
@@ -55,11 +57,13 @@ fn access_log_early_hints_then_aborted_final_response() {
         for chain in &mut config.filter_chains {
             for entry in &mut chain.filters {
                 if entry.filter_type == "access_log" {
-                    entry
-                        .config
-                        .as_mapping_mut()
-                        .unwrap()
-                        .insert("sample_rate".into(), 1.0.into());
+                    if !abort {
+                        entry
+                            .config
+                            .as_mapping_mut()
+                            .unwrap()
+                            .insert("sample_rate".into(), 1.0.into());
+                    }
                     entry.config.as_mapping_mut().unwrap().insert(
                         "sink".into(),
                         serde_yaml::from_str(&format!("type: file\npath: {}", log_path.display())).unwrap(),
@@ -67,7 +71,8 @@ fn access_log_early_hints_then_aborted_final_response() {
                 }
             }
         }
-        let proxy = start_full_proxy(&config);
+        let (registry, records) = add_deferred_producers(&mut config);
+        let proxy = start_full_proxy_with_registry(&config, &registry);
         wait_for_tcp(proxy.addr());
         let mut socket = TcpStream::connect(proxy.addr()).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -130,6 +135,49 @@ fn access_log_early_hints_then_aborted_final_response() {
             .expect("one final access record");
         let record: serde_json::Value = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
         assert_eq!(record["status"], "200", "103 must not consume the record");
+        if abort {
+            let first = records.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = records.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!((first.1, second.1), (200, 200));
+            assert_ne!(first.0, second.0, "both independent sinks must receive the record");
+        }
+        assert!(
+            matches!(
+                records.recv_timeout(Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "only the interrupted response produces deferred records, once per sink"
+        );
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 1);
+    }
+}
+
+#[test]
+fn deferred_producers_observe_scoped_early_rejections_without_an_access_log() {
+    let backend = start_backend_with_shutdown("unused");
+    let mut config = super::load_example_config(
+        "observability/access-logging.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let (registry, records) = add_deferred_producers(&mut config);
+    let filters = &mut config.filter_chains[0].filters;
+    filters.retain(|entry| entry.filter_type != "access_log");
+    for entry in filters.iter_mut().filter(|entry| entry.filter_type == "publisher") {
+        entry.conditions = serde_yaml::from_str("- when: {path_prefix: /included}").unwrap();
+    }
+    filters.insert(0, serde_yaml::from_str("filter: ip_acl\ndeny: [127.0.0.0/8]").unwrap());
+    let proxy = start_full_proxy_with_registry(&config, &registry);
+    wait_for_tcp(proxy.addr());
+
+    assert_eq!(http_get(proxy.addr(), "/excluded", None).0, 403);
+    assert!(matches!(
+        records.recv_timeout(Duration::from_millis(150)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert_eq!(http_get(proxy.addr(), "/included", None).0, 403);
+    for _ in 0..2 {
+        assert_eq!(records.recv_timeout(Duration::from_secs(5)).unwrap().1, 403);
     }
 }
 
@@ -365,4 +413,60 @@ fn tcp_access_log_example_forwards_tcp_traffic() {
         text.contains("select 1"),
         "tcp-access-log example should echo the payload, got: {text}"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+/// The active invocation and the status committed to the client.
+type DeferredRecord = (usize, u16);
+
+/// Send a best-effort record through a bounded channel.
+struct Publisher(mpsc::SyncSender<DeferredRecord>);
+
+#[async_trait::async_trait]
+impl HttpFilter for Publisher {
+    fn name(&self) -> &'static str {
+        "publisher"
+    }
+
+    fn emit_deferred_record(&self, ctx: &HttpFilterContext<'_>, status: u16) -> bool {
+        self.0.try_send((ctx.current_filter_id.unwrap(), status)).is_ok()
+    }
+
+    async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn produces_deferred_records(&self) -> bool {
+        true
+    }
+}
+
+/// A disconnected first sink must leave both later publishers and the access log intact.
+fn add_deferred_producers(
+    config: &mut praxis_core::config::Config,
+) -> (FilterRegistry, mpsc::Receiver<DeferredRecord>) {
+    let (closed, _) = mpsc::sync_channel(1);
+    let (sink, records) = mpsc::sync_channel(4);
+    let mut registry = FilterRegistry::with_builtins();
+    registry
+        .register(
+            "publisher",
+            FilterFactory::Http(Arc::new(move |settings| {
+                let sender = if settings.get("closed").is_some() {
+                    &closed
+                } else {
+                    &sink
+                };
+                Ok(Box::new(Publisher(sender.clone())))
+            })),
+        )
+        .unwrap();
+    let filters = &mut config.filter_chains[0].filters;
+    filters.insert(0, serde_yaml::from_str("filter: publisher\nclosed: true").unwrap());
+    filters.insert(1, serde_yaml::from_str("filter: publisher").unwrap());
+    filters.push(serde_yaml::from_str("filter: publisher").unwrap());
+    (registry, records)
 }
