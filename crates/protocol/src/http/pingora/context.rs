@@ -230,6 +230,10 @@ pub struct PingoraRequestCtx {
     /// incremented once from the logging hook rather than at each site.
     pub(crate) error_type: Option<&'static str>,
 
+    /// Keep the request in Pingora's drain until the context is dropped.
+    #[cfg(feature = "pingora")]
+    pub(crate) _drain: Option<tokio::sync::watch::Receiver<bool>>,
+
     /// RAII guard that decrements `praxis_http_active_requests` on drop.
     pub(crate) _active_request: Option<crate::http::pingora::metrics::ActiveRequestGuard>,
 
@@ -865,6 +869,8 @@ impl Default for PingoraRequestCtx {
             metrics_cluster_shared: None,
             metrics_route: None,
             error_type: None,
+            #[cfg(feature = "pingora")]
+            _drain: None,
             _active_request: None,
             fd_admission: None,
             upstream_connect_start: None,

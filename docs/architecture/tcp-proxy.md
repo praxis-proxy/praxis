@@ -104,9 +104,11 @@ returns, and the proxy then rejects the expired token.
 
 ### Graceful Shutdown
 
-Every forwarding variant watches a `ShutdownWatch` receiver in a
-`tokio::select!` with biased polling, so a shutdown signal wins over data
-transfer and ends the session cleanly.
+Pingora keeps forwarding established sessions after listeners stop accepting
+connections. The experimental hyper backend stops forwarding when it signals
+the listener to stop. See [Graceful Shutdown] for each backend's limits.
+
+[Graceful Shutdown]: ../operating/configuration.md#graceful-shutdown
 
 ## TLS Setup
 

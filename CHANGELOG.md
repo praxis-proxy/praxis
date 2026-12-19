@@ -127,6 +127,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.
 
+- On SIGTERM, Pingora lets HTTP requests and TCP sessions finish for up to
+  `shutdown_timeout_secs` after the readiness delay and exits early when idle.
+  Allow five more seconds for runtime shutdown. Review the
+  [shutdown budget](docs/operating/configuration.md#graceful-shutdown)
+  before rolling out.
+
 - Update the policy engine from PPE 0.8.0 to 0.9.0, including Limitador
   0.16.0. Praxis builds it from crates.io again instead of a
   praxis-proxy/policy commit, and `deny.toml` no longer allows a git source.
