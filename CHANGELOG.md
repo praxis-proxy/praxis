@@ -660,6 +660,23 @@ pipeline that routes and adds one header took about 360 ns, up from about
 
 ### Changed
 
+- **Breaking:** Body-limit `413` rejections now use shared error formatting,
+  which uses a custom formatter if a filter has already installed one. Oversized
+  `Content-Length` and `StreamBuffer` pre-read overflow are checked before
+  `on_request`. Install the formatter in `on_request_head` if the filter can
+  choose it from configuration or the request head. If the choice needs body
+  data, an early rejection can arrive before the formatter is installed.
+  Without a custom formatter, the response uses RFC 9457 Problem Details
+  (`application/problem+json`) instead of the previous
+  `{"error":"request body too large"}` JSON. Clients that parse the old
+  envelope must read `detail` instead of `error`; the text is now
+  `Request body too large` (was `request body too large`). Plain HTTP body-limit
+  responses bypass proxy compression and include `Cache-Control: no-transform`.
+
+- **Breaking:** Custom filters that construct `Rejection` with a struct literal
+  must initialize `finalized_error_envelope` to `false` for ordinary rejections.
+  `Rejection::status()` supplies that default.
+
 - **Breaking**: the `rate_limit` filter now requires `scope`, whose only
   supported value is `local`. Counters are process-local, so each replica
   enforces its own `rate` and `burst`. Add `scope: local` to existing

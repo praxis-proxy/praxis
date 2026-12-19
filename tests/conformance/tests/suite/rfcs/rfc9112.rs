@@ -63,7 +63,7 @@ filter_chains:
     assert_eq!(parse_status(&response), 413, "header admission must reject the upload");
     assert_eq!(
         parse_body(&response),
-        r#"{"error":"request body too large"}"#,
+        r#"{"type":"about:blank","title":"Payload Too Large","status":413,"detail":"Request body too large"}"#,
         "the complete response must precede EOF"
     );
     stream
