@@ -31,6 +31,7 @@ filter_chains:         # Named, reusable filter chains.
 clusters:              # Optional. Standalone cluster defs (health checks).
 admin:                 # Optional. Admin health endpoint.
 body_limits:           # Optional. Global body size ceilings.
+jobs:                  # Optional. Background queue limits (jobs-config builds).
 metrics:               # Optional. Prometheus metric collection toggles.
 runtime:               # Optional. Thread pool and logging tuning.
 shutdown_timeout_secs: # Optional. Shutdown budget (default: 30 seconds).
@@ -529,6 +530,24 @@ Rejected uploads keep their listener and runtime connection permits until
 cleanup finishes, so stalled rejected uploads can hold `max_connections`
 slots for up to 30 seconds; size for that. A configured
 `downstream_read_timeout_ms` can end a stalled read sooner.
+
+## Background jobs
+
+With the experimental `jobs-config` feature, set `jobs: {}` to start the
+background queue with defaults. Set `job_queue: default` on each listener
+whose filters may submit jobs. All opted-in listeners share one queue.
+Restart the server to change its limits.
+
+`jobs.queue_size` (100) and `jobs.max_queued_bytes` (4 MiB) apply while jobs
+wait. A submission must fit both limits. The byte limit counts the payload
+sizes filters declare in `JobSpec.payload_bytes`. It excludes runtime
+overhead and memory used by running jobs. A job releases its slot and bytes
+when a worker takes it or the queue discards it.
+
+See the [background jobs example] for custom limits, worker count and
+execution timeout.
+
+[background jobs example]: ../../examples/configs/operations/background-jobs.yaml
 
 ## Metrics
 

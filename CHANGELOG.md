@@ -150,6 +150,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the limit does not apply to that request; check that conditions name keys
   every request carries.
 
+- **Breaking:** Rust callers constructing `JobSpec` must set `payload_bytes`
+  to the payload size in bytes, or zero for a job without a payload. Waiting
+  jobs share `jobs.max_queued_bytes` (4 MiB by default). A worker releases the
+  charge on dequeue (#1816).
+
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
 - The `json_body_field` filter spends less CPU time extracting fields from
