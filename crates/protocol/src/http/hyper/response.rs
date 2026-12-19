@@ -88,6 +88,7 @@ pub(super) async fn head(
     upload: &Upload,
     read_timeout: Option<Duration>,
 ) -> Outcome {
+    flight.ctx.extensions.remove::<praxis_filter::UnprocessedServerError>();
     let mut head = match copy_head(&session, read_timeout) {
         Ok(head) => head,
         Err(failure) => {

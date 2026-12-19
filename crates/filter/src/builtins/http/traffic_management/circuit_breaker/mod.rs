@@ -351,6 +351,7 @@ impl HttpFilter for CircuitBreakerFilter {
         };
         let breaker = &active.breaker;
 
+        let skipped = ctx.extensions.get::<crate::UnprocessedServerError>().is_some();
         match ctx.response_header.as_ref() {
             Some(resp) if resp.status.is_server_error() => {
                 warn!(cluster = %active.cluster, "recording upstream failure");
@@ -360,7 +361,7 @@ impl HttpFilter for CircuitBreakerFilter {
                 debug!(cluster = %active.cluster, "recording upstream success");
                 breaker.record_success(token);
             },
-            None if ctx.upstream_reached => {
+            None if ctx.upstream_reached || (skipped && active.nested_outcome.is_none()) => {
                 // Reached the upstream but received no response header (a
                 // connect or read failure): a genuine upstream failure.
                 warn!(cluster = %active.cluster, "recording upstream failure (no response header)");

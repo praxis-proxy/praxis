@@ -46,6 +46,9 @@ pub struct ClientResponseHeadersCommitted;
 #[derive(Clone, Copy, Debug)]
 pub struct ResponseTrailersPending;
 
+/// An accepted upstream 5xx whose response phase has not started yet.
+pub struct UnprocessedServerError;
+
 /// Endpoint whose connected upstream exchange reached request forwarding.
 ///
 /// Published by an HTTP adapter after a successful connection and request-head

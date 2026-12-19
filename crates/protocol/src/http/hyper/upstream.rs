@@ -275,6 +275,9 @@ async fn exchange(
     if status >= 200 && grpc_deadline(&flight.ctx).is_some_and(|end| Instant::now() < end) {
         flight.ctx.upstream_response_status = Some(status);
         flight.ctx.response_endpoint_index = flight.ctx.selected_endpoint_index;
+        if (500..600).contains(&status) {
+            flight.ctx.extensions.insert(praxis_filter::UnprocessedServerError);
+        }
     }
     Ok(())
 }
@@ -630,8 +633,10 @@ mod tests {
 
     /// Start a second attempt with a final status already recorded on the first endpoint.
     async fn retrying_a_failure(late: bool) -> (Flight, Upload, Client) {
-        let (mut flight, upload, client) = routed_to_two_endpoints().await;
+        let breaker = "- filter: circuit_breaker\n  clusters:\n    - name: backend\n      consecutive_failures: 1\n      recovery_window_secs: 30\n";
+        let (mut flight, upload, client) = routed_with_filters(breaker).await;
         flight.ctx.upstream_for_retry = flight.ctx.upstream.take();
+        flight.ctx.upstream_contacted = true;
         flight.ctx.selected_endpoint_index = Some(1);
         flight.ctx.response_endpoint_index = Some(0);
         flight.ctx.upstream_response_status = Some(502);
@@ -644,11 +649,73 @@ mod tests {
         (flight, upload, client)
     }
 
+    /// Run cleanup and make another request to the same cluster to check the actual breaker.
+    async fn assert_breaker_after_expiry(flight: &mut Flight, open: bool) {
+        let mut next = Box::new(PingoraRequestCtx::default());
+        next.request_snapshot.clone_from(&flight.ctx.request_snapshot);
+        flight
+            .ctx
+            .extensions
+            .insert(praxis_core::grpc::GrpcDeadline::new(Instant::now(), false, true));
+        let failure = local_expiry(&mut flight.ctx);
+        flight.error = Some(failure.origin());
+        flight.complete().await;
+        let mut ctx = next.filter_context_for(&flight.pipeline, None).unwrap();
+        let action = flight.pipeline.execute_http_request(&mut ctx).await.unwrap();
+        if open {
+            assert!(
+                matches!(action, praxis_filter::FilterAction::Reject(rejection)
+                if rejection.status == 503 && rejection.headers.iter().any(|(key, value)| key == "X-Circuit-State" && value == "open")),
+                "the accepted 503 must open the circuit"
+            );
+        } else {
+            assert!(matches!(action, praxis_filter::FilterAction::Continue));
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_local_expiry_does_not_trip_the_breaker() {
+        let (mut flight, _upload, _client) = retrying_a_failure(false).await;
+        flight.ctx.upstream_response_status = None;
+        flight.ctx.response_endpoint_index = None;
+        assert_breaker_after_expiry(&mut flight, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_retried_status_does_not_trip_the_breaker_after_retry_expiry() {
+        let (mut flight, mut upload, _client) = retrying_a_failure(false).await;
+        let listener = listener_shared();
+        let upstream = Upstream::answering(b"HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\n\r\n").await;
+        let peer = upstream.peer();
+        let mut session = listener.connector.connect(&peer, Duration::from_secs(5)).await.unwrap();
+        flight.ctx.retry_policy = Some(Arc::new(RetryPolicy {
+            retriable_status_codes: vec![503.try_into().unwrap()],
+            ..RetryPolicy::legacy_default()
+        }));
+        let timeouts = Timeouts {
+            read: None,
+            write: None,
+        };
+        assert!(exchange(&mut flight, &mut session, &mut upload, timeouts).await.is_ok());
+        let result = response::head(&listener, &mut flight, session, &upload, None).await;
+        assert!(matches!(result, Outcome::Retry(_)));
+        assert!(
+            flight
+                .ctx
+                .extensions
+                .get::<praxis_filter::UnprocessedServerError>()
+                .is_none()
+        );
+        assert_breaker_after_expiry(&mut flight, false).await;
+    }
+
     #[tokio::test]
     async fn accepted_final_status_tracks_the_endpoint_before_the_response_gate() {
         let unavailable = b"HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\n\r\n".as_slice();
         let switching = b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: x\r\n\r\n".as_slice();
+        let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".as_slice();
         for (wire, late, status) in [
+            (ok, false, 200),
             (unavailable, false, 503),
             (unavailable, true, 502),
             (switching, false, 502),
@@ -656,11 +723,8 @@ mod tests {
             let (mut flight, mut upload, _client) = retrying_a_failure(late).await;
             let listener = listener_shared();
             let upstream = Upstream::answering(wire).await;
-            let mut session = listener
-                .connector
-                .connect(&upstream.peer(), Duration::from_secs(5))
-                .await
-                .unwrap();
+            let peer = upstream.peer();
+            let mut session = listener.connector.connect(&peer, Duration::from_secs(5)).await.unwrap();
             let timeouts = Timeouts {
                 read: None,
                 write: None,
@@ -671,7 +735,8 @@ mod tests {
             assert!(!flight.ctx.response_phase_done);
             assert!(flight.ctx.extensions.get::<ExpireAtHead>().is_none());
             assert_eq!(flight.ctx.upstream_response_status, Some(status));
-            assert_eq!(flight.ctx.response_endpoint_index, Some(usize::from(status == 503)));
+            assert_eq!(flight.ctx.response_endpoint_index, Some(usize::from(status != 502)));
+            assert_breaker_after_expiry(&mut flight, status == 503).await;
         }
     }
 
@@ -896,12 +961,17 @@ mod tests {
     /// to a cluster of two endpoints nothing listens on, whose policy retries
     /// connect failures on another endpoint; its upload, and the client side.
     async fn routed_to_two_endpoints() -> (Flight, Upload, Client) {
+        routed_with_filters("").await
+    }
+
+    /// Run a real request through the selected response observers.
+    async fn routed_with_filters(filters: &str) -> (Flight, Upload, Client) {
         let first_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first = first_socket.local_addr().unwrap();
         let second = second_socket.local_addr().unwrap();
         let yaml = format!(
-            "- filter: router\n  routes:\n    - path_prefix: \"/\"\n      cluster: backend\n- filter: load_balancer\n  clusters:\n    - name: backend\n      endpoints: [\"{first}\", \"{second}\"]\n      retry_policy:\n        max_retries: 2\n        retriable_conditions: [connect_failure]\n"
+            "- filter: router\n  routes:\n    - path_prefix: \"/\"\n      cluster: backend\n{filters}- filter: load_balancer\n  clusters:\n    - name: backend\n      endpoints: [\"{first}\", \"{second}\"]\n      retry_policy:\n        max_retries: 2\n        retriable_conditions: [connect_failure]\n"
         );
         let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).unwrap();
         let mut flight =
