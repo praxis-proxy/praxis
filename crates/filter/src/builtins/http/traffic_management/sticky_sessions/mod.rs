@@ -131,11 +131,6 @@ impl StickySessionsFilter {
         }))
     }
 
-    /// Only bind sessions for a cluster the adapter contacted.
-    fn cluster_config<'a>(&'a self, ctx: &HttpFilterContext<'_>) -> Option<&'a Arc<ClusterSessionConfig>> {
-        self.configs.get(ctx.attributed_cluster_name()?)
-    }
-
     /// Find a cookie's value across all `Cookie` request headers.
     ///
     /// HTTP/2 permits multiple `cookie` header fields (RFC 9113 §8.2.3), so
@@ -382,10 +377,6 @@ impl HttpFilter for StickySessionsFilter {
         let Some(cfg) = ctx.cluster_name().and_then(|name| self.configs.get(name)) else {
             return Ok(FilterAction::Continue);
         };
-        // Header lookups refresh sliding expiry even when CONNECT bypasses the cluster.
-        if !matches!(cfg.persistence, PersistenceConfig::Header { .. }) && ctx.attributed_cluster_name().is_none() {
-            return Ok(FilterAction::Continue);
-        };
 
         // Clone the Arc, not the string: releases the ctx borrow for free.
         let Some(cluster_name) = ctx.cluster.clone() else {
@@ -409,7 +400,9 @@ impl HttpFilter for StickySessionsFilter {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let Some(cfg) = self.cluster_config(ctx) else {
+        // Preserve request-side affinity and load balancer admission, but never
+        // bind a session to a cluster the adapter bypassed.
+        let Some(cfg) = ctx.attributed_cluster_name().and_then(|name| self.configs.get(name)) else {
             return Ok(FilterAction::Continue);
         };
 

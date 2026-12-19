@@ -619,40 +619,24 @@ fn cookie_response_skips_store_when_no_response_header() {
 }
 
 #[tokio::test]
-async fn uncontacted_cluster_preserves_header_lookup() -> Result<(), FilterError> {
-    let (filter, store) = session_filter_and_store("header")?;
-    store.put("existing", Arc::from("127.0.0.1:8080"));
-    let mut request = crate::test_utils::make_request(http::Method::CONNECT, "localhost:443");
-    request
-        .headers
-        .insert("x-session-id", http::HeaderValue::from_static("existing"));
-    let mut ctx = crate::test_utils::make_filter_context(&request);
-    ctx.cluster = Some(Arc::from("app"));
-    ctx.extensions.insert(crate::ClusterNotContacted);
+async fn uncontacted_cluster_preserves_existing_affinity() -> Result<(), FilterError> {
+    for mode in ["cookie", "learn", "header"] {
+        let (filter, store) = session_filter_and_store(mode)?;
+        store.put("existing", Arc::from("127.0.0.1:8080"));
+        let mut request = crate::test_utils::make_request(http::Method::CONNECT, "localhost:443");
+        request
+            .headers
+            .insert(http::header::COOKIE, http::HeaderValue::from_static("route=existing"));
+        request
+            .headers
+            .insert("x-session-id", http::HeaderValue::from_static("existing"));
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        ctx.cluster = Some(Arc::from("app"));
+        ctx.extensions.insert(crate::ClusterNotContacted);
 
-    assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
-    assert_eq!(ctx.pinned_endpoint_address.as_deref(), Some("127.0.0.1:8080"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn uncontacted_cluster_ignores_existing_affinity() -> Result<(), FilterError> {
-    let (filter, store) = session_filter_and_store("cookie")?;
-    store.put("existing", Arc::from("127.0.0.1:8080"));
-    let mut request = crate::test_utils::make_request(http::Method::CONNECT, "localhost:443");
-    request
-        .headers
-        .insert(http::header::COOKIE, http::HeaderValue::from_static("route=existing"));
-    let mut ctx = crate::test_utils::make_filter_context(&request);
-    ctx.cluster = Some(Arc::from("app"));
-    ctx.extensions.insert(crate::ClusterNotContacted);
-
-    assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
-    assert!(ctx.pinned_endpoint_address.is_none());
-
-    assert!(ctx.extensions.remove::<crate::ClusterNotContacted>().is_some());
-    assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
-    assert_eq!(ctx.pinned_endpoint_address.as_deref(), Some("127.0.0.1:8080"));
+        assert!(matches!(filter.on_request(&mut ctx).await?, FilterAction::Continue));
+        assert_eq!(ctx.pinned_endpoint_address.as_deref(), Some("127.0.0.1:8080"), "{mode}");
+    }
     Ok(())
 }
 
