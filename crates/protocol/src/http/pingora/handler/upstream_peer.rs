@@ -159,9 +159,8 @@ pub(super) fn observe_dial(ctx: &mut PingoraRequestCtx, remaining: std::time::Du
     let grpc = super::retry_util::grpc_deadline(ctx);
     if let Some(limit) = ctx.extensions.get_mut::<GrpcDeadlineAttemptBudget>() {
         let fallback = ctx.dial_plan.as_ref().and_then(DialPlan::fallback_deadline);
-        let cap = fallback.map_or(Some(limit.remaining), |end| (Some(end) == grpc).then_some(remaining));
-        limit.total_capped = cap.is_some() && opts.total_connection_timeout == cap;
-        limit.connect_capped = limit.total_capped && opts.connection_timeout == cap;
+        let cap = fallback.map_or(Some(limit.0), |end| (Some(end) == grpc).then_some(remaining));
+        limit.1 = (cap.is_some() && opts.total_connection_timeout == cap).then_some(opts.connection_timeout == cap);
     }
 }
 
@@ -276,10 +275,7 @@ pub(in crate::http) fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Result<At
     {
         apply_grpc_deadline(remaining, upstream);
         #[cfg(feature = "pingora")]
-        ctx.extensions.insert(GrpcDeadlineAttemptBudget {
-            remaining,
-            ..GrpcDeadlineAttemptBudget::default()
-        });
+        ctx.extensions.insert(GrpcDeadlineAttemptBudget(remaining, None));
     }
 
     let upstream = ctx.upstream_for_retry.as_ref().ok_or_else(|| {
@@ -333,16 +329,9 @@ fn apply_grpc_deadline(remaining: std::time::Duration, upstream: &mut Upstream) 
 
 /// The absolute deadline's remaining budget when this attempt selected its
 /// upstream. A phase timeout equal to this budget was capped by gRPC.
+/// The second field is present for a capped total timeout and true when TCP and TLS were capped too.
 #[cfg(feature = "pingora")]
-#[derive(Default)]
-pub(super) struct GrpcDeadlineAttemptBudget {
-    /// Remaining time before overload scaling and address fallback.
-    pub(super) remaining: std::time::Duration,
-    /// Whether the TCP and TLS phase timers use the deadline budget.
-    pub(super) connect_capped: bool,
-    /// Whether the outer timer across both phases uses that budget.
-    pub(super) total_capped: bool,
-}
+pub(super) struct GrpcDeadlineAttemptBudget(pub(super) std::time::Duration, pub(super) Option<bool>);
 
 /// The shorter of a configured timeout and the remaining deadline.
 fn shorter(configured: Option<std::time::Duration>, remaining: std::time::Duration) -> std::time::Duration {
@@ -1158,9 +1147,12 @@ mod tests {
             execute(&mut ctx).await.unwrap();
             assert!(super::super::retry_util::fall_back_to_next_address(&mut ctx));
             execute(&mut ctx).await.unwrap();
-            let limit = ctx.extensions.get::<GrpcDeadlineAttemptBudget>().unwrap();
-            assert_eq!(limit.connect_capped, capped, "connect {connect:?}, total {total:?}");
-            assert_eq!(limit.total_capped, total.is_none());
+            let cap = ctx.extensions.get::<GrpcDeadlineAttemptBudget>().unwrap().1;
+            assert_eq!(
+                cap,
+                total.is_none().then_some(capped),
+                "connect {connect:?}, total {total:?}"
+            );
         }
     }
 

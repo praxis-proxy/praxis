@@ -142,14 +142,14 @@ pub(in crate::http) async fn race_deadline<F: Future>(end: Option<Instant>, work
     }
 }
 
-/// Bound the retry wait without spending its admission before resolution.
+/// Retain the backoff until dispatch so local expiry can refund the admission.
 pub(in crate::http) async fn wait_for_retry<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
     let end = request_deadline(ctx);
     if let Some(delay) = ctx.pending_backoff.filter(|delay| !delay.is_zero()) {
         let _elapsed = race_deadline(end, tokio::time::sleep(delay)).await;
     }
-    end.filter(|at| Instant::now() >= *at)
-        .map_or(Ok(()), |_| check_deadline(ctx, expired))
+    let late = end.filter(|at| Instant::now() >= *at);
+    late.map_or(Ok(()), |_| Err(expired(ctx)))
 }
 
 /// Handle upstream connect failures with the policy-aware retry engine.

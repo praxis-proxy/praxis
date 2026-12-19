@@ -442,7 +442,7 @@ pub struct PingoraRequestCtx {
     /// Reselector for alternate-host selection on retry.
     pub endpoint_reselector: Option<Arc<praxis_filter::EndpointReselector>>,
 
-    /// Retry delay retained until dispatch so local expiry can refund the admission.
+    /// Pending backoff delay to apply before the next `upstream_peer` call.
     pub pending_backoff: Option<std::time::Duration>,
 
     /// SNI the failed attempt presented, kept when a retry clears

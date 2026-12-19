@@ -332,24 +332,21 @@ impl Relaying {
         let mut due = None;
         let ended = race_deadline(end, Box::pin(self.pump(&mut due))).await;
         let Some(end) = end else { return ended };
-        let allow_length = self.flight.ctx.response_delivery_complete || std::time::Instant::now() < end;
-        match (ended, ack) {
-            (Some(Ended::Finished), Some(ack)) => match tokio::time::timeout_at(end.into(), ack).await.ok()? {
-                Ok(Ok(_)) => Some(Ended::Finished),
-                Ok(Err(std::io::ErrorKind::UnexpectedEof)) => Some(Ended::Short),
-                Ok(Err(_)) => None,
-                Err(_) => (std::time::Instant::now() < end).then_some(Ended::ClientGone),
-            },
-            (failure @ Some(Ended::Upstream(_) | Ended::Filter(_) | Ended::Downstream(_) | Ended::Short), _) => failure,
-            (result, ack) => match ack.and_then(|mut receiver| receiver.try_recv().ok()) {
-                Some(Ok(terminal)) => (terminal || (allow_length && result.is_some())).then_some(Ended::Finished),
-                Some(Err(std::io::ErrorKind::UnexpectedEof)) => Some(Ended::Short),
-                Some(Err(_)) => due
-                    .filter(|timer| timer.at.into_std() < end)
-                    .filter(|_| self.session.read_response_body().now_or_never().is_none())
-                    .map(|timer| Ended::Upstream(Failure::read_timeout(timer.limit, Some(timer.at.into_std())))),
-                None => result.filter(|_| std::time::Instant::now() < end),
-            },
+        let complete = matches!(ended, Some(Ended::Finished)) || self.flight.ctx.response_delivery_complete;
+        let ack = match (&ended, ack) {
+            (Some(Ended::Finished), Some(ack)) => tokio::time::timeout_at(end.into(), ack).await.ok()?.ok(),
+            (None | Some(Ended::ClientGone), ack) => ack.and_then(|mut receiver| receiver.try_recv().ok()),
+            _ => return ended,
+        };
+        let timely = std::time::Instant::now() < end;
+        match ack {
+            Some(Ok(terminal)) => (terminal || (ended.is_some() && (complete || timely))).then_some(Ended::Finished),
+            Some(Err(std::io::ErrorKind::UnexpectedEof)) => Some(Ended::Short),
+            Some(Err(_)) => due
+                .filter(|timer| timer.at.into_std() < end)
+                .filter(|_| self.session.read_response_body().now_or_never().is_none())
+                .map(|timer| Ended::Upstream(Failure::read_timeout(timer.limit, Some(timer.at.into_std())))),
+            None => (timely && ended.is_some()).then_some(Ended::ClientGone),
         }
     }
 

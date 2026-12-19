@@ -133,14 +133,11 @@ async fn deadline_timeout_rejection(error: &pingora_core::Error, ctx: &mut Pingo
     }
     let deadline = ctx.extensions.get::<praxis_core::grpc::GrpcDeadline>()?;
     let remaining = deadline.remaining();
-    if deadline_owns_timeout(error, ctx, remaining.unwrap_or_default()) {
-        if remaining.is_some() {
-            tokio::time::sleep_until(deadline.deadline().into()).await;
-        }
-        ctx.record_local_expiry();
-    } else if remaining.is_some() {
-        return None;
+    if !deadline_owns_timeout(error, ctx, remaining.unwrap_or_default()) {
+        return remaining.is_none().then(deadline_rejection);
     }
+    tokio::time::sleep_until(deadline.deadline().into()).await;
+    ctx.record_local_expiry();
     Some(deadline_rejection())
 }
 
@@ -157,7 +154,7 @@ fn deadline_owns_timeout(error: &pingora_core::Error, ctx: &PingoraRequestCtx, r
         return false;
     };
     let opts = &upstream.connection;
-    let cap = Some(budget.remaining);
+    let cap = Some(budget.0);
     match error.etype() {
         ErrorType::ReadTimedout => opts.read_timeout == cap,
         ErrorType::WriteTimedout => opts.write_timeout == cap,
@@ -165,7 +162,7 @@ fn deadline_owns_timeout(error: &pingora_core::Error, ctx: &PingoraRequestCtx, r
         ErrorType::ConnectTimedout => {
             let context = error.context.as_ref().map_or("", |detail| detail.as_str());
             let timer = context.rsplit(", ").next().unwrap_or_default();
-            budget.connect_capped || budget.total_capped && timer.starts_with("total-connection timeout ")
+            matches!(budget.1, Some(both) if both || timer.starts_with("total-connection timeout "))
         },
         _ => false,
     }
@@ -473,10 +470,7 @@ mod tests {
             false,
             true,
         ));
-        let limit = super::super::upstream_peer::GrpcDeadlineAttemptBudget {
-            remaining: budget,
-            ..super::super::upstream_peer::GrpcDeadlineAttemptBudget::default()
-        };
+        let limit = super::super::upstream_peer::GrpcDeadlineAttemptBudget(budget, None);
         let mut upstream = praxis_core::connectivity::Upstream {
             address: std::sync::Arc::from("127.0.0.1:8080"),
             authority: None,

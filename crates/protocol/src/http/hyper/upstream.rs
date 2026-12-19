@@ -268,7 +268,6 @@ async fn exchange(
             .insert(praxis_filter::UpstreamForwardedEndpoint(Arc::clone(&upstream.address)));
     }
     Box::pin(super::exchange::send_until_head(upload, flight, session, timeouts)).await?;
-    // The next deadline check can skip response processing entirely.
     #[cfg(test)]
     tests::expire_at_head(&mut flight.ctx);
     let status = session.response_head().map_err(UploadEnd::upstream)?.status;

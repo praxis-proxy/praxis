@@ -54,9 +54,8 @@ pub(super) struct ProxyBody {
 impl ProxyBody {
     /// Stop a relay at the absolute deadline and acknowledge terminal delivery.
     pub(super) fn track_delivery(&mut self, end: Instant, len: Option<usize>) -> Option<oneshot::Receiver<Ack>> {
-        let Source::Relay { ack, .. } = &mut self.source else {
-            return None;
-        };
+        let source = &mut self.source;
+        let Source::Relay { ack, .. } = source else { return None };
         let (sent, received) = oneshot::channel();
         *ack = Some((end, sent, len));
         Some(received)
@@ -103,8 +102,7 @@ impl Body for ProxyBody {
             Source::Relay { ended, frames, ack } => {
                 let frame = poll_relay(frames, ended, cx, ack.as_ref().map(|(end, ..)| *end));
                 let terminal = *ended;
-                if let Some((_, _, Some(left))) = ack.as_mut()
-                    && let Poll::Ready(Some(Ok(data))) = &frame
+                if let (Some((_, _, Some(left))), Poll::Ready(Some(Ok(data)))) = (ack.as_mut(), &frame)
                     && let Some(bytes) = data.data_ref()
                 {
                     *left = left.saturating_sub(bytes.len());
