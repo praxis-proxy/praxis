@@ -450,10 +450,10 @@ struct PathFilter {
     /// Canonical config path for matching on platforms that report
     /// resolved paths.
     canonical: PathBuf,
-    /// Original config path as supplied by the caller.
+    /// Config path as the watcher reports it (see [`reported_path`]).
     original: PathBuf,
     /// Documents referenced by the config, in every spelling a platform might
-    /// report: as given, made absolute, and canonicalized.
+    /// report: as the watcher reports them, made absolute, and canonicalized.
     ///
     /// A set rather than a list: `matches` runs in the notify callback on
     /// every raw event in every watched directory, before debouncing.
@@ -478,7 +478,7 @@ impl PathFilter {
         // Linux reports lexical ones.
         let mut expanded = std::collections::HashSet::with_capacity(referenced.len().saturating_mul(3));
         for path in referenced {
-            expanded.insert(path.clone());
+            expanded.insert(reported_path(path));
             if let Ok(resolved) = std::fs::canonicalize(path) {
                 expanded.insert(resolved);
             }
@@ -495,7 +495,7 @@ impl PathFilter {
             absolute,
             accept_all: is_symlink,
             canonical,
-            original: config_path.to_path_buf(),
+            original: reported_path(config_path),
             referenced: expanded,
         }
     }
@@ -589,6 +589,16 @@ fn watch_dir_for_path(path: &std::path::Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf()
+}
+
+/// The spelling the watcher reports for `path`: its watch directory joined with
+/// its file name.
+///
+/// A bare `praxis.yaml` is watched through `.` and reported as `./praxis.yaml`,
+/// which never compares equal to `praxis.yaml`.
+fn reported_path(path: &std::path::Path) -> PathBuf {
+    path.file_name()
+        .map_or_else(|| path.to_path_buf(), |name| watch_dir_for_path(path).join(name))
 }
 
 /// Directories to watch: the main config's, plus one per referenced document.
@@ -954,6 +964,22 @@ mod tests {
         assert!(
             !filter.matches(&event),
             "a file nobody references must not trigger a reload"
+        );
+    }
+
+    #[test]
+    fn path_filter_matches_bare_filenames_as_reported_under_dot() {
+        let config = PathBuf::from("praxis.yaml");
+        let doc = PathBuf::from("policy.yaml");
+        let filter = PathFilter::new(&config, std::slice::from_ref(&doc));
+
+        assert!(
+            filter.matches(&make_event(vec![PathBuf::from("./praxis.yaml")])),
+            "a bare config filename is watched through `.` and reported as ./praxis.yaml"
+        );
+        assert!(
+            filter.matches(&make_event(vec![PathBuf::from("./policy.yaml")])),
+            "a bare referenced filename is reported as ./policy.yaml"
         );
     }
 
@@ -1383,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn watcher_starts_with_bare_filename() {
+    fn watcher_reloads_with_bare_filename() {
         let _lock = CWD_MUTEX.get_or_init(Mutex::default).lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let _cwd = CwdGuard::new(dir.path());
@@ -1406,6 +1432,7 @@ mod tests {
             )
             .unwrap(),
         );
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let shutdown = CancellationToken::new();
 
@@ -1418,7 +1445,7 @@ mod tests {
             kv_stores,
             session_stores: Arc::new(praxis_filter::SessionStoreRegistry::new()),
             slow_start_registry: Arc::new(praxis_filter::SlowStartRegistry::new()),
-            pipelines: Arc::new(WatcherReloadTarget::new(pipelines)),
+            pipelines: Arc::new(WatcherReloadTarget::new(Arc::clone(&pipelines))),
             referenced_files: Vec::new(),
             listener_meta: praxis_protocol::http::health::new_listener_meta_store(
                 praxis_protocol::http::health::listener_meta_from_config(&config),
@@ -1442,6 +1469,17 @@ mod tests {
                 "watcher exited early: bare filename caused empty-path notify error"
             );
         }
+
+        std::fs::write("praxis.yaml", VALID_YAML_CHANGED).unwrap();
+        poll_until(Duration::from_secs(5), || {
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()) != old_ptr
+        });
+        assert_ne!(
+            old_ptr,
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            "editing a config given as a bare filename must reload it"
+        );
+
         shutdown.cancel();
         handle.join().unwrap();
     }

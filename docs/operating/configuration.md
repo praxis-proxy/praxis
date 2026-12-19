@@ -482,7 +482,8 @@ body_limits:
 - `max_request_bytes` and `max_response_bytes` default to 10 MiB (10,485,760
   bytes). Setting either to `null` removes the ceiling but requires
   `insecure_options.allow_unbounded_body: true`; without it, startup fails
-  with a validation error.
+  with a validation error. `18446744073709551615` (`usize::MAX`) also
+  requires `insecure_options.allow_unbounded_body: true`.
 - `max_buffer_bytes` defaults to 64 MiB and takes a positive integer byte
   count. Zero, null, and values beyond an addressable allocation are
   rejected. It caps static and runtime-selected buffering, nested pipelines,

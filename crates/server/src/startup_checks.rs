@@ -270,6 +270,40 @@ fn warn_if_key_world_readable(scope: &str, name: &str, key_path: &str) {
 pub(crate) fn warn_insecure_key_permissions(_config: &Config) {}
 
 // -----------------------------------------------------------------------------
+// Config File Permission Check
+// -----------------------------------------------------------------------------
+
+/// Warn when the config file is group- or world-writable.
+///
+/// Hot reload applies edits to the file, so anyone who can write it can change
+/// the running configuration. Advisory only, like the key and log checks.
+#[cfg(unix)]
+pub(crate) fn warn_writable_config_file(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode();
+        if mode & 0o022 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format!("{:04o}", mode & 0o7777),
+                "config file is writable by group or others, who can change the running configuration; \
+                 recommend chmod go-w"
+            );
+        }
+    } else {
+        tracing::trace!(
+            path = %path.display(),
+            "skipped config file permission check: could not read file metadata"
+        );
+    }
+}
+
+/// No-op on non-Unix platforms.
+#[cfg(not(unix))]
+pub(crate) fn warn_writable_config_file(_path: &std::path::Path) {}
+
+// -----------------------------------------------------------------------------
 // Log File Permission Checks
 // -----------------------------------------------------------------------------
 
@@ -980,6 +1014,22 @@ insecure_options:
             "warning should mention permissive permissions: {:?}",
             warnings[0]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_config_file_warns_only_when_group_or_others_can_write() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("praxis.yaml");
+        std::fs::write(&path, "listeners: []\n").expect("write config");
+
+        for (mode, warns) in [(0o664, true), (0o646, true), (0o644, false), (0o600, false)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let warnings = capture_warnings(|| super::warn_writable_config_file(&path));
+            assert_eq!(!warnings.is_empty(), warns, "mode {mode:04o}: {warnings:?}");
+        }
     }
 
     #[cfg(unix)]
