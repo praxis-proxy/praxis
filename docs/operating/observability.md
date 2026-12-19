@@ -449,6 +449,24 @@ does not, since it covers only an absent or zero timestamp.
 
 ### Upstream Metrics
 
+#### `praxis_upstream_header_duration_seconds` (summary)
+
+Seconds from when Praxis has a connection and the HTTP request headers are
+ready to send until it receives the upstream's final response headers. This
+includes any request upload during that interval. It excludes connection
+setup and response body transfer.
+
+Each attempt that receives final headers adds one sample, even if Praxis
+retries the status. A `503` followed by a `200` adds two samples. Interim
+responses such as `100 Continue` leave the timer running. A `101 Switching
+Protocols` ends it. An attempt that disconnects before final headers adds
+no sample.
+
+The `cluster` label is the configured cluster name or `"none"`. Set
+`metrics.labels.cluster: false` to combine clusters. Compare the summary
+with `praxis_http_request_duration_seconds` in the
+[header timing example](../../examples/configs/observability/upstream-header-duration.yaml).
+
 #### `praxis_upstream_requests_total` (counter)
 
 Requests that reached an upstream endpoint.
