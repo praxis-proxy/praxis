@@ -38,7 +38,9 @@ use crate::http::pingora::{
     handler::{
         connected_to_upstream::{close_attempt, open_attempt_at},
         health_util::ErrorOrigin,
-        retry_util::{check_deadline, connect_failure_retry, grpc_deadline, race_deadline, wait_for_retry},
+        retry_util::{
+            check_deadline, connect_failure_retry, grpc_deadline, race_deadline, request_deadline, wait_for_retry,
+        },
         upstream_peer::prepare_attempt,
         upstream_request::reseed_retry_body,
     },
@@ -160,10 +162,16 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
     let span = flight.ctx.request_span.clone();
     let wait = wait_for_retry(&mut flight.ctx, local_expiry);
     wait.instrument(span.clone()).await?;
+    let deadline = request_deadline(&flight.ctx);
     let target = span
         .in_scope(|| prepare_attempt(&mut flight.ctx))
         .map_err(Failure::internal)?;
-    let resolved = PeerSpec::from_upstream(target.upstream, target.allow_private).await;
+    let resolved = race_deadline(
+        deadline,
+        Box::pin(PeerSpec::from_upstream(target.upstream, target.allow_private)),
+    )
+    .await
+    .ok_or_else(|| local_expiry(&mut flight.ctx))?;
     check_deadline(&mut flight.ctx, local_expiry)?;
     let mut peer = resolved.map_err(|err| Failure::peer(&err))?;
     apply_overload_connection(&mut peer.connection, &listener.overload);

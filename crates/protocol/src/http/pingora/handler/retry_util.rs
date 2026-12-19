@@ -96,7 +96,7 @@ pub(super) fn started_last_attempt(ctx: &PingoraRequestCtx) -> bool {
 /// When the request must be done by: the earlier of the retry policy's
 /// `request_timeout_ms`, counted from the request's start, and the gRPC
 /// deadline. `None` when it has neither.
-fn request_deadline(ctx: &PingoraRequestCtx) -> Option<Instant> {
+pub(in crate::http) fn request_deadline(ctx: &PingoraRequestCtx) -> Option<Instant> {
     let timeout = ctx
         .retry_policy
         .as_ref()

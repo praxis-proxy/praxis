@@ -121,6 +121,7 @@ pub(super) fn wait_for_upstream_retry_gate(retries: u32) {
 pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result<Box<HttpPeer>> {
     let signal = ctx.overload.clone().filter(|signal| signal.is_enabled());
     super::retry_util::wait_for_retry(ctx, local_expiry).await?;
+    let deadline = super::retry_util::request_deadline(ctx);
     let mut target = prepare_attempt(ctx)
         .map_err(|message| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, message))?;
     // Scale the derived budget, so its 10 s default shrinks under pressure too.
@@ -130,9 +131,10 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
         crate::overload::scale_connection(&mut connection, signal);
         budget = signal.scale_timeout(budget);
     }
-    let dial = match resolve_upstream(&mut target, budget).await {
-        Ok(dial) => dial,
-        Err(error) => return super::retry_util::check_deadline(ctx, local_expiry).and(Err(error)),
+    let dial = match super::retry_util::race_deadline(deadline, resolve_upstream(&mut target, budget)).await {
+        Some(Ok(dial)) => dial,
+        Some(Err(error)) => return super::retry_util::check_deadline(ctx, local_expiry).and(Err(error)),
+        None => return Err(local_expiry(ctx)),
     };
     if dial.remaining.is_zero() {
         super::retry_util::check_deadline(ctx, local_expiry)?;
@@ -147,9 +149,8 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     super::retry_util::check_deadline(ctx, local_expiry)?;
     // Mark when this dial's TCP connect completes, so a failure after it (in
     // the TLS handshake) is not taken for a dead address.
-    let probe = super::retry::TcpConnectProbe::default();
+    let probe = ctx.tcp_connect_probe.insert(super::retry::TcpConnectProbe::default());
     peer.options.tracer = Some(probe.tracer());
-    ctx.tcp_connect_probe = Some(probe);
     Ok(peer)
 }
 
