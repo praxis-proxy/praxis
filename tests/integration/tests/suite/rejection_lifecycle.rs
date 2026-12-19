@@ -13,8 +13,8 @@ use std::{
 use praxis_core::config::Config;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, TerminalResponse};
 use praxis_test_utils::{
-    PraxisProcess, TestCertificates, free_port, http_get, http_post, http_send, parse_body, parse_status,
-    registry_with, simple_proxy_yaml, start_echo_backend, start_proxy, start_proxy_with_registry,
+    PraxisProcess, ProxyGuard, TestCertificates, free_port, http_get, http_get_retry, http_post, http_send, parse_body,
+    parse_status, registry_with, simple_proxy_yaml, start_echo_backend, start_proxy, start_proxy_with_registry,
     start_tls_proxy_no_wait, wait_for_tls,
 };
 
@@ -107,6 +107,47 @@ fn streaming_size_limit_rejection_drains_an_unknown_length_upload() {
 }
 
 #[test]
+fn stalled_declared_upload_yields_the_last_listener_slot() -> Result<(), Box<dyn std::error::Error>> {
+    let proxy = limited_inspection_proxy()?;
+    let mut client = expected_upload(proxy.addr(), 2048)?;
+    let mut response = String::new();
+    client.read_to_string(&mut response)?;
+
+    assert_eq!(
+        parse_status(&response),
+        413,
+        "the final response must precede any upload"
+    );
+    assert_eq!(parse_body(&response), r#"{"error":"request body too large"}"#);
+    assert_capacity_recovers(proxy.addr());
+    drop(client);
+    Ok(())
+}
+
+#[test]
+fn active_upload_keeps_its_slot_while_an_excess_upload_gets_503() -> Result<(), Box<dyn std::error::Error>> {
+    let proxy = limited_inspection_proxy()?;
+    let mut active = expected_upload(proxy.addr(), 2)?;
+    let mut interim = [0_u8; 12];
+    active.read_exact(&mut interim)?;
+    assert_eq!(
+        &interim, b"HTTP/1.1 100",
+        "the admitted upload must be awaiting its body"
+    );
+
+    let mut excess = expected_upload(proxy.addr(), 2048)?;
+    let mut response = String::new();
+    excess.read_to_string(&mut response)?;
+    assert_eq!(
+        parse_status(&response),
+        503,
+        "overload must close promptly without upload cleanup"
+    );
+    drop(active);
+    Ok(())
+}
+
+#[test]
 #[cfg_attr(coverage, ignore = "spawns the proxy binary")]
 fn stalled_streaming_rejection_releases_upstream_before_cleanup() {
     let (backend, closed) = upstream_close_probe();
@@ -171,20 +212,9 @@ fn stalled_streaming_rejection_releases_upstream_before_cleanup() {
         "request latency must exclude cleanup:\n{metrics}"
     );
 
-    let mut overload = TcpStream::connect(&addr).unwrap();
-    overload.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    overload
-        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 16777216\r\n\r\n")
-        .unwrap();
-    let mut response = String::new();
-    overload
-        .read_to_string(&mut response)
-        .expect("overload rejection must close promptly without entering upload cleanup");
-    assert_eq!(
-        parse_status(&response),
-        503,
-        "cleanup must still hold the first request's permit"
-    );
+    assert_eq!(parse_body(&response), r#"{"error":"request body too large"}"#);
+    assert_capacity_recovers(&addr);
+    drop(client);
 }
 
 #[tokio::test]
@@ -274,11 +304,6 @@ fn successful_terminal_response_cleans_up_an_unfinished_upload() {
         "the local response must retain its status"
     );
     assert_eq!(parse_body(&response), "ok", "the terminal body must be complete");
-    assert_eq!(
-        http_get(&addr, "/", None).0,
-        503,
-        "the unread upload must still hold its connection permit during cleanup"
-    );
 
     client
         .write_all(b"finished")
@@ -469,6 +494,35 @@ impl HttpFilter for SuccessfulTerminalFilter {
     }
 }
 
+/// Run an inspecting listener with one slot for admitted requests.
+fn limited_inspection_proxy() -> Result<ProxyGuard, Box<dyn std::error::Error>> {
+    let mut config = Config::from_yaml(&inspection_config(free_port(), ""))?;
+    config.listeners.first_mut().ok_or("missing listener")?.max_connections = Some(1);
+    Ok(start_proxy(&config))
+}
+
+/// Send only the headers and keep the write side open for the response.
+fn expected_upload(addr: &str, length: usize) -> std::io::Result<TcpStream> {
+    let mut client = TcpStream::connect(addr)?;
+    client.set_read_timeout(Some(Duration::from_secs(2)))?;
+    client.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write!(
+        client,
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\nExpect: 100-continue\r\n\r\n"
+    )?;
+    Ok(client)
+}
+
+/// Check another client can make progress while the rejected upload stays open.
+fn assert_capacity_recovers(addr: &str) {
+    let (status, body) = http_get_retry(addr, "/healthy", None);
+    assert_eq!(
+        status, 200,
+        "cleanup must yield the last slot before the upload finishes"
+    );
+    assert_eq!(body, "ok", "the next client must receive the complete response");
+}
+
 /// Observe closure of the upstream's incomplete request without sending a response.
 fn upstream_close_probe() -> (u16, mpsc::Receiver<usize>) {
     let (listener, port) = praxis_test_utils::bind_unique_port();
@@ -492,7 +546,15 @@ fn upstream_close_probe() -> (u16, mpsc::Receiver<usize>) {
 fn stalled_upload_config(port: u16, backend: u16, admin: &str) -> String {
     let yaml = simple_proxy_yaml(port, backend).replacen(
         "      - filter: router",
-        "      - filter: access_log\n        template: 'lifecycle {status} {duration_ms}'\n      - filter: router",
+        "      - filter: access_log
+        template: 'lifecycle {status} {duration_ms}'
+      - filter: static_response
+        conditions:
+          - when:
+              path_prefix: /healthy
+        status: 200
+        body: ok
+      - filter: router",
         1,
     );
     format!("runtime:\n  threads: 2\n  max_connections: 1\nadmin:\n  metrics_address: '{admin}'\n{yaml}")
