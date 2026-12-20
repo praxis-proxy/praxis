@@ -127,11 +127,12 @@ pub trait HttpFilter: Send + Sync {
     /// `StreamBuffer` request-body pre-read and before the main request phase,
     /// for filters that declare [`runs_request_head`].
     ///
-    /// The head phase runs after ingress normalization and reserved-header
-    /// validation but before a body is read, giving a filter a supported point
-    /// to publish facts derived only from the request head (method, path,
-    /// headers): typed extensions, metadata, filter results, and trusted header
-    /// mutations. Those facts are durable, so they are visible both during the
+    /// On listeners, ingress normalization and reserved-header validation
+    /// precede the head phase. Filtered callouts already hold the body and
+    /// strip reserved headers before this phase. In both cases filters can
+    /// publish facts derived from the method, path and headers before body
+    /// processing. Typed extensions, metadata, filter results and trusted
+    /// header mutations survive the head phase and are visible during the
     /// body pre-read and the later request phase, in that order. Filters run in
     /// pipeline order, honoring each filter's request conditions and
     /// `failure_mode`.
