@@ -273,7 +273,9 @@ fn a_partially_broken_rotation_publishes_neither_material() {
     std::fs::write(&ca_path, "not a CA").expect("write broken CA");
     fixture.rotate();
 
-    wait_for_rejected_reload(fixture.dir.path(), "upstream CA bundle reload failed");
+    // The CA write can trigger a poll before the new identity is on disk.
+    // Wait for the rejection that saw both sides of this rotation.
+    wait_for_rejected_reload(fixture.dir.path(), "identity_changed=true");
     assert!(
         Arc::ptr_eq(
             &before_cert,

@@ -727,7 +727,12 @@ fn verifier_extra_dirs(reload: Option<&ClientVerifierReload>) -> Vec<PathBuf> {
 /// heal.
 fn reload_upstream(upstream: &UpstreamReload, loaded: &mut Vec<Option<[u8; 32]>>) -> bool {
     let identity = match load_identity(upstream, loaded) {
-        Ok(identity) => identity,
+        Ok(identity) => identity.filter(|next| {
+            upstream
+                .client_cert
+                .as_ref()
+                .is_some_and(|slot| !same_identity(&slot.load(), next))
+        }),
         Err(error) => {
             tracing::warn!(error = %error, "upstream client certificate reload failed, keeping previous material");
             return false;
@@ -736,13 +741,11 @@ fn reload_upstream(upstream: &UpstreamReload, loaded: &mut Vec<Option<[u8; 32]>>
     let ca = match load_ca(upstream, loaded) {
         Ok(ca) => ca,
         Err(error) => {
-            tracing::warn!(error = %error, "upstream CA bundle reload failed, keeping previous material");
+            tracing::warn!(error = %error, identity_changed = identity.is_some(), "upstream CA bundle reload failed, keeping previous material");
             return false;
         },
     };
-    if let (Some(slot), Some(material)) = (&upstream.client_cert, identity)
-        && !same_identity(&slot.load(), &material)
-    {
+    if let (Some(slot), Some(material)) = (&upstream.client_cert, identity) {
         slot.store(material);
         tracing::info!("upstream client certificate hot-reloaded successfully");
     }
