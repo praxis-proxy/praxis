@@ -382,7 +382,7 @@ mod tests {
     fn request_span_bounds_method_even_after_matching_a_route() {
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanFields));
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanFields("http_request")));
         let method = "M".repeat(MAX_SPAN_FIELD_LEN.saturating_add(1));
         let mut ctx = make_ctx();
         ctx.request_span = create_request_span_for(&method, "/", &http::HeaderMap::new(), &ctx);
@@ -395,6 +395,39 @@ mod tests {
         record_response_span_status(None, &method, None, &ctx);
         let fields = SPAN_FIELDS.with_borrow_mut(std::mem::take);
         assert_eq!(fields.get("otel.name"), Some(&format!("{expected} /items")));
+    }
+
+    #[test]
+    fn upstream_client_span_bounds_the_request_method() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        use crate::http::pingora::handler::connected_to_upstream::open_attempt_at;
+
+        let subscriber = tracing_subscriber::registry().with(SpanFields("http_client_request"));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let expected = "M".repeat(2_048);
+        let method = format!("{expected}Z");
+        let mut ctx = make_ctx();
+        ctx.request_span = tracing::info_span!("http_request");
+        ctx.request_snapshot = Some(praxis_filter::Request {
+            method: method.parse().unwrap(),
+            uri: http::Uri::from_static("/"),
+            headers: http::HeaderMap::new(),
+        });
+
+        open_attempt_at("upstream.test", 443, &mut ctx);
+
+        let fields = SPAN_FIELDS.with_borrow_mut(std::mem::take);
+        assert_eq!(
+            fields.get("otel.name"),
+            Some(&expected),
+            "the attempt name uses the prefix"
+        );
+        assert_eq!(
+            fields.get("http.request.method"),
+            Some(&expected),
+            "the attempt method uses the prefix"
+        );
     }
 
     #[test]
@@ -452,13 +485,13 @@ mod tests {
     fn request_span_fields(path: &str, headers: &http::HeaderMap) -> BTreeMap<&'static str, String> {
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanFields));
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanFields("http_request")));
         let _span = create_request_span_for("GET", path, headers, &make_ctx());
         SPAN_FIELDS.with_borrow_mut(std::mem::take)
     }
 
-    /// Layer that captures the fields of each new span.
-    struct SpanFields;
+    /// Layer that captures the fields at creation of the named span.
+    struct SpanFields(&'static str);
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanFields {
         fn on_record(
@@ -476,7 +509,9 @@ mod tests {
             _id: &tracing::span::Id,
             _ctx: tracing_subscriber::layer::Context<'_, S>,
         ) {
-            SPAN_FIELDS.with_borrow_mut(|fields| attrs.record(&mut FieldValues(fields)));
+            if attrs.metadata().name() == self.0 {
+                SPAN_FIELDS.with_borrow_mut(|fields| attrs.record(&mut FieldValues(fields)));
+            }
         }
     }
 
