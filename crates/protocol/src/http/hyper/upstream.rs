@@ -368,7 +368,7 @@ async fn exchange(
         flight.ctx.upstream_response_status = Some(status);
         flight.ctx.response_endpoint_index = flight.ctx.selected_endpoint_index;
         if (500..600).contains(&status) {
-            flight.ctx.extensions.insert(praxis_filter::UnprocessedServerError);
+            response::retain_server_error(&mut flight.ctx, session, timeouts.read).map_err(UploadEnd::Upstream)?;
         }
     }
     Ok(())
@@ -791,14 +791,39 @@ mod tests {
         assert!(exchange(&mut flight, &mut session, &mut upload, timeouts).await.is_ok());
         let result = response::head(&listener, &mut flight, session, &upload, None).await;
         assert!(matches!(result, Outcome::Retry(_)));
-        assert!(
+        assert_breaker_after_expiry(&mut flight, false).await;
+    }
+
+    #[tokio::test]
+    async fn skipped_server_error_obeys_breaker_conditions_on_the_sanitized_head() {
+        for (condition, open) in [
+            ("status: [502]", false),
+            ("status: [503]", true),
+            ("headers_present: [x-reason]", true),
+            ("headers_present: [x-hop]", false),
+        ] {
+            let breaker = format!(
+                "- filter: circuit_breaker\n  response_conditions:\n    - when:\n        {condition}\n  clusters:\n    - name: backend\n      consecutive_failures: 1\n      recovery_window_secs: 30\n"
+            );
+            let (mut flight, mut upload, _client) = routed_with_filters(&breaker).await;
+            let listener = listener_shared();
+            let upstream = Upstream::answering(
+                b"HTTP/1.1 503 Unavailable\r\nConnection: x-hop\r\nx-hop: secret\r\nx-reason: busy\r\ncontent-length: 0\r\n\r\n",
+            ).await;
+            let peer = upstream.peer();
+            let mut session = listener.connector.connect(&peer, Duration::from_secs(5)).await.unwrap();
+            let end = Instant::now().checked_add(Duration::from_secs(60)).unwrap();
             flight
                 .ctx
                 .extensions
-                .get::<praxis_filter::UnprocessedServerError>()
-                .is_none()
-        );
-        assert_breaker_after_expiry(&mut flight, false).await;
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let timeouts = Timeouts {
+                read: None,
+                write: None,
+            };
+            assert!(exchange(&mut flight, &mut session, &mut upload, timeouts).await.is_ok());
+            assert_breaker_after_expiry(&mut flight, open).await;
+        }
     }
 
     #[tokio::test]

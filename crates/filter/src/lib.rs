@@ -189,7 +189,7 @@ pub use error_response::{
 };
 pub use extensions::{
     AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId, RequestExtensions,
-    ResponseTrailersPending, UnprocessedServerError, UpstreamForwardedEndpoint,
+    ResponseTrailersPending, UpstreamForwardedEndpoint,
 };
 #[cfg(feature = "udp-proxy")]
 pub use factory::UdpFilterFactory;

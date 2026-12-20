@@ -88,8 +88,8 @@ pub(super) async fn head(
     upload: &Upload,
     read_timeout: Option<Duration>,
 ) -> Outcome {
-    flight.ctx.extensions.remove::<praxis_filter::UnprocessedServerError>();
-    let mut head = match copy_head(&session, read_timeout) {
+    let saved = flight.ctx.extensions.remove::<Head>();
+    let mut head = match saved.map_or_else(|| copy_head(&session, read_timeout), Ok) {
         Ok(head) => head,
         Err(failure) => {
             release(&listener.connector, session, false);
@@ -102,8 +102,6 @@ pub(super) async fn head(
         let failure = Failure::status(502, "unsolicited 101 response from upstream");
         return after_failure(flight, upload, failure);
     }
-    strip_hop_by_hop_header_map(&mut head.response.headers, RESPONSE_HOP_BY_HOP);
-    strip_reserved_internal_header_map(&mut head.response.headers);
     head.source_bodyless = record_upstream_head(&mut flight.ctx, &head.response);
     if response_status_retry(&mut flight.ctx, head.response.status.as_u16()) {
         release(&listener.connector, session, false);
@@ -202,18 +200,36 @@ struct Head {
     version: Version,
 }
 
-/// Copy the session's head out, as the egress contract asks, before the
-/// session moves on to the body.
+/// Keep a timely 5xx until the response phase takes it or expiry skips that phase.
+pub(super) fn retain_server_error(
+    ctx: &mut PingoraRequestCtx,
+    session: &HyperSession,
+    read_timeout: Option<Duration>,
+) -> Result<(), Failure> {
+    ctx.extensions.insert(copy_head(session, read_timeout)?);
+    Ok(())
+}
+
+/// Apply each breaker's response conditions even if the deadline skipped the response phase.
+pub(super) fn settle_skipped_server_error(flight: &mut Flight) {
+    if let Some(head) = flight.ctx.extensions.remove::<Head>()
+        && let Some(mut loan) = flight.ctx.lend_filter_context(&flight.pipeline, None)
+    {
+        praxis_filter::CircuitBreakerFilter::settle_cancelled(&flight.pipeline, &mut loan.context, &head.response);
+    }
+}
+
+/// Copy and sanitize the head once, before the session moves on to the body.
 fn copy_head(session: &HyperSession, read_timeout: Option<Duration>) -> Result<Head, Failure> {
     let head = session.response_head().map_err(|err| Failure::exchange(&err))?;
     let status = StatusCode::from_u16(head.status).map_err(|err| Failure::internal(err.to_string()))?;
+    let mut headers = head.headers.clone();
+    strip_hop_by_hop_header_map(&mut headers, RESPONSE_HOP_BY_HOP);
+    strip_reserved_internal_header_map(&mut headers);
     Ok(Head {
         bodyless: false,
         read_timeout,
-        response: praxis_filter::Response {
-            headers: head.headers.clone(),
-            status,
-        },
+        response: praxis_filter::Response { headers, status },
         source_bodyless: false,
         version: head.version,
     })
