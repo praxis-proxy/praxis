@@ -196,9 +196,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- A request whose `Via` already names `praxis` three or more times is
-  rejected with 508 Loop Detected, so a listener whose upstream points back
-  at itself no longer loops.
+- **Breaking:** a fourth Praxis hop rejects a request with 508 Loop Detected
+  when `Via` already names `praxis` at least three times. Removing or replacing
+  `Via` can reset the count. A 508 leaves circuit breakers and passive
+  endpoint health unchanged.
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused

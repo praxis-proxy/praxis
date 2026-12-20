@@ -297,7 +297,11 @@ Pingora connects to the backend.
    (from the selected-upstream body phase).
 5. **Via injection**: appends `Via: <version> praxis` per RFC 9110
    Section 7.6.3. Inbound admission rejects with 508 Loop Detected a request
-   whose `Via` already names `praxis` three or more times.
+   whose `Via` already names `praxis` three or more times. This includes a
+   fourth distinct Praxis hop. Removing or overwriting `Via` can reset the
+   count. The check splits entries on commas, including commas in comments.
+   A 508 from the next hop leaves circuit breakers and passive health
+   unchanged.
 
 Source: `upstream_request.rs`, `hop_by_hop.rs`,
 `via.rs`; reserved prefixes:
