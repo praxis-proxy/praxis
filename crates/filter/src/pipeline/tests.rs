@@ -49,6 +49,27 @@ fn build_empty_pipeline() {
     assert_eq!(pipeline.len(), 0, "empty pipeline should have zero length");
 }
 
+#[cfg(feature = "connect-failure-reselection")]
+#[test]
+fn replacement_capacity_distinguishes_shared_and_independent_limits() {
+    use super::test_filters::capped_lb;
+
+    let counter = || Arc::new(praxis_core::retry::ClusterRetryState::new(None).with_max_concurrent(Some(1)));
+    let shared = counter();
+    let mut pipeline = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
+    pipeline.filters = vec![capped_lb(Arc::clone(&shared)), capped_lb(Arc::clone(&shared))];
+    let slot = pipeline.reserve_replacement("backup").unwrap().unwrap();
+    assert_eq!(shared.active_requests.load(Ordering::Relaxed), 1);
+    drop(slot);
+    pipeline.filters.push(capped_lb(counter()));
+    let error = pipeline
+        .reserve_replacement("backup")
+        .err()
+        .expect("distinct limits must be ambiguous");
+    assert!(error.to_string().contains("ambiguous"));
+    assert_eq!(shared.active_requests.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn build_unknown_filter_errors() {
     let registry = FilterRegistry::with_builtins();

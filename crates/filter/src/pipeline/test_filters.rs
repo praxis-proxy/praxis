@@ -34,6 +34,16 @@ pub(in crate::pipeline) fn lb_filter(clusters: &[&str]) -> PipelineFilter {
     })
 }
 
+/// A load balancer exposing a specific shared admission counter.
+#[cfg(feature = "connect-failure-reselection")]
+pub(in crate::pipeline) fn capped_lb(limit: std::sync::Arc<praxis_core::retry::ClusterRetryState>) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name: "load_balancer",
+        limit: Some(limit),
+        ..CapabilityFilter::default()
+    })
+}
+
 pub(in crate::pipeline) fn noop_filter(name: &'static str) -> PipelineFilter {
     capability_filter(CapabilityFilter {
         name,
@@ -229,6 +239,8 @@ struct CapabilityFilter {
     selects_cluster: bool,
     selected_clusters: Vec<String>,
     load_balancer_clusters: Vec<String>,
+    #[cfg(feature = "connect-failure-reselection")]
+    limit: Option<std::sync::Arc<praxis_core::retry::ClusterRetryState>>,
     #[cfg(feature = "upstream-binding")]
     binds_upstream: bool,
     #[cfg(feature = "upstream-binding")]
@@ -271,6 +283,11 @@ impl HttpFilter for CapabilityFilter {
 
     fn selected_clusters(&self) -> Vec<String> {
         self.selected_clusters.clone()
+    }
+
+    #[cfg(feature = "connect-failure-reselection")]
+    fn replacement_capacity(&self, _cluster: &str) -> Option<std::sync::Arc<praxis_core::retry::ClusterRetryState>> {
+        self.limit.clone()
     }
 
     fn load_balancer_clusters(&self) -> Vec<String> {

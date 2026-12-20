@@ -643,6 +643,7 @@ impl FilterPipeline {
         for_each_pipeline_filter(&self.filters, &mut |entry| {
             if let AnyFilter::Http(filter) = &entry.filter
                 && let Some(limit) = filter.replacement_capacity(cluster)
+                && !limits.iter().any(|existing| Arc::ptr_eq(existing, &limit))
             {
                 limits.push(limit);
             }
