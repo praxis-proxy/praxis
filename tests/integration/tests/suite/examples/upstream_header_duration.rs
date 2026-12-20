@@ -149,14 +149,18 @@ fn reply_after_upload(mut stream: TcpStream, started: &mpsc::Sender<()>) {
     let mut line = String::new();
     while line != "\r\n" {
         line.clear();
-        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "upload closed before its headers"
+        );
     }
     let mut byte = [0];
     reader.read_exact(&mut byte).unwrap();
-    assert_eq!(byte, *b"a");
+    assert_eq!(byte, *b"a", "expected the first upload byte before the hold");
     started.send(()).unwrap();
     reader.read_exact(&mut byte).unwrap();
-    assert_eq!(byte, *b"b");
+    assert_eq!(byte, *b"b", "expected the final upload byte after the hold");
     stream
         .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
         .unwrap();
