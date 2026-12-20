@@ -200,6 +200,34 @@ async fn refused_address_falls_back_to_the_names_next_address() {
 }
 
 #[tokio::test]
+async fn buffered_session_pin_keeps_the_socket_that_answered() {
+    let host = "staged-buffered-session.invalid";
+    let Some(split) = split_port().await else { return };
+    seed_dns(host, &[REFUSING, SERVING]);
+    let declared = named(host, split.port, "");
+    let target = ClusterRef::resolve(&declared).unwrap();
+    let pipeline = pipeline(&[declared]);
+    let mut heads = serve(split.listener);
+    let (extensions, dialed) = reported(&target);
+    let executor = executor(Duration::from_secs(5));
+    let first = run_buffered(&executor, &pipeline, &get(), extensions).await.unwrap();
+    assert_eq!(first.status, 200, "the fallback creates the session");
+    assert!(dialed.follow_up().is_none(), "no stream admission is shared");
+    let session = dialed.session_pin().unwrap();
+    drop(split.refusing);
+    let listener = TcpListener::bind(SocketAddr::new(REFUSING, split.port)).await.unwrap();
+    let mut preferred = serve(listener);
+    let mut next = RequestExtensions::default();
+    next.insert(session);
+    let reply = run_buffered(&executor, &pipeline, &get(), next).await.unwrap();
+    assert_eq!(reply.status, 200, "the session remains reachable");
+    for _ in 0..2 {
+        assert!(heads.try_recv().is_ok(), "both calls reach the original peer");
+    }
+    assert!(preferred.try_recv().is_err(), "the new peer has no session");
+}
+
+#[tokio::test]
 async fn streaming_callout_falls_back_to_the_names_next_address() {
     let host = "staged-fallback-streaming.invalid";
     let Some(split) = split_port().await else { return };
@@ -223,7 +251,7 @@ async fn streaming_callout_falls_back_to_the_names_next_address() {
     };
     assert_eq!(response.status, 200, "the second address answers");
     let follow_up = dialed.follow_up().unwrap();
-    assert_eq!(follow_up.stream_peer, Some(SocketAddr::new(SERVING, split.port)));
+    assert_eq!(follow_up.pinned_socket, Some(SocketAddr::new(SERVING, split.port)));
     // Bring up the preferred address after the stream opened on the fallback.
     drop(split.refusing);
     let preferred = TcpListener::bind(SocketAddr::new(REFUSING, split.port)).await.unwrap();

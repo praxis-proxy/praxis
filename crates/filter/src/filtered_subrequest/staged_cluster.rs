@@ -15,8 +15,8 @@ pub(super) struct PinnedCluster {
     /// The staged cluster.
     pub(super) cluster: ClusterRef,
 
-    /// Only this socket can receive a reply to the open stream.
-    pub(super) stream_peer: Option<std::net::SocketAddr>,
+    /// Only this socket can receive a follow-up for the session or stream.
+    pub(super) pinned_socket: Option<std::net::SocketAddr>,
 
     /// The selected endpoint; dropping it releases the selection.
     pub(super) lease: ClusterLease,
@@ -42,7 +42,7 @@ pub(super) fn stage_cluster(
     let Some(StagedCluster {
         cluster,
         endpoint,
-        stream_peer,
+        pinned_socket,
         admission,
     }) = ctx.extensions.remove::<StagedCluster>()
     else {
@@ -63,7 +63,7 @@ pub(super) fn stage_cluster(
     ctx.upstream = Some(upstream.clone());
     let pinned = PinnedCluster {
         cluster,
-        stream_peer,
+        pinned_socket,
         lease,
     };
     repin_cluster(ctx, Some(&pinned));

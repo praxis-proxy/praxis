@@ -97,10 +97,10 @@ pub(super) async fn build_cluster_peers(
     upstream: &Upstream,
     allow_private: bool,
     attempt_deadline: Instant,
-    stream_peer: Option<std::net::SocketAddr>,
+    pinned_socket: Option<std::net::SocketAddr>,
 ) -> Option<Vec<BuiltPeer>> {
     let resolving = async {
-        if let Some(pin) = stream_peer {
+        if let Some(pin) = pinned_socket {
             let peer = PeerSpec::pinned_from_upstream(upstream, allow_private, pin).await?;
             Ok(peer.into_iter().collect())
         } else {

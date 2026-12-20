@@ -1429,7 +1429,7 @@ impl FilteredSubrequestExecutor {
                 let allow_private = pipeline.allow_private_upstreams();
                 #[cfg(feature = "chain-binding")]
                 let built = if let Some(pinned) = &pinned_cluster {
-                    transport::build_cluster_peers(&upstream, allow_private, attempt_deadline, pinned.stream_peer).await
+                    transport::build_cluster_peers(&upstream, allow_private, attempt_deadline, pinned.pinned_socket).await
                 } else {
                     build_peers(&upstream, &fallback_addresses, allow_private, attempt_deadline).await
                 };
@@ -2133,10 +2133,15 @@ impl FilteredSubrequestExecutor {
         {
             continuation.extensions.outbound = std::mem::take(&mut filter_ctx.parent_scope);
             continuation.stream_health = stream_health;
-            if matches!(kind, OpenedResponse::Streaming { .. })
-                && let (Some(report), Some(pinned)) = (&dialed, &pinned_cluster)
-            {
-                report.opened_stream(pinned);
+            if let (Some(report), Some(pinned)) = (&dialed, &pinned_cluster) {
+                match &kind {
+                    OpenedResponse::Streaming { .. } => report.opened_stream(pinned),
+                    OpenedResponse::Complete(outcome) => {
+                        if outcome.origin == ResponseOrigin::Upstream && (200..300).contains(&outcome.response.status) {
+                            report.completed_session(&pinned.cluster);
+                        }
+                    },
+                }
             }
             continuation.lease = pinned_cluster.map(|pinned| pinned.lease);
         }

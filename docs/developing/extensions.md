@@ -663,24 +663,27 @@ What the executor does with a staged cluster:
   nothing for the stream idle timeout. A stream that ends on the caller's own
   step deadline is not counted.
 
-To keep state that lives on one endpoint (a backend session, say), pin later
-callouts to the endpoint an earlier one dialed. Stage a `DialedEndpoint` to
-learn it; the executor sets it to the endpoint the last attempt dialed,
-whether or not that connection succeeded, and leaves it `None` when no
-attempt dialed:
+For a backend session, save the socket that returned the successful buffered
+response. A hostname can point to several backends. The socket must still
+belong to that endpoint when a later call uses the session.
 
 ```rust,ignore
 let dialed = DialedEndpoint::default();
 extensions.insert(StagedCluster::new(&cluster));
 extensions.insert(dialed.clone());
 executor.run(&outbound, &request, extensions, deadline).await?;
-let endpoint = dialed.get(); // Option<Arc<str>>, as listed in `endpoints`
+let session = dialed.session_pin(); // Some after a buffered upstream 2xx
 
-// Later calls:
-if let Some(endpoint) = endpoint {
-    extensions.insert(StagedCluster::new(&cluster).with_endpoint(endpoint));
+if let Some(destination) = session {
+    let mut next = RequestExtensions::default();
+    next.insert(destination);
+    executor.run(&outbound, &follow_up, next, deadline).await?;
 }
 ```
+
+For endpoint-level affinity, `dialed.get()` reports the last configured
+endpoint dialed, even on failure. Passing it to `with_endpoint` permits
+address fallback within that endpoint. It clears any socket pin.
 
 A pinned callout differs from the rules above in four ways:
 
