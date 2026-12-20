@@ -8,8 +8,11 @@ use std::{net::SocketAddr, sync::atomic::AtomicUsize, time::Duration};
 use http::{HeaderMap, Method};
 use http_body_util::{BodyExt as _, Empty};
 use praxis_core::{
-    config::Cluster, connectivity::peer::AddressResolutionError, egress::UpstreamPeerError,
-    health::build_health_registry, subrequest::SubRequestClient,
+    config::{Cluster, UpstreamHttpVersion},
+    connectivity::peer::AddressResolutionError,
+    egress::UpstreamPeerError,
+    health::build_health_registry,
+    subrequest::{SubRequest, SubRequestClient, SubRequestError},
 };
 use praxis_tls::{
     CaConfig, ClientCertMode, ListenerTls,
@@ -156,10 +159,21 @@ fn breaker_with_recovery(recovery_window: Duration) -> SubRequestClient {
     }))
 }
 
+/// Exercise ordinary HTTP admission through the same peer registry as the RPC.
+async fn http_status(transport: &SubRequestClient, peer: &PeerSpec) -> Result<u16, SubRequestError> {
+    let http = SubRequest {
+        method: Method::GET,
+        uri: Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+    };
+    Box::pin(transport.execute(peer, &http, 1024, Duration::from_secs(1), None))
+        .await
+        .map(|response| response.status)
+}
+
 #[tokio::test]
 async fn failed_rpc_opens_the_peer_circuit_for_http_and_grpc() -> Result<(), FilterError> {
-    use praxis_core::subrequest::{SubRequest, SubRequestError};
-
     let (_socket, address) = crate::test_support::refusing_addr();
     let client = GrpcCluster::new(ClusterRef::resolve(&config(&address.to_string(), "")?)?)?;
     let transport = breaker_client();
@@ -169,13 +183,7 @@ async fn failed_rpc_opens_the_peer_circuit_for_http_and_grpc() -> Result<(), Fil
     let first = empty_call_error(&client, &ctx).await?;
     assert!(!first.contains("circuit open"), "the initial RPC can dial");
     let peer = PeerSpec::new(address, false, "");
-    let http = SubRequest {
-        method: Method::GET,
-        uri: Uri::from_static("/"),
-        headers: HeaderMap::new(),
-        body: Bytes::new(),
-    };
-    let result = Box::pin(transport.execute(&peer, &http, 1024, Duration::from_secs(1), None)).await;
+    let result = http_status(&transport, &peer).await;
     assert!(
         matches!(result, Err(SubRequestError::CircuitOpen { .. })),
         "HTTP must see the RPC failure"
@@ -194,10 +202,10 @@ fn admission_deadline() -> Result<tokio::time::Instant, FilterError> {
 
 #[tokio::test]
 async fn expired_duplex_setup_preserves_the_next_recovery_probe() -> Result<(), FilterError> {
-    use praxis_core::subrequest::SubRequestError;
-
+    let server = Server::start(None, false).await?;
     let transport = breaker_with_recovery(Duration::ZERO);
-    let peer = PeerSpec::new("127.0.0.1:1".parse()?, false, "");
+    let mut peer = PeerSpec::plain(server.address);
+    Arc::make_mut(&mut peer.connection).http_version = UpstreamHttpVersion::H2;
     let runtime = transport.connector();
     let failed = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
     failed.report_transport(true);
@@ -209,10 +217,29 @@ async fn expired_duplex_setup_preserves_the_next_recovery_probe() -> Result<(), 
         ),
         "an expired setup must leave the peer probe available"
     );
-    let probe = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
-    probe.report_transport(false);
-    drop(probe);
+    recover_via_grpc(server.address, &transport).await?;
+    assert_eq!(
+        http_status(&transport, &peer).await?,
+        200,
+        "successful RPC recovery must immediately admit ordinary HTTP"
+    );
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2, "both calls reached the peer");
     Ok(())
+}
+
+/// Finish a real half-open probe through Tonic, including its response trailers.
+async fn recover_via_grpc(address: SocketAddr, transport: &SubRequestClient) -> Result<(), FilterError> {
+    let cluster = ClusterRef::resolve(&config(&address.to_string(), "")?)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.subrequest_client = Some(transport);
+    let (sender, mut replies) = open_with_context(&client, &ctx).await?;
+    sender.send("probe".to_owned()).await?;
+    drop(sender);
+    assert_eq!(next(&mut replies).await?.as_deref(), Some("probe"));
+    assert_eq!(next(&mut replies).await?, None);
+    released(&cluster).await
 }
 
 #[tokio::test]
