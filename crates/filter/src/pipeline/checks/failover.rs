@@ -391,14 +391,14 @@ mod tests {
     }
 
     #[test]
-    fn fail_open_branch_matches_a_missing_result_only_when_negated() {
+    fn fail_open_branch_matches_a_missing_result_only_when_negated() -> Result<(), &'static str> {
         use praxis_core::config::{FailureMode, ResultMatch};
 
         for negated in [false, true] {
             let mut host = noop_filter("iterative_request_router");
             host.failure_mode = FailureMode::Open;
             let mut branch = conditional_branch("fallback", vec![noop_filter("load_balancer")], RejoinTarget::Next);
-            let condition = branch.condition.as_mut().unwrap();
+            let condition = branch.condition.as_mut().ok_or("expected a result condition")?;
             condition.filter_name = "iterative_request_router".into();
             if negated {
                 condition.matcher = ResultMatch::Not {
@@ -413,6 +413,7 @@ mod tests {
             );
             assert_eq!(hit, negated);
         }
+        Ok(())
     }
 
     #[test]
