@@ -106,19 +106,21 @@ def run(command, log, env, timeout, *, contained=False):
     return log.read_text()
 
 
-def executable_from_build(output):
-    """Take the exact Cargo artifact rather than guessing a hashed filename."""
+def executable_from_build(output, name, kind):
+    """Require a single executable for the requested Cargo target."""
     executables = set()
     for line in output.splitlines():
         if not line.startswith("{"):
             continue
         item = json.loads(line)
+        target = item.get("target", {})
+        executable = item.get("executable")
         if (item.get("reason") == "compiler-artifact"
-                and item.get("target", {}).get("name") == "suite"
-                and item.get("executable")):
-            executables.add(item["executable"])
+                and target.get("name") == name and target.get("kind") == [kind]
+                and isinstance(executable, str) and executable):
+            executables.add(executable)
     if len(executables) != 1:
-        raise RuntimeError(f"expected one suite executable, found {sorted(executables)}")
+        raise RuntimeError(f"expected one {name} executable, found {sorted(executables)}")
     return executables.pop()
 
 
@@ -142,19 +144,20 @@ def run_cases(args, output, report, results):
     env = os.environ.copy()
     env.setdefault("CARGO_BUILD_JOBS", "4")
     proxy_features = f"{args.adapter},config-reload,admin-api,policy-builtins,cloud-events-filter"
-    common = ["--locked", "--profile", args.profile, "--target-dir", str(target), "--no-default-features"]
-    run(["cargo", "build", *common, "-p", "praxis-proxy", "--features", proxy_features],
-        output / "build-proxy.log", env, 3600)
-    env["PRAXIS_BIN"] = str(target / args.profile / "praxis")
+    common = ["--locked", "--profile", args.profile, "--target-dir", str(target),
+              "--no-default-features", "--message-format=json"]
+    build = run(["cargo", "build", *common, "-p", "praxis-proxy", "--features", proxy_features],
+                output / "build-proxy.log", env, 3600)
+    env["PRAXIS_BIN"] = executable_from_build(build, "praxis", "bin")
     suites = {}
     for package in dict.fromkeys(case["package"] for case in cases):
         features = f"{args.adapter},policy-builtins"
         if package == "praxis-tests-integration":
             features += ",cloud-events-filter"
         build = run(["cargo", "test", *common, "-p", package, "--features", features,
-                     "--test", "suite", "--no-run", "--message-format=json"],
+                     "--test", "suite", "--no-run"],
                     output / f"build-{package}.log", env, 3600)
-        suites[package] = executable_from_build(build)
+        suites[package] = executable_from_build(build, "suite", "test")
     results.update(status="running", proxy_features=proxy_features, praxis_bin=env["PRAXIS_BIN"])
     report.write_text(json.dumps(results, indent=2) + "\n")
     for index, case in enumerate(cases):
