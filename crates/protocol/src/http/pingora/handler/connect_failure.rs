@@ -69,6 +69,11 @@ fn reserve_capacity(ctx: &mut PingoraRequestCtx, cluster: &str) -> pingora_core:
         && let Some(lease) = pipeline
             .reserve_replacement(cluster, ctx.cluster_admission.as_deref())
             .map_err(|error| {
+                if matches!(error, praxis_filter::ReplacementAdmissionError::Full) {
+                    ctx.pending_rejection = Some(praxis_filter::LoadBalancerFilter::cluster_overloaded(&Arc::from(
+                        cluster,
+                    )));
+                }
                 pingora_core::Error::explain(pingora_core::ErrorType::HTTPStatus(503), error.to_string())
             })?
     {
@@ -511,6 +516,14 @@ mod tests {
             .expect("first slot")
             .expect("capped");
         let error = reserve_capacity(&mut ctx, "west").expect_err("full backup");
+        let rejection = ctx.pending_rejection.take().expect("overload response");
+        assert_eq!(rejection.status, 503);
+        assert!(
+            rejection
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("retry-after") && value == "1")
+        );
         assert_eq!(error.etype(), &pingora_core::ErrorType::HTTPStatus(503));
         drop(occupied);
         reserve_capacity(&mut ctx, "west").expect("backup admitted");

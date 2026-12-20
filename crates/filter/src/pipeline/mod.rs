@@ -641,7 +641,7 @@ impl FilterPipeline {
         &self,
         cluster: &str,
         current: Option<&praxis_core::retry::AdmissionLease>,
-    ) -> Result<Option<Arc<praxis_core::retry::AdmissionLease>>, FilterError> {
+    ) -> Result<Option<Arc<praxis_core::retry::AdmissionLease>>, crate::ReplacementAdmissionError> {
         let mut limits = Vec::new();
         for_each_pipeline_filter(&self.filters, &mut |entry| {
             if let AnyFilter::Http(filter) = &entry.filter
@@ -660,8 +660,8 @@ impl FilterPipeline {
             },
             [limit] => praxis_core::retry::AdmissionLease::claim(limit)
                 .map(Some)
-                .ok_or_else(|| "replacement cluster at max_connections".into()),
-            _ => Err("ambiguous replacement cluster capacity".into()),
+                .ok_or(crate::ReplacementAdmissionError::Full),
+            _ => Err(crate::ReplacementAdmissionError::Ambiguous),
         }
     }
 

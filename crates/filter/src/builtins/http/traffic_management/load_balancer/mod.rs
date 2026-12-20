@@ -142,6 +142,18 @@ struct LoadBalancerConfig {
 }
 
 impl LoadBalancerFilter {
+    /// The 503 a cluster at its `max_connections` ceiling answers with.
+    ///
+    /// Mirrors the listener-level connection cap: `503` with `Retry-After: 1`,
+    /// so a client backs off the same way whichever ceiling shed it.
+    #[must_use]
+    pub fn cluster_overloaded(cluster: &Arc<str>) -> crate::Rejection {
+        crate::metrics::record_cluster_overload_reject(SharedString::from(Arc::clone(cluster)));
+        crate::Rejection::status(503)
+            .with_header("Retry-After", "1")
+            .with_body("cluster at max_connections")
+    }
+
     /// Create a load balancer from a list of cluster definitions.
     ///
     /// # Panics
@@ -339,16 +351,6 @@ impl LoadBalancerFilter {
     }
 }
 
-/// The 503 a cluster at its `max_connections` ceiling answers with.
-///
-/// Mirrors the listener-level connection cap: `503` with `Retry-After: 1`,
-/// so a client backs off the same way whichever ceiling shed it.
-fn cluster_overloaded() -> crate::Rejection {
-    crate::Rejection::status(503)
-        .with_header("Retry-After", "1")
-        .with_body("cluster at max_connections")
-}
-
 /// Count a preset upstream against its cluster's `max_connections`
 /// ceiling, answering with the 503 to shed it with when the cluster is
 /// full.
@@ -371,8 +373,7 @@ fn admit_preset(cluster: &Arc<str>, entry: &ClusterEntry, ctx: &mut HttpFilterCo
             max_connections = entry.retry_state.max_concurrent.unwrap_or_default(),
             "cluster at max_connections, shedding preset-upstream request"
         );
-        crate::metrics::record_cluster_overload_reject(SharedString::from(Arc::clone(cluster)));
-        return Some(cluster_overloaded());
+        return Some(LoadBalancerFilter::cluster_overloaded(cluster));
     };
     ctx.cluster_admission = Some(lease);
     ctx.filter_metadata
@@ -510,8 +511,7 @@ impl HttpFilter for LoadBalancerFilter {
                 max_connections = entry.retry_state.max_concurrent.unwrap_or_default(),
                 "cluster at max_connections, shedding request"
             );
-            crate::metrics::record_cluster_overload_reject(SharedString::from(Arc::clone(cluster)));
-            return Ok(FilterAction::Reject(cluster_overloaded()));
+            return Ok(FilterAction::Reject(Self::cluster_overloaded(cluster)));
         };
 
         let weights = self.slow_start_weights(cluster_name, health);

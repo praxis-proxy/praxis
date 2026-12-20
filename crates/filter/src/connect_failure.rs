@@ -13,6 +13,17 @@ use crate::{
     extensions::{BoundUpstream, SelectedClusterApplication},
 };
 
+/// Why the retry could not reserve its replacement destination.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplacementAdmissionError {
+    /// The configured connection ceiling has been reached.
+    #[error("replacement cluster at max_connections")]
+    Full,
+    /// The destination names multiple independent connection ceilings.
+    #[error("ambiguous replacement cluster capacity")]
+    Ambiguous,
+}
+
 /// A failed connection, before this request has been forwarded to any upstream.
 ///
 /// The adapter calls a handler only after its replay, method, deadline and retry

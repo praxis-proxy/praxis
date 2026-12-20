@@ -183,6 +183,7 @@ pub use condition::{should_execute, should_execute_response, should_execute_resp
 #[cfg(feature = "connect-failure-reselection")]
 pub use connect_failure::{
     ConnectFailureContext, ConnectFailureHandler, ConnectFailureHandlerHandle, ConnectFailureTarget,
+    ReplacementAdmissionError,
 };
 pub use context::{
     HttpFilterContext, PendingHeaderResult, Request, Response, StreamTermination, StreamTerminationCause,
