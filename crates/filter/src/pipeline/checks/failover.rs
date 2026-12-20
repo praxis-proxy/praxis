@@ -200,6 +200,24 @@ fn join(left: Option<bool>, right: Option<bool>) -> Option<bool> {
     }
 }
 
+/// Branches reached when the host lets a request continue. Only a failed
+/// open iterative router can continue past an answering filter. It writes
+/// no results, so only unconditional fallback branches can run.
+fn continuing_branches(pf: &PipelineFilter) -> Option<impl Iterator<Item = &ResolvedBranch>> {
+    let answering = always_answers(pf);
+    if answering
+        && !(pf.filter.name() == "iterative_request_router"
+            && pf.failure_mode == praxis_core::config::FailureMode::Open)
+    {
+        return None;
+    }
+    Some(
+        pf.branches
+            .iter()
+            .filter(move |branch| !answering || branch.condition.is_none()),
+    )
+}
+
 /// Outgoing `(target, source_may_have_run)` edges of a top-level filter.
 fn top_level_edges(
     index: usize,
@@ -213,11 +231,11 @@ fn top_level_edges(
     if !pf.conditions.is_empty() {
         edges.push((index + 1, seen_in));
     }
-    if always_answers(pf) {
+    let Some(branches) = continuing_branches(pf) else {
         return;
-    }
+    };
     let mut carry = seen_in || (precedence.source)(pf);
-    for branch in &pf.branches {
+    for branch in branches {
         let branch_seen = chain_exit(&branch.filters, carry, precedence);
         match branch.rejoin {
             RejoinTarget::Next => match branch_seen {
@@ -247,12 +265,12 @@ fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence
     for pf in filters {
         flag_sink(pf, carry, precedence);
         let skipped = (!pf.conditions.is_empty()).then_some(carry);
-        if always_answers(pf) {
+        let Some(branches) = continuing_branches(pf) else {
             carry = skipped?;
             continue;
-        }
+        };
         let entry = carry || (precedence.source)(pf);
-        carry = join(skipped, nested_branches_exit(&pf.branches, entry, precedence))?;
+        carry = join(skipped, nested_branches_exit(branches, entry, precedence))?;
     }
     Some(carry)
 }
@@ -260,7 +278,11 @@ fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence
 /// State leaving a nested host, or `None` when every path ends the request.
 /// Nested `SkipTo`/`ReEnter` continue at the next filter; a nested `Terminal`
 /// ends the path.
-fn nested_branches_exit(branches: &[ResolvedBranch], entry: bool, precedence: &Precedence<'_>) -> Option<bool> {
+fn nested_branches_exit<'a>(
+    branches: impl Iterator<Item = &'a ResolvedBranch>,
+    entry: bool,
+    precedence: &Precedence<'_>,
+) -> Option<bool> {
     let mut carry = Some(entry);
     let mut exit = None;
     for branch in branches {
@@ -331,6 +353,31 @@ mod tests {
                     pf.filter.name() == "load_balancer"
                 });
                 assert_eq!(hit, conditional, "nested {nested}, conditional {conditional}");
+            }
+        }
+    }
+
+    #[test]
+    fn fail_open_iterative_router_can_run_an_unconditional_failover_branch() {
+        use praxis_core::config::FailureMode;
+
+        for nested in [false, true] {
+            for mode in [FailureMode::Open, FailureMode::Closed] {
+                let mut host = noop_filter("iterative_request_router");
+                host.failure_mode = mode;
+                host.branches
+                    .push(make_branch_with_filters("fallback", vec![noop_filter("load_balancer")]));
+                if nested {
+                    let mut outer = noop_filter("wrapper");
+                    outer.branches.push(make_branch_with_filters("nested", vec![host]));
+                    host = outer;
+                }
+                let hit = source_may_precede_sink(
+                    &[noop_filter("circuit_breaker"), host],
+                    &|pf| pf.filter.name() == "circuit_breaker",
+                    &|pf| pf.filter.name() == "load_balancer",
+                );
+                assert_eq!(hit, mode == FailureMode::Open);
             }
         }
     }
