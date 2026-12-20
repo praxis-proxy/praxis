@@ -59,10 +59,7 @@ async fn cluster_grpc_example_streams_through_an_embedded_filter() {
         .register_chain_binding(
             "grpc_bridge",
             Arc::new(|config, binding| {
-                let name = config
-                    .get("cluster")
-                    .and_then(serde_yaml::Value::as_str)
-                    .ok_or("missing cluster")?;
+                let name = bridge_cluster(config)?;
                 let filter: Box<dyn HttpFilter> = Box::new(Bridge {
                     rpc: GrpcCluster::new(binding.cluster(name)?)?,
                 });
@@ -75,6 +72,24 @@ async fn cluster_grpc_example_streams_through_an_embedded_filter() {
     assert_eq!((status, body.as_str()), (200, "first,second"));
     drop(proxy);
     task.abort();
+}
+
+/// The binding factory owns this setting, but the RPC transport cannot run an HTTP chain.
+fn bridge_cluster(config: &serde_yaml::Value) -> Result<&str, FilterError> {
+    if config.get("outbound_chain").is_some() {
+        return Err("grpc_bridge does not support outbound_chain".into());
+    }
+    config
+        .get("cluster")
+        .and_then(serde_yaml::Value::as_str)
+        .ok_or_else(|| "missing cluster".into())
+}
+
+#[test]
+fn cluster_grpc_example_rejects_an_unhandled_outbound_chain() {
+    let config = serde_yaml::from_str("cluster: processor\noutbound_chain: outbound").unwrap();
+    let error = bridge_cluster(&config).unwrap_err();
+    assert!(error.to_string().contains("outbound_chain"));
 }
 
 /// Example embedder's protocol adapter; no transport policy is implemented here.
