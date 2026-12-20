@@ -51,7 +51,6 @@ go through the [proposal process].
 CI checks every PR for:
 
 - A cap on added lines of production code (tests, docs, examples excluded)
-- A real description of what and why
 - A `Signed-off-by` trailer on every commit (`git commit -s`)
 - Cryptographically signed commits (GPG or SSH)
 - Human authorship: commits authored or signed-off by tools are rejected
