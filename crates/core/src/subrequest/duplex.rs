@@ -34,16 +34,20 @@ struct DuplexCircuit {
     token: Mutex<Option<CircuitToken>>,
 }
 
-impl<C: Connector> SubRequestConnector<C> {
+impl DuplexAdmission {
     /// Check the peer before waiting for capacity and acquire a probe after the wait.
     ///
     /// # Errors
     ///
     /// Returns a circuit or admission refusal before a connection can be opened.
-    pub async fn admit_duplex(&self, peer: &PeerSpec, timeout: Duration) -> Result<DuplexAdmission, SubRequestError> {
-        let Some(registry) = &self.circuit_breakers else {
-            return Ok(DuplexAdmission {
-                _permit: self.try_acquire_permit(timeout).await?,
+    pub async fn acquire<C: Connector>(
+        connector: &SubRequestConnector<C>,
+        peer: &PeerSpec,
+        timeout: Duration,
+    ) -> Result<Self, SubRequestError> {
+        let Some(registry) = &connector.circuit_breakers else {
+            return Ok(Self {
+                _permit: connector.try_acquire_permit(timeout).await?,
                 circuit: None,
             });
         };
@@ -51,11 +55,11 @@ impl<C: Connector> SubRequestConnector<C> {
         if !registry.precheck(&peer) {
             return Err(SubRequestError::CircuitOpen { peer: peer.to_string() });
         }
-        let permit = self.try_acquire_permit(timeout).await?;
+        let permit = connector.try_acquire_permit(timeout).await?;
         let CircuitCheck::Allowed(token) = registry.try_acquire(peer.clone()) else {
             return Err(SubRequestError::CircuitOpen { peer: peer.to_string() });
         };
-        Ok(DuplexAdmission {
+        Ok(Self {
             _permit: permit,
             circuit: Some(DuplexCircuit {
                 registry: Arc::clone(registry),
@@ -64,9 +68,7 @@ impl<C: Connector> SubRequestConnector<C> {
             }),
         })
     }
-}
 
-impl DuplexAdmission {
     /// Record the first transport result without releasing stream capacity.
     pub fn report_transport(&self, failed: bool) {
         let Some(circuit) = &self.circuit else { return };

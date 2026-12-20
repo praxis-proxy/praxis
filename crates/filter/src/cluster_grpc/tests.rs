@@ -187,9 +187,9 @@ async fn abandoned_duplex_probes_release_their_slot_without_a_health_failure() -
     let transport = breaker_client();
     let peer = PeerSpec::new("127.0.0.1:1".parse()?, false, "");
     let runtime = transport.connector();
-    let cancelled = runtime.admit_duplex(&peer, Duration::from_secs(1)).await?;
+    let cancelled = DuplexAdmission::acquire(runtime, &peer, Duration::from_secs(1)).await?;
     drop(cancelled);
-    let completed = runtime.admit_duplex(&peer, Duration::from_secs(1)).await?;
+    let completed = DuplexAdmission::acquire(runtime, &peer, Duration::from_secs(1)).await?;
     completed.report_transport(false);
     completed.report_transport(true);
     drop(completed);
