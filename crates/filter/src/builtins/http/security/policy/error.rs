@@ -847,6 +847,19 @@ mod tests {
     }
 
     #[test]
+    fn shortened_denials_preserve_the_error_type() {
+        for (code, kind) in [(429, "policy_violation"), (ELICITATION_PENDING_CODE, "policy_pending")] {
+            let violation = PluginViolation::new("inference.denied", "x".repeat(200)).with_proto_error_code(code);
+            let fitted = llm_error_envelope_bytes_within(Some(&violation), 120);
+            assert!(fitted.len() <= 120);
+            let env: serde_json::Value = serde_json::from_slice(&fitted).unwrap();
+            let message = env["error"]["message"].as_str().unwrap();
+            assert!(!message.is_empty() && message.len() < 200);
+            assert_eq!(env["error"]["type"], kind, "{code}");
+        }
+    }
+
+    #[test]
     fn a_tighter_budget_truncates_the_message() {
         let v = PluginViolation::new("c", "m".repeat(200));
         let fitted = llm_error_envelope_bytes_within(Some(&v), 80);
