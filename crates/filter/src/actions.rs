@@ -314,9 +314,11 @@ pub struct Rejection {
     ///
     /// - `preserve_keepalive` is `true`: the direct writer closes the connection, so response modules (such as
     ///   compression) still apply.
-    /// - The rejection becomes a gRPC response: the body is not used as the `grpc-message`, which falls back to the
-    ///   status reason phrase.
     /// - The backend is Hyper, where the flag does not affect compression.
+    ///
+    /// When either backend maps a rejection to gRPC with messages enabled,
+    /// the flag selects the HTTP status reason phrase for `grpc-message` so
+    /// the complete error envelope stays out of that header.
     ///
     /// Prefer [`with_finalized_envelope`](Self::with_finalized_envelope).
     pub finalized_error_envelope: bool,

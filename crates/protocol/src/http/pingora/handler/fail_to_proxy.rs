@@ -236,17 +236,6 @@ pub(super) fn expected_filter_rejection(error: &pingora_core::Error, ctx: &Pingo
         && ctx.error_type == Some(crate::http::pingora::metrics::ERROR_TYPE_FILTER_REJECT)
 }
 
-/// The text to carry as `grpc-message` for a rejection.
-#[cfg(feature = "hyper")]
-pub(in crate::http) fn rejection_message(rejection: &Rejection) -> &str {
-    rejection
-        .body
-        .as_deref()
-        .and_then(|body| str::from_utf8(body).ok())
-        .filter(|text| !text.is_empty())
-        .unwrap_or("proxy error")
-}
-
 /// Handle a downstream-origin error.
 ///
 /// Dead connections (write failure, read failure, closed) are silently

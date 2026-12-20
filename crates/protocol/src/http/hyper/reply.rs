@@ -27,7 +27,6 @@ use crate::http::{
         context::PingoraRequestCtx,
         convert::grpc_error_message,
         handler::{
-            fail_to_proxy::rejection_message,
             hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
             request_filter::terminal_responses::{prepare_terminal_response, run_parent_terminal_body_filters},
         },
@@ -131,7 +130,7 @@ pub(super) fn pending_rejection(rejection: Rejection, ctx: &PingoraRequestCtx, v
         .get::<GrpcErrorMapping>()
         .filter(|_mapping| rejection.status >= 400)
     {
-        return trailers_only(mapping, rejection.status, rejection_message(&rejection), version);
+        return trailers_only(mapping, rejection.status, grpc_error_message(&rejection), version);
     }
     plain_rejection(rejection)
 }
@@ -665,6 +664,25 @@ mod tests {
             StatusCode::NO_CONTENT,
             "a success short-circuit stays HTTP"
         );
+    }
+
+    #[test]
+    fn pending_grpc_rejection_keeps_finalized_envelopes_out_of_the_message() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(GrpcErrorMapping::new(GrpcKind::Grpc, true));
+        let refusal = Rejection::status(403)
+            .with_body(r#"{"error":"denied"}"#)
+            .with_finalized_envelope();
+
+        let reply = pending_rejection(refusal, &ctx, Version::HTTP_2);
+
+        assert_eq!(reply.status, StatusCode::OK, "gRPC failures travel as HTTP 200");
+        assert_eq!(
+            reply.headers.get("grpc-message").unwrap(),
+            "Forbidden",
+            "only the reason phrase is exposed"
+        );
+        assert!(reply.body.is_none(), "the gRPC rejection is trailers-only");
     }
 
     #[test]
