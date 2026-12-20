@@ -452,9 +452,13 @@ does not, since it covers only an absent or zero timestamp.
 #### `praxis_upstream_header_duration_seconds` (summary)
 
 Seconds from when Praxis has a connection and the HTTP request headers are
-ready to send until it receives the upstream's final response headers. This
-includes any request upload during that interval. It excludes connection
-setup and response body transfer.
+ready to send until Praxis starts processing the final upstream response
+headers. This includes any request upload during that interval. It excludes
+connection setup and response body transfer.
+
+If an upstream replies during an upload, Pingora can queue the headers while
+a request body filter runs. The sample includes that wait, so it can exceed
+the time the upstream took to reply.
 
 Attempts sent as subrequests contribute no samples. This includes iterative
 request router steps and every attempt handled by Pingora’s hedge dispatcher,
