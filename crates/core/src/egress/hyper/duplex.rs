@@ -74,13 +74,12 @@ where
     let reusable = request.body().is_end_stream();
     validate(peer, request.method())?;
     let remaining = setup_remaining(deadline)?;
-    let mut guard = tokio::time::timeout_at(deadline, acquire(connector, peer, remaining, reusable))
+    let guard = tokio::time::timeout_at(deadline, acquire(connector, peer, remaining, reusable))
         .await
         .map_err(|_elapsed| EgressError::Connect("HTTP/2 connection setup timed out".into()))??;
     let request = request.map(|body| RequestBody::Streaming(body.map_err(Into::into).boxed_unsync()));
+    let mut guard = guard.for_dispatch(deadline)?;
     let connection = guard.connection.as_mut().ok_or(EgressError::Unavailable)?;
-    // A ready connection can win the timeout even on a late poll.
-    setup_remaining(deadline)?;
     let response = connection
         .send(request)
         .await
@@ -149,7 +148,7 @@ impl DuplexBody {
 
 /// One exclusively checked-out connection, reclaimed on every exit path.
 struct Lease {
-    /// Taken only when both bodies ended cleanly and the connection is pooled.
+    /// Taken only when returning an unused or clean connection to the pool.
     connection: Option<Connection>,
     /// Tracks the connection's active exchange and idle timeout.
     exchange: Option<Exchange>,
@@ -162,12 +161,26 @@ struct Lease {
 }
 
 impl Lease {
-    /// Reuse only a request that ended in its initial headers.
-    fn finish(mut self, clean: bool) {
-        if clean
-            && self.reusable
-            && let Some(connection) = self.connection.take()
-        {
+    /// A ready connection can win the timeout on a late poll. Before send,
+    /// even a streaming body has put no frames on this connection.
+    fn for_dispatch(self, deadline: Instant) -> Result<Self, DuplexError> {
+        if let Err(error) = setup_remaining(deadline) {
+            self.recycle();
+            return Err(error);
+        }
+        Ok(self)
+    }
+
+    /// After dispatch, only requests that ended in their initial headers can be reused.
+    fn finish(self, clean: bool) {
+        if clean && self.reusable {
+            self.recycle();
+        }
+    }
+
+    /// Drop the active exchange before handing the socket to another caller.
+    fn recycle(mut self) {
+        if let Some(connection) = self.connection.take() {
             self.exchange.take();
             self.pool.pool().put(self.key.clone(), connection);
         }

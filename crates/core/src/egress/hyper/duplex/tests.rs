@@ -40,6 +40,36 @@ async fn early_response_closes_a_delayed_empty_upload() -> Result<(), Box<dyn st
 }
 
 #[tokio::test]
+async fn expired_streaming_setup_returns_the_unused_socket() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(serve(listener, 1, Arc::clone(&accepts), Arc::new(Notify::new())));
+    let _server = tokio_util::task::AbortOnDropHandle::new(task);
+    let mut peer = PeerSpec::plain(address);
+    peer.connection = Arc::new(ConnectionOptions {
+        http_version: UpstreamHttpVersion::H2,
+        ..ConnectionOptions::default()
+    });
+    let connector = HyperConnector::new(1);
+    let timeout = Duration::from_secs(1);
+    acquire(&connector, &peer, timeout, true).await?.finish(true);
+    let lease = acquire(&connector, &peer, timeout, false).await?;
+    assert!(
+        lease.for_dispatch(Instant::now()).is_err(),
+        "a late streaming request must not be sent"
+    );
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("http://{address}/next"))
+        .body(Empty::<Bytes>::new())?;
+    let response = tokio::time::timeout(timeout, connector.send_duplex(&peer, request, setup_deadline()?)).await??;
+    tokio::time::timeout(timeout, response.into_body().collect()).await??;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1, "the warm socket must survive");
+    Ok(())
+}
+
+#[tokio::test]
 async fn duplex_rejects_connect_before_opening_a_connection() -> Result<(), Box<dyn std::error::Error>> {
     let mut peer = PeerSpec::plain("127.0.0.1:1".parse()?);
     peer.connection = Arc::new(ConnectionOptions {
