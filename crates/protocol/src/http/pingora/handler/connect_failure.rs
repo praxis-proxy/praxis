@@ -354,6 +354,15 @@ mod tests {
         assert_eq!(ctx.retries, 2, "transport retries retain their original budget");
     }
 
+    /// Verify both the destination and the retained request target of this retry.
+    async fn assert_backup_attempt(ctx: &mut PingoraRequestCtx) {
+        let attempt = super::super::upstream_peer::prepare_attempt(ctx)
+            .await
+            .expect("backup attempt");
+        assert_eq!(&*attempt.upstream.address, "west:443");
+        assert_eq!(ctx.rewritten_path.as_deref(), Some("/backup?model=public"));
+    }
+
     #[tokio::test]
     async fn configured_retries_keep_the_backup_for_connect_and_status_failures() {
         for status_failure in [false, true] {
@@ -365,11 +374,7 @@ mod tests {
             let mut replacement = target.expect("backup");
             replacement.rewritten_path = Some("/backup?model=public".into());
             install(&mut ctx, replacement);
-            let attempt = super::super::upstream_peer::prepare_attempt(&mut ctx)
-                .await
-                .expect("first backup attempt");
-            assert_eq!(&*attempt.upstream.address, "west:443");
-            assert_eq!(ctx.rewritten_path.as_deref(), Some("/backup?model=public"));
+            assert_backup_attempt(&mut ctx).await;
             let admitted = if status_failure {
                 // Response filtering borrows the path on 103 Early Hints.
                 drop(ctx.rewritten_path.take());
@@ -378,11 +383,7 @@ mod tests {
                 retry_util::connect_failure_retry(&mut ctx, retry::RetryOutcome::ConnectFailure)
             };
             assert!(admitted);
-            let attempt = super::super::upstream_peer::prepare_attempt(&mut ctx)
-                .await
-                .expect("remaining retry must dial backup");
-            assert_eq!(&*attempt.upstream.address, "west:443");
-            assert_eq!(ctx.rewritten_path.as_deref(), Some("/backup?model=public"));
+            assert_backup_attempt(&mut ctx).await;
             assert_eq!(calls.load(Ordering::Relaxed), 1, "application selection runs once");
             assert_eq!(ctx.retries, 2);
             assert!(
@@ -494,8 +495,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backup_capacity_is_shared_and_returned_on_completion_or_abort() {
+    /// Pin a pipeline whose backup cluster has exactly one shared slot.
+    fn single_slot_backup() -> Arc<praxis_filter::FilterPipeline> {
         let mut filters = serde_yaml::from_str::<Vec<praxis_filter::FilterEntry>>(
             "
 - filter: router
@@ -505,10 +506,15 @@ mod tests {
 ",
         )
         .expect("filters");
-        let pipeline = Arc::new(
+        Arc::new(
             praxis_filter::FilterPipeline::build(&mut filters, &praxis_filter::FilterRegistry::with_builtins())
                 .expect("pipeline"),
-        );
+        )
+    }
+
+    #[test]
+    fn backup_capacity_is_shared_and_returned_on_completion_or_abort() {
+        let pipeline = single_slot_backup();
         let (mut ctx, _) = context(1);
         ctx.pinned_pipeline = Some(Arc::clone(&pipeline));
         let occupied = pipeline
