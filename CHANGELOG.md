@@ -205,7 +205,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   assigns a UID or the pod sets `runAsUser`, grant access to that effective
   UID. For example, keep mounted private TLS keys at mode `0600` and set
   their owner to the UID that runs Praxis. Give that UID permission to
-  append to existing access logs.
+  append to existing access logs and traverse each parent directory. If
+  Praxis creates a log file, it also needs write access to its directory.
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
