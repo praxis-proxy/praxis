@@ -237,28 +237,21 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let SelectedCall {
-        upstream,
-        trust_anchors,
-        runtime,
-        lease,
-        health,
-    } = selected;
     let deadline = tokio::time::Instant::now()
-        .checked_add(upstream.connection.connect_budget())
+        .checked_add(selected.upstream.connection.connect_budget())
         .ok_or("invalid RPC setup deadline")?;
-    let peer = peer_for_call(&upstream, trust_anchors, deadline).await?;
-    let admission = match runtime {
+    let peer = peer_for_call(&selected.upstream, selected.trust_anchors, deadline).await?;
+    let admission = match selected.runtime {
         Some(shared) => Some(DuplexAdmission::acquire(&shared, &peer, deadline).await?),
         None => None,
     };
     let lease = Arc::new(RpcLease {
         runtime: admission,
-        lease,
-        health,
+        lease: selected.lease,
+        health: selected.health,
         reported: AtomicBool::new(false),
     });
-    let request = rpc_request(request, &upstream, &lease)?;
+    let request = rpc_request(request, &selected.upstream, &lease)?;
     match connector.send_duplex(&peer, request, deadline).await {
         Ok(response) => Ok(finish_response(response, lease)),
         Err(error) => {
