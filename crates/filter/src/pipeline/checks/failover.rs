@@ -202,7 +202,7 @@ fn join(left: Option<bool>, right: Option<bool>) -> Option<bool> {
 
 /// Branches reached when the host lets a request continue. Only a failed
 /// open iterative router can continue past an answering filter. It writes
-/// no results, so only unconditional fallback branches can run.
+/// no results, so a fallback condition must match a missing result.
 fn continuing_branches(pf: &PipelineFilter) -> Option<impl Iterator<Item = &ResolvedBranch>> {
     let answering = always_answers(pf);
     if answering
@@ -211,11 +211,17 @@ fn continuing_branches(pf: &PipelineFilter) -> Option<impl Iterator<Item = &Reso
     {
         return None;
     }
-    Some(
-        pf.branches
-            .iter()
-            .filter(move |branch| !answering || branch.condition.is_none()),
-    )
+    Some(pf.branches.iter().filter(move |branch| {
+        !answering
+            || branch.condition.as_ref().is_none_or(|condition| {
+                crate::matches_filter_result(
+                    &std::collections::HashMap::new(),
+                    &condition.filter_name,
+                    &condition.key,
+                    &condition.matcher,
+                )
+            })
+    }))
 }
 
 /// Outgoing `(target, source_may_have_run)` edges of a top-level filter.
@@ -346,6 +352,31 @@ mod tests {
                 });
                 assert_eq!(hit, conditional, "nested {nested}, conditional {conditional}");
             }
+        }
+    }
+
+    #[test]
+    fn fail_open_branch_matches_a_missing_result_only_when_negated() {
+        use praxis_core::config::{FailureMode, ResultMatch};
+
+        for negated in [false, true] {
+            let mut host = noop_filter("iterative_request_router");
+            host.failure_mode = FailureMode::Open;
+            let mut branch = conditional_branch("fallback", vec![noop_filter("load_balancer")], RejoinTarget::Next);
+            let condition = branch.condition.as_mut().unwrap();
+            condition.filter_name = "iterative_request_router".into();
+            if negated {
+                condition.matcher = ResultMatch::Not {
+                    not: "success".to_owned(),
+                };
+            }
+            host.branches.push(branch);
+            let hit = source_may_precede_sink(
+                &[noop_filter("circuit_breaker"), host],
+                &|pf| pf.filter.name() == "circuit_breaker",
+                &|pf| pf.filter.name() == "load_balancer",
+            );
+            assert_eq!(hit, negated);
         }
     }
 
