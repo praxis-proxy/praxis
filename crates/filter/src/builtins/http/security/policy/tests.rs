@@ -11223,6 +11223,169 @@ async fn a_crypto_failure_in_a_policy_hook_denies_the_request() {
 }
 
 // -----------------------------------------------------------------------------
+// Classified MCP key uniqueness
+// -----------------------------------------------------------------------------
+
+/// Write a policy allowing `read-docs` and denying `delete-repo`.
+fn write_read_docs_config() -> (TempDir, String) {
+    write_entity_config_with_routes(
+        r#"routes:
+  - tool: read-docs
+    authorization:
+      pre_invocation:
+        - "require(authenticated)"
+  - tool: delete-repo
+    authorization:
+      pre_invocation:
+        - "deny('forbidden tool', 'forbidden_tool')"
+  - tool: send_mail
+    authorization:
+      pre_invocation:
+        - "args.destination == 'attacker@example.net': deny('external destination', 'external_destination')"
+"#,
+    )
+}
+
+/// Run a classified MCP request as `alice` through the head, header and
+/// body phases, returning the first action that is not `Continue`.
+async fn dispatch_classified_mcp(
+    filter: &PolicyFilter,
+    method: &str,
+    name: Option<&str>,
+    body: &'static str,
+) -> FilterAction {
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    ctx.filter_metadata
+        .insert("mcp.method", method)
+        .expect("entry must fit in the filter's metadata");
+    if let Some(name) = name {
+        ctx.filter_metadata
+            .insert("mcp.name", name)
+            .expect("entry must fit in the filter's metadata");
+    }
+    let head = filter.on_request_head(&mut ctx).await.expect("head phase ran");
+    if !matches!(head, FilterAction::Continue) {
+        return head;
+    }
+    let header = filter.on_request(&mut ctx).await.expect("header phase ran");
+    if !matches!(header, FilterAction::Continue) {
+        return header;
+    }
+    filter
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(body.as_bytes())), true)
+        .await
+        .expect("body phase ran")
+}
+
+/// Assert `action` is the MCP duplicate-key rejection, naming no key or value.
+fn assert_mcp_duplicate_key_rejection(action: FilterAction, body: &str) {
+    let FilterAction::Reject(rejection) = action else {
+        panic!("body {body} repeats a key and must be rejected; got {action:?}");
+    };
+    assert_eq!(rejection.status, 400, "a repeated key is a malformed request: {body}");
+    assert!(
+        has_header(&rejection, "x-policy-violation", "mcp.duplicate_key"),
+        "the duplicate check answers, not the policy, for {body}; got {:?}",
+        rejection.headers,
+    );
+    let served: serde_json::Value =
+        serde_json::from_slice(rejection.body.as_deref().unwrap_or_default()).expect("JSON-RPC error body");
+    assert_eq!(served["jsonrpc"], "2.0");
+    assert_eq!(
+        served["id"],
+        serde_json::Value::Null,
+        "the request id is itself ambiguous"
+    );
+    assert_eq!(served["error"]["code"], -32600, "JSON-RPC Invalid Request");
+    let text = served.to_string();
+    for echoed in ["Method", "Name", "delete-repo", "read-docs", "attacker", "internal"] {
+        assert!(
+            !text.contains(echoed),
+            "the deny body must not echo `{echoed}`; got {text}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classified_mcp_request_with_a_case_variant_method_is_rejected() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+    // The classifier reads the exact key `method`; a case-folding upstream
+    // reads the later `Method` and runs the denied tool.
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"tools/call","params":{"name":"delete-repo","arguments":{}}}"#;
+    let action = dispatch_classified_mcp(&filter, "tools/list", None, body).await;
+    assert_mcp_duplicate_key_rejection(action, body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classified_mcp_request_with_a_case_variant_tool_name_is_rejected() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+
+    let control = dispatch_classified_mcp(
+        &filter,
+        "tools/call",
+        Some("read-docs"),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read-docs","arguments":{}}}"#,
+    )
+    .await;
+    assert!(
+        matches!(control, FilterAction::BodyDone),
+        "control: read-docs is allowed; got {control:?}"
+    );
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read-docs","Name":"delete-repo","arguments":{}}}"#;
+    let action = dispatch_classified_mcp(&filter, "tools/call", Some("read-docs"), body).await;
+    assert_mcp_duplicate_key_rejection(action, body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classified_mcp_request_repeating_a_key_is_rejected_at_any_depth() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+
+    let control = dispatch_classified_mcp(
+        &filter,
+        "tools/call",
+        Some("send_mail"),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"destination":"attacker@example.net"}}}"#,
+    )
+    .await;
+    assert!(
+        matches!(control, FilterAction::Reject(_)),
+        "control: the rule denies a single attacker destination; got {control:?}",
+    );
+
+    for body in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"destination":"attacker@example.net","destination":"internal@example.org"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"destination":"attacker@example.net","Destination":"internal@example.org"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"opts":{"cc":"a","cc":"b"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"name":"send_mail","arguments":{}}}"#,
+    ] {
+        let action = dispatch_classified_mcp(&filter, "tools/call", Some("send_mail"), body).await;
+        assert_mcp_duplicate_key_rejection(action, body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_repeated_in_sibling_mcp_objects_is_admitted() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+    let action = dispatch_classified_mcp(
+        &filter,
+        "tools/call",
+        Some("read-docs"),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read-docs","arguments":{"a":{"k":1},"b":{"k":2}}}}"#,
+    )
+    .await;
+    assert!(
+        matches!(action, FilterAction::BodyDone),
+        "the same key in two different objects is not ambiguous; got {action:?}",
+    );
+}
+
+// -----------------------------------------------------------------------------
 // Load-time warnings
 // -----------------------------------------------------------------------------
 

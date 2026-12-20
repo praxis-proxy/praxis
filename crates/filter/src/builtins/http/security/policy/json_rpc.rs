@@ -17,6 +17,8 @@ use ppe::praxis_policy_core::cmf::{
     ToolResult,
 };
 
+use super::llm::{DuplicateKey, parse_unique_keys};
+
 // -----------------------------------------------------------------------------
 // JSON-RPC id extraction
 // -----------------------------------------------------------------------------
@@ -35,6 +37,12 @@ impl ParsedEnvelope {
     /// Parse `body`; malformed or empty input yields a `Null` envelope.
     pub(super) fn parse(body: &Bytes) -> Self {
         Self::try_parse(body).unwrap_or(Self(serde_json::Value::Null))
+    }
+
+    /// Parse `body` with [`parse_unique_keys`], refusing a key repeated at any
+    /// depth, case variants included; malformed or empty input yields `Null`.
+    pub(super) fn parse_unique(body: &Bytes) -> Result<Self, DuplicateKey> {
+        parse_unique_keys(body).map(Self)
     }
 
     /// The raw `id` value (`Null` when absent), preserving the original

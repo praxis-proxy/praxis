@@ -111,6 +111,9 @@ const HANDLER_BUDGETS_PER_DISPATCH: u32 = 2;
 /// engine time to report its own timeout instead of failing every response.
 const MIN_RESPONSE_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1); // 1 s
 
+/// JSON-RPC 2.0 error code for a request object that is not valid.
+const JSON_RPC_INVALID_REQUEST: i64 = -32_600;
+
 /// Detached initialization threads that have not exited, in total and per
 /// policy key.
 struct InitCounts {
@@ -757,6 +760,19 @@ pub(super) enum ResponseCustomState {
 /// The response names neither the key nor any value. A body that is not
 /// valid JSON is not refused for being malformed: it carries no usable
 /// `model`, so it is handled like any other body without one.
+///
+/// On a policy with entity routes, a request whose classifier set
+/// `mcp.method` metadata gets the same check before the body phase resolves
+/// identity or runs any route, whether or not the policy has `llm:` routes.
+/// It covers every method, including ones that name no entity such as
+/// `tools/list`, and every depth, including the envelope, `params` and tool
+/// or prompt arguments. A body that repeats a key within one object, or holds
+/// two keys that differ only in case such as `method` and `Method` or `name`
+/// and `Name`, receives HTTP 400 with violation code `mcp.duplicate_key` and
+/// a JSON-RPC `-32600` error whose `id` is `null`. A classifier and a
+/// case-folding or first-wins upstream could otherwise read a method, tool
+/// name or argument that policy never judged. A policy without entity routes
+/// does not read MCP bodies and does not run this check.
 ///
 /// A lone differently cased field such as `Tools` is not a duplicate.
 /// `llm.request` keeps the wire spelling, so a rule checking only `tools`
@@ -3895,6 +3911,21 @@ fn duplicate_key_rejection() -> Rejection {
         .with_body(llm_error_envelope_bytes_within(Some(&violation), usize::MAX))
 }
 
+/// Build an HTTP 400 JSON-RPC Invalid Request rejection for a classified MCP
+/// body that repeats a JSON object key. The `id` is `null`, since the body's
+/// own `id` may be the repeated key; nothing names the key or any value.
+fn json_rpc_duplicate_key_rejection() -> Rejection {
+    let violation = PluginViolation::new("mcp.duplicate_key", "request body repeats a JSON object key")
+        .with_proto_error_code(JSON_RPC_INVALID_REQUEST);
+    Rejection::status(400)
+        .with_header(VIOLATION_HEADER, violation.code.clone())
+        .with_header("Content-Type", "application/json")
+        .with_body(json_rpc_error_envelope_bytes(
+            Some(&violation),
+            &serde_json::Value::Null,
+        ))
+}
+
 /// Build an unmatched inference route violation.
 fn no_route_violation() -> PluginViolation {
     PluginViolation::new("llm.no_route", "no policy route permits this model")
@@ -4204,9 +4235,19 @@ impl HttpFilter for PolicyFilter {
             return self.complete_gated_admission(ctx).await;
         };
 
+        // A repeated or case-variant key lets the classifier, policy and a
+        // case-folding or first-wins upstream read different values.
+        let Ok(envelope) = ParsedEnvelope::parse_unique(body.as_ref().unwrap_or(&EMPTY_BODY)) else {
+            tracing::debug!(
+                target: "policy.filter",
+                protocol_method = %method,
+                "JSON-RPC body repeats a JSON object key; denying (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(json_rpc_duplicate_key_rejection()));
+        };
+
         if self.credential.is_some() {
-            let request_id = ParsedEnvelope::parse(body.as_ref().unwrap_or(&EMPTY_BODY)).id_value();
-            Self::expect_reply(ctx, ReplyFormat::JsonRpc(request_id));
+            Self::expect_reply(ctx, ReplyFormat::JsonRpc(envelope.id_value()));
         }
 
         // Refuse conflicting coordinates rather than choose the wrong policy.
@@ -4234,8 +4275,7 @@ impl HttpFilter for PolicyFilter {
             // Session methods such as `initialize` and `tools/list` name no
             // entity, so an `http:` route judges them and allows their credential.
             if self.binds_after_body() {
-                let request_id = ParsedEnvelope::parse(body.as_ref().unwrap_or(&EMPTY_BODY)).id_value();
-                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::JsonRpc(request_id))).await;
+                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::JsonRpc(envelope.id_value()))).await;
             }
             return self.complete_gated_admission(ctx).await;
         };
@@ -4262,7 +4302,7 @@ impl HttpFilter for PolicyFilter {
         let mut extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
         // Parse the body for the typed CMF content, message ID and denial reply.
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
-        let parsed = ParsedEnvelope::parse(&body_bytes);
+        let parsed = envelope;
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
             return Ok(FilterAction::Reject(denied.json_rpc(&parsed.id_value())));
         }

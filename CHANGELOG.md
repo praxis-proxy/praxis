@@ -316,6 +316,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
 
+### Security
+
+- A `policy` with entity routes refuses a classified MCP request whose body
+  repeats a JSON object key at any depth, including keys that differ only in
+  case, with HTTP 400, violation `mcp.duplicate_key` and a JSON-RPC `-32600`
+  error. A classifier or a case-folding or first-wins upstream could
+  otherwise act on a method, tool name or argument that policy never judged.
+  The check runs whether or not the policy has `llm:` routes.
+
 ## [0.9.0-beta] - 2026-12-14
 
 This beta is for testing ahead of 0.9.0. In a same-host benchmark, a request
