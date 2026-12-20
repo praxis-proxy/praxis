@@ -516,11 +516,12 @@ the effective input limit, including matching comma-separated lengths the HTTP
 parser accepts, is rejected with the same 413 before the body is read or 100
 Continue is sent.
 
-A filter must install its error formatter in `on_request_head` to shape the
-declared-length and `StreamBuffer` pre-read rejections, because they happen
-before `on_request` runs. A formatter installed later shapes only the 413s
-raised after it. On Pingora, plain HTTP 413s skip response compression and carry
-`Cache-Control: no-transform`.
+Install the error formatter in `on_request_head` to cover declared-length
+rejections and `StreamBuffer` overflow before the first body hook runs.
+If the choice depends on body data, `on_request_body` can install a
+formatter while pre-reading an accepted chunk. A later overflow then uses
+that formatter. On Pingora, these plain HTTP body-limit responses skip
+response compression and carry `Cache-Control: no-transform`.
 
 When a local HTTP/1 response closes the connection with an
 unread upload (this includes early responses such as 401, 403, and 429), the
