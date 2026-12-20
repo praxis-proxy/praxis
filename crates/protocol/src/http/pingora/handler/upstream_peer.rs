@@ -111,6 +111,43 @@ fn wait_for_upstream_retry_gate(retries: u32) {
 // Execution/Conversion
 // -----------------------------------------------------------------------------
 
+/// Bound backoff and resolution, then cap Pingora's transport timers at the time left to answer.
+#[cfg(feature = "pingora")]
+pub(super) async fn bounded_peer(ctx: &mut PingoraRequestCtx) -> pingora_core::Result<Box<HttpPeer>> {
+    let deadline = super::retry::policy_deadline(ctx);
+    let mut peer = super::retry::before_deadline(deadline, std::pin::pin!(execute(ctx)))
+        .await
+        .ok_or_else(policy_timeout)??;
+    let Some(end) = deadline else {
+        return Ok(peer);
+    };
+    let remaining = end.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(policy_timeout());
+    }
+    let opts = &mut peer.options;
+    opts.connection_timeout = Some(shorter(opts.connection_timeout, remaining));
+    opts.total_connection_timeout = Some(shorter(opts.total_connection_timeout, remaining));
+    opts.read_timeout = Some(shorter(opts.read_timeout, remaining));
+    opts.write_timeout = Some(shorter(opts.write_timeout, remaining));
+    Ok(peer)
+}
+
+/// Pingora starts fresh timers on I/O. Refuse a late send or response head across those timers.
+#[cfg(feature = "pingora")]
+pub(super) fn check_policy_deadline(ctx: &PingoraRequestCtx) -> pingora_core::Result<()> {
+    if super::retry::policy_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
+        return Err(policy_timeout());
+    }
+    Ok(())
+}
+
+/// Report an expired request through the upstream timeout path (HTTP 504).
+#[cfg(feature = "pingora")]
+fn policy_timeout() -> Box<pingora_core::Error> {
+    pingora_core::Error::explain(pingora_core::ErrorType::ReadTimedout, "request deadline expired").into_up()
+}
+
 /// Convert the pipeline's upstream selection into a Pingora `HttpPeer`.
 ///
 /// On the first call, moves the upstream from `ctx.upstream` into
@@ -462,6 +499,66 @@ mod tests {
     use praxis_tls::{CachedClusterTls, ClusterTls};
 
     use super::*;
+
+    #[tokio::test]
+    async fn first_peer_uses_only_the_remaining_request_time() -> pingora_core::Result<()> {
+        use std::time::Duration;
+
+        let short = Duration::from_millis(20);
+        let options = ConnectionOptions {
+            connection_timeout: Some(short),
+            read_timeout: Some(Duration::from_secs(10)),
+            ..ConnectionOptions::default()
+        };
+        let mut ctx = ctx_dialing("timeout.test:80", &["10.0.0.21"], options);
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(5_000),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.request_start = Instant::now() - Duration::from_secs(3);
+
+        let peer = bounded_peer(&mut ctx).await?;
+        assert_eq!(peer.options.connection_timeout, Some(short));
+        let read = peer.options.read_timeout;
+        assert!(read.is_some_and(|limit| !limit.is_zero() && limit <= Duration::from_secs(2)));
+        assert_eq!(peer.options.total_connection_timeout, read);
+        assert_eq!(peer.options.write_timeout, read);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exhausted_request_budget_never_dispatches_an_attempt() {
+        let mut ctx = ctx_dialing("expired.test:80", &["10.0.0.22"], ConnectionOptions::default());
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(100),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.request_start = Instant::now() - std::time::Duration::from_secs(1);
+
+        let error = bounded_peer(&mut ctx).await.expect_err("the request budget is gone");
+        assert_eq!(error.etype(), &pingora_core::ErrorType::ReadTimedout);
+        assert!(!ctx.upstream_contacted);
+    }
+
+    #[tokio::test]
+    async fn pending_backoff_cannot_start_a_peer_after_expiry() {
+        use std::time::Duration;
+
+        let mut ctx = ctx_dialing("delayed.test:80", &["10.0.0.23"], ConnectionOptions::default());
+        ctx.retry_policy = Some(Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(100),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.pending_backoff = Some(Duration::from_secs(5));
+        ctx.request_start = Instant::now();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), bounded_peer(&mut ctx))
+            .await
+            .expect("the deadline must interrupt the backoff");
+        assert!(result.is_err(), "there should be no peer to dial");
+        assert!(ctx.tcp_connect_probe.is_none());
+        assert!(!ctx.upstream_contacted);
+    }
 
     #[test]
     fn grpc_deadline_caps_each_phase_and_preserves_shorter_limits() {

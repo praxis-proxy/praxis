@@ -615,6 +615,7 @@ impl ProxyHttp for PingoraHttpHandler {
         ctx.request_replay_prefix_pending =
             session.downstream_session.body_bytes_read() > 0 && !session.downstream_session.retry_buffer_truncated();
 
+        upstream_peer::check_policy_deadline(ctx)?;
         let is_upgrade = session.is_upgrade_req();
         upstream_request::strip_hop_by_hop(upstream_request, is_upgrade);
         upstream_request::restore_te_trailers(upstream_request, &session.req_header().headers);
@@ -704,7 +705,7 @@ impl ProxyHttp for PingoraHttpHandler {
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
         let span = ctx.request_span.clone();
-        let peer = upstream_peer::execute(ctx).instrument(span).await?;
+        let peer = upstream_peer::bounded_peer(ctx).instrument(span).await?;
         connected_to_upstream::open_attempt(&peer, ctx);
         Ok(peer)
     }

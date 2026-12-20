@@ -14,7 +14,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-#[cfg(test)]
 use std::time::Duration;
 
 #[cfg(test)]
@@ -149,6 +148,27 @@ fn classify_h2_error(e: &pingora_core::Error) -> RetryOutcome {
 // Decision
 // -----------------------------------------------------------------------------
 
+/// The HTTP retry policy uses one clock, including time spent before the first dial.
+pub(in crate::http) fn policy_deadline(ctx: &PingoraRequestCtx) -> Option<std::time::Instant> {
+    let millis = ctx.retry_policy.as_ref()?.request_timeout_ms?;
+    ctx.request_start.checked_add(Duration::from_millis(millis))
+}
+
+/// Bound a transport operation and reject a late result even if the final poll made progress.
+pub(in crate::http) async fn before_deadline<F: Future>(
+    deadline: Option<std::time::Instant>,
+    work: F,
+) -> Option<F::Output> {
+    let Some(end) = deadline else {
+        return Some(work.await);
+    };
+    if std::time::Instant::now() >= end {
+        return None;
+    }
+    let result = tokio::time::timeout_at(end.into(), work).await.ok()?;
+    (std::time::Instant::now() < end).then_some(result)
+}
+
 /// A streamed writer's first output has no authoritative Pingora replay copy.
 pub(super) fn streaming_writer_cannot_replay(ctx: &PingoraRequestCtx) -> bool {
     ctx.streaming_request_writer_ran
@@ -220,6 +240,15 @@ mod tests {
     use praxis_core::config::HttpStatusCode;
 
     use super::*;
+
+    #[tokio::test]
+    async fn expired_policy_skips_even_a_ready_transport_operation() {
+        let mut called = false;
+        let result = before_deadline(Some(std::time::Instant::now()), async { called = true }).await;
+        assert_eq!(result, None);
+        assert!(!called);
+        assert_eq!(before_deadline(None, std::future::ready(7)).await, Some(7));
+    }
 
     fn ctx_idempotent() -> PingoraRequestCtx {
         let mut ctx = PingoraRequestCtx::default();

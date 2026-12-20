@@ -88,10 +88,27 @@ pub(super) async fn send_until_head(
     session: &mut HyperSession,
     timeouts: Timeouts,
 ) -> Result<(), UploadEnd> {
+    let http_deadline = crate::http::pingora::handler::retry::policy_deadline(&flight.ctx);
+    send_body(upload, flight, session, timeouts, http_deadline).await?;
+    if http_deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        return Err(UploadEnd::Upstream(policy_timeout()));
+    }
+    Ok(())
+}
+
+/// Give each transport wait the remaining time. Body filters keep their state until they finish a frame.
+async fn send_body(
+    upload: &mut Upload,
+    flight: &mut Flight,
+    session: &mut HyperSession,
+    timeouts: Timeouts,
+    http_deadline: Option<std::time::Instant>,
+) -> Result<(), UploadEnd> {
     let h2 = session.negotiated_version() == Version::HTTP_2;
     upload.begin(&mut flight.ctx, h2, timeouts.write)?;
     let read_timeout = timeouts.read;
     loop {
+        let read_timeout = head_timeout(http_deadline, read_timeout)?;
         if Box::pin(release_or_answer(flight, session, read_timeout)).await? {
             return Ok(());
         }
@@ -99,12 +116,36 @@ pub(super) async fn send_until_head(
             return Ok(());
         }
         if !upload.is_live() {
-            return Box::pin(read_final_head(session, read_timeout)).await;
+            let head = Box::pin(read_final_head(session, read_timeout));
+            return crate::http::pingora::handler::retry::before_deadline(http_deadline, head)
+                .await
+                .ok_or_else(|| UploadEnd::Upstream(policy_timeout()))?;
         }
-        if Box::pin(race_head(upload, flight, session, h2, read_timeout)).await? {
+        let limit = head_timeout(http_deadline, read_timeout)?;
+        if Box::pin(race_head(upload, flight, session, h2, limit)).await? {
             return Ok(());
         }
     }
+}
+
+/// Each upload turn can restart the transport timer, but the request keeps its original clock.
+fn head_timeout(
+    deadline: Option<std::time::Instant>,
+    read_timeout: Option<Duration>,
+) -> Result<Option<Duration>, UploadEnd> {
+    let Some(end) = deadline else {
+        return Ok(read_timeout);
+    };
+    let left = end.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(UploadEnd::Upstream(policy_timeout()));
+    }
+    Ok(Some(read_timeout.map_or(left, |limit| limit.min(left))))
+}
+
+/// An attempt ran out of overall request time before the response head.
+pub(super) fn policy_timeout() -> Failure {
+    Failure::new(FailureKind::ReadTimeout, "request deadline expired")
 }
 
 /// Read heads until the final one, skipping interim (`1xx`) responses
@@ -516,6 +557,28 @@ mod tests {
             matches!(&taken, Err(UploadEnd::Upstream(failure)) if failure.kind == FailureKind::WriteError),
             "with nothing to answer instead, the send's failure is what the request ends with"
         );
+    }
+
+    #[tokio::test]
+    async fn request_timeout_bounds_an_exchange_with_no_read_timeout() {
+        let upstream = Upstream::stalled().await;
+        let (_connector, mut session) = session_to(&upstream, Method::GET).await;
+        let mut flight = Flight::for_tests(empty_pipeline());
+        let (request, _client) = client_request(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n").await;
+        let mut upload = Upload::new(DownstreamBody::new(request.into_body(), None), &flight.ctx);
+        flight.ctx.retry_policy = Some(std::sync::Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(100),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        flight.ctx.request_start = std::time::Instant::now();
+
+        let exchange = send_until_head(&mut upload, &mut flight, &mut session, timeouts());
+        let result = tokio::time::timeout(Duration::from_secs(2), exchange).await;
+        assert!(
+            matches!(result, Ok(Err(UploadEnd::Upstream(failure))) if failure.kind == FailureKind::ReadTimeout),
+            "the overall deadline must end the first read"
+        );
+        assert!(upload.is_settled(), "the upstream received the whole request");
     }
 
     #[tokio::test]

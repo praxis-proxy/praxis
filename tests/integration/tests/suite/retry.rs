@@ -78,6 +78,47 @@ fn status5xx_retry_policy() -> &'static str {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn request_timeout_bounds_the_first_response_without_retries() {
+    let (backend, requests) = praxis_test_utils::start_recording_backend(|request| {
+        if request.request_line.contains("/slow ") {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate".to_vec()
+    });
+    let yaml = cluster_yaml(
+        free_port(),
+        &format!("              - \"127.0.0.1:{}\"", backend.port()),
+        r#"
+            read_timeout_ms: 5000
+            retry_policy:
+              max_retries: 0
+              request_timeout_ms: 250
+"#,
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+
+    requests.lock().unwrap().clear();
+    let start = Instant::now();
+    let (status, body) = http_get(proxy.addr(), "/slow", None);
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "the first attempt reached the backend"
+    );
+    assert_eq!(status, 504, "the late answer must not reach the client: {body}");
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "expired immediately: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "waited for the late answer: {elapsed:?}"
+    );
+}
+
+#[test]
 fn disabled_retry_on_dead_backend_returns_502() {
     let dead_port = free_port();
     let proxy_port = free_port();
