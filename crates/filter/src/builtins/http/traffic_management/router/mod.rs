@@ -336,7 +336,16 @@ impl RouterFilter {
             return FilterAction::Reject(Rejection::status(500));
         }
         ctx.metrics_route = Some(resolved.metrics_label.clone());
-        ctx.cluster = Some(Arc::clone(&resolved.route.cluster));
+        // A branch can revisit this route with the backup address already
+        // selected. Keep its effective cluster and base path together.
+        let confirmed_failover = ctx.upstream.is_some()
+            && ctx
+                .extensions
+                .get::<crate::extensions::FailoverOrigin>()
+                .is_some_and(|origin| origin.0 == resolved.route.cluster);
+        if !confirmed_failover {
+            ctx.cluster = Some(Arc::clone(&resolved.route.cluster));
+        }
         ctx.route_retry_policy = resolved.retry_policy.as_ref().map(Arc::clone);
         ctx.hedge_policy = resolved.hedge_policy.as_ref().map(Arc::clone);
         FilterAction::Continue
