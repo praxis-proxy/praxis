@@ -9,29 +9,38 @@ use openssl::{
     asn1::{Asn1Time, Asn1TimeRef},
     error::ErrorStack,
     hash::MessageDigest,
-    nid::Nid,
     pkey::{Id, PKey, Private},
     stack::Stack,
     x509::{
-        X509, X509Builder, X509NameBuilder, X509StoreContext, X509VerifyResult, extension::AuthorityKeyIdentifier,
-        store::X509StoreBuilder, verify::X509VerifyFlags,
+        X509, X509Builder, X509NameBuilder, X509StoreContext, X509VerifyResult,
+        extension::AuthorityKeyIdentifier,
+        store::X509StoreBuilder,
+        verify::{X509VerifyFlags, X509VerifyParam},
     },
 };
 use rustls::pki_types::CertificateDer;
 use tracing::{info, warn};
 use x509_parser::{
-    certificate::X509Certificate, error::X509Error, extensions::ParsedExtension, prelude::FromDer as _, time::ASN1Time,
+    certificate::X509Certificate,
+    error::X509Error,
+    extensions::ParsedExtension,
+    oid_registry::{OID_EC_P256, OID_NIST_EC_P384, Oid},
+    prelude::FromDer as _,
+    time::ASN1Time,
 };
 use zeroize::Zeroizing;
 
-use super::{TunnelHost, constraints::HostConstraints, mint, unix_secs};
-use crate::TlsError;
+use super::{InterceptError, TunnelHost, constraints::HostConstraints, mint, unix_secs};
 
 /// Smallest accepted RSA CA key, in bits.
 const MIN_RSA_BITS: u32 = 2048;
 
 /// A CA closer than this to its `notAfter` gets a warning at load.
 const EXPIRY_WARNING_SECS: i64 = 2_592_000; // 30 days
+
+/// OpenSSL's security level for the chain check: 112-bit security, which
+/// refuses SHA-1 signatures and RSA keys under 2048 bits, as rustls does.
+const CHAIN_AUTH_LEVEL: i32 = 2;
 
 /// The permission bit that lets every user read a file.
 #[cfg(unix)]
@@ -78,29 +87,36 @@ impl InterceptCa {
     /// The certificate file holds the signing CA, optionally followed by its
     /// issuers in order, each valid now. The key is unencrypted PKCS#8,
     /// PKCS#1 or SEC1: RSA of at least 2048 bits, or EC P-256 or P-384, in a
-    /// file other users can't read. A CA loads with a warning when a
-    /// certificate in its chain expires within 30 days, when none has
-    /// `nameConstraints`, or when the signer has no subject key identifier.
+    /// file other users can't read.
+    ///
+    /// A CA loads with a warning when a certificate in its chain expires
+    /// within 30 days or has no `keyUsage`, which strict OpenSSL clients
+    /// reject; when the chain's name constraints leave DNS names or IP
+    /// addresses unconstrained; when the signer has no subject key
+    /// identifier; or when a certificate has a `directoryName` name
+    /// constraint. OpenSSL clients accept leaves under one, which get an
+    /// empty subject, but rustls clients reject them.
     ///
     /// # Errors
     ///
-    /// - [`TlsError::FileLoadError`] when a file can't be read or parsed.
-    /// - [`TlsError::WorldReadableKey`] when every user can read the key, as they can a Kubernetes Secret volume's
-    ///   files at its default mode, 0644.
-    /// - [`TlsError::InterceptCaRefused`], naming the certificate file, when the signer isn't a CA, its key usage lacks
+    /// - [`InterceptError::FileLoad`] when a file can't be read or parsed, or the key is encrypted.
+    /// - [`InterceptError::WorldReadableKey`] when every user can read the key, as they can a Kubernetes Secret
+    ///   volume's files at its default mode, 0644.
+    /// - [`InterceptError::CaRefused`], naming the certificate file, when the signer isn't a CA, its key usage lacks
     ///   `keyCertSign`, it isn't valid yet or has expired, or an issuer after it didn't issue the one before it, isn't
     ///   valid now, or isn't a CA that may issue server certificates; when a path length is exceeded; when OpenSSL
-    ///   rejects the chain, such as for an unrecognized critical extension or a CA certificate outside an issuer's name
-    ///   constraints; naming the key file when the key doesn't match the signer or its type or size isn't accepted.
-    pub fn load(cert_path: &str, key_path: &str) -> Result<Self, TlsError> {
+    ///   rejects the chain, such as for an unrecognized critical extension, a CA certificate outside an issuer's name
+    ///   constraints, a SHA-1 signature on any certificate but the last, or an RSA key under 2048 bits; naming the key
+    ///   file when the key doesn't match the signer or its type or size isn't accepted.
+    pub fn load(cert_path: &str, key_path: &str) -> Result<Self, InterceptError> {
         let now = unix_secs(SystemTime::now());
         let (signer, chain) = read_certs(cert_path)?;
         let key = read_key(key_path)?;
-        let digest = signing_digest(&key).map_err(|reason| refused(key_path, reason))?;
         if !signer.public_key().is_ok_and(|public| public.public_eq(&key)) {
             let reason = format!("the private key does not match the certificate in {cert_path}");
             return Err(refused(key_path, reason));
         }
+        let digest = signing_digest(&key, &signer).map_err(|reason| refused(key_path, reason))?;
         let subject = inspect_signer(&signer, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
         check_issuers(&chain, now).map_err(|reason| refused(cert_path, reason))?;
         let limits = chain_limits(&chain, cert_path, now).map_err(|reason| refused(cert_path, reason))?;
@@ -158,20 +174,23 @@ impl fmt::Debug for InterceptCa {
 }
 
 /// A refusal of the CA, naming the file at fault.
-fn refused(path: &str, reason: String) -> TlsError {
-    TlsError::InterceptCaRefused {
+fn refused(path: &str, reason: String) -> InterceptError {
+    InterceptError::CaRefused {
         path: path.to_owned(),
         reason,
     }
 }
 
-/// Read the signing certificate and the chain served after each leaf.
-fn read_certs(path: &str) -> Result<(X509, Vec<CertificateDer<'static>>), TlsError> {
-    let load_error = |detail: String| TlsError::FileLoadError {
+/// Read the signing certificate and the chain served after each leaf,
+/// through a buffer zeroed on drop in case the file holds the key too.
+fn read_certs(path: &str) -> Result<(X509, Vec<CertificateDer<'static>>), InterceptError> {
+    let load_error = |detail: String| InterceptError::FileLoad {
         path: path.to_owned(),
         detail,
     };
-    let pem = std::fs::read(path).map_err(|err| load_error(format!("failed to read cert: {err}")))?;
+    let pem = File::open(path)
+        .and_then(|mut file| read_zeroized(&mut file))
+        .map_err(|err| load_error(format!("failed to read cert: {err}")))?;
     let certs = X509::stack_from_pem(&pem).map_err(|err| load_error(format!("failed to parse cert PEM: {err}")))?;
     let chain = certs
         .iter()
@@ -185,15 +204,11 @@ fn read_certs(path: &str) -> Result<(X509, Vec<CertificateDer<'static>>), TlsErr
     Ok((signer, chain))
 }
 
-/// Read the private key through the handle whose mode was checked, into a
-/// buffer that is zeroed on drop. An encrypted key fails to parse rather
-/// than prompting for a passphrase.
-#[expect(
-    clippy::verbose_file_reads,
-    reason = "reading through the checked handle, so the file can't be swapped in between"
-)]
-fn read_key(path: &str) -> Result<PKey<Private>, TlsError> {
-    let load_error = |detail: String| TlsError::FileLoadError {
+/// Read the private key through the handle whose mode was checked, so the
+/// file can't be swapped in between. An encrypted key is refused, without
+/// prompting for a passphrase, whenever OpenSSL asks for one.
+fn read_key(path: &str) -> Result<PKey<Private>, InterceptError> {
+    let load_error = |detail: String| InterceptError::FileLoad {
         path: path.to_owned(),
         detail,
     };
@@ -202,27 +217,41 @@ fn read_key(path: &str) -> Result<PKey<Private>, TlsError> {
         .metadata()
         .map_err(|err| load_error(format!("failed to read key: {err}")))?;
     refuse_world_readable(&metadata, path)?;
-    let capacity = usize::try_from(metadata.len()).unwrap_or(0).saturating_add(1);
-    let mut pem = Zeroizing::new(Vec::with_capacity(capacity));
-    file.read_to_end(&mut pem)
-        .map_err(|err| load_error(format!("failed to read key: {err}")))?;
-    PKey::private_key_from_pem_callback(&pem, |_| Ok(0)).map_err(|err| {
-        load_error(format!(
-            "failed to parse key PEM (encrypted keys are not supported): {err}"
-        ))
-    })
+    let pem = read_zeroized(&mut file).map_err(|err| load_error(format!("failed to read key: {err}")))?;
+    let mut asked = false;
+    let key = PKey::private_key_from_pem_callback(&pem, |_| {
+        asked = true;
+        Ok(0)
+    });
+    if asked {
+        return Err(load_error("encrypted keys are not supported".to_owned()));
+    }
+    key.map_err(|err| load_error(format!("failed to parse key PEM: {err}")))
+}
+
+/// The rest of `file`, in a buffer zeroed on drop and sized from the file's
+/// length, so it doesn't grow and leave unzeroed copies behind.
+#[expect(
+    clippy::verbose_file_reads,
+    reason = "reading through an open handle into a zeroed buffer"
+)]
+fn read_zeroized(file: &mut File) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let len = file.metadata()?.len();
+    let mut buffer = Zeroizing::new(Vec::with_capacity(usize::try_from(len).unwrap_or(0).saturating_add(1)));
+    file.read_to_end(&mut buffer)?;
+    Ok(buffer)
 }
 
 /// Refuse a key file that every user can read.
 #[cfg(unix)]
-fn refuse_world_readable(metadata: &std::fs::Metadata, path: &str) -> Result<(), TlsError> {
+fn refuse_world_readable(metadata: &std::fs::Metadata, path: &str) -> Result<(), InterceptError> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let mode = metadata.permissions().mode() & 0o7777;
     if mode & WORLD_READABLE == 0 {
         return Ok(());
     }
-    Err(TlsError::WorldReadableKey {
+    Err(InterceptError::WorldReadableKey {
         path: path.to_owned(),
         mode,
     })
@@ -231,25 +260,35 @@ fn refuse_world_readable(metadata: &std::fs::Metadata, path: &str) -> Result<(),
 /// File modes are a Unix notion; elsewhere there is nothing to check.
 #[cfg(not(unix))]
 #[expect(clippy::unnecessary_wraps, reason = "matches the Unix signature")]
-fn refuse_world_readable(_metadata: &std::fs::Metadata, _path: &str) -> Result<(), TlsError> {
+fn refuse_world_readable(_metadata: &std::fs::Metadata, _path: &str) -> Result<(), InterceptError> {
     Ok(())
 }
 
 /// The digest leaf signatures use, refusing key types that aren't accepted.
-fn signing_digest(key: &PKey<Private>) -> Result<MessageDigest, String> {
+/// An EC key's curve is read from `signer`, whose key it is, rather than by
+/// copying the private key out of OpenSSL's provider into a legacy `EC_KEY`.
+fn signing_digest(key: &PKey<Private>, signer: &X509) -> Result<MessageDigest, String> {
     match key.id() {
         Id::RSA if key.bits() >= MIN_RSA_BITS => Ok(MessageDigest::sha256()),
         Id::RSA => Err(format!(
             "RSA key of {} bits; at least {MIN_RSA_BITS} are required",
             key.bits()
         )),
-        Id::EC => match key.ec_key().ok().and_then(|ec| ec.group().curve_name()) {
-            Some(Nid::X9_62_PRIME256V1) => Ok(MessageDigest::sha256()),
-            Some(Nid::SECP384R1) => Ok(MessageDigest::sha384()),
+        Id::EC => match named_curve(signer) {
+            Some(curve) if curve == OID_EC_P256 => Ok(MessageDigest::sha256()),
+            Some(curve) if curve == OID_NIST_EC_P384 => Ok(MessageDigest::sha384()),
             Some(_) | None => Err("EC key on a curve other than P-256 or P-384".to_owned()),
         },
         _ => Err("unsupported key type; use RSA (2048 bits or more) or EC P-256 or P-384".to_owned()),
     }
+}
+
+/// The named curve of `cert`'s EC public key.
+fn named_curve(cert: &X509) -> Option<Oid<'static>> {
+    let der = cert.to_der().ok()?;
+    let (_, parsed) = X509Certificate::from_der(&der).ok()?;
+    let curve = parsed.public_key().algorithm.parameters.as_ref()?.as_oid().ok()?;
+    Some(curve.to_owned())
 }
 
 /// Check that the signer can sign certificates now, and return its
@@ -283,6 +322,13 @@ fn check_usage(cert: &X509Certificate<'_>) -> Result<(), String> {
         return Err("not a CA certificate (basicConstraints lacks CA:TRUE)".to_owned());
     }
     let usage = cert.key_usage().map_err(|err| unreadable("keyUsage", err))?;
+    if usage.is_none() {
+        warn!(
+            subject = %cert.subject(),
+            "TLS interception CA certificate has no keyUsage; strict verifiers (OpenSSL's X509_STRICT, on by default \
+             in Python 3.13+) reject its chain"
+        );
+    }
     if usage.is_some_and(|ext| !ext.value.key_cert_sign()) {
         return Err("keyUsage lacks keyCertSign".to_owned());
     }
@@ -340,8 +386,9 @@ fn parse_chain(chain: &[CertificateDer<'_>]) -> Result<Vec<X509>, String> {
 }
 
 /// Refuse a chain that OpenSSL rejects for what the checks above don't
-/// cover, such as an unrecognized critical extension or a CA certificate
-/// outside an issuer's name constraints, as clients would. It verifies a
+/// cover, such as an unrecognized critical extension, a CA certificate
+/// outside an issuer's name constraints, or, at [`CHAIN_AUTH_LEVEL`], a weak
+/// signature or key, as clients would. It verifies a
 /// leaf without names that `key` signs, so each CA is checked as an issuer,
 /// as clients check it: a self-issued CA, such as a key rollover, is exempt
 /// from name constraints only there.
@@ -385,10 +432,13 @@ fn probe_leaf(signer: &X509, key: &PKey<Private>, digest: MessageDigest) -> Resu
 }
 
 /// OpenSSL's verdict on `leaf`, chained through `certs` to `anchor`, which
-/// it trusts: the depth and error of a failure.
+/// it trusts, at [`CHAIN_AUTH_LEVEL`]: the depth and error of a failure.
 fn openssl_verdict(leaf: &X509, anchor: &X509, certs: &[X509]) -> Result<Option<(u32, X509VerifyResult)>, ErrorStack> {
+    let mut param = X509VerifyParam::new()?;
+    param.set_auth_level(CHAIN_AUTH_LEVEL);
     let mut store = X509StoreBuilder::new()?;
     store.add_cert(anchor.clone())?;
+    store.set_param(&param)?;
     store.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
     let store = store.build();
     let mut issuers = Stack::new()?;
@@ -431,8 +481,6 @@ impl ChainLimits {
 }
 
 /// Check each issuer's CA extensions, and read what the chain allows a leaf.
-/// Warns when no certificate in it has `nameConstraints`, or one expires
-/// within 30 days.
 fn chain_limits(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<ChainLimits, String> {
     let mut limits = ChainLimits {
         not_before: i64::MIN,
@@ -447,11 +495,34 @@ fn chain_limits(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<Ch
             .add(&cert, position > 0)
             .map_err(|reason| format!("certificate {number} in the file: {reason}"))?;
     }
-    if limits.constraints.is_empty() {
+    warn_chain(&limits, path, now);
+    Ok(limits)
+}
+
+/// Warn about each host type, DNS name or IP address, that no certificate in
+/// the chain constrains, a `directoryName` constraint, which rustls clients
+/// reject, and a certificate that expires within 30 days.
+fn warn_chain(limits: &ChainLimits, path: &str, now: i64) {
+    let constrained = |kind: fn(&HostConstraints) -> bool| limits.constraints.iter().any(kind);
+    for (hosts, _) in [
+        ("DNS names", constrained(HostConstraints::constrain_dns)),
+        ("IP addresses", constrained(HostConstraints::constrain_ips)),
+    ]
+    .into_iter()
+    .filter(|(_, constrained)| !constrained)
+    {
         warn!(
             path,
-            "no certificate in the TLS interception CA's chain has nameConstraints; clients that trust it accept its \
-             leaves for every host"
+            hosts,
+            "the TLS interception CA's chain has no nameConstraints for these hosts, so clients that trust it accept \
+             its leaves for any of them"
+        );
+    }
+    if constrained(HostConstraints::constrain_subjects) {
+        warn!(
+            path,
+            "a certificate in the TLS interception CA's chain has a directoryName name constraint; rustls clients \
+             reject every leaf under it"
         );
     }
     if limits.not_after.saturating_sub(now) < EXPIRY_WARNING_SECS {
@@ -462,7 +533,6 @@ fn chain_limits(chain: &[CertificateDer<'_>], path: &str, now: i64) -> Result<Ch
             "a certificate in the TLS interception CA's chain expires within 30 days"
         );
     }
-    Ok(limits)
 }
 
 /// Warn about a signer without a subject key identifier.
@@ -499,7 +569,7 @@ fn fingerprint(cert: &X509) -> Result<String, ErrorStack> {
 mod tests {
     use std::path::Path;
 
-    use openssl::symm::Cipher;
+    use openssl::{nid::Nid, symm::Cipher};
 
     use super::*;
     use crate::test_utils::intercept::{
@@ -507,7 +577,7 @@ mod tests {
     };
 
     /// Load a generated CA.
-    fn load(ca: &TestInterceptCa) -> Result<InterceptCa, TlsError> {
+    fn load(ca: &TestInterceptCa) -> Result<InterceptCa, InterceptError> {
         InterceptCa::load(&ca.cert_path, &ca.key_path)
     }
 
@@ -515,7 +585,7 @@ mod tests {
     /// the file the refusal names.
     fn assert_refused(ca: &TestInterceptCa, needle: &str) -> String {
         let err = load(ca).expect_err("the CA must be refused");
-        let path = if let TlsError::InterceptCaRefused { path, .. } = &err {
+        let path = if let InterceptError::CaRefused { path, .. } = &err {
             Some(path.clone())
         } else {
             None
@@ -725,9 +795,36 @@ mod tests {
     }
 
     #[test]
-    fn a_ca_without_a_subject_key_identifier_loads() {
-        let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NoKeyId);
-        assert!(load(&ca).is_ok(), "it loads, with a warning");
+    fn a_ca_without_a_subject_key_identifier_or_key_usage_loads() {
+        for flaw in [TestCaFlaw::NoKeyId, TestCaFlaw::NoKeyUsage] {
+            let ca = gen_intercept_ca(TestCaKey::P256, flaw);
+            assert!(load(&ca).is_ok(), "{flaw:?}: it loads, with a warning");
+        }
+    }
+
+    #[test]
+    fn refuses_weak_signatures_and_keys_in_the_chain() {
+        crate::test_utils::ensure_crypto_provider();
+        if crate::provider::status().provider_fips {
+            info!("skipping: FIPS OpenSSL won't sign with SHA-1 or generate an RSA key under 2048 bits");
+            return;
+        }
+        let root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
+        let sha1_below_root = gen_rollover_ca(TestCaKey::P256, TestCaFlaw::Sha1Signature, &root);
+        assert_refused(
+            &sha1_below_root,
+            "certificate 1 in the file: CA signature digest algorithm too weak",
+        );
+        let sha1_root = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::Sha1Signature);
+        assert!(
+            load(&sha1_root).is_ok(),
+            "a client checks no signature on the certificate it trusts"
+        );
+        let weak_root = gen_intercept_ca(TestCaKey::Rsa(1024), TestCaFlaw::None);
+        assert_refused(
+            &gen_intermediate_ca(TestCaKey::P256, &weak_root),
+            "certificate 2 in the file: CA certificate key too weak",
+        );
     }
 
     #[test]
@@ -736,7 +833,7 @@ mod tests {
         let other = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
         let mismatched = InterceptCa::load(&ca.cert_path, &other.key_path).expect_err("mismatched key");
         assert!(
-            matches!(&mismatched, TlsError::InterceptCaRefused { path, reason }
+            matches!(&mismatched, InterceptError::CaRefused { path, reason }
                 if *path == other.key_path && reason.contains(&ca.cert_path)),
             "names the key and the certificate: {mismatched}"
         );
@@ -765,7 +862,7 @@ mod tests {
             std::fs::set_permissions(&ca.key_path, std::fs::Permissions::from_mode(mode)).unwrap();
             let err = load(&ca).expect_err("world-readable key");
             assert!(
-                matches!(err, TlsError::WorldReadableKey { mode: found, .. } if found == mode),
+                matches!(err, InterceptError::WorldReadableKey { mode: found, .. } if found == mode),
                 "mode {mode:o}: {err}"
             );
         }
@@ -785,7 +882,31 @@ mod tests {
         write_key(Path::new(&ca.key_path), &encrypted);
         let err = load(&ca).expect_err("encrypted key");
         assert!(
-            matches!(err, TlsError::FileLoadError { .. }) && err.to_string().contains("encrypted"),
+            matches!(err, InterceptError::FileLoad { .. }) && err.to_string().contains("encrypted"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_key_encrypted_with_an_empty_passphrase() {
+        crate::test_utils::ensure_crypto_provider();
+        if crate::provider::status().provider_fips {
+            info!("skipping: FIPS PBKDF2 refuses an empty passphrase");
+            return;
+        }
+        let ca = gen_intercept_ca(TestCaKey::P256, TestCaFlaw::None);
+        let encrypted = ca
+            .key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"")
+            .unwrap();
+        assert!(
+            PKey::private_key_from_pem_passphrase(&encrypted, b"").is_ok(),
+            "an empty passphrase, which a callback returning no bytes supplies, decrypts it"
+        );
+        write_key(Path::new(&ca.key_path), &encrypted);
+        let err = load(&ca).expect_err("encrypted key");
+        assert!(
+            matches!(err, InterceptError::FileLoad { .. }) && err.to_string().contains("encrypted"),
             "{err}"
         );
     }
@@ -798,7 +919,7 @@ mod tests {
         for (cert, key) in [(missing, ca.key_path.as_str()), (ca.cert_path.as_str(), missing)] {
             let err = InterceptCa::load(cert, key).expect_err("missing file");
             assert!(
-                matches!(&err, TlsError::FileLoadError { path, .. } if path == missing),
+                matches!(&err, InterceptError::FileLoad { path, .. } if path == missing),
                 "{err}"
             );
         }

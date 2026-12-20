@@ -21,12 +21,13 @@ use rustls::{
 
 use super::TunnelHost;
 
-/// Serves a tunnel's leaf only to a client whose SNI names the CONNECT host.
+/// Serves a tunnel's leaf when the client's SNI names the CONNECT host or
+/// rustls reports no SNI.
 ///
-/// A `ClientHello` without SNI gets the leaf too: clients send none for an
-/// IP address. Any other name aborts the handshake without minting a
-/// certificate for it, and [`classify`](Self::classify) then reports
-/// [`HandshakeFailure::SniMismatch`].
+/// Clients send no SNI for an IP address, and rustls treats an IP address
+/// sent as SNI as none. Any other DNS name aborts the handshake without
+/// minting a certificate for it, and [`classify`](Self::classify) then
+/// reports [`HandshakeFailure::SniMismatch`].
 ///
 /// Build one per tunnel. Each `ClientHello` resets what `classify` reports,
 /// and `classify` reports an SNI refusal once, so handshakes in turn can
@@ -82,8 +83,9 @@ pub enum HandshakeFailure {
     /// The client's SNI named a host other than the CONNECT host.
     SniMismatch,
 
-    /// The client's bytes aren't TLS records, such as plaintext HTTP. A TLS
-    /// client's malformed `ClientHello` is [`HandshakeFailed`](Self::HandshakeFailed).
+    /// Rustls reported a record-layer error, as plaintext HTTP causes. Best
+    /// effort: a malformed TLS `ClientHello` can report the same error, and
+    /// most others are [`HandshakeFailed`](Self::HandshakeFailed).
     NotTls,
 
     /// The client doesn't trust the interception CA: it sent `unknown_ca`.
@@ -158,8 +160,9 @@ impl HandshakeFailure {
         io.get_ref().and_then(|inner| Self::from_error(inner))
     }
 
-    /// The failure a rustls error names. Only the record layer's errors mean
-    /// the bytes aren't TLS; a malformed handshake message is a TLS client's.
+    /// The failure a rustls error names. The record layer's errors are taken
+    /// to mean the bytes aren't TLS, though rustls also reports an invalid
+    /// content type for an unknown ECH type inside a `ClientHello`.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "rustls::Error is non_exhaustive; only the named cases are classified"

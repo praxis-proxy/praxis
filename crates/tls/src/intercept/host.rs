@@ -5,7 +5,7 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
-use crate::TlsError;
+use super::InterceptError;
 
 /// The CONNECT host a leaf is minted for, normalized.
 ///
@@ -42,11 +42,11 @@ impl TunnelHost {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::MintFailed`] when `host` is neither an IP literal
+    /// Returns [`InterceptError::MintFailed`] when `host` is neither an IP literal
     /// nor a DNS name, or brackets enclose anything but an IPv6 address.
-    pub fn parse(host: &str) -> Result<Self, TlsError> {
+    pub fn parse(host: &str) -> Result<Self, InterceptError> {
         let undotted = host.strip_suffix('.').unwrap_or(host);
-        let invalid = |detail: String| TlsError::MintFailed {
+        let invalid = |detail: String| InterceptError::MintFailed {
             host: host.to_owned(),
             detail: format!("not a DNS name or IP address: {detail}"),
         };
@@ -150,7 +150,7 @@ mod tests {
             "host.123",
         ] {
             assert!(
-                matches!(TunnelHost::parse(host), Err(TlsError::MintFailed { .. })),
+                matches!(TunnelHost::parse(host), Err(InterceptError::MintFailed { .. })),
                 "{host:?} must be refused"
             );
         }

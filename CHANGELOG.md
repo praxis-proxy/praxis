@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- The experimental `tunnel-intercept` feature of `praxis-proxy-tls` adds
+  certificate minting for TLS interception in forward-proxy tunnels:
+  `InterceptCa` loads and checks the operator's CA, `LeafCache` mints and
+  caches a leaf per CONNECT host, and `TunnelCertResolver` serves it when the
+  client's SNI names that host. Nothing calls it yet, so request handling and
+  configuration are unchanged (#1788).
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it

@@ -45,6 +45,8 @@ pub enum TestCaFlaw {
     NotCa,
     /// `keyUsage` without `keyCertSign`.
     NoKeyCertSign,
+    /// Not a defect to RFC 5280: no `keyUsage`, which strict verifiers reject.
+    NoKeyUsage,
     /// Expired yesterday.
     Expired,
     /// Valid from tomorrow.
@@ -71,6 +73,8 @@ pub enum TestCaFlaw {
     /// `PrintableString` rather than a `UTF8String`, which still names the
     /// same CA (RFC 5280 Section 7.1).
     PrintableSubject,
+    /// Signed with SHA-1, which clients refuse below the certificate they trust.
+    Sha1Signature,
 }
 
 /// A generated interception CA, as PEM files in a temp dir, the key at mode
@@ -214,9 +218,12 @@ fn build_named_ca(key: &PKey<Private>, name: &X509NameRef, flaw: TestCaFlaw, iss
     builder.set_pubkey(key).unwrap();
     set_validity(&mut builder, flaw);
     add_ca_extensions(&mut builder, flaw, issuer.map(|issuer| &*issuer.cert));
-    builder
-        .sign(issuer.map_or(key, |issuer| &issuer.key), MessageDigest::sha256())
-        .unwrap();
+    let digest = if flaw == TestCaFlaw::Sha1Signature {
+        MessageDigest::sha1()
+    } else {
+        MessageDigest::sha256()
+    };
+    builder.sign(issuer.map_or(key, |issuer| &issuer.key), digest).unwrap();
     builder.build()
 }
 
@@ -236,6 +243,7 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         TestCaFlaw::None
         | TestCaFlaw::NotCa
         | TestCaFlaw::NoKeyCertSign
+        | TestCaFlaw::NoKeyUsage
         | TestCaFlaw::NoKeyId
         | TestCaFlaw::ClientAuthOnly
         | TestCaFlaw::DuplicateKeyUsage
@@ -243,7 +251,8 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         | TestCaFlaw::NameConstrained
         | TestCaFlaw::DirectoryConstrained
         | TestCaFlaw::UnknownCriticalExtension
-        | TestCaFlaw::PrintableSubject => (-1, 365),
+        | TestCaFlaw::PrintableSubject
+        | TestCaFlaw::Sha1Signature => (-1, 365),
     };
     let not_before = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(from_days))).unwrap();
     let not_after = Asn1Time::from_unix(now.saturating_add(DAY_SECS.saturating_mul(to_days))).unwrap();
@@ -286,7 +295,9 @@ fn add_usage(builder: &mut X509Builder, flaw: TestCaFlaw) {
     } else {
         usage.key_cert_sign().crl_sign();
     }
-    builder.append_extension(usage.build().unwrap()).unwrap();
+    if flaw != TestCaFlaw::NoKeyUsage {
+        builder.append_extension(usage.build().unwrap()).unwrap();
+    }
     if flaw == TestCaFlaw::DuplicateKeyUsage {
         builder.append_extension(usage.build().unwrap()).unwrap();
     }

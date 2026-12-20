@@ -22,12 +22,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod ca;
 mod cache;
 mod constraints;
+mod error;
 mod handshake;
 mod host;
 mod mint;
 
 pub use ca::InterceptCa;
 pub use cache::{LeafCache, MAX_PENDING_MINTS};
+pub use error::InterceptError;
 pub use handshake::{HandshakeFailure, TunnelCertResolver};
 pub use host::TunnelHost;
 pub use mint::{LeafMinter, MAX_LEAF_VALIDITY, MIN_LEAF_VALIDITY, MintedLeaf};

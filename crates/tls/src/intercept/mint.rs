@@ -11,11 +11,11 @@ use std::{
 use openssl::{
     asn1::{Asn1Integer, Asn1Time},
     bn::{BigNum, MsbOption},
-    ec::{EcGroup, EcKey},
     error::ErrorStack,
     hash::MessageDigest,
     nid::Nid,
-    pkey::{PKey, Private, Public},
+    pkey::{Id, PKey, Private, Public},
+    pkey_ctx::PkeyCtx,
     x509::{
         X509, X509Builder, X509Name, X509NameBuilder, X509Ref,
         extension::{
@@ -30,8 +30,7 @@ use rustls::{
     sign::{CertifiedKey, Signer, SigningKey},
 };
 
-use super::{InterceptCa, TunnelHost, from_unix_secs, unix_secs};
-use crate::TlsError;
+use super::{InterceptCa, InterceptError, TunnelHost, from_unix_secs, unix_secs};
 
 /// How far a leaf's `notBefore` is backdated, and its `notAfter` set past
 /// its refresh time, to absorb clock skew.
@@ -125,12 +124,13 @@ impl LeafMinter {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::ServerConfigError`] when `validity` is out of range
-    /// or the leaf key can't be generated.
-    pub fn new(ca: InterceptCa, validity: Duration) -> Result<Self, TlsError> {
+    /// Returns [`InterceptError::LeafValidity`] when `validity` is out of
+    /// range, or [`InterceptError::LeafKey`] when the leaf key can't be
+    /// generated.
+    pub fn new(ca: InterceptCa, validity: Duration) -> Result<Self, InterceptError> {
         if !(MIN_LEAF_VALIDITY..=MAX_LEAF_VALIDITY).contains(&validity) {
-            return Err(TlsError::ServerConfigError {
-                detail: format!("leaf validity of {}s is outside 1 hour to 7 days", validity.as_secs()),
+            return Err(InterceptError::LeafValidity {
+                secs: validity.as_secs(),
             });
         }
         let (leaf_key, leaf_public) = leaf_key()?;
@@ -152,12 +152,12 @@ impl LeafMinter {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::MintFailed`] when the CA chain's name constraints
+    /// Returns [`InterceptError::MintFailed`] when the CA chain's name constraints
     /// don't allow `host`, a certificate in the chain isn't valid at `now`, or
     /// OpenSSL fails to build or sign the certificate.
-    pub fn mint(&self, host: &TunnelHost, now: SystemTime) -> Result<MintedLeaf, TlsError> {
+    pub fn mint(&self, host: &TunnelHost, now: SystemTime) -> Result<MintedLeaf, InterceptError> {
         self.check_host(host)?;
-        let failed = |detail: String| TlsError::MintFailed {
+        let failed = |detail: String| InterceptError::MintFailed {
             host: host.as_str().to_owned(),
             detail,
         };
@@ -184,12 +184,15 @@ impl LeafMinter {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::MintFailed`] for such a host.
-    pub fn check_host(&self, host: &TunnelHost) -> Result<(), TlsError> {
-        self.ca.permits(host).then_some(()).ok_or_else(|| TlsError::MintFailed {
-            host: host.as_str().to_owned(),
-            detail: "outside the interception CA's nameConstraints".to_owned(),
-        })
+    /// Returns [`InterceptError::MintFailed`] for such a host.
+    pub fn check_host(&self, host: &TunnelHost) -> Result<(), InterceptError> {
+        self.ca
+            .permits(host)
+            .then_some(())
+            .ok_or_else(|| InterceptError::MintFailed {
+                host: host.as_str().to_owned(),
+                detail: "outside the interception CA's nameConstraints".to_owned(),
+            })
     }
 
     /// The validity window of a leaf minted at `now`, clamped to the span
@@ -291,17 +294,27 @@ fn subject_name(host: &TunnelHost, constrains_subjects: bool) -> Result<X509Name
 type LeafKeyPair = (Arc<dyn SigningKey>, PKey<Public>);
 
 /// Generate the shared leaf key.
-fn leaf_key() -> Result<LeafKeyPair, TlsError> {
-    let failed = |err: ErrorStack| TlsError::ServerConfigError {
-        detail: format!("generating the interception leaf key failed: {err}"),
+fn leaf_key() -> Result<LeafKeyPair, InterceptError> {
+    let failed = |err: ErrorStack| InterceptError::LeafKey {
+        detail: err.to_string(),
     };
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(failed)?;
-    let private = EcKey::generate(&group).and_then(PKey::from_ec_key).map_err(failed)?;
+    let private = generate_p256().map_err(failed)?;
     let public = private
         .public_key_to_der()
         .and_then(|der| PKey::public_key_from_der(&der))
         .map_err(failed)?;
     Ok((Arc::new(LeafKey(Arc::new(private))), public))
+}
+
+/// A P-256 key from `EVP_PKEY_keygen`. `EC_KEY_generate_key` would bypass
+/// OpenSSL's provider layer, so a FIPS build would generate the key outside
+/// the validated module, and skip its pairwise consistency test, without
+/// any error.
+fn generate_p256() -> Result<PKey<Private>, ErrorStack> {
+    let mut context = PkeyCtx::new_id(Id::EC)?;
+    context.keygen_init()?;
+    context.set_ec_paramgen_curve_nid(Nid::X9_62_PRIME256V1)?;
+    context.keygen()
 }
 
 /// The shared P-256 leaf key, signing in OpenSSL. Unlike a key loaded
@@ -553,7 +566,7 @@ mod tests {
         for validity in [Duration::ZERO, MIN_LEAF_VALIDITY - second, MAX_LEAF_VALIDITY + second] {
             let refused = build(validity).err().expect("refused");
             assert!(
-                matches!(refused, TlsError::ServerConfigError { .. }),
+                matches!(refused, InterceptError::LeafValidity { .. }),
                 "{validity:?}: {refused}"
             );
         }
@@ -599,7 +612,10 @@ mod tests {
             let refused = minter
                 .mint(&host, from_unix_secs(outside))
                 .expect_err("outside the CA's validity");
-            assert!(matches!(refused, TlsError::MintFailed { .. }), "{outside}: {refused}");
+            assert!(
+                matches!(refused, InterceptError::MintFailed { .. }),
+                "{outside}: {refused}"
+            );
         }
     }
 
@@ -622,7 +638,7 @@ mod tests {
         );
         let refused = minter.mint(&host, from_unix_secs(root_end));
         assert!(
-            matches!(refused, Err(TlsError::MintFailed { .. })),
+            matches!(refused, Err(InterceptError::MintFailed { .. })),
             "nothing once the root expires"
         );
     }

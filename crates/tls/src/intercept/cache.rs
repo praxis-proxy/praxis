@@ -17,8 +17,7 @@ use rustls::sign::CertifiedKey;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::debug;
 
-use super::{LeafMinter, MintedLeaf, TunnelHost};
-use crate::TlsError;
+use super::{InterceptError, LeafMinter, MintedLeaf, TunnelHost};
 
 /// Most mints signing at once, so a burst of new hosts can't fill the
 /// blocking pool.
@@ -28,21 +27,20 @@ const CONCURRENT_MINTS: usize = 4;
 /// rather than queue: with an RSA-2048 CA the queue drains in about 32 ms.
 pub const MAX_PENDING_MINTS: usize = 256;
 
-/// A mint's result: empty until a mint succeeds.
+/// One mint of a host's leaf, shared by every request waiting on it.
 type Slot = Arc<MintSlot>;
 
-/// A mint's result, and whether a request reserved a pending-mint permit for
-/// its first mint.
+/// One mint of a host's leaf: its result, and the pending-mint permit a new
+/// host's lookup reserved for it.
 #[derive(Default)]
 struct MintSlot {
-    /// The leaf, once a mint succeeds.
-    leaf: OnceCell<MintedLeaf>,
+    /// The mint's result, set once. A failure goes to every request already
+    /// waiting, and the next lookup replaces the slot to mint again.
+    result: OnceCell<Result<MintedLeaf, InterceptError>>,
 
-    /// Set when a new host's lookup reserves a permit for the slot's first
-    /// mint. That request's task holds the permit until the slot fills, so
-    /// whichever request's task runs the first mint clears the flag and
-    /// takes no permit of its own.
-    first_mint_reserved: AtomicBool,
+    /// The permit a new host's lookup reserved, until the mint takes it and
+    /// holds it through signing.
+    reserved: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 /// Leaves by tunnel host, least recently used evicted first.
@@ -50,10 +48,10 @@ struct MintSlot {
 /// The lock is held only to look up or update a host's entry, never while
 /// signing or across an `.await`:
 ///
-/// - Concurrent misses for one host share one mint and one pending-mint permit; requests for other hosts don't wait on
-///   it.
+/// - Concurrent misses for one host share one mint, its pending-mint permit and its result; requests for other hosts
+///   don't wait on it.
 /// - A mint runs in a task of its own, so it fills the cache even if the request that started it goes away.
-/// - A failed mint leaves nothing cached, so the next request retries it.
+/// - A failed mint fails the requests waiting on it and leaves nothing cached, so the next request mints again.
 /// - A leaf past its refresh time is still served while one background mint replaces it, and a failed refresh is
 ///   retried by the next request. Only a host without a valid leaf waits for a mint.
 /// - A leaf not yet valid, because the clock went back, is minted again.
@@ -73,7 +71,7 @@ pub struct LeafCache {
 /// A host's leaves.
 #[derive(Default)]
 struct Entry {
-    /// The newest mint: filled, or empty while it runs or after it failed.
+    /// The newest mint: running, filled, or failed.
     current: Slot,
 
     /// The leaf `current` replaces, served while `current` mints.
@@ -93,9 +91,14 @@ enum Lookup {
     Stale(Arc<CertifiedKey>, Slot, Arc<AtomicBool>),
 
     /// No valid leaf: the request waits for the slot's mint. A request that
-    /// added the entry holds the permit reserved for the slot's first mint.
-    Miss(Slot, Option<OwnedSemaphorePermit>),
+    /// added the entry holds the reservation of the slot's permit.
+    Miss(Slot, Option<Reservation>),
 }
+
+/// The hold a new host's request keeps on the permit reserved in its slot.
+/// Dropped before a mint takes the permit, as when the request's runtime
+/// shuts down first, it returns the permit, so the next mint takes its own.
+struct Reservation(Slot);
 
 /// Mints leaves on the blocking pool within the concurrency limits.
 #[derive(Clone)]
@@ -135,14 +138,14 @@ impl LeafCache {
     ///
     /// # Errors
     ///
-    /// Returns [`TlsError::MintFailed`] when minting fails, or when
+    /// Returns [`InterceptError::MintFailed`] when minting fails, or when
     /// [`MAX_PENDING_MINTS`] mints are already pending.
-    pub async fn get(&self, host: &TunnelHost) -> Result<Arc<CertifiedKey>, TlsError> {
+    pub async fn get(&self, host: &TunnelHost) -> Result<Arc<CertifiedKey>, InterceptError> {
         self.get_at(host, SystemTime::now()).await
     }
 
     /// [`get`](Self::get), as of `now`.
-    async fn get_at(&self, host: &TunnelHost, now: SystemTime) -> Result<Arc<CertifiedKey>, TlsError> {
+    async fn get_at(&self, host: &TunnelHost, now: SystemTime) -> Result<Arc<CertifiedKey>, InterceptError> {
         let lookup = self.lookup(host, now)?;
         match lookup {
             Lookup::Hit(cert) => Ok(cert),
@@ -150,9 +153,9 @@ impl LeafCache {
                 self.refresh(slot, host, refreshing);
                 Ok(cert)
             },
-            Lookup::Miss(slot, reserved) => tokio::spawn(self.queue.clone().fill(slot, host.clone(), reserved))
+            Lookup::Miss(slot, reservation) => tokio::spawn(self.queue.clone().fill(slot, host.clone(), reservation))
                 .await
-                .map_err(|err| TlsError::MintFailed {
+                .map_err(|err| InterceptError::MintFailed {
                     host: host.as_str().to_owned(),
                     detail: err.to_string(),
                 })?,
@@ -162,19 +165,20 @@ impl LeafCache {
     /// Look up `host`'s entry at `now`. A new host's entry is added only with
     /// a pending-mint permit for its first mint, taken under the lock, so a
     /// burst of new hosts displaces no more cached ones than can mint. The
-    /// request's task holds the permit, and the entry's slot is marked so a
-    /// concurrent request's task that runs the mint first takes none.
-    fn lookup(&self, host: &TunnelHost, now: SystemTime) -> Result<Lookup, TlsError> {
+    /// permit waits in the entry's slot for whichever request's task mints
+    /// first, and the request that added the entry holds its reservation.
+    fn lookup(&self, host: &TunnelHost, now: SystemTime) -> Result<Lookup, InterceptError> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let lookup = if let Some(entry) = entries.get_mut(host.as_str()) {
             entry.lookup(now)
         } else {
             self.queue.minter.check_host(host)?;
-            let reserved = Arc::clone(&self.queue.pending)
+            let permit = Arc::clone(&self.queue.pending)
                 .try_acquire_owned()
                 .map_err(|err| queue_full(host, &err))?;
-            let entry = entries.get_or_insert_mut_ref(host.as_str(), Entry::reserved);
-            Lookup::Miss(Arc::clone(&entry.current), Some(reserved))
+            let entry = entries.get_or_insert_mut_ref(host.as_str(), || Entry::reserved(permit));
+            let slot = Arc::clone(&entry.current);
+            Lookup::Miss(Arc::clone(&slot), Some(Reservation(slot)))
         };
         drop(entries);
         Ok(lookup)
@@ -197,24 +201,34 @@ impl LeafCache {
 
 impl MintSlot {
     /// The leaf, once a mint succeeds.
-    fn get(&self) -> Option<&MintedLeaf> {
-        self.leaf.get()
+    fn leaf(&self) -> Option<&MintedLeaf> {
+        self.result.get().and_then(|result| result.as_ref().ok())
     }
 
-    /// Whether a mint starting now is the first, covered by the permit a
-    /// request reserved for it. Clears the mark, so only one mint is.
-    fn take_first_mint(&self) -> bool {
-        self.first_mint_reserved.swap(false, Ordering::AcqRel)
+    /// Whether the slot's mint failed.
+    fn failed(&self) -> bool {
+        self.result.get().is_some_and(Result::is_err)
+    }
+
+    /// The permit reserved for the slot's mint, unless a mint took it.
+    fn take_reserved(&self) -> Option<OwnedSemaphorePermit> {
+        self.reserved.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        drop(self.0.take_reserved());
     }
 }
 
 impl Entry {
-    /// A new host's entry, whose first mint has a reserved permit.
-    fn reserved() -> Self {
+    /// A new host's entry, its first mint covered by `permit`.
+    fn reserved(permit: OwnedSemaphorePermit) -> Self {
         Self {
             current: Arc::new(MintSlot {
-                leaf: OnceCell::new(),
-                first_mint_reserved: AtomicBool::new(true),
+                result: OnceCell::new(),
+                reserved: Mutex::new(Some(permit)),
             }),
             ..Self::default()
         }
@@ -222,14 +236,16 @@ impl Entry {
 
     /// What a request at `now` gets. A leaf due for refresh moves to
     /// `previous` and is served until it expires; the first request to find
-    /// no refresh running starts one.
+    /// no refresh running starts one. A failed mint's slot is replaced.
     fn lookup(&mut self, now: SystemTime) -> Lookup {
-        if let Some(leaf) = self.current.get() {
+        if let Some(leaf) = self.current.leaf() {
             if leaf.fresh_at(now) {
                 self.previous = None;
                 return Lookup::Hit(Arc::clone(&leaf.certified));
             }
             self.previous = Some(leaf.clone());
+            self.current = Slot::default();
+        } else if self.current.failed() {
             self.current = Slot::default();
         }
         let stale = self
@@ -249,43 +265,44 @@ impl Entry {
 }
 
 impl MintQueue {
-    /// Fill `slot` with a leaf for `host`, unless another request's mint
-    /// already has. A request's `reserved` permit stays held until the slot
-    /// fills, covering the slot's first mint whichever task runs it.
+    /// Wait for `slot`'s one mint, running it unless another request's task
+    /// already is, and return its result. A new host's request holds its
+    /// `reservation` until then, returning the permit if it goes first.
     async fn fill(
         self,
         slot: Slot,
         host: TunnelHost,
-        reserved: Option<OwnedSemaphorePermit>,
-    ) -> Result<Arc<CertifiedKey>, TlsError> {
-        let leaf = slot
-            .leaf
-            .get_or_try_init(|| {
-                let first = slot.take_first_mint();
-                self.mint(host, reserved, first)
+        reservation: Option<Reservation>,
+    ) -> Result<Arc<CertifiedKey>, InterceptError> {
+        let result = slot
+            .result
+            .get_or_init(|| {
+                let reserved = slot.take_reserved();
+                self.mint(host, reserved)
             })
-            .await?;
-        Ok(Arc::clone(&leaf.certified))
+            .await;
+        drop(reservation);
+        result
+            .as_ref()
+            .map(|leaf| Arc::clone(&leaf.certified))
+            .map_err(Clone::clone)
     }
 
-    /// The pending-mint permit a mint holds: the request's `reserved` one;
-    /// none for a slot's `first` mint, which another request's reserved
-    /// permit covers; or a new one, failing at once when
-    /// [`MAX_PENDING_MINTS`] mints are pending.
+    /// The pending-mint permit a mint holds: the one `reserved` for it, or a
+    /// new one, failing at once when [`MAX_PENDING_MINTS`] mints are pending.
     fn pending_permit(
         &self,
         host: &TunnelHost,
         reserved: Option<OwnedSemaphorePermit>,
-        first: bool,
-    ) -> Result<Option<OwnedSemaphorePermit>, TlsError> {
-        match reserved {
-            Some(permit) => Ok(Some(permit)),
-            None if first => Ok(None),
-            None => Arc::clone(&self.pending)
-                .try_acquire_owned()
-                .map(Some)
-                .map_err(|err| queue_full(host, &err)),
-        }
+    ) -> Result<OwnedSemaphorePermit, InterceptError> {
+        reserved.map_or_else(
+            || {
+                Arc::clone(&self.pending)
+                    .try_acquire_owned()
+                    .map_err(|err| queue_full(host, &err))
+            },
+            Ok,
+        )
     }
 
     /// Mint on the blocking pool, holding a signing permit until signing
@@ -295,13 +312,12 @@ impl MintQueue {
         self,
         host: TunnelHost,
         reserved: Option<OwnedSemaphorePermit>,
-        first: bool,
-    ) -> Result<MintedLeaf, TlsError> {
-        let failed = |detail: String| TlsError::MintFailed {
+    ) -> Result<MintedLeaf, InterceptError> {
+        let failed = |detail: String| InterceptError::MintFailed {
             host: host.as_str().to_owned(),
             detail,
         };
-        let pending = self.pending_permit(&host, reserved, first)?;
+        let pending = self.pending_permit(&host, reserved)?;
         let signing = self
             .signing
             .acquire_owned()
@@ -331,8 +347,8 @@ impl Drop for RefreshDone {
 }
 
 /// The error for a mint the queue refused.
-fn queue_full(host: &TunnelHost, err: &TryAcquireError) -> TlsError {
-    TlsError::MintFailed {
+fn queue_full(host: &TunnelHost, err: &TryAcquireError) -> InterceptError {
+    InterceptError::MintFailed {
         host: host.as_str().to_owned(),
         detail: format!("{MAX_PENDING_MINTS} certificates are already waiting to be minted ({err})"),
     }
@@ -343,7 +359,11 @@ fn queue_full(host: &TunnelHost, err: &TryAcquireError) -> TlsError {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(clippy::expect_used, reason = "tests")]
+#[expect(
+    clippy::expect_used,
+    clippy::significant_drop_tightening,
+    reason = "tests, each holding its cache, whose entries can hold permits, to the end"
+)]
 mod tests {
     use std::time::Duration;
 
@@ -388,7 +408,7 @@ mod tests {
         let entries = cache.entries.lock().expect("unpoisoned");
         entries
             .peek(name)
-            .and_then(|entry| entry.current.get())
+            .and_then(|entry| entry.current.leaf())
             .map(|leaf| Arc::clone(&leaf.certified))
     }
 
@@ -419,10 +439,10 @@ mod tests {
         }
     }
 
-    /// The slot and reserved permit of a new host's lookup.
-    fn reserved(lookup: Lookup) -> Option<(Slot, OwnedSemaphorePermit)> {
+    /// The slot and reservation of a new host's lookup.
+    fn reserved(lookup: Lookup) -> Option<(Slot, Reservation)> {
         match lookup {
-            Lookup::Miss(slot, Some(permit)) => Some((slot, permit)),
+            Lookup::Miss(slot, Some(reservation)) => Some((slot, reservation)),
             Lookup::Miss(_, None) | Lookup::Hit(_) | Lookup::Stale(..) => None,
         }
     }
@@ -531,7 +551,7 @@ mod tests {
         for (when, label) in [(expired, "past its notAfter"), (earlier, "before its notBefore")] {
             leaf(&cache, "api.example.com").await;
             let slot = missed(cache.lookup(&api, when).expect("lookup")).expect("a miss");
-            assert!(slot.get().is_none(), "{label}: requests wait for a new mint");
+            assert!(slot.leaf().is_none(), "{label}: requests wait for a new mint");
             let again = missed(cache.lookup(&api, when).expect("lookup")).expect("a miss");
             assert!(Arc::ptr_eq(&slot, &again), "{label}: replaced once");
         }
@@ -569,12 +589,13 @@ mod tests {
         let api = host("api.example.com");
         let held = hold(&cache, MAX_PENDING_MINTS.saturating_sub(1));
         let now = SystemTime::now();
-        let (first, permit) = reserved(cache.lookup(&api, now).expect("the last permit")).expect("a new host's miss");
+        let (first, reservation) =
+            reserved(cache.lookup(&api, now).expect("the last permit")).expect("a new host's miss");
         let second = missed(cache.lookup(&api, now).expect("the same host")).expect("a miss");
         let minted = cache.queue.clone().fill(second, api.clone(), None).await;
         let minted =
-            minted.expect("the second request's task, reaching the slot first, mints under the first's permit");
-        let first_fill = cache.queue.clone().fill(first, api, Some(permit));
+            minted.expect("the second request's task, reaching the slot first, mints with the reserved permit");
+        let first_fill = cache.queue.clone().fill(first, api, Some(reservation));
         let shared = first_fill.await.expect("the same leaf");
         assert!(Arc::ptr_eq(&minted, &shared), "one mint");
         assert_eq!(
@@ -596,11 +617,11 @@ mod tests {
             .try_acquire_many(signers)
             .expect("every signing permit");
         let now = SystemTime::now();
-        let (first, permit) = reserved(cache.lookup(&api, now).expect("lookup")).expect("a new host's miss");
+        let (first, reservation) = reserved(cache.lookup(&api, now).expect("lookup")).expect("a new host's miss");
         let second = missed(cache.lookup(&api, now).expect("lookup")).expect("a miss");
         let minting = tokio::spawn(cache.queue.clone().fill(second, api.clone(), None));
-        let started = wait_until(|| !first.first_mint_reserved.load(Ordering::Acquire)).await;
-        assert!(started, "the second request's task runs the first mint");
+        let started = wait_until(|| first.reserved.lock().expect("unpoisoned").is_none()).await;
+        assert!(started, "the second request's task takes the reserved permit");
         assert_eq!(
             cache.queue.pending.available_permits(),
             MAX_PENDING_MINTS.saturating_sub(1),
@@ -608,12 +629,66 @@ mod tests {
         );
         drop(signing);
         let minted = minting.await.expect("joins").expect("mints");
-        let shared = cache.queue.clone().fill(first, api, Some(permit)).await;
+        let shared = cache.queue.clone().fill(first, api, Some(reservation)).await;
         assert!(Arc::ptr_eq(&minted, &shared.expect("the same leaf")), "one mint");
         assert_eq!(
             cache.queue.pending.available_permits(),
             MAX_PENDING_MINTS,
-            "the reserved permit is returned once the slot fills"
+            "the reserved permit is returned once the mint ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_gone_before_its_mint_starts_returns_the_reserved_permit() {
+        let cache = cache(HOUR, 8);
+        let api = host("api.example.com");
+        let now = SystemTime::now();
+        let (slot, reservation) = reserved(cache.lookup(&api, now).expect("lookup")).expect("a new host's miss");
+        drop(cache.queue.clone().fill(slot, api.clone(), Some(reservation)));
+        assert_eq!(
+            cache.queue.pending.available_permits(),
+            MAX_PENDING_MINTS,
+            "a request's task dropped before it runs, as by its runtime shutting down, returns the permit"
+        );
+        let signers = u32::try_from(CONCURRENT_MINTS).expect("fits");
+        let signing = cache
+            .queue
+            .signing
+            .try_acquire_many(signers)
+            .expect("every signing permit");
+        let again = missed(cache.lookup(&api, now).expect("lookup")).expect("a miss");
+        let minting = tokio::spawn(cache.queue.clone().fill(again, api, None));
+        let counted =
+            wait_until(|| cache.queue.pending.available_permits() == MAX_PENDING_MINTS.saturating_sub(1)).await;
+        assert!(counted, "the next request's mint takes a permit of its own");
+        drop(signing);
+        assert!(minting.await.expect("joins").is_ok(), "and mints");
+    }
+
+    #[tokio::test]
+    async fn requests_waiting_on_a_failed_mint_share_its_failure() {
+        let expired = minter(HOUR, |ca| ca.not_after = 0);
+        let cache = LeafCache::new(expired, NonZeroUsize::new(8).expect("non-zero"));
+        let api = host("api.example.com");
+        let now = SystemTime::now();
+        let (slot, reservation) = reserved(cache.lookup(&api, now).expect("lookup")).expect("a new host's miss");
+        let waiting = missed(cache.lookup(&api, now).expect("lookup")).expect("a miss");
+        let (first, second) = tokio::join!(
+            cache
+                .queue
+                .clone()
+                .fill(Arc::clone(&slot), api.clone(), Some(reservation)),
+            cache.queue.clone().fill(waiting, api.clone(), None),
+        );
+        assert!(first.is_err() && second.is_err(), "both requests fail");
+        assert!(
+            slot.failed(),
+            "with the failure of the slot's one mint, which neither retried"
+        );
+        let retry = missed(cache.lookup(&api, now).expect("lookup")).expect("a miss");
+        assert!(
+            !Arc::ptr_eq(&slot, &retry),
+            "a later request mints again, in a new slot"
         );
     }
 
@@ -627,7 +702,10 @@ mod tests {
         )
         .expect("a miss");
         let pending = tokio::spawn(async move {
-            stuck.leaf.get_or_init(std::future::pending::<MintedLeaf>).await;
+            stuck
+                .result
+                .get_or_init(std::future::pending::<Result<MintedLeaf, InterceptError>>)
+                .await;
         });
         tokio::task::yield_now().await;
         let other = tokio::time::timeout(PATIENCE, cache.get(&host("api.example.com"))).await;
@@ -642,7 +720,7 @@ mod tests {
         let held = hold(&cache, MAX_PENDING_MINTS);
         let refused = cache.get(&host("new.example.com")).await;
         assert!(
-            matches!(&refused, Err(TlsError::MintFailed { detail, .. }) if detail.contains("already waiting")),
+            matches!(&refused, Err(InterceptError::MintFailed { detail, .. }) if detail.contains("already waiting")),
             "{refused:?}"
         );
         let added = cache.entries.lock().expect("unpoisoned").contains("new.example.com");
@@ -697,7 +775,7 @@ mod tests {
         let cache = LeafCache::new(LeafMinter::new(loaded, HOUR).expect("minter"), NonZeroUsize::MIN);
         let cached = leaf(&cache, "api.example.com").await;
         let refused = cache.get(&host("example.org")).await;
-        assert!(matches!(refused, Err(TlsError::MintFailed { .. })), "{refused:?}");
+        assert!(matches!(refused, Err(InterceptError::MintFailed { .. })), "{refused:?}");
         assert!(
             Arc::ptr_eq(&cached, &leaf(&cache, "api.example.com").await),
             "nothing was evicted"
@@ -710,7 +788,10 @@ mod tests {
         let cache = LeafCache::new(expired, NonZeroUsize::new(8).expect("non-zero"));
         for attempt in 0..2 {
             let failed = cache.get(&host("api.example.com")).await;
-            assert!(matches!(failed, Err(TlsError::MintFailed { .. })), "attempt {attempt}");
+            assert!(
+                matches!(failed, Err(InterceptError::MintFailed { .. })),
+                "attempt {attempt}"
+            );
             assert!(
                 current(&cache, "api.example.com").is_none(),
                 "nothing is cached, so the next request retries"

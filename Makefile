@@ -1225,9 +1225,12 @@ publish: ## publish the release crates to crates.io
 # stop those tests running entirely, dropping the covered lib code with them.
 # The benchmark package is excluded from this coverage run; its untimed
 # fixture tests run in test-integration. Conformance needs the external h2spec
-# binary and xtask is a dev tool, so both are excluded here too.
+# binary and xtask is a dev tool, so both are excluded here too. With the
+# benchmarks out, nothing turns on praxis-tls's tunnel-intercept, so it is
+# named here to keep the interception module under the gate.
 COVERAGE_MIN  := 97
 LLVM_COV_ARGS := --workspace \
+	--features praxis-proxy-tls/tunnel-intercept \
 	--exclude praxis-tests-benches \
 	--exclude praxis-tests-conformance \
 	--exclude xtask \

@@ -60,6 +60,10 @@ fn bench_mint(c: &mut Criterion) {
 
 /// A cache hit, and an unrelated task's spawn, first idle, then while misses
 /// keep signing.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the cache, whose entries can hold permits, serves every measurement through `hot`"
+)]
 fn bench_cache(c: &mut Criterion) {
     let runtime = runtime();
     let cache = Arc::new(LeafCache::new(

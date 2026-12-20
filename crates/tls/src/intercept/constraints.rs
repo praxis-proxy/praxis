@@ -46,7 +46,7 @@ impl HostConstraints {
     /// # Errors
     ///
     /// Returns the reason when the extension can't be read, or an IP
-    /// subtree isn't an IPv4 or IPv6 address and mask.
+    /// subtree isn't an IPv4 or IPv6 address and a prefix mask.
     pub(super) fn read(cert: &X509Certificate<'_>) -> Result<Option<Self>, String> {
         let constraints = cert
             .name_constraints()
@@ -74,6 +74,21 @@ impl HostConstraints {
         self.subjects
     }
 
+    /// Whether a permitted or excluded subtree names DNS names.
+    pub(super) fn constrain_dns(&self) -> bool {
+        self.subtrees().any(|subtree| matches!(subtree, Subtree::Dns(_)))
+    }
+
+    /// Whether a permitted or excluded subtree names IP addresses.
+    pub(super) fn constrain_ips(&self) -> bool {
+        self.subtrees().any(|subtree| matches!(subtree, Subtree::Ip(_)))
+    }
+
+    /// The permitted subtrees, then the excluded ones.
+    fn subtrees(&self) -> impl Iterator<Item = &Subtree> {
+        self.permitted.iter().chain(&self.excluded)
+    }
+
     /// Whether `host` is within a permitted subtree of its type, when any
     /// are listed, and within no excluded one (RFC 5280 Section 4.2.1.10).
     pub(super) fn permit(&self, host: &TunnelHost) -> bool {
@@ -89,7 +104,8 @@ impl HostConstraints {
 
 impl Subtree {
     /// The subtree a constraint's base names, when it is DNS or IP. An IP
-    /// subtree of another length is refused, as clients refuse it.
+    /// subtree of another length, or whose mask isn't a prefix, is refused,
+    /// as clients refuse it: rustls rejects every leaf under such a mask.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only the DNS and IP name types apply to a leaf's names"
@@ -97,7 +113,9 @@ impl Subtree {
     fn from_name(name: &GeneralName<'_>) -> Result<Option<Self>, String> {
         match name {
             GeneralName::DNSName(base) => Ok(Some(Self::Dns(base.to_ascii_lowercase()))),
-            GeneralName::IPAddress(range) if matches!(range.len(), 8 | 32) => Ok(Some(Self::Ip(range.to_vec()))),
+            GeneralName::IPAddress(range) if matches!(range.len(), 8 | 32) => prefix_mask(range)
+                .then(|| Some(Self::Ip(range.to_vec())))
+                .ok_or_else(|| "nameConstraints has an IP subtree whose mask isn't a prefix".to_owned()),
             GeneralName::IPAddress(range) => Err(format!(
                 "nameConstraints has an IP subtree of {} bytes; an IPv4 one is 8 and an IPv6 one 32",
                 range.len()
@@ -127,6 +145,16 @@ fn subtrees(list: Option<&[GeneralSubtree<'_>]>) -> Result<Vec<Subtree>, String>
         .iter()
         .filter_map(|subtree| Subtree::from_name(&subtree.base).transpose())
         .collect()
+}
+
+/// Whether the mask of `range`, an address then a mask, is a prefix: ones,
+/// then zeros.
+fn prefix_mask(range: &[u8]) -> bool {
+    let half = range.len().checked_div(2).unwrap_or_default();
+    let mut mask = range.iter().skip(half).skip_while(|byte| **byte == u8::MAX);
+    mask.next()
+        .is_none_or(|byte| byte.leading_ones().saturating_add(byte.trailing_zeros()) == u8::BITS)
+        && mask.all(|byte| *byte == 0)
 }
 
 /// Whether `name` is `base` or a name under it. A base with a leading dot
@@ -229,6 +257,47 @@ mod tests {
                 "{length} bytes must be refused"
             );
         }
+    }
+
+    #[test]
+    fn an_ip_subtree_mask_must_be_a_prefix() {
+        for mask in [[255, 255, 255, 255], [255, 255, 240, 0], [128, 0, 0, 0], [0, 0, 0, 0]] {
+            let range = [[10, 0, 0, 0], mask].concat();
+            assert!(prefix_mask(&range), "{mask:?} is a prefix");
+            assert!(
+                matches!(Subtree::from_name(&GeneralName::IPAddress(&range)), Ok(Some(_))),
+                "{mask:?}"
+            );
+        }
+        for mask in [[255, 0, 255, 0], [255, 255, 244, 0], [0, 0, 0, 1], [254, 255, 0, 0]] {
+            let range = [[10, 0, 0, 0], mask].concat();
+            let refused = Subtree::from_name(&GeneralName::IPAddress(&range));
+            assert!(
+                refused.is_err_and(|reason| reason.contains("isn't a prefix")),
+                "{mask:?} must be refused"
+            );
+        }
+        let mut v6 = vec![0x20, 0x01, 0x0D, 0xB8];
+        v6.resize(16, 0);
+        v6.extend([0xFF, 0xFF, 0x00, 0xFF]);
+        v6.resize(32, 0);
+        assert!(!prefix_mask(&v6), "a gap in an IPv6 mask");
+    }
+
+    #[test]
+    fn constraints_report_which_host_types_they_bind() {
+        let dns = constraints(vec![Subtree::Dns("example.com".to_owned())], Vec::new());
+        assert!(dns.constrain_dns() && !dns.constrain_ips(), "DNS only");
+        let no_ips = constraints(Vec::new(), vec![Subtree::Ip(vec![0; 8])]);
+        assert!(
+            no_ips.constrain_ips() && !no_ips.constrain_dns(),
+            "an excluded subtree counts"
+        );
+        let none = constraints(Vec::new(), Vec::new());
+        assert!(
+            !none.constrain_dns() && !none.constrain_ips(),
+            "email-only constraints bind neither"
+        );
     }
 
     #[test]
