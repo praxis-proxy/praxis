@@ -500,6 +500,10 @@ fn exit_with(outcome: Result<(), StartupError>) -> ! {
 
 /// Owns every health-check thread, including generations started by reload.
 pub(crate) struct HealthTaskLifecycle {
+    /// Each omitted listener shares a cancellation guard with the other
+    /// bound listeners still using the same generation.
+    #[cfg(feature = "config-reload")]
+    retained: Mutex<std::collections::BTreeMap<String, Arc<tokio_util::sync::DropGuard>>>,
     /// Cancels both current and future child generations on server return.
     root: CancellationToken,
     /// Handles retained until a bounded cleanup or reaped after reload.
@@ -508,8 +512,10 @@ pub(crate) struct HealthTaskLifecycle {
 
 impl HealthTaskLifecycle {
     /// Create the parent cancellation scope for health generations.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "config-reload")]
+            retained: Mutex::default(),
             root: CancellationToken::new(),
             handles: Mutex::new(Vec::new()),
         }
@@ -518,6 +524,29 @@ impl HealthTaskLifecycle {
     /// Create a health generation that inherits server shutdown.
     pub(crate) fn new_token(&self) -> CancellationToken {
         self.root.child_token()
+    }
+
+    /// Keep old probes until the last bound slot using them gets a replacement.
+    #[cfg(feature = "config-reload")]
+    pub(crate) fn retain_probes(
+        &self,
+        previous: CancellationToken,
+        live: &ListenerPipelines,
+        candidate: &ListenerPipelines,
+    ) {
+        let previous = Arc::new(previous.drop_guard());
+        let mut retained = self.retained.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for name in live.listener_names() {
+            if candidate.get(name).is_some() {
+                retained.remove(name);
+            } else if !retained.contains_key(name)
+                && live
+                    .get(name)
+                    .is_some_and(|slot| slot.load().health_registry().is_some())
+            {
+                retained.insert(name.to_owned(), Arc::clone(&previous));
+            }
+        }
     }
 
     /// Retain a health thread and reap completed earlier generations.

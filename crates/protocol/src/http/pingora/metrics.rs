@@ -1023,13 +1023,31 @@ pub fn seed_upstream_health_gauges(registry: &praxis_core::health::HealthRegistr
         return;
     }
     for (name, state) in registry.iter() {
-        let (healthy, total) = state.endpoint_counts();
-        set_upstream_endpoint_gauges(SharedString::from(name.as_ref().to_owned()), healthy, total);
+        publish_upstream_health(name, state, None);
     }
 }
 
+/// Publish active and passive observations only for the current generation.
+pub(crate) fn publish_upstream_health(
+    name: &std::sync::Arc<str>,
+    state: &praxis_core::health::ClusterHealthEntry,
+    transition: Option<&'static str>,
+) {
+    if !is_recorder_installed() {
+        return;
+    }
+    state.publish_metrics(|healthy, total| {
+        let cluster = SharedString::from(std::sync::Arc::clone(name));
+        if let Some(result) = transition {
+            record_health_transition(cluster, result, healthy, total);
+        } else {
+            set_upstream_endpoint_gauges(cluster, healthy, total);
+        }
+    });
+}
+
 /// Record an endpoint health state transition and refresh gauges.
-pub(crate) fn record_health_transition(cluster: SharedString, result: &'static str, healthy: usize, total: usize) {
+fn record_health_transition(cluster: SharedString, result: &'static str, healthy: usize, total: usize) {
     if !is_recorder_installed() {
         return;
     }
@@ -1044,11 +1062,6 @@ pub(crate) fn record_health_transition(cluster: SharedString, result: &'static s
         counter!(UPSTREAM_HEALTH_TRANSITIONS_TOTAL, "result" => result).increment(1);
     }
     set_upstream_endpoint_gauges(cluster, healthy, total);
-}
-
-/// Count healthy endpoints in a cluster health entry.
-pub(crate) fn count_healthy_endpoints(health: &praxis_core::health::ClusterHealthEntry) -> (usize, usize) {
-    health.endpoint_counts()
 }
 
 // -----------------------------------------------------------------------------
@@ -1695,8 +1708,17 @@ praxis_upstream_connect_failures_total 2
         );
     }
 
+    /// Check both endpoint gauges for the test cluster.
+    fn assert_health_gauges(cluster: &str, healthy: usize, total: usize) {
+        let body = render_prometheus().expect("recorder should render");
+        for (metric, count) in [(UPSTREAM_HEALTHY_ENDPOINTS, healthy), (UPSTREAM_TOTAL_ENDPOINTS, total)] {
+            let sample = format!(r#"{metric}{{cluster="{cluster}"}} {count}"#);
+            assert!(body.lines().any(|line| line == sample), "missing {sample} in {body}");
+        }
+    }
+
     #[test]
-    fn count_healthy_endpoints_counts_correctly() {
+    fn retired_health_cannot_overwrite_current_gauges() {
         use std::sync::Arc;
 
         use praxis_core::health::{ClusterHealthEntry, EndpointHealth};
@@ -1709,8 +1731,16 @@ praxis_upstream_connect_failures_total 2
             None,
             None,
         );
-        let (healthy, total) = count_healthy_endpoints(&entry);
-        assert_eq!(total, 3, "total should be 3");
-        assert_eq!(healthy, 2, "two endpoints should be healthy");
+        install_prometheus_recorder();
+        let name = Arc::from("retired-health");
+        publish_upstream_health(&name, &entry, None);
+        assert_health_gauges(&name, 2, 3);
+
+        entry.retire_metrics();
+        clear_stale_upstream_health_gauges(["retired-health"], []);
+        entry.endpoints()[1].mark_healthy();
+        publish_upstream_health(&name, &entry, Some(HEALTH_RESULT_HEALTHY));
+        publish_upstream_health(&name, &entry, None);
+        assert_health_gauges(&name, 0, 0);
     }
 }

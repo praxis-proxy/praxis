@@ -223,6 +223,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DELETE` to the same endpoint no longer needs
   `require_protocol_metadata: false`.
 
+- HTTP listeners that stay bound after removal from the config keep probing
+  their upstreams, so recovered endpoints return to rotation.
+
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
 
