@@ -65,7 +65,7 @@ pub(super) async fn send<B>(
     connector: &HyperConnector,
     peer: &PeerSpec,
     request: Request<B>,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Response<DuplexBody>, DuplexError>
 where
     B: Body<Data = Bytes> + Send + 'static,
@@ -73,11 +73,14 @@ where
 {
     let reusable = request.body().is_end_stream();
     validate(peer, request.method())?;
-    let mut guard = tokio::time::timeout(timeout, acquire(connector, peer, timeout, reusable))
+    let remaining = setup_remaining(deadline)?;
+    let mut guard = tokio::time::timeout_at(deadline, acquire(connector, peer, remaining, reusable))
         .await
         .map_err(|_elapsed| EgressError::Connect("HTTP/2 connection setup timed out".into()))??;
     let request = request.map(|body| RequestBody::Streaming(body.map_err(Into::into).boxed_unsync()));
     let connection = guard.connection.as_mut().ok_or(EgressError::Unavailable)?;
+    // A ready connection can win the timeout even on a late poll.
+    setup_remaining(deadline)?;
     let response = connection
         .send(request)
         .await
@@ -90,6 +93,15 @@ where
         body.finish_if_ended();
         body
     }))
+}
+
+/// Expiry before dispatch is local and must leave peer health unchanged.
+fn setup_remaining(deadline: Instant) -> Result<Duration, DuplexError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(EgressError::InvalidRequest("duplex setup timed out before dispatch".into()).into());
+    }
+    Ok(remaining)
 }
 
 /// A response retaining exclusive ownership of its HTTP/2 connection.

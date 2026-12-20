@@ -17,6 +17,13 @@ use tokio::{
 use super::*;
 use crate::{connectivity::ConnectionOptions, egress::Connector as _};
 
+/// Bound setup separately from the outer exchange timeout.
+fn setup_deadline() -> Result<Instant, &'static str> {
+    Instant::now()
+        .checked_add(Duration::from_secs(1))
+        .ok_or("invalid setup budget")
+}
+
 #[tokio::test]
 async fn early_response_closes_an_upload_waiting_for_first_send_capacity() -> Result<(), Box<dyn std::error::Error>> {
     early_response_closes_upload(0, true, false).await
@@ -44,7 +51,7 @@ async fn duplex_rejects_connect_before_opening_a_connection() -> Result<(), Box<
         .uri("http://unused/")
         .body(Empty::<Bytes>::new())?;
     let result = HyperConnector::new(1)
-        .send_duplex(&peer, request, Duration::from_secs(1))
+        .send_duplex(&peer, request, setup_deadline()?)
         .await;
 
     assert!(
@@ -94,7 +101,7 @@ async fn early_response_closes_upload(
         .body(body)?;
     let response = tokio::time::timeout(
         Duration::from_secs(3),
-        connector.send_duplex(&peer, request, Duration::from_secs(1)),
+        connector.send_duplex(&peer, request, setup_deadline()?),
     )
     .await??;
     let final_frame = (!empty).then(|| Bytes::from_owner(Payload { dropped: Some(dropped) }));
@@ -113,7 +120,7 @@ async fn early_response_closes_upload(
         .body(Empty::<Bytes>::new())?;
     let next_response = tokio::time::timeout(
         Duration::from_secs(3),
-        connector.send_duplex(&peer, next_request, Duration::from_secs(1)),
+        connector.send_duplex(&peer, next_request, setup_deadline()?),
     )
     .await??;
     assert_eq!(

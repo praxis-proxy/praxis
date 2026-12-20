@@ -244,10 +244,11 @@ where
         lease,
         health,
     } = selected;
-    let budget = upstream.connection.connect_budget();
-    let started = tokio::time::Instant::now();
-    let peer = peer_for_call(&upstream, trust_anchors, budget).await?;
-    let wait = budget.saturating_sub(started.elapsed());
+    let deadline = tokio::time::Instant::now()
+        .checked_add(upstream.connection.connect_budget())
+        .ok_or("invalid RPC setup deadline")?;
+    let peer = peer_for_call(&upstream, trust_anchors, deadline).await?;
+    let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
     let admission = match runtime {
         Some(shared) => Some(shared.admit_duplex(&peer, wait).await?),
         None => None,
@@ -259,8 +260,7 @@ where
         reported: AtomicBool::new(false),
     });
     let request = rpc_request(request, &upstream, &lease)?;
-    let remaining = budget.saturating_sub(started.elapsed());
-    match connector.send_duplex(&peer, request, remaining).await {
+    match connector.send_duplex(&peer, request, deadline).await {
         Ok(response) => Ok(finish_response(response, lease)),
         Err(error) => {
             report_transport_error(&lease, error.kind());
@@ -273,9 +273,9 @@ where
 async fn peer_for_call(
     upstream: &Upstream,
     trust_anchors: Option<Arc<CachedCaCerts>>,
-    budget: std::time::Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<PeerSpec, FilterError> {
-    let mut peer = tokio::time::timeout(budget, PeerSpec::from_upstream(upstream, false)).await??;
+    let mut peer = tokio::time::timeout_at(deadline, PeerSpec::from_upstream(upstream, false)).await??;
     peer.trust_anchors = trust_anchors;
     Ok(peer)
 }

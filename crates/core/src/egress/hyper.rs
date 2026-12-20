@@ -91,7 +91,7 @@ impl HyperConnector {
     /// because Hyper exposes no proof that its final socket write drained.
     /// Cancellation closes that connection, including flow-control-blocked
     /// uploads, without affecting other RPCs.
-    /// `timeout` bounds setup; the caller owns RPC deadlines.
+    /// `deadline` limits setup through dispatch. The caller owns the RPC deadline.
     ///
     /// # Errors
     ///
@@ -103,13 +103,13 @@ impl HyperConnector {
         &self,
         peer: &PeerSpec,
         request: http::Request<B>,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<http::Response<DuplexBody>, DuplexError>
     where
         B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        duplex::send(self, peer, request, timeout).await
+        duplex::send(self, peer, request, deadline).await
     }
 
     /// Keep offline candidates from opening a connection or allocating a pool.

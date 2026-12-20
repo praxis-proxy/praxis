@@ -459,6 +459,63 @@ async fn empty_call_error(client: &GrpcCluster, ctx: &HttpFilterContext<'_>) -> 
 }
 
 #[tokio::test]
+async fn late_runtime_permit_never_dispatches_on_a_ready_connection() -> Result<(), FilterError> {
+    let server = Server::start_trailers_only().await?;
+    let config = config(
+        &server.address.to_string(),
+        "total_connection_timeout_ms: 500\nhealth_check:\n  type: tcp\n  passive_unhealthy_threshold: 1\n  passive_healthy_threshold: 1",
+    )?;
+    let registry = build_health_registry(std::slice::from_ref(&config));
+    let cluster = ClusterRef::resolve(&config)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let transport = breaker_client();
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.health_registry = Some(&registry);
+    ctx.subrequest_client = Some(&transport);
+    let health = registry.get("rpc").ok_or("missing health")?;
+    let endpoint = health.endpoints().first().ok_or("missing health endpoint")?;
+
+    trailers_only_call(&client, &ctx, &cluster, endpoint).await?;
+    resume_after_admission_deadline(&client, &ctx, transport.connector()).await?;
+    assert!(endpoint.is_healthy(), "a local timeout leaves peer health intact");
+    let requests = server.requests.load(Ordering::SeqCst);
+    assert_eq!(requests, 1, "the expired RPC never reaches the peer");
+    trailers_only_call(&client, &ctx, &cluster, endpoint).await?;
+    assert_eq!(
+        server.accepted.load(Ordering::SeqCst),
+        1,
+        "the warm connection is still usable"
+    );
+    Ok(())
+}
+
+/// Poll once with the only runtime slot occupied, then return it before polling again.
+async fn resume_after_admission_deadline(
+    client: &GrpcCluster,
+    ctx: &HttpFilterContext<'_>,
+    connector: &SubRequestConnector,
+) -> Result<(), FilterError> {
+    let occupied = connector
+        .try_acquire_permit(Duration::from_secs(1))
+        .await?
+        .ok_or("expected one slot")?;
+    let mut queued = std::pin::pin!(empty_call_error(client, ctx));
+    assert!(
+        queued
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()))
+            .is_pending(),
+        "admission must wait for the occupied slot"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    drop(occupied);
+    let message = tokio::time::timeout(Duration::from_secs(2), queued).await??;
+    assert!(message.contains("timed out"), "unexpected local error: {message}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn trailers_only_reply_reports_health_and_reuses_an_empty_upload() -> Result<(), FilterError> {
     let server = Server::start_trailers_only().await?;
     let config = config(
