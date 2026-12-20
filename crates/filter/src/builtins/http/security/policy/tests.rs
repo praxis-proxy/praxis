@@ -5546,6 +5546,36 @@ global:
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_response_that_echoes_the_callers_token_loses_it() {
+    let (_dir, path) = write_single_plugin_config();
+    let filter = build_filter(path);
+    let token = mint_jwt(&standard_claims("alice"));
+    let mut req = make_request(Method::GET, "/");
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("header phase ran");
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("x-seen-token", HeaderValue::from_str(&token).expect("header value"));
+    response.headers.insert("server", HeaderValue::from_static("upstream"));
+    ctx.response_header = Some(&mut response);
+
+    let action = filter.on_response(&mut ctx).await.expect("response phase ran");
+
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert!(
+        !response.headers.contains_key("x-seen-token"),
+        "the caller's token goes"
+    );
+    assert!(response.headers.contains_key("server"), "only the credential goes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "linear response-contract coverage")]
 async fn response_assertions_reach_the_downstream_response() {
     let (_dir, path) = write_response_assertions_config();

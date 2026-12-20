@@ -315,6 +315,7 @@ mod common_message_format;
 mod config;
 mod construction;
 mod context;
+mod credential_echo;
 mod credential_warning;
 mod error;
 #[cfg(test)]

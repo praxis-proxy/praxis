@@ -58,6 +58,7 @@ use super::{
         refuse_forwarded_query_credentials, require_dpop_external_base_url, require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
+    credential_echo,
     error::{
         VIOLATION_HEADER, auth_rejection, deny_with_body, json_rpc_error_envelope_bytes, json_rpc_error_rejection,
         llm_deny_rejection, llm_error_envelope_bytes_within, rate_limit_json_rpc_rejection, rate_limit_rejection,
@@ -621,6 +622,13 @@ pub(super) enum ResponseCustomState {
 /// forms a valid upstream header receives HTTP 500
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
 ///
+/// Credentials the filter handled do not reach the client in the response
+/// head. It removes the header each delegated token and a routed credential
+/// were sent in, and each response header value that contains a delegated
+/// token, the routed secret or a caller token an identity plugin recorded,
+/// such as a JWT (`identity/api-key` records none). Other values under the
+/// same name stay. Response bodies are not scanned.
+///
 /// Vault delegation is separate from the policy's `secrets:` registry.
 /// The filter registers the `env` and `file` secret providers, `vault` (Vault
 /// KV v2) in builds with `policy-builtins` or `policy-secrets-vault`, and
@@ -709,7 +717,7 @@ pub(super) enum ResponseCustomState {
 /// level opts in and the policy has entity routes, the filter buffers every
 /// request body, so requests are decided before the credential is bound. Each bind or refusal logs the reference, the
 /// secret's name and the outcome under the `policy.filter` target, never the value. A response
-/// header that echoes the credential is removed.
+/// header that echoes the credential is removed, under any name.
 ///
 /// Request-phase MCP entity rules can read the classifier-selected name or URI
 /// as `mcp.tool.name` for `tools/call`, `mcp.prompt.name` for `prompts/get`, or
@@ -3377,8 +3385,8 @@ impl PolicyFilter {
         routed_credential::log_audit(ctx.route_decision(), &result.audit);
         match result.outcome {
             Ok(binding) => {
-                let header = routed_credential::apply(ctx, &binding)?;
-                state_mut(ctx).credential.header = header;
+                let bound = routed_credential::apply(ctx, &binding)?;
+                state_mut(ctx).credential.bound = bound;
                 Ok(())
             },
             Err(violation) => Err(Box::new(violation)),
@@ -3703,9 +3711,7 @@ impl PolicyFilter {
 
     /// Enforce stream admission before a generic HTTP response hook can fail open.
     fn admit_response_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<bool, Rejection> {
-        if let Some(header) = state(ctx).and_then(|state| state.credential.header.clone()) {
-            routed_credential::strip_echo(ctx, &header);
-        }
+        credential_echo::strip_echoes(ctx);
         let event_stream = InferenceResponseHead::is_event_stream(ctx);
         if event_stream && let Some(rejection) = self.record_final_inference_response(ctx, true) {
             return Err(rejection);
@@ -4814,7 +4820,8 @@ fn missing_protocol_metadata_rejection() -> Rejection {
 /// the count attached (0 when no delegation ran). Each token's
 /// `outbound_header` decides where it goes; the value is its
 /// `outbound_prefix` followed by the token. Delegated headers replace existing
-/// values.
+/// values. The request state keeps the credentials, so the response phase can
+/// remove their echoes.
 ///
 /// # Errors
 ///
@@ -4844,6 +4851,7 @@ pub(super) fn attach_delegated_tokens(
         return Err(delegation_failed_rejection());
     }
     refuse_unstrippable_inbound(raw)?;
+    state_mut(ctx).delegated = Some(Arc::clone(raw));
     let attached: std::collections::HashSet<http::header::HeaderName> =
         outbound.iter().map(|(name, _)| name.clone()).collect();
     let count = outbound.len();

@@ -425,6 +425,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   inference error envelope. These now show fixed text, drop `details` unless
   they carry a `proto_error_code`, and log the full reason at warn. The
   violation code, policy-authored reasons and `denyWith` are unchanged.
+- The `policy` filter removed only the routed credential's own header from
+  the response, so an upstream that echoed it under another name, or echoed
+  a delegated token or the caller's token, sent it to the client. The
+  response head now loses the header each delegated token was sent in, and
+  every header value that contains the routed secret, a delegated token or a
+  caller token an identity plugin recorded, such as a JWT. Other values
+  under the same name stay. Response bodies are not scanned.
 
 ## [0.9.0-beta] - 2026-12-14
 
