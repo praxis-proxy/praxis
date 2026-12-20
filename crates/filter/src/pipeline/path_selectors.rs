@@ -66,6 +66,23 @@ mod tests {
     use crate::{FilterAction, FilterEntry, FilterError, FilterFactory, FilterRegistry, HttpFilter, HttpFilterContext};
 
     #[test]
+    fn collects_a_selector_only_declared_in_an_inline_branch() {
+        let pipeline = build(
+            r#"
+- filter: headers
+  request_add: [{name: X-Branch, value: active}]
+  branch_chains:
+    - name: checks
+      chains:
+        - name: nested
+          filters:
+            - filter: selecting
+"#,
+        );
+        assert_eq!(pipeline.request_path_selectors(), vec![("selecting", prefix("/api"))]);
+    }
+
+    #[test]
     fn collects_each_filters_selectors_with_its_name() {
         let pipeline = build("- filter: selecting\n- filter: selecting\n");
 
