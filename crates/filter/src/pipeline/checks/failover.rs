@@ -10,7 +10,7 @@
 
 use std::{cell::Cell, collections::BTreeSet};
 
-use super::{PipelineFilter, RejoinTarget, ResolvedBranch};
+use super::{PipelineFilter, RejoinTarget, ResolvedBranch, control_flow::always_answers};
 
 // -----------------------------------------------------------------------------
 // Checks
@@ -211,6 +211,9 @@ fn top_level_edges(
     if !pf.conditions.is_empty() {
         edges.push((index + 1, seen_in));
     }
+    if always_answers(pf) {
+        return;
+    }
     let mut carry = seen_in || (precedence.source)(pf);
     for branch in &pf.branches {
         let branch_seen = chain_exit(&branch.filters, carry, precedence);
@@ -242,6 +245,10 @@ fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence
     for pf in filters {
         flag_sink(pf, carry, precedence);
         let skipped = (!pf.conditions.is_empty()).then_some(carry);
+        if always_answers(pf) {
+            carry = skipped?;
+            continue;
+        }
         let entry = carry || (precedence.source)(pf);
         carry = join(skipped, nested_branches_exit(&pf.branches, entry, precedence))?;
     }
@@ -282,7 +289,31 @@ mod tests {
         super::tests::{conditional_branch, make_branch_with_filters, make_condition, make_terminal_branch},
         *,
     };
-    use crate::pipeline::test_filters::noop_filter;
+    use crate::pipeline::test_filters::{noop_filter, terminal_filter};
+
+    #[test]
+    fn answering_filters_end_the_taken_path_before_failover() {
+        for nested in [false, true] {
+            for conditional in [false, true] {
+                let mut answer = terminal_filter("static_response");
+                if conditional {
+                    answer.conditions.push(make_condition());
+                }
+                let mut path = vec![noop_filter("circuit_breaker"), answer];
+                if nested {
+                    let mut host = noop_filter("request_id");
+                    host.conditions.push(make_condition());
+                    host.branches.push(make_branch_with_filters("local", path));
+                    path = vec![host];
+                }
+                path.push(noop_filter("load_balancer"));
+                let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                    pf.filter.name() == "load_balancer"
+                });
+                assert_eq!(hit, conditional, "nested {nested}, conditional {conditional}");
+            }
+        }
+    }
 
     #[test]
     fn terminal_descendant_stops_failover_ordering_only_on_taken_paths() {
