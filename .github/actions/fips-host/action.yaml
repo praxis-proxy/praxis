@@ -35,7 +35,7 @@ runs:
       # cargo-fips-check (make fips-host-check) and xtask (make
       # fips-runtime-probe) compile on the host; the suites do not.
     - name: Set up Rust
-      uses: praxis-proxy/conventions/.github/actions/setup-rust@c5837c3fdd35066b05d337594fabe9d641d08df2 # v0.3.0
+      uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
       with:
         cache-suffix: fips-host
         cache-target: "false"
@@ -61,7 +61,7 @@ runs:
 
     - name: Keep the attestation and the probe log
       if: always()
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: fips-host-attestation-${{ github.job }}
         path: |

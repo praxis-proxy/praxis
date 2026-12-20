@@ -37,7 +37,7 @@ jobs:
       contents: read
       pull-requests: write
       id-token: write
-    uses: praxis-proxy/conventions/.github/workflows/automated-review.yaml@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+    uses: praxis-proxy/conventions/.github/workflows/automated-review.yaml@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
     with:
       pr_number: ${{ inputs.pr_number }}
       model: ${{ inputs.model }}

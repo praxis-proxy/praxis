@@ -315,3 +315,25 @@ fn validate_rejects_inconsistent_tcp_group() {
         "the failure should name the inconsistent field: {stderr}"
     );
 }
+
+#[test]
+fn check_modes_use_builtin_defaults_in_an_empty_directory() -> Result<(), praxis::StartupError> {
+    let dir = tempfile::tempdir()?;
+    for flag in ["--validate", "--dump"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .current_dir(dir.path())
+            .env_remove("PRAXIS_CONFIG")
+            .env_remove("PRAXIS_REQUIRE_FIPS")
+            .arg(flag)
+            .output()?;
+        assert!(output.status.success(), "{flag} failed: {output:?}");
+        if flag == "--dump" {
+            let dump: serde_yaml::Value = serde_yaml::from_slice(&output.stdout)?;
+            assert_eq!(
+                dump.get("config_source").and_then(serde_yaml::Value::as_str),
+                Some("<built-in default>")
+            );
+        }
+    }
+    Ok(())
+}

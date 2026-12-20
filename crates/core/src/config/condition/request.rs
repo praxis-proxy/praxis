@@ -116,11 +116,11 @@ pub struct ConditionMatch {
     /// Request must be bound to a logical upstream matching this
     /// predicate.
     ///
-    /// Only meaningful once the `router` filter has bound an upstream;
+    /// Only meaningful once a routing filter has bound an upstream;
     /// validation rejects a `bound_upstream` condition on a filter that
     /// could run before routing. An unbound request never matches.
     #[serde(default)]
-    pub bound_upstream: Option<ApplicationMatch>,
+    pub bound_upstream: Option<BoundUpstreamMatch>,
 
     /// Selected-upstream application metadata published by the load balancer.
     ///
@@ -138,11 +138,28 @@ pub struct ConditionMatch {
 // ApplicationMatch
 // -----------------------------------------------------------------------------
 
-/// Predicate over the request's bound logical upstream (AND semantics
+/// Predicate over a router's logical binding. All configured fields must match.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundUpstreamMatch {
+    /// Exact logical cluster name, independent of its application metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+
+    /// Required application protocol on this cluster, when specified.
+    #[serde(default)]
+    pub application_protocol: Option<String>,
+
+    /// Required application provider on this cluster, when specified.
+    #[serde(default)]
+    pub application_provider: Option<String>,
+}
+
+/// Predicate over upstream application metadata (AND semantics
 /// across the fields that are set).
 ///
 /// The fields are matched against the `application_protocol` /
-/// `application_provider` metadata that the bound cluster declares. Both
+/// `application_provider` metadata that the selected cluster declares. Both
 /// are opaque, canonical identifiers; a value that could never name a
 /// valid cluster tag (e.g. containing uppercase) is rejected at
 /// validation time. A field left unset imposes no constraint, but at
@@ -187,10 +204,9 @@ impl ApplicationMatch {
 // SelectedUpstreamMatch
 // -----------------------------------------------------------------------------
 
-/// Backward-compatible name for the shared application-metadata predicate used
-/// by `selected_upstream` and `bound_upstream` conditions.
+/// Application-metadata predicate used after the load balancer selects an upstream.
 ///
-/// Both fields are optional; an unset field imposes no constraint. A
+/// Both application fields are optional; an unset field imposes no constraint. A
 /// `selected_upstream` condition reads the selection the load balancer
 /// published for the exchange; a `bound_upstream` condition reads the
 /// request's logical binding. Either way the values are opaque to Praxis

@@ -11,9 +11,24 @@ use std::{path::PathBuf, sync::Arc};
 
 use praxis_core::config::Config;
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Built-in filters that exist only behind a build feature, so an example
+/// using one is skipped when this test binary lacks the feature.
+const GATED_FILTERS: &[(&str, bool)] = &[
+    ("bandwidth_limit", cfg!(feature = "bandwidth")),
+    ("basic_auth", cfg!(feature = "basic-auth-filter")),
+    ("cloud_events", cfg!(feature = "cloud-events-filter")),
+    ("iterative_request_router", cfg!(feature = "iterative-request-router")),
+    ("peer_identity_trust", cfg!(feature = "spiffe")),
+    ("policy", cfg!(feature = "policy-engine")),
+];
+
+// -----------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 #[test]
 fn every_example_resolves_its_pipelines() {
@@ -22,6 +37,10 @@ fn every_example_resolves_its_pipelines() {
     let mut validated = 0;
     let mut failures = Vec::new();
     for path in yaml_files(&root) {
+        #[cfg(not(feature = "jobs-config"))]
+        if path.file_name().is_some_and(|name| name == "background-jobs.yaml") {
+            continue;
+        }
         #[cfg(not(feature = "policy-builtins"))]
         if let Some(name) = path.file_name().and_then(|name| name.to_str())
             && name.starts_with("policy-")
@@ -36,7 +55,14 @@ fn every_example_resolves_its_pipelines() {
                 continue;
             }
         }
-        if requires_managed_websocket_embedder(&path, &root) {
+        if requires_embedder(&path, &root) {
+            continue;
+        }
+        #[cfg(not(feature = "udp-proxy"))]
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("udp-proxy.yaml" | "udp-session-affinity.yaml" | "udp-per-packet.yaml" | "udp-dns.yaml")
+        ) {
             continue;
         }
         // The Hyper adapter rejects this Pingora-only passthrough config.
@@ -89,10 +115,16 @@ fn every_example_resolves_its_pipelines() {
     );
 }
 
-/// The managed callout example requires the embedded bridge registered by
-/// the functional test `managed_callout_streams_and_cancels`.
-fn requires_managed_websocket_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
-    path == root.join("protocols/managed-websocket-callout.yaml")
+/// Examples that need a filter only their functional test registers: the
+/// managed callout bridge, the MCP classifier and the routers.
+fn requires_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
+    [
+        "protocols/managed-websocket-callout.yaml",
+        "security/policy-mcp-routed-credential.yaml",
+        "security/policy-routed-credential.yaml",
+    ]
+    .iter()
+    .any(|example| path == root.join(example))
 }
 
 #[test]
@@ -457,20 +489,9 @@ fn feature_exception_respects_config_phase() {
     );
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Test Utilities
-// ---------------------------------------------------------------------------
-
-/// Built-in filters that exist only behind a build feature, so an example
-/// using one is skipped when this test binary lacks the feature.
-const GATED_FILTERS: &[(&str, bool)] = &[
-    ("bandwidth_limit", cfg!(feature = "bandwidth")),
-    ("basic_auth", cfg!(feature = "basic-auth-filter")),
-    ("cloud_events", cfg!(feature = "cloud-events-filter")),
-    ("iterative_request_router", cfg!(feature = "iterative-request-router")),
-    ("peer_identity_trust", cfg!(feature = "spiffe")),
-    ("policy", cfg!(feature = "policy-engine")),
-];
+// -----------------------------------------------------------------------------
 
 /// Exercise actual config loading and pipeline construction before classifying a file error.
 fn assert_file_classification(
@@ -696,6 +717,14 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/rate-limit-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-llm-rate-limit.yaml" => &[ExternalFile {
+            path: "/etc/praxis/llm-rate-limit-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-llm-token-rate-limit.yaml" => &[ExternalFile {
+            path: "/etc/praxis/llm-token-rate-limit-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-query-credential.yaml" => &[ExternalFile {
             path: "/etc/praxis/query-credential-policy.yaml",
             loader: FileLoader::Policy,
@@ -718,6 +747,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
         }],
         "security/policy-api-key.yaml" => &[ExternalFile {
             path: "/etc/praxis/api-key-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-conditional-auth.yaml" => &[ExternalFile {
+            path: "/etc/praxis/conditional-auth-policy.yaml",
             loader: FileLoader::Policy,
         }],
         "security/policy-admission.yaml" => &[ExternalFile {

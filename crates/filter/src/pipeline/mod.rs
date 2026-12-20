@@ -50,6 +50,8 @@ pub(crate) mod subrequest;
 mod tcp;
 #[cfg(test)]
 mod test_filters;
+#[cfg(feature = "udp-proxy")]
+mod udp;
 mod upgrade;
 #[cfg(feature = "managed-websocket")]
 mod websocket;
@@ -163,6 +165,9 @@ pub struct FilterPipeline {
 
     /// Shared sub-request client for iterative sub-requests.
     subrequest_client: Option<praxis_core::subrequest::SubRequestClient>,
+
+    /// Background job submission handle, shared across reloads.
+    job_handle: Option<crate::jobs::JobHandle>,
 
     /// Whether any filter, including branch filters, may select a streaming
     /// sub-request response.
@@ -622,6 +627,16 @@ impl FilterPipeline {
         self.filters.iter().any(|pf| pf.filter.name() == type_name)
     }
 
+    /// Whether a filter at any depth binds a routed credential.
+    pub(crate) fn binds_route_credential(&self) -> bool {
+        /// Whether `node` or a filter in its branches binds one.
+        fn binds(node: &PipelineFilter) -> bool {
+            matches!(&node.filter, AnyFilter::Http(filter) if filter.binds_route_credential())
+                || node.branches.iter().flat_map(|branch| &branch.filters).any(binds)
+        }
+        self.filters.iter().any(binds)
+    }
+
     /// Whether a top-level `trace_context` filter matches this request.
     pub(crate) fn enables_trace_propagation(&self, request: &crate::Request) -> bool {
         self.trace_context_filter_indices.iter().any(|&idx| {
@@ -661,11 +676,13 @@ impl FilterPipeline {
     /// HTTP security filter placed on a TCP listener would never run. This
     /// surfaces that mismatch at build time.
     pub fn filters_unsupported_by(&self, listener_protocol: praxis_core::config::ProtocolKind) -> Vec<&'static str> {
-        self.filters
-            .iter()
-            .filter(|pf| !listener_protocol.supports(pf.filter.protocol_level()))
-            .map(|pf| pf.filter.name())
-            .collect()
+        let mut names = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |pf| {
+            if !listener_protocol.supports(pf.filter.protocol_level()) {
+                names.push(pf.filter.name());
+            }
+        });
+        names
     }
 
     /// Names of filters in this pipeline that operate below the HTTP layer.
@@ -929,6 +946,19 @@ impl FilterPipeline {
         self.subrequest_client = Some(client);
     }
 
+    /// The shared job submission handle, if set.
+    pub fn job_handle(&self) -> Option<&crate::jobs::JobHandle> {
+        self.job_handle.as_ref()
+    }
+
+    /// Set the shared [`JobHandle`] for this pipeline.
+    ///
+    /// [`JobHandle`]: crate::jobs::JobHandle
+    pub fn set_job_handle(&mut self, handle: crate::jobs::JobHandle) {
+        self.visit_nested_pipelines(&mut |pipeline| pipeline.set_job_handle(handle.clone()));
+        self.job_handle = Some(handle);
+    }
+
     /// Register an external pipeline extension.
     ///
     /// Extensions are called once per request via
@@ -1090,7 +1120,7 @@ impl FilterPipeline {
     /// The `when: bound_upstream` matchers on this pipeline's filters, at any
     /// branch depth, in pipeline order.
     #[cfg(feature = "iterative-request-router")]
-    pub(crate) fn bound_when_matchers(&self) -> Vec<praxis_core::config::ApplicationMatch> {
+    pub(crate) fn bound_when_matchers(&self) -> Vec<praxis_core::config::BoundUpstreamMatch> {
         checks::bound_when_matchers(&self.filters)
     }
 

@@ -26,27 +26,28 @@ direct dispatch branch, or an
 | Term | Definition |
 |------|-----------|
 | **Logical binding** | The `(cluster name, application protocol, application provider)` tuple pinned to a request. Physical endpoints are never stored. |
-| **Binding router** | A built-in `router` in a pipeline that reads the binding somewhere. When it matches a route it publishes that route's cluster as the request's binding. There is no separate config key. |
+| **Binding router** | A built-in `router`, or a router that publishes a [route decision](#route-decisions), in a pipeline that reads the binding somewhere. When it picks a cluster it publishes that cluster as the request's binding. There is no separate config key. |
 | **Cluster catalog** | A metadata-only map, built once at pipeline construction from the load balancers' cluster declarations, that resolves a cluster name to its application protocol and provider. |
 | **Freeze** | The point right after the first binding router publishes. From then on the binding cannot change for the rest of the request. |
 | **Bound-consuming load balancer** | A `load_balancer` with `cluster_source: bound_upstream`. It reads the frozen binding and selects an endpoint with no router in front of it. |
-| **Bound condition** | A `when` or `unless` clause of the form `bound_upstream: { application_protocol: ..., application_provider: ... }`, matched against the binding's metadata. |
+| **Bound condition** | A `when` or `unless` clause of the form `bound_upstream: { cluster: ..., application_protocol: ..., application_provider: ... }`, matched against the logical cluster name and its metadata. |
 
 ## When a pipeline binds
 
 Binding is on only when the resolved pipeline reads it somewhere: a
 `bound_upstream` condition, a bound-consuming load balancer, a bound-body
 participant, or an IRR whose reachable steps do any of those. Every `router`
-in such a pipeline becomes a binding router. In a pipeline that reads no
+and every route decision publisher in such a pipeline becomes a binding router. In a pipeline that reads no
 binding, routers only set the route fields and never touch the request
 extensions.
 
 ## Binding a Logical Upstream
 
-Only the built-in `router` publishes a binding. On a route match, a binding
-router records the route's cluster as the binding, resolving its metadata
-through the catalog. It still sets `ctx.cluster` and still doesn't pick an
-endpoint.
+Two kinds of filter publish a binding: the built-in `router`, and a router
+from any crate that publishes a [route decision](#route-decisions). On a match,
+a binding router records the chosen cluster as the binding, resolving its
+metadata through the catalog. It still sets `ctx.cluster` and still doesn't
+pick an endpoint.
 
 The application protocol and provider are opaque to Praxis core. Praxis
 defines no list of known values; consuming filters and bound conditions match
@@ -89,11 +90,12 @@ A filter entry can gate itself on the binding:
   conditions:
     - when:
         bound_upstream:
-          application_provider: openai
-  # ...runs only when the bound cluster is tagged provider=openai
+          cluster: reasoning
+  # ...runs for the reasoning pool, even without application tags
 ```
 
-Both fields are optional and ANDed. A cluster without a tag never matches a
+Specify at least one of `cluster`, `application_protocol`, or `application_provider`.
+Every specified field must match the same binding. Cluster names match exactly. A cluster without a tag never matches a
 `when` on that tag, so provider-specific filters skip an untagged catch-all
 cluster, and an `unless` on it runs the filter. A filter's condition also
 gates its branch sub-chains, which makes a bound condition the usual way to
@@ -213,6 +215,54 @@ The checks run in `FilterPipeline::ordering_errors`
 downgrades them to startup warnings; then a consumer that never sees a binding
 fails open (a condition never matches) or closed (a bound load balancer
 returns 500) at runtime.
+
+## Route decisions
+
+A route decision records which cluster a router chose, the candidate behind the
+choice, and the credential that upstream needs: none, or a named reference
+with a strategy. A filter that sets the upstream credential reads it, so the
+credential always belongs to the chosen upstream. The record is available in
+every build; only binding the upstream with it needs `upstream-binding`.
+
+Enable `upstream-binding` for both the routing filter to publish a logical
+binding and the consuming filter to match on it. Setting `ctx.cluster` alone
+does not publish a binding. A router from any crate takes part by embedding a `RouteDecisionPublisher`,
+returning it from `HttpFilter::route_decision_publisher`, and calling
+`publish`. One publication sets `ctx.cluster`, stores the record and, when the
+pipeline reads the logical binding, binds the same cluster. If anything
+conflicts, nothing changes and the router gets an error. In a pipeline that
+reads no binding, such as an IRR fallback step, the router ignores an inherited
+one and may choose another cluster, and a credential binder binds that
+cluster's credential. A binder refuses a decision when the request's cluster
+no longer matches it, or when the decision bound the upstream and the binding
+has since moved.
+
+- The record is held outside `filter_metadata`, so no filter can forge it from
+  caller input.
+- A request gets one decision. Each IRR step and each outbound callout starts
+  without one, and the parent's comes back afterwards.
+- "No credential needed" and "no decision" are different answers.
+
+Praxis refuses a pipeline at load when a filter binds the routed credential
+(`binds_route_credential`) and:
+
+- no filter publishes a decision, more than one does, or the publisher sits in
+  a branch;
+- some path reaches the binder without passing the publisher, including by a
+  condition on the publisher;
+- another filter selects a cluster before the publisher;
+- another filter selects a cluster, the publisher can run again, or an
+  `iterative_request_router` starts its own exchange after the binder;
+- some path runs the binder again after it bound the credential;
+- another filter injects an upstream credential, such as
+  `credential_injection`, anywhere in the pipeline.
+
+An IRR step is checked on its own: a binder in a step needs its publisher in
+that step. Retries and hedged requests pick another endpoint of the same
+cluster and never run routing again, so they stay within the decision.
+
+Source: `crates/filter/src/route_decision.rs` and
+`crates/filter/src/pipeline/checks/route_decision.rs`.
 
 ## Known limitations
 

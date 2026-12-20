@@ -71,28 +71,20 @@ impl LifecycleHandle {
         }
     }
 
-    /// Return the current lifecycle phase.
-    #[must_use]
-    pub fn phase(&self) -> LifecyclePhase {
-        *self.state.borrow()
+    /// Begin an irreversible drain and report whether this call won the race.
+    pub fn begin_drain(&self) -> bool {
+        self.transition(|phase| match phase {
+            LifecyclePhase::Initializing | LifecyclePhase::Serving => Some(LifecyclePhase::Draining),
+            LifecyclePhase::Draining | LifecyclePhase::Stopped => None,
+        })
     }
 
-    /// Subscribe to future lifecycle transitions.
-    #[must_use]
-    pub fn subscribe(&self) -> watch::Receiver<LifecyclePhase> {
-        self.state.subscribe()
-    }
-
-    /// Current readiness of contributed embedding services.
-    #[must_use]
-    pub fn runtime_services_status(&self) -> RuntimeServicesStatus {
-        self.runtime_services.status()
-    }
-
-    /// Shared gate for backend listener supervision.
-    #[cfg(any(feature = "pingora", feature = "hyper"))]
-    pub(super) fn runtime_services_gate(&self) -> &RuntimeServicesGate {
-        &self.runtime_services
+    /// Revoke readiness and request shutdown when a required listener cannot start.
+    #[cfg(all(feature = "udp-proxy", any(feature = "pingora", feature = "hyper")))]
+    pub fn listener_startup_failed(&self, name: Arc<str>) {
+        if self.begin_drain() {
+            self.runtime_services.listener_failed(name);
+        }
     }
 
     /// Publish serving after all required startup work has succeeded.
@@ -112,17 +104,33 @@ impl LifecycleHandle {
         }
     }
 
-    /// Begin an irreversible drain and report whether this call won the race.
-    pub fn begin_drain(&self) -> bool {
-        self.transition(|phase| match phase {
-            LifecyclePhase::Initializing | LifecyclePhase::Serving => Some(LifecyclePhase::Draining),
-            LifecyclePhase::Draining | LifecyclePhase::Stopped => None,
-        })
-    }
-
     /// Mark shutdown complete.
     pub fn mark_stopped(&self) {
         _ = self.transition(|_phase| Some(LifecyclePhase::Stopped));
+    }
+
+    /// Return the current lifecycle phase.
+    #[must_use]
+    pub fn phase(&self) -> LifecyclePhase {
+        *self.state.borrow()
+    }
+
+    /// Shared gate for backend listener supervision.
+    #[cfg(any(feature = "pingora", feature = "hyper"))]
+    pub(super) fn runtime_services_gate(&self) -> &RuntimeServicesGate {
+        &self.runtime_services
+    }
+
+    /// Current readiness of contributed services, including required listener startup failures.
+    #[must_use]
+    pub fn runtime_services_status(&self) -> RuntimeServicesStatus {
+        self.runtime_services.status()
+    }
+
+    /// Subscribe to future lifecycle transitions.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<LifecyclePhase> {
+        self.state.subscribe()
     }
 
     /// Apply one state transition through the watch channel's synchronized value.
@@ -137,6 +145,10 @@ impl LifecycleHandle {
         })
     }
 }
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -163,6 +175,29 @@ mod tests {
         assert!(!lifecycle.begin_drain());
         assert_eq!(lifecycle.phase(), LifecyclePhase::Draining);
         assert_eq!(lifecycle.mark_serving(), Err(LifecycleError::ShutdownStarted));
+    }
+
+    #[cfg(all(feature = "udp-proxy", any(feature = "pingora", feature = "hyper")))]
+    #[test]
+    fn listener_startup_failure_wins_over_late_readiness() {
+        let lifecycle = LifecycleHandle::new();
+        lifecycle.listener_startup_failed("dns".into());
+        lifecycle.listener_startup_failed("telemetry".into());
+        assert_eq!(lifecycle.mark_serving(), Err(LifecycleError::ShutdownStarted));
+        assert_eq!(lifecycle.phase(), LifecyclePhase::Draining);
+        assert_eq!(
+            lifecycle.runtime_services_status(),
+            RuntimeServicesStatus::StartupFailed("dns".into())
+        );
+    }
+
+    #[cfg(all(feature = "udp-proxy", any(feature = "pingora", feature = "hyper")))]
+    #[test]
+    fn ordinary_shutdown_wins_over_late_listener_failure() {
+        let lifecycle = LifecycleHandle::new();
+        assert!(lifecycle.begin_drain());
+        lifecycle.listener_startup_failed("dns".into());
+        assert_eq!(lifecycle.runtime_services_status(), RuntimeServicesStatus::Ready);
     }
 
     #[test]

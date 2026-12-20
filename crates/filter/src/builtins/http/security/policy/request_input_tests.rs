@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    construction::refuse_query_credentials_with_delegation,
+    construction::refuse_forwarded_query_credentials,
     feature_tests::{filter_config, write_policy},
     filter::{PolicyFilter, attach_delegated_tokens},
 };
@@ -73,6 +73,47 @@ global:
   authentication: [api-keys]
   authorization:
 {rules}
+"#;
+
+/// The same key accepted as a bearer token or in `x-api-key`, chosen per
+/// request by an exclusive `first_applicable:` group. One condition is APL
+/// and one is CEL, so both evaluators see Praxis's request.
+const EXCLUSIVE_KEY_POLICY: &str = r#"plugins:
+  - name: bearer-key
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+    config:
+      credential: { kind: header, name: Authorization }
+      prefix: "Bearer sk-test-"
+      provider: { kind: file, path: "{keys}", index: sha256 }
+      record_map: { subject: { id: user } }
+  - name: header-key
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+    config:
+      credential: { kind: header, name: X-Api-Key }
+      prefix: "sk-test-"
+      provider: { kind: file, path: "{keys}", index: sha256 }
+      record_map: { subject: { id: user } }
+global:
+  pdp:
+    - kind: cel
+  authentication:
+    - first_applicable:
+        fills: subject
+        exclusive: true
+        steps:
+          - id: bearer
+            when: "http.authorization.scheme == 'bearer' & http.authorization.credentials starts_with 'sk-test-'"
+            do: [bearer-key]
+          - id: header
+            when: { cel: "'x-api-key' in http.request_headers" }
+            do: [header-key]
+  authorization:
+    pre_invocation:
+      - "require(authenticated)"
 "#;
 
 /// The query credential.
@@ -140,6 +181,49 @@ async fn a_duplicate_or_encoded_duplicate_query_credential_is_denied() {
             "{case}: the denial must not echo the key"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exclusive_group_picks_the_one_credential_presented() {
+    let (_dir, filter) = exclusive_key_filter();
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    for (headers, case) in [
+        (vec![("authorization", bearer.as_str())], "a bearer key"),
+        (vec![("x-api-key", TEST_API_KEY)], "an x-api-key"),
+    ] {
+        let req = request("/widgets", &headers);
+        let mut ctx = make_filter_context(&req);
+        let action = filter.on_request(&mut ctx).await.expect("the filter runs");
+        assert!(matches!(action, FilterAction::Continue), "{case}: got {action:?}");
+        assert_eq!(
+            ctx.extensions
+                .get::<AuthenticatedIdentity>()
+                .map(AuthenticatedIdentity::subject_id),
+            Some("alice"),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exclusive_group_refuses_two_credentials_or_none() {
+    let (_dir, filter) = exclusive_key_filter();
+    let bearer = format!("Bearer {TEST_API_KEY}");
+    let both = [("authorization", bearer.as_str()), ("x-api-key", TEST_API_KEY)];
+    let rejection = header_phase(&filter, &request("/widgets", &both), false)
+        .await
+        .expect("two credentials for the subject must be refused");
+    assert_eq!(rejection.status, 401);
+    assert_eq!(violation(&rejection), Some("auth.ambiguous_credential"));
+    assert!(
+        !body_text(&rejection).contains(TEST_API_KEY),
+        "the denial must not echo the key"
+    );
+
+    let rejection = header_phase(&filter, &request("/widgets", &[]), false)
+        .await
+        .expect("no credential must be refused");
+    assert_eq!(violation(&rejection), Some("auth.unrecognized_credential"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -451,13 +535,67 @@ fn ordered_delegation_strips_inbound_and_yields_to_assertions() {
         http: Some(Arc::new(HttpExtension::default())),
         ..Default::default()
     };
-    apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+    apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
     assert!(
         ctx.request_headers_to_set.is_empty(),
         "assertions govern delegated headers"
     );
     assert!(
         matches!(ctx.pre_read_mutations.last(), Some(TrustedHeaderMutation::Remove(name)) if name == "authorization")
+    );
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "delegation and assertion ordering regression")]
+fn a_credential_mapping_leaves_a_delegated_token_in_place() {
+    use http::HeaderValue;
+    use ppe::praxis_policy_core::{
+        assertions::Direction,
+        extensions::{Credential, HttpExtension},
+    };
+
+    use super::assertions::{GovernedNames, apply_request_assertions};
+
+    let config = ppe::praxis_policy_core::config::parse_config(
+        "secrets:
+  providers: { mounts: { kind: file, base_dir: /run/secrets } }
+  values: { openai_key: { provider: mounts, ref: openai-provider/token } }
+global:
+  assertions:
+    request:
+      credential:
+        mapping:
+          - ref: { kubernetes_secret: { name: openai-provider, namespace: grid, key: token } }
+            secret: openai_key
+            clusters: [openai]
+            present: bearer
+",
+    )
+    .expect("credential mapping");
+    let governed = GovernedNames::from_config(&config, Direction::Request);
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers
+        .insert("authorization", HeaderValue::from_static("Bearer caller-token"));
+    let mut ctx = make_filter_context(&req);
+    let mut ext = delegation_extensions(Credential::Header {
+        name: "Authorization".to_owned(),
+    });
+    ext.http = Some(Arc::new(HttpExtension {
+        request_headers: [("authorization".to_owned(), "Bearer caller-token".to_owned())].into(),
+        ..HttpExtension::default()
+    }));
+
+    assert_eq!(
+        attach_delegated_tokens(&mut ctx, Some(&ext)).expect("delegation attaches"),
+        1
+    );
+    apply_request_assertions(&mut ctx, Some(&ext), &governed, None);
+
+    assert!(
+        matches!(ctx.request_headers_to_set.as_slice(), [(name, value)]
+            if name == "authorization" && value == "Bearer delegated-secret"),
+        "the caller's token must not replace the delegated one: {:?}",
+        ctx.request_headers_to_set
     );
 }
 
@@ -469,7 +607,7 @@ fn a_query_credential_beside_delegation_is_refused_at_construction() {
         .replace("{keys}", "/unused.yaml")
         .replace("global:\n", &format!("{DELEGATOR}global:\n"));
     let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
-    let error = refuse_query_credentials_with_delegation(&parsed)
+    let error = refuse_forwarded_query_credentials(&parsed)
         .expect_err("a query credential beside delegation must be refused")
         .to_string();
     assert!(
@@ -486,8 +624,29 @@ fn a_query_credential_beside_delegation_is_refused_at_construction() {
     let header = yaml.replace(QUERY_CREDENTIAL, HEADER_CREDENTIAL);
     let parsed = ppe::praxis_policy_core::config::parse_config(&header).expect("the fixture parses");
     assert!(
-        refuse_query_credentials_with_delegation(&parsed).is_ok(),
+        refuse_forwarded_query_credentials(&parsed).is_ok(),
         "a header credential can be stripped, so delegation is allowed"
+    );
+}
+
+#[test]
+fn a_query_credential_in_a_when_step_beside_delegation_is_refused() {
+    let nested = format!(
+        "  authentication:\n    - when: \"http.method == 'GET'\"\n      do:\n        - name: api-keys\n          config:\n            credential: {QUERY_CREDENTIAL}\n"
+    );
+    let yaml = API_KEY_POLICY
+        .replace("{credential}", HEADER_CREDENTIAL)
+        .replace("{rules}", AUTHENTICATED)
+        .replace("{keys}", "/unused.yaml")
+        .replace("  authentication: [api-keys]\n", &nested)
+        .replace("global:\n", &format!("{DELEGATOR}global:\n"));
+    let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+    let error = refuse_forwarded_query_credentials(&parsed)
+        .expect_err("a query credential in a `when:` step must be refused")
+        .to_string();
+    assert!(
+        error.contains("'api-keys'"),
+        "the refusal must name the plugin: {error}"
     );
 }
 
@@ -562,7 +721,7 @@ fn assertion_removal_does_not_repeat_remove_only_mutations() {
             &mut ctx.pre_read_mutations
         };
         log.push(crate::TrustedHeaderMutation::Remove(name.clone()));
-        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
         assert_eq!(counts, (0, 0), "an existing removal alone needs no policy operation");
         assert!(ctx.request_headers_to_remove.is_empty(), "no redundant grouped removal");
         assert_eq!(ctx.resolve_trusted_header(&name).expect("valid header"), None);
@@ -582,7 +741,7 @@ fn assertion_removal_strips_values_reintroduced_after_a_prior_removal() {
         ctx.prior_pre_read_mutations
             .push(crate::TrustedHeaderMutation::Remove(name.clone()));
         ctx.pre_read_mutations.push(mutation);
-        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
         assert_eq!(counts, (0, 1), "the reintroduced value needs a policy removal");
         assert_eq!(
             ctx.resolve_trusted_header(&name).expect("valid header"),
@@ -601,10 +760,43 @@ fn assertion_removal_still_governs_original_headers_after_a_prior_removal() {
     let mut ctx = make_filter_context(&req);
     ctx.prior_pre_read_mutations
         .push(crate::TrustedHeaderMutation::Remove(name.clone()));
-    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
     assert_eq!(counts, (0, 1), "the original header remains governed");
     assert_eq!(ctx.request_headers_to_remove, vec![name.clone()]);
     assert_eq!(ctx.resolve_trusted_header(&name).expect("valid header"), None);
+}
+
+#[test]
+fn assertion_removal_covers_a_header_whose_value_is_not_text() {
+    let (governed, rendered) = removal_assertion_contract(None);
+    let name = http::HeaderName::from_static("x-secret-token");
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers.insert(
+        name.clone(),
+        HeaderValue::from_bytes(b"spoofed\xff").expect("an opaque value"),
+    );
+    for removed_earlier in [false, true] {
+        let mut ctx = make_filter_context(&req);
+        if removed_earlier {
+            ctx.request_header_mutations
+                .push(crate::TrustedHeaderMutation::Remove(name.clone()));
+        }
+        let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+        assert_eq!(counts, (0, 1), "removed_earlier={removed_earlier}");
+        assert_eq!(ctx.request_headers_to_remove, vec![name.clone()]);
+    }
+}
+
+#[test]
+fn an_assertion_that_cannot_be_sent_removes_the_inbound_header() {
+    let (governed, rendered) = removal_assertion_contract(Some("line\nbreak"));
+    let name = http::HeaderName::from_static("x-secret-token");
+    let mut req = make_request(Method::GET, "/widgets");
+    req.headers.insert(name.clone(), HeaderValue::from_static("spoofed"));
+    let mut ctx = make_filter_context(&req);
+    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
+    assert_eq!(counts, (0, 1));
+    assert_eq!(ctx.request_headers_to_remove, vec![name]);
 }
 
 #[test]
@@ -615,7 +807,7 @@ fn assertion_removal_does_not_suppress_a_rendered_replacement() {
     let mut ctx = make_filter_context(&req);
     ctx.pre_read_mutations
         .push(crate::TrustedHeaderMutation::Remove(name.clone()));
-    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed);
+    let counts = super::assertions::apply_request_assertions(&mut ctx, Some(&rendered), &governed, None);
     assert_eq!(counts, (1, 0), "rendered assertions still replace earlier removals");
     assert_eq!(
         ctx.resolve_trusted_header(&name).expect("valid header").as_deref(),
@@ -676,6 +868,26 @@ fn api_key_filter_trusting(credential: &str, rules: &str, trusted_proxies: &[&st
     let mut cfg = filter_config(path.to_str().expect("utf8").to_owned());
     cfg.trusted_proxies = trusted_proxies.iter().map(|cidr| (*cidr).to_owned()).collect();
     let filter = PolicyFilter::new(cfg, None).expect("the API-key policy builds");
+    (dir, filter)
+}
+
+/// A filter over [`EXCLUSIVE_KEY_POLICY`]; the returned directory holds the
+/// policy and key file.
+///
+/// [`EXCLUSIVE_KEY_POLICY`]: EXCLUSIVE_KEY_POLICY
+fn exclusive_key_filter() -> (TempDir, PolicyFilter) {
+    let dir = TempDir::new().expect("create tempdir");
+    let keys = dir.path().join("keys.yaml");
+    std::fs::write(
+        &keys,
+        format!("keys:\n  - hash: \"{TEST_API_KEY_DIGEST}\"\n    user: alice\n"),
+    )
+    .expect("write keys.yaml");
+    let yaml = EXCLUSIVE_KEY_POLICY.replace("{keys}", keys.to_str().expect("a UTF-8 tempdir path"));
+    let path = dir.path().join("policy.yaml");
+    std::fs::write(&path, yaml).expect("write policy.yaml");
+    let filter = PolicyFilter::new(filter_config(path.to_str().expect("utf8").to_owned()), None)
+        .expect("the exclusive policy builds");
     (dir, filter)
 }
 

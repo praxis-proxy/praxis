@@ -118,7 +118,7 @@ pub use with_body::PingoraHttpHandler;
 /// lifetime; the caller keeps this `Vec` to stop them early via
 /// `send(true)` (dropping the senders does not stop them).
 ///
-/// ```ignore
+/// ```no_run
 /// use std::sync::Arc;
 ///
 /// use pingora_core::server::Server;
@@ -129,25 +129,9 @@ pub use with_body::PingoraHttpHandler;
 /// let mut server = Server::new(None).unwrap();
 /// server.bootstrap();
 /// let registry = FilterRegistry::with_builtins();
-/// let pipeline = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-/// let listener = Listener {
-///     name: "http".into(),
-///     address: "127.0.0.1:8080".into(),
-///     cluster: None,
-///     http1_only: false,
-///     downstream_keepalive_timeout_ms: None,
-///     downstream_read_timeout_ms: None,
-///     filter_chains: vec![],
-///     forward_proxy: None,
-///     job_queue: None,
-///     max_connections: None,
-///     protocol: Default::default(),
-///     upgrade_policy: None,
-///     tcp_session_timeout_ms: None,
-///     tcp_max_duration_secs: None,
-///     tls: None,
-///     upstream: None,
-/// };
+/// let pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
+/// let pipeline = Arc::new(arc_swap::ArcSwap::from_pointee(pipeline));
+/// let listener = Listener::new("http", "127.0.0.1:8080");
 /// let mut shutdowns = Vec::new();
 /// load_http_handler(&mut server, &listener, pipeline, &mut shutdowns).unwrap();
 /// ```
@@ -1486,7 +1470,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 4 };
         let mut body = Some(Bytes::from_static(b"exceeds the limit"));
 
-        let result = response_body_filter::execute(&pipeline, &mut body, true, &mut ctx).await;
+        let result = response_body_filter::run_response_body(&pipeline, &mut body, true, &mut ctx).await;
         assert!(result.is_err(), "over-limit body must abort");
         assert!(
             !ctx.response_delivery_complete,
@@ -1501,7 +1485,7 @@ mod tests {
         let mut ctx = PingoraRequestCtx::default();
         let mut body: Option<Bytes> = None;
 
-        response_body_filter::execute(&pipeline, &mut body, false, &mut ctx)
+        response_body_filter::run_response_body(&pipeline, &mut body, false, &mut ctx)
             .await
             .unwrap();
         assert!(
@@ -1509,7 +1493,7 @@ mod tests {
             "mid-stream chunks must not mark delivery complete"
         );
 
-        response_body_filter::execute(&pipeline, &mut body, true, &mut ctx)
+        response_body_filter::run_response_body(&pipeline, &mut body, true, &mut ctx)
             .await
             .unwrap();
         assert!(ctx.response_delivery_complete, "end-of-stream marks delivery complete");

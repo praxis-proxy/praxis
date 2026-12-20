@@ -666,6 +666,7 @@ fn format_title_protocol_category() {
         "HTTP / Traffic Management",
         "should format protocol/category"
     );
+    assert_eq!(format_title("udp/observability"), "UDP / Observability");
     assert_eq!(format_title("http/ip"), "HTTP / IP", "should handle abbreviations");
     assert_eq!(
         format_title("tcp/traffic_management"),
@@ -699,6 +700,9 @@ fn discover_feature_requirements_reads_registry_cfg() {
         return;
     }
     let features = discover_feature_requirements(&root);
+    for filter in ["udp_load_balancer", "udp_access_log"] {
+        assert_eq!(features.get(filter).map(String::as_str), Some("udp-proxy"));
+    }
     assert_eq!(
         features.get("bandwidth_limit").map(String::as_str),
         Some("bandwidth"),

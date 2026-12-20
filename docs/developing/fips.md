@@ -256,7 +256,7 @@ Red Hat's scanner finds pure-Rust cryptography through the crate list that
 grades a binary without one inconclusive. The UBI builder installs
 `cargo-auditable` from crates.io at the version pinned in `Containerfile.fips`
 (`CARGO_AUDITABLE_VERSION`). `make release-fips` uses it when it is installed
-locally (`cargo install cargo-auditable --version 0.7.6 --locked`) and warns
+locally (`cargo install cargo-auditable --version 0.7.8 --locked`) and warns
 when it is not. The Rust Secure Code Working Group maintains it; it embeds
 data only, never code. The report decodes the section itself (zlib-compressed
 JSON).

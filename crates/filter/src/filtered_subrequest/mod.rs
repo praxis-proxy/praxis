@@ -169,6 +169,7 @@ use crate::{
     context::PendingStreamChunks,
     extensions::{RequestExtensions, SelectedClusterApplication},
     results::RetainedFilterResults,
+    route_decision,
 };
 
 /// Parent routing state shadowed while a nested pipeline executes.
@@ -200,6 +201,7 @@ struct ParentUpstreamStates(Vec<ParentUpstreamState>);
 #[cfg(feature = "upstream-binding")]
 fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, inherits_binding: bool) {
     enter_nested_transport_scope(extensions);
+    route_decision::enter_nested_scope(extensions);
     let (binding, frozen) = if inherits_binding {
         (
             extensions.get::<BoundUpstream>().cloned(),
@@ -228,6 +230,7 @@ fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, inherits_bind
 #[cfg(not(feature = "upstream-binding"))]
 fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, _inherits_binding: bool) {
     enter_nested_transport_scope(extensions);
+    route_decision::enter_nested_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
 }
 
@@ -235,6 +238,7 @@ fn enter_nested_upstream_scope(extensions: &mut RequestExtensions, _inherits_bin
 #[cfg(feature = "upstream-binding")]
 fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
     restore_parent_transport_scope(extensions);
+    route_decision::restore_parent_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
     let Some(mut states) = extensions.remove::<ParentUpstreamStates>() else {
         return;
@@ -267,6 +271,7 @@ fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
 #[cfg(not(feature = "upstream-binding"))]
 fn restore_parent_upstream_scope(extensions: &mut RequestExtensions) {
     restore_parent_transport_scope(extensions);
+    route_decision::restore_parent_scope(extensions);
     extensions.remove::<SelectedClusterApplication>();
 }
 
@@ -479,6 +484,32 @@ impl RetainedStateAccounting for NoRetainedState {
     }
 }
 
+/// Refuse a callout staged at a URL once its chain's router required a
+/// credential that a binder in the chain sets.
+///
+/// The decision names a cluster, and the binder sets that cluster's key. A
+/// staged URL belongs to no cluster, so the re-pin would send the key there.
+/// A callout staged at a cluster is checked by the cluster guard instead.
+///
+/// # Errors
+///
+/// Returns [`FilterError`] when `staged_url` is set, meaning a URL with a
+/// binder in the chain, and the decision requires a credential.
+fn refuse_routed_credential_to_url(ctx: &crate::HttpFilterContext<'_>, staged_url: bool) -> Result<(), FilterError> {
+    let Some(decision) = ctx.route_decision() else {
+        return Ok(());
+    };
+    if staged_url && matches!(decision.credential(), crate::CredentialRequirement::Required { .. }) {
+        return Err(format!(
+            "filtered_subrequest: the callout is staged at a URL, but its chain's router chose cluster '{}' \
+             and requires its credential; stage the callout at that cluster instead",
+            decision.cluster()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Restore a caller-staged destination and discard metadata published for any
 /// load-balanced selection it replaces.
 fn repin_staged_upstream(ctx: &mut crate::HttpFilterContext<'_>, pinned_upstream: Option<&Upstream>) {
@@ -486,6 +517,12 @@ fn repin_staged_upstream(ctx: &mut crate::HttpFilterContext<'_>, pinned_upstream
         ctx.upstream = Some(upstream.clone());
         ctx.extensions.remove::<SelectedClusterApplication>();
     }
+}
+
+/// A hook can block its thread past the deadline and return a ready result
+/// before Tokio polls the timer. Treat that result as a timeout too.
+fn on_time<T>(result: Result<T, tokio::time::error::Elapsed>, deadline: Instant) -> Option<T> {
+    result.ok().filter(|_| Instant::now() < deadline)
 }
 
 /// Executes exactly one filtered sub-request and returns owned continuation state.
@@ -1025,6 +1062,7 @@ impl FilteredSubrequestExecutor {
             peer_identity: self.downstream.peer_identity.as_ref(),
             request_start: self.downstream.request_start,
             subrequest_client: Some(&self.client),
+            job_handle: pipeline.job_handle(),
             time_source: pipeline.time_source(),
         };
         let mut filter_ctx = build_sub_filter_context(pipeline, &sub_req, resources);
@@ -1220,6 +1258,11 @@ impl FilteredSubrequestExecutor {
             // so the body phase must not read it.
             #[cfg(feature = "chain-binding")]
             staged_cluster::ensure_cluster_unchanged(&filter_ctx, pinned_cluster.as_ref())?;
+            #[cfg(feature = "chain-binding")]
+            let staged_url = pinned_upstream.is_some() && pinned_cluster.is_none();
+            #[cfg(not(feature = "chain-binding"))]
+            let staged_url = pinned_upstream.is_some();
+            refuse_routed_credential_to_url(&filter_ctx, staged_url && pipeline.binds_route_credential())?;
             repin_staged_upstream(&mut filter_ctx, pinned_upstream.as_ref());
             #[cfg(feature = "chain-binding")]
             staged_cluster::repin_cluster(&mut filter_ctx, pinned_cluster.as_ref());
@@ -1701,6 +1744,11 @@ impl FilteredSubrequestExecutor {
                 }
                 break result;
             };
+            // A transport timeout can beat the outer timer on the same poll.
+            // Keep its origin for failover and skip hooks with no budget left.
+            if Instant::now() >= step_deadline {
+                return Err(SubRequestError::DeadlineExceeded.into());
+            }
             in_transport_inner.store(false, Ordering::Release);
             transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
 
@@ -1838,8 +1886,9 @@ impl FilteredSubrequestExecutor {
             .instrument(step_span))
             .await;
 
+        let result = on_time(timed, step_deadline);
         transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
-        let outer_deadline = timed.is_err();
+        let outer_deadline = result.is_none();
         // The deadline cancelled an attempt before it was reported: count it
         // against its endpoint, once. Cancellation during DNS, admission or a
         // backoff leaves nothing outstanding.
@@ -1852,10 +1901,10 @@ impl FilteredSubrequestExecutor {
         {
             attempt::record_passive(&filter_ctx, &pinned.cluster, &attempt::AttemptFacts::cancelled());
         }
-        let mut raw = match timed {
-            Ok(Ok(raw)) => raw,
-            Ok(Err(error)) => return Err(FilteredSubrequestError::capture(error, &mut filter_ctx)),
-            Err(_) if in_transport.load(Ordering::Acquire) => RawResponse::Complete(SubrequestOutcome {
+        let mut raw = match result {
+            Some(Ok(raw)) => raw,
+            Some(Err(error)) => return Err(FilteredSubrequestError::capture(error, &mut filter_ctx)),
+            None if in_transport.load(Ordering::Acquire) => RawResponse::Complete(SubrequestOutcome {
                 response: SubResponse {
                     version: http::Version::HTTP_11,
                     status: 504,
@@ -1869,7 +1918,7 @@ impl FilteredSubrequestExecutor {
             // Pre-dial / post-dial filter-phase outer deadline: keep a buffered
             // 504 and expose DeadlineExceeded so callout metrics do not treat it
             // as a genuine upstream HTTP status.
-            Err(_) => RawResponse::Complete(SubrequestOutcome {
+            None => RawResponse::Complete(SubrequestOutcome {
                 response: SubResponse {
                     version: http::Version::HTTP_11,
                     status: 504,
@@ -1914,13 +1963,12 @@ impl FilteredSubrequestExecutor {
             let completion_action = if outer_deadline {
                 completion.await
             } else {
-                tokio::time::timeout_at(step_deadline.into(), completion)
-                    .await
-                    .unwrap_or_else(|_elapsed| {
-                        Err("filtered_subrequest: step deadline exceeded during stream completion"
-                            .to_owned()
-                            .into())
-                    })
+                let timed = tokio::time::timeout_at(step_deadline.into(), completion).await;
+                on_time(timed, step_deadline).unwrap_or_else(|| {
+                    Err("filtered_subrequest: step deadline exceeded during stream completion"
+                        .to_owned()
+                        .into())
+                })
             }
             .map_err(|error| FilteredSubrequestError::capture(error, &mut filter_ctx))?;
             if let FilterAction::Reject(_) = completion_action {

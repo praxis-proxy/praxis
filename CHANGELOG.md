@@ -19,14 +19,171 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
+  canonical form of a request path: `/` runs merged, `.` segments dropped,
+  escapes of unreserved characters decoded, other escapes in uppercase hex,
+  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
+  segment, or an escaped slash under `EscapedSlashes::Reject` has no
+  canonical form. Nothing calls them yet, so request handling and config
+  loading are unchanged.
+
+- `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
+  build, so a policy can `fetch` metadata without the whole `policy-builtins`
+  bundle.
+- Match an exact logical cluster with `bound_upstream.cluster`, including clusters without application tags (#1830).
+  **Rust API migration:** Callers constructing `ConditionMatch::bound_upstream`
+  must use `BoundUpstreamMatch` in place of `ApplicationMatch`. Set `cluster: None`
+  to keep matching only the application protocol or provider. Implementations of
+  `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
+- Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
+  and required credential) through a `RouteDecisionPublisher`, and later
+  filters read it with `HttpFilterContext::route_decision`. One publication
+  also sets the logical upstream binding in pipelines that read it. Pipelines
+  with a filter that binds a routed credential are checked at load: they need
+  exactly one publisher ahead of it, and nothing after it may change the
+  cluster or write a header the binder sets or removes, such as a `headers`
+  filter setting `authorization`, a `json_body`, `json_body_field` or
+  `json_rpc` filter promoting into it, an `endpoint_selector` stripping it as
+  its source header, or a second `policy` asserting it.
+  `HttpFilter` adds `route_decision_publisher`, `binds_route_credential`,
+  `injects_upstream_credential`, `route_credential_headers` and
+  `may_write_request_header`. A callout staged at a URL fails when its
+  outbound chain binds the credential a decision requires, since the URL is
+  not the decided cluster. No built-in router publishes a decision yet.
+
+- The `policy` filter binds routed provider credentials. After a router
+  publishes its decision, the filter removes the caller's credentials and sets
+  the chosen provider's key, or refuses the request with a `credential.*` code.
+  A policy with a `request.credential` block needs a filter ahead of it that
+  publishes a route decision, and cannot share a pipeline with
+  `credential_injection`. MCP messages that name no tool, prompt or resource,
+  such as `initialize`, `tools/list`, the server's `GET` stream, a session
+  `DELETE` and a client's response, use the policy's `http:` routes, so an
+  `http:` route on the MCP path opts them in. See
+  `policy-routed-credential.yaml` and `policy-mcp-routed-credential.yaml`.
+
+- The `policy` filter can run in an `iterative_request_router` step. Steps
+  after the first carry no caller headers, so authenticate the caller ahead of
+  the router. A fallback step may route to a cluster other than the one the
+  request is bound to, and `policy` binds that cluster's credential.
+
+- Contributors can run `cargo xtask repomap` to explore modules, test suites
+  and static estimates in an interactive SVG.
+- Embedded servers can validate and dump effective configuration through
+  `ServerComposition`. The opt-in `composition-config` feature lets a
+  distribution bundle fallback YAML. An explicit config file or local
+  `praxis.yaml` takes precedence. A broken local symlink now reports a
+  configuration error instead of loading the fallback (#1086).
+- Wire `ratelimit.llm_input` into the policy filter: a limiter now runs after
+  `cmf.llm_input` allows an inference request and before the upstream call,
+  keyed on the resolved model and identity. Denial is HTTP 429 with
+  `Retry-After`; a request the content policy denies is not counted by this
+  stage (`ratelimit.post_identity` may still count it earlier).
+- Wire `ratelimit.llm_output` into the policy filter: a token limiter now
+  settles its budget on the tokens the model reports, so `llm_input` returns
+  429 once the budget is used up. The report runs before `cmf.llm_output`, on
+  2xx responses that are not event streams, and never changes the response.
+  It needs `body_access: read_write`; a token limiter under `read_only` fails
+  to load. Uncharged, for now: event streams, a request that ends before its
+  response body does (such as a client disconnect), a response over
+  `max_buffer_bytes`, and extra hedge or retry attempts.
+- Background job runtime: filters can submit fire-and-forget async work
+  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
+  bounded channel and fixed worker pool with per-job timeouts, runs on a
+  dedicated thread, and discards queued jobs at shutdown. Running async jobs
+  get until the cleanup deadline. Submission is opt-in per listener via
+  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
+  and job outcome reporting are tracked in #1816 and #1815 (#807).
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it
   (#1758). Header names outside these three and invalid values are dropped.
-  The headers appear once Praxis uses a `praxis-policy` release with
-  praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
+
+- A `policy` filter's `authentication:` list can choose its resolvers per
+  request (praxis-proxy/policy#379). A `when:`/`do:` step runs its resolvers
+  only when an APL or CEL condition on the request holds, and a
+  `first_applicable:` group runs the first branch whose condition holds;
+  with `exclusive: true` a request matching more than one branch's condition
+  is refused. Conditions read only request headers, the `Authorization`
+  scheme and credentials, the path, the method and the host. The filter's
+  checks of resolver `config:` overrides, such as the `DPoP` base URL, the
+  JWKS sources, the forwarded query credential refusal and the caller
+  credential headers removed before a routed credential is bound, cover
+  resolvers inside these steps and branches. See
+  `examples/configs/security/policy-conditional-auth.yaml`.
+
+- Experimental `udp-proxy` builds support unicast UDP listeners, bounded
+  per-session or per-packet load balancing, and UDP access logs. Existing Rust
+  `Listener` literals still compile when core UDP is off. If any dependency
+  enables `praxis-core/udp-proxy`, Cargo includes the `Listener.udp` field
+  throughout that dependency graph. Migrate exhaustive literals to
+  `Listener::new(name, address)` with struct update syntax for overrides, such
+  as `Listener { protocol, ..Listener::new(name, address) }`. Enabling UDP on
+  the protocol crate also adds UDP fields to `StatsMetricsSnapshot`. Use
+  `..Default::default()` in snapshot literals shared across feature sets.
 
 ### Changed
+
+- Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
+  on Linux. Use the same tool versions when comparing benchmark runs.
+
+- Update the policy engine from PPE 0.8.0 to 0.9.0, including Limitador
+  0.16.0. Praxis builds it from crates.io again instead of a
+  praxis-proxy/policy commit, and `deny.toml` no longer allows a git source.
+  See the [PPE 0.9.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.9.0/CHANGELOG.md#090---2026-12-17).
+
+- **Breaking:** a `policy` filter config fails to load when an
+  `identity/jwt` resolver runs in a mode other than `sequential` or
+  `disabled`, when an `oauth/introspection` resolver sets neither
+  `audiences` nor `skip_audience_validation: true`, or when an APL rule names
+  a header in mixed case, such as `http.request_headers.Authorization`. Such
+  a rule never matched, because header names are lowercase. Set
+  `mode: sequential` (or omit `mode`), list the audiences the service
+  accepts, and write header names in lowercase.
+
+- **Breaking:** some `policy` rules behave differently. A CEL rule reads a
+  header whose name contains a dot as one key,
+  `http.request_headers['foo.bar']`. A `role: user` `identity/jwt` or
+  `oauth/introspection` resolver reads the RFC 8693 `act` claim, and a
+  malformed `act` denies with 401 (`auth.mapping_failed`). A
+  `ratelimit/limitador` condition that reads a missing map key is false, so
+  the limit does not apply to that request; check that conditions name keys
+  every request carries.
+
+- The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
+
+- The `json_body_field` filter spends less CPU time extracting fields from
+  requests with long strings, including chat prompts. It still waits for
+  the complete body and uses the last occurrence of each field.
+
+- The `policy` filter awaits its response-body hooks on the worker instead
+  of blocking the worker thread on a separate `praxis-policy-dispatch`
+  runtime. Other connections and HTTP/2 streams on that worker, including
+  with `runtime.work_stealing: false`, no longer wait while a hook awaits
+  I/O. The bound is unchanged (twice `engine_settings.plugin_timeout`, at
+  least 1 s). A policy evaluator that computes synchronously past it on the
+  waiting worker's thread holds the check until it returns, and its verdict
+  applies. On another thread the bound still fires, and the response fails
+  under the filter's `failure_mode` (#1781).
+
+- A response body hook that is waiting (`on_response_body`, including the
+  end-of-stream call before trailers or for a response that ended at its
+  head, and the body filters of a terminal response) is cancelled as soon
+  as the client resets the HTTP/2 stream or closes the connection. Before,
+  it ran until it returned. Its pending download allowance is refunded and
+  the request is recorded as ended by the client, and the upstream is not
+  retried. On HTTP/1.x, Pingora notices a close only once the request body
+  has been read in full, and the hyper backend only when a write fails. A
+  client that only closes its write side still gets a terminal response.
+  (#1780)
+
+- Custom filters can await I/O directly in `on_response_body`. Replace a
+  `tokio::task::block_in_place` plus `Handle::block_on` bridge with an
+  `.await` wrapped in `tokio::time::timeout`, one filter at a time: the proxy
+  path puts no timeout on the hook, and a bridge panics on the Pingora
+  backend under `runtime.work_stealing: false` (hyper ignores that setting)
+  and blocks its worker thread otherwise. See
+  `docs/architecture/payload-processing.md` (#1782).
 
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
@@ -37,14 +194,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no limit on the TLS handshake. The hyper backend already applied this
   budget. (#1599)
 
-- **Breaking:** a `policy` filter rate-limit denial no longer includes
-  `limit`, `remaining` or `window_seconds` in the HTTP body or in the JSON-RPC
-  `error.data` (#1758). `code`, `message`, `retry_after_seconds` and
-  `Retry-After` are unchanged. With `praxis-policy` 0.8.0 nothing replaces
-  them: the `X-RateLimit-*` headers under Added appear only once Praxis
-  uses a `praxis-policy` release with praxis-proxy/policy#424, and clients
-  can move to them then.
-
 ### Fixed
 
 - Staged cluster callouts fall back across the addresses their endpoint's name
@@ -54,6 +203,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   dialed, the first IPv4 one when the name had any, so a callout failed even
   when another address answered. Callouts with a staged address set now also
   skip an address whose circuit is open. (#1810)
+
+- The `policy` filter finds an `oauth/introspection` resolver's credential
+  under `identity.credential`. A query parameter credential there is refused
+  beside delegation or routed credentials, and a header credential there is
+  removed before a routed credential is bound.
+
+- The metadata-only response view leaves out a rule that reads response
+  content through a quoted subscript, such as `llm['output'].tokens.total`,
+  as it already did for the dotted form.
+
+- A `policy` with MCP routes no longer refuses the MCP messages that carry no
+  method: the bodyless `GET` that opens a server's stream, the bodyless
+  `DELETE` that ends a session, and a client's response to a server request.
+  They pass identity and the policy's HTTP rules. A message with a body and no
+  method is still refused, so a tool call cannot skip its route.
+
+- Filtered sub-requests now discard late hook results when a buffered step
+  or recovery from an early transport failure exceeds its deadline (#1807).
+
+- A `policy` with entity routes (tool, prompt, resource) and no inference
+  routes no longer rejects a request with a zero-byte body, of any method, as
+  `config.missing_protocol_metadata` (#1752). Such a request skips entity
+  routing and runs HTTP admission: identity, then the `global` HTTP rules,
+  delegation and request assertions when the policy declares any. A request
+  with a body and no classification is still rejected, so a `GET` or
+  `DELETE` to the same endpoint no longer needs
+  `require_protocol_metadata: false`.
 
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
