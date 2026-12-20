@@ -229,6 +229,8 @@ struct EmbeddingServices {
 #[async_trait]
 impl BackgroundService for EmbeddingServices {
     async fn start(&self, mut shutdown: ShutdownWatch) {
+        // Readiness can drop before a contributed worker finishes flushing.
+        let _drain = self.lifecycle.track_work();
         let contributions = std::mem::take(&mut *self.contributions.lock().unwrap_or_else(PoisonError::into_inner));
         let lifecycle = self.lifecycle.clone();
         let mut work = std::pin::pin!(service::supervise(contributions, lifecycle.clone()));
@@ -839,6 +841,24 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn embedding_supervision_holds_the_drain_until_workers_finish() {
+        let lifecycle = LifecycleHandle::new();
+        service::prepare(&lifecycle);
+        let services = EmbeddingServices {
+            lifecycle: lifecycle.clone(),
+            contributions: Mutex::new(vec![(Arc::from("worker"), Arc::new(TestWorker(true)))]),
+        };
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let stop = async {
+            assert!(lifecycle.runtime_services_gate().wait_for_initialization().await);
+            assert!(!lifecycle.drain_signal().is_closed());
+            shutdown.send(true).unwrap();
+        };
+        tokio::join!(services.start(receiver), stop);
+        assert!(lifecycle.drain_signal().is_closed());
     }
 
     /// Serves as the proxy listener and records whether Pingora started it.
