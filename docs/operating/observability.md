@@ -456,8 +456,9 @@ ready to send until it receives the upstream's final response headers. This
 includes any request upload during that interval. It excludes connection
 setup and response body transfer.
 
-Requests handled by Pingora’s hedge dispatcher contribute no samples. This
-includes the initial attempt, even when no second attempt starts.
+Attempts sent as subrequests contribute no samples. This includes iterative
+request router steps and every attempt handled by Pingora’s hedge dispatcher,
+even when no second attempt starts.
 
 Each attempt that receives final headers adds one sample, even if Praxis
 retries the status. A `503` followed by a `200` adds two samples. Interim
