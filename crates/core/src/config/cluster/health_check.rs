@@ -128,7 +128,7 @@ pub struct HealthCheckConfig {
 
     /// Consecutive response failures (5xx or connect error) to
     /// mark an endpoint unhealthy via passive observation.
-    /// `None` disables passive checking.
+    /// `None` disables passive ejection.
     #[serde(default)]
     pub passive_unhealthy_threshold: Option<u32>,
 

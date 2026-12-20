@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024 Praxis Contributors
 
-//! Integration tests for active health checks.
+//! Integration tests for active and passive health checks.
 //!
 //! The tests gated on `pingora` build a Pingora server directly.
 
@@ -17,10 +17,9 @@ use std::{
     time::Duration,
 };
 
-use praxis_core::config::Config;
+use praxis_core::config::{Config, ReadinessMode};
 #[cfg(feature = "pingora")]
 use praxis_core::{
-    config::ReadinessMode,
     health::{EndpointHealth, HealthRegistry},
     server::{LifecycleHandle, LifecyclePhase},
 };
@@ -320,6 +319,43 @@ filter_chains:
     assert!(
         err.contains("timeout") && err.contains("interval"),
         "error should mention timeout and interval: {err}"
+    );
+}
+
+#[test]
+fn upstream_readiness_requires_consecutive_passive_failures() {
+    let cluster: praxis_core::config::Cluster = serde_yaml::from_str(
+        r#"
+name: backend
+endpoints: ["10.0.0.1:80"]
+health_check:
+  type: http
+  passive_unhealthy_threshold: 2
+"#,
+    )
+    .expect("passive eviction without passive recovery");
+    let registry = praxis_core::health::build_health_registry(&[cluster]);
+    let entry = &registry["backend"];
+    let service = praxis_protocol::http::PingoraHealthService::new(Some(Arc::clone(&registry)), false)
+        .with_readiness(ReadinessMode::Upstreams);
+
+    for failed in [true, false, true] {
+        assert_eq!(entry.observe_passive(0, failed), None, "failures must be consecutive");
+    }
+    assert_eq!(
+        service.ready_response().0,
+        200,
+        "separated failures must keep the cluster ready"
+    );
+    assert_eq!(
+        entry.observe_passive(0, true),
+        Some(praxis_core::health::PassiveTransition::Unhealthy { threshold: 2 }),
+        "the second consecutive failure must eject the only endpoint"
+    );
+    assert_eq!(
+        service.ready_response().0,
+        503,
+        "consecutive failures must degrade the cluster"
     );
 }
 
