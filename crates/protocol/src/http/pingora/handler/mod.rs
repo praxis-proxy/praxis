@@ -343,10 +343,10 @@ fn build_http_proxy_service(
         ::metrics::SharedString::from_shared(Arc::from(listener.name.as_str())),
         #[cfg(feature = "forward-proxy")]
         forward_proxy,
-        lifecycle,
+        lifecycle.clone(),
     );
     handler.overload = Arc::clone(&overload);
-    build_service(config, listener, handler, cert_watcher_shutdowns, overload)
+    build_service(config, listener, handler, cert_watcher_shutdowns, (overload, lifecycle))
 }
 
 /// Create a Pingora HTTP proxy service and configure its listener.
@@ -356,7 +356,7 @@ fn build_service(
     listener: &praxis_core::config::Listener,
     handler: PingoraHttpHandler,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
-    overload: Arc<praxis_core::overload::Signal>,
+    (overload, lifecycle): (Arc<praxis_core::overload::Signal>, LifecycleHandle),
 ) -> Result<OverloadProxyService, praxis_core::ProxyError> {
     let service_name = format!("http-proxy:{name}", name = listener.name);
     let mut proxy = http_proxy(config, handler);
@@ -369,7 +369,7 @@ fn build_service(
         cfg!(feature = "forward-proxy") && listener.forward_proxy.as_ref().is_some_and(|config| config.enabled);
     proxy.server_options = Some(server_options::http_server_options(!listener.http1_only, allow_connect));
     proxy.h2_options = Some(server_options::h2_server_options());
-    let app = crate::overload::http_app(proxy, listener, Arc::clone(&overload));
+    let app = crate::overload::http_app(proxy, listener, Arc::clone(&overload), lifecycle);
     let mut service = Service::new(service_name, app);
     service.set_connection_filter(Arc::new(crate::overload::AdmissionFilter(overload)));
     if let Some(tx) = super::listener::add_listener(&mut service, listener)? {

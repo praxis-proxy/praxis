@@ -805,9 +805,11 @@ shutdown_drain_delay_secs: 2
 
 With the default Pingora backend, the full `shutdown_timeout_secs` window
 starts after the handoff. Listeners stop accepting connections. In-flight
-HTTP requests and TCP sessions can finish until the window ends. Praxis
-ends the drain early when no work remains, even with idle HTTP keep-alive
-connections. Existing request and session timeouts still apply.
+HTTP requests, including admin requests, and TCP sessions can finish until
+the window ends. Praxis also waits for contributed services to stop and for
+HTTP/2 connection drivers to flush pending frames during graceful shutdown.
+Idle HTTP/1 keep-alive connections do not hold the drain open. Existing
+request and session timeouts still apply.
 
 At the deadline, runtime shutdown cancels remaining async tasks and allows
 up to five seconds for blocking work. Clients may need to reconnect after
