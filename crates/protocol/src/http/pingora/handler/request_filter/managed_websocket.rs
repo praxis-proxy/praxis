@@ -511,7 +511,7 @@ impl ManagedWebSocketIo for ApplicationIo {
 impl ApplicationIo {
     /// Enqueue a frame with its operation deadline and await transport completion.
     async fn enqueue(
-        &mut self,
+        &self,
         message: ManagedWebSocketMessage,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), FilterError> {
