@@ -244,9 +244,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and SNI are unchanged. Not yet on the hyper backend. (#1599)
 
 - Pingora and Hyper now report a response body over its configured limit as
-  `response_size_limit`. The proxy returns HTTP 502 if it can still send an
-  error. Otherwise it stops delivery and records the status already sent.
-  The local limit no longer counts against upstream health. (#1639)
+  `response_size_limit`. An oversized upstream `Content-Length` now gets a
+  complete HTTP 502 before the proxy forwards the response. If the limit is
+  exceeded after the response starts, the proxy stops delivery and records the
+  status already sent. The local limit no longer counts against upstream
+  health. (#1639)
 
 - Response-body hooks in streaming filtered sub-requests now stop at the step
   deadline, for mid-stream chunks and the end-of-stream pass. A hook that

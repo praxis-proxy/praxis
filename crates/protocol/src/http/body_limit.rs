@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Shared HTTP body-limit errors and request admission.
+//! Shared HTTP body-limit errors and declared-length checks.
 
 use praxis_filter::{BodyMode, FilterPipeline, Rejection};
 
@@ -24,6 +24,32 @@ pub(super) const PINGORA_RESPONSE_SIZE_LIMIT: pingora_core::ErrorType =
 // -----------------------------------------------------------------------------
 // Response Body
 // -----------------------------------------------------------------------------
+
+/// Read the upstream transfer length before filters can rewrite framing.
+///
+/// [RFC 9112 §6.3] gives Transfer-Encoding precedence over Content-Length.
+/// For an ambiguous or absent length, rely on the incremental byte count.
+///
+/// [RFC 9112 §6.3]: https://datatracker.ietf.org/doc/html/rfc9112#section-6.3
+pub(super) fn declared_response_length(headers: &http::HeaderMap) -> Option<u64> {
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return None;
+    }
+    let mut length = None;
+    for field in headers.get_all(http::header::CONTENT_LENGTH) {
+        for token in field.to_str().ok()?.split(',') {
+            let digits = token.trim_ascii();
+            if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let value = digits.parse::<u64>().ok()?;
+            if length.replace(value).is_some_and(|previous| previous != value) {
+                return None;
+            }
+        }
+    }
+    length
+}
 
 /// Counts captured when a terminal stream crosses the effective body limit.
 #[derive(Clone, Copy, Debug)]
@@ -163,6 +189,25 @@ fn input_body_limit(pipeline: &FilterPipeline, mode: BodyMode) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_length_requires_consistent_decimal_counts() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(declared_response_length(&headers), None);
+        for invalid in ["", "+11", "11,", "11, 12", "-1", "18446744073709551616"] {
+            headers.insert(http::header::CONTENT_LENGTH, invalid.parse()?);
+            assert_eq!(declared_response_length(&headers), None, "{invalid:?}");
+        }
+        headers.insert(http::header::CONTENT_LENGTH, "11, 011".parse()?);
+        headers.append(http::header::CONTENT_LENGTH, "11".parse()?);
+        assert_eq!(declared_response_length(&headers), Some(11));
+        headers.insert(http::header::TRANSFER_ENCODING, "chunked".parse()?);
+        assert_eq!(declared_response_length(&headers), None);
+        headers.remove(http::header::TRANSFER_ENCODING);
+        headers.append(http::header::CONTENT_LENGTH, "12".parse()?);
+        assert_eq!(declared_response_length(&headers), None);
+        Ok(())
+    }
 
     #[test]
     fn declared_length_checks_the_exact_boundary() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

@@ -32,14 +32,16 @@ use super::{
     upstream::{Outcome, after_failure, record_attempt_failure, release},
 };
 use crate::http::{
-    body_limit::ResponseBodyError,
+    body_limit::{ResponseBodyError, declared_response_length},
     pingora::{
         context::{PingoraRequestCtx, UpgradeFailure},
         handler::{
             health_util::ErrorOrigin,
             hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
             response_body_filter::run_response_body,
-            response_filter::{restore_http11_framing, run_response_filters, successful_connect_tunnel},
+            response_filter::{
+                check_response_length, restore_http11_framing, run_response_filters, successful_connect_tunnel,
+            },
             response_trailers,
             retry_util::response_status_retry,
             via::append_map_via,
@@ -326,6 +328,14 @@ fn settle(
 /// Deliver the filtered head only if it remains a supported HTTP response.
 fn finish_response(listener: &ListenerShared, flight: &mut Flight, session: HyperSession, head: Head) -> Outcome {
     if head.response.status != StatusCode::SWITCHING_PROTOCOLS {
+        let length = session
+            .response_head()
+            .ok()
+            .and_then(|source| declared_response_length(source.headers));
+        if let Err(error) = check_response_length(&flight.pipeline, &flight.ctx, head.response.status, length) {
+            release(&listener.connector, session, false);
+            return Outcome::Failed(error.into());
+        }
         return Outcome::Answered(Box::new(answer(flight, session, head)));
     }
     error!("response filter attempted an unsupported protocol upgrade");
@@ -968,27 +978,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_size_limit_on_first_chunk_is_a_local_non_retryable_bad_gateway() -> Result<(), &'static str> {
-        let mut pipeline = empty_pipeline();
-        pipeline.apply_body_limits(None, Some(1), false).unwrap();
-        let mut flight = get_flight(pipeline);
-        flight.ctx.response_body_mode = flight.pipeline.body_capabilities().response_body_mode;
-        flight.ctx.retry_policy = Some(retrying_503());
+    async fn declared_and_first_chunk_overflows_are_local_non_retryable_bad_gateways() -> Result<(), &'static str> {
+        let declared = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        for response in [declared.as_slice(), chunked.as_slice()] {
+            let mut pipeline = empty_pipeline();
+            pipeline.apply_body_limits(None, Some(1), false).unwrap();
+            let mut flight = get_flight(pipeline);
+            flight.ctx.response_body_mode = flight.pipeline.body_capabilities().response_body_mode;
+            flight.ctx.retry_policy = Some(retrying_503());
 
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
-        let (outcome, _client) = head_outcome(&mut flight, response).await;
+            let (outcome, _client) = head_outcome(&mut flight, response).await;
 
-        let Outcome::Failed(failure) = outcome else {
-            return Err("a first-chunk overflow must be answered without retry");
-        };
-        assert_eq!(failure.origin(), ErrorOrigin::Local);
-        assert_eq!(failure.retry_outcome(), praxis_core::retry::RetryOutcome::Other);
-        assert_eq!(failure.error_type(), Some("response_size_limit"));
-        assert_eq!(failure.classified().code, "response_size_limit");
-        let reply = reply::failure(&failure, &flight.ctx, flight.version).expect("a local reply");
-        assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
-        assert_eq!(flight.ctx.upstream_response_status, Some(200));
-        assert_eq!(flight.ctx.retries, 0);
+            let Outcome::Failed(failure) = outcome else {
+                return Err("an overflow before commit must be answered without retry");
+            };
+            assert_eq!(failure.origin(), ErrorOrigin::Local);
+            assert_eq!(failure.retry_outcome(), praxis_core::retry::RetryOutcome::Other);
+            assert_eq!(failure.error_type(), Some("response_size_limit"));
+            assert_eq!(failure.classified().code, "response_size_limit");
+            let reply = reply::failure(&failure, &flight.ctx, flight.version).expect("a local reply");
+            assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(flight.ctx.upstream_response_status, Some(200));
+            assert_eq!(flight.ctx.retries, 0);
+        }
         Ok(())
     }
 
