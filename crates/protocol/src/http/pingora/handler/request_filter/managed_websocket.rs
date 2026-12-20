@@ -17,7 +17,7 @@ use praxis_filter::{
 use tokio::sync::{mpsc, oneshot};
 use tungstenite::{Message, protocol::frame::coding::CloseCode};
 
-use super::terminal_responses::prepare_terminal_response;
+use super::terminal_responses::prepare_terminal_response_until;
 use crate::http::pingora::{
     context::PingoraRequestCtx,
     convert::send_rejection_for,
@@ -197,7 +197,9 @@ async fn run_claim(
     offer.validate(session)?;
     release_retry_state(ctx);
     let headers = offer.response_headers()?;
-    let mut response = match Box::pin(prepare_terminal_response(pipeline, ctx, 101, headers, None)).await {
+    let expires = Some(claim.context.session_deadline().into());
+    let prepared = prepare_terminal_response_until(pipeline, ctx, 101, headers, None, expires);
+    let mut response = match Box::pin(prepared).await {
         Ok(response) => response,
         Err(rejection) => return Box::pin(reject(session, ctx, rejection)).await,
     };

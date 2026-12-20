@@ -1443,6 +1443,10 @@ mod tests {
             }
 
             async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                if ctx.request.uri.path() == "/stuck-response" {
+                    ctx.extensions.insert(503_u16);
+                    return std::future::pending().await;
+                }
                 if ctx.request.uri.path() == "/response-reject" {
                     return Ok(FilterAction::Reject(Rejection::status(403)));
                 }
@@ -1668,7 +1672,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn claim_that_outlasts_the_session_is_rejected() {
             let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
-            for path in ["/slow-claim", "/stuck-claim", "/slow-pass"] {
+            for path in ["/slow-claim", "/stuck-claim", "/slow-pass", "/stuck-response"] {
                 let (mut client, server) = tokio::io::duplex(2048);
                 let head = format!(
                     "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
@@ -1677,11 +1681,11 @@ mod tests {
                 let mut session = Session::new_h1(Box::new(server));
                 assert!(session.read_request().await.unwrap());
                 let started = tokio::time::Instant::now();
-                assert!(
-                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
-                        .await
-                        .unwrap()
-                );
+                let mut ctx = make_ctx();
+                assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+                if path == "/stuck-response" {
+                    assert_eq!(ctx.extensions.get::<u16>(), Some(&503));
+                }
                 assert_eq!(started.elapsed().as_secs(), 3600, "{path}");
                 assert_eq!(
                     session.response_written().unwrap().status,
