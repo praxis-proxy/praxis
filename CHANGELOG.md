@@ -254,7 +254,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   filter would accept it (at most 128 bytes of ASCII alphanumerics, `-`, `_`,
   `.` and `:`), and generates a fresh one otherwise.
 
-- The request span records at most 2,048 bytes of `url.path`,
+- Request spans record at most 2,048 bytes each of the HTTP method, `url.path`,
   `server.address` and `user_agent.original`, so an oversized client value is
   not repeated on every log event of the request.
 

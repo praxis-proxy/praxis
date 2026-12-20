@@ -15,14 +15,10 @@ use praxis_filter::FilterPipeline;
 
 #[cfg(feature = "pingora")]
 use super::super::super::convert::request_header_from_session;
-use super::super::{super::context::PingoraRequestCtx, span_util::http_version_label};
-
-// -----------------------------------------------------------------------------
-// Constants
-// -----------------------------------------------------------------------------
-
-/// Maximum bytes of a client-supplied value recorded as a request span field.
-const MAX_SPAN_FIELD_LEN: usize = 2_048; // 2 KiB
+use super::super::{
+    super::context::PingoraRequestCtx,
+    span_util::{bounded_span_field, http_version_label},
+};
 
 /// Invite an expected upload before Praxis reads it outside Pingora's forwarding path.
 /// Consume the satisfied expectation so the upstream does not repeat the interim response.
@@ -149,6 +145,7 @@ pub(in crate::http) fn create_request_span_for(
     headers: &http::HeaderMap,
     ctx: &PingoraRequestCtx,
 ) -> tracing::Span {
+    let method = bounded_span_field(method);
     let path = if path.is_empty() { "/" } else { bounded_span_field(path) };
     let protocol_version = http_version_label(ctx.client_http_version.unwrap_or(http::Version::HTTP_11));
     let host = headers.get("host").and_then(|v| v.to_str().ok());
@@ -201,13 +198,6 @@ pub(in crate::http) fn create_request_span_for(
     span
 }
 
-/// Longest prefix of `value` within [`MAX_SPAN_FIELD_LEN`] bytes that does not split a character.
-fn bounded_span_field(value: &str) -> &str {
-    value
-        .get(..value.floor_char_boundary(MAX_SPAN_FIELD_LEN))
-        .unwrap_or_default()
-}
-
 /// Record the root request span's exported trace ID in the filter extensions.
 ///
 /// No-op without the `otel` feature. With the feature, the ID is recorded only
@@ -257,7 +247,10 @@ mod tests {
 
     use praxis_filter::FilterRegistry;
 
-    use super::*;
+    use super::{
+        super::super::span_util::{MAX_SPAN_FIELD_LEN, record_response_span_status},
+        *,
+    };
 
     // -----------------------------------------------------------------------------
     // Tests
@@ -369,6 +362,7 @@ mod tests {
         headers.insert("user-agent", long.parse().unwrap());
 
         let fields = request_span_fields(&format!("/{long}"), &headers);
+        assert_eq!(fields.get("server.port").map(String::as_str), Some("8080"));
 
         for name in ["server.address", "url.path", "user_agent.original"] {
             assert_eq!(
@@ -377,6 +371,25 @@ mod tests {
                 "{name} should be bounded"
             );
         }
+    }
+
+    #[test]
+    fn request_span_bounds_method_even_after_matching_a_route() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanFields));
+        let method = "M".repeat(MAX_SPAN_FIELD_LEN.saturating_add(1));
+        let mut ctx = make_ctx();
+        ctx.request_span = create_request_span_for(&method, "/", &http::HeaderMap::new(), &ctx);
+        let fields = SPAN_FIELDS.with_borrow_mut(std::mem::take);
+        let expected = "M".repeat(MAX_SPAN_FIELD_LEN);
+        assert_eq!(fields.get("otel.name"), Some(&expected));
+        assert_eq!(fields.get("http.request.method"), Some(&expected));
+
+        ctx.metrics_route = Some("/items".into());
+        record_response_span_status(None, &method, None, &ctx);
+        let fields = SPAN_FIELDS.with_borrow_mut(std::mem::take);
+        assert_eq!(fields.get("otel.name"), Some(&format!("{expected} /items")));
     }
 
     #[test]
@@ -443,6 +456,15 @@ mod tests {
     struct SpanFields;
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanFields {
+        fn on_record(
+            &self,
+            _id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            SPAN_FIELDS.with_borrow_mut(|fields| values.record(&mut FieldValues(fields)));
+        }
+
         fn on_new_span(
             &self,
             attrs: &tracing::span::Attributes<'_>,
