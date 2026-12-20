@@ -281,11 +281,13 @@ async fn drive(
 /// Choose the close code for an application that returned on its own.
 ///
 /// Session expiry caps operation deadlines, so an application can observe the
-/// cutoff and fail before the driver does. That is expiry, not a failure.
+/// cutoff before the driver does, even when it handles the timeout successfully.
 fn finished_code(result: &Result<(), FilterError>, expires: std::time::Instant) -> CloseCode {
+    if has_expired(expires) {
+        return CloseCode::Away;
+    }
     match result {
         Ok(()) => CloseCode::Normal,
-        Err(_) if has_expired(expires) => CloseCode::Away,
         Err(_) => CloseCode::Error,
     }
 }
@@ -536,6 +538,14 @@ mod tests {
         assert!(!driven.failed);
         assert_eq!(driven.finished.as_secs(), 10);
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_return_at_expiry_still_sends_going_away() {
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(finished_code(&Ok(()), expires.into_std()), CloseCode::Normal);
+        tokio::time::sleep_until(expires).await;
+        assert_eq!(finished_code(&Ok(()), expires.into_std()), CloseCode::Away);
     }
 
     #[tokio::test]
