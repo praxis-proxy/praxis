@@ -113,6 +113,7 @@ class ScheduledDriverTests(unittest.TestCase):
                                 return artifact("praxis", "bin", proxy)
                             self.assertEqual(env["PRAXIS_BIN"], proxy)
                             if len(calls) == 2:
+                                self.assertIn("--message-format=json", command)
                                 return artifact("suite", "test", "/exact/suite")
                             if len(calls) == 3:
                                 return f"{selector}: test\n"
