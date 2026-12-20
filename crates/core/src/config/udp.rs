@@ -144,6 +144,10 @@ impl super::Cluster {
         }) {
             return Err("passive HTTP status checks do not apply to UDP");
         }
+        #[cfg(feature = "fallback-cluster")]
+        if self.fallback_cluster.is_some() {
+            return Err("fallback_cluster is unsupported for UDP");
+        }
         #[cfg(feature = "slow-start")]
         if self.slow_start.is_some() {
             return Err("slow_start is unsupported for UDP");
@@ -246,6 +250,18 @@ insecure_options: {{allow_private_upstreams: true, allow_private_endpoints: {end
         }
 
         Ok(())
+    }
+
+    #[cfg(all(feature = "udp-proxy", feature = "fallback-cluster"))]
+    #[test]
+    fn udp_rejects_fallback_clusters() {
+        let mut cluster = crate::config::Cluster::with_defaults("db", vec!["10.0.0.1:53".into()]);
+        assert_eq!(cluster.validate_udp_options(), Ok(()));
+        cluster.fallback_cluster = Some("backup".into());
+        assert_eq!(
+            cluster.validate_udp_options(),
+            Err("fallback_cluster is unsupported for UDP")
+        );
     }
 
     #[test]
