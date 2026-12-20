@@ -14,7 +14,18 @@ use std::{
 /// A linked worktree has a private HEAD and index, but shares branch
 /// references with the main checkout. Git resolves both kinds of paths.
 pub(super) fn revision(root: &Path, command: impl Fn() -> Command) -> Option<(Option<String>, Vec<PathBuf>)> {
-    let output = command()
+    let sha = short_sha(command(), root);
+    let paths = watch_paths(root, command());
+    match (sha, paths) {
+        (None, None) => None,
+        (sha, paths) => Some((sha, paths.unwrap_or_default())),
+    }
+}
+
+/// Cargo directives require text paths. A non-UTF-8 Git directory can
+/// prevent emitting them even when Git knows the current revision.
+fn watch_paths(root: &Path, mut git: Command) -> Option<Vec<PathBuf>> {
+    let output = git
         .current_dir(root)
         .args(["rev-parse", "--git-path", "HEAD", "--git-path", "index"])
         .arg("--git-common-dir")
@@ -45,7 +56,7 @@ pub(super) fn revision(root: &Path, command: impl Fn() -> Command) -> Option<(Op
 
     // Cargo treats a missing input as dirty on every invocation.
     inputs.retain(|path| path.exists());
-    Some((short_sha(command(), root), inputs))
+    Some(inputs)
 }
 
 /// Resolve the commit independently of the watch paths.

@@ -54,6 +54,25 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn revision_survives_a_non_utf8_git_directory() -> io::Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+        let checkout = checkout()?;
+        let root = checkout.path();
+        let metadata = root.join(OsStr::from_bytes(b"git-\xff"));
+        fs::rename(root.join(".git"), &metadata)?;
+        fs::write(root.join(".git"), b"gitdir: git-\xff\n")?;
+
+        let (sha, _) = git::revision(root, fixture_git).ok_or_else(|| io::Error::other("Git metadata missing"))?;
+        assert!(
+            sha.is_some_and(|id| !id.is_empty() && COMMIT.starts_with(&id)),
+            "the SHA is still available"
+        );
+        Ok(())
+    }
+
     #[test]
     fn detached_checkout_watches_for_missing_index_recreation() -> io::Result<()> {
         let checkout = checkout()?;
