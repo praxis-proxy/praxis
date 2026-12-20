@@ -686,7 +686,10 @@ impl HttpFilterContext<'_> {
         // which owes back both an endpoint counter and a cluster slot.
         // `lb.admitted` marks one it only admitted — a preset upstream —
         // which owes back the cluster slot alone.
-        let selected = self.filter_metadata.contains_key("lb.selected");
+        // The bounded map can fill before a backup records lb.selected.
+        // Its typed origin and endpoint lease still identify the selection.
+        let selected = self.filter_metadata.contains_key("lb.selected")
+            || (self.endpoint_lease.is_some() && self.extensions.get::<crate::extensions::FailoverOrigin>().is_some());
         if !selected && !self.filter_metadata.contains_key("lb.admitted") {
             return;
         }

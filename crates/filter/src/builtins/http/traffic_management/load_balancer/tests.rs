@@ -793,6 +793,37 @@ async fn on_request_errors_when_cluster_has_no_endpoints() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
+async fn failover_releases_admission_at_headers_even_with_full_metadata() {
+    let mut lb = LoadBalancerFilter::new(&[
+        test_cluster("web", &["127.0.0.1:8080"]),
+        test_cluster("spare", &["127.0.0.1:9090"]),
+    ]);
+    lb.clusters.get_mut("web").unwrap().fallback_cluster = Some(Arc::from("spare"));
+    let registry = health_registry("web", &["127.0.0.1:8080"], &[0]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    for count in [crate::metadata::MAX_ENTRIES - 1, crate::metadata::MAX_ENTRIES] {
+        let mut response = response_with_status(200);
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("web"));
+        ctx.health_registry = Some(&registry);
+        for index in 0..count {
+            assert!(
+                ctx.filter_metadata
+                    .insert(format!("key.{index}"), "value")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        drop(lb.on_request(&mut ctx).await.unwrap());
+        assert!(!ctx.filter_metadata.contains_key("lb.selected"));
+        ctx.response_header = Some(&mut response);
+        assert!(!ctx.cluster_admission.as_ref().unwrap().is_released());
+        ctx.finish_upstream_response();
+        assert!(ctx.cluster_admission.as_ref().unwrap().is_released());
+    }
+}
+
+#[tokio::test]
 async fn failover_rechecks_health_on_each_request() {
     let mut lb = LoadBalancerFilter::new(&[
         test_cluster("web", &["127.0.0.1:8080"]),
