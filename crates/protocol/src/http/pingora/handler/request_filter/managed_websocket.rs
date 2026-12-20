@@ -429,7 +429,12 @@ struct ApplicationIo {
 #[async_trait::async_trait]
 impl ManagedWebSocketIo for ApplicationIo {
     async fn receive(&mut self) -> Result<Option<ManagedWebSocketMessage>, FilterError> {
-        match self.incoming.recv().await {
+        // Dropping the relay closes the channel but leaves any queued message in it.
+        let message = self.incoming.recv().await;
+        if self.incoming.is_closed() {
+            return Ok(None);
+        }
+        match message {
             Some(Message::Text(text)) => Ok(Some(ManagedWebSocketMessage::Text(text.as_str().to_owned()))),
             Some(Message::Binary(bytes)) => Ok(Some(ManagedWebSocketMessage::Binary(bytes))),
             None => Ok(None),
@@ -546,6 +551,17 @@ mod tests {
         assert_eq!(finished_code(&Ok(()), expires.into_std()), CloseCode::Normal);
         tokio::time::sleep_until(expires).await;
         assert_eq!(finished_code(&Ok(()), expires.into_std()), CloseCode::Away);
+    }
+
+    #[tokio::test]
+    async fn teardown_hides_queued_messages() -> Result<(), FilterError> {
+        let (inbound, incoming) = mpsc::channel(1);
+        let (outgoing, _outbound) = mpsc::channel(1);
+        let mut io = ApplicationIo { incoming, outgoing };
+        inbound.send(Message::text("queued")).await?;
+        drop(inbound);
+        assert!(io.receive().await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]
