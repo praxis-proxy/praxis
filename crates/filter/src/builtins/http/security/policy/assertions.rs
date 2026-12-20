@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ppe::praxis_policy_core::{
-    assertions::{Direction, StripPattern},
+    assertions::{AssertionsConfig, Direction, StripPattern},
     config::PolicyConfig,
     hooks::Extensions,
 };
@@ -17,8 +17,28 @@ use ppe::praxis_policy_core::{
 use super::{
     filter::{AssertedSecretHeaders, PolicyFilter},
     request_headers,
+    routed_credential::{self, CredentialContract},
 };
 use crate::filter::HttpFilterContext;
+
+// -----------------------------------------------------------------------------
+// Assertion levels
+// -----------------------------------------------------------------------------
+
+/// Every `assertions:` block in a policy.
+///
+/// `groups:` folds into `global.bundles` at parse; both are read so this does
+/// not depend on that fold.
+pub(super) fn assertion_levels(config: &PolicyConfig) -> impl Iterator<Item = &AssertionsConfig> {
+    config
+        .global
+        .assertions
+        .iter()
+        .chain(config.global.defaults.values().filter_map(|s| s.assertions.as_ref()))
+        .chain(config.global.bundles.values().filter_map(|s| s.assertions.as_ref()))
+        .chain(config.groups.values().filter_map(|s| s.assertions.as_ref()))
+        .chain(config.routes.iter().filter_map(|r| r.assertions.as_ref()))
+}
 
 // -----------------------------------------------------------------------------
 // GovernedNames
@@ -28,6 +48,9 @@ use crate::filter::HttpFilterContext;
 ///
 /// This is a conservative union across policy levels because the engine returns
 /// rendered headers without identifying the contract that produced them.
+///
+/// The headers of a `credential:` block are not among them: they are removed
+/// at bind time, and only on a route that opted in.
 pub(super) struct GovernedNames {
     /// Lowercased names an entry targets.
     names: HashSet<String>,
@@ -42,19 +65,7 @@ impl GovernedNames {
         let mut names = HashSet::new();
         let mut strip = Vec::new();
 
-        // Every level that can carry a block. `groups:` folds into
-        // `global.bundles` at parse; both are read so this does not depend on
-        // that fold.
-        let levels = config
-            .global
-            .assertions
-            .iter()
-            .chain(config.global.defaults.values().filter_map(|s| s.assertions.as_ref()))
-            .chain(config.global.bundles.values().filter_map(|s| s.assertions.as_ref()))
-            .chain(config.groups.values().filter_map(|s| s.assertions.as_ref()))
-            .chain(config.routes.iter().filter_map(|r| r.assertions.as_ref()));
-
-        for block in levels.filter_map(|level| direction.block_of(level)) {
+        for block in assertion_levels(config).filter_map(|level| direction.block_of(level)) {
             for entry in &block.headers {
                 names.insert(entry.name.to_ascii_lowercase());
             }
@@ -126,10 +137,16 @@ fn queue_remove(ctx: &mut HttpFilterContext<'_>, lowercase: &str) -> bool {
 /// Governed names are set unconditionally to replace duplicate inbound values.
 /// Pending mutations are purged because later queue stages could otherwise
 /// override the contract.
+///
+/// `binding` is the contract of a request whose provider credential is still
+/// to be bound. Removals of the caller's credentials then wait for the bind:
+/// this can run in the body pre-read, before the header phase of an earlier
+/// filter that authenticates the caller.
 pub(super) fn apply_request_assertions(
     ctx: &mut HttpFilterContext<'_>,
     extensions: Option<&Extensions>,
     governed: &GovernedNames,
+    binding: Option<&CredentialContract>,
 ) -> (usize, usize) {
     let Some(asserted) = extensions.and_then(|ext| ext.http.as_ref()) else {
         return (0, 0);
@@ -144,22 +161,22 @@ pub(super) fn apply_request_assertions(
         .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
         .collect();
 
-    let (mut set, mut removed) = govern_request(ctx, governed, &inbound, &rendered);
-    let (diffed_set, diffed_removed) = diff_request(ctx, governed, &inbound, &rendered);
+    let (mut set, mut removed) = govern_request(ctx, governed, &rendered);
+    let (diffed_set, diffed_removed) = diff_request(ctx, governed, &inbound, &rendered, binding);
     set += diffed_set;
     removed += diffed_removed;
     (set, removed)
 }
 
 /// Collect request header names that assertion patterns may match.
-fn names_in_play(
-    ctx: &HttpFilterContext<'_>,
-    inbound: &HashMap<String, String>,
-    rendered: &HashMap<String, String>,
-) -> Vec<String> {
-    inbound
+///
+/// Inbound names come from the request itself, because the snapshot omits
+/// values that are not text.
+fn names_in_play(ctx: &HttpFilterContext<'_>, rendered: &HashMap<String, String>) -> Vec<String> {
+    ctx.request
+        .headers
         .keys()
-        .cloned()
+        .map(|name| name.as_str().to_owned())
         .chain(rendered.keys().cloned())
         .chain(request_headers::pending_names(ctx).map(|name| name.as_str().to_owned()))
         .chain(
@@ -176,26 +193,30 @@ fn names_in_play(
 }
 
 /// Apply assertions to governed request header names.
+///
+/// A value that cannot be sent is treated as not rendered, so the inbound
+/// header never takes its place.
 fn govern_request(
     ctx: &mut HttpFilterContext<'_>,
     governed: &GovernedNames,
-    inbound: &HashMap<String, String>,
     rendered: &HashMap<String, String>,
 ) -> (usize, usize) {
     if governed.is_empty() {
         return (0, 0);
     }
-    let in_play = names_in_play(ctx, inbound, rendered);
+    let in_play = names_in_play(ctx, rendered);
 
     let mut set = 0;
     let mut removed = 0;
     for lowercase in governed.candidates(in_play.iter().map(String::as_str)) {
         let had_pending = request_headers::purge_pending(ctx, &lowercase);
-        if let Some(value) = rendered.get(&lowercase).cloned() {
-            if queue_set(ctx, &lowercase, &value) {
-                set += 1;
-            }
-        } else if (inbound.contains_key(&lowercase) || had_pending) && queue_remove(ctx, &lowercase) {
+        let present = had_pending || ctx.request.headers.contains_key(lowercase.as_str());
+        if rendered
+            .get(&lowercase)
+            .is_some_and(|value| queue_set(ctx, &lowercase, value))
+        {
+            set += 1;
+        } else if present && queue_remove(ctx, &lowercase) {
             removed += 1;
         }
     }
@@ -208,6 +229,7 @@ fn diff_request(
     governed: &GovernedNames,
     inbound: &HashMap<String, String>,
     rendered: &HashMap<String, String>,
+    binding: Option<&CredentialContract>,
 ) -> (usize, usize) {
     let mut set = 0;
     let mut removed = 0;
@@ -223,6 +245,10 @@ fn diff_request(
 
     for lowercase in inbound.keys() {
         if governed.governs(lowercase) || rendered.contains_key(lowercase) {
+            continue;
+        }
+        if binding.is_some_and(|contract| contract.strips(lowercase)) {
+            routed_credential::defer_removal(ctx, lowercase);
             continue;
         }
         if queue_remove(ctx, lowercase) {

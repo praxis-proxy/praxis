@@ -56,9 +56,12 @@ pub(in crate::config::validate) fn validate_listeners(listeners: &mut [Listener]
 /// [`SocketAddr`]: std::net::SocketAddr
 fn validate_unique_addresses(listeners: &[Listener]) -> Result<(), ProxyError> {
     let mut seen_raw = HashSet::new();
-    let mut tracker = AddressOverlapTracker::default();
+    let mut stream = AddressOverlapTracker::default();
+    let mut datagram = AddressOverlapTracker::default();
     for listener in listeners {
-        if !seen_raw.insert(&listener.address) {
+        let is_udp = listener.protocol.is_udp();
+        let tracker = if is_udp { &mut datagram } else { &mut stream };
+        if !seen_raw.insert((is_udp, &listener.address)) {
             return Err(ProxyError::Config(format!(
                 "duplicate listener address '{}' (listeners '{}' and another share the same address)",
                 listener.address, listener.name
@@ -165,10 +168,26 @@ fn validate_single_listener(listener: &mut Listener) -> Result<(), ProxyError> {
 
     validate_upgrade_policy(listener)?;
 
+    #[cfg(feature = "udp-proxy")]
+    if listener.udp.is_some() && !listener.protocol.is_udp() {
+        return Err(ProxyError::Config(format!(
+            "listener '{}': 'udp' requires protocol: udp",
+            listener.name
+        )));
+    }
+    #[cfg(feature = "udp-proxy")]
+    if listener.protocol.is_udp() {
+        return listener.validate_udp_options();
+    }
+    validate_stream_listener(listener)
+}
+
+/// Validate the protocol-specific settings and timeouts of a stream listener.
+fn validate_stream_listener(listener: &mut Listener) -> Result<(), ProxyError> {
     if listener.protocol == ProtocolKind::Tcp {
         reject_http_only_fields(listener)?;
         reject_forward_proxy_on_tcp(listener)?;
-        reject_http_timeouts_on_tcp(listener)?;
+        reject_http_transport_settings_on_tcp(listener)?;
         validate_tcp_routing(listener)?;
     } else {
         reject_tcp_only_fields(listener)?;
@@ -195,9 +214,10 @@ fn validate_single_listener(listener: &mut Listener) -> Result<(), ProxyError> {
     Ok(())
 }
 
-/// Reject HTTP downstream timeout settings that the TCP adapter does not use.
-fn reject_http_timeouts_on_tcp(listener: &Listener) -> Result<(), ProxyError> {
+/// Reject HTTP downstream transport settings that the TCP adapter does not use.
+fn reject_http_transport_settings_on_tcp(listener: &Listener) -> Result<(), ProxyError> {
     let http_only = [
+        ("http1_only", listener.http1_only),
         (
             "downstream_read_timeout_ms",
             listener.downstream_read_timeout_ms.is_some(),
@@ -761,24 +781,7 @@ filter_chains:
     #[test]
     fn reject_too_many_listeners() {
         let mut listeners: Vec<Listener> = (0..1_001)
-            .map(|i| Listener {
-                address: format!("127.0.0.1:{}", 10_000 + i),
-                cluster: None,
-                downstream_keepalive_timeout_ms: None,
-                downstream_read_timeout_ms: None,
-                filter_chains: vec![],
-                forward_proxy: None,
-                job_queue: None,
-                max_connections: None,
-                name: format!("l{i}"),
-                protocol: Default::default(),
-                upgrade_policy: None,
-                tcp_session_timeout_ms: None,
-                tcp_idle_timeout_ms: None,
-                tcp_max_duration_secs: None,
-                tls: None,
-                upstream: None,
-            })
+            .map(|index| Listener::new(format!("l{index}"), format!("127.0.0.1:{}", 10_000 + index)))
             .collect();
         let err = validate_listeners(&mut listeners).unwrap_err();
         assert!(err.to_string().contains("too many listeners"), "got: {err}");

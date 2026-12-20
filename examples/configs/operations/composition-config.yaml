@@ -1,0 +1,18 @@
+# Embedded configuration fallback
+#
+# Bundles a listener as the distribution default for offline configuration dumps.
+# Pass -c after -- to select an operator file instead.
+#
+# Usage:
+#   cargo run -p praxis-proxy --features composition-config --example composition_config
+
+listeners:
+  - name: embedded
+    address: "127.0.0.1:8080"
+    filter_chains: [welcome]
+filter_chains:
+  - name: welcome
+    filters:
+      - filter: static_response
+        status: 200
+        body: "Welcome"

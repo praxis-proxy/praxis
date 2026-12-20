@@ -14,6 +14,8 @@ use praxis_filter::{
 };
 use tracing::debug;
 
+#[cfg(feature = "pingora")]
+use super::request_utils::continue_before_body_read;
 use crate::http::{
     body_limit::{BodyLimitPhase, body_limit_rejection},
     pingora::context::PingoraRequestCtx,
@@ -146,6 +148,8 @@ pub(super) async fn pre_read_body(
     let Some(mut pass) = PreReadPass::new(pipeline, ctx.request_body_mode) else {
         return Ok(PreReadMutations { mutations: Vec::new() });
     };
+
+    continue_before_body_read(session).await.map_err(PreReadError::Io)?;
 
     // Pingora only calls `request_body_filter` after pre-read when its
     // body-forwarding path remains active. Initial forwarding uses
@@ -344,9 +348,13 @@ impl PreReadPass {
                 }
             },
             Ok(FilterAction::Reject(rejection)) => {
+                praxis_filter::cancel_bandwidth(&mut ctx.extensions);
                 return Err(PreReadStop::Rejected(rejection));
             },
-            Err(e) => return Err(PreReadStop::Filter(e)),
+            Err(e) => {
+                praxis_filter::cancel_bandwidth(&mut ctx.extensions);
+                return Err(PreReadStop::Filter(e));
+            },
         }
 
         if end_of_stream {

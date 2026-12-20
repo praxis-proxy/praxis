@@ -17,6 +17,50 @@ use praxis_filter::FilterPipeline;
 use super::super::super::convert::request_header_from_session;
 use super::super::{super::context::PingoraRequestCtx, span_util::http_version_label};
 
+/// Invite an expected upload before Praxis reads it outside Pingora's forwarding path.
+/// Consume the satisfied expectation so the upstream does not repeat the interim response.
+#[cfg(feature = "pingora")]
+pub(super) async fn continue_before_body_read(session: &mut Session) -> pingora_core::Result<()> {
+    let request = session.req_header();
+    let expected = expects_continue(request.version, &request.headers)?;
+    if expected && !session.downstream_session.is_body_empty() {
+        // Pingora's early-response guard can disable H1 reuse during the upload.
+        // An interim response must retain the existing connection policy.
+        let keepalive = session.get_keepalive();
+        session.write_continue_response().await?;
+        session.set_keepalive(keepalive);
+        // This hop satisfied the expectation; do not ask the upstream to repeat it.
+        let _removed = session.req_header_mut().remove_header(&http::header::EXPECT);
+    }
+    Ok(())
+}
+
+/// Reject unsupported expectations before local body capture can wait for an upload.
+#[cfg(feature = "pingora")]
+fn expects_continue(version: http::Version, headers: &http::HeaderMap) -> pingora_core::Result<bool> {
+    if version < http::Version::HTTP_11 {
+        return Ok(false);
+    }
+    let mut found = false;
+    for value in headers.get_all(http::header::EXPECT) {
+        for member in value.as_bytes().split(|byte| *byte == b',') {
+            let member = member.trim_ascii();
+            if member.is_empty() {
+                continue;
+            }
+            if !member.eq_ignore_ascii_case(b"100-continue") {
+                return Err(pingora_core::Error::explain(
+                    pingora_core::ErrorType::HTTPStatus(417),
+                    "unsupported request expectation",
+                )
+                .into_down());
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 /// Populate the request snapshot and client address for a pre-pipeline exit.
 ///
 /// The fallback access record built during the logging phase needs a
@@ -191,13 +235,75 @@ mod tests {
 
     use super::*;
 
-    fn empty_pipeline() -> FilterPipeline {
-        let registry = FilterRegistry::with_builtins();
-        FilterPipeline::build(&mut [], &registry).unwrap()
+    // -----------------------------------------------------------------------------
+    // Tests
+    // -----------------------------------------------------------------------------
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_support_lists_and_repeated_fields() {
+        let cases: &[&[&str]] = &[
+            &["100-continue"],
+            &["100-CONTINUE"],
+            &["100-continue, 100-CONTINUE"],
+            &[" \t100-continue ,\t100-CONTINUE "],
+            &["100-continue", "100-CONTINUE"],
+            &[", 100-continue,, 100-CONTINUE,"],
+        ];
+        for values in cases {
+            assert!(
+                expects_continue(http::Version::HTTP_11, &expectation_headers(values)).unwrap(),
+                "{values:?}"
+            );
+        }
     }
 
-    fn make_ctx() -> PingoraRequestCtx {
-        PingoraRequestCtx::default()
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_reject_unsupported_members() {
+        let cases: &[&[&str]] = &[
+            &["extension"],
+            &["100-continue, extension"],
+            &["extension, 100-continue"],
+            &["100-continue", "extension"],
+            &["extension", "100-continue"],
+            &["100-continue; parameter=value"],
+            &["extension=\"a,b\",100-continue"],
+        ];
+        for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+            for values in cases {
+                let error = expects_continue(version, &expectation_headers(values)).unwrap_err();
+                assert_eq!(error.etype(), &pingora_core::ErrorType::HTTPStatus(417), "{values:?}");
+                assert!(matches!(error.esource(), pingora_core::ErrorSource::Downstream));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_ignore_missing_and_empty_lists() {
+        let cases: &[&[&str]] = &[&[], &[""], &[", ,"]];
+        for values in cases {
+            assert!(!expects_continue(http::Version::HTTP_11, &expectation_headers(values)).unwrap());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pingora")]
+    fn continue_expectations_require_http11_or_later() {
+        let headers = expectation_headers(&["100-continue"]);
+        for (version, expected) in [
+            (http::Version::HTTP_09, false),
+            (http::Version::HTTP_10, false),
+            (http::Version::HTTP_11, true),
+            (http::Version::HTTP_2, true),
+        ] {
+            assert_eq!(expects_continue(version, &headers).unwrap(), expected, "{version:?}");
+        }
+        let unsupported = expectation_headers(&["100-continue", "extension"]);
+        for version in [http::Version::HTTP_09, http::Version::HTTP_10] {
+            assert!(!expects_continue(version, &unsupported).unwrap());
+        }
     }
 
     #[test]
@@ -230,5 +336,30 @@ mod tests {
         let result = templated_route(&pipeline, &ctx, None);
 
         assert!(result.is_none(), "no snapshot should return None");
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    /// Build repeated expectation fields without joining away their boundaries.
+    #[cfg(feature = "pingora")]
+    fn expectation_headers(values: &[&str]) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        for value in values {
+            headers.append(http::header::EXPECT, value.parse().unwrap());
+        }
+        headers
+    }
+
+    /// Build a pipeline without configured filters.
+    fn empty_pipeline() -> FilterPipeline {
+        let registry = FilterRegistry::with_builtins();
+        FilterPipeline::build(&mut [], &registry).unwrap()
+    }
+
+    /// Build an empty request context.
+    fn make_ctx() -> PingoraRequestCtx {
+        PingoraRequestCtx::default()
     }
 }

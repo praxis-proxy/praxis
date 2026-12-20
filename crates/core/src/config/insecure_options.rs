@@ -200,7 +200,8 @@ pub struct InsecureOptions {
     /// unique-local ranges are rejected to prevent DNS rebinding and
     /// SSRF attacks, on the TCP and HTTP data planes alike.
     ///
-    /// Literal `host:port` upstreams are not affected: they cannot be
+    /// UDP checks numeric targets as well as DNS answers at socket setup.
+    /// For the HTTP data plane, literal `host:port` upstreams cannot be
     /// substituted by a resolver, and are gated at config time by
     /// [`allow_private_endpoints`]. Neither is an IP address a forward-proxy
     /// `allow_destinations` rule lists, on its port.

@@ -13,6 +13,9 @@ readme.workspace = true
 name = "praxis_protocol"
 
 [features]
+chain-binding = ["praxis-filter/chain-binding"]
+# Experimental unicast UDP listeners. Off by default.
+udp-proxy = ["praxis-filter/udp-proxy", "dep:datagram-socket", "dep:nix", "tokio/net", "tokio/rt"]
 # Shared byte-budget types used by protocol adapters. Off by default.
 bandwidth = ["praxis-filter/bandwidth"]
 # TLS and HTTPS active probes. Off by default.
@@ -83,6 +86,7 @@ policy-crypto-default = ["policy-engine", "praxis-filter/policy-crypto-default"]
 policy-crypto-fips = ["policy-engine", "praxis-filter/policy-crypto-fips"]
 policy-api-key-fips = ["policy-api-key", "policy-crypto-fips"]
 policy-oauth = ["policy-engine", "praxis-filter/policy-oauth"]
+policy-metadata-http = ["policy-engine", "praxis-filter/policy-metadata-http"]
 policy-delegator-vault = ["policy-engine", "praxis-filter/policy-delegator-vault"]
 policy-elicitation-ciba = ["policy-engine", "praxis-filter/policy-elicitation-ciba"]
 policy-cedar = ["policy-engine", "praxis-filter/policy-cedar"]
@@ -96,6 +100,7 @@ policy-experimental-ratelimit = ["policy-engine", "praxis-filter/policy-experime
 workspace = true
 
 [dependencies]
+datagram-socket = { workspace = true, optional = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
@@ -133,6 +138,9 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 
 tungstenite = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, optional = true, features = ["net", "socket", "uio"] }
 
 [dev-dependencies]
 praxis-core = { workspace = true, features = ["test-support"] }

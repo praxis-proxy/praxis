@@ -201,9 +201,8 @@ Two filters requesting 1 MiB and 4 MiB merge to 4 MiB, then clamp to
 
 ## Handler Integration (Pingora)
 
-The protocol layer bridges Pingora's body hooks to the filter pipeline. Both
-Pingora hooks are async, but the pipeline's `on_response_body` is synchronous
-because the `HttpFilter` trait declares it as a plain `fn`.
+The protocol layer bridges Pingora's async body hooks to the pipeline's async
+`on_request_body` and `on_response_body` hooks.
 
 ### Request Body Flow
 
@@ -230,7 +229,7 @@ Pingora request_body_filter(chunk, eos)
         Reject: send error response
 ```
 
-The response flow has the same structure, run synchronously. A response
+The response flow has the same structure. A response
 `StreamBuffer` overflow aborts the connection instead of sending 413, because
 the response headers are already sent.
 
@@ -256,7 +255,7 @@ routing. The pre-read chunks go into a `VecDeque<Bytes>` that later
 
 | Aspect | Request | Response |
 |--------|---------|----------|
-| Hook signature | `async fn` | `fn` (sync) |
+| Hook signature | `async fn` | `async fn` |
 | Overflow | 413 to client | Connection abort |
 | Pre-read | Yes (for routing) | No |
 | Pipeline order | Forward | Reverse |

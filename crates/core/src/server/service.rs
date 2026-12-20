@@ -85,8 +85,8 @@ impl Drop for RuntimeReady {
     }
 }
 
-/// Readiness of the embedding services independent of listener readiness.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Readiness of contributed services and failures reported by required listeners.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum RuntimeServicesStatus {
     /// Every contributed service is ready, including when none registered.
     #[default]
@@ -104,6 +104,27 @@ pub enum RuntimeServicesStatus {
 pub(super) struct RuntimeServicesGate(Arc<watch::Sender<RuntimeServicesStatus>>);
 
 impl RuntimeServicesGate {
+    /// Wake the backend shutdown watcher when a required listener cannot start.
+    #[cfg(all(feature = "udp-proxy", any(feature = "pingora", feature = "hyper")))]
+    pub(super) fn listener_failed(&self, name: Arc<str>) {
+        self.0.send_if_modified(|status| {
+            if matches!(status, RuntimeServicesStatus::StartupFailed(_)) {
+                return false;
+            }
+            *status = RuntimeServicesStatus::StartupFailed(name);
+            true
+        });
+    }
+
+    /// Wait until a service aborts startup.
+    #[cfg(any(feature = "pingora", feature = "hyper"))]
+    pub(super) async fn startup_failed(&self) {
+        let mut status = self.0.subscribe();
+        let _notification = status
+            .wait_for(|state| matches!(state, RuntimeServicesStatus::StartupFailed(_)))
+            .await;
+    }
+
     /// Read readiness without subscribing.
     pub(super) fn status(&self) -> RuntimeServicesStatus {
         self.0.borrow().clone()
@@ -122,15 +143,6 @@ impl RuntimeServicesGate {
                     RuntimeServicesStatus::Ready | RuntimeServicesStatus::Unavailable
                 )
             })
-    }
-
-    /// Wait until a service aborts startup.
-    #[cfg(any(feature = "pingora", feature = "hyper"))]
-    pub(super) async fn startup_failed(&self) {
-        let mut status = self.0.subscribe();
-        let _notification = status
-            .wait_for(|state| matches!(state, RuntimeServicesStatus::StartupFailed(_)))
-            .await;
     }
 }
 
@@ -202,7 +214,7 @@ pub(super) async fn supervise(services: Vec<RuntimeServiceRegistration>, lifecyc
                     },
                 };
                 if let Some(name) = names.remove(&id)
-                    && !draining
+                    && !shutdown.is_requested()
                 {
                     service_failed(gate, &name);
                 }
@@ -214,7 +226,11 @@ pub(super) async fn supervise(services: Vec<RuntimeServiceRegistration>, lifecyc
                         gate.0.send_replace(RuntimeServicesStatus::Ready);
                     }
                 },
-                ServiceEvent::Abandoned(name) => service_failed(gate, &name),
+                ServiceEvent::Abandoned(name) => {
+                    if !shutdown.is_requested() {
+                        service_failed(gate, &name);
+                    }
+                },
             },
         }
     }

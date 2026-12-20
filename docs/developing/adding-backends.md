@@ -157,9 +157,11 @@ The Pingora glue is `crates/protocol/src/http/pingora/health/pingora_glue.rs`.
 
 ### 6. Build and CI
 
-- Add a separate invocation to `check-features` in the `Makefile` that uses
-  `--no-default-features --features <name> --all-targets`. The existing
-  optional-feature loop always enables `pingora`, so it never builds yours.
+- Add a separate check alongside Hyper in `check-features-policy` in the
+  `Makefile`. Use `--no-default-features --features <name> --all-targets`.
+  CI runs this target directly, and `make check-features` runs it locally.
+  The optional-feature loop in `check-features-pingora` always enables
+  `pingora`, so it never builds your backend on its own.
 - Add the feature to the `not(any(...))` lists of the dead-code
   expectations in `crates/protocol/src/http/pingora/metrics.rs` and
   `health/service.rs`: with your backend compiled in, the recording helpers

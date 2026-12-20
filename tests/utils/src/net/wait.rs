@@ -75,6 +75,16 @@ pub(crate) fn poll_until_ready(timeout: Duration, mut is_ready: impl FnMut() -> 
     }
 }
 
+/// A server exit during the last probe takes precedence over both success and timeout.
+fn poll_while_running(timeout: Duration, check: impl Fn(), mut probe: impl FnMut() -> bool) -> bool {
+    let ready = poll_until_ready(timeout, || {
+        check();
+        probe()
+    });
+    check();
+    ready
+}
+
 /// Resolve a readiness deadline from a raw override string.
 ///
 /// A value that trims to a positive integer becomes the deadline in
@@ -101,12 +111,14 @@ fn resolve_ready_timeout(raw: Option<&str>, default: Duration) -> Duration {
 ///
 /// Panics if the server does not become ready before the deadline.
 pub fn wait_for_tcp(addr: &str) {
-    let timeout = ready_timeout(DEFAULT_TCP_TIMEOUT);
+    wait_for_tcp_checked(addr, || {});
+}
 
-    assert!(
-        poll_until_ready(timeout, || TcpStream::connect(addr).is_ok()),
-        "server at {addr} did not become ready within {timeout:?}"
-    );
+/// Check the server thread before each TCP probe and before accepting its outcome.
+pub(crate) fn wait_for_tcp_checked(addr: &str, check: impl Fn()) {
+    let timeout = ready_timeout(DEFAULT_TCP_TIMEOUT);
+    let ready = poll_while_running(timeout, check, || TcpStream::connect(addr).is_ok());
+    assert!(ready, "server at {addr} did not become ready within {timeout:?}");
 }
 
 /// Block until an HTTP request to `addr` gets a valid response, or panic once
@@ -118,9 +130,14 @@ pub fn wait_for_tcp(addr: &str) {
 ///
 /// Panics if the server does not become ready before the deadline.
 pub fn wait_for_http(addr: &str) {
+    wait_for_http_checked(addr, || {});
+}
+
+/// Check the server thread before each HTTP probe and before accepting its outcome.
+pub(crate) fn wait_for_http_checked(addr: &str, check: impl Fn()) {
     let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     let timeout = ready_timeout(DEFAULT_HTTP_TIMEOUT);
-    let ready = poll_until_ready(timeout, || {
+    let ready = poll_while_running(timeout, check, || {
         let Ok(mut stream) = TcpStream::connect(addr) else {
             return false;
         };
@@ -347,6 +364,33 @@ mod tests {
             DEFAULT_TCP_TIMEOUT,
             "a zero override is nonsensical and should fall back to the default"
         );
+    }
+
+    #[test]
+    fn liveness_checked_before_retries_and_after_the_last_probe() {
+        for succeeds in [false, true] {
+            let attempts = std::cell::Cell::new(0_u32);
+            let checks = std::cell::Cell::new(0_u32);
+            let timeout = if succeeds {
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            };
+            let ready = poll_while_running(
+                timeout,
+                || {
+                    assert_eq!(checks.get(), attempts.get(), "check once before each probe");
+                    checks.set(checks.get() + 1);
+                },
+                || {
+                    attempts.set(attempts.get() + 1);
+                    assert_eq!(attempts.get(), checks.get(), "check before probing");
+                    succeeds && attempts.get() == 2
+                },
+            );
+            assert_eq!(ready, succeeds, "preserve readiness and timeout outcomes");
+            assert_eq!(checks.get(), attempts.get() + 1, "check once more before returning");
+        }
     }
 
     #[test]

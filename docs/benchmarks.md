@@ -9,7 +9,7 @@ Praxis has two benchmark systems:
 ## Prerequisites
 
 - [Fortio](https://fortio.org/) v1.75.1+ (HTTP echo backend, TCP workloads,
-  connection-count workloads)
+  connection-count workloads). On Linux, `make tools` installs v1.77.0.
 - [Vegeta](https://github.com/tsenart/vegeta) v12.13.0+ (HTTP load
   generator; open-loop mode)
 - [Docker](https://www.docker.com/) or Podman (required for comparison
@@ -211,7 +211,7 @@ cargo xtask benchmark \
 | Proxy | Default image |
 | --- | --- |
 | Praxis | Built from local `Containerfile` |
-| Envoy | `envoyproxy/envoy:v1.31-latest` |
+| Envoy | `envoyproxy/envoy:v1.40-latest` |
 | NGINX | `nginx:alpine` |
 | HAProxy | `haproxy:latest` |
 
@@ -338,6 +338,7 @@ shared workflows in `praxis-proxy/conventions`.
 | `codeql.yaml` | CodeQL security analysis | push/PR, weekly |
 | `documentation.yaml` | Rustdoc generation | push/PR |
 | `msrv.yaml` | Minimum supported Rust version check | push/PR |
+| `fuzz.yaml` | Run fuzz targets or build them on affected PRs | nightly/manual/PR |
 | `nightly.yaml` | Comprehensive nightly test runs | nightly |
 | `pull-request-conventions.yaml` | PR lifecycle management (draft on failure, close stale) | PRs |
 | `release.yaml` | Release | tag |

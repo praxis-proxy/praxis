@@ -8,7 +8,6 @@
 #![expect(
     clippy::min_ident_chars,
     clippy::unwrap_used,
-    clippy::panic,
     clippy::too_many_lines,
     reason = "benchmarks"
 )]
@@ -20,7 +19,7 @@ use std::hint::black_box;
 use common::{bench_runtime, make_ctx, make_request};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, StatusCode};
-use praxis_filter::{FilterRegistry, HttpFilter, Response};
+use praxis_filter::{HttpFilter, Response, builtins::HeaderFilter};
 
 // -----------------------------------------------------------------------------
 // Benchmarks
@@ -109,15 +108,8 @@ fn header_filter_yaml(n: usize) -> String {
     yaml
 }
 
-/// Create a header filter from YAML via the registry.
+/// Instantiate the HTTP header filter for a benchmark fixture.
 fn make_header_filter(yaml: &str) -> Box<dyn HttpFilter> {
-    let registry = FilterRegistry::with_builtins();
-    let config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
-    let filter = registry.create("headers", &config).unwrap();
-    match filter {
-        praxis_filter::AnyFilter::Http(f) => f,
-        praxis_filter::AnyFilter::Tcp(_) => {
-            panic!("expected HTTP filter")
-        },
-    }
+    let config = serde_yaml::from_str(yaml).unwrap();
+    HeaderFilter::from_config(&config).unwrap()
 }

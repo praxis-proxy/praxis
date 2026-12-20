@@ -140,17 +140,19 @@ connection, so lean-build checks work. Library consumers that depend on
 | `policy-jwt` | via `policy-builtins` | The `identity/jwt` plugin on aws-lc-rs. | With a crypto backend for JWT authentication. Not FIPS. |
 | `policy-jwt-openssl-fips` | off | The `identity/jwt` plugin on system OpenSSL. | With `policy-crypto-fips`; excludes `policy-jwt`. |
 | `policy-experimental-ratelimit` | via `policy-builtins` (experimental) | The `ratelimit/limitador` plugin. Outside Policy's semver guarantees. | Name it in a granular build that needs the limiter. |
-| Other `policy-*` features | via `policy-builtins` | One builtin each: `policy-oauth`, `policy-delegator-vault`, `policy-elicitation-ciba`, `policy-cedar`, `policy-cel`, `policy-opa`, `policy-valkey`, `policy-secrets-vault`. | Combine only the builtins the policy documents reference. `policy-secrets-vault` registers Policy's Vault secret backend, so a `secrets:` provider can use `kind: vault`. |
+| Other `policy-*` features | via `policy-builtins` | One builtin each: `policy-oauth`, `policy-metadata-http`, `policy-delegator-vault`, `policy-elicitation-ciba`, `policy-cedar`, `policy-cel`, `policy-opa`, `policy-valkey`, `policy-secrets-vault`. | Combine only the builtins the policy documents reference. `policy-secrets-vault` registers Policy's Vault secret backend, so a `secrets:` provider can use `kind: vault`. |
 | `basic-auth-filter` | off (experimental) | The `basic_auth` filter. | Dev and testing only. |
-| `bandwidth` | off (experimental library support) | Shared byte budgets and the `bandwidth_limit` filter. | Enable `praxis-proxy-filter/bandwidth`; server and listener adapters are in part 2. |
+| `bandwidth` | off (experimental) | The `bandwidth_limit` filter, shared byte budgets, and HTTP/TCP pacing. | Enable `praxis-proxy/bandwidth` for the server and listener adapters. |
 | `cloud-events-filter` | off (experimental) | The `cloud_events` filter. | On for event export. Adds `chrono` and `url`. |
 | `upstream-binding` | off (experimental) | Logical upstream binding. | On when a pipeline gates filters on the bound cluster's application metadata or dispatches from the binding. Implied by `iterative-request-router` and `bound-upstream-request-body`. |
 | `iterative-request-router` | off (experimental) | The `iterative_request_router` filter. | On for callout and failover pipelines (the AI gateway relies on it). No extra dependencies; pulls in `upstream-binding`. |
 | `router-json-aliases` | off (experimental) | The `router` filter's JSON-alias body-routing groundwork. | Groundwork only, not wired into routing. |
+| `udp-proxy` | off (experimental) | Unicast UDP forwarding and load balancing on either network backend. | Enable for [UDP listeners](configuration.md#udp-listeners). |
 | `slow-start` | off (experimental) | Per-cluster `slow_start` config. | The key is rejected unless the feature is on. |
 | `forward-proxy` | off (experimental) | The listener `forward_proxy` block, the HTTP CONNECT runtime, and absolute-form forwarding of plain `http://` requests. | On for an egress gateway in front of `HTTP_PROXY`/`HTTPS_PROXY` clients. The key is rejected unless the feature is on. |
 | `bound-upstream-request-body` | off (experimental) | The `HttpFilter::on_bound_upstream_request_body` hook. | For out-of-tree filters that inspect or rewrite the request body against the bound upstream. Pulls in `upstream-binding`. |
 | `chain-binding` | off (experimental) | The `register_chain_binding` outbound-callout API, deferred credentials, and cluster-staged callouts. | For out-of-tree callout filters. |
+| `composition-config` | off (experimental) | Bundled YAML fallback through `ServerComposition::with_fallback_config`. | For embedded distributions. |
 | `spiffe` | off (experimental) | SPIFFE X.509-SVID mTLS peer identity and the `peer_identity_trust` filter. | On for mTLS peer-identity authorization. Adds `spiffe` and `x509-parser`. |
 | `access-log-syslog` | off (experimental) | The `access_log` filter's syslog sink. | On to ship access logs to a syslog collector. Adds the optional `syslog` crate. |
 | `managed-websocket` (protocol crate) | off (experimental) | Local HTTP/1.1 WebSocket transport. Enables the protocol crate’s `pingora` feature. | For library integration. Listener configuration support is planned separately. |

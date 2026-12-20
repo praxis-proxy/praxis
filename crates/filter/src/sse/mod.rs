@@ -90,7 +90,7 @@
 //!         BodyMode::Stream
 //!     }
 //!
-//!     fn on_response_body(
+//!     async fn on_response_body(
 //!         &self,
 //!         ctx: &mut HttpFilterContext<'_>,
 //!         body: &mut Option<Bytes>,
@@ -197,3 +197,6 @@ mod record;
 pub use decoder::{SseBatch, SseDecodeError, SseDecoder, SseLimits};
 pub use encoder::{encode, encode_into};
 pub use record::{SseBuildError, SseField, SseRecord, SseRecordBuilder};
+
+#[cfg(test)]
+mod conformance_tests;

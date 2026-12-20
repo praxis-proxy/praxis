@@ -6,5 +6,7 @@
 mod address;
 mod rules;
 mod timeouts;
+#[cfg(feature = "udp-proxy")]
+mod udp;
 
 pub(in crate::config::validate) use rules::{addresses_overlap, validate_listener_names, validate_listeners};

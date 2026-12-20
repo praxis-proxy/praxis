@@ -42,8 +42,6 @@ use crate::startup_checks::insecure_warn;
 use crate::startup_checks::warn_admin_configured_without_feature;
 #[cfg(feature = "experimental")]
 use crate::startup_checks::warn_experimental_features;
-#[cfg(feature = "jobs-config")]
-use crate::startup_checks::warn_jobs_configured_without_runtime;
 #[cfg(not(feature = "policy-engine"))]
 use crate::startup_checks::warn_policy_filter_without_feature;
 use crate::{
@@ -167,8 +165,6 @@ fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
     warn_experimental_features();
     #[cfg(not(feature = "admin-api"))]
     warn_admin_configured_without_feature(config);
-    #[cfg(feature = "jobs-config")]
-    warn_jobs_configured_without_runtime(config);
     enforce_root_check(config)?;
     warn_insecure_options(config);
     init_runtime_limits(&config.runtime);
@@ -201,12 +197,7 @@ fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
 /// // Returns None if ./praxis.yaml doesn't exist.
 /// ```
 pub fn resolve_config_path(explicit: Option<&str>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return Some(PathBuf::from(path));
-    }
-
-    let default_path = PathBuf::from("praxis.yaml");
-    default_path.exists().then_some(default_path)
+    ConfigFile::resolve_path(explicit)
 }
 
 // -----------------------------------------------------------------------------
@@ -347,6 +338,12 @@ fn try_run_server_with_composition_and_shutdown(
     let prometheus_recorder = (config.admin.address.is_some() || config.admin.metrics_address.is_some())
         .then(praxis_protocol::backend::admin::install_prometheus_admin_recorder);
 
+    #[cfg(feature = "runtime-services")]
+    let (composition, runtime_services) = {
+        let mut composition = composition;
+        let runtime_services = composition.take_runtime_services();
+        (composition, runtime_services)
+    };
     let (mut state, registry) = build_server_state(&config, composition, log_level)?;
     let tasks = state
         .tasks
@@ -357,6 +354,8 @@ fn try_run_server_with_composition_and_shutdown(
 
     info!(backend = praxis_core::backend::NAME, "initializing server");
     let mut server = Runtime::from_config(&config);
+    #[cfg(feature = "runtime-services")]
+    server.add_runtime_services(runtime_services);
     let cert_shutdowns = register_protocols(&mut server, &config, &state.pipelines)?;
     #[cfg(feature = "admin-api")]
     register_admin_endpoints(
@@ -378,6 +377,8 @@ fn try_run_server_with_composition_and_shutdown(
     drop((config_file, config, registry, state));
 
     info!("starting server");
+    #[cfg(any(feature = "runtime-services", feature = "udp-proxy"))]
+    let lifecycle = server.lifecycle();
     match shutdown {
         Some(signal) => server.run_with_shutdown(signal),
         None => server.run_until_shutdown(),
@@ -389,6 +390,10 @@ fn try_run_server_with_composition_and_shutdown(
     // bounded window to flush records still queued for their writer threads
     // before the process exits.
     praxis_filter::shutdown_access_log_sinks(ACCESS_LOG_SINK_DRAIN_TIMEOUT);
+    #[cfg(any(feature = "runtime-services", feature = "udp-proxy"))]
+    if let praxis_core::server::RuntimeServicesStatus::StartupFailed(name) = lifecycle.runtime_services_status() {
+        return Err(format!("required runtime service '{name}' failed before startup completed").into());
+    }
     Ok(())
 }
 
@@ -565,6 +570,9 @@ struct ServerBackgroundTasks {
     housekeeping: Option<(CancellationToken, std::thread::JoinHandle<()>)>,
     /// Configuration watcher runtime, started after protocol registration.
     watcher: Option<ConfigWatcher>,
+    /// Background job runtime, if `jobs:` is configured.
+    #[cfg(feature = "jobs-config")]
+    job_runtime: Option<crate::jobs::JobRuntime>,
 }
 
 impl Drop for ServerBackgroundTasks {
@@ -583,6 +591,10 @@ impl Drop for ServerBackgroundTasks {
             shutdown.cancel();
             join_background_thread(handle, deadline, "housekeeping runtime");
         }
+        #[cfg(feature = "jobs-config")]
+        if let Some(ref mut runtime) = self.job_runtime {
+            runtime.stop(deadline);
+        }
         self.health.stop_until(deadline);
     }
 }
@@ -592,7 +604,7 @@ impl Drop for ServerBackgroundTasks {
     clippy::disallowed_methods,
     reason = "synchronous Drop polls thread completion within one deadline"
 )]
-fn join_background_thread(handle: std::thread::JoinHandle<()>, deadline: Instant, name: &'static str) {
+pub(crate) fn join_background_thread(handle: std::thread::JoinHandle<()>, deadline: Instant, name: &'static str) {
     while !handle.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
     }
@@ -639,6 +651,10 @@ struct ServerState {
 
     /// Shared sub-request client for iterative sub-requests.
     subrequest_client: SubRequestClient,
+
+    /// Job submission handle shared with pipelines.
+    #[cfg(feature = "jobs-config")]
+    job_handle: Option<praxis_filter::jobs::JobHandle>,
 
     /// Health check cancellation token.
     health_shutdown: Arc<Mutex<CancellationToken>>,
@@ -734,6 +750,7 @@ pub fn validate_parsed_config_pipelines(config: &Config, composition: ServerComp
         &slow_start_registry,
         &client,
         &pipeline,
+        None,
     )?;
     Ok(())
 }
@@ -760,6 +777,14 @@ fn build_server_state(
     #[cfg(not(feature = "policy-engine"))]
     warn_policy_filter_without_feature(&registry);
 
+    #[cfg(feature = "jobs-config")]
+    let (job_runtime, job_handle) = config
+        .jobs
+        .as_ref()
+        .map(crate::jobs::JobRuntime::start)
+        .transpose()?
+        .unzip();
+
     let session_stores = Arc::new(praxis_filter::SessionStoreRegistry::new());
     let slow_start_registry = Arc::new(praxis_filter::SlowStartRegistry::new());
     let slow_start_generation = slow_start_registry.enter_generation();
@@ -771,6 +796,10 @@ fn build_server_state(
         &slow_start_registry,
         &subrequest_client,
         &pipeline_composition,
+        #[cfg(feature = "jobs-config")]
+        job_handle.as_ref(),
+        #[cfg(not(feature = "jobs-config"))]
+        None,
     )?;
     // First installed generation. A reload publishes its own only after the
     // last fallible step, immediately before the pipeline swap.
@@ -803,6 +832,8 @@ fn build_server_state(
             pipelines.overload(),
         ),
         watcher: None,
+        #[cfg(feature = "jobs-config")]
+        job_runtime,
     };
 
     let state = ServerState {
@@ -813,6 +844,8 @@ fn build_server_state(
         session_stores,
         slow_start_registry,
         subrequest_client,
+        #[cfg(feature = "jobs-config")]
+        job_handle,
         health_shutdown,
         health_lifecycle,
         #[cfg(feature = "admin-api")]
@@ -918,6 +951,12 @@ where
         rollback.senders.extend(shutdowns);
     }
 
+    #[cfg(feature = "udp-proxy")]
+    if config.listeners.iter().any(|listener| listener.protocol.is_udp()) {
+        rollback
+            .senders
+            .extend(Box::new(praxis_protocol::udp::Udp).register(server, config, pipelines)?);
+    }
     Ok(rollback.finish())
 }
 
@@ -1020,6 +1059,10 @@ fn watcher_params(
         registry: Arc::new(registry),
         shutdown: CancellationToken::new(),
         subrequest_client: state.subrequest_client,
+        #[cfg(feature = "jobs-config")]
+        job_handle: state.job_handle,
+        #[cfg(not(feature = "jobs-config"))]
+        job_handle: None,
         log_level: state.log_level,
         pipeline_composition: state.pipeline_composition,
     })
@@ -1692,7 +1735,10 @@ mod tests {
     #[test]
     fn resolve_config_path_none_no_file() {
         let path = resolve_config_path(None);
-        if !std::path::Path::new("praxis.yaml").exists() {
+        if std::path::Path::new("praxis.yaml")
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
             assert!(path.is_none(), "should return None when praxis.yaml does not exist");
         }
     }
@@ -2096,6 +2142,8 @@ filter_chains:
                 ))),
                 thread: Some(watcher),
             }),
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         });
 
         let exited: std::collections::HashSet<_> = std::iter::repeat_with(|| {
@@ -2126,6 +2174,8 @@ filter_chains:
             health: Arc::new(HealthTaskLifecycle::new()),
             housekeeping: None,
             watcher: None,
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         });
     }
 
@@ -2155,6 +2205,8 @@ filter_chains:
                 ))),
                 thread: Some(watcher),
             }),
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         };
         let cleanup = std::thread::spawn(move || drop(owner));
         let reached_join = blocked.recv_timeout(Duration::from_secs(1));
@@ -2212,6 +2264,115 @@ runtime:
             "registration must reach TLS setup: {error}"
         );
         assert_background_tasks_stopped(&events.try_iter().collect::<Vec<_>>(), 1, 0);
+    }
+
+    #[cfg(feature = "jobs-config")]
+    struct SubmitExampleJob(std::sync::mpsc::Sender<()>);
+
+    #[cfg(feature = "jobs-config")]
+    #[async_trait::async_trait]
+    impl praxis_filter::HttpFilter for SubmitExampleJob {
+        fn name(&self) -> &'static str {
+            "submit_example_job"
+        }
+
+        async fn on_request(
+            &self,
+            ctx: &mut praxis_filter::HttpFilterContext<'_>,
+        ) -> Result<praxis_filter::FilterAction, praxis_filter::FilterError> {
+            if let Some(handle) = ctx.job_handle {
+                let completed = self.0.clone();
+                handle
+                    .submit(praxis_filter::jobs::JobSpec {
+                        label: "example".to_owned(),
+                        timeout: None,
+                        task: Box::pin(async move { Ok(completed.send(())?) }),
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(praxis_filter::FilterAction::Continue)
+        }
+    }
+
+    #[cfg(feature = "jobs-config")]
+    fn send_job_example_request(address: std::net::SocketAddr) {
+        use std::io::{Read as _, Write as _};
+
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .expect("startup deadline");
+        let mut socket = loop {
+            match std::net::TcpStream::connect(address) {
+                Ok(socket) => break socket,
+                Err(error) => {
+                    assert!(Instant::now() < deadline, "listener did not start: {error}");
+                    std::thread::park_timeout(Duration::from_millis(10));
+                },
+            }
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write request");
+        let mut response = String::new();
+        socket.read_to_string(&mut response).expect("read response");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[cfg(feature = "jobs-config")]
+    #[test]
+    fn background_jobs_example_runs_a_submitted_job() {
+        praxis_tls::provider::install();
+        let sockets = [
+            std::net::TcpListener::bind("127.0.0.1:0").expect("opted-in socket"),
+            std::net::TcpListener::bind("127.0.0.1:0").expect("opted-out socket"),
+        ];
+        let [enabled, disabled] = sockets.each_ref().map(|socket| socket.local_addr().expect("address"));
+        let yaml = include_str!("../../../examples/configs/operations/background-jobs.yaml")
+            .replace("127.0.0.1:8080", &enabled.to_string())
+            .replace("127.0.0.1:8081", &disabled.to_string());
+        let mut config = Config::from_yaml(&yaml).expect("example parses");
+        let stub = Config::from_yaml(&minimal_yaml("static_response").replace(
+            "      - filter: static_response",
+            "      - filter: submit_example_job\n      - filter: static_response",
+        ))
+        .expect("test response chain parses");
+        config.filter_chains = stub.filter_chains;
+        let (completed, completion) = std::sync::mpsc::channel();
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register(
+                "submit_example_job",
+                praxis_filter::FilterFactory::Http(Arc::new(move |_| {
+                    Ok(Box::new(SubmitExampleJob(completed.clone())))
+                })),
+            )
+            .expect("register test filter");
+
+        let shutdown = CancellationToken::new();
+        let _guard = shutdown.clone().drop_guard();
+        let signal = shutdown.clone();
+        drop(sockets);
+        let server = std::thread::spawn(move || {
+            try_run_server_with_composition_and_shutdown(
+                config,
+                ServerComposition::with_registry(registry),
+                None,
+                None,
+                Some(Box::pin(async move { signal.cancelled().await })),
+            )
+            .expect("server run succeeds");
+        });
+        send_job_example_request(disabled);
+        assert!(completion.try_recv().is_err(), "opted-out listener submitted a job");
+        send_job_example_request(enabled);
+        completion
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker executed the submitted job");
+        shutdown.cancel();
+        server.join().expect("server stopped");
     }
 
     #[cfg(feature = "config-reload")]
@@ -2746,6 +2907,8 @@ runtime:
             health: Arc::new(HealthTaskLifecycle::new()),
             housekeeping,
             watcher: None,
+            #[cfg(feature = "jobs-config")]
+            job_runtime: None,
         }
     }
 
@@ -2932,7 +3095,7 @@ filter_chains:
             r#"
 listeners:
   - name: tls
-    address: "127.0.0.1:8443"
+    address: "127.0.0.1:0"
     filter_chains: [main]
     tls:
       certificates:

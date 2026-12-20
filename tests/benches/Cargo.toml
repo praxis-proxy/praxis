@@ -15,6 +15,7 @@ workspace = true
 dhat = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 bytes = { workspace = true }
 h2 = { workspace = true }
 criterion = { workspace = true }
@@ -62,6 +63,17 @@ harness = false
 [[bench]]
 name = "json_body_heap"
 path = "benches/json_body_heap.rs"
+harness = false
+required-features = ["dhat-heap"]
+
+[[bench]]
+name = "response_body_pipeline"
+path = "benches/response_body_pipeline.rs"
+harness = false
+
+[[bench]]
+name = "response_body_pipeline_heap"
+path = "benches/response_body_pipeline_heap.rs"
 harness = false
 required-features = ["dhat-heap"]
 

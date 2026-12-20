@@ -116,6 +116,44 @@ steps:
     assert_eq!(body, "fallback-ok", "should get fallback response");
 }
 
+#[cfg(feature = "bandwidth")]
+#[test]
+fn bandwidth_limited_step_uses_its_own_http_writer() {
+    let body = "p".repeat(512);
+    let upstream = start_backend_with_shutdown(&body);
+    let config = Config::from_yaml(&irr_yaml(
+        free_port(),
+        &format!(
+            r#"
+initial_step: primary
+steps:
+  - name: primary
+    filters:
+      - filter: bandwidth_limit
+        mode: per_ip
+        download_bytes_per_sec: 1024
+        burst_bytes: 16
+      - filter: router
+        routes: [{{path_prefix: "/", cluster: backend}}]
+      - filter: load_balancer
+        clusters: [{{name: backend, endpoints: ["127.0.0.1:{}"]}}]
+    on_result: [{{default: true, done: true}}]
+"#,
+            upstream.port()
+        ),
+    ))
+    .unwrap();
+    let proxy = start_full_proxy(&config);
+    let start = Instant::now();
+    let (status, received) = http_get(proxy.addr(), "/", None);
+    assert_eq!(status, 200);
+    assert_eq!(received, body);
+    assert!(
+        start.elapsed() >= Duration::from_millis(350),
+        "the step must pace its result"
+    );
+}
+
 #[test]
 fn provider_failover_on_connection_refusal() {
     let unavailable_port = free_port();
@@ -3571,7 +3609,7 @@ impl HttpFilter for IntegrationCompletionEmissionAndBodyFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -3601,7 +3639,7 @@ impl HttpFilter for IntegrationHandledTerminationOrderFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -3633,7 +3671,7 @@ impl HttpFilter for IntegrationPerChunkEmissionFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -3660,7 +3698,7 @@ impl HttpFilter for IntegrationStreamCompletionFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -3693,7 +3731,7 @@ impl HttpFilter for IntegrationStreamTerminationFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -3765,7 +3803,7 @@ impl HttpFilter for BufferErrorEntity {
         BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -3928,7 +3966,7 @@ impl HttpFilter for ResponseProbeFilter {
         }
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -4203,7 +4241,7 @@ impl HttpFilter for AgenticLifecycleProbe {
         }
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

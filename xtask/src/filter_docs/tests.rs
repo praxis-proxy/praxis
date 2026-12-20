@@ -6,6 +6,22 @@
 use super::*;
 
 #[test]
+fn filter_docs_feature_exposes_both_commands() -> Result<(), clap::Error> {
+    let lint = crate::Cli::try_parse_from(["xtask", "lint-filter-docs"])?;
+    let generate = crate::Cli::try_parse_from(["xtask", "generate-filter-docs"])?;
+
+    assert!(
+        matches!(lint.command, crate::Command::LintFilterDocs(_)),
+        "check generated pages"
+    );
+    assert!(
+        matches!(generate.command, crate::Command::GenerateFilterDocs(_)),
+        "regenerate pages"
+    );
+    Ok(())
+}
+
+#[test]
 fn to_snake_case_basic() {
     assert_eq!(to_snake_case("Global"), "global", "single word");
     assert_eq!(to_snake_case("PerIp"), "per_ip", "two words");
@@ -666,6 +682,7 @@ fn format_title_protocol_category() {
         "HTTP / Traffic Management",
         "should format protocol/category"
     );
+    assert_eq!(format_title("udp/observability"), "UDP / Observability");
     assert_eq!(format_title("http/ip"), "HTTP / IP", "should handle abbreviations");
     assert_eq!(
         format_title("tcp/traffic_management"),
@@ -699,6 +716,9 @@ fn discover_feature_requirements_reads_registry_cfg() {
         return;
     }
     let features = discover_feature_requirements(&root);
+    for filter in ["udp_load_balancer", "udp_access_log"] {
+        assert_eq!(features.get(filter).map(String::as_str), Some("udp-proxy"));
+    }
     assert_eq!(
         features.get("bandwidth_limit").map(String::as_str),
         Some("bandwidth"),

@@ -7,24 +7,40 @@ use http::{HeaderName, HeaderValue};
 
 use crate::{HttpFilterContext, TrustedHeaderMutation};
 
-/// Names written by pending sets and adds across prior and current pre-read passes.
+/// Names written by pending ordered sets and adds: the header-phase log and
+/// both pre-read passes.
 pub(super) fn pending_names<'ctx>(ctx: &'ctx HttpFilterContext<'_>) -> impl Iterator<Item = &'ctx HeaderName> {
     ctx.prior_pre_read_mutations
         .iter()
         .chain(&ctx.pre_read_mutations)
+        .chain(&ctx.request_header_mutations)
         .filter_map(|mutation| match mutation {
             TrustedHeaderMutation::Remove(_) => None,
             TrustedHeaderMutation::Set(name, _) | TrustedHeaderMutation::Add(name, _) => Some(name),
         })
 }
 
-/// Remove conflicting grouped writes, reporting whether either representation
-/// contains a set or add for the header. Ordered writes remain until a later
-/// policy operation overrides them; the prior-pass log is read-only.
+/// Remove conflicting pending writes, reporting whether the header still needs
+/// a removal: a set or add was pending, or a removal was purged.
+///
+/// The header-phase log is purged because it is applied after the grouped
+/// queues, so an earlier `headers` filter would override the policy. Pre-read
+/// writes remain until a later policy operation overrides them; the prior-pass
+/// log is read-only.
 pub(super) fn purge_pending(ctx: &mut HttpFilterContext<'_>, lowercase: &str) -> bool {
     let mut pending = pending_names(ctx).any(|name| name.as_str() == lowercase);
     ctx.request_headers_to_set.retain(|(name, _)| {
         let hit = name.as_str() == lowercase;
+        pending |= hit;
+        !hit
+    });
+    ctx.request_header_mutations.retain(|mutation| {
+        let hit = matches!(
+            mutation,
+            TrustedHeaderMutation::Remove(name)
+                | TrustedHeaderMutation::Set(name, _)
+                | TrustedHeaderMutation::Add(name, _) if name.as_str() == lowercase
+        );
         pending |= hit;
         !hit
     });

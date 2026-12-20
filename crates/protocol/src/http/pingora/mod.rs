@@ -25,7 +25,6 @@ use praxis_core::{
     ProxyError,
     backend::Runtime,
     config::{Config, ProtocolKind},
-    server::ServerRuntime as _,
 };
 
 #[cfg(feature = "pingora")]
@@ -68,7 +67,7 @@ mod rejection_cleanup;
 ///
 /// Registers HTTP listeners from the configuration, binding them to Pingora
 /// HTTP proxy services with filter pipelines. Delegates to
-/// [`handler::load_http_handler_with_options`] for each listener. Implements
+/// the runtime-gated handler registration for each listener. Implements
 /// [`Protocol`].
 ///
 /// [`Protocol`]: crate::Protocol
@@ -97,18 +96,17 @@ impl Protocol for PingoraHttp {
             .with_allow_private_upstreams(config.insecure_options.allow_private_upstreams)
             .with_allow_private_endpoints(config.insecure_options.allow_private_endpoints);
         let mut cert_watcher_shutdowns = crate::cert_watcher_shutdowns::RegistrationWatchers::default();
-        let lifecycle = server.lifecycle();
         for listener in &http_listeners {
             let pipeline = pipelines.get(&listener.name).map(Arc::clone).ok_or_else(|| {
                 ProxyError::Config(format!("no pipeline for listener '{name}'", name = listener.name))
             })?;
 
-            handler::load_http_handler_with_overload(
-                server.server_mut(),
+            handler::register_http_handler(
+                server,
                 listener,
                 pipeline,
                 cert_watcher_shutdowns.senders_mut(),
-                (lifecycle.clone(), pipelines.overload(), &options),
+                (pipelines.overload(), &options),
             )?;
         }
 
@@ -164,22 +162,8 @@ mod tests {
     /// Build a Listener with the given name and protocol.
     fn make_listener(name: &str, protocol: ProtocolKind) -> Listener {
         Listener {
-            upgrade_policy: None,
-            name: name.to_owned(),
-            address: "127.0.0.1:8080".to_owned(),
             protocol,
-            cluster: None,
-            downstream_keepalive_timeout_ms: None,
-            downstream_read_timeout_ms: None,
-            filter_chains: vec![],
-            forward_proxy: None,
-            job_queue: None,
-            max_connections: None,
-            tcp_max_duration_secs: None,
-            tcp_idle_timeout_ms: None,
-            tcp_session_timeout_ms: None,
-            tls: None,
-            upstream: None,
+            ..Listener::new(name, "127.0.0.1:8080")
         }
     }
 

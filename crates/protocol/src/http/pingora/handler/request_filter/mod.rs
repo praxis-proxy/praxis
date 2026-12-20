@@ -14,6 +14,9 @@ use bytes::Bytes;
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
 
+#[cfg(feature = "pingora")]
+use crate::http::pingora::{context::PingoraRequestCtx, metrics};
+
 /// Request body handling for the selected-upstream phase.
 mod body_handling;
 /// Pre-read error classification and client disconnect handling.
@@ -66,6 +69,52 @@ where
         result = Box::pin(work) => Ok(result),
         closed = session.as_downstream_mut().read_body_or_idle(true) => Err(closed),
     }
+}
+
+/// Run response-phase work until it completes or the downstream closes.
+///
+/// HTTP/2 watches the stream for a reset without reading the request body,
+/// so it also cancels during a full-duplex upload. HTTP/1.x falls back to
+/// [`run_until_downstream_closes`], which only probes once the request body
+/// is done.
+///
+/// `work` is held inline, so callers box a large hook future.
+#[cfg(feature = "pingora")]
+pub(in crate::http) async fn run_response_until_downstream_closes<T, F>(
+    session: &mut Session,
+    work: F,
+) -> pingora_core::Result<T>
+where
+    F: Future<Output = T>,
+{
+    let Some(closed) = session.as_downstream_mut().watch_h2_stream_close() else {
+        return run_until_downstream_closes(session, work)
+            .await
+            .map_err(downstream_close_error);
+    };
+    tokio::select! {
+        biased;
+        result = work => Ok(result),
+        closed = closed => Err(match closed {
+            Ok(reason) => pingora_core::Error::explain(
+                pingora_core::ErrorType::H2Error,
+                format!("downstream reset the stream during a response hook: {reason}"),
+            ),
+            Err(error) => error,
+        }
+        .into_down()),
+    }
+}
+
+/// Account for a downstream that closed while a response hook was pending.
+///
+/// The hook's uncommitted download grant is refunded, and the response stays
+/// incomplete.
+#[cfg(feature = "pingora")]
+pub(in crate::http) fn record_downstream_close(ctx: &mut PingoraRequestCtx, error: &pingora_core::Error) {
+    praxis_filter::cancel_download_pace(&mut ctx.extensions);
+    ctx.ended_by_client = true;
+    ctx.stamp_error_type(metrics::error_type_for(error.etype(), error.esource()));
 }
 
 /// Turn a downstream closure result into the error used by request handlers.

@@ -47,6 +47,14 @@ fn parse_full_config() {
 }
 
 #[test]
+fn declares_the_headers_it_promotes_into() {
+    let yaml: serde_yaml::Value = serde_yaml::from_str("headers: { method: Authorization }").unwrap();
+    let filter = JsonRpcFilter::from_config(&yaml).unwrap();
+    assert!(filter.may_write_request_header("authorization"));
+    assert!(!filter.may_write_request_header("x-api-key"));
+}
+
+#[test]
 fn reject_zero_max_body_bytes() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("max_body_bytes: 0").unwrap();
     let err = JsonRpcFilter::from_config(&yaml).err().expect("should fail");

@@ -89,6 +89,12 @@ impl<C: Connector> SubResponseBody<C> {
         });
     }
 
+    /// The absolute stream deadline this body enforces, after every cap.
+    #[must_use]
+    pub const fn stream_deadline(&self) -> Option<tokio::time::Instant> {
+        self.stream_deadline
+    }
+
     /// Pull the next body chunk from the upstream.
     ///
     /// Returns:
@@ -313,6 +319,18 @@ impl<C: Connector> SubResponseBody<C> {
     pub async fn cancel(mut self) {
         if !self.done {
             self.shutdown_and_done("cancel").await;
+        }
+    }
+
+    /// End the stream because the caller's deadline fired.
+    ///
+    /// Records the same termination and CLIENT span error as a read that
+    /// reaches the stream deadline, unlike [`cancel`](Self::cancel). No-op
+    /// if the body is already done.
+    pub async fn expire(mut self) {
+        if !self.done {
+            super::client::record_subrequest_client_error(&self.client_span, "subrequest_body");
+            self.shutdown_and_done("deadline_exceeded").await;
         }
     }
 

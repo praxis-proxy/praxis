@@ -17,6 +17,14 @@ path = "src/lib.rs"
 name = "praxis"
 path = "src/main.rs"
 
+[[example]]
+name = "runtime_services"
+required-features = ["admin-api", "runtime-services"]
+
+[[example]]
+name = "composition_config"
+required-features = ["composition-config"]
+
 [lints]
 workspace = true
 
@@ -53,6 +61,8 @@ tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
+# Experimental unicast UDP listeners. Off by default.
+udp-proxy = ["praxis-protocol/udp-proxy", "experimental"]
 # TLS and HTTPS active probes. Off by default.
 tls-health-check = ["praxis-protocol/tls-health-check", "experimental"]
 default = ["pingora", "config-reload", "admin-api", "policy-builtins"]
@@ -71,12 +81,20 @@ hyper = ["praxis-core/hyper", "praxis-protocol/hyper", "experimental"]
 # `notify`). On by default; disable for a leaner build that drops the
 # watchers and the `notify`/`arc-swap`/`tokio` deps they pull into tls.
 config-reload = ["dep:notify", "praxis-protocol/config-reload"]
+# Distribution fallback YAML for the composition loader.
+composition-config = ["experimental"]
+# Process-lifetime services for embedding distributions. Off by default.
+runtime-services = ["experimental"]
 # Admin API and health/metrics HTTP surfaces. On by default; listeners bind
 # only when `admin.address` or `admin.metrics_address` is set.
 # Disable for a build with no external observability/admin surface.
 admin-api = ["praxis-protocol/admin-api"]
 dev = ["basic-auth-filter"]
 basic-auth-filter = ["praxis-filter/basic-auth-filter", "experimental"]
+# The `bandwidth_limit` filter. Off by default; experimental. HTTP and TCP
+# payloads wait for its reservations, and IRR steps and bound outbound chains
+# wait in the filtered sub-request executor.
+bandwidth = ["praxis-filter/bandwidth", "praxis-protocol/bandwidth", "experimental"]
 # The `jobs:` config section and its not-yet-read startup warning. Off by
 # default; experimental. The bounds land before the background job runtime
 # that reads them, so an end-to-end review precedes promotion.
@@ -101,7 +119,7 @@ forward-proxy = ["praxis-protocol/forward-proxy", "experimental"]
 # The bound-upstream request-body hook. Off by default; experimental.
 bound-upstream-request-body = ["praxis-filter/bound-upstream-request-body", "upstream-binding", "experimental"]
 # The chain-binding registry extension API. Off by default; experimental.
-chain-binding = ["praxis-filter/chain-binding", "experimental"]
+chain-binding = ["praxis-filter/chain-binding", "praxis-protocol/chain-binding", "experimental"]
 # SPIFFE X.509-SVID mTLS peer identity. Off by default; experimental.
 spiffe = ["praxis-protocol/spiffe", "praxis-filter/spiffe", "experimental"]
 # Hedged requests. Off by default; experimental.
@@ -131,6 +149,7 @@ policy-crypto-default = ["policy-engine", "praxis-filter/policy-crypto-default",
 policy-crypto-fips = ["policy-engine", "praxis-filter/policy-crypto-fips", "praxis-protocol/policy-crypto-fips"]
 policy-api-key-fips = ["policy-api-key", "policy-crypto-fips"]
 policy-oauth = ["policy-engine", "praxis-filter/policy-oauth", "praxis-protocol/policy-oauth"]
+policy-metadata-http = ["policy-engine", "praxis-filter/policy-metadata-http", "praxis-protocol/policy-metadata-http"]
 policy-delegator-vault = ["policy-engine", "praxis-filter/policy-delegator-vault", "praxis-protocol/policy-delegator-vault"]
 policy-elicitation-ciba = ["policy-engine", "praxis-filter/policy-elicitation-ciba", "praxis-protocol/policy-elicitation-ciba"]
 policy-cedar = ["policy-engine", "praxis-filter/policy-cedar", "praxis-protocol/policy-cedar"]

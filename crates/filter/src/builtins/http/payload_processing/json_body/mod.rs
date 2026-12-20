@@ -266,6 +266,10 @@ impl HttpFilter for JsonBodyFilter {
         false
     }
 
+    fn may_write_request_header(&self, name: &str) -> bool {
+        self.request_ops.promotes_header(name)
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         direction_access(&self.request_ops)
     }
@@ -330,7 +334,7 @@ impl HttpFilter for JsonBodyFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

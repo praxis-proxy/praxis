@@ -5,6 +5,24 @@ Praxis reads one YAML file, passed as a CLI argument or through the
 `examples/configs/`, and each filter's options are in the
 [Filter Reference](../filters/reference.md).
 
+## Embedded configuration sources
+
+With the `composition-config` Cargo feature, an embedding binary can supply
+bundled YAML through `ServerComposition::with_fallback_config`. An explicit
+path takes precedence, followed by `praxis.yaml` in the working directory.
+An unreadable or invalid selected file returns an error. Each file supplies
+the entire configuration.
+
+Use `load_config` to retain the file and its original contents for reload.
+Use `load_and_validate` or `dump_config` to check the same composition
+without starting workers. The bundled fallback has no file to watch.
+
+```console
+cargo run -p praxis-proxy --features composition-config --example composition_config
+cargo run -p praxis-proxy --features composition-config --example composition_config \
+  -- -c examples/configs/operations/runtime-services.yaml
+```
+
 ## Structure
 
 ```yaml
@@ -74,8 +92,10 @@ watch exists) is applied on the watcher's first pass.
 - Health check configuration
 - Log level overrides (`runtime.log_overrides`)
 
-**Requires restart (logged as warning):**
+**Requires restart (logged as a warning except for `telemetry`):**
 
+- Top-level [`telemetry` settings](tracing.md#configure-otlp-export),
+  including values from environment variables
 - `runtime.logging` destination or buffering
 - Listener add, remove, or address rebind
 - Listener `max_connections`, `downstream_read_timeout_ms`, and
@@ -95,9 +115,12 @@ watch exists) is applied on the watcher's first pass.
 
 **Rejected (reload fails, nothing changes):**
 
-- A protocol change (HTTP to TCP or back) on an existing listener. Its
+- A change to `http1_only` on a bound listener.
+- A protocol change (HTTP, TCP or UDP) on an existing listener. Its
   handler runs only filters of the protocol it started with, so the reload is
   refused until the change is reverted or the process restarts.
+- Removal of a bound UDP listener or changes to its address, target, UDP
+  options or private-address permissions. Restart to apply these settings.
 - Grouped TCP listeners (same upstream, cluster and timeouts) whose
   `filter_chains` or `max_connections` disagree.
 - A change to a bound TCP listener's `upstream`, `cluster`,
@@ -152,7 +175,8 @@ not listed here return `404 NOT FOUND`. Neither listener has authentication.
   `readiness: upstreams` returns `503 SERVICE UNAVAILABLE` when any checked
   cluster has zero healthy endpoints. Response bodies, including the `503`
   states while initializing, draining, or stopped, are in
-  [Health Checking](health-checking.md#ready-readiness).
+  [Health Checking](health-checking.md#ready-readiness). If a required embedded
+  runtime service exits after startup, `/ready` returns `503`.
 - `/metrics` returns Prometheus text exposition format; see the
   [Metrics Reference](observability.md#metrics-reference).
 - `/api/kv/{store}/{key}` reads and writes entries in configured
@@ -217,12 +241,12 @@ filter_chains:
 
 ## Listeners
 
-Each listener has a required, unique `name` (used to resolve its pipeline at
-startup), an `address`, an optional `tls` block ([TLS](tls.md)), an optional
-`protocol` (default `http`), and a list of `filter_chains`. HTTP listeners
-need at least one filter chain; only `protocol: tcp` listeners that route via
-`upstream` or `cluster` may omit it. HTTP and TCP listeners can run in the
-same server.
+Each listener needs a unique `name` and an `address`. The default `protocol`
+is `http`. HTTP listeners require at least one entry in `filter_chains`.
+TCP and UDP listeners with a fixed `upstream` can omit `filter_chains`.
+To route through a `cluster`, include the load-balancer filter for that
+protocol in a listener chain. HTTP and TCP listeners support an optional
+[`tls` block](tls.md).
 
 ```yaml
 listeners:
@@ -277,6 +301,42 @@ listeners:
     tcp_max_duration_secs: 86400     # 24 hours
 ```
 
+### UDP Listeners
+
+Build with `--features udp-proxy`. Set `protocol: udp` and choose a numeric
+`upstream` or a named `cluster` with a `udp_load_balancer` filter. A UDP and
+a TCP listener can share an address and port. Bind to a concrete IPv4 or
+IPv6 address, or use a wildcard on Linux. Restrict ingress to the clients
+intended to reach the configured service.
+
+At startup, numeric pool endpoints must be unicast. Loopback, link-local,
+this-host and metadata addresses require
+`insecure_options.allow_private_endpoints`. To run active probes on those
+addresses, also enable `insecure_options.allow_private_health_checks`.
+Active probes on hostnames use the shared cluster health-check rules.
+
+When opening an association, the relay checks its numeric target or every
+address returned by DNS before choosing a peer. Private backends, including
+RFC 1918 addresses, require `insecure_options.allow_private_upstreams`.
+For a pool, the relay also applies `allow_private_endpoints` to DNS answers.
+These checks cover IPv4 in the well-known NAT64 prefix (`64:ff9b::/96`).
+A denied address at this stage drops the datagram with reason
+`upstream_policy`.
+
+| `udp` setting | Default | Behavior |
+| --- | --- | --- |
+| `routing_mode` | `per_session` | Pin the flow to its backend. Choose `per_packet` to select on each datagram. |
+| `idle_timeout_ms` | 60,000 | Expire an association after inactivity in both directions. Range 1 through 3,600,000. |
+| `max_sessions` | 1,024 | Maximum live client flows per listener. Range 1 through 1,000,000. |
+| `max_upstream_associations` | 1,024 | Maximum pending and connected backend associations per listener. Range 1 through 1,000,000. |
+| `max_datagram_bytes` | 65,527 | Drop larger datagrams in either direction. Range 1 through 65,527 bytes. |
+
+Start with the [fixed-target example]. The [UDP proxy architecture] explains
+affinity, source addresses, reload and observability.
+
+[fixed-target example]: ../../examples/configs/protocols/udp-proxy.yaml
+[UDP proxy architecture]: ../architecture/udp-proxy.md
+
 ### Downstream Read Timeout
 
 `downstream_read_timeout_ms` sets how long the proxy waits for data from a
@@ -293,6 +353,8 @@ listeners:
 ```
 
 ### Downstream Keep-Alive Timeout
+
+Set `http1_only: true` on an HTTP listener to accept only downstream HTTP/1.x, on cleartext and TLS connections. The default also accepts HTTP/2. Upstream HTTP versions are configured per cluster.
 
 `downstream_keepalive_timeout_ms` closes an idle HTTP/1.x keep-alive client
 connection once it has waited that long for its next request. Without it,
@@ -485,7 +547,7 @@ slots for up to 30 seconds; size for that. A configured
 
 HTTP request metrics are recorded when either admin listener is configured,
 but `/metrics` is exposed only on `admin.metrics_address`. Per-filter hook
-duration histograms are opt-in:
+duration metrics are opt-in:
 
 ```yaml
 metrics:
@@ -494,7 +556,7 @@ metrics:
 
 `filter_duration` defaults to `false`. When enabled, it records wall-clock
 duration for each HTTP filter hook as
-[`praxis_filter_duration_seconds`](observability.md#praxis_filter_duration_seconds-histogram),
+[`praxis_filter_duration_seconds`](observability.md#praxis_filter_duration_seconds-summary),
 which lists its `filter`, `phase`, and `stream` labels. Enabling it without `admin.metrics_address` logs a
 startup warning: metrics are recorded but not exposed.
 

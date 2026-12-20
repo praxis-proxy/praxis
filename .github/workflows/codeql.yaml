@@ -12,9 +12,15 @@ on:
   schedule:
     - cron: "2 3 * * *"
   workflow_dispatch:
+    inputs:
+      rust_runner_trial:
+        description: Run Rust analysis on the configured 8-core runner (main only)
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Manual comparisons must not replace pending push or scheduled scans.
+  group: ${{ github.workflow }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions: {}
@@ -26,7 +32,10 @@ jobs:
 
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && inputs.rust_runner_trial &&
+          github.ref == 'refs/heads/main' && matrix.language == 'rust' &&
+          vars.CODEQL_RUST_TRIAL_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -36,16 +45,26 @@ jobs:
       matrix:
         language: [ actions, rust ]
     steps:
+      - name: Verify the Rust runner trial
+        if: matrix.language == 'rust' && inputs.rust_runner_trial
+        env:
+          CONFIGURED: ${{ github.ref == 'refs/heads/main' && vars.CODEQL_RUST_TRIAL_RUNNER != '' }}
+        run: |
+          if [ "$CONFIGURED" != true ] || [ "$(nproc)" != 8 ]; then
+            echo "::error::Run the trial on main with CODEQL_RUST_TRIAL_RUNNER set to an 8-core runner."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Rust
         if: matrix.language == 'rust'
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@2a0d28ddd3690ed73347ddbe59d08dac02f604ce # v0.5.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
 
@@ -56,6 +75,6 @@ jobs:
         run: cargo build -p praxis-proxy -p praxis-proxy-core -p praxis-proxy-filter -p praxis-proxy-protocol -p praxis-proxy-tls
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:${{ matrix.language }}"

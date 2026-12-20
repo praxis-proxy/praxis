@@ -173,6 +173,8 @@ fn phase_and_body_info(
             )
         },
         AnyFilter::Tcp(_) => (vec!["connect", "disconnect"], None, None),
+        #[cfg(feature = "udp-proxy")]
+        AnyFilter::Udp(_) => (vec!["select", "close"], None, None),
     }
 }
 

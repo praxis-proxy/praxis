@@ -83,11 +83,11 @@ struct FileDescriptorStatsView {
 struct ListenerStatsView {
     /// Listener name.
     name: String,
-    /// Protocol kind (`http` / `tcp`).
+    /// Configured listener protocol.
     protocol: ProtocolKind,
     /// Whether listener TLS is configured.
     tls: bool,
-    /// Active HTTP requests or open TCP sessions for this listener.
+    /// Active HTTP requests, TCP sessions or UDP flows for this listener.
     active_connections: u64,
 }
 
@@ -180,6 +180,10 @@ pub(super) fn stats_response(
     if method == "HEAD" { as_head_response(resp) } else { resp }
 }
 
+// -----------------------------------------------------------------------------
+// Utilities
+// -----------------------------------------------------------------------------
+
 /// Assemble the JSON body for `GET /api/stats`.
 fn build_stats_response(
     health_registry: Option<&HealthRegistry>,
@@ -234,18 +238,7 @@ fn stats_gaps(snapshot: &metrics::StatsMetricsSnapshot) -> BTreeMap<&'static str
         "per_listener_http_requests",
         "praxis_http_requests_total has no listener label",
     )]);
-    if snapshot.http_active_by_listener.is_empty() && snapshot.http_active_aggregate.is_some() {
-        gaps.insert(
-            "per_listener_http_active",
-            "listener label disabled on metrics.labels; per-listener active_connections may read 0",
-        );
-    }
-    if snapshot.tcp_active_by_listener.is_empty() && snapshot.tcp_active_aggregate.is_some() {
-        gaps.insert(
-            "per_listener_tcp_active",
-            "listener label disabled on metrics.labels; per-listener TCP active_connections may read 0",
-        );
-    }
+    record_listener_gaps(snapshot, &mut gaps);
     if snapshot.upstream_requests_by_cluster.is_empty() && snapshot.upstream_requests_aggregate.is_some() {
         gaps.insert(
             "per_cluster_upstream_requests",
@@ -261,12 +254,46 @@ fn stats_gaps(snapshot: &metrics::StatsMetricsSnapshot) -> BTreeMap<&'static str
     gaps
 }
 
+/// Explain which per-listener counts cannot be recovered from aggregate gauges.
+fn record_listener_gaps(snapshot: &metrics::StatsMetricsSnapshot, gaps: &mut BTreeMap<&'static str, &'static str>) {
+    if snapshot.http_active_by_listener.is_empty() && snapshot.http_active_aggregate.is_some() {
+        gaps.insert(
+            "per_listener_http_active",
+            "listener label disabled on metrics.labels; per-listener active_connections may read 0",
+        );
+    }
+    if snapshot.tcp_active_by_listener.is_empty() && snapshot.tcp_active_aggregate.is_some() {
+        gaps.insert(
+            "per_listener_tcp_active",
+            "listener label disabled on metrics.labels; per-listener TCP active_connections may read 0",
+        );
+    }
+    #[cfg(feature = "udp-proxy")]
+    if snapshot.udp_active_by_listener.is_empty() && snapshot.udp_active_aggregate.is_some() {
+        gaps.insert(
+            "per_listener_udp_active",
+            "listener label disabled on metrics.labels; per-listener UDP active_connections may read 0",
+        );
+    }
+}
+
 /// Build one listener row from metadata and metric snapshot.
 fn listener_stats_view(meta: &ListenerMeta, snapshot: &metrics::StatsMetricsSnapshot) -> ListenerStatsView {
-    let active_connections = match meta.protocol {
-        ProtocolKind::Http => snapshot.http_active_by_listener.get(&meta.name).copied().unwrap_or(0),
-        ProtocolKind::Tcp => snapshot.tcp_active_by_listener.get(&meta.name).copied().unwrap_or(0),
+    let active = if meta.protocol.is_udp() {
+        #[cfg(feature = "udp-proxy")]
+        {
+            snapshot.udp_active_by_listener.get(&meta.name)
+        }
+        #[cfg(not(feature = "udp-proxy"))]
+        {
+            None
+        }
+    } else if meta.protocol == ProtocolKind::Tcp {
+        snapshot.tcp_active_by_listener.get(&meta.name)
+    } else {
+        snapshot.http_active_by_listener.get(&meta.name)
     };
+    let active_connections = active.copied().unwrap_or_default();
 
     ListenerStatsView {
         name: meta.name.clone(),
@@ -670,6 +697,10 @@ filter_chains:
             http_active_aggregate: Some(42),
             tcp_active_by_listener: std::collections::HashMap::new(),
             tcp_active_aggregate: None,
+            #[cfg(feature = "udp-proxy")]
+            udp_active_aggregate: None,
+            #[cfg(feature = "udp-proxy")]
+            udp_active_by_listener: std::collections::HashMap::new(),
             upstream_requests_by_cluster: std::collections::HashMap::new(),
             upstream_requests_aggregate: None,
             connect_failures_by_cluster: std::collections::HashMap::new(),
@@ -686,17 +717,21 @@ filter_chains:
         );
     }
 
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn stats_gaps_udp_active_aggregate_only() {
+        let snapshot = metrics::StatsMetricsSnapshot {
+            udp_active_aggregate: Some(2),
+            ..metrics::StatsMetricsSnapshot::default()
+        };
+        assert!(stats_gaps(&snapshot).contains_key("per_listener_udp_active"));
+    }
+
     #[test]
     fn stats_gaps_tcp_active_aggregate_only() {
         let snapshot = metrics::StatsMetricsSnapshot {
-            http_active_by_listener: std::collections::HashMap::new(),
-            http_active_aggregate: None,
-            tcp_active_by_listener: std::collections::HashMap::new(),
             tcp_active_aggregate: Some(10),
-            upstream_requests_by_cluster: std::collections::HashMap::new(),
-            upstream_requests_aggregate: None,
-            connect_failures_by_cluster: std::collections::HashMap::new(),
-            connect_failures_aggregate: None,
+            ..Default::default()
         };
         let gaps = stats_gaps(&snapshot);
         assert!(
@@ -708,14 +743,8 @@ filter_chains:
     #[test]
     fn stats_gaps_upstream_requests_aggregate_only() {
         let snapshot = metrics::StatsMetricsSnapshot {
-            http_active_by_listener: std::collections::HashMap::new(),
-            http_active_aggregate: None,
-            tcp_active_by_listener: std::collections::HashMap::new(),
-            tcp_active_aggregate: None,
-            upstream_requests_by_cluster: std::collections::HashMap::new(),
             upstream_requests_aggregate: Some(100),
-            connect_failures_by_cluster: std::collections::HashMap::new(),
-            connect_failures_aggregate: None,
+            ..Default::default()
         };
         let gaps = stats_gaps(&snapshot);
         assert!(
@@ -727,14 +756,8 @@ filter_chains:
     #[test]
     fn stats_gaps_connect_failures_aggregate_only() {
         let snapshot = metrics::StatsMetricsSnapshot {
-            http_active_by_listener: std::collections::HashMap::new(),
-            http_active_aggregate: None,
-            tcp_active_by_listener: std::collections::HashMap::new(),
-            tcp_active_aggregate: None,
-            upstream_requests_by_cluster: std::collections::HashMap::new(),
-            upstream_requests_aggregate: None,
-            connect_failures_by_cluster: std::collections::HashMap::new(),
             connect_failures_aggregate: Some(5),
+            ..Default::default()
         };
         let gaps = stats_gaps(&snapshot);
         assert!(
@@ -746,14 +769,11 @@ filter_chains:
     #[test]
     fn stats_gaps_all_aggregates() {
         let snapshot = metrics::StatsMetricsSnapshot {
-            http_active_by_listener: std::collections::HashMap::new(),
             http_active_aggregate: Some(10),
-            tcp_active_by_listener: std::collections::HashMap::new(),
             tcp_active_aggregate: Some(5),
-            upstream_requests_by_cluster: std::collections::HashMap::new(),
             upstream_requests_aggregate: Some(100),
-            connect_failures_by_cluster: std::collections::HashMap::new(),
             connect_failures_aggregate: Some(2),
+            ..Default::default()
         };
         let gaps = stats_gaps(&snapshot);
         assert_eq!(gaps.len(), 5, "should have all 5 gap entries");
@@ -762,6 +782,27 @@ filter_chains:
         assert!(gaps.contains_key("per_listener_tcp_active"));
         assert!(gaps.contains_key("per_cluster_upstream_requests"));
         assert!(gaps.contains_key("per_cluster_upstream_connect_failures"));
+    }
+
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn listener_stats_view_uses_udp_flow_counts() {
+        let listener = ListenerMeta {
+            name: "dns".to_owned(),
+            address: "127.0.0.1:1053".to_owned(),
+            chain_names: Vec::new(),
+            configured_in_current_generation: true,
+            protocol: ProtocolKind::Udp,
+            tls: false,
+        };
+        let stats = metrics::StatsMetricsSnapshot {
+            http_active_by_listener: [("dns".to_owned(), 2)].into(),
+            tcp_active_by_listener: [("dns".to_owned(), 3)].into(),
+            udp_active_by_listener: [("dns".to_owned(), 5)].into(),
+            ..Default::default()
+        };
+
+        assert_eq!(listener_stats_view(&listener, &stats).active_connections, 5);
     }
 
     #[test]
