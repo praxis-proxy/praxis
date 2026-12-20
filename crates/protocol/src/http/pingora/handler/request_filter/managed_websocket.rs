@@ -81,6 +81,15 @@ fn has_routable_path(request: &pingora_http::RequestHeader) -> bool {
         && (raw.starts_with(b"/") || matches!(raw_target_authority(raw), RawTargetAuthority::Absolute { .. }))
 }
 
+/// Start the session deadline when a filter is offered the handshake.
+fn offer_context(pipeline: &FilterPipeline, session: &Session, ctx: &PingoraRequestCtx) -> ManagedWebSocketContext {
+    ManagedWebSocketContext::with_limits(
+        session.req_header().uri.clone(),
+        ctx.extensions.get().cloned(),
+        pipeline.managed_websocket_limits(),
+    )
+}
+
 /// Offer the handshake to claim-capable filters that ran in the request phase.
 pub(super) async fn dispatch(
     pipeline: &FilterPipeline,
@@ -95,11 +104,7 @@ pub(super) async fn dispatch(
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
-        let context = ManagedWebSocketContext::with_limits(
-            session.req_header().uri.clone(),
-            ctx.extensions.get().cloned(),
-            pipeline.managed_websocket_limits(),
-        );
+        let context = offer_context(pipeline, session, ctx);
         let expires = context.session_deadline();
         let decision = tokio::time::timeout_at(expires.into(), filter.on_managed_websocket(&context)).await;
         let Some(decision) = decision.ok().filter(|_| !has_expired(expires)) else {
@@ -197,20 +202,11 @@ async fn run_claim(
     offer.validate(session)?;
     release_retry_state(ctx);
     let headers = offer.response_headers()?;
-    let expires = Some(claim.context.session_deadline().into());
-    let prepared = prepare_terminal_response_until(pipeline, ctx, (101, headers), None, expires);
-    let mut response = match Box::pin(prepared).await {
+    let expires = claim.context.session_deadline();
+    let response = match Box::pin(prepare_claim_response(pipeline, ctx, headers, expires)).await {
         Ok(response) => response,
         Err(rejection) => return Box::pin(reject(session, ctx, rejection)).await,
     };
-    if FilterPipeline::required_body_processing_for_response(&ctx.extensions, &response).is_some() {
-        return Box::pin(reject(session, ctx, Rejection::status(403))).await;
-    }
-    let stopping = ctx.lifecycle.as_ref().is_some_and(|handle| is_stopping(handle.phase()));
-    if stopping || has_expired(claim.context.session_deadline()) {
-        return Box::pin(reject(session, ctx, Rejection::status(503))).await;
-    }
-    crate::http::pingora::handler::hop_by_hop::strip_reserved_internal_header_map(&mut response.headers);
     let transport = Box::pin(offer.commit_filtered(session, response)).await?;
     if Box::pin(drive(
         WebSocketSession::new(transport),
@@ -224,6 +220,32 @@ async fn run_claim(
         ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
     }
     Ok(true)
+}
+
+/// Run the bounded response hooks and reject a claim that cannot commit.
+async fn prepare_claim_response(
+    pipeline: &FilterPipeline,
+    ctx: &mut PingoraRequestCtx,
+    headers: http::HeaderMap,
+    expires: std::time::Instant,
+) -> Result<praxis_filter::Response, Rejection> {
+    let mut response = Box::pin(prepare_terminal_response_until(
+        pipeline,
+        ctx,
+        (101, headers),
+        None,
+        Some(expires.into()),
+    ))
+    .await?;
+    if FilterPipeline::required_body_processing_for_response(&ctx.extensions, &response).is_some() {
+        return Err(Rejection::status(403));
+    }
+    let stopping = ctx.lifecycle.as_ref().is_some_and(|handle| is_stopping(handle.phase()));
+    if stopping || has_expired(expires) {
+        return Err(Rejection::status(503));
+    }
+    crate::http::pingora::handler::hop_by_hop::strip_reserved_internal_header_map(&mut response.headers);
+    Ok(response)
 }
 
 /// Check whether a session deadline has passed on the runtime's clock.
