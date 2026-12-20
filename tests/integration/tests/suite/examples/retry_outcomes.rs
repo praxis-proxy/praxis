@@ -118,11 +118,15 @@ fn check_request(cluster: &str, first: Option<u16>, second: u16, expected_status
 /// Run the example on loopback ports with the chosen second host.
 fn send_request(cluster: &str, first: u16, host: &str, second: u16) -> (u16, String) {
     let admin_port = free_port();
-    let ports = HashMap::from([("127.0.0.1:3001", first), ("127.0.0.1:9902", admin_port)]);
+    let ports = HashMap::from([
+        ("127.0.0.1:3001", first),
+        ("127.0.0.1:3002", second),
+        ("127.0.0.1:9902", admin_port),
+    ]);
     let yaml = std::fs::read_to_string(example_config_path("observability/retry-outcomes.yaml")).unwrap();
     let patched = patch_yaml(&yaml, free_port(), &ports)
         .replace("retry_backend", cluster)
-        .replace("127.0.0.1:3002", &format!("{host}:{second}"));
+        .replace(&format!(r#""127.0.0.1:{second}""#), &format!(r#""{host}:{second}""#));
     let proxy = start_full_proxy(&Config::from_yaml(&patched).unwrap());
     let admin = format!("127.0.0.1:{admin_port}");
     wait_for_tcp(proxy.addr());
