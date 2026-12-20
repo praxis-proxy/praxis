@@ -57,7 +57,9 @@ name, use a transport observation to identify the dial. The adapter sends no
 separate commit or rollback notification.
 
 For an endpoint in the pinned pipeline's health registry, passive feedback follows
-the replacement once its own upstream attempt starts.
+the replacement once its own upstream attempt starts. A managed endpoint with
+the same cluster and address also counts the retry in `least_connections` and
+`p2c` selection until request cleanup, even without a cluster connection limit.
 
 The hook never runs for HTTP responses or read/write failures, or after an
 upstream forwarding marker exists. Bound application routing, selected-upstream

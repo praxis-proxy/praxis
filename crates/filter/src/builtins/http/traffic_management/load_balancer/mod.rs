@@ -423,6 +423,16 @@ impl HttpFilter for LoadBalancerFilter {
             .map(|entry| Arc::clone(&entry.retry_state))
     }
 
+    #[cfg(feature = "connect-failure-reselection")]
+    fn reserve_replacement_endpoint(&self, cluster: &str, address: &Arc<str>) -> Option<EndpointLease> {
+        let entry = self.clusters.get(cluster)?;
+        entry
+            .strategy
+            .inner()
+            .reserve_direct(address)
+            .then(|| EndpointLease::new(Arc::clone(entry.default_reselector()), Arc::clone(address)))
+    }
+
     fn load_balancer_clusters(&self) -> Vec<String> {
         self.clusters.keys().map(ToString::to_string).collect()
     }

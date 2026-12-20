@@ -627,6 +627,21 @@ impl FilterPipeline {
         self.filters.iter().any(|pf| pf.filter.name() == type_name)
     }
 
+    /// Count a direct backup in each load balancer managing that cluster and address.
+    /// Keep the returned leases until the request completes or is cancelled.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub fn reserve_replacement_endpoints(&self, cluster: &str, address: &Arc<str>) -> Vec<crate::EndpointLease> {
+        let mut leases = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |entry| {
+            if let AnyFilter::Http(filter) = &entry.filter
+                && let Some(lease) = filter.reserve_replacement_endpoint(cluster, address)
+            {
+                leases.push(lease);
+            }
+        });
+        leases
+    }
+
     /// Reserve a direct retry against the replacement cluster's connection
     /// limit. Return no new lease when uncapped or when the current
     /// admission holds the same counter. Multiple distinct caps remain

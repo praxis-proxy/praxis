@@ -370,6 +370,13 @@ pub trait HttpFilter: Send + Sync {
         None
     }
 
+    /// Count a direct retry against a managed endpoint until its lease drops.
+    /// Filters without a matching load counter require no lease.
+    #[cfg(feature = "connect-failure-reselection")]
+    fn reserve_replacement_endpoint(&self, _cluster: &str, _address: &Arc<str>) -> Option<crate::EndpointLease> {
+        None
+    }
+
     /// Application metadata for the clusters this filter declares.
     ///
     /// The pipeline folds every filter's declarations into a single

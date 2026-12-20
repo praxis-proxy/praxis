@@ -69,8 +69,8 @@ impl Strategy {
         self.inner.release(addr);
     }
 
-    /// Returns a reference to the inner shared strategy for testing.
-    #[cfg(test)]
+    /// Borrow the shared strategy for direct endpoint accounting and tests.
+    #[cfg(any(test, feature = "connect-failure-reselection"))]
     pub(super) fn inner(&self) -> &shared::Strategy {
         &self.inner
     }

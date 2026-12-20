@@ -65,11 +65,13 @@ pub(super) fn handle(
     error
 }
 
-/// A backup slot distinct from the original cluster's retry budget.
-/// Dropping the request also returns the slot on cancellation.
+/// Request cleanup and cancellation release both backup reservations.
+#[derive(Default)]
 pub(super) struct BackupAdmission {
-    /// The sole owner of the replacement reservation.
-    _lease: Arc<praxis_core::retry::AdmissionLease>,
+    /// A capped backup can require its own cluster slot.
+    _lease: Option<Arc<praxis_core::retry::AdmissionLease>>,
+    /// Uncapped clusters can also track active requests per endpoint.
+    endpoints: Vec<praxis_filter::EndpointLease>,
 }
 
 /// Apply the backup's own ceiling before changing either request copy.
@@ -86,7 +88,10 @@ fn reserve_capacity(ctx: &mut PingoraRequestCtx, cluster: &str) -> pingora_core:
                 pingora_core::Error::explain(pingora_core::ErrorType::HTTPStatus(503), error.to_string())
             })?
     {
-        ctx.extensions.insert(BackupAdmission { _lease: lease });
+        ctx.extensions.insert(BackupAdmission {
+            _lease: Some(lease),
+            endpoints: Vec::new(),
+        });
     }
     Ok(())
 }
@@ -165,20 +170,31 @@ fn registered_endpoint(ctx: &PingoraRequestCtx, cluster: &str, address: &str) ->
         .endpoint_index(address)
 }
 
-/// Replace routing and transport state while retaining the original retry policy and admission budget.
-fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
-    replace_cluster_state(ctx, &mut target);
-    // The failed endpoint is released below. Keep the original cluster
-    // admission with the retry budget until request cleanup, even when
-    // the replacement shares that slot and starts streaming its response.
-    drop(ctx.filter_metadata.remove("lb.selected"));
-    drop(ctx.filter_metadata.remove("lb.admitted"));
+/// Transfer load to the backup without running endpoint selection a second time.
+fn replace_endpoint(ctx: &mut PingoraRequestCtx, target: &ConnectFailureTarget) {
     ctx.selected_endpoint_index = registered_endpoint(ctx, &target.cluster, &target.upstream.address);
     if let Some(lease) = ctx.endpoint_lease.take() {
         lease.release();
     } else if let (Some(selector), Some(upstream)) = (&ctx.endpoint_reselector, &ctx.upstream_for_retry) {
         selector.release(&upstream.address);
     }
+    if let Some(pipeline) = &ctx.pinned_pipeline {
+        let leases = pipeline.reserve_replacement_endpoints(&target.cluster, &target.upstream.address);
+        if !leases.is_empty() {
+            ctx.extensions.get_or_insert_with(BackupAdmission::default).endpoints = leases;
+        }
+    }
+}
+
+/// Replace routing and transport state while retaining the original retry policy and admission budget.
+fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
+    replace_cluster_state(ctx, &mut target);
+    // Release the failed endpoint below. Keep the original cluster
+    // admission with the retry budget until request cleanup, even when
+    // the replacement shares that slot and starts streaming its response.
+    drop(ctx.filter_metadata.remove("lb.selected"));
+    drop(ctx.filter_metadata.remove("lb.admitted"));
+    replace_endpoint(ctx, &target);
     if let Some(request) = ctx.request_snapshot.as_mut() {
         replace_snapshot_headers(&mut request.headers, &target.headers_to_remove, target.headers_to_set);
     }
@@ -511,7 +527,7 @@ mod tests {
 - filter: router
   routes: [{path_prefix: '/', cluster: west}]
 - filter: load_balancer
-  clusters: [{name: west, endpoints: ['west:443'], max_connections: 1}]
+  clusters: [{name: west, endpoints: ['west:443'], max_connections: 1, load_balancer_strategy: least_connections}]
 ",
         )
         .expect("filters");
@@ -519,6 +535,18 @@ mod tests {
             praxis_filter::FilterPipeline::build(&mut filters, &praxis_filter::FilterRegistry::with_builtins())
                 .expect("pipeline"),
         )
+    }
+
+    #[test]
+    fn installation_tracks_the_backup_endpoint_until_request_cleanup() {
+        let (mut ctx, _) = context(1);
+        ctx.pinned_pipeline = Some(single_slot_backup());
+        reserve_capacity(&mut ctx, "west").expect("backup slot");
+        install(&mut ctx, credential_target());
+        let admission = ctx.extensions.get::<BackupAdmission>().expect("backup admission");
+        assert_eq!(admission.endpoints.len(), 1);
+        retry_util::release_retry_state(&mut ctx);
+        assert!(ctx.extensions.get::<BackupAdmission>().is_none());
     }
 
     #[test]
