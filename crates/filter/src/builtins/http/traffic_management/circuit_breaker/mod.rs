@@ -253,6 +253,23 @@ pub struct CircuitBreakerFilter {
 }
 
 impl CircuitBreakerFilter {
+    /// Record a failed dial before handing the request to another cluster.
+    /// The response hook then has no token to charge for the backup response.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub fn record_reselection_failure(
+        state: &mut HashMap<usize, Box<dyn std::any::Any + Send + Sync>>,
+        failed_cluster: &str,
+    ) {
+        for value in state.values_mut() {
+            if let Some(active) = value.downcast_mut::<ActiveCircuitToken>()
+                && active.cluster.as_ref() == failed_cluster
+                && let Some(token) = active.token.take()
+            {
+                active.breaker.record_failure(token);
+            }
+        }
+    }
+
     /// Create a circuit breaker filter from parsed YAML config.
     ///
     /// # Errors

@@ -20,7 +20,10 @@ remaining transport retries, but cannot trigger another application selection.
 Configured connection and HTTP-status retries retain that backup transport.
 The original retry count, policy, admission budget and request deadline persist;
 reselection does not create a fresh retry budget. The originating cluster's
-admission lease remains held until request completion.
+admission lease remains held until request completion. When the cluster
+changes, its circuit breaker records the failed dial immediately. The backup
+response cannot change that result. The callback must check backup admission
+because the pipeline does not run the backup's circuit breaker.
 
 `ConnectFailureTarget` supplies the replacement cluster and full `Upstream`,
 including TLS, authority, connection settings and base path. Old endpoint

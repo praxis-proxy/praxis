@@ -105,6 +105,9 @@ fn validate(target: &ConnectFailureTarget) -> Result<(), String> {
 
 /// Replace routing and transport state while retaining the original retry policy and admission budget.
 fn install(ctx: &mut PingoraRequestCtx, target: ConnectFailureTarget) {
+    if let Some(primary) = ctx.cluster.as_deref().filter(|name| *name != target.cluster.as_ref()) {
+        praxis_filter::CircuitBreakerFilter::record_reselection_failure(&mut ctx.filter_state, primary);
+    }
     ctx.selected_endpoint_index = ctx
         .pinned_pipeline
         .as_ref()
