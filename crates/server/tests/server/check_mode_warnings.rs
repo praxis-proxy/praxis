@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-#![forbid(unsafe_code)]
-
 //! `--validate` and `--dump` must surface config validation warnings.
 //!
 //! Runs the real binary as a subprocess: these modes never install the
