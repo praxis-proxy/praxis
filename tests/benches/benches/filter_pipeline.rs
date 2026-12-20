@@ -79,19 +79,31 @@ fn bench_pipeline_execute_request(c: &mut Criterion) {
 
     let router = RouterFilter::new(routes).expect("valid routes");
     let registry = FilterRegistry::with_builtins();
-    let mut entries = vec![
-        filter_entry(
-            "router",
-            "routes:\n  - path_prefix: /api/\n    cluster: api\n  - path_prefix: /\n    cluster: default",
-        ),
+    let route = filter_entry(
+        "router",
+        "routes:\n  - path_prefix: /api/\n    cluster: api\n  - path_prefix: /\n    cluster: default",
+    );
+    let router_pipeline = FilterPipeline::build(&mut [route.clone()], &registry).unwrap();
+    let mut entries = [
+        route,
         filter_entry("headers", "request_add:\n  - name: X-Via\n    value: praxis"),
     ];
-    let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+    let headers_pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
 
-    // Also benchmark the router alone for comparison.
+    // Keep both dispatch paths free of bound observers and consumers.
     let mut group = c.benchmark_group("pipeline_execute_request");
-    // No bound observer or consumer: this is the hot-path baseline proving an
-    // ordinary router does not publish logical binding state.
+    group.bench_function("context_only", |b| {
+        b.to_async(&rt).iter_batched(
+            || make_request("/api/v1/users"),
+            |req| async move {
+                let mut ctx = make_ctx(&req);
+                black_box(&mut ctx);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    // Keep the direct call separate to isolate pipeline dispatch.
     group.bench_function("router_only", |b| {
         let router = &router;
         b.to_async(&rt).iter_batched(
@@ -104,18 +116,21 @@ fn bench_pipeline_execute_request(c: &mut Criterion) {
         );
     });
 
-    // Same no-binding baseline with a representative downstream filter.
-    group.bench_function("router_plus_headers", |b| {
-        let pipeline = &pipeline;
-        b.to_async(&rt).iter_batched(
-            || make_request("/api/v1/users"),
-            |req| async move {
-                let mut ctx = make_ctx(&req);
-                let _result = black_box(pipeline.execute_http_request(black_box(&mut ctx)).await.unwrap());
-            },
-            BatchSize::SmallInput,
-        );
-    });
+    for (name, pipeline) in [
+        ("router_pipeline", &router_pipeline),
+        ("router_plus_headers", &headers_pipeline),
+    ] {
+        group.bench_function(name, |b| {
+            b.to_async(&rt).iter_batched(
+                || make_request("/api/v1/users"),
+                |req| async move {
+                    let mut ctx = make_ctx(&req);
+                    let _result = black_box(pipeline.execute_http_request(black_box(&mut ctx)).await.unwrap());
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
 
     group.finish();
 }

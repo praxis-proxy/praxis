@@ -320,7 +320,6 @@ pub(super) async fn run_request_filter(
     failure_mode: FailureMode,
     metrics_enabled: bool,
 ) -> Result<HeaderFilterOutcome, FilterError> {
-    let _activity = crate::metrics::FilterActivity::new(http_filter.name());
     let filter_span = debug_span!(
         "filter",
         "otel.name" = %format_args!("filter:{}:request", http_filter.name()),
@@ -687,7 +686,6 @@ pub(super) async fn run_response_filter(
     failure_mode: FailureMode,
     metrics_enabled: bool,
 ) -> Result<HeaderFilterOutcome, FilterError> {
-    let _activity = crate::metrics::FilterActivity::new(http_filter.name());
     let filter_span = debug_span!(
         "filter",
         "otel.name" = %format_args!("filter:{}:response", http_filter.name()),

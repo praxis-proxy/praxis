@@ -152,6 +152,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
+- HTTP pipelines such as `router` followed by `headers` spend less CPU time
+  dispatching filters. The `praxis_filter_active` gauge still tracks each
+  running hook (#1804).
+
 - The `json_body_field` filter spends less CPU time extracting fields from
   requests with long strings, including chat prompts. It still waits for
   the complete body and uses the last occurrence of each field.

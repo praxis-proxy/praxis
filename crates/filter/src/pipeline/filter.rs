@@ -35,6 +35,9 @@ pub(crate) struct PipelineFilter {
     /// [`FilterEntry::name`]: praxis_core::config::FilterEntry::name
     pub(crate) name: Option<Arc<str>>,
 
+    /// Activity metric key shared by invocations of this filter.
+    pub(super) activity: crate::metrics::FilterActivityKey,
+
     /// Branches evaluated after this filter.
     pub(crate) branches: Vec<ResolvedBranch>,
 
@@ -176,6 +179,7 @@ impl PipelineFilter {
     ) -> Self {
         Self {
             name: None,
+            activity: crate::metrics::FilterActivityKey::new(filter.name()),
             branches: Vec::new(),
             conditions,
             failure_mode: FailureMode::default(),

@@ -66,7 +66,7 @@ impl FilterPipeline {
             let AnyFilter::Tcp(tcp_filter) = &pf.filter else {
                 continue;
             };
-            let _activity = crate::metrics::FilterActivity::new(tcp_filter.name());
+            let _activity = pf.activity.start();
             trace!(filter = tcp_filter.name(), "on_connect");
             #[cfg(feature = "bandwidth")]
             let result = match state.as_deref_mut() {
@@ -106,7 +106,7 @@ impl FilterPipeline {
             let AnyFilter::Tcp(tcp_filter) = &pf.filter else {
                 continue;
             };
-            let _activity = crate::metrics::FilterActivity::new(tcp_filter.name());
+            let _activity = pf.activity.start();
             trace!(filter = tcp_filter.name(), "on_disconnect");
             if let Err(e) = tcp_filter.on_disconnect(ctx).await
                 && let Err(closed) = check_failure_mode(tcp_filter.name(), e, "tcp disconnect", pf.failure_mode)

@@ -9,6 +9,10 @@ use metrics::{SharedString, counter, gauge, histogram};
 // Constants
 // -----------------------------------------------------------------------------
 
+/// Use the same target, level and module as the gauge macro.
+const FILTER_ACTIVITY_METADATA: metrics::Metadata<'static> =
+    metrics::Metadata::new(module_path!(), metrics::Level::INFO, Some(module_path!()));
+
 /// Histogram for filter hook execution duration in seconds.
 const FILTER_DURATION_SECONDS: &str = "praxis_filter_duration_seconds";
 
@@ -174,6 +178,28 @@ pub(crate) fn record_cloud_events_skipped(reason: &'static str) {
 // Filter Activity
 // -----------------------------------------------------------------------------
 
+/// Label and hash prepared once for the lifetime of a pipeline filter.
+pub(crate) struct FilterActivityKey(metrics::Key);
+
+impl FilterActivityKey {
+    /// Activity is attributed to the type, even when the instance has a name.
+    pub(crate) fn new(filter: &'static str) -> Self {
+        let label = metrics::Label::from_static_parts("filter", filter);
+        Self(metrics::Key::from_parts("praxis_filter_active", vec![label]))
+    }
+
+    /// Resolve the current recorder at execution time. A pipeline may outlive
+    /// a local recorder or be built before the global recorder is installed.
+    fn gauge(&self) -> metrics::Gauge {
+        metrics::with_recorder(|recorder| recorder.register_gauge(&self.0, &FILTER_ACTIVITY_METADATA))
+    }
+
+    /// Count one hook until its guard drops.
+    pub(crate) fn start(&self) -> FilterActivity {
+        FilterActivity::from_gauge(self.gauge())
+    }
+}
+
 /// Counts a filter hook while it runs, including time awaiting external work.
 pub(crate) struct FilterActivity(metrics::Gauge);
 
@@ -187,7 +213,7 @@ struct BodyActivity {
 impl FilterActivity {
     /// Begin attribution to a registered filter type.
     pub(crate) fn new(filter: &'static str) -> Self {
-        Self::from_gauge(gauge!("praxis_filter_active", "filter" => filter))
+        FilterActivityKey::new(filter).start()
     }
 
     /// Increment a handle retained independently of the current hook guard.
@@ -208,7 +234,7 @@ impl FilterActivity {
         let Some(slot) = handles.gauges.get_mut(filter_id) else {
             return Self::new(filter);
         };
-        let gauge = slot.get_or_insert_with(|| gauge!("praxis_filter_active", "filter" => filter));
+        let gauge = slot.get_or_insert_with(|| FilterActivityKey::new(filter).gauge());
         Self::from_gauge(gauge.clone())
     }
 }
