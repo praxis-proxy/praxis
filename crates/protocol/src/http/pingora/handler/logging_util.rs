@@ -14,19 +14,27 @@ use praxis_filter::FilterPipeline;
 
 use crate::http::pingora::context::PingoraRequestCtx;
 
+/// Report the bounded cause once and include the measured stream overrun when available.
+fn warn_on_response_limit(status: u16, ctx: &PingoraRequestCtx) {
+    if ctx.error_type == Some(super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT) {
+        let overflow = ctx.extensions.get::<crate::http::body_limit::TerminalOverflow>();
+        tracing::warn!(
+            actual = overflow.map(|counts| counts.actual),
+            limit = overflow.map(|counts| counts.limit),
+            error_code = super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
+            status,
+            "response body exceeds configured size limit"
+        );
+    }
+}
+
 /// Notify request-completion observers and emit an eligible fallback access record.
 ///
 /// Completion observers run for successful and failed requests. The access
 /// record fallback covers only requests whose normal access-log completion
 /// hook did not run; it bypasses sampling for incomplete requests.
 pub(in crate::http) fn emit_completion_observers(pipeline: &FilterPipeline, status: u16, ctx: &mut PingoraRequestCtx) {
-    if ctx.error_type == Some(super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT) {
-        tracing::warn!(
-            error_code = super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
-            status,
-            "response body exceeds configured size limit"
-        );
-    }
+    warn_on_response_limit(status, ctx);
     let needs_access_fallback =
         !ctx.response_delivery_complete && !ctx.connection_upgraded && pipeline.contains_filter("access_log");
     let pending_bodyless = FilterPipeline::has_pending_bodyless_access_log(&ctx.extensions);

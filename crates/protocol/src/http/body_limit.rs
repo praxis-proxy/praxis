@@ -25,6 +25,15 @@ pub(super) const PINGORA_RESPONSE_SIZE_LIMIT: pingora_core::ErrorType =
 // Response Body
 // -----------------------------------------------------------------------------
 
+/// Counts captured when a terminal stream crosses the effective body limit.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TerminalOverflow {
+    /// Raw bytes received through the first over-limit chunk.
+    pub(super) actual: u64,
+    /// Maximum bytes the pipeline allowed.
+    pub(super) limit: usize,
+}
+
 /// Why response body processing stopped.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ResponseBodyError {
