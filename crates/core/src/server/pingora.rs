@@ -31,11 +31,13 @@ use crate::config::Config;
 // Constants
 // -----------------------------------------------------------------------------
 
-/// Give the connection drivers a turn to flush final frames after the last request.
+/// Check that the server stays idle across two observations.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Time allowed for blocking work after the request drain.
-const RUNTIME_SHUTDOWN_SECS: u64 = 5; // 5 s
+/// First second of the five-second shutdown allowance, only for active TCP disconnects.
+const TCP_CLEANUP_SECS: u64 = 1;
+/// Remaining time allowed for blocking work after async tasks stop.
+const RUNTIME_SHUTDOWN_SECS: u64 = 4;
 
 // -----------------------------------------------------------------------------
 // PingoraServerRuntime
@@ -631,17 +633,25 @@ impl ShutdownSignalWatch for FutureShutdown {
 )]
 fn wait_for_idle(lifecycle: &LifecycleHandle, budget: Duration) -> bool {
     let drain = lifecycle.drain_signal();
+    let tcp = lifecycle.tcp_drain_signal();
     let started = Instant::now();
-    let mut idle = drain.is_closed();
+    let forwarding = budget.saturating_sub(Duration::from_secs(TCP_CLEANUP_SECS));
+    let mut idle = drain.is_closed() && tcp.is_closed();
     loop {
-        let remaining = budget.saturating_sub(started.elapsed());
+        let remaining = forwarding.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             drain.send_replace(true);
+            tcp.send_replace(true);
+            // Pingora stops the runtime at the hard deadline even if this
+            // callback is still running. Leave one poll for the callback to return.
+            while !tcp.is_closed() && budget.saturating_sub(started.elapsed()) > IDLE_CHECK_INTERVAL {
+                std::thread::sleep(IDLE_CHECK_INTERVAL);
+            }
             return false;
         }
 
         std::thread::sleep(remaining.min(IDLE_CHECK_INTERVAL));
-        let now_idle = drain.is_closed();
+        let now_idle = drain.is_closed() && tcp.is_closed();
         if idle && now_idle {
             return true;
         }
@@ -652,7 +662,7 @@ fn wait_for_idle(lifecycle: &LifecycleHandle, budget: Duration) -> bool {
 /// Keep the full drain window before runtime shutdown cancels async tasks.
 fn build_server_conf(shutdown_timeout_secs: u64, threads: usize, runtime: &RuntimeOptions) -> ServerConf {
     let mut conf = ServerConf {
-        grace_period_seconds: Some(shutdown_timeout_secs),
+        grace_period_seconds: Some(shutdown_timeout_secs.saturating_add(TCP_CLEANUP_SECS)),
         graceful_shutdown_timeout_seconds: Some(RUNTIME_SHUTDOWN_SECS),
         // Every dial is one turn of Pingora's proxy loop, so the loop is
         // sized for the address fallbacks within each allowed attempt. The
@@ -723,10 +733,10 @@ mod tests {
 
     #[test]
     fn full_drain_window_precedes_a_fixed_runtime_timeout() {
-        for timeout in [1, 5, 30, 3_600] {
+        for (timeout, grace) in [(1, 2), (5, 6), (30, 31), (3_600, 3_601)] {
             let conf = build_server_conf(timeout, 1, &RuntimeOptions::default());
-            assert_eq!(conf.grace_period_seconds, Some(timeout), "full request drain");
-            assert_eq!(conf.graceful_shutdown_timeout_seconds, Some(5), "bounded blocking work");
+            assert_eq!(conf.grace_period_seconds, Some(grace), "drain plus TCP cleanup");
+            assert_eq!(conf.graceful_shutdown_timeout_seconds, Some(4), "bounded blocking work");
         }
     }
 
@@ -739,12 +749,12 @@ mod tests {
         assert_eq!(runtime.shutdown_drain_delay, Duration::from_secs(10), "readiness delay");
         assert_eq!(
             runtime.server.configuration.grace_period_seconds,
-            Some(30),
-            "default drain"
+            Some(31),
+            "default drain plus the disconnect allowance"
         );
         assert_eq!(
             runtime.server.configuration.graceful_shutdown_timeout_seconds,
-            Some(5),
+            Some(4),
             "runtime timeout is independent of the readiness delay"
         );
         Ok(())
@@ -765,6 +775,27 @@ mod tests {
         assert!(!lifecycle.drain_signal().is_closed(), "another operation is active");
         drop(second);
         assert!(wait_for_idle(&lifecycle, PHASE_DEADLINE), "all work completed");
+    }
+
+    #[test]
+    fn idle_drain_skips_the_disconnect_allowance() {
+        let lifecycle = LifecycleHandle::new();
+        let started = Instant::now();
+        assert!(wait_for_idle(&lifecycle, Duration::from_secs(2)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn tcp_disconnects_get_time_after_forwarding_stops() {
+        let lifecycle = LifecycleHandle::new();
+        let mut session = lifecycle.track_tcp_session();
+        let stopping = tokio::task::spawn_blocking(move || wait_for_idle(&lifecycle, Duration::from_secs(1)));
+        session.changed().await.unwrap();
+        assert!(*session.borrow());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!stopping.is_finished(), "the disconnect hook is still active");
+        drop(session);
+        assert!(!stopping.await.unwrap(), "the forwarding deadline expired");
     }
 
     #[test]

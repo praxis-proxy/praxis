@@ -811,10 +811,12 @@ HTTP/2 connection drivers to flush pending frames during graceful shutdown.
 Idle HTTP/1 keep-alive connections do not hold the drain open. Existing
 request and session timeouts still apply.
 
-At the deadline, runtime shutdown cancels remaining async tasks and allows
-up to five seconds for blocking work. Clients may need to reconnect after
-a stream closes early. Retry only idempotent requests. If a stream needs
-longer, [drain traffic before SIGTERM](diagnostics.md#draining-before-shutdown).
+At the deadline, TCP forwarding stops. Active TCP sessions get up to one
+second to run disconnect hooks and record final byte counts. The runtime
+then cancels remaining async tasks and allows up to four seconds for blocking
+work. Clients may need to reconnect after a stream closes early. Retry only
+idempotent requests. If a stream needs longer,
+[drain traffic before SIGTERM](diagnostics.md#draining-before-shutdown).
 
 Budget `shutdown_drain_delay_secs + shutdown_timeout_secs + 5` seconds from
 SIGTERM through Pingora runtime shutdown. The example allows 67 seconds

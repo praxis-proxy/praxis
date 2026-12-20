@@ -105,7 +105,9 @@ returns, and the proxy then rejects the expired token.
 ### Graceful Shutdown
 
 Pingora keeps forwarding established sessions after listeners stop accepting
-connections. The experimental hyper backend stops forwarding when it signals
+connections. At the drain deadline it stops forwarding and allows up to one
+second for disconnect hooks and final accounting. The experimental hyper
+backend stops forwarding when it signals
 the listener to stop. See [Graceful Shutdown] for each backend's limits.
 
 [Graceful Shutdown]: ../operating/configuration.md#graceful-shutdown

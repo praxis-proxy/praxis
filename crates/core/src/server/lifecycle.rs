@@ -54,9 +54,12 @@ pub struct LifecycleHandle {
 /// Signals owned by one server, independent of any metrics recorder.
 #[derive(Debug)]
 struct LifecycleState {
-    /// Only active HTTP requests and TCP sessions hold receivers.
+    /// HTTP requests, H2 drivers and contributed services hold receivers.
     #[cfg(feature = "pingora")]
     drain: watch::Sender<bool>,
+    /// TCP forwarding stops at the drain deadline, before disconnect cleanup.
+    #[cfg(feature = "pingora")]
+    tcp: watch::Sender<bool>,
     /// Current phase for readiness probes and shutdown subscribers.
     phase: watch::Sender<LifecyclePhase>,
     /// Readiness of required embedding services.
@@ -78,6 +81,8 @@ impl LifecycleHandle {
             state: Arc::new(LifecycleState {
                 #[cfg(feature = "pingora")]
                 drain: watch::Sender::new(false),
+                #[cfg(feature = "pingora")]
+                tcp: watch::Sender::new(false),
                 phase: watch::Sender::new(LifecyclePhase::Initializing),
                 runtime_services: RuntimeServicesGate::default(),
             }),
@@ -152,7 +157,21 @@ impl LifecycleHandle {
         self.state.phase.subscribe()
     }
 
-    /// Keep an active Pingora request or TCP session in the graceful drain.
+    /// Stop TCP forwarding and wait for the last disconnect hook.
+    #[cfg(feature = "pingora")]
+    pub(super) fn tcp_drain_signal(&self) -> &watch::Sender<bool> {
+        &self.state.tcp
+    }
+
+    /// Hold this receiver through TCP forwarding, disconnect hooks and final accounting.
+    /// A true value means the forwarding budget has expired.
+    #[cfg(feature = "pingora")]
+    #[must_use]
+    pub fn track_tcp_session(&self) -> watch::Receiver<bool> {
+        self.state.tcp.subscribe()
+    }
+
+    /// Keep a Pingora request, driver or service in the graceful drain.
     ///
     /// Hold the receiver until work finishes. When the drain expires the
     /// runtime may cancel the task before it observes the stop signal.

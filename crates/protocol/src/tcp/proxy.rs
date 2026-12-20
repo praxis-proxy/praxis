@@ -680,7 +680,7 @@ impl ServerApp for PingoraTcpProxy {
         let drain = self
             .lifecycle
             .as_ref()
-            .map(praxis_core::server::LifecycleHandle::track_work);
+            .map(praxis_core::server::LifecycleHandle::track_tcp_session);
         let stop = drain.as_ref().unwrap_or(shutdown);
         Box::pin(self.serve_connection(session, (&remote_addr, &local_addr), stop, admission)).await;
         None

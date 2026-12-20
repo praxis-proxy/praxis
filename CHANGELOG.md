@@ -129,7 +129,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - On SIGTERM, Pingora lets HTTP requests and TCP sessions finish for up to
   `shutdown_timeout_secs` after the readiness delay and exits early when idle.
-  Allow five more seconds for runtime shutdown. Review the
+  Allow up to one more second for TCP disconnects and four seconds for
+  runtime shutdown. Review the
   [shutdown budget](docs/operating/configuration.md#graceful-shutdown)
   before rolling out.
 
