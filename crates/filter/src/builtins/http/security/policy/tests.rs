@@ -7802,12 +7802,9 @@ fn inference_rewrite_check_follows_layering_and_conditional_effects() {
 
     let default_rewrite = "global:\n  defaults:\n    llm:\n      result:\n        content: omit\n";
     let group_rewrite = "groups:\n  scrub:\n    authorization:\n      pre_invocation:\n        - when: authenticated\n          do: 'args.messages | redact'\n";
+    let post_rewrite = "routes:\n  - llm: '*'\n    authorization:\n      post_invocation:\n        - when: authenticated\n          do: 'result.content | redact'\n";
     for (layers, routes, field) in [
-        (
-            "",
-            "routes:\n  - llm: '*'\n    authorization:\n      post_invocation:\n        - when: authenticated\n          do: 'result.content | redact'\n",
-            "result.content",
-        ),
+        ("", post_rewrite, "result.content"),
         (default_rewrite, "routes:\n  - llm: '*'\n", "content"),
         (
             group_rewrite,
