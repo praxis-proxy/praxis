@@ -63,8 +63,8 @@ pub(super) fn stage_cluster(
     ctx.upstream = Some(upstream.clone());
     let pinned = PinnedCluster {
         cluster,
-        lease,
         stream_peer,
+        lease,
     };
     repin_cluster(ctx, Some(&pinned));
     Ok(Some((upstream, pinned)))
