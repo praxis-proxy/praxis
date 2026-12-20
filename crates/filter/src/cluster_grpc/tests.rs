@@ -175,9 +175,7 @@ async fn failed_rpc_opens_the_peer_circuit_for_http_and_grpc() -> Result<(), Fil
         headers: HeaderMap::new(),
         body: Bytes::new(),
     };
-    let result = transport
-        .execute(&peer, &http, 1024, Duration::from_secs(1), None)
-        .await;
+    let result = Box::pin(transport.execute(&peer, &http, 1024, Duration::from_secs(1), None)).await;
     assert!(
         matches!(result, Err(SubRequestError::CircuitOpen { .. })),
         "HTTP must see the RPC failure"
