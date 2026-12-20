@@ -7934,19 +7934,28 @@ async fn assert_encoded_metadata_mutation_aborts(filter: &PolicyFilter, late: bo
     let mut ctx = make_filter_context(&req);
     admit_inference(filter, &mut ctx).await;
     ctx.extensions.insert(PolicyResponseContext::default());
-    let mut response = audio_response(!late);
+    let mut response = crate::test_utils::make_response();
+    if !late {
+        response
+            .headers
+            .insert("content-encoding", HeaderValue::from_static("gzip"));
+    }
     ctx.response_header = Some(&mut response);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     if late {
-        ctx.response_header
-            .as_mut()
-            .unwrap()
-            .headers
-            .insert("content-encoding", HeaderValue::from_static("gzip"));
-        crate::context::ResponseEncoding::finalize(&mut ctx);
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
+            "- filter: headers\n  response_set:\n    - name: Content-Encoding\n      value: gzip\n",
+        )
+        .expect("response header config");
+        let pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).expect("header pipeline");
+        assert!(matches!(
+            pipeline.execute_http_response(&mut ctx).await,
+            Ok(FilterAction::Continue)
+        ));
     }
     ctx.response_header = None;
-    let original = bytes::Bytes::from_static(b"opaque");
+    let original =
+        bytes::Bytes::from_static(b"an opaque inference response with enough bytes to fit the policy denial envelope");
     let mut body = Some(original.clone());
     let action = filter.on_response_body(&mut ctx, &mut body, true).await;
     assert!(matches!(action, Ok(FilterAction::Reject(_))));
