@@ -510,8 +510,6 @@ type(scope): summary
 - Subject line at most 72 characters
 - The body explains what and why when the subject is not enough
 
-[shared PR description requirements]: https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md#pull-request-conventions
-
 ### Pull Request Conventions
 
 CI enforces reviewability (`.github/workflows/conventions.yaml` runs the
@@ -521,8 +519,6 @@ that is hard to review is a defect, however good its code. The gates:
 - **Size**: at most 500 added lines of production code.
   `Cargo.toml`/`Cargo.lock`, tests, docs, examples, and benchmarks don't
   count. Split larger changes into a stack of reviewable PRs.
-- **Description**: follow the [shared PR description requirements],
-  including non-empty Why, What, and How sections and a related issue.
 - **Commit format**: subjects follow the conventional commit format above.
 - **DCO**: every commit carries a `Signed-off-by` trailer.
 - **Signed commits**: every commit is cryptographically signed (GPG or SSH).
@@ -533,9 +529,9 @@ that is hard to review is a defect, however good its code. The gates:
 - **Proposals**: proposal files satisfy the frontmatter and lifecycle rules in
   [the enhancements repository](https://github.com/praxis-proxy/enhancements).
 
-Members of `project-leadership` and `core-maintainers` skip the size and
-description checks. For a one-off exception, a reviewer can add
-`skip/pr-conventions` (size, description, commit format, and authorship) or
+The size check skips authors the Praxis bot can verify as active members
+of the `praxis-proxy` organization. For a one-off exception, a reviewer can
+add `skip/pr-conventions` (size, commit format, and authorship) or
 `skip/commit-signing` (signed commits) to the PR.
 
 One rule no gate checks: a PR with a user-visible change also adds its entry
