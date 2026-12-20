@@ -139,7 +139,7 @@ async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Up
     let timeouts = exchange_timeouts(&peer);
     let deadline = grpc_deadline(&flight.ctx);
     let result = Box::pin(exchange_by_deadline(flight, &mut session, upload, timeouts)).await;
-    if let Some(failure) = expired_write(upload, deadline, result.as_ref()) {
+    if let Some(failure) = expired_upload_timer(upload, deadline, timeouts.read, result.as_ref()) {
         release(&listener.connector, session, false);
         record_attempt_failure(&failure, &mut flight.ctx);
         return Outcome::Failed(failure);
@@ -173,19 +173,22 @@ fn finish_exchange(flight: &mut Flight, outcome: Option<Outcome>, deadline: Opti
         .unwrap_or_else(|| Outcome::Failed(local_expiry(&mut flight.ctx)))
 }
 
-/// A timely answer supersedes a refused upload. Recover the write only
-/// when the deadline interrupted the grace period and no earlier read won.
-fn expired_write(
+/// Recover the earliest transport timer if the RPC interrupted the answer grace.
+fn expired_upload_timer(
     upload: &mut Upload,
     deadline: Option<Instant>,
+    read_timeout: Option<std::time::Duration>,
     result: Option<&Result<(), UploadEnd>>,
 ) -> Option<Failure> {
     let end = deadline?;
-    let failure = upload.take_write_before(end)?;
-    if matches!(result, Some(Err(UploadEnd::Upstream(err))) if err.read_due.is_some()) {
+    let write = upload.take_write_before(end);
+    if Instant::now() < end || matches!(result, Some(Err(UploadEnd::Upstream(err))) if err.read_due.is_some()) {
         return None;
     }
-    (Instant::now() >= end).then_some(failure)
+    upload
+        .stalled_read(read_timeout)
+        .filter(|err| err.read_due.is_some_and(|due| due < end))
+        .or(write)
 }
 
 /// Choose this attempt's upstream and resolve it into a peer to dial.
@@ -857,6 +860,33 @@ mod tests {
             assert_eq!(flight.ctx.response_endpoint_index, Some(usize::from(status != 502)));
             assert_breaker_after_expiry(&mut flight, status == 503).await;
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_answer_grace_keeps_the_earliest_stall_timer() {
+        use super::super::test_utils::{queue_unread_body, session_to};
+
+        let upstream = Upstream::stalled().await;
+        let (_connector, mut session) = session_to(&upstream, http::Method::POST).await;
+        let mut flight = Flight::for_tests(empty_pipeline());
+        let (mut upload, _client) = streaming_upload(&flight.ctx).await;
+        let write = Some(Duration::from_millis(5));
+        assert!(upload.begin(&mut flight.ctx, false, write).is_ok());
+        queue_unread_body(&mut upload, &mut flight).await;
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Err(end) = upload.flush(&mut session, Duration::from_millis(20)).await {
+                    break end;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, UploadEnd::Upstream(failure) if failure.kind == FailureKind::WriteTimeout));
+        let end = Instant::now();
+        let timer = expired_upload_timer(&mut upload, Some(end), Some(Duration::from_millis(1)), None).unwrap();
+        assert_eq!(timer.kind, FailureKind::ReadTimeout);
+        assert!(timer.read_due.is_some_and(|due| due < end));
     }
 
     #[tokio::test]

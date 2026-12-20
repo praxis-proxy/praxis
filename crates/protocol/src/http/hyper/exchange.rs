@@ -35,7 +35,10 @@ use super::{
     service::Flight,
     upload::{Flush, Upload, UploadEnd},
 };
-use crate::http::pingora::handler::bandwidth::{release_upload, upload_release_at};
+use crate::http::pingora::handler::{
+    bandwidth::{release_upload, upload_release_at},
+    retry_util::grpc_deadline,
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -91,11 +94,12 @@ pub(super) async fn send_until_head(
     let h2 = session.negotiated_version() == Version::HTTP_2;
     upload.begin(&mut flight.ctx, h2, timeouts.write)?;
     let read_timeout = timeouts.read;
+    let deadline = grpc_deadline(&flight.ctx);
     loop {
         if Box::pin(release_or_answer(flight, session, read_timeout)).await? {
             return Ok(());
         }
-        if Box::pin(drain(upload, session, read_timeout)).await? {
+        if Box::pin(drain(upload, session, read_timeout, deadline)).await? {
             return Ok(());
         }
         if !upload.is_live() {
@@ -149,22 +153,26 @@ async fn drain(
     upload: &mut Upload,
     session: &mut HyperSession,
     read_timeout: Option<Duration>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<bool, UploadEnd> {
     loop {
         let progress = upload.flush(session, SEND_SLICE).await;
         if let Some(failure) = upload.stalled_read(read_timeout) {
+            // The same slice can cross both timers. Keep the earlier read as
+            // fallback while giving a failed send its usual final-head grace.
+            if matches!(progress, Err(UploadEnd::Upstream(_)))
+                && deadline.is_none_or(|end| std::time::Instant::now() < end)
+            {
+                return answered_instead(session, failure).await;
+            }
             let head = peek_head(session).now_or_never().transpose()?;
             return head.filter(|ready| *ready).ok_or(UploadEnd::Upstream(failure));
         }
         match progress {
             Ok(Flush::Done) => return Ok(false),
             Ok(Flush::Taken) => {
-                // Check once between successful writes without delaying an active upload.
-                if let Some(head) = session.read_response_head().now_or_never() {
-                    head.map_err(UploadEnd::upstream)?;
-                    if is_final(session) {
-                        return Ok(true);
-                    }
+                if head_ready(session)? {
+                    return Ok(true);
                 }
             },
             Ok(Flush::Blocked) => {
@@ -181,6 +189,15 @@ async fn drain(
             Err(end) => return Err(end),
         }
     }
+}
+
+/// Check once between successful writes without delaying an active upload.
+fn head_ready(session: &mut HyperSession) -> Result<bool, UploadEnd> {
+    let Some(head) = session.read_response_head().now_or_never() else {
+        return Ok(false);
+    };
+    head.map_err(UploadEnd::upstream)?;
+    Ok(is_final(session))
 }
 
 /// One turn with nothing queued: wait for either the response head or the
@@ -625,7 +642,7 @@ mod tests {
 
         let drained = tokio::time::timeout(
             Duration::from_secs(3),
-            drain(&mut upload, &mut session, Some(Duration::from_millis(200))),
+            drain(&mut upload, &mut session, Some(Duration::from_millis(200)), None),
         )
         .await;
 
@@ -699,11 +716,53 @@ mod tests {
                 .ctx
                 .extensions
                 .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
-            let mut work = Box::pin(drain(&mut upload, &mut session, Some(limit)));
+            let mut work = Box::pin(drain(&mut upload, &mut session, Some(limit), Some(end)));
             assert!(futures::poll!(&mut work).is_pending());
             tokio::time::sleep_until(end.into()).await;
             assert_earlier_timeout(work.now_or_never().expect("the timer is already due"), &flight, end);
         }
+    }
+
+    /// Allow the test to release a final response during the send failure grace.
+    async fn gated_reply(signal: std::sync::Arc<tokio::sync::Notify>) -> Upstream {
+        Upstream::listen(move |mut socket| {
+            let signal = std::sync::Arc::clone(&signal);
+            async move {
+                signal.notified().await;
+                socket
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn failed_flush_waits_for_a_final_head_even_after_the_read_timer() {
+        let reply = std::sync::Arc::new(tokio::sync::Notify::new());
+        let upstream = gated_reply(std::sync::Arc::clone(&reply)).await;
+        let (_connector, mut session) = session_to(&upstream, Method::POST).await;
+        let mut flight = Flight::for_tests(empty_pipeline());
+        let (mut upload, _client) = streaming_upload(&flight.ctx).await;
+        assert!(
+            upload
+                .begin(&mut flight.ctx, false, Some(Duration::from_millis(5)))
+                .is_ok()
+        );
+        queue_unread_body(&mut upload, &mut flight).await;
+        while matches!(upload.flush(&mut session, SEND_SLICE).await, Ok(Flush::Taken)) {}
+        assert!(upload.has_outgoing());
+        let mut wait = Box::pin(drain(&mut upload, &mut session, Some(Duration::ZERO), None));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut wait)
+                .await
+                .is_err()
+        );
+        reply.notify_one();
+        assert!(matches!(wait.await, Ok(true)));
+        assert_eq!(session.response_head().unwrap().status, 413);
     }
 
     #[tokio::test]
@@ -726,7 +785,7 @@ mod tests {
             .await
             .unwrap();
             assert!(upload.has_outgoing());
-            let result = drain(&mut upload, &mut session, Some(Duration::ZERO)).await;
+            let result = drain(&mut upload, &mut session, Some(Duration::ZERO), None).await;
             assert_eq!(session.response_head().unwrap().status, status);
             if status == 103 {
                 assert!(
