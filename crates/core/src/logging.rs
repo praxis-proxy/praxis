@@ -697,7 +697,7 @@ fn build_batch_processor(
         .build();
 
     let exporter = runtime_exporter::RuntimeExporter {
-        inner: exporter,
+        inner: Arc::new(exporter),
         runtime: runtime.clone(),
     };
     opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
