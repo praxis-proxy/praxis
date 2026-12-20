@@ -224,7 +224,11 @@ fn assert_rejection_completion(max_connections: u16) {
         "request latency must exclude cleanup:\n{metrics}"
     );
 
-    assert_eq!(parse_body(&response), r#"{"error":"request body too large"}"#);
+    assert_eq!(
+        parse_body(&response),
+        r#"{"error":"request body too large"}"#,
+        "cleanup must preserve the complete rejection body"
+    );
     assert_capacity_recovers(&addr);
     drop(client);
 }
