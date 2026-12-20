@@ -20,6 +20,9 @@ use praxis_test_utils::{
     registry_with, start_proxy_with_registry,
 };
 
+#[cfg(feature = "hyper")]
+mod held;
+
 struct RewriteResponse;
 struct RemoveTransferEncoding;
 struct FailResponseBody;
@@ -323,14 +326,23 @@ fn truncated_fixed_length_upstream_is_not_completed_as_chunked_success() {
     let proxy = start_proxy_with_registry(&config, &registry);
 
     let raw = read_raw_response(proxy.addr(), "/truncated");
-    assert!(
-        raw.starts_with("HTTP/1.1 200"),
-        "upstream headers were committed before truncation: {raw:?}"
+    #[cfg(feature = "hyper")]
+    assert_eq!(
+        parse_status(&raw),
+        502,
+        "the buffered response is still replaceable: {raw:?}"
     );
-    assert!(
-        raw.to_ascii_lowercase().contains("transfer-encoding: chunked"),
-        "the client must have explicit chunked framing to detect truncation: {raw:?}"
-    );
+    #[cfg(not(feature = "hyper"))]
+    {
+        assert!(
+            raw.starts_with("HTTP/1.1 200"),
+            "upstream headers were committed before truncation: {raw:?}"
+        );
+        assert!(
+            raw.to_ascii_lowercase().contains("transfer-encoding: chunked"),
+            "the client must have explicit chunked framing to detect truncation: {raw:?}"
+        );
+    }
     assert!(
         !raw.ends_with("0\r\n\r\n"),
         "incomplete upstream body must not become a clean chunked response: {raw:?}"

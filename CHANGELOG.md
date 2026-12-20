@@ -196,6 +196,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The experimental Hyper backend holds the response headers while a
+  bounded `StreamBuffer` collects the body. An upstream read or filter
+  failure during buffering can now return an error before the client sees
+  a success status. Streaming resumes as soon as a filter releases the
+  buffered prefix. (#1620)
+
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
   beside delegation or routed credentials, and a header credential there is

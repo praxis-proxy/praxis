@@ -73,7 +73,7 @@ pub(super) async fn proxy(
     loop {
         attempts = attempts.saturating_add(1);
         match Box::pin(attempt(listener, &mut flight, &mut upload)).await {
-            Outcome::Answered(answer) => return Ok(Box::pin(response::commit(listener, flight, upload, *answer)).await),
+            Outcome::Answered(answer) => return Box::pin(response::commit(listener, flight, upload, *answer)).await,
             Outcome::Retry(_) if attempts < MAX_ATTEMPTS => {},
             Outcome::Retry(failure) | Outcome::Failed(failure) => return fail(flight, &failure).await,
             Outcome::Reply(reply) => return Ok(flight.reply(reply).await),
@@ -105,7 +105,11 @@ pub(super) enum Outcome {
 
 /// Answer the client with the proxy error for `failure`, or abort when the
 /// client is the one that failed.
-async fn fail(mut flight: Flight, failure: &Failure) -> Result<Response<ProxyBody>, ResponseAbort> {
+///
+/// # Errors
+///
+/// Returns [`ResponseAbort`] for a client that already disconnected.
+pub(super) async fn fail(mut flight: Flight, failure: &Failure) -> Result<Response<ProxyBody>, ResponseAbort> {
     if let Some(error_type) = failure.error_type() {
         flight.ctx.stamp_error_type(error_type);
     }

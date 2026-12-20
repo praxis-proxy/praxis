@@ -103,9 +103,26 @@ loop, the replay buffer, and error classification.
    response pipeline has run on the upstream head, so a rejection there
    becomes the client's response. Body chunks go through the response body
    filters in the same modes, and trailers through the trailer filters.
+   A bounded `StreamBuffer` also holds the final head until the body
+   completes or a filter returns `Release`. A read or filter error during
+   that wait can still replace the upstream response. A released prefix
+   is sent once and the rest streams as it arrives. A size limit alone
+   leaves the response streaming.
 6. **Completion.** Metrics, passive health, the retry budget release, the
    response-phase cleanup that feeds the circuit breaker, and the access log
    fallback run on every path, including a client that leaves mid-body.
+
+## Sizing buffered responses
+
+Each admitted HTTP request, including an HTTP/2 stream, holds a permit
+throughout buffering when a connection limit is configured. With listener
+`max_connections` set to 8 and an effective buffer cap of 4 MiB per
+response, up to 32 MiB of upstream payload can accumulate in those response
+buffers at once. Use the largest effective cap on that listener for this
+calculation. Set `runtime.max_connections` to bound concurrent requests
+across listeners. Both limits are unset by default, so a per-response cap
+alone gives no aggregate bound. Allow additional memory for transport
+queues, allocator overhead, filter output and other request state.
 
 ## Connection pool
 
