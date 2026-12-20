@@ -233,3 +233,44 @@ fn accept_max_listeners() {
 
     Config::from_yaml(&yaml).unwrap();
 }
+
+/// Put the upgrade policy on a listener in an otherwise valid configuration.
+fn upgrade_yaml(policy: &str) -> String {
+    super::test_utils::minimal_valid_yaml().replace(
+        "    filter_chains: [main]",
+        &format!("    filter_chains: [main]\n    upgrade_policy: {policy}"),
+    )
+}
+
+#[test]
+fn managed_websocket_limits_default_and_override() {
+    for (policy, session, operation) in [
+        ("{}", 3600, 300),
+        (
+            "{managed_websocket: {session_timeout_secs: 42, operation_timeout_secs: 9}}",
+            42,
+            9,
+        ),
+    ] {
+        let config = Config::from_yaml(&upgrade_yaml(policy)).unwrap();
+        let limits = config.listeners[0].upgrade_policy.as_ref().unwrap().managed_websocket;
+        assert_eq!(limits.session_timeout_secs.get(), session);
+        assert_eq!(limits.operation_timeout_secs.get(), operation);
+    }
+}
+
+#[test]
+fn managed_websocket_rejects_invalid_limits_and_unknown_fields() {
+    for field in [
+        "session_timeout_secs: 0",
+        "session_timeout_secs: 3601",
+        "operation_timeout_secs: 0",
+        "operation_timeout_secs: 301",
+        "other_timeout_secs: 1",
+    ] {
+        let policy = format!("{{managed_websocket: {{{field}}}}}");
+        let error = Config::from_yaml(&upgrade_yaml(&policy)).unwrap_err();
+        let (name, _) = field.split_once(':').unwrap();
+        assert!(error.to_string().contains(name), "{field} returned {error}");
+    }
+}
