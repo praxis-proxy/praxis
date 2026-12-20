@@ -11290,16 +11290,7 @@ fn http_authentication_is_refused_at_load() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_response_only_http_route_runs_after_a_classified_tool_call() {
-    let (_dir, path) = write_mixed_admission_fixture(
-        r#"    authentication: []
-    authorization:
-      pre_invocation: []
-      post_invocation:
-        - "authenticated: deny('response unavailable', 'test_response_unavailable')""#,
-        "",
-        "  - tool: echo\n    authorization:\n      pre_invocation: ['require(authenticated)']",
-        "",
-    );
+    let (_dir, path) = write_response_only_http_fixture();
     let filter = build_filter(path);
     assert!(
         matches!(filter.request_body_mode(), BodyMode::Stream),
@@ -11322,6 +11313,20 @@ async fn a_response_only_http_route_runs_after_a_classified_tool_call() {
         "x-policy-violation",
         "test_response_unavailable"
     ));
+}
+
+/// Configure an empty HTTP resolver list and a response rule alongside a tool route.
+fn write_response_only_http_fixture() -> (TempDir, String) {
+    write_mixed_admission_fixture(
+        r#"    authentication: []
+    authorization:
+      pre_invocation: []
+      post_invocation:
+        - "authenticated: deny('response unavailable', 'test_response_unavailable')""#,
+        "",
+        "  - tool: echo\n    authorization:\n      pre_invocation: ['require(authenticated)']",
+        "",
+    )
 }
 
 /// Write a single-issuer policy with an HTTP route and an entity route.
