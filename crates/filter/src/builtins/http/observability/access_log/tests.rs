@@ -841,7 +841,8 @@ fn build_record_reads_failover_origin_when_metadata_is_full() {
     for index in 0..crate::metadata::MAX_ENTRIES {
         ctx.filter_metadata.insert(format!("field.{index}"), "value").unwrap();
     }
-    assert!(ctx.filter_metadata.insert("lb.fallback_from", "web").is_err());
+    let rejected = ctx.filter_metadata.insert("lb.fallback_from", "web").unwrap_err();
+    assert_eq!(rejected.limit(), crate::MetadataLimit::EntryCount);
     ctx.extensions.insert(crate::extensions::FailoverOrigin("web".into()));
     let fields = [FieldToken::Metadata("lb.fallback_from".to_owned())];
     let record = build_record_from_fields(&fields, &ctx, 200, None, 0);
