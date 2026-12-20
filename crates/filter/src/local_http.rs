@@ -28,8 +28,10 @@ use crate::{FilterError, HttpFilterContext};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalCompatibility {
     /// Head, request, response and streaming response-body hooks support local traffic.
-    /// Policies that ran unwind in reverse order on the response, including
-    /// the policy that rejected a request before the handler was constructed.
+    /// Response hooks run in reverse order for policies whose request hook
+    /// ran and whose response conditions match, including a policy that
+    /// rejected the request. Cancellation can interrupt this sequence, so
+    /// keep required cleanup in a drop guard.
     /// Record whole-field header sets and removals with
     /// [`record_response_header_effects`].
     ///
