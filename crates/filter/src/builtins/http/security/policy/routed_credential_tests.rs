@@ -212,6 +212,13 @@ async fn metadata_written_from_a_body_does_not_change_the_credential() {
     assert!(matches!(action, FilterAction::Continue), "{action:?}");
 
     assert_eq!(credentials_sent(&ctx), [bearer()], "only the typed decision counts");
+    #[cfg(feature = "fallback-cluster")]
+    assert!(
+        ctx.extensions
+            .get::<crate::extensions::QueuedCredentialClusters>()
+            .is_some_and(|queued| queued.contains("openai")),
+        "failover must see the routed cluster of the queued credential"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

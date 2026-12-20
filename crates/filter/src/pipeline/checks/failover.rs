@@ -16,20 +16,22 @@ use super::{PipelineFilter, RejoinTarget, ResolvedBranch, control_flow::always_a
 // Checks
 // -----------------------------------------------------------------------------
 
-/// `credential_injection` ahead of a load balancer that can fail over.
+/// A credential binder ahead of a load balancer that can fail over.
 ///
 /// The credential is chosen for the routed cluster, so a failover would carry
 /// it to the fallback's upstream. The load balancer also refuses such a
 /// failover at runtime; this rejects the configuration up front.
 pub(in crate::pipeline) fn check_credentials_before_failover(filters: &[PipelineFilter], errors: &mut Vec<String>) {
-    let hit = source_may_precede_sink(filters, &|pf| pf.filter.name() == "credential_injection", &|pf| {
-        !pf.filter.fallback_clusters().is_empty()
-    });
+    let binds = |pf: &PipelineFilter| {
+        pf.filter.name() == "credential_injection"
+            || matches!(&pf.filter, crate::any_filter::AnyFilter::Http(filter) if filter.binds_route_credential())
+    };
+    let hit = source_may_precede_sink(filters, &binds, &|pf| !pf.filter.fallback_clusters().is_empty());
     if hit {
         errors.push(
-            "credential_injection runs before a load_balancer with a fallback_cluster; \
+            "a route credential binder or credential_injection runs before a load_balancer with a fallback_cluster; \
              the credential is chosen for the routed cluster and a failover would send it \
-             to the fallback. Place credential_injection after the load_balancer"
+             to the fallback. Place the credential filter after the load_balancer"
                 .to_owned(),
         );
     }
@@ -289,7 +291,22 @@ mod tests {
         super::tests::{conditional_branch, make_branch_with_filters, make_condition, make_terminal_branch},
         *,
     };
-    use crate::pipeline::test_filters::{noop_filter, terminal_filter};
+    use crate::pipeline::test_filters::{credential_binder, fallback_lb, noop_filter, terminal_filter};
+
+    #[test]
+    fn failover_must_precede_a_route_credential_binder() {
+        let mut filters = [
+            credential_binder("policy"),
+            fallback_lb("load_balancer", &["primary", "backup"], &["backup"]),
+        ];
+        let mut errors = Vec::new();
+        check_credentials_before_failover(&filters, &mut errors);
+        assert_eq!(errors.len(), 1);
+        filters.reverse();
+        errors.clear();
+        check_credentials_before_failover(&filters, &mut errors);
+        assert!(errors.is_empty());
+    }
 
     #[test]
     fn answering_filters_end_the_taken_path_before_failover() {

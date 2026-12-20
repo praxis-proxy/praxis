@@ -267,12 +267,10 @@ Validation rejects a config unless:
 A top-level cluster cannot set `fallback_cluster`. Inline outbound chains are
 held to the same rules.
 
-`credential_injection` must run after a `load_balancer` that can fail over.
-It picks its header for `ctx.cluster` when it runs; ahead of the load
-balancer that is the routed cluster, so a failover would send the routed
-cluster's secret to the fallback. Pipeline validation rejects that order,
-and the load balancer answers 503 rather than fail over with a credential
-queued for the routed cluster.
+Place `credential_injection` and any filter that binds a route credential
+after a `load_balancer` that can fail over. Pipeline validation rejects the
+reverse order. If a credential for the routed cluster is already queued,
+the load balancer refuses failover with 503.
 
 `circuit_breaker` must also run after such a `load_balancer`. Ahead of it,
 the breaker takes its token for the routed cluster, so the fallback's

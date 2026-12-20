@@ -414,10 +414,10 @@ impl RequestExtensions {
     }
 }
 
-/// The clusters a filter queued credentials for in `extra_request_headers`.
+/// The clusters a filter queued credentials for on the upstream request.
 ///
-/// `credential_injection` picks its header from `ctx.cluster` and records the
-/// cluster here. A callout staged at a cluster fails closed when any recorded
+/// Both `credential_injection` and route-bound policy credentials record
+/// their target here. A callout staged at a cluster fails closed when any recorded
 /// cluster differs from the staged one, so a chain that points `ctx.cluster`
 /// elsewhere and back cannot deliver another cluster's secret. A
 /// `load_balancer` failing over to its `fallback_cluster` fails closed the
