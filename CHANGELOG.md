@@ -208,10 +208,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Let each UID traverse the parent directories of its TLS keys and logs,
   append to existing logs and write to directories where it creates logs.
   Keep private keys at mode `0600`, owned by the effective UID.
-  If old and new pods run as different UIDs during a rolling update,
-  mount a separate key file for each UID. With one shared file, stop old
-  pods before changing ownership and restore the old owner before rollback.
-  Verify key rotation on each version that remains in service.
+  Mount separate keys for different UIDs during rolling updates and
+  rollbacks. A single shared key requires downtime in both directions.
+  Stop all pods using it, change its owner to the incoming UID, then
+  start the replacement pods. Verify rotation on every running version.
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
