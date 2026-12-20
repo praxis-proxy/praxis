@@ -282,12 +282,13 @@ impl CertWatcher {
 pub(crate) fn spawn_upstream(
     reload: UpstreamReload,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    file_hashes: Vec<Option<[u8; 32]>>,
 ) -> Result<(), TlsError> {
     let set = ReloadSet::Upstream(reload);
     start_upstream_watcher(
         || tokio::runtime::Builder::new_current_thread().enable_all().build(),
-        move || watch_loop(set, file_hashes, shutdown),
+        // A file can rotate and roll back while the initial material loads.
+        // Force the first poll to reload even if both snapshots would match.
+        move || watch_loop(set, Vec::new(), shutdown),
     )
 }
 

@@ -123,12 +123,9 @@ pub(crate) struct UpstreamEntry {
 }
 
 impl UpstreamEntry {
-    /// Create an entry: load the initial material, snapshot the baseline, and
-    /// spawn the watcher that keeps the slots current.
+    /// Load the initial material and start the watcher for both slots.
     fn new(paths: UpstreamPaths) -> Result<Arc<Self>, TlsError> {
-        let before = baseline_digests(&paths);
         let (client_cert, ca) = initial_material(&paths)?;
-        let baseline = startup_baseline(&paths, before);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         watcher::spawn_upstream(
             watcher::UpstreamReload {
@@ -137,7 +134,6 @@ impl UpstreamEntry {
                 paths: paths.clone(),
             },
             shutdown_rx,
-            baseline,
         )?;
         Ok(Arc::new(Self {
             paths,
@@ -146,21 +142,6 @@ impl UpstreamEntry {
             shutdown: Mutex::new(Some(shutdown_tx)),
         }))
     }
-}
-
-/// Force a first-poll reload if startup raced a rotation. Keeping the old
-/// baseline could hide a rollback to the files present before the load.
-fn startup_baseline(paths: &UpstreamPaths, before: Vec<Option<[u8; 32]>>) -> Vec<Option<[u8; 32]>> {
-    if before == baseline_digests(paths) {
-        before
-    } else {
-        Vec::new()
-    }
-}
-
-/// Fingerprint every watched file.
-fn baseline_digests(paths: &UpstreamPaths) -> Vec<Option<[u8; 32]>> {
-    paths.watched().iter().map(|path| watcher::file_digest(path)).collect()
 }
 
 /// Load the initial material for every configured slot.
@@ -341,23 +322,30 @@ mod tests {
         (tls, dir)
     }
 
-    #[test]
-    fn startup_rotation_does_not_mask_a_rollback() {
+    #[tokio::test]
+    async fn upstream_first_poll_recovers_a_rollback_during_startup() {
         let (tls, _dir) = hot_reload_config();
         let paths = UpstreamPaths::from_config(&tls);
-        let before = baseline_digests(&paths);
-        let replacement = gen_ca_file();
         let path = paths.ca_path().unwrap();
         let original = std::fs::read(path).unwrap();
+        let expected = CachedCaCerts::from_pem_file(path).unwrap();
+        let replacement = gen_ca_file();
         std::fs::copy(&replacement.ca_path, path).unwrap();
-        let _loaded = initial_material(&paths).unwrap();
-        let baseline = startup_baseline(&paths, before);
+        let (client_cert, ca) = initial_material(&paths).unwrap();
+        let slot = Arc::clone(ca.as_ref().unwrap());
+        assert_ne!(slot.load().der_certs(), expected.der_certs());
         std::fs::write(path, original).unwrap();
-        assert_ne!(
-            baseline,
-            baseline_digests(&paths),
-            "the first poll must detect rollback"
-        );
+
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        watcher::spawn_upstream(watcher::UpstreamReload { client_cert, ca, paths }, shutdown).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while slot.load().der_certs() != expected.der_certs() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first poll must load the restored CA without another file event");
+        stop.send(true).unwrap();
     }
 
     #[test]
@@ -376,12 +364,12 @@ mod tests {
     fn acquire_reuses_one_entry_for_the_same_paths() {
         let (tls, _dir) = hot_reload_config();
         let first = acquire(&tls).unwrap();
-        let first_cert = first.client_cert.as_ref().unwrap().load();
+        let first_cert = &first.client_cert.as_ref().unwrap().slot;
         let second = acquire(&tls).unwrap();
-        let second_cert = second.client_cert.as_ref().unwrap().load();
+        let second_cert = &second.client_cert.as_ref().unwrap().slot;
         assert!(
-            Arc::ptr_eq(&first_cert, &second_cert),
-            "the same paths must share one entry and one material instance"
+            Arc::ptr_eq(first_cert, second_cert),
+            "the same paths must share a slot across watcher updates"
         );
     }
 
