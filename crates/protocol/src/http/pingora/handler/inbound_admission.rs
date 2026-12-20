@@ -4,14 +4,16 @@
 //! Pre-pipeline inbound HTTP admission per [RFC 9110] and [RFC 9112].
 //!
 //! Rejects or canonicalizes malformed requests before filter execution:
-//! transfer codings, `Host`, path traversal, header normalization, and
-//! reserved internal header names.
+//! transfer codings, `Host`, path traversal, header normalization,
+//! reserved internal header names, and the fields a client's
+//! `Connection` header nominates.
 //!
 //! [RFC 9110]: https://datatracker.ietf.org/doc/html/rfc9110
 //! [RFC 9112]: https://datatracker.ietf.org/doc/html/rfc9112
 
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
+use praxis_core::reserved_headers::{HOP_BY_HOP_HEADERS, connection_tokens, is_connection_token_protected};
 use praxis_filter::Rejection;
 use tracing::{debug, warn};
 
@@ -38,6 +40,9 @@ pub(in crate::http) trait AdmissionRequest {
 
     /// Replace all values of a header with a single field value.
     fn set_header(&mut self, name: http::header::HeaderName, value: http::HeaderValue);
+
+    /// Remove every value of a header.
+    fn remove_header(&mut self, name: &http::header::HeaderName);
 }
 
 /// Admission over a Pingora [`Session`] (production path).
@@ -65,6 +70,10 @@ impl AdmissionRequest for SessionAdmission<'_> {
         let _remove = self.session.req_header_mut().remove_header(name.as_str());
         let _insert = self.session.req_header_mut().insert_header(name, value);
     }
+
+    fn remove_header(&mut self, name: &http::header::HeaderName) {
+        let _removed = self.session.req_header_mut().remove_header(name);
+    }
 }
 
 /// Run admission on a Pingora session before the request-phase pipeline.
@@ -83,6 +92,7 @@ pub(in crate::http) fn admit_inbound(request: &mut impl AdmissionRequest) -> Opt
         .or_else(|| reject_dot_dot_path(request.path()))
         .or_else(|| normalize_request_headers(request))
         .or_else(|| reject_reserved_client_headers(request.headers()))
+        .or_else(|| consume_connection_nominations(request))
 }
 
 // -----------------------------------------------------------------------------
@@ -371,6 +381,70 @@ fn reject_reserved_client_headers(headers: &http::HeaderMap) -> Option<Rejection
 }
 
 // -----------------------------------------------------------------------------
+// Connection nominations
+// -----------------------------------------------------------------------------
+
+/// Remove the fields the client's `Connection` header nominates, and those
+/// nominations, before any filter runs ([RFC 9110 Section 7.6.1]).
+///
+/// The upstream hop strips nominated fields again, after filters. Consuming
+/// them here keeps that late strip from removing a header a filter set, such
+/// as an injected `Authorization` or an asserted identity header. Standard
+/// hop-by-hop names and `close` stay in `Connection` for keep-alive and
+/// upgrade handling. Protected names ([`is_connection_token_protected`]) are
+/// never removed, as on the upstream hop.
+///
+/// [RFC 9110 Section 7.6.1]: https://datatracker.ietf.org/doc/html/rfc9110#section-7.6.1
+fn consume_connection_nominations(request: &mut impl AdmissionRequest) -> Option<Rejection> {
+    let (options, nominated) = connection_nominations(request.headers())?;
+    debug!(count = nominated.len(), "removing Connection-nominated request headers");
+    for name in &nominated {
+        request.remove_header(name);
+    }
+    let Some(options) = options else {
+        request.remove_header(&http::header::CONNECTION);
+        return None;
+    };
+    let Ok(value) = http::HeaderValue::from_str(&options) else {
+        return Some(Rejection::status(400));
+    };
+    request.set_header(http::header::CONNECTION, value);
+    None
+}
+
+/// The `Connection` options to keep (joined, `None` when there are none)
+/// and the nominated fields to remove, or `None` when `Connection` names
+/// nothing but options.
+fn connection_nominations(headers: &http::HeaderMap) -> Option<(Option<String>, Vec<http::header::HeaderName>)> {
+    let mut options = Vec::new();
+    let mut nominated = Vec::new();
+    let mut consumed = false;
+    for token in headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .flat_map(connection_tokens)
+    {
+        if is_connection_option(token) {
+            options.push(token);
+            continue;
+        }
+        consumed = true;
+        if !is_connection_token_protected(token)
+            && let Ok(name) = http::header::HeaderName::from_bytes(token.as_bytes())
+        {
+            nominated.push(name);
+        }
+    }
+    consumed.then(|| ((!options.is_empty()).then(|| options.join(", ")), nominated))
+}
+
+/// Whether a `Connection` token is kept for the proxy's own handling: a
+/// standard hop-by-hop name (`keep-alive`, `upgrade`, `te`, ...) or `close`.
+fn is_connection_option(token: &str) -> bool {
+    token.eq_ignore_ascii_case("close") || HOP_BY_HOP_HEADERS.iter().any(|name| token.eq_ignore_ascii_case(name))
+}
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -410,6 +484,10 @@ mod tests {
         fn set_header(&mut self, name: http::header::HeaderName, value: http::HeaderValue) {
             self.headers.remove(&name);
             self.headers.insert(name, value);
+        }
+
+        fn remove_header(&mut self, name: &http::header::HeaderName) {
+            self.headers.remove(name);
         }
     }
 
@@ -1007,5 +1085,98 @@ mod tests {
             Some(400),
             "reserved header rejects only after earlier checks pass"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Connection nominations
+    // -------------------------------------------------------------------------
+
+    fn admit_headers(pairs: &[(&'static str, &'static str)]) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::HOST, http::HeaderValue::from_static("x"));
+        for (name, value) in pairs {
+            headers.append(*name, http::HeaderValue::from_static(value));
+        }
+        assert!(
+            admit(http::Version::HTTP_11, "/", &mut headers).is_none(),
+            "{pairs:?} must be admitted"
+        );
+        headers
+    }
+
+    #[test]
+    fn connection_nominated_fields_are_removed() {
+        let headers = admit_headers(&[
+            ("connection", "Authorization, keep-alive"),
+            ("connection", "X-Auth-User-Id, x-absent"),
+            ("authorization", "Bearer client"),
+            ("x-auth-user-id", "mallory"),
+            ("x-keep", "1"),
+        ]);
+
+        assert!(!headers.contains_key("authorization"), "nominated field removed");
+        assert!(!headers.contains_key("x-auth-user-id"), "nominated field removed");
+        assert_eq!(headers["x-keep"], "1", "other fields are kept");
+        assert_eq!(
+            headers.get_all("connection").iter().collect::<Vec<_>>(),
+            ["keep-alive"],
+            "nominations are consumed, so a field set later is not removed"
+        );
+    }
+
+    #[test]
+    fn connection_with_only_field_nominations_is_removed() {
+        let headers = admit_headers(&[("connection", "authorization"), ("authorization", "Bearer client")]);
+
+        assert!(!headers.contains_key("authorization"), "nominated field removed");
+        assert!(!headers.contains_key("connection"), "an empty Connection is dropped");
+    }
+
+    #[test]
+    fn connection_options_and_protected_fields_are_kept() {
+        let headers = admit_headers(&[
+            ("connection", "Upgrade, close, x-forwarded-for, content-length"),
+            ("upgrade", "websocket"),
+            ("x-forwarded-for", "192.0.2.1"),
+            ("content-length", "0"),
+        ]);
+
+        assert_eq!(
+            headers["upgrade"], "websocket",
+            "upgrade is handled on the upstream hop"
+        );
+        assert_eq!(headers["x-forwarded-for"], "192.0.2.1", "protected field kept");
+        assert_eq!(headers["content-length"], "0", "protected field kept");
+        assert_eq!(headers["connection"], "Upgrade, close", "options stay as sent");
+    }
+
+    #[test]
+    fn connection_without_field_nominations_is_untouched() {
+        let headers = admit_headers(&[("connection", "Keep-Alive"), ("connection", "close")]);
+
+        assert_eq!(
+            headers.get_all("connection").iter().collect::<Vec<_>>(),
+            ["Keep-Alive", "close"],
+            "no rewrite when nothing is nominated"
+        );
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn session_connection_nominations_are_consumed() {
+        let mut session = session_for(
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Authorization\r\n\
+             Authorization: Bearer client\r\nX-Keep: 1\r\n\r\n",
+        )
+        .await;
+
+        assert!(
+            admit_session(&mut session).is_none(),
+            "a nominating request is admitted"
+        );
+        let header = session.req_header();
+        assert!(header.headers.get("authorization").is_none(), "nominated field removed");
+        assert_eq!(header.headers["x-keep"], "1", "other fields are kept");
+        assert_eq!(header.headers["connection"], "keep-alive", "only the option stays");
     }
 }

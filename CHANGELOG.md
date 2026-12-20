@@ -404,6 +404,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   credential it replaced. These policies now buffer and classify the request
   body, so they need the protocol classifier for MCP routes, and they refuse
   `authorization:` on an `http:` route at load, as other entity policies do.
+- Inbound admission now removes the fields an HTTP/1 client's `Connection`
+  header nominates, and drops those nominations, before any filter runs
+  (RFC 9110 Section 7.6.1). Before, the nominations were applied only on the
+  upstream hop, after filters, so `Connection: authorization` or
+  `Connection: x-auth-user-id` removed a header that `policy`,
+  `credential_injection` or `headers` had set for the upstream. `close` and
+  the standard hop-by-hop names stay in `Connection`; `Host`,
+  `Content-Length`, `Forwarded` and `x-forwarded-*` are still never removed.
+  Filters no longer see a nominated field, so a credential sent in one is
+  not available to authentication.
 
 ## [0.9.0-beta] - 2026-12-14
 
