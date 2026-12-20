@@ -11198,6 +11198,32 @@ fn read_write_prompt_and_resource_response_policies_do_not_warn() {
 }
 
 #[test]
+fn a_later_http_route_is_checked_for_request_authorization() {
+    let (_dir, path) = write_entity_config_with_routes(
+        r#"routes:
+  - http:
+      path_prefix: /mcp
+  - tool: echo
+    authorization:
+      pre_invocation: [allow]
+  - http:
+      path_prefix: /other
+    authorization:
+      pre_invocation: [allow]
+"#,
+    );
+    let error = try_build_filter(path)
+        .err()
+        .expect("the second HTTP route declares request authorization");
+    assert!(
+        error
+            .to_string()
+            .contains("`routes[2]` selects `http:` with `authorization.pre_invocation`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_http_route_beside_entity_routes_is_refused_at_load() {
     for entity in [
         "  - tool: echo\n    result: { ssn: 'str | mask(2)' }",
