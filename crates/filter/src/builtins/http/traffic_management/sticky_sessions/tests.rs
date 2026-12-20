@@ -301,9 +301,8 @@ fn request_session_key_reads_fallback_key_without_primary_metadata() {
         "same-cluster pinned hit records no key"
     );
 
-    ctx.filter_metadata
-        .insert(FALLBACK_FROM_KEY, "primary")
-        .expect("entry must fit in the filter's metadata");
+    ctx.extensions.insert(FailoverOrigin("primary".into()));
+    assert!(ctx.filter_metadata.get("lb.fallback_from").is_none());
 
     assert_eq!(
         StickySessionsFilter::request_session_key(&cfg, &ctx, "backend").as_deref(),
