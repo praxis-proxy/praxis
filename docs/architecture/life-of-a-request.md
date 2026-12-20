@@ -113,9 +113,12 @@ order during the pre-read. A later `SkipTo` cannot undo those calls. The
 handler forwards the buffered body without repeating those hooks. If
 `on_request` raises the mode to `StreamBuffer`, the handler buffers the
 body during upload instead. For streaming requests, body hooks run as
-chunks arrive after `on_request`. A hook that returns
-`BodyDone` receives no further chunks of that body. `SizeLimit` enforces a
-byte ceiling even when no filter needs body access.
+chunks arrive after `on_request`.
+
+Returning `BodyDone` marks the filter complete for the current attempt.
+Pingora clears that mark on retry, so the hook can run again on replayed
+chunks. `SizeLimit` enforces a byte ceiling even when no filter needs body
+access.
 
 ## Upstream Selection and Request
 

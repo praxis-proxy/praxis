@@ -84,8 +84,9 @@ Response:  [F0] <- [F1] <- [F2] <- [F3] <- upstream
 An HTTP body can arrive in several chunks. For each chunk, the pipeline
 calls eligible `on_request_body` hooks in forward order or `on_response_body`
 hooks in reverse order. A hook can return `BodyDone` when it needs no more
-data. The pipeline then skips that filter for the remaining chunks of that
-body. See [Body Buffering](body-buffering.md) for delivery modes.
+data. The pipeline skips that filter for the remaining chunks of the attempt.
+On retry, Pingora clears the request body completion marks before replaying
+chunks. See [Body Buffering](body-buffering.md) for delivery modes.
 
 [Life of a Request](life-of-a-request.md) walks through every step.
 
