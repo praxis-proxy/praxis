@@ -201,7 +201,10 @@ mod tests {
 
     #[test]
     fn conditions_see_only_the_surviving_values_in_the_snapshot() -> Result<(), &'static str> {
-        use crate::{condition::HeaderSource as _, context::EffectiveHeaders};
+        use crate::{
+            condition::{ConditionError, HeaderSource as _},
+            context::EffectiveHeaders,
+        };
 
         let mut request = make_request(Method::POST, "/");
         let name = HeaderName::from_static("x-locale");
@@ -213,8 +216,14 @@ mod tests {
             .pre_read_mutations
             .push(TrustedHeaderMutation::Add(name.clone(), "fr".to_owned()));
         pass.headers.commit_hook(pass.ctx);
-        assert!(EffectiveHeaders(pass.ctx).header(&name).is_err());
-        assert!(EffectiveHeaders(pass.ctx).contains(&name).is_err());
+        assert!(matches!(
+            EffectiveHeaders(pass.ctx).header(&name),
+            Err(ConditionError::AmbiguousHeader { header }) if header == name
+        ));
+        assert!(matches!(
+            EffectiveHeaders(pass.ctx).contains(&name),
+            Err(ConditionError::AmbiguousHeader { header }) if header == name
+        ));
 
         let opaque = HeaderValue::from_bytes(&[0xFF]).map_err(|_error| "invalid fixture")?;
         for value in [opaque, HeaderValue::from_static("es")] {
