@@ -176,8 +176,8 @@ Condition syntax is in
 
 ### Body-phase conditions in StreamBuffer mode
 
-Body-inspecting filters use `BodyMode::StreamBuffer`, so their body hooks
-run in pre-read, before the request phase. There, a body filter's
+When the planner selects `BodyMode::StreamBuffer`, body hooks run in
+pre-read, before the request phase. There, a body filter's
 `conditions.headers` are evaluated against the *effective* request headers:
 the original request overlaid with headers that earlier pre-read filters
 promoted from the body (in prior passes and earlier in the same pass).

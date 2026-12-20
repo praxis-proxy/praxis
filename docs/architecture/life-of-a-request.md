@@ -11,7 +11,8 @@ How one HTTP request moves through Praxis, from accept to response.
 3. The handler loads a pipeline snapshot from
    `ArcSwap`, pinned for this request's lifetime.
 4. The handler selects a body mode for this request and runs request-head
-   hooks. With `StreamBuffer`, it pre-reads the body before `on_request`.
+   hooks. If the initial mode is `StreamBuffer`, it pre-reads the body
+   before `on_request`.
 5. The pipeline checks conditions, runs `on_request` and evaluates branches
    in forward order. During this step, `router` sets `ctx.cluster` and
    `load_balancer` sets `ctx.upstream`.
@@ -100,16 +101,19 @@ The pipeline clears filter results before moving to another filter.
 
 Before reading the body, the handler selects a delivery mode for each
 request. `request_body_mode_for(&request)` excludes filters whose conditions
-rule them out based on the original method or path. The response mode comes
-from the pipeline's static `BodyCapabilities`. See
+rule them out based on the original method or path. The pipeline's static
+`BodyCapabilities` supply the initial response mode. Filters can raise either
+mode at runtime. See
 [Request-specific planning][planning].
 
 [planning]: body-buffering.md#request-specific-planning
 
-With `StreamBuffer`, request body hooks run in forward order during the
-pre-read. A later `SkipTo` cannot undo those calls. The handler forwards the
-buffered body without running those hooks again. For streaming requests,
-body hooks run as chunks arrive after `on_request`. A hook that returns
+When the planner selects `StreamBuffer`, request body hooks run in forward
+order during the pre-read. A later `SkipTo` cannot undo those calls. The
+handler forwards the buffered body without repeating those hooks. If
+`on_request` raises the mode to `StreamBuffer`, the handler buffers the
+body during upload instead. For streaming requests, body hooks run as
+chunks arrive after `on_request`. A hook that returns
 `BodyDone` receives no further chunks of that body. `SizeLimit` enforces a
 byte ceiling even when no filter needs body access.
 
