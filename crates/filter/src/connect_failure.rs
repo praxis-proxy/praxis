@@ -8,7 +8,10 @@ use std::sync::Arc;
 use http::{HeaderMap, HeaderName};
 use praxis_core::connectivity::Upstream;
 
-use crate::{FilterError, Request, RequestExtensions, UpstreamForwardedEndpoint, extensions::BoundUpstream};
+use crate::{
+    FilterError, Request, RequestExtensions, UpstreamForwardedEndpoint,
+    extensions::{BoundUpstream, SelectedClusterApplication},
+};
 
 /// A failed connection, before this request has been forwarded to any upstream.
 ///
@@ -43,6 +46,8 @@ pub struct ConnectFailureTarget {
     pub headers_to_set: HeaderMap,
     /// Replacement origin-form path rewrite, or `None` to preserve the existing rewrite.
     pub rewritten_path: Option<String>,
+    /// Declared application metadata for this destination only.
+    application: Option<SelectedClusterApplication>,
 }
 
 impl ConnectFailureTarget {
@@ -55,6 +60,27 @@ impl ConnectFailureTarget {
             headers_to_remove: Vec::new(),
             headers_to_set: HeaderMap::new(),
             rewritten_path: None,
+            application: None,
+        }
+    }
+
+    /// Use the replacement cluster's protocol, provider and input modalities.
+    /// Without this call the replacement is untagged.
+    pub fn set_application(&mut self, options: &praxis_core::config::ClusterHttpOptions) {
+        self.application = SelectedClusterApplication::new(
+            options.application_protocol.clone(),
+            options.application_provider.clone(),
+            (!options.input_modalities.is_empty()).then(|| Arc::new(options.input_modalities.clone())),
+        );
+    }
+
+    /// Install the replacement's application metadata in the adapter's response context.
+    #[doc(hidden)]
+    pub fn publish_application(&mut self, extensions: &mut RequestExtensions) {
+        if let Some(application) = self.application.take() {
+            extensions.insert(application);
+        } else {
+            extensions.remove::<SelectedClusterApplication>();
         }
     }
 }
@@ -121,6 +147,33 @@ impl ConnectFailureHandlerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_publishes_its_own_provider_and_can_clear_it() {
+        let upstream = Upstream {
+            address: Arc::from("backup:443"),
+            authority: None,
+            base_path: None,
+            tls: None,
+            connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        };
+        let mut target = ConnectFailureTarget::new("backup", upstream);
+        let mut extensions = RequestExtensions::new();
+        target.set_application(&praxis_core::config::ClusterHttpOptions {
+            application_provider: Some(Arc::from("west")),
+            ..Default::default()
+        });
+        target.publish_application(&mut extensions);
+        assert_eq!(
+            extensions
+                .get::<SelectedClusterApplication>()
+                .and_then(SelectedClusterApplication::provider),
+            Some("west")
+        );
+        target.set_application(&praxis_core::config::ClusterHttpOptions::default());
+        target.publish_application(&mut extensions);
+        assert!(extensions.get::<SelectedClusterApplication>().is_none());
+    }
 
     #[test]
     fn a_handler_can_be_consumed_only_once() -> Result<(), FilterError> {

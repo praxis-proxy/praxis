@@ -37,6 +37,25 @@ fn example_replays_a_post_body_on_the_compatible_backup() {
 }
 
 #[test]
+fn backup_response_does_not_inherit_the_failed_clusters_provider() {
+    let backend = start_echo_backend();
+    let (_reservation, primary) = praxis_test_utils::refusing_addr();
+    let mut config = configuration(primary.port(), backend.port());
+    let lb = format!(
+        "filter: load_balancer\nclusters:\n  - name: primary\n    endpoints: ['{primary}']\n    http: {{application_provider: east}}"
+    );
+    config.filter_chains[0].filters.push(serde_yaml::from_str(&lb).unwrap());
+    let proxy = start_proxy_with_registry(&config, &router::registry().unwrap());
+    let response = http_send(
+        proxy.addr(),
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(parse_status(&response), 200);
+    assert_eq!(parse_header(&response, "x-example-cluster").as_deref(), Some("backup"));
+    assert_eq!(parse_header(&response, "x-example-provider"), None);
+}
+
+#[test]
 fn example_replaces_destination_headers_before_forwarding() {
     let backend = start_header_echo_backend();
     let config = configuration(free_port(), backend.port());

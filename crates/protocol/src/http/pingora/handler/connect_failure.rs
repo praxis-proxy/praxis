@@ -104,10 +104,8 @@ fn validate(target: &ConnectFailureTarget) -> Result<(), String> {
 }
 
 /// Replace routing and transport state while retaining the original retry policy and admission budget.
-fn install(ctx: &mut PingoraRequestCtx, target: ConnectFailureTarget) {
-    if let Some(primary) = ctx.cluster.as_deref().filter(|name| *name != target.cluster.as_ref()) {
-        praxis_filter::CircuitBreakerFilter::record_reselection_failure(&mut ctx.filter_state, primary);
-    }
+fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
+    replace_cluster_state(ctx, &mut target);
     ctx.selected_endpoint_index = ctx
         .pinned_pipeline
         .as_ref()
@@ -135,6 +133,14 @@ fn install(ctx: &mut PingoraRequestCtx, target: ConnectFailureTarget) {
     ctx.dial_plan = None;
     if target.rewritten_path.is_some() {
         ctx.rewritten_path = target.rewritten_path;
+    }
+}
+
+/// Settle admission for the failed cluster and publish the new selection.
+fn replace_cluster_state(ctx: &mut PingoraRequestCtx, target: &mut ConnectFailureTarget) {
+    target.publish_application(&mut ctx.extensions);
+    if let Some(primary) = ctx.cluster.as_deref().filter(|name| *name != target.cluster.as_ref()) {
+        praxis_filter::CircuitBreakerFilter::record_reselection_failure(&mut ctx.filter_state, primary);
     }
 }
 

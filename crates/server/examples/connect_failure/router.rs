@@ -60,8 +60,12 @@ impl HttpFilter for Router {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        let provider = ctx.selected_application_provider().map(str::to_owned);
         if let (Some(cluster), Some(Response { headers, .. })) = (&ctx.cluster, &mut ctx.response_header) {
             headers.insert("x-example-cluster", cluster.parse()?);
+            if let Some(provider) = provider {
+                headers.insert("x-example-provider", provider.parse()?);
+            }
         }
         Ok(FilterAction::Continue)
     }

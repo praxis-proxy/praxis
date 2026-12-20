@@ -26,7 +26,10 @@ response cannot change that result. The callback must check backup admission
 because the pipeline does not run the backup's circuit breaker.
 
 `ConnectFailureTarget` supplies the replacement cluster and full `Upstream`,
-including TLS, authority, connection settings and base path. Old endpoint
+including TLS, authority, connection settings and base path. Call
+`target.set_application(&cluster.http)` when the backup declares application
+metadata. Otherwise the handoff clears the previous protocol, provider and
+input modalities before response filters run. Old endpoint
 selection and SNI state are discarded. Its header removals run before its
 replacement headers; both the replay source and the response-phase request
 snapshot receive the change. A supplied `rewritten_path` replaces the earlier
