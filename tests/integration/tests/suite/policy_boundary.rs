@@ -206,6 +206,21 @@ fn declared_json_suffix_denies_unreadable_completion_on_the_wire() {
 }
 
 #[test]
+fn inference_output_check_accepts_empty_h2_event_stream_without_content_length() {
+    let (_dir, policy) = policy_file("require(completion.tokens.total > 100)");
+    let backend = super::response_body_end_of_stream::empty_event_stream_backend();
+    let mut config = proxy_config(free_port(), backend, &policy);
+    let filters = &mut config.filter_chains.first_mut().expect("proxy chain").filters;
+    let balancer = filters.last_mut().expect("load balancer");
+    balancer.config["clusters"][0]["http"]["version"] = serde_yaml::Value::String("h2".to_owned());
+    let proxy = start_proxy(&config);
+    let (response, body) = request_response(proxy.addr());
+    assert_eq!(response.status, Some(200), "the final headers carry no events");
+    assert!(has_header(&response, "content-type", "text/event-stream"));
+    assert!(body.is_empty());
+}
+
+#[test]
 fn inference_output_check_withholds_sse_from_a_request_for_json() {
     let (_dir, policy) = policy_file("authenticated: deny('withheld', 'output_withheld')");
     let (listener, backend_port) = bind_unique_port();

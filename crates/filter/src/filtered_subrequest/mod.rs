@@ -1710,7 +1710,9 @@ impl FilteredSubrequestExecutor {
                                 .map_err(|error| -> FilterError { format!("invalid upstream status: {error}").into() })?;
                             response_header.headers.clone_from(&headers);
                             filter_ctx.response_header = Some(&mut response_header);
+                            filter_ctx.upstream_head_ended_stream = response.body.is_done();
                             let response_action = pipeline.execute_http_response(&mut filter_ctx).await?;
+                            filter_ctx.upstream_head_ended_stream = false;
                             if let FilterAction::Reject(rejection) = response_action {
                                 response.body.cancel().await;
                                 return Ok(RawResponse::Rejected(rejection));

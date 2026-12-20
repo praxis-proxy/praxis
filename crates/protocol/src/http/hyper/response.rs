@@ -110,7 +110,9 @@ pub(super) async fn head(
     }
 
     flight.ctx.response_phase_done = true;
+    flight.ctx.upstream_head_ended_stream = session.response_body_ended();
     let ran = Box::pin(run_filters(flight, &mut head.response)).await;
+    flight.ctx.upstream_head_ended_stream = false;
     match settle(listener, flight, session, head, ran) {
         Outcome::Answered(answer) if !answer.bodyless => Box::pin(read_first(listener, flight, *answer)).await,
         other
