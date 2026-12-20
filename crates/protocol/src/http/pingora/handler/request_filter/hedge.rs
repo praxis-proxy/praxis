@@ -575,7 +575,7 @@ fn observe(plan: &AttemptPlan, address: &str, status: Option<u16>, transport_fau
         return;
     };
     let endpoint_fault = match status {
-        Some(code) => code >= 500,
+        Some(code) => code >= 500 && code != 508,
         None => transport_fault,
     };
     if endpoint_fault

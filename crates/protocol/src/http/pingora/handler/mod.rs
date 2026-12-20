@@ -954,6 +954,23 @@ mod tests {
     }
 
     #[test]
+    fn passive_health_ignores_loop_responses_without_resetting_failures() {
+        let (pipeline, mut ctx) = make_passive_scenario(Some(2), Some(1));
+        let entry = pipeline.health_registry().unwrap().get("test-cluster").unwrap();
+        for status in [500, 508, 508] {
+            ctx.upstream_response_status = Some(status);
+            health_util::record_passive_health(&pipeline, None, &ctx);
+            assert!(entry.endpoints()[0].is_healthy(), "a 508 must not eject an endpoint");
+        }
+        ctx.upstream_response_status = Some(500);
+        health_util::record_passive_health(&pipeline, None, &ctx);
+        assert!(
+            !entry.endpoints()[0].is_healthy(),
+            "a 508 must not clear prior failures"
+        );
+    }
+
+    #[test]
     fn passive_health_status_below_500_is_success() {
         let (pipeline, mut ctx) = make_passive_scenario(Some(2), Some(1));
         ctx.upstream_response_status = Some(499);

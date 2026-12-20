@@ -352,6 +352,8 @@ impl HttpFilter for CircuitBreakerFilter {
         let breaker = &active.breaker;
 
         match ctx.response_header.as_ref() {
+            // A forwarding loop says nothing about the selected endpoint's health.
+            Some(resp) if resp.status == http::StatusCode::LOOP_DETECTED => breaker.release(token),
             Some(resp) if resp.status.is_server_error() => {
                 warn!(cluster = %active.cluster, "recording upstream failure");
                 breaker.record_failure(token);
