@@ -1279,7 +1279,6 @@ coverage-check: ## fail if line coverage is under COVERAGE_MIN
 ##@ Dev
 setup-hooks: ## install the git pre-commit hook (runs make lint)
 	@.hooks/setup
-	@echo "Git hooks installed."
 
 # -------------------------------------------------------------------
 # Dev tools

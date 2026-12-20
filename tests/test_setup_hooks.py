@@ -76,6 +76,18 @@ class SetupHooksTests(unittest.TestCase):
         self.command(self.linked, "git", "hook", "run", "pre-commit")
         self.assertEqual((self.linked / "executed").read_text().strip(), self.linked.name)
 
+    def test_worktree_override_explains_how_to_install_the_shared_hook(self):
+        self.command(self.main, "git", "config", "extensions.worktreeConfig", "true")
+        self.command(self.linked, "git", "config", "--worktree", "core.hooksPath", ".hooks")
+        output = self.command(self.linked, "make", "setup-hooks")
+        self.assertIn("This worktree already uses .hooks", output)
+        self.assertIn("run make setup-hooks from a worktree without core.hooksPath", output)
+        self.assertNotIn("Git hooks installed", output)
+        self.assertFalse(self.hook.exists())
+        self.command(self.main, "make", "setup-hooks")
+        self.command(self.main, "git", "hook", "run", "pre-commit")
+        self.assertEqual((self.main / "executed").read_text().strip(), self.main.name)
+
     def test_tracked_hook_directory_is_already_configured(self):
         self.command(self.main, "git", "config", "core.hooksPath", ".hooks")
         self.command(self.linked, "make", "setup-hooks")

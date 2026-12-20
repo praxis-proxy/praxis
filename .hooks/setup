@@ -10,7 +10,11 @@ refuse() {
 
 if configured=$(git config --get core.hooksPath); then
     case ${configured%/} in
-        .hooks|./.hooks) exit 0 ;;
+        .hooks|./.hooks)
+            echo "This worktree already uses .hooks."
+            echo "For shared setup, run make setup-hooks from a worktree without core.hooksPath."
+            exit 0
+            ;;
         *) refuse "core.hooksPath is set" ;;
     esac
 fi
@@ -33,3 +37,4 @@ elif [[ -e $hook ]]; then
 fi
 chmod 755 "$temp"
 mv -f "$temp" "$hook"
+echo "Git hooks installed."
