@@ -135,9 +135,10 @@ response. `response_conditions` on the filter entry can gate it further on
 response status or headers (`crates/filter/src/pipeline/http.rs`).
 
 Response body filters also run in reverse, with the same `BodyMode` logic
-as the request body and the same `BodyDone` skipping. This phase is
-synchronous: `on_response_body` is a plain `fn` on the `HttpFilter` trait,
-so response body filters cannot await.
+as the request body and the same `BodyDone` skipping. Response body hooks
+can await; [Response Body Hooks](payload-processing.md#response-body-hooks)
+covers their timeouts, cancellation, and what they can change once the
+response head is sent.
 
 Pingora then sends the response, returns the upstream connection to the
 pool, and the request's `Arc` guard on the pipeline snapshot is released.

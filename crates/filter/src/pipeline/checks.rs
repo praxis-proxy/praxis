@@ -3498,7 +3498,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: protocol.map(str::to_owned),
                 application_provider: provider.map(str::to_owned),
             }),

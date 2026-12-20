@@ -1205,7 +1205,7 @@ fn parse_config_fields(s: &syn::ItemStruct) -> Option<Vec<RawField>> {
 }
 
 /// Extract the concatenated doc comment from attributes.
-fn extract_doc_comment(attrs: &[syn::Attribute]) -> String {
+pub(crate) fn extract_doc_comment(attrs: &[syn::Attribute]) -> String {
     let lines: Vec<String> = attrs
         .iter()
         .filter_map(|attr| {

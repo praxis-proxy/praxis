@@ -46,6 +46,10 @@ jobs:
       - name: Set up Rust
         uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
+      # The test profile inherits dev. Keep file and line numbers in backtraces.
+      - name: Limit debug info to line tables
+        run: echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+
       - name: Integration tests
         run: make test-integration
 
