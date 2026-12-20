@@ -41,6 +41,9 @@ impl<'a, 'r> PreReadHeaderPass<'a, 'r> {
         mode: PreReadHeaderMode,
         cached: &'a mut PreReadRequestHeaders,
     ) -> Self {
+        if matches!(mode, PreReadHeaderMode::FilteredSubrequest) {
+            ctx.start_filtered_pre_read();
+        }
         let headers = PreReadHeaders::new(ctx, mode, cached.0.take());
         Self { ctx, headers, cached }
     }
@@ -293,6 +296,38 @@ mod tests {
             mutation.apply_to(&mut forwarded);
         }
         assert_eq!(snapshot, forwarded);
+        Ok(())
+    }
+
+    #[test]
+    fn subrequest_pending_extras_replace_even_after_an_unrelated_write() -> Result<(), &'static str> {
+        use crate::PendingHeaderResult;
+
+        let mut request = make_request(Method::POST, "/");
+        let name = HeaderName::from_static("x-locale");
+        request.headers.insert(name.clone(), HeaderValue::from_static("en"));
+        let mut ctx = make_filter_context(&request);
+        let mut cache = PreReadRequestHeaders::default();
+        let mut pass = PreReadHeaderPass::new(&mut ctx, PreReadHeaderMode::FilteredSubrequest, &mut cache);
+        let expected = PendingHeaderResult::Value("fr".to_owned());
+        pass.ctx.extra_request_headers.push(("x-locale".into(), "fr".into()));
+        assert_eq!(
+            pass.ctx.request_header_change(&name).map_err(|_error| "first lookup")?,
+            expected
+        );
+        pass.ctx.extra_request_headers.clear();
+        pass.ctx
+            .extra_request_headers
+            .push(("x-other".into(), "changed".into()));
+        pass.headers.commit_hook(pass.ctx);
+        let snapshot = pass.headers.request().ok_or("missing snapshot")?;
+        let mut scoped = pass.ctx.lend_pre_read_request(snapshot);
+        let hook = scoped.as_mut();
+        hook.extra_request_headers.push(("x-locale".into(), "fr".into()));
+        assert_eq!(
+            hook.pending_header_value(&name).map_err(|_error| "second lookup")?,
+            expected
+        );
         Ok(())
     }
 

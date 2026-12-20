@@ -678,6 +678,14 @@ impl StreamDeadlineCap {
 /// stays with its request context when extensions are loaned to subrequests.
 const PRE_READ_HEADERS_STATE: usize = usize::MAX;
 
+/// Header semantics before and after a body hook commits its first write.
+enum PreReadHeaderState {
+    /// No snapshot yet. Generic extras replace rather than append.
+    FilteredStart,
+    /// The effective snapshot and its ordered forwarding log.
+    Applied(Arc<AppliedPreReadHeaders>),
+}
+
 /// Mutations already visible in the request passed to the current body hook.
 #[derive(Clone)]
 pub(crate) struct AppliedPreReadHeaders {
@@ -1511,17 +1519,49 @@ impl HttpFilterContext<'_> {
             .collect()
     }
 
+    /// Use replacement semantics before the first subrequest hook commits a header.
+    pub(crate) fn start_filtered_pre_read(&mut self) {
+        self.filter_state
+            .insert(PRE_READ_HEADERS_STATE, Box::new(PreReadHeaderState::FilteredStart));
+    }
+
+    /// Forwarding semantics and provenance of the active body pre-read.
+    fn pre_read_header_state(&self) -> Option<&PreReadHeaderState> {
+        self.filter_state.get(&PRE_READ_HEADERS_STATE)?.downcast_ref()
+    }
+
     /// Retrieve provenance for the active pre-read, when a hook changed headers.
     fn applied_pre_read_headers(&self) -> Option<&AppliedPreReadHeaders> {
-        self.filter_state
-            .get(&PRE_READ_HEADERS_STATE)?
-            .downcast_ref::<Arc<AppliedPreReadHeaders>>()
-            .map(Arc::as_ref)
+        match self.pre_read_header_state()? {
+            PreReadHeaderState::FilteredStart => None,
+            PreReadHeaderState::Applied(applied) => Some(applied),
+        }
+    }
+
+    /// Include queued replacements before the authoritative ordered log.
+    fn pending_pre_read_mutations(&self, name: &HeaderName) -> Vec<TrustedHeaderMutation> {
+        let ordered: &[TrustedHeaderMutation] = match self.pre_read_header_state() {
+            Some(PreReadHeaderState::FilteredStart) => &[],
+            Some(PreReadHeaderState::Applied(applied)) => {
+                let Some(start) = applied.ordered_start else {
+                    return self.pass_header_mutations();
+                };
+                applied.mutations.get(start..).unwrap_or_default()
+            },
+            None => return self.pass_header_mutations(),
+        };
+        let mut pending = self.grouped_pre_read_mutations(true);
+        if pending.iter().any(|mutation| mutation.matches_header(name)) {
+            pending.extend(ordered.iter().filter(|mutation| mutation.matches_header(name)).cloned());
+        }
+        pending.extend(self.pre_read_mutations.iter().cloned());
+        pending
     }
 
     /// Expose the completed pre-read writes to header and provenance lookups.
     pub(crate) fn set_applied_pre_read_headers(&mut self, mutations: Arc<AppliedPreReadHeaders>) {
-        self.filter_state.insert(PRE_READ_HEADERS_STATE, Box::new(mutations));
+        self.filter_state
+            .insert(PRE_READ_HEADERS_STATE, Box::new(PreReadHeaderState::Applied(mutations)));
     }
 
     /// Whether the active pre-read has exposed its completed writes to this context.
@@ -1549,10 +1589,10 @@ impl HttpFilterContext<'_> {
     /// Returns a tri-state [`PendingHeaderResult`] so callers can
     /// distinguish "not mentioned" from "explicitly removed."
     /// Applies generic remove/set queues, then the headers filter's ordered
-    /// mutations. Generic extras accumulate for ambiguity checking, preserving
-    /// the pre-read phase's remove/set/add contract.
+    /// mutations. During pre-read, generic extras append on the proxy path
+    /// and replace on filtered subrequests.
     ///
-    /// Multiple distinct values are rejected as ambiguous. This is
+    /// Multiple distinct values are rejected as ambiguous. This
     /// ensures routing-critical headers used by `endpoint_selector` have a
     /// single unambiguous value.
     ///
@@ -1562,7 +1602,7 @@ impl HttpFilterContext<'_> {
     /// non-text bytes, or if the final state has multiple
     /// distinct values.
     pub fn pending_header_value(&self, name: &HeaderName) -> Result<PendingHeaderResult, String> {
-        if self.applied_pre_read_headers().is_some() {
+        if self.pre_read_header_state().is_some() {
             return self.request_header_change(name);
         }
         self.queued_header_value(name)
@@ -1642,7 +1682,7 @@ impl HttpFilterContext<'_> {
         if !self.executed_filter_indices.is_empty() {
             return self.queued_header_value(name);
         }
-        let pass = self.pass_header_mutations();
+        let pass = self.pending_pre_read_mutations(name);
         let replayed = replay_header_values(
             &self.request.headers,
             self.prior_pre_read_mutations.iter().chain(&pass),
