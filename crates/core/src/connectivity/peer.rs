@@ -397,8 +397,8 @@ pub async fn resolve_client_host(host: &str, port: u16) -> Result<Vec<SocketAddr
     Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
 }
 
-/// Split `host:port`, stripping IPv6 brackets. `None` when no port is present.
-fn split_host_port(address: &str) -> Option<(&str, u16)> {
+/// Split `host:port` and strip paired brackets from the host. Returns `None` for a missing or invalid port.
+pub(crate) fn split_host_port(address: &str) -> Option<(&str, u16)> {
     let (host, port) = address.rsplit_once(':')?;
     let host = host
         .strip_prefix('[')

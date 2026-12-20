@@ -10,7 +10,7 @@
 //! HTTP/2 upstream path can be exercised end to end.
 
 use std::{
-    net::SocketAddr,
+    net::TcpListener as StdTcpListener,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,7 +19,7 @@ use bytes::Bytes;
 use tokio::net::TcpListener;
 use tracing::debug;
 
-use crate::net::port::free_port;
+use crate::net::port::bind_unique_port;
 
 // ---------------------------------------------------------------------------
 // GrpcBackend
@@ -249,7 +249,8 @@ impl Drop for GrpcBackendGuard {
 /// Panics if the listener cannot bind.
 #[must_use]
 pub fn start_grpc_backend(backend: GrpcBackend) -> GrpcBackendGuard {
-    let port = free_port();
+    let (listener, port) = bind_unique_port();
+    listener.set_nonblocking(true).expect("nonblocking grpc listener");
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
     let backend = Arc::new(backend);
@@ -259,6 +260,7 @@ pub fn start_grpc_backend(backend: GrpcBackend) -> GrpcBackendGuard {
     let server_paths = Arc::clone(&seen_paths);
 
     spawn_server(ServerTask {
+        listener,
         port,
         backend,
         seen_timeouts: server_timeouts,
@@ -267,10 +269,10 @@ pub fn start_grpc_backend(backend: GrpcBackend) -> GrpcBackendGuard {
         shutdown: shutdown_rx,
     });
 
-    // Block until the listener is bound so a test cannot race the backend.
+    // Block until the listener is registered with Tokio so a test cannot race the backend.
     ready_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("grpc backend failed to bind");
+        .expect("grpc backend failed to start");
 
     GrpcBackendGuard {
         port,
@@ -282,7 +284,9 @@ pub fn start_grpc_backend(backend: GrpcBackend) -> GrpcBackendGuard {
 
 /// Everything one backend thread needs to serve.
 struct ServerTask {
-    /// Port to bind.
+    /// Listener reserved for the lifetime of the backend.
+    listener: StdTcpListener,
+    /// Bound port for startup and shutdown logs.
     port: u16,
     /// Canned responses.
     backend: Arc<GrpcBackend>,
@@ -290,7 +294,7 @@ struct ServerTask {
     seen_timeouts: Arc<Mutex<Vec<String>>>,
     /// Where arrival-order `:path` values are recorded.
     seen_paths: Arc<Mutex<Vec<String>>>,
-    /// Signalled once the listener is bound.
+    /// Signalled once the listener is registered with Tokio.
     ready: std::sync::mpsc::Sender<()>,
     /// Resolves when the guard drops.
     shutdown: tokio::sync::oneshot::Receiver<()>,
@@ -304,8 +308,7 @@ fn spawn_server(task: ServerTask) {
             .build()
             .expect("tokio runtime for grpc backend");
         runtime.block_on(async move {
-            let addr: SocketAddr = ([127, 0, 0, 1], task.port).into();
-            let listener = TcpListener::bind(addr).await.expect("bind grpc backend");
+            let listener = TcpListener::from_std(task.listener).expect("register grpc listener");
             debug!(port = task.port, "grpc backend listening");
             let _ready = task.ready.send(());
             tokio::select! {

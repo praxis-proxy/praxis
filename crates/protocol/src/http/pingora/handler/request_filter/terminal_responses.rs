@@ -75,11 +75,55 @@ async fn keep_terminal_body(
         ctx.response_delivery_complete = true;
         return true;
     }
-    if let Err(rejection) = run_parent_terminal_body_filters(pipeline, ctx, resp, body, true).await {
-        Box::pin(send_rejection_for(session, rejection, ctx)).await;
-        return false;
+    // As on the streaming path, a client that only closed its write side
+    // still reads the response; a reset or read error still cancels.
+    session.as_downstream_mut().set_abort_on_close(false);
+    let filtered = filter_terminal_body(pipeline, session, ctx, resp, body, true).await;
+    session.as_downstream_mut().set_abort_on_close(true);
+    match filtered {
+        Some(Ok(())) => true,
+        Some(Err(rejection)) => {
+            Box::pin(send_rejection_for(session, rejection, ctx)).await;
+            false
+        },
+        None => {
+            session.as_downstream_mut().shutdown().await;
+            false
+        },
     }
-    true
+}
+
+/// Run the parent's terminal body filters until they finish or the
+/// downstream closes.
+///
+/// `None` when the downstream closed first; the close is already recorded.
+#[cfg(feature = "pingora")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parent body-filter call plus the session that cancels it"
+)]
+async fn filter_terminal_body(
+    pipeline: &FilterPipeline,
+    session: &mut Session,
+    ctx: &mut PingoraRequestCtx,
+    resp: &praxis_filter::Response,
+    body: &mut Option<Bytes>,
+    end_of_stream: bool,
+) -> Option<Result<(), Rejection>> {
+    let hooks = Box::pin(run_parent_terminal_body_filters(
+        pipeline,
+        ctx,
+        resp,
+        body,
+        end_of_stream,
+    ));
+    match super::run_response_until_downstream_closes(session, hooks).await {
+        Ok(filtered) => Some(filtered),
+        Err(closed) => {
+            super::record_downstream_close(ctx, &closed);
+            None
+        },
+    }
 }
 
 /// Run response-header filters and persist their request-scoped state.
@@ -341,11 +385,8 @@ pub(in crate::http) async fn run_streaming_terminal_response(
             Ok(Some(chunk)) => {
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut body = Some(chunk);
-                if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut body, false)
-                    .await
-                    .is_err()
-                    || streaming_size_limit_exceeded(ctx, pipeline)
-                {
+                let filtered = filter_terminal_body(pipeline, session, ctx, &resp, &mut body, false).await;
+                if !matches!(filtered, Some(Ok(()))) || streaming_size_limit_exceeded(ctx, pipeline) {
                     praxis_filter::settle_download_write(&mut ctx.extensions, false);
                     streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
@@ -361,13 +402,10 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 }
             },
             Ok(None) => {
-                session.as_downstream_mut().set_abort_on_close(true);
                 streaming_body.swap_extensions(&mut ctx.extensions);
                 let mut completion_body = None;
-                if run_parent_terminal_body_filters(pipeline, ctx, &resp, &mut completion_body, true)
-                    .await
-                    .is_err()
-                {
+                let filtered = filter_terminal_body(pipeline, session, ctx, &resp, &mut completion_body, true).await;
+                if !matches!(filtered, Some(Ok(()))) {
                     praxis_filter::settle_download_write(&mut ctx.extensions, false);
                     streaming_body.cancel_with_extensions(&mut ctx.extensions).await;
                     session.as_downstream_mut().shutdown().await;
@@ -377,6 +415,9 @@ pub(in crate::http) async fn run_streaming_terminal_response(
                 if !write_paced_terminal_chunk(session, ctx, completion_body, true).await {
                     session.as_downstream_mut().shutdown().await;
                 }
+                // A client that only closed its write side still reads the
+                // final bytes, so close tolerance ends after delivery.
+                session.as_downstream_mut().set_abort_on_close(true);
                 close_keepalive_under_overload(session, ctx.overload.as_deref());
                 return;
             },

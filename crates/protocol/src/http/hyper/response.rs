@@ -27,7 +27,7 @@ use super::{
     listener::ListenerShared,
     reply,
     service::Flight,
-    stream::{Relaying, Start},
+    stream::{Relaying, Start, final_frames},
     upload::Upload,
     upstream::{Outcome, after_failure, record_attempt_failure, release},
 };
@@ -131,10 +131,7 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
     };
     let chunk = match first {
         Ok(Some(chunk)) => chunk,
-        Ok(None) => {
-            answer.start = Start::Ended;
-            return Outcome::Answered(Box::new(answer));
-        },
+        Ok(None) => return Box::pin(finish_empty(listener, flight, answer)).await,
         Err(failure) => {
             // The response phase already ran, so this is not retried.
             release(&listener.connector, answer.session, false);
@@ -150,6 +147,23 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
     }
     answer.start = Start::Chunk { body, ends };
     Outcome::Answered(Box::new(answer))
+}
+
+/// Run the trailer and end-of-stream filters of a body that ended before
+/// any chunk, before the head commits: a head that declares an empty body
+/// ends the client's body, which hyper then drops, so a race against the
+/// client leaving after the commit could not tell the two apart.
+async fn finish_empty(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
+    match Box::pin(final_frames(flight, &mut answer.session)).await {
+        Ok(frames) => {
+            answer.start = Start::Ended(frames);
+            Outcome::Answered(Box::new(answer))
+        },
+        Err(reason) => {
+            release(&listener.connector, answer.session, false);
+            first_body_filter_failure(flight, reason)
+        },
+    }
 }
 
 /// Honor a filter's close decision before any downstream response was committed.

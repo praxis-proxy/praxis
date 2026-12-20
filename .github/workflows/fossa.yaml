@@ -47,7 +47,7 @@ jobs:
         uses: fossas/fossa-action@29693cc50323968e039056be419b32989fc5880c # v2.0.0
         with:
           api-key: ${{ secrets.FOSSA_API_KEY }}
-          pinned-cli-version: v3.20.5
+          pinned-cli-version: v3.24.0
           project: https://github.com/praxis-proxy/praxis
           # The CNCF API key requires its exact, case-sensitive team name.
           team: Praxis

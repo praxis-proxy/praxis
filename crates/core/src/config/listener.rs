@@ -49,7 +49,7 @@ pub struct Listener {
     /// Address to bind to (e.g. "0.0.0.0:8080").
     pub address: String,
 
-    /// Cluster name for TCP load balancing.
+    /// Cluster name for TCP or UDP load balancing.
     ///
     /// When set, the TCP listener routes connections via a load
     /// balancer strategy across the named cluster's endpoints.
@@ -142,9 +142,7 @@ pub struct Listener {
     /// Requires the `jobs-config` Cargo feature, which is off by default:
     /// without it the key is unknown. The reference is validated at config
     /// load — it must name a configured queue, today the built-in `default`,
-    /// and the `jobs` section must be present. Nothing executes it yet: the
-    /// job runtime that consumes it is still pending, so a validated
-    /// `job_queue` has no effect today.
+    /// and the `jobs` section must be present.
     ///
     /// ```
     /// use praxis_core::config::Listener;
@@ -222,13 +220,49 @@ pub struct Listener {
     #[serde(default)]
     pub tls: Option<ListenerTls>,
 
-    /// Upstream address for TCP listeners (e.g. "10.0.0.1:5432").
+    /// Datagram flow, payload and idle limits for a UDP listener.
+    #[cfg(feature = "udp-proxy")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<super::UdpConfig>,
+
+    /// Fixed upstream address for TCP or UDP listeners (e.g. "10.0.0.1:5432").
     ///
     /// Required for `protocol: tcp` unless `cluster` is set or filter
     /// chains provide routing. Rejected on HTTP listeners. Mutually
     /// exclusive with `cluster`.
     #[serde(default)]
     pub upstream: Option<String>,
+}
+
+impl Listener {
+    /// Build an HTTP listener with the same settings as a YAML entry containing only its name and address.
+    #[must_use]
+    pub fn new<Name, Address>(name: Name, address: Address) -> Self
+    where
+        Name: Into<String>,
+        Address: Into<String>,
+    {
+        Self {
+            name: name.into(),
+            address: address.into(),
+            cluster: None,
+            downstream_keepalive_timeout_ms: None,
+            downstream_read_timeout_ms: None,
+            filter_chains: Vec::new(),
+            forward_proxy: None,
+            http1_only: false,
+            job_queue: None,
+            max_connections: None,
+            protocol: ProtocolKind::default(),
+            tcp_max_duration_secs: None,
+            tcp_session_timeout_ms: None,
+            tls: None,
+            #[cfg(feature = "udp-proxy")]
+            udp: None,
+            upgrade_policy: None,
+            upstream: None,
+        }
+    }
 }
 
 /// Per-listener policy for HTTP `Upgrade` requests.
@@ -387,9 +421,23 @@ pub enum ProtocolKind {
     /// Raw TCP / L4 forwarding. Requires an `upstream` address
     /// unless filter chains provide routing (e.g. via `sni_router`).
     Tcp,
+
+    /// Unicast UDP datagram forwarding.
+    #[cfg(feature = "udp-proxy")]
+    Udp,
 }
 
 impl ProtocolKind {
+    /// Whether the listener occupies the UDP socket address space.
+    #[must_use]
+    pub fn is_udp(self) -> bool {
+        match self {
+            Self::Http | Self::Tcp => false,
+            #[cfg(feature = "udp-proxy")]
+            Self::Udp => true,
+        }
+    }
+
     /// Returns the protocol stack for this protocol kind.
     ///
     /// Higher-level protocols include lower levels.
@@ -405,6 +453,8 @@ impl ProtocolKind {
     pub fn stack(self) -> &'static [ProtocolKind] {
         match self {
             Self::Tcp => &[ProtocolKind::Tcp],
+            #[cfg(feature = "udp-proxy")]
+            Self::Udp => &[ProtocolKind::Udp],
             Self::Http => &[ProtocolKind::Tcp, ProtocolKind::Http],
         }
     }
@@ -438,6 +488,19 @@ impl ProtocolKind {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_listener_matches_yaml_defaults() -> Result<(), serde_yaml::Error> {
+        let parsed = serde_yaml::from_str::<Listener>("name: web\naddress: 127.0.0.1:8080")?;
+        let listener = Listener::new("web", "127.0.0.1:8080");
+
+        assert_eq!(
+            serde_yaml::to_value(listener)?,
+            serde_yaml::to_value(parsed)?,
+            "Rust and YAML listeners must start with the same settings"
+        );
+        Ok(())
+    }
 
     #[test]
     fn parse_listener_without_tls() {

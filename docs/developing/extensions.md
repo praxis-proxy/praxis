@@ -424,12 +424,16 @@ async fn on_request(
 }
 ```
 
-### `on_response_body` is synchronous
+### Bound and cancel-safe awaits in `on_response_body`
 
-`on_request_body` is async, but `on_response_body` is a plain `fn` that runs
-inline on the worker thread proxying the response. Don't block it with
-`block_on` or heavy computation. For async I/O during response processing,
-spawn a background task and talk to it over a channel.
+`on_response_body` is async, but the proxy path puts no timeout on it: wrap
+outbound I/O in `tokio::time::timeout`. The future can be dropped at any
+`.await` when the client leaves or a step deadline passes, so don't leave
+state outside `ctx` half-updated across an await. Await I/O directly instead
+of blocking the worker with `block_in_place`, `block_on`, or heavy
+computation. [Response Body Hooks](../architecture/payload-processing.md#response-body-hooks)
+covers deadlines, cancellation, and what a hook can change once the response
+head is sent.
 
 ### Use conditions instead of internal checks
 
@@ -517,8 +521,12 @@ assert on status codes and response bodies. `tests/integration/` has
 examples.
 
 Built-in filter reference pages are generated from source. After changing a
-filter config struct, run `cargo xtask generate-filter-docs`. `make lint`
-runs `cargo xtask lint-filter-docs` in CI.
+filter config struct, run `cargo xtask generate-filter-docs`. To check for
+stale pages without building the proxy, run the same check as `make lint`.
+
+```console
+cargo run -p xtask --no-default-features --features filter-docs -- lint-filter-docs
+```
 
 ## Advanced: Iterative Request Router
 

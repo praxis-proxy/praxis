@@ -21,6 +21,7 @@ use crate::throughput_utils::{BenchResult, assert_performance, exclusive_measure
 
 #[test]
 fn bench_tcp_proxy_serial() {
+    let _measuring = exclusive_measurement();
     let backend_port = start_tcp_echo_backend();
     let proxy_port = free_port();
     let addr = start_tcp_proxy(proxy_port, backend_port);
@@ -33,6 +34,7 @@ fn bench_tcp_proxy_serial() {
 
 #[test]
 fn bench_tcp_proxy_concurrent() {
+    let _measuring = exclusive_measurement();
     let backend_port = start_tcp_echo_backend();
     let proxy_port = free_port();
     let addr = start_tcp_proxy(proxy_port, backend_port);
@@ -45,6 +47,7 @@ fn bench_tcp_proxy_concurrent() {
 
 #[test]
 fn bench_tcp_proxy_large_payload() {
+    let _measuring = exclusive_measurement();
     let backend_port = start_tcp_echo_backend();
     let proxy_port = free_port();
     let addr = start_tcp_proxy(proxy_port, backend_port);
@@ -122,7 +125,6 @@ fn run_tcp_benchmark(
     concurrency: usize,
     warmup: usize,
 ) -> BenchResult {
-    let _measuring = exclusive_measurement();
     for _ in 0..warmup {
         tcp_echo_roundtrip(addr, message);
     }

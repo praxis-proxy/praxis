@@ -3,7 +3,7 @@
 
 //! Health check validation: constraints, thresholds, and SSRF prevention.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use tracing::warn;
 
@@ -26,6 +26,18 @@ const MAX_GRPC_SERVICE_LEN: usize = 255;
 // -----------------------------------------------------------------------------
 // Health Check Validation
 // -----------------------------------------------------------------------------
+
+/// Classify socket literals with their IPv6 scope intact, bare IPs, and hostnames.
+pub(super) fn is_sensitive_endpoint(address: &str, host: &str) -> bool {
+    address
+        .parse::<SocketAddr>()
+        .map(|socket| socket.ip())
+        .or_else(|_error| host.parse::<IpAddr>())
+        .map_or_else(
+            |_error| is_ssrf_sensitive_hostname(host),
+            |ip| is_ssrf_sensitive(&normalize_mapped_ipv4(ip)),
+        )
+}
 
 /// Validates health check configuration constraints.
 pub(super) fn validate_health_check(
@@ -248,11 +260,7 @@ pub(super) fn validate_health_check_ssrf(
 /// Check a single host for SSRF sensitivity, emitting an error or
 /// warning depending on the override flag.
 fn check_ssrf_host(host: &str, cluster_name: &str, addr_str: &str, allowed: bool) -> Result<(), ProxyError> {
-    let sensitive = match host.parse::<IpAddr>() {
-        Ok(raw) => is_ssrf_sensitive(&normalize_mapped_ipv4(raw)),
-        Err(_) => is_ssrf_sensitive_hostname(host),
-    };
-    if !sensitive {
+    if !is_sensitive_endpoint(addr_str, host) {
         return Ok(());
     }
     if allowed {

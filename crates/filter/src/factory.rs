@@ -109,11 +109,20 @@ pub type HttpFilterFactory = Arc<dyn Fn(&serde_yaml::Value) -> Result<Box<dyn Ht
 /// Factory function for creating TCP filters from config.
 pub type TcpFilterFactory = Arc<dyn Fn(&serde_yaml::Value) -> Result<Box<dyn TcpFilter>, FilterError> + Send + Sync>;
 
+/// Factory for a UDP filter.
+#[cfg(feature = "udp-proxy")]
+pub type UdpFilterFactory =
+    Arc<dyn Fn(&serde_yaml::Value) -> Result<Box<dyn crate::UdpFilter>, FilterError> + Send + Sync>;
+
 /// Bare function-pointer factory for a built-in HTTP filter.
 pub(crate) type HttpFilterFactoryFn = fn(&serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError>;
 
 /// Bare function-pointer factory for a built-in TCP filter.
 pub(crate) type TcpFilterFactoryFn = fn(&serde_yaml::Value) -> Result<Box<dyn TcpFilter>, FilterError>;
+
+/// Bare function-pointer factory for a built-in UDP filter.
+#[cfg(feature = "udp-proxy")]
+pub(crate) type UdpFilterFactoryFn = fn(&serde_yaml::Value) -> Result<Box<dyn crate::UdpFilter>, FilterError>;
 
 // -----------------------------------------------------------------------------
 // FilterFactory
@@ -127,6 +136,10 @@ pub enum FilterFactory {
 
     /// Factory for TCP-level filters.
     Tcp(TcpFilterFactory),
+
+    /// Factory for datagram filters.
+    #[cfg(feature = "udp-proxy")]
+    Udp(UdpFilterFactory),
 }
 
 impl FilterFactory {
@@ -135,6 +148,8 @@ impl FilterFactory {
         match self {
             Self::Http(f) => Ok(AnyFilter::Http(f(config)?)),
             Self::Tcp(f) => Ok(AnyFilter::Tcp(f(config)?)),
+            #[cfg(feature = "udp-proxy")]
+            Self::Udp(f) => f(config).map(AnyFilter::Udp),
         }
     }
 }

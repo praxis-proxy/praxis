@@ -10,9 +10,13 @@
 //! [`BodyMode`]: praxis_filter::BodyMode
 
 use bytes::Bytes;
+#[cfg(feature = "pingora")]
+use pingora_proxy::Session;
 use praxis_filter::{BodyMode, FilterAction, FilterPipeline, cancel_download_pace};
 use tracing::{debug, error};
 
+#[cfg(feature = "pingora")]
+use super::request_filter::{record_downstream_close, run_response_until_downstream_closes};
 use super::{
     super::context::PingoraRequestCtx,
     body_util::{
@@ -26,16 +30,30 @@ use super::{
 // -----------------------------------------------------------------------------
 
 /// Run body filters on a response body chunk.
+///
+/// A downstream that closes while a hook is pending cancels the hooks, and
+/// the close is returned as a downstream error.
 #[cfg(feature = "pingora")]
 pub(super) async fn execute(
+    session: &mut Session,
     pipeline: &FilterPipeline,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
     ctx: &mut PingoraRequestCtx,
 ) -> pingora_core::Result<()> {
-    run_response_body(pipeline, body, end_of_stream, ctx)
-        .await
-        .map_err(|reason| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason))
+    let filtered = if ctx.connection_upgraded || !pipeline.body_capabilities().needs_response_body {
+        run_response_body(pipeline, body, end_of_stream, ctx).await
+    } else {
+        let hooks = Box::pin(run_response_body(pipeline, body, end_of_stream, ctx));
+        match run_response_until_downstream_closes(session, hooks).await {
+            Ok(filtered) => filtered,
+            Err(closed) => {
+                record_downstream_close(ctx, &closed);
+                return Err(closed);
+            },
+        }
+    };
+    filtered.map_err(|reason| pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason))
 }
 
 /// Run the end-of-stream body filters for a response whose upstream head
@@ -47,6 +65,7 @@ pub(super) async fn execute(
 /// so bytes a filter returns here cannot be sent and are dropped.
 #[cfg(feature = "pingora")]
 pub(super) async fn end_at_head(
+    session: &mut Session,
     pipeline: &FilterPipeline,
     status: http::StatusCode,
     ctx: &mut PingoraRequestCtx,
@@ -59,7 +78,7 @@ pub(super) async fn end_at_head(
         return Ok(());
     }
     let mut body = None;
-    execute(pipeline, &mut body, true, ctx).await?;
+    execute(session, pipeline, &mut body, true, ctx).await?;
     cancel_download_pace(&mut ctx.extensions);
     if let Some(dropped) = body.filter(|bytes| !bytes.is_empty()) {
         tracing::warn!(
@@ -237,7 +256,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(b"response data"));
         let mut ctx = make_ctx();
 
-        execute(&pipeline, &mut body, false, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body, false, &mut ctx).await.unwrap();
 
         assert_eq!(
             body,
@@ -252,7 +271,7 @@ mod tests {
         let mut body: Option<Bytes> = None;
         let mut ctx = make_ctx();
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
         assert!(result.is_ok(), "execute should succeed with None body");
         assert!(body.is_none(), "body should remain None");
     }
@@ -263,7 +282,7 @@ mod tests {
         let mut body: Option<Bytes> = None;
         let mut ctx = make_ctx();
 
-        let result = execute(&pipeline, &mut body, true, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, true, &mut ctx).await;
         assert!(result.is_ok(), "execute should succeed at end of stream");
         assert!(body.is_none(), "body should remain None at end of stream");
     }
@@ -275,7 +294,7 @@ mod tests {
         let mut ctx = make_ctx();
         ctx.connection_upgraded = true;
 
-        execute(&pipeline, &mut body, false, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body, false, &mut ctx).await.unwrap();
         assert_eq!(
             body,
             Some(Bytes::from_static(b"should be ignored")),
@@ -290,7 +309,7 @@ mod tests {
         let mut ctx = make_ctx();
         assert!(!ctx.response_delivery_complete, "should start as false");
 
-        execute(&pipeline, &mut body, true, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body, true, &mut ctx).await.unwrap();
 
         assert!(ctx.response_delivery_complete, "should mark complete at end of stream");
     }
@@ -301,7 +320,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(b"chunk"));
         let mut ctx = make_ctx();
 
-        execute(&pipeline, &mut body, false, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body, false, &mut ctx).await.unwrap();
 
         assert!(!ctx.response_delivery_complete, "should not mark complete mid-stream");
     }
@@ -313,7 +332,7 @@ mod tests {
         let mut ctx = make_ctx();
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 1024 };
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_ok(), "should succeed without body capabilities");
         assert_eq!(body, Some(Bytes::from_static(b"data")), "body should be unchanged");
@@ -328,7 +347,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 1024 };
         ctx.response_body_bytes = 0;
 
-        execute(&pipeline, &mut body, false, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body, false, &mut ctx).await.unwrap();
 
         assert_eq!(ctx.response_body_bytes, 4, "should track 4 bytes");
     }
@@ -342,14 +361,11 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 5 };
         ctx.response_body_bytes = 0;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_err(), "should fail when exceeding size limit");
         let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("exceeds maximum size"),
-            "error should mention size limit"
-        );
+        assert!(err.contains("exceeds maximum size"), "error should mention size limit");
     }
     #[tokio::test]
     async fn size_limit_mode_cumulative_exceeds() {
@@ -360,7 +376,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 10 };
         ctx.response_body_bytes = 8;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_err(), "should fail when cumulative size exceeds limit");
     }
@@ -372,7 +388,7 @@ mod tests {
         let mut ctx = make_ctx();
         ctx.response_body_mode = BodyMode::Stream;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_ok(), "should succeed with None body in Stream mode");
     }
@@ -385,7 +401,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: Some(1024) };
         ctx.response_body_released = false;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_ok(), "should succeed accumulating chunk");
     }
@@ -399,12 +415,12 @@ mod tests {
         ctx.response_body_released = false;
         ctx.response_body_buffer = None;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_err(), "should fail when stream buffer exceeds limit");
         let err = result.unwrap_err();
         assert!(
-            err.to_string().contains("stream_buffer size limit"),
+            err.contains("stream_buffer size limit"),
             "error should mention stream_buffer limit"
         );
     }
@@ -414,12 +430,12 @@ mod tests {
         let pipeline = release_pipeline(1024, true).unwrap();
         let mut ctx = release_ctx(BodyMode::StreamBuffer { max_bytes: Some(2) });
         let mut first = Some(Bytes::from_static(b"a"));
-        execute(&pipeline, &mut first, false, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut first, false, &mut ctx).await.unwrap();
         assert!(first.is_none(), "the first byte stays buffered");
         assert_eq!(ctx.response_body_bytes, 1, "count the input incrementally");
 
         let mut last = Some(Bytes::from_static(b"b"));
-        execute(&pipeline, &mut last, true, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut last, true, &mut ctx).await.unwrap();
         assert_eq!(last, Some(Bytes::from_static(b"ab")), "emit the exact aggregate");
         assert_eq!(ctx.response_body_bytes, 2, "do not recount the buffered prefix");
         assert!(ctx.response_delivery_complete, "successful EOS completes delivery");
@@ -433,7 +449,7 @@ mod tests {
         ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: Some(1024) };
         ctx.response_body_released = true;
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_ok(), "should succeed after release");
     }
@@ -444,7 +460,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(b"data"));
         let mut ctx = make_ctx();
 
-        let result = execute(&pipeline, &mut body, false, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut body, false, &mut ctx).await;
 
         assert!(result.is_ok(), "should not fail on unhandled mode (logs only)");
     }
@@ -455,15 +471,15 @@ mod tests {
         let mut ctx = make_ctx();
 
         let mut body1 = Some(Bytes::from_static(b"chunk1"));
-        execute(&pipeline, &mut body1, false, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body1, false, &mut ctx).await.unwrap();
         assert!(!ctx.response_delivery_complete, "not complete mid-stream");
 
         let mut body2 = Some(Bytes::from_static(b"chunk2"));
-        execute(&pipeline, &mut body2, false, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body2, false, &mut ctx).await.unwrap();
         assert!(!ctx.response_delivery_complete, "still not complete");
 
         let mut body3: Option<Bytes> = None;
-        execute(&pipeline, &mut body3, true, &mut ctx).await.unwrap();
+        run_response_body(&pipeline, &mut body3, true, &mut ctx).await.unwrap();
         assert!(ctx.response_delivery_complete, "complete at EOS");
     }
 
@@ -472,12 +488,12 @@ mod tests {
         let pipeline = release_pipeline(6, false)?;
         let mut ctx = release_ctx(BodyMode::StreamBuffer { max_bytes: Some(2) });
         let mut prefix = Some(Bytes::from_static(b"ab"));
-        execute(&pipeline, &mut prefix, false, &mut ctx).await?;
+        run_response_body(&pipeline, &mut prefix, false, &mut ctx).await?;
         assert_eq!(prefix, Some(Bytes::from_static(b"ab")), "release flushes the prefix");
         assert_observed_mode(&ctx, "buffered");
 
         let mut tail = Some(Bytes::from_static(b"cdef"));
-        execute(&pipeline, &mut tail, true, &mut ctx).await?;
+        run_response_body(&pipeline, &mut tail, true, &mut ctx).await?;
         assert_observed_mode(&ctx, "stream");
         assert_eq!(
             tail,
@@ -495,7 +511,7 @@ mod tests {
         for end_of_stream in [false, true] {
             for mut body in [None, Some(Bytes::new())] {
                 let mut ctx = release_ctx(BodyMode::StreamBuffer { max_bytes: Some(2) });
-                execute(&pipeline, &mut body, end_of_stream, &mut ctx).await?;
+                run_response_body(&pipeline, &mut body, end_of_stream, &mut ctx).await?;
                 assert_observed_mode(&ctx, "buffered");
                 assert!(
                     body.as_ref().is_none_or(Bytes::is_empty),
@@ -519,12 +535,12 @@ mod tests {
         let pipeline = release_pipeline(5, false)?;
         let mut ctx = release_ctx(BodyMode::StreamBuffer { max_bytes: Some(2) });
         let mut prefix = Some(Bytes::from_static(b"ab"));
-        execute(&pipeline, &mut prefix, false, &mut ctx).await?;
+        run_response_body(&pipeline, &mut prefix, false, &mut ctx).await?;
         let mut tail = Some(Bytes::from_static(b"cdef"));
 
-        let result = execute(&pipeline, &mut tail, true, &mut ctx).await;
+        let result = run_response_body(&pipeline, &mut tail, true, &mut ctx).await;
         assert!(
-            matches!(&result, Err(error) if error.to_string().contains("global body limit")),
+            matches!(&result, Err(error) if error.contains("global body limit")),
             "a streamed tail cannot bypass the global ceiling"
         );
         assert_eq!(ctx.response_body_bytes, 2, "rejected bytes are not counted");
@@ -537,10 +553,10 @@ mod tests {
         let pipeline = release_pipeline(6, true)?;
         let mut ctx = release_ctx(BodyMode::StreamBuffer { max_bytes: Some(2) });
         let mut prefix = Some(Bytes::from_static(b"a"));
-        execute(&pipeline, &mut prefix, false, &mut ctx).await?;
+        run_response_body(&pipeline, &mut prefix, false, &mut ctx).await?;
         assert!(prefix.is_none(), "buffered prefix is withheld before Release");
         let mut body = Some(Bytes::from_static(b"b"));
-        execute(&pipeline, &mut body, true, &mut ctx).await?;
+        run_response_body(&pipeline, &mut body, true, &mut ctx).await?;
         assert_eq!(body, Some(Bytes::from_static(b"ab")), "EOS aggregate is preserved");
         assert_eq!(ctx.response_body_mode, BodyMode::Stream, "EOS Release ends buffering");
         assert_eq!(ctx.response_body_bytes, 2, "EOS counts the aggregate once");
@@ -558,7 +574,7 @@ mod tests {
         let mut ctx = release_ctx(BodyMode::Stream);
         for (chunk, end_of_stream) in [(b"ab".as_slice(), false), (b"cdef".as_slice(), true)] {
             let mut body = Some(Bytes::copy_from_slice(chunk));
-            execute(&pipeline, &mut body, end_of_stream, &mut ctx).await?;
+            run_response_body(&pipeline, &mut body, end_of_stream, &mut ctx).await?;
             assert_eq!(body.as_deref(), Some(chunk), "Release leaves streamed bytes untouched");
             assert_observed_mode(&ctx, "stream");
         }
@@ -583,7 +599,7 @@ mod tests {
             let mut produced = Vec::new();
             for chunk in [b"ab".as_slice(), b"cd".as_slice()] {
                 let mut body = Some(Bytes::copy_from_slice(chunk));
-                execute(&pipeline, &mut body, false, &mut ctx).await?;
+                run_response_body(&pipeline, &mut body, false, &mut ctx).await?;
                 if let Some(body) = body {
                     produced.extend_from_slice(&body);
                 }
@@ -591,7 +607,7 @@ mod tests {
             assert_eq!(ctx.response_body_bytes, 4, "count input before mutation");
             assert_eq!(produced, if grow { b"WXYZWXYZ".to_vec() } else { Vec::new() });
             let mut crossing = Some(Bytes::from_static(b"e"));
-            execute(&pipeline, &mut crossing, true, &mut ctx)
+            run_response_body(&pipeline, &mut crossing, true, &mut ctx)
                 .await
                 .expect_err("the whole crossing response chunk must be rejected");
             assert!(!ctx.response_delivery_complete);
@@ -615,7 +631,7 @@ mod tests {
                     for (index, chunk) in parts.iter().enumerate() {
                         let eos = final_chunk_is_eos && index + 1 == parts.len();
                         let mut body = Some(Bytes::copy_from_slice(chunk));
-                        let result = execute(&pipeline, &mut body, eos, &mut ctx).await;
+                        let result = run_response_body(&pipeline, &mut body, eos, &mut ctx).await;
                         let should_reject = (index == 0 && chunk.len() > 2) || accepted + chunk.len() > 5;
                         assert_eq!(
                             result.is_err(),
@@ -637,7 +653,7 @@ mod tests {
                     } else {
                         if !final_chunk_is_eos || size == 0 {
                             let mut eos = None;
-                            execute(&pipeline, &mut eos, true, &mut ctx).await?;
+                            run_response_body(&pipeline, &mut eos, true, &mut ctx).await?;
                             if let Some(body) = eos {
                                 forwarded.extend_from_slice(&body);
                             }

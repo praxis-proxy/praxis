@@ -1334,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_is_recorded_when_the_binding_opens() {
+    fn baseline_is_reported_while_the_binding_is_held() {
         let registry = Arc::new(SlowStartRegistry::new());
         let held = binding(&["10.0.0.1:80", "10.0.0.2:80"]).opened(&registry);
         assert!(
@@ -1342,6 +1342,10 @@ mod tests {
             "opening the binding records the baseline before any snapshot"
         );
         drop(held);
+        assert!(
+            !registry.baseline_seeded("backend"),
+            "an idle table does not count as a live baseline"
+        );
     }
 
     #[test]
@@ -1458,6 +1462,41 @@ mod tests {
             4,
             "fallback returns the configured weight"
         );
+    }
+
+    #[test]
+    fn disjoint_membership_keeps_full_weight_while_previous_binding_is_live() {
+        let registry = Arc::new(SlowStartRegistry::new());
+        registry.pin(Instant::now());
+        let installed = registry.enter_generation();
+        let previous = binding(&["10.0.0.1:80"]).opened(&registry);
+        installed.commit();
+
+        let next = registry.enter_generation();
+        let disjoint = binding(&["10.0.0.2:80"]).opened(&registry);
+        next.commit();
+
+        let weights = disjoint.snapshot(Some(&registry), None);
+        assert_eq!(
+            weights.of("10.0.0.2:80", 1),
+            WEIGHT_SCALE,
+            "a disjoint live binding starts at full weight"
+        );
+        drop(previous);
+    }
+
+    #[test]
+    fn attaching_a_new_membership_prunes_the_idle_table() {
+        let registry = Arc::new(SlowStartRegistry::new());
+        let installed = registry.enter_generation();
+        let previous = binding(&["10.0.0.1:80"]).opened(&registry);
+        installed.commit();
+        drop(previous);
+
+        let _next = registry.enter_generation();
+        let _replacement = binding(&["10.0.0.1:80", "10.0.0.2:80"]).opened(&registry);
+        let table_count = lock_map(&registry.clusters).len();
+        assert_eq!(table_count, 1, "opening the new membership prunes the idle table");
     }
 
     #[test]
