@@ -11301,6 +11301,10 @@ async fn a_response_only_http_route_runs_after_a_classified_tool_call() {
         "",
     );
     let filter = build_filter(path);
+    assert!(
+        matches!(filter.request_body_mode(), BodyMode::Stream),
+        "an empty HTTP authentication list must preserve streaming"
+    );
     let req = authenticated_mcp_request(&mint_jwt(&standard_claims("alice")));
     let mut ctx = make_filter_context(&req);
     assert!(matches!(
