@@ -148,6 +148,11 @@ fn registered_endpoint(ctx: &PingoraRequestCtx, cluster: &str, address: &str) ->
 /// Replace routing and transport state while retaining the original retry policy and admission budget.
 fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
     replace_cluster_state(ctx, &mut target);
+    // The failed endpoint is released below. Keep the original cluster
+    // admission with the retry budget until request cleanup, even when
+    // the replacement shares that slot and starts streaming its response.
+    drop(ctx.filter_metadata.remove("lb.selected"));
+    drop(ctx.filter_metadata.remove("lb.admitted"));
     ctx.selected_endpoint_index = registered_endpoint(ctx, &target.cluster, &target.upstream.address);
     if let Some(lease) = ctx.endpoint_lease.take() {
         lease.release();
@@ -443,6 +448,30 @@ mod tests {
             wire.headers.get(http::header::UPGRADE).expect("websocket upgrade"),
             "websocket"
         );
+    }
+
+    #[tokio::test]
+    async fn same_cluster_handoff_holds_admission_through_final_headers() {
+        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins())
+            .expect("pipeline");
+        let state = Arc::new(praxis_core::retry::ClusterRetryState::new(None).with_max_concurrent(Some(1)));
+        for marker in ["lb.selected", "lb.admitted"] {
+            let (mut ctx, _) = context(1);
+            ctx.cluster_admission = praxis_core::retry::AdmissionLease::claim(&state);
+            drop(ctx.filter_metadata.insert(marker, "true").expect("marker"));
+            install(&mut ctx, ConnectFailureTarget::new("east", upstream("other:443")));
+            let mut head = praxis_filter::Response {
+                status: http::StatusCode::OK,
+                headers: http::HeaderMap::new(),
+            };
+            {
+                let mut filters = ctx.filter_context_for(&pipeline, Some(&mut head)).expect("snapshot");
+                drop(pipeline.execute_http_response(&mut filters).await.expect("response"));
+            }
+            assert!(praxis_core::retry::AdmissionLease::claim(&state).is_none());
+            retry_util::release_retry_state(&mut ctx);
+            assert!(praxis_core::retry::AdmissionLease::claim(&state).is_some());
+        }
     }
 
     #[test]
