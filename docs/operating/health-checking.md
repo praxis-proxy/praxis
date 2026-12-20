@@ -361,13 +361,12 @@ admin:
   readiness: upstreams
 ```
 
-`readiness: upstreams` does not account for
-[health-based failover](#health-based-failover): a primary cluster with no
-healthy endpoints still makes `/ready` return `503`, even while its
-`fallback_cluster` is serving its traffic. Each replica probes on its own, so
-when they all observe the primary outage, all of them can report not-ready
-together and the failover is lost. Keep the default `readiness: serving` when
-using `fallback_cluster`.
+With [health-based failover](#health-based-failover), `readiness: upstreams`
+checks the primary and backup independently. If either has no healthy
+endpoints, `/ready` returns `503`. An idle backup can therefore make every
+replica unready while the primary still serves traffic. The same applies
+when the backup is serving during a primary outage. Keep the default
+`readiness: serving` to let replicas continue serving in either case.
 
 In both modes, `/ready` returns `503` while the replica is initializing,
 draining, or stopped, with `{"status":"initializing"}`,
