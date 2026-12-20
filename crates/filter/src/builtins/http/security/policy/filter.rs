@@ -555,6 +555,27 @@ pub(super) enum ResponseCustomState {
 /// Each IPv6 /64 is one address key, so pair a per-address limit with a
 /// coarser one.
 ///
+/// Every other denial shows the client its violation code and the policy's
+/// own reason, such as an APL `deny` or a PDP or plugin verdict, except for
+/// internal failures: dependency, transport and configuration faults whose
+/// reasons can name internal URLs, peer addresses and paths. For those the
+/// client gets fixed text, `details` are dropped unless the violation carries
+/// a `proto_error_code`, and the full reason is logged at warn. They are the
+/// `delegation.*`, `elicitation.*` (except the `elicitation.pending` and
+/// `elicitation.approved` retry signals), `metadata.*`, `session.*`,
+/// `gateway.*`, `config.*`, `parallel.*`, `plugin:*` and `pdp:*` codes;
+/// `auth.condition_error`, `auth.config_error`, `auth.directory_unavailable`,
+/// `auth.dpop_replay_unavailable`, `auth.introspection_unavailable`,
+/// `auth.jwks_unavailable`, `auth.mapping_failed`, `auth.misconfigured`,
+/// `auth.no_algorithms`, `auth.resolver_unavailable` and
+/// `auth.revocation_unavailable`; `cedar.evaluation_error`,
+/// `credential.bind_unavailable`, `credential.secret_unavailable`,
+/// `identity.post_phase_unavailable`, `policy.crypto_failed`,
+/// `policy.envelope_replaced`, `policy.restrict_conflict`,
+/// `quota.backend_unavailable`, `quota.egress_denied` and
+/// `quota.unsettled_debit`. A route's `denyWith` status, body and headers
+/// still apply.
+///
 /// `ratelimit.llm_input` runs once per inference request, after
 /// `cmf.llm_input` allows it and before the upstream call, on the same LLM
 /// extensions, so a request the content policy denies is never counted by

@@ -414,6 +414,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `Content-Length`, `Forwarded` and `x-forwarded-*` are still never removed.
   Filters no longer see a nominated field, so a credential sent in one is
   not available to authentication.
+- A `policy` denial no longer sends the client the engine's reason for an
+  internal failure. Dependency, transport and configuration failures
+  (`delegation.*`, `elicitation.*` other than the pending and approved retry
+  signals, `metadata.*`, `session.*`, `gateway.*`, `config.*`, `plugin:*`,
+  `pdp:*`, the `auth.*` codes for an unavailable or misconfigured resolver,
+  and store, crypto and evaluation failures) could carry IdP, JWKS, Vault or
+  approval endpoint URLs, peer addresses and transport errors in the 401
+  body, the JSON-RPC `message` and `data`, the HTTP deny body and the
+  inference error envelope. These now show fixed text, drop `details` unless
+  they carry a `proto_error_code`, and log the full reason at warn. The
+  violation code, policy-authored reasons and `denyWith` are unchanged.
 
 ## [0.9.0-beta] - 2026-12-14
 

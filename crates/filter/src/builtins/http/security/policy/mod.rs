@@ -270,6 +270,14 @@
 //! wire, and its `details` map is merged into `error.data`; the pending
 //! elicitation above is the one producer of that today.
 //!
+//! Every denial shows the client its violation code. The reason is the
+//! policy's own text (an APL `deny`, a PDP or plugin verdict), except for
+//! internal failures such as an unreachable identity provider, JWKS,
+//! approval or Vault endpoint, a failed session store, or a plugin or PDP
+//! error. Their reasons can name internal URLs and peer addresses, so the
+//! client gets fixed text and the full reason is logged at warn.
+//! [`PolicyFilter`] lists the codes.
+//!
 //! # Runtime compatibility
 //!
 //! `on_response_body` awaits CMF hooks on the worker runtime, for at most
