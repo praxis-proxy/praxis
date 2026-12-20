@@ -2327,6 +2327,24 @@ async fn cors_and_configured_security_headers_cover_success_denial_and_handler_e
 }
 
 #[tokio::test]
+async fn skipped_routing_does_not_defer_local_head_admission() {
+    let state = State::default();
+    let mut admitter = Fixture::policy("admitter", state.clone());
+    admitter.head_admission = Some(429);
+    let pipeline = pipeline(vec![
+        Fixture::routing(state.clone()),
+        admitter,
+        Fixture::owner(state.clone()),
+    ]);
+    let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+    assert_eq!(result.status, 429);
+    let events = state.events();
+    assert!(events.iter().any(|event| event == "head:admitter"));
+    assert!(!events.iter().any(|event| event == "head:owner"));
+    assert!(!events.iter().any(|event| event == "request:admitter"));
+}
+
+#[tokio::test]
 async fn allowed_options_preflight_keeps_permissions_through_local_exchange() {
     let state = State::default();
     let mut admitter = Fixture::policy("admitter", state.clone());

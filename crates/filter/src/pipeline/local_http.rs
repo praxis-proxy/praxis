@@ -83,12 +83,16 @@ impl FilterPipeline {
     pub(crate) async fn approve_local_http(&self, ctx: &mut HttpFilterContext<'_>) -> Option<LocalResponse> {
         ctx.executed_filter_indices = vec![false; self.filters.len()];
         ctx.body_done_indices = vec![false; self.filters.len()];
+        // Routing-only filters are skipped locally. Only an earlier policy
+        // that can answer the request takes precedence over head admission.
+        let first_ender = self.filters.iter().position(|pf| {
+            matches!(&pf.filter, AnyFilter::Http(http) if http.local_http_compatibility() == LocalCompatibility::Policy)
+                && pf.can_end_request()
+        });
         for phase in [Phase::Head, Phase::Request] {
             for (index, filter) in self.filters.iter().enumerate() {
-                if matches!(phase, Phase::Head) && !self.request_head_filter_indices.contains(&index) {
-                    continue;
-                }
-                match local_request_eligible(filter, ctx, phase) {
+                let deferred = first_ender.is_some_and(|earlier| earlier < index);
+                match local_request_eligible(filter, ctx, phase, deferred) {
                     Ok(false) => continue,
                     Err(_) => return Some(LocalResponse::internal_error()),
                     Ok(true) => {},
@@ -237,12 +241,15 @@ fn local_request_eligible(
     filter: &PipelineFilter,
     ctx: &HttpFilterContext<'_>,
     phase: Phase,
+    deferred: bool,
 ) -> Result<bool, FilterError> {
     let AnyFilter::Http(http) = &filter.filter else {
         return Ok(false);
     };
     if http.local_http_compatibility() != LocalCompatibility::Policy
-        || (matches!(phase, Phase::Head) && !http.runs_request_head())
+        || (matches!(phase, Phase::Head)
+            && (!http.runs_request_head()
+                || (http.admits_at_request_head() && (deferred || !filter.conditions.is_empty()))))
     {
         return Ok(false);
     }
