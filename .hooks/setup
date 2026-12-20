@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+set -euo pipefail
+
+refuse() {
+    echo "$1. Call ./.hooks/pre-commit from your pre-commit hook." >&2
+    exit 1
+}
+
+if configured=$(git config --get core.hooksPath); then
+    case ${configured%/} in
+        .hooks|./.hooks) exit 0 ;;
+        *) refuse "core.hooksPath is set" ;;
+    esac
+fi
+
+hooks=$(git rev-parse --git-path hooks)
+mkdir -p "$hooks"
+hook="$hooks/pre-commit"
+
+# Git shares this directory but runs pre-commit from the active worktree root.
+temp=$(mktemp "$hook.XXXXXX")
+trap 'rm -f "$temp"' EXIT
+printf '%s\n' '#!/bin/sh' 'exec ./.hooks/pre-commit "$@"' > "$temp"
+
+# Replace the old symlink without following it into the primary checkout.
+if [[ -L $hook ]]; then
+    [[ $(readlink "$hook") == ../../.hooks/pre-commit ]] || refuse "Custom pre-commit symlink found"
+elif [[ -e $hook ]]; then
+    [[ -f $hook ]] || refuse "Custom pre-commit path found"
+    cmp -s "$temp" "$hook" || refuse "Custom pre-commit hook found"
+fi
+chmod 755 "$temp"
+mv -f "$temp" "$hook"
