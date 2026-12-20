@@ -250,6 +250,32 @@ async fn on_response_records_server_error_as_failure() {
 }
 
 #[tokio::test]
+async fn loop_response_preserves_the_existing_breaker_failure_streak() {
+    let filter = make_filter(2, 30);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    for status in [500, 508, 500] {
+        let mut resp = crate::test_utils::make_response();
+        resp.status = http::StatusCode::from_u16(status).unwrap();
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("backend"));
+        ctx.current_filter_id = Some(0);
+        assert!(matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        ctx.response_header = Some(&mut resp);
+        drop(filter.on_response(&mut ctx).await.unwrap());
+    }
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("backend"));
+    ctx.current_filter_id = Some(0);
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Reject(_)
+    ));
+}
+
+#[tokio::test]
 async fn on_response_success_resets_failures() {
     let filter = make_filter(2, 30);
     let req = crate::test_utils::make_request(http::Method::GET, "/");
