@@ -1172,9 +1172,9 @@ impl FilteredSubrequestExecutor {
         let in_transport_inner = Arc::clone(&in_transport);
         let transport_outcome_inner = transport_outcome.clone();
         let mut forwarding: Option<(Arc<str>, RequestProgress)> = None;
-        // Whether a dialed attempt has not been reported to passive health yet.
+        // Dial count at the start of the attempt still awaiting a health report.
         #[cfg(feature = "chain-binding")]
-        let mut outstanding = false;
+        let mut outstanding = None;
         #[cfg(feature = "chain-binding")]
         let mut stream_health = None;
         // Whether a selected-upstream body writer adapted the body for the
@@ -1510,11 +1510,11 @@ impl FilteredSubrequestExecutor {
                     body: request_body.clone(),
                 };
                 #[cfg(feature = "chain-binding")]
-                {
-                    outstanding = true;
-                }
-                #[cfg(feature = "chain-binding")]
                 let dials_before = dial_attempts.load(Ordering::Acquire);
+                #[cfg(feature = "chain-binding")]
+                {
+                    outstanding = Some(dials_before);
+                }
                 // Only address fallback shares a setup budget. A lone dial keeps
                 // the configured timeouts, including an unset total timeout.
                 #[cfg(feature = "chain-binding")]
@@ -1686,7 +1686,7 @@ impl FilteredSubrequestExecutor {
                 // health, then retries under the cluster's policy when it allows.
                 #[cfg(feature = "chain-binding")]
                 if let Some(pinned) = pinned_cluster.as_mut() {
-                    outstanding = false;
+                    outstanding = None;
                     let progress = forwarding.as_ref().map(|(_, progress)| progress);
                     // Any of the attempt's addresses counts, not just the last.
                     let contacted = dial_attempts.load(Ordering::Acquire) > dials_before;
@@ -1892,13 +1892,12 @@ impl FilteredSubrequestExecutor {
         transport::publish_forwarding(&mut filter_ctx, forwarding.as_ref());
         let outer_deadline = result.is_none();
         // The deadline cancelled an attempt before it was reported: count it
-        // against its endpoint, once. Cancellation during DNS, admission or a
-        // backoff leaves nothing outstanding.
+        // against its endpoint once. Waiting for a fallback slot does not
+        // erase a previous dial. DNS, initial admission and backoff stay neutral.
         #[cfg(feature = "chain-binding")]
         if outer_deadline
-            && outstanding
             && in_transport.load(Ordering::Acquire)
-            && forwarding.as_ref().is_some_and(|(_, progress)| progress.dial_started())
+            && outstanding.is_some_and(|before| dial_attempts.load(Ordering::Acquire) > before)
             && let Some(pinned) = pinned_cluster.as_ref()
         {
             attempt::record_passive(&filter_ctx, &pinned.cluster, &attempt::AttemptFacts::cancelled());
