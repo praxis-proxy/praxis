@@ -193,6 +193,37 @@ async fn failed_rpc_opens_the_peer_circuit_for_http_and_grpc() -> Result<(), Fil
     Ok(())
 }
 
+#[tokio::test]
+async fn local_upload_failure_before_headers_leaves_http_admission_open() -> Result<(), FilterError> {
+    let server = Server::start(None, false).await?;
+    let transport = breaker_client();
+    let client = GrpcCluster::new(ClusterRef::resolve(&config(&server.address.to_string(), "")?)?)?;
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.subrequest_client = Some(&transport);
+    let mut call = client.prepare(&ctx)?;
+    let stream = tokio_stream::iter([Err::<Frame<Bytes>, _>(std::io::Error::other("upload failed"))]);
+    let upload = Request::builder()
+        .uri("/test.Echo/WaitForReset")
+        .body(http_body_util::StreamBody::new(stream))?;
+    let error = tokio::time::timeout(Duration::from_secs(3), call.call(upload))
+        .await?
+        .err()
+        .ok_or("a failed upload must not return response headers")?;
+    let failure = error
+        .downcast_ref::<DuplexError>()
+        .ok_or("expected a transport error")?;
+    assert!(!failure.is_peer_failure(), "an upload error came from the caller");
+    let mut peer = PeerSpec::plain(server.address);
+    Arc::make_mut(&mut peer.connection).http_version = UpstreamHttpVersion::H2;
+    assert_eq!(
+        http_status(&transport, &peer).await?,
+        200,
+        "the circuit must stay closed"
+    );
+    Ok(())
+}
+
 /// Give a healthy test admission one second to complete.
 fn admission_deadline() -> Result<tokio::time::Instant, FilterError> {
     tokio::time::Instant::now()
@@ -993,6 +1024,14 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
     while let Some(request) = connection.accept().await {
         let (request, mut respond) = request?;
         requests.fetch_add(1, Ordering::SeqCst);
+        if request.uri().path() == "/test.Echo/WaitForReset" {
+            exchanges.spawn(async move {
+                std::future::poll_fn(|cx| respond.poll_reset(cx)).await?;
+                drop(request);
+                Ok::<(), FilterError>(())
+            });
+            continue;
+        }
         if request.uri().path() == "/test.Echo/Reset" {
             respond.send_reset(h2::Reason::INTERNAL_ERROR);
             continue;

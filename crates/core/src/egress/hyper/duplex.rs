@@ -5,7 +5,10 @@
 
 use std::{
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -34,6 +37,8 @@ use crate::{
 pub struct DuplexError {
     /// Praxis's transport classification for health reporting.
     kind: EgressError,
+    /// Hyper can turn a local upload error into a non-user HTTP/2 reset.
+    local_upload: bool,
     /// Hyper's error chain, retained for gRPC status classification.
     #[source]
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -47,20 +52,18 @@ impl DuplexError {
 
     /// Count transport failures, excluding local setup and application upload errors.
     pub fn is_peer_failure(&self) -> bool {
-        matches!(
-            self.kind,
-            EgressError::Connect(_) | EgressError::Io(_) | EgressError::Aborted(_) | EgressError::Refused(_)
-        ) && !self
-            .source
-            .as_deref()
-            .and_then(|error| error.downcast_ref::<hyper::Error>())
-            .is_some_and(hyper::Error::is_user)
+        !self.local_upload
+            && matches!(
+                self.kind,
+                EgressError::Connect(_) | EgressError::Io(_) | EgressError::Aborted(_) | EgressError::Refused(_)
+            )
     }
 
-    /// Preserve a Hyper error as the source while retaining its Praxis class.
-    fn hyper(kind: EgressError, source: hyper::Error) -> Self {
+    /// Preserve the original error and whether the caller's body failed first.
+    fn hyper(source: hyper::Error, upload_failed: bool) -> Self {
         Self {
-            kind,
+            kind: EgressError::Io(describe(&source)),
+            local_upload: upload_failed || source.is_user(),
             source: Some(Box::new(source)),
         }
     }
@@ -68,7 +71,11 @@ impl DuplexError {
 
 impl From<EgressError> for DuplexError {
     fn from(kind: EgressError) -> Self {
-        Self { kind, source: None }
+        Self {
+            kind,
+            local_upload: false,
+            source: None,
+        }
     }
 }
 
@@ -89,13 +96,14 @@ where
     let guard = tokio::time::timeout_at(deadline, acquire(connector, peer, remaining, reusable))
         .await
         .map_err(|_elapsed| EgressError::Connect("HTTP/2 connection setup timed out".into()))??;
-    let request = request.map(|body| RequestBody::Streaming(body.map_err(Into::into).boxed_unsync()));
+    let failed = Arc::new(AtomicBool::new(false));
+    let request = request.map(|body| tracked_upload(body, Arc::clone(&failed)));
     let mut guard = guard.for_dispatch(deadline)?;
     let connection = guard.connection.as_mut().ok_or(EgressError::Unavailable)?;
     let response = connection
         .send(request)
         .await
-        .map_err(|error| DuplexError::hyper(EgressError::Io(describe(&error)), error))?;
+        .map_err(|error| DuplexError::hyper(error, failed.load(Ordering::Acquire)))?;
     Ok(response.map(|body| {
         let mut body = DuplexBody {
             body,
@@ -104,6 +112,19 @@ where
         body.finish_if_ended();
         body
     }))
+}
+
+/// Record application errors before Hyper can replace them with a reset.
+fn tracked_upload<B>(body: B, failed: Arc<AtomicBool>) -> RequestBody
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let upload = body.map_err(move |error| {
+        failed.store(true, Ordering::Release);
+        error.into()
+    });
+    RequestBody::Streaming(upload.boxed_unsync())
 }
 
 /// Expiry before dispatch is local and must leave peer health unchanged.
@@ -237,7 +258,7 @@ async fn acquire(
         .ok_or(EgressError::Unavailable)?
         .ready()
         .await
-        .map_err(|error| DuplexError::hyper(EgressError::Io(describe(&error)), error))?;
+        .map_err(|error| DuplexError::hyper(error, false))?;
     Ok(lease)
 }
 
