@@ -391,16 +391,16 @@ See [max-connections.yaml] for an example.
 Build with `--features path-normalization` (experimental). Without the
 feature, both keys below are unknown and the config fails to load.
 
-| Key | Values | Default | Effect |
-| --- | --- | --- | --- |
-| `path_normalization` | `none`, `canonical` | `none` | `canonical` rewrites each request path to its canonical form and refuses rule paths that are not |
-| `escaped_slashes` | `reject`, `keep` | `reject` | `keep` accepts `%2F` and `%5C` in request and rule paths, in uppercase hex |
+| Key | Values | Default |
+| --- | --- | --- |
+| `path_normalization` | `none`, `canonical` | `none` |
+| `escaped_slashes` | `reject`, `keep` | `reject` |
 
 Both keys apply only to `protocol: http` listeners and are refused on TCP and
 UDP listeners. `escaped_slashes` has no effect under `path_normalization:
-none`. Use `keep` only for upstreams that carry an escaped slash inside one
-segment, such as GitLab project IDs, npm scoped packages or the `RabbitMQ`
-`%2F` vhost.
+none`. With `keep`, escaped separators retain the spelling `%2F` or `%5C`. Use
+this option only for upstreams that carry an escaped slash inside one segment,
+such as GitLab project IDs, npm scoped packages or the `RabbitMQ` `%2F` vhost.
 
 A `canonical` listener rewrites each request path to the canonical form of
 `praxis_core::path::canonicalize_path` before the first filter runs, on both
