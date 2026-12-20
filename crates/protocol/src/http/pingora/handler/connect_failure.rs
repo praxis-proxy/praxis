@@ -18,14 +18,21 @@ use crate::http::pingora::context::PingoraRequestCtx;
 
 /// The replacement transport remains available after configured retry admission clears the attempt.
 #[derive(Clone)]
-struct RetainedDestination(Upstream);
+struct RetainedDestination {
+    /// The selected replacement transport.
+    upstream: Upstream,
+    /// The effective path before response processing borrows it.
+    path: Option<String>,
+}
 
 /// Recover the replacement for an admitted transport retry without another application choice.
-pub(super) fn retry_target(ctx: &PingoraRequestCtx) -> Option<Upstream> {
-    ctx.extensions
-        .get::<RetainedDestination>()
-        .filter(|_| ctx.reselect_on_retry && ctx.endpoint_reselector.is_none())
-        .map(|target| target.0.clone())
+pub(super) fn retry_target(ctx: &mut PingoraRequestCtx) -> Option<Upstream> {
+    if !ctx.reselect_on_retry || ctx.endpoint_reselector.is_some() {
+        return None;
+    }
+    let target = ctx.extensions.get::<RetainedDestination>()?;
+    ctx.rewritten_path.clone_from(&target.path);
+    Some(target.upstream.clone())
 }
 
 /// Admit the existing transport retry before consulting a request's optional handler.
@@ -165,7 +172,13 @@ fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
     ctx.metrics_cluster_shared = Some(::metrics::SharedString::from(Arc::clone(&target.cluster)));
     ctx.metrics_cluster = Some(Arc::clone(&target.cluster));
     ctx.cluster = Some(target.cluster);
-    ctx.extensions.insert(RetainedDestination(target.upstream.clone()));
+    if target.rewritten_path.is_some() {
+        ctx.rewritten_path = target.rewritten_path;
+    }
+    ctx.extensions.insert(RetainedDestination {
+        upstream: target.upstream.clone(),
+        path: ctx.rewritten_path.clone(),
+    });
     ctx.upstream = Some(target.upstream);
     ctx.upstream_for_retry = None;
     ctx.upstream_contacted = false;
@@ -173,9 +186,6 @@ fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
     ctx.reselect_on_retry = false;
     ctx.prior_attempt_sni = None;
     ctx.dial_plan = None;
-    if target.rewritten_path.is_some() {
-        ctx.rewritten_path = target.rewritten_path;
-    }
 }
 
 /// Settle admission for the failed cluster and publish the new selection.
@@ -348,12 +358,17 @@ mod tests {
                 &mut ctx,
                 pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused),
             );
-            install(&mut ctx, target.expect("backup"));
+            let mut replacement = target.expect("backup");
+            replacement.rewritten_path = Some("/backup?model=public".into());
+            install(&mut ctx, replacement);
             let attempt = super::super::upstream_peer::prepare_attempt(&mut ctx)
                 .await
                 .expect("first backup attempt");
             assert_eq!(&*attempt.upstream.address, "west:443");
+            assert_eq!(ctx.rewritten_path.as_deref(), Some("/backup?model=public"));
             let admitted = if status_failure {
+                // Response filtering borrows the path on 103 Early Hints.
+                drop(ctx.rewritten_path.take());
                 retry_util::response_status_retry(&mut ctx, 503)
             } else {
                 retry_util::connect_failure_retry(&mut ctx, retry::RetryOutcome::ConnectFailure)
@@ -363,6 +378,7 @@ mod tests {
                 .await
                 .expect("remaining retry must dial backup");
             assert_eq!(&*attempt.upstream.address, "west:443");
+            assert_eq!(ctx.rewritten_path.as_deref(), Some("/backup?model=public"));
             assert_eq!(calls.load(Ordering::Relaxed), 1, "application selection runs once");
             assert_eq!(ctx.retries, 2);
             assert!(
