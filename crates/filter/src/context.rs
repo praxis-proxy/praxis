@@ -685,6 +685,8 @@ pub(crate) struct AppliedPreReadHeaders {
     pub(crate) request: Box<Request>,
     /// Trusted provenance in forwarding order.
     pub(crate) mutations: Vec<TrustedHeaderMutation>,
+    /// Filtered subrequests apply their ordered writes after every grouped update.
+    pub(crate) ordered_start: Option<usize>,
 }
 
 /// Return the context state when a hook completes or its future is cancelled.

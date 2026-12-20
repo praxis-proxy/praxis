@@ -85,9 +85,10 @@ impl PreReadHeaders {
             headers.applied = Some(Arc::new(AppliedPreReadHeaders {
                 request,
                 mutations: prior,
+                ordered_start: None,
             }));
         } else if !prior.is_empty() {
-            headers.apply(ctx.request, prior);
+            headers.apply(ctx.request, Vec::new(), prior);
         }
         headers.commit_hook(ctx);
         headers
@@ -100,20 +101,21 @@ impl PreReadHeaders {
 
     /// Commit this hook's mutations before any later hook reads the request.
     pub(super) fn commit_hook(&mut self, ctx: &mut HttpFilterContext<'_>) {
-        let mutations = if ctx.pre_read_mutations.is_empty() {
-            ctx.grouped_pre_read_mutations(matches!(self.mode, PreReadHeaderMode::FilteredSubrequest))
+        let filtered = matches!(self.mode, PreReadHeaderMode::FilteredSubrequest);
+        let mut ordered = std::mem::take(&mut ctx.pre_read_mutations);
+        let grouped = if filtered || ordered.is_empty() {
+            ctx.grouped_pre_read_mutations(filtered)
         } else {
-            let mut ordered = std::mem::take(&mut ctx.pre_read_mutations);
-            ordered.retain(valid_mutation);
-            ordered
+            Vec::new()
         };
+        ordered.retain(valid_mutation);
         ctx.request_headers_to_remove.clear();
         ctx.request_headers_to_set.clear();
         ctx.extra_request_headers.clear();
         ctx.request_header_mutations.clear();
-        if !mutations.is_empty() {
+        if !grouped.is_empty() || !ordered.is_empty() {
             ctx.clear_applied_pre_read_headers();
-            self.apply(ctx.request, mutations);
+            self.apply(ctx.request, grouped, ordered);
         }
         if let Some(committed) = &self.applied
             && !ctx.has_applied_pre_read_headers()
@@ -132,18 +134,36 @@ impl PreReadHeaders {
     }
 
     /// Apply mutations to a snapshot without touching the adapter's request.
-    fn apply(&mut self, original: &Request, mutations: Vec<TrustedHeaderMutation>) {
+    fn apply(&mut self, original: &Request, grouped: Vec<TrustedHeaderMutation>, ordered: Vec<TrustedHeaderMutation>) {
+        let filtered = matches!(self.mode, PreReadHeaderMode::FilteredSubrequest);
         let committed = self.applied.get_or_insert_with(|| {
             Arc::new(AppliedPreReadHeaders {
                 request: Box::new(original.clone()),
                 mutations: Vec::new(),
+                ordered_start: filtered.then_some(0),
             })
         });
         let applied = Arc::make_mut(committed);
-        for mutation in &mutations {
+        let mut first = applied.mutations.len();
+        if let Some(start) = &mut applied.ordered_start
+            && !grouped.is_empty()
+        {
+            // A new grouped write belongs before earlier ordered mutations.
+            // Rebuild only for that case so an ordered Add is never applied twice.
+            if *start < first {
+                applied.request.headers.clone_from(&original.headers);
+                first = 0;
+            }
+            let position = *start;
+            *start = start.saturating_add(grouped.len());
+            applied.mutations.splice(position..position, grouped);
+        } else {
+            applied.mutations.extend(grouped);
+        }
+        applied.mutations.extend(ordered);
+        for mutation in applied.mutations.iter().skip(first) {
             mutation.apply_to(&mut applied.request.headers);
         }
-        applied.mutations.extend(mutations);
     }
 }
 
@@ -241,6 +261,38 @@ mod tests {
             }
             assert_eq!(forwarded.get_all("x-example").iter().collect::<Vec<_>>(), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn subrequests_keep_both_channels_and_apply_ordered_writes_last() -> Result<(), &'static str> {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        let mut cache = PreReadRequestHeaders::default();
+        let snapshot = {
+            let mut pass = PreReadHeaderPass::new(&mut ctx, PreReadHeaderMode::FilteredSubrequest, &mut cache);
+            pass.ctx.extra_request_headers.push(("x-grouped".into(), "kept".into()));
+            pass.ctx.pre_read_mutations.push(TrustedHeaderMutation::Set(
+                HeaderName::from_static("x-route"),
+                HeaderValue::from_static("ordered"),
+            ));
+            pass.ctx.pre_read_mutations.push(TrustedHeaderMutation::Add(
+                HeaderName::from_static("x-once"),
+                "one".into(),
+            ));
+            pass.headers.commit_hook(pass.ctx);
+            pass.ctx.extra_request_headers.push(("x-route".into(), "late".into()));
+            pass.headers.commit_hook(pass.ctx);
+            pass.headers.request().ok_or("missing snapshot")?.headers.clone()
+        };
+        assert_eq!(snapshot.get("x-grouped").ok_or("missing grouped header")?, "kept");
+        assert_eq!(snapshot.get("x-route").ok_or("missing ordered header")?, "ordered");
+        assert_eq!(snapshot.get_all("x-once").iter().count(), 1);
+        let mut forwarded = request.headers.clone();
+        for mutation in &ctx.pre_read_mutations {
+            mutation.apply_to(&mut forwarded);
+        }
+        assert_eq!(snapshot, forwarded);
         Ok(())
     }
 
