@@ -3,12 +3,9 @@
 
 //! Runtime admission and circuit accounting for duplex callouts.
 
-use std::{
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 use super::{SubRequestConnector, SubRequestError};
 use crate::{
@@ -43,29 +40,28 @@ impl DuplexAdmission {
     pub async fn acquire<C: Connector>(
         connector: &SubRequestConnector<C>,
         peer: &PeerSpec,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<Self, SubRequestError> {
-        let Some(registry) = &connector.circuit_breakers else {
-            return Ok(Self {
-                _permit: connector.try_acquire_permit(timeout).await?,
-                circuit: None,
-            });
-        };
-        let peer = peer.circuit_key();
-        if !registry.precheck(&peer) {
-            return Err(SubRequestError::CircuitOpen { peer: peer.to_string() });
+        let circuit = connector
+            .circuit_breakers
+            .as_ref()
+            .map(|registry| (registry, peer.circuit_key()));
+        if let Some((registry, key)) = &circuit
+            && !registry.precheck(key)
+        {
+            return Err(SubRequestError::CircuitOpen { peer: key.to_string() });
         }
-        let permit = connector.try_acquire_permit(timeout).await?;
-        let CircuitCheck::Allowed(token) = registry.try_acquire(peer.clone()) else {
-            return Err(SubRequestError::CircuitOpen { peer: peer.to_string() });
-        };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let permit = connector.try_acquire_permit(wait).await?;
+        // A permit can win on a late poll. Never claim a recovery probe in that case.
+        if Instant::now() >= deadline {
+            return Err(SubRequestError::DeadlineExceeded);
+        }
         Ok(Self {
             _permit: permit,
-            circuit: Some(DuplexCircuit {
-                registry: Arc::clone(registry),
-                peer,
-                token: Mutex::new(Some(token)),
-            }),
+            circuit: circuit
+                .map(|(registry, key)| DuplexCircuit::reserve(registry, key))
+                .transpose()?,
         })
     }
 
@@ -80,6 +76,20 @@ impl DuplexAdmission {
         } else {
             circuit.registry.record_success(&circuit.peer, token);
         }
+    }
+}
+
+impl DuplexCircuit {
+    /// Recheck the circuit after waiting for runtime capacity.
+    fn reserve(registry: &Arc<CircuitBreakerRegistry>, peer: PeerKey) -> Result<Self, SubRequestError> {
+        let CircuitCheck::Allowed(token) = registry.try_acquire(peer.clone()) else {
+            return Err(SubRequestError::CircuitOpen { peer: peer.to_string() });
+        };
+        Ok(Self {
+            registry: Arc::clone(registry),
+            peer,
+            token: Mutex::new(Some(token)),
+        })
     }
 }
 

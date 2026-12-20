@@ -137,6 +137,11 @@ async fn bidirectional_tonic_rpc_responds_before_upload_eof_without_reusing_uplo
 
 /// Trip a shared peer circuit on the first transport failure.
 fn breaker_client() -> SubRequestClient {
+    breaker_with_recovery(Duration::from_secs(30))
+}
+
+/// Use a zero recovery window to make a probe eligible without sleeping.
+fn breaker_with_recovery(recovery_window: Duration) -> SubRequestClient {
     use praxis_core::{circuit::CircuitBreakerConfig, subrequest::SubRequestConnectorOptions};
 
     praxis_tls::provider::install();
@@ -145,7 +150,7 @@ fn breaker_client() -> SubRequestClient {
         max_connections: Some(1),
         circuit_breaker: Some(CircuitBreakerConfig {
             threshold: 1,
-            recovery_window: Duration::from_secs(30),
+            recovery_window,
             half_open_timeout: Duration::from_secs(30),
         }),
     }))
@@ -182,14 +187,44 @@ async fn failed_rpc_opens_the_peer_circuit_for_http_and_grpc() -> Result<(), Fil
     Ok(())
 }
 
+/// Give a healthy test admission one second to complete.
+fn admission_deadline() -> Result<tokio::time::Instant, FilterError> {
+    tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(1))
+        .ok_or_else(|| "invalid test deadline".into())
+}
+
+#[tokio::test]
+async fn expired_duplex_setup_preserves_the_next_recovery_probe() -> Result<(), FilterError> {
+    use praxis_core::subrequest::SubRequestError;
+
+    let transport = breaker_with_recovery(Duration::ZERO);
+    let peer = PeerSpec::new("127.0.0.1:1".parse()?, false, "");
+    let runtime = transport.connector();
+    let failed = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
+    failed.report_transport(true);
+    drop(failed);
+    assert!(
+        matches!(
+            DuplexAdmission::acquire(runtime, &peer, tokio::time::Instant::now()).await,
+            Err(SubRequestError::DeadlineExceeded)
+        ),
+        "an expired setup must leave the peer probe available"
+    );
+    let probe = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
+    probe.report_transport(false);
+    drop(probe);
+    Ok(())
+}
+
 #[tokio::test]
 async fn abandoned_duplex_probes_release_their_slot_without_a_health_failure() -> Result<(), FilterError> {
     let transport = breaker_client();
     let peer = PeerSpec::new("127.0.0.1:1".parse()?, false, "");
     let runtime = transport.connector();
-    let cancelled = DuplexAdmission::acquire(runtime, &peer, Duration::from_secs(1)).await?;
+    let cancelled = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
     drop(cancelled);
-    let completed = DuplexAdmission::acquire(runtime, &peer, Duration::from_secs(1)).await?;
+    let completed = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
     completed.report_transport(false);
     completed.report_transport(true);
     drop(completed);
@@ -511,7 +546,10 @@ async fn resume_after_admission_deadline(
     tokio::time::sleep(Duration::from_millis(600)).await;
     drop(occupied);
     let message = tokio::time::timeout(Duration::from_secs(2), queued).await??;
-    assert!(message.contains("timed out"), "unexpected local error: {message}");
+    assert!(
+        message.contains("deadline exceeded"),
+        "unexpected local error: {message}"
+    );
     Ok(())
 }
 

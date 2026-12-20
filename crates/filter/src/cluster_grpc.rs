@@ -248,9 +248,8 @@ where
         .checked_add(upstream.connection.connect_budget())
         .ok_or("invalid RPC setup deadline")?;
     let peer = peer_for_call(&upstream, trust_anchors, deadline).await?;
-    let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
     let admission = match runtime {
-        Some(shared) => Some(DuplexAdmission::acquire(&shared, &peer, wait).await?),
+        Some(shared) => Some(DuplexAdmission::acquire(&shared, &peer, deadline).await?),
         None => None,
     };
     let lease = Arc::new(RpcLease {
