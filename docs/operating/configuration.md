@@ -412,9 +412,13 @@ setting, or when it contains `?`. The error names the listener, chain, key and
 path, and gives the spelling to use. A `path_prefix` whose canonical form
 would match more requests gets no single suggestion: `/assets//` matches only
 `/assets/` and `/assets//...`, so the error offers `path: '/assets/'` and
-`path_prefix: '/assets'` instead. Router rules are not checked on a listener
-that reaches a `path_rewrite` or `url_rewrite`, because the router then
-matches the rewritten path.
+`path_prefix: '/assets'` instead.
+
+If any reachable chain contains `path_rewrite` or `url_rewrite`, validation
+skips all router paths on that listener. A router can match the rewritten
+path, which need not be canonical. Check router paths manually when the
+rewrite runs later, has a condition or can leave the path unchanged. In
+those cases the router can still receive the canonical request path.
 
 ```yaml
 listeners:
