@@ -150,12 +150,24 @@ fn active_upload_keeps_its_slot_while_an_excess_upload_gets_503() -> Result<(), 
 #[test]
 #[cfg_attr(coverage, ignore = "spawns the proxy binary")]
 fn stalled_streaming_rejection_releases_upstream_before_cleanup() {
+    assert_rejection_completion(1);
+}
+
+#[test]
+#[cfg_attr(coverage, ignore = "spawns the proxy binary")]
+fn stalled_upload_records_completion_while_spare_capacity_keeps_cleanup_pending() {
+    assert_rejection_completion(2);
+}
+
+/// Verify logging and metrics before the client closes its unfinished upload.
+/// With two runtime slots, admission pressure cannot shorten the 30 s linger.
+fn assert_rejection_completion(max_connections: u16) {
     let (backend, closed) = upstream_close_probe();
     let port = free_port();
     let admin = format!("127.0.0.1:{}", free_port());
     let addr = format!("127.0.0.1:{port}");
     let proxy = PraxisProcess::spawn_with_env(
-        &stalled_upload_config(port, backend, &admin),
+        &stalled_upload_config(port, backend, &admin, max_connections),
         &addr,
         &[("RUST_LOG", "info")],
     );
@@ -543,7 +555,7 @@ fn upstream_close_probe() -> (u16, mpsc::Receiver<usize>) {
 }
 
 /// Configure a streamed upload with access logging and an isolated metrics endpoint.
-fn stalled_upload_config(port: u16, backend: u16, admin: &str) -> String {
+fn stalled_upload_config(port: u16, backend: u16, admin: &str, max_connections: u16) -> String {
     let yaml = simple_proxy_yaml(port, backend).replacen(
         "      - filter: router",
         "      - filter: access_log
@@ -557,7 +569,9 @@ fn stalled_upload_config(port: u16, backend: u16, admin: &str) -> String {
       - filter: router",
         1,
     );
-    format!("runtime:\n  threads: 2\n  max_connections: 1\nadmin:\n  metrics_address: '{admin}'\n{yaml}")
+    format!(
+        "runtime:\n  threads: 2\n  max_connections: {max_connections}\nadmin:\n  metrics_address: '{admin}'\n{yaml}"
+    )
 }
 
 /// Wait for the access record while the rejected client keeps its upload open.
