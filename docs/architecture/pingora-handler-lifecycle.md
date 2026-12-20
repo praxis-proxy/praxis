@@ -347,10 +347,16 @@ Runs response body chunks through the pipeline's async `on_response_body`
 hooks. [Response Body Hooks](payload-processing.md#response-body-hooks)
 covers timeouts, cancellation, and the commit point.
 
-It skips when `connection_upgraded` is set (WebSocket frames) or when
-`!caps.needs_response_body` (no filter needs the response body). Otherwise
-the body mode dispatch (SizeLimit, StreamBuffer, Stream) matches
-`request_body_filter`, in the response direction.
+The handler skips WebSocket frames and runs body filters only when
+`caps.needs_response_body` is set. The body modes (SizeLimit, StreamBuffer,
+Stream) match `request_body_filter` in the response direction.
+
+For HTTP/2 clients with a gRPC deadline, the handler writes each DATA chunk
+inside the hook, even without body filters. Pingora batches the callbacks
+before sending the queued tasks. Writing inside the hook keeps every wait for
+flow-control credit under the original deadline and preserves shorter write
+timeouts. The handler checks the deadline again before sending trailers.
+
 Upload, response header and response body hooks use `lend_filter_context`.
 Its guard returns the original deadline, endpoint lease, byte counts and filter
 state even when the proxy cancels a pending hook. Response body conditions also

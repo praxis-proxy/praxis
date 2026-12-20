@@ -27,11 +27,10 @@ use praxis_filter::{BodyMode, CompressionConfig, FilterPipeline};
 use tokio::sync::Semaphore;
 use tracing::{Instrument as _, debug};
 
-#[cfg(feature = "bandwidth")]
-use super::bandwidth;
 #[cfg(feature = "forward-proxy")]
 use super::connect;
 use super::{
+    bandwidth,
     compression::{adjust_compression, configure_compression},
     connected_to_upstream, fail_to_proxy,
     health_util::{ended_by_client, record_passive_health},
@@ -508,8 +507,8 @@ impl ProxyHttp for PingoraHttpHandler {
         }
         if let Some(pinned) = &ctx.pinned_pipeline
             && !pinned.body_capabilities().needs_response_body
+            && !bandwidth::write_in_hook(session, &ctx.extensions)
         {
-            bound_downstream_write(session, ctx, deadline)?;
             if end_of_stream {
                 ctx.response_delivery_complete = true;
             }
@@ -520,9 +519,7 @@ impl ProxyHttp for PingoraHttpHandler {
         // Boxed so the fast path above, taken per chunk, keeps a small future.
         let hooks = Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span));
         let result = retry_util::within_grpc_deadline(deadline, hooks).await;
-        let delay = result.ok_or_else(|| upstream_peer::local_expiry(ctx))??;
-        bound_downstream_write(session, ctx, deadline)?;
-        Ok(delay)
+        result.ok_or_else(|| upstream_peer::local_expiry(ctx))?
     }
 
     fn fail_to_connect(
@@ -612,7 +609,6 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
-        record_downstream_expiry(ctx, e).await;
         let span = ctx.request_span.clone();
         fail_to_proxy::execute(session, e, ctx).instrument(span).await
     }
@@ -715,7 +711,6 @@ impl ProxyHttp for PingoraHttpHandler {
             // the header.
             via::append_response_via(upstream_response, upstream_ver);
             adjust_compression(session, upstream_response, pipeline.compression_config());
-            #[cfg(feature = "bandwidth")]
             if !ended_at_head {
                 bandwidth::prepare_response_head(session, upstream_response, ctx);
             }
@@ -819,11 +814,12 @@ async fn filter_response_body(
     end_of_stream: bool,
     ctx: &mut PingoraRequestCtx,
 ) -> Result<Option<Duration>> {
-    #[cfg(feature = "bandwidth")]
     super::body_prefix::restore_compression(session, &mut ctx.extensions);
     response_body_filter::execute(session, pipeline, body, end_of_stream, ctx).await?;
-    #[cfg(feature = "bandwidth")]
-    super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
+    if let Err(error) = super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await {
+        ctx.response_delivery_complete = false;
+        return Err(error.into_down());
+    }
     Ok(None)
 }
 
@@ -909,8 +905,7 @@ async fn complete_trailer_task(
     ctx: &mut PingoraRequestCtx,
     outcome: response_trailer_filter::TrailerOutcome,
 ) -> Result<Option<Bytes>> {
-    #[cfg(feature = "bandwidth")]
-    if praxis_filter::limits_download(&ctx.extensions) && bandwidth::ensure_final_head(session, ctx).await? {
+    if bandwidth::write_in_hook(session, &ctx.extensions) && bandwidth::ensure_final_head(session, ctx).await? {
         super::body_prefix::restore_compression(session, &mut ctx.extensions);
         let (payload, end_with_body) = match outcome {
             response_trailer_filter::TrailerOutcome::Forward(body) => (body, false),
@@ -938,59 +933,33 @@ async fn deliver_prepared_trailers(
     ctx: &mut PingoraRequestCtx,
     prepared: PreparedTrailerBody,
 ) -> Result<Option<Bytes>> {
+    use pingora_core::protocols::http::HttpTask;
+
+    if !session.as_downstream().is_http2() {
+        return Ok(prepared.0);
+    }
     let deadline = retry_util::grpc_deadline(ctx);
-    if let Err(error) = bound_downstream_write(session, ctx, deadline) {
-        upstream_trailers.clear();
-        session.as_downstream_mut().shutdown().await;
-        return Err(error);
-    }
-    Ok(prepared.0)
-}
-
-/// Cap the H2 write that Pingora performs after the response hook returns.
-fn bound_downstream_write(
-    session: &mut Session,
-    ctx: &mut PingoraRequestCtx,
-    deadline: Option<std::time::Instant>,
-) -> Result<()> {
-    if let Some(end) = deadline
-        && let pingora_core::protocols::http::ServerSession::H2(downstream) = session.as_downstream_mut()
-    {
-        let remaining = end.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            ctx.response_delivery_complete = false;
-            return Err(upstream_peer::local_expiry(ctx));
-        }
-        let timeout = downstream_write_timeout(ctx, downstream.get_write_timeout(), remaining);
-        downstream.set_write_timeout(Some(timeout));
-    }
-    Ok(())
-}
-
-/// Only the deadline-owned H2 timer can turn a client write failure into local expiry.
-struct DeadlineCappedWrite;
-
-/// Save which timer won when the body hook updates the downstream write limit.
-fn downstream_write_timeout(ctx: &mut PingoraRequestCtx, current: Option<Duration>, remaining: Duration) -> Duration {
-    if let Some(shorter) = current.filter(|timeout| *timeout < remaining) {
-        ctx.extensions.remove::<DeadlineCappedWrite>();
-        return shorter;
-    }
-    ctx.extensions.insert(DeadlineCappedWrite);
-    remaining
-}
-
-/// Account for a stalled H2 write before downstream error handling and passive health.
-async fn record_downstream_expiry(ctx: &mut PingoraRequestCtx, error: &pingora_core::Error) {
-    if matches!(error.esource(), pingora_core::ErrorSource::Downstream)
-        && matches!(error.etype(), pingora_core::ErrorType::WriteTimedout)
-        && ctx.extensions.get::<DeadlineCappedWrite>().is_some()
-        && let Some(end) = retry_util::grpc_deadline(ctx)
-        && end.saturating_duration_since(std::time::Instant::now()) <= Duration::from_millis(1)
-    {
-        // Pingora truncates to milliseconds. Wait for the exact deadline before reporting expiry.
-        tokio::time::sleep_until(end.into()).await;
-        ctx.record_local_expiry();
+    // DATA has already been written under the same cutoff. Send the
+    // terminal task now and leave only an empty EOS in Pingora's batch.
+    let task = match prepared.0 {
+        Some(body) => HttpTask::Body(Some(body), true),
+        None => HttpTask::Trailer(Some(Box::new(std::mem::take(upstream_trailers)))),
+    };
+    let write = session.write_response_tasks(vec![task]);
+    match retry_util::race_deadline(deadline, Box::pin(write)).await {
+        Some(Ok(_)) => {
+            ctx.response_delivery_complete = true;
+            Ok(Some(Bytes::new()))
+        },
+        Some(Err(error)) => {
+            abort_trailer_delivery(session, ctx).await;
+            Err(error)
+        },
+        None => {
+            upstream_trailers.clear();
+            session.as_downstream_mut().shutdown().await;
+            Err(upstream_peer::local_expiry(ctx))
+        },
     }
 }
 
@@ -1106,32 +1075,6 @@ mod replay_tests {
         record_streaming_writer(&pipeline, body.as_ref(), false, &mut ctx);
         assert!(ctx.streaming_request_writer_ran);
         drop(ctx);
-    }
-
-    #[tokio::test]
-    async fn only_a_deadline_capped_downstream_write_timeout_is_local() {
-        use pingora_core::{Error, ErrorType};
-
-        let remaining = Duration::from_secs(1);
-        for configured in [None, Some(Duration::from_millis(10))] {
-            let mut ctx = PingoraRequestCtx::default();
-            ctx.upstream_response_status = Some(200);
-            ctx.response_delivery_complete = true;
-            let timeout = downstream_write_timeout(&mut ctx, configured, remaining);
-            assert_eq!(timeout, configured.unwrap_or(remaining));
-            ctx.extensions.insert(praxis_core::grpc::GrpcDeadline::new(
-                std::time::Instant::now(),
-                false,
-                true,
-            ));
-            record_downstream_expiry(&mut ctx, &Error::new_up(ErrorType::WriteTimedout)).await;
-            record_downstream_expiry(&mut ctx, &Error::new_down(ErrorType::ReadTimedout)).await;
-            assert!(!ctx.local_deadline_expired);
-            record_downstream_expiry(&mut ctx, &Error::new_down(ErrorType::WriteTimedout)).await;
-            assert_eq!(ctx.local_deadline_expired, configured.is_none());
-            assert_eq!(ctx.response_delivery_complete, configured.is_some());
-            drop(ctx);
-        }
     }
 
     #[tokio::test]
