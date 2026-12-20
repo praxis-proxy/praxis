@@ -3,11 +3,12 @@
 # Applies APL predicates to the classified tool name, prompt name, or
 # resource URI and the JSON-RPC request ID.
 #
-# Order a protocol classifier filter from praxis-ai before policy. Use
-# tests/integration/fixtures/mcp-request-policy.yaml to see the predicates.
+# In praxis-ai, place the MCP classifier before policy and set config_path
+# to your policy file. The test below supplies a classifier and loads
+# tests/integration/fixtures/mcp-request-policy.yaml.
 #
 # Usage:
-#   cargo run -p praxis-proxy -- -c examples/configs/security/policy-mcp-request.yaml
+#   cargo test -p praxis-tests-integration --test suite mcp_request_attributes_drive_apl_predicates
 
 listeners:
   - name: default
