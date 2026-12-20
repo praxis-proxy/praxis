@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use super::{
     HyperConnector, Shared,
     body::RequestBody,
-    connection::{Connection, Exchange, SetupTimeouts, dial},
+    connection::{Connection, Exchange, SetupTimeouts, dial_with_setup_mapping},
     describe,
     pool::PoolKey,
 };
@@ -180,9 +180,11 @@ async fn acquire(
     let pool = Arc::clone(connector.shared.as_ref().ok_or(EgressError::Unavailable)?);
     let key = PoolKey::exclusive(peer);
     let pooled = pool.pool().checkout_exclusive(&key, Instant::now());
-    let connection = match pooled {
-        Some(connection) => connection,
-        None => Box::pin(dial(peer, &pool.tls, SetupTimeouts::new(&peer.connection, timeout))).await?,
+    let connection = if let Some(connection) = pooled {
+        connection
+    } else {
+        let timeouts = SetupTimeouts::new(&peer.connection, timeout);
+        Box::pin(dial_with_setup_mapping(peer, &pool.tls, timeouts, local_setup_error)).await?
     };
     let exchange = connection.begin_exchange(peer.connection.idle_timeout);
     let mut lease = Lease {
@@ -216,15 +218,18 @@ fn validate(peer: &PeerSpec, method: &Method) -> Result<(), EgressError> {
         ));
     }
     if peer.tls {
-        super::tls::server_name(peer).map_err(|error| {
-            if let EgressError::Connect(message) = error {
-                EgressError::InvalidRequest(message)
-            } else {
-                error
-            }
-        })?;
+        super::tls::server_name(peer).map_err(local_setup_error)?;
     }
     Ok(())
+}
+
+/// No socket was opened, so a local TLS error cannot reflect peer health.
+fn local_setup_error(error: EgressError) -> EgressError {
+    if let EgressError::Connect(message) = error {
+        EgressError::InvalidRequest(message)
+    } else {
+        error
+    }
 }
 
 #[cfg(test)]

@@ -301,10 +301,27 @@ async fn runtime_ca_applies_without_overriding_a_cluster_ca() -> Result<(), Filt
 
 #[tokio::test]
 async fn invalid_tls_name_does_not_report_passive_failure() -> Result<(), FilterError> {
+    assert_local_tls_failure("grpc.123", None, "invalid upstream server name").await
+}
+
+#[tokio::test]
+async fn invalid_runtime_ca_does_not_report_passive_failure() -> Result<(), FilterError> {
+    let anchors = Arc::new(CachedCaCerts::new(vec![vec![1, 2, 3]]));
+    let transport = SubRequestClient::new(crate::test_support::connector(1, None)).with_upstream_ca(anchors);
+    assert_local_tls_failure("localhost", Some(&transport), "CA").await
+}
+
+/// Check local TLS failures against an endpoint that would be marked down on one failure.
+async fn assert_local_tls_failure(
+    sni: &str,
+    transport: Option<&SubRequestClient>,
+    expected: &str,
+) -> Result<(), FilterError> {
+    praxis_tls::provider::install();
     let server = Server::start(None, false).await?;
     let config = config(
         &server.address.to_string(),
-        "tls: {sni: grpc.123}\nhealth_check:\n  type: tcp\n  passive_unhealthy_threshold: 1",
+        &format!("tls: {{sni: {sni}}}\nhealth_check:\n  type: tcp\n  passive_unhealthy_threshold: 1"),
     )?;
     let registry = build_health_registry(std::slice::from_ref(&config));
     let cluster = ClusterRef::resolve(&config)?;
@@ -312,6 +329,7 @@ async fn invalid_tls_name_does_not_report_passive_failure() -> Result<(), Filter
     let request = make_request(Method::GET, "/");
     let mut ctx = make_filter_context(&request);
     ctx.health_registry = Some(&registry);
+    ctx.subrequest_client = transport;
     let endpoint = registry
         .get("rpc")
         .ok_or("missing health")?
@@ -320,7 +338,7 @@ async fn invalid_tls_name_does_not_report_passive_failure() -> Result<(), Filter
         .ok_or("missing health endpoint")?;
     let error = empty_call_error(&client, &ctx).await?;
 
-    assert!(error.contains("invalid upstream server name"));
+    assert!(error.contains(expected), "unexpected local error: {error}");
     assert!(endpoint.is_healthy(), "local setup errors do not affect passive health");
     assert_eq!(
         server.accepted.load(Ordering::SeqCst),

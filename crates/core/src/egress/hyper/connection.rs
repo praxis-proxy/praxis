@@ -399,7 +399,17 @@ pub(super) async fn dial(
     tls: &TlsConfigs,
     timeouts: SetupTimeouts,
 ) -> Result<Connection, EgressError> {
-    tokio::time::timeout(timeouts.total, establish(peer, tls, timeouts.connect))
+    dial_with_setup_mapping(peer, tls, timeouts, std::convert::identity).await
+}
+
+/// Let a caller distinguish a local TLS setup error from a failed dial.
+pub(super) async fn dial_with_setup_mapping(
+    peer: &PeerSpec,
+    tls: &TlsConfigs,
+    timeouts: SetupTimeouts,
+    local_error: fn(EgressError) -> EgressError,
+) -> Result<Connection, EgressError> {
+    tokio::time::timeout(timeouts.total, establish(peer, tls, timeouts.connect, local_error))
         .await
         .map_err(|_elapsed| {
             EgressError::Connect(format!(
@@ -412,12 +422,18 @@ pub(super) async fn dial(
 
 /// Run the TCP connect, the TLS handshake when the peer wants it, and the
 /// HTTP handshake.
-async fn establish(peer: &PeerSpec, tls: &TlsConfigs, connect_timeout: Duration) -> Result<Connection, EgressError> {
+async fn establish(
+    peer: &PeerSpec,
+    tls: &TlsConfigs,
+    connect_timeout: Duration,
+    local_error: fn(EgressError) -> EgressError,
+) -> Result<Connection, EgressError> {
     let versions = HttpVersions::from(peer.connection.http_version);
     let tls_setup = peer
         .tls
         .then(|| Ok::<_, EgressError>((tls.client_config(peer, versions)?, server_name(peer)?)))
-        .transpose()?;
+        .transpose()
+        .map_err(local_error)?;
     let stream = connect_tcp(peer.address, connect_timeout).await?;
     let Some((config, name)) = tls_setup else {
         let protocol = versions.select(false, None)?;
