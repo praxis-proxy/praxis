@@ -7907,14 +7907,27 @@ async fn metadata_mutation_withholds_a_still_buffered_inference_response() {
     );
     std::fs::write(&path, yaml).expect("enable the metadata-only hook");
     let filter = build_read_write_filter(path);
-    assert_encoded_metadata_mutation_aborts(&filter, false).await;
-    assert_encoded_metadata_mutation_aborts(&filter, true).await;
+    for late in [false, true] {
+        assert_incompatible_mutation_aborts(&filter, "content-encoding", "gzip", late).await;
+        assert_incompatible_mutation_aborts(&filter, "content-type", "audio/mpeg", late).await;
+    }
+    assert_plain_metadata_mutation_denied(&filter).await;
+}
+
+/// A fixed-length response with no declared format can carry a fitted JSON denial.
+async fn assert_plain_metadata_mutation_denied(filter: &PolicyFilter) {
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
-    admit_inference(&filter, &mut ctx).await;
+    admit_inference(filter, &mut ctx).await;
     ctx.extensions.insert(PolicyResponseContext::default());
-
     let original = b"a non-JSON inference response with private content and enough bytes to fit an error envelope";
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("content-length", HeaderValue::from(original.len()));
+    ctx.response_header = Some(&mut response);
+    assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
+    ctx.response_header = None;
     let mut body = Some(bytes::Bytes::from_static(original));
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
@@ -7933,30 +7946,38 @@ async fn metadata_mutation_withholds_a_still_buffered_inference_response() {
     assert_eq!(violation.code, "llm.payload_rewrite_unsupported");
 }
 
-/// A delayed body arrives after the gzip head is no longer available to the filter.
-async fn assert_encoded_metadata_mutation_aborts(filter: &PolicyFilter, late: bool) {
+/// Apply a later response hook so the pipeline refreshes the captured final head.
+async fn set_final_response_header(ctx: &mut crate::HttpFilterContext<'_>, name: &str, value: &str) {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&format!(
+        "- filter: headers\n  response_set:\n    - name: {name}\n      value: {value}\n",
+    ))
+    .expect("response header config");
+    let pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).expect("header pipeline");
+    assert!(matches!(
+        pipeline.execute_http_response(ctx).await,
+        Ok(FilterAction::Continue)
+    ));
+}
+
+/// The body hook only has the final header snapshot.
+async fn assert_incompatible_mutation_aborts(
+    filter: &PolicyFilter,
+    name: &'static str,
+    value: &'static str,
+    late: bool,
+) {
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
     admit_inference(filter, &mut ctx).await;
     ctx.extensions.insert(PolicyResponseContext::default());
     let mut response = crate::test_utils::make_response();
     if !late {
-        response
-            .headers
-            .insert("content-encoding", HeaderValue::from_static("gzip"));
+        response.headers.insert(name, HeaderValue::from_static(value));
     }
     ctx.response_header = Some(&mut response);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     if late {
-        let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
-            "- filter: headers\n  response_set:\n    - name: Content-Encoding\n      value: gzip\n",
-        )
-        .expect("response header config");
-        let pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).expect("header pipeline");
-        assert!(matches!(
-            pipeline.execute_http_response(&mut ctx).await,
-            Ok(FilterAction::Continue)
-        ));
+        set_final_response_header(&mut ctx, name, value).await;
     }
     ctx.response_header = None;
     let original =

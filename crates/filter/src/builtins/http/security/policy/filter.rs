@@ -739,7 +739,8 @@ pub(super) enum ResponseCustomState {
 /// `cmf.llm_output` for non-streaming inference responses. Inference routes with
 /// payload transforms fail configuration validation. A plugin that changes an
 /// inference payload causes the proxy to deny the request or replace the
-/// buffered response body with an error envelope.
+/// buffered response body with an error envelope. If the committed coding,
+/// media type or fixed length prevents a JSON denial, the proxy aborts the response.
 ///
 /// Host filters can provide trusted response metadata through
 /// `PolicyResponseContext`. The `cmf.llm_output` hook evaluates `custom.*`
@@ -3595,14 +3596,8 @@ impl PolicyFilter {
 
     /// Whether the final response advertises a JSON representation.
     fn response_is_json(ctx: &HttpFilterContext<'_>) -> bool {
-        Self::response_header_value(ctx, &http::header::CONTENT_TYPE).is_some_and(|value| {
-            value.split(';').next().map(str::trim).is_some_and(|media_type| {
-                media_type.eq_ignore_ascii_case("application/json")
-                    || media_type.split_once('/').is_some_and(|(type_name, subtype)| {
-                        type_name.eq_ignore_ascii_case("application") && subtype.to_ascii_lowercase().ends_with("+json")
-                    })
-            })
-        })
+        Self::response_header_value(ctx, &http::header::CONTENT_TYPE)
+            .is_some_and(crate::context::ResponseEncoding::json_media_type)
     }
 
     /// Put the rendered response contract on the response the client receives.
@@ -3736,7 +3731,7 @@ pub(super) struct AssertedSecretHeaders(pub(super) SecretHeaderProvenance);
 /// Emit the full envelope unless a committed length requires a fitted one.
 fn rewrite_denial(ctx: &HttpFilterContext<'_>, rewrite: &PluginViolation, len: usize) -> Option<Bytes> {
     if let Some(head) = crate::context::ResponseEncoding::committed(ctx) {
-        if head.encoded {
+        if head.encoded || !head.accepts_json {
             return None;
         }
         let Some(fixed) = head.fixed_length else {

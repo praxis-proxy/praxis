@@ -1970,6 +1970,8 @@ pub struct Response {
 /// Opt-in snapshot for body filters that cannot access the committed head.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResponseEncoding {
+    /// The head permits a JSON replacement.
+    pub(crate) accepts_json: bool,
     /// A plaintext replacement cannot carry the original coding.
     pub(crate) encoded: bool,
     /// A fixed response must keep its declared length.
@@ -2015,8 +2017,23 @@ impl ResponseEncoding {
                 .unwrap_or_default()
         });
         Some(Self {
+            accepts_json: head
+                .headers
+                .get_all(http::header::CONTENT_TYPE)
+                .iter()
+                .all(|value| value.to_str().ok().is_some_and(Self::json_media_type)),
             encoded: !Self::response_encoding_is_readable(ctx),
             fixed_length,
+        })
+    }
+
+    /// Whether this field advertises a JSON representation.
+    pub(crate) fn json_media_type(value: &str) -> bool {
+        value.split(';').next().map(str::trim).is_some_and(|media_type| {
+            media_type.eq_ignore_ascii_case("application/json")
+                || media_type.split_once('/').is_some_and(|(type_name, subtype)| {
+                    type_name.eq_ignore_ascii_case("application") && subtype.to_ascii_lowercase().ends_with("+json")
+                })
         })
     }
 
