@@ -665,6 +665,8 @@ pub(super) enum ResponseCustomState {
 /// `mcp.resource.uri` for `resources/read`. The same coordinates remain
 /// available in `meta.entity_type` and `meta.entity_name`. A string or numeric
 /// JSON-RPC request ID is available as the string `provenance.message_id`.
+/// Large numeric IDs can lose precision during parsing. Use a string ID
+/// when you need exact request correlation.
 /// Session and discovery calls omit the MCP and provenance extensions.
 /// Descriptions, schemas, server IDs, namespaces, and annotations would
 /// require an upstream MCP discovery catalog tied to the selected server.
