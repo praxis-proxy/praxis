@@ -21,9 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Cluster TLS material can hot-reload: `tls.hot_reload: true` on a
   `load_balancer` cluster re-reads its `client_cert` and `ca` files when they
-  change on disk and atomically swaps them in, so new upstream connections
-  present and verify with the rotated material without a restart or a
-  pipeline rebuild. The knob is opt-in, requires the `config-reload` build
+  change on disk. New connections pick up the client identity and CA bundle
+  independently, without a restart or pipeline rebuild. The knob is opt-in,
+  requires the `config-reload` build
   feature and at least one of `tls.client_cert` or `tls.ca`, and reuses a
   refcounted per-path-set watcher across config reloads. TLS and HTTPS health
   probes attempt to rebuild their connector on a blocking thread after the data

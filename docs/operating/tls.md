@@ -196,9 +196,10 @@ tls:
     key_path: /etc/ssl/private/proxy-client-key.pem
 ```
 
-Rotated material is served to new connections without a restart
-or a config reload; existing connections keep the TLS they
-negotiated, matching [listener reload semantics](#certificate-hot-reload).
+New connections pick up the client identity and CA bundle independently
+without a restart or a config reload. During a rotation, a connection can
+see a new identity with the previous CA bundle or vice versa. Existing
+connections keep the TLS they negotiated, matching [listener reload semantics](#certificate-hot-reload).
 A rotation that fails to parse keeps the previous material and
 retries with backoff. After a rotation, TLS and HTTPS health probes
 rebuild their connector on a blocking thread. Waiting for the connector
