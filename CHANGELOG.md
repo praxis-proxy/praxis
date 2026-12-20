@@ -137,8 +137,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   distinct mapped `session_id` claims. Otherwise PPE uses the authenticated
   identity to derive the session. Calls that resolve to the same policy
   session share its labels. Praxis does not migrate labels from earlier
-  session keys. Replace direct Limitador bindings to `agent.session_id`
-  with `claim.session_id` after identity resolution. Grant the plugin
+  session keys. During an upgrade or rollback, keep each active session
+  on one version until it ends. Even with a shared store, versions that
+  derive different keys cannot see each other's labels.
+  Replace direct Limitador bindings to `agent.session_id` with
+  `claim.session_id` after identity resolution. Grant the plugin
   `read_claims` and provide the string claim on every matching request
   to avoid HTTP 400.
 
