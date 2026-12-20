@@ -291,7 +291,7 @@ mod tests {
         super::tests::{conditional_branch, make_branch_with_filters, make_condition, make_terminal_branch},
         *,
     };
-    use crate::pipeline::test_filters::{credential_binder, fallback_lb, noop_filter, terminal_filter};
+    use crate::pipeline::test_filters::{credential_binder, fallback_lb, noop_filter};
 
     #[test]
     fn failover_must_precede_a_route_credential_binder() {
@@ -312,7 +312,7 @@ mod tests {
     fn answering_filters_end_the_taken_path_before_failover() {
         for nested in [false, true] {
             for conditional in [false, true] {
-                let mut answer = terminal_filter("static_response");
+                let mut answer = noop_filter("static_response");
                 if conditional {
                     answer.conditions.push(make_condition());
                 }
