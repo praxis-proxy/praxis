@@ -174,6 +174,13 @@ mod tests {
             .register("reserving", FilterFactory::Http(Arc::new(|_| Ok(Box::new(Reserving)))))
             .unwrap();
         let mut entries: Vec<FilterEntry> = serde_yaml::from_str(yaml).unwrap();
-        FilterPipeline::build(&mut entries, &registry).unwrap()
+        FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &std::collections::HashMap::new(),
+            &praxis_core::config::InsecureOptions::default(),
+            &[],
+        )
+        .unwrap()
     }
 }
