@@ -298,7 +298,18 @@ pub(super) struct PeerPreparationGate {
 
 /// Parent transport signals suspended while a child sub-request executes.
 #[derive(Default)]
-struct ParentTransportOutcomes(Vec<(Option<NestedTransportOutcome>, Option<crate::UpstreamForwardedEndpoint>)>);
+struct ParentTransportOutcomes(Vec<ParentTransportState>);
+
+/// Exchange-owned state that cannot apply to the child callout.
+struct ParentTransportState {
+    /// The enclosing transport's circuit signal.
+    outcome: Option<NestedTransportOutcome>,
+    /// The enclosing request's chosen endpoint.
+    forwarded: Option<crate::UpstreamForwardedEndpoint>,
+    /// Only the enclosing exchange may own this route.
+    #[cfg(feature = "local-http")]
+    local: Option<crate::local_http::LocalHttpActive>,
+}
 
 /// Keep child cancellation from changing its parent's circuit outcome.
 fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
@@ -307,7 +318,12 @@ fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
     let parent = extensions.remove::<NestedTransportOutcome>();
     let mut stack = extensions.remove::<ParentTransportOutcomes>().unwrap_or_default();
     let forwarded = extensions.remove::<crate::UpstreamForwardedEndpoint>();
-    stack.0.push((parent, forwarded));
+    stack.0.push(ParentTransportState {
+        outcome: parent,
+        forwarded,
+        #[cfg(feature = "local-http")]
+        local: extensions.remove::<crate::local_http::LocalHttpActive>(),
+    });
     extensions.insert(stack);
 }
 
@@ -320,12 +336,19 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
     let Some(mut stack) = extensions.remove::<ParentTransportOutcomes>() else {
         return;
     };
-    if let Some((parent, forwarded)) = stack.0.pop() {
-        if let Some(parent) = parent {
-            extensions.insert(parent);
+    if let Some(parent) = stack.0.pop() {
+        if let Some(outcome) = parent.outcome {
+            extensions.insert(outcome);
         }
-        if let Some(forwarded) = forwarded {
+        if let Some(forwarded) = parent.forwarded {
             extensions.insert(forwarded);
+        }
+        #[cfg(feature = "local-http")]
+        {
+            extensions.remove::<crate::local_http::LocalHttpActive>();
+            if let Some(local) = parent.local {
+                extensions.insert(local);
+            }
         }
     }
     if !stack.0.is_empty() {

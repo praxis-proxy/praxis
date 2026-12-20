@@ -11,6 +11,40 @@ use http::HeaderMap;
 
 mod runtime_buffer;
 
+#[cfg(feature = "local-http")]
+#[test]
+fn nested_transport_restores_the_claim_only_to_its_owning_exchange() {
+    use std::sync::Arc;
+
+    use crate::local_http::{LocalBodyOwnership, LocalClaim, LocalHttpActive, LocalMethods, LocalPath, LocalRoute};
+
+    let mut extensions = crate::RequestExtensions::default();
+    let claim = LocalClaim {
+        pipeline: Arc::new(crate::FilterPipeline::from_filters(vec![])),
+        owner: 0,
+        route: LocalRoute {
+            id: "files".into(),
+            methods: LocalMethods::All,
+            path: LocalPath::Exact("/files".into()),
+            body: LocalBodyOwnership::Exclusive,
+            request_limit: 1,
+            response_limit: 1,
+        },
+        conflict: Arc::default(),
+        exchange_started: Arc::default(),
+    };
+    extensions.insert(LocalHttpActive { claim: claim.clone() });
+    super::enter_nested_transport_scope(&mut extensions);
+    assert!(extensions.get::<LocalHttpActive>().is_none());
+    super::enter_nested_transport_scope(&mut extensions);
+    super::restore_parent_transport_scope(&mut extensions);
+    assert!(extensions.get::<LocalHttpActive>().is_none());
+    super::restore_parent_transport_scope(&mut extensions);
+    assert!(claim.try_start_exchange());
+    assert!(!extensions.get::<LocalHttpActive>().unwrap().claim.try_start_exchange());
+}
+
+
 /// Counts request-mode evaluation while remaining a non-buffering body reader.
 struct RequestModeProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
