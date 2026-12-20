@@ -414,6 +414,13 @@ impl RequestExtensions {
     }
 }
 
+/// The original route for a health-based failover. Keep the interned name
+/// available to response filters even when the metadata map is full.
+pub(crate) struct FailoverOrigin(pub(crate) Arc<str>);
+
+/// Metadata and access-log key for the original route.
+pub(crate) const FALLBACK_FROM_KEY: &str = "lb.fallback_from";
+
 /// The clusters a filter queued credentials for on the upstream request.
 ///
 /// Both `credential_injection` and route-bound policy credentials record

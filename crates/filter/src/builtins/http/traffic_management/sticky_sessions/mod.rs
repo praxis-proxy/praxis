@@ -46,10 +46,10 @@ use tracing::{debug, warn};
 
 use self::config::{ClusterSessionConfig, CookieAttributes, PersistenceConfig, StickySessionsConfig, StorageConfig};
 pub use self::store::{SessionStore, SessionStoreRegistry};
-use super::load_balancer::FALLBACK_FROM_KEY;
 use crate::{
     FilterError, FilterMetadata,
     actions::FilterAction,
+    extensions::FailoverOrigin,
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
 };
@@ -197,7 +197,12 @@ impl StickySessionsFilter {
         match (metadata.get(META_SESSION_KEY), metadata.get(META_SESSION_CLUSTER)) {
             (Some(key), Some(extracted_for)) if extracted_for == cluster => Some(Cow::Borrowed(key)),
             (Some(_), _) => Self::extract_session_key(cfg, ctx).map(Cow::Owned),
-            (None, _) if metadata.get(FALLBACK_FROM_KEY).is_some_and(|routed| routed != cluster) => {
+            (None, _)
+                if ctx
+                    .extensions
+                    .get::<FailoverOrigin>()
+                    .is_some_and(|origin| origin.0.as_ref() != cluster) =>
+            {
                 Self::extract_session_key(cfg, ctx).map(Cow::Owned)
             },
             (None, _) => None,

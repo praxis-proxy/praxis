@@ -815,6 +815,12 @@ async fn failover_rechecks_health_on_each_request() {
         assert!(matches!(lb.on_request(&mut ctx).await.unwrap(), FilterAction::Continue));
         assert_eq!(ctx.cluster.as_deref(), Some(expected));
         assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), from);
+        assert_eq!(
+            ctx.extensions
+                .get::<crate::extensions::FailoverOrigin>()
+                .map(|origin| origin.0.as_ref()),
+            from
+        );
         assert_eq!(&*ctx.upstream.unwrap().address, address);
         registry["web"].endpoints()[0].mark_healthy();
     }

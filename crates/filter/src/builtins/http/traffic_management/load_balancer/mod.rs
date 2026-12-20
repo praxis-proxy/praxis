@@ -41,6 +41,7 @@ use crate::pipeline::catalog::{ClusterApplicationMetadata, ClusterMetadataDeclar
 use crate::{
     FilterError, FilterMetadata,
     actions::FilterAction,
+    extensions::{FALLBACK_FROM_KEY, FailoverOrigin},
     filter::{HttpFilter, HttpFilterContext},
 };
 
@@ -361,6 +362,7 @@ impl LoadBalancerFilter {
         ctx: &mut HttpFilterContext<'_>,
     ) -> (ResolvedCluster<'a>, Option<&'a Arc<str>>) {
         drop(ctx.filter_metadata.remove(FALLBACK_FROM_KEY));
+        drop(ctx.extensions.remove::<FailoverOrigin>());
         let Some(resolved) = routed
             .1
             .fallback_cluster
@@ -373,6 +375,7 @@ impl LoadBalancerFilter {
             return (routed, None);
         }
         debug!(routed = %routed.0, effective = %resolved.0, "cluster unhealthy, routing to fallback");
+        ctx.extensions.insert(FailoverOrigin(Arc::clone(routed.0)));
         if let Err(err) = ctx.filter_metadata.insert(FALLBACK_FROM_KEY, routed.0.as_ref()) {
             debug!(error = ?err, "load_balancer: lb.fallback_from not recorded");
         }
@@ -457,9 +460,6 @@ fn failover_credential_rejection(routed: &str, fallback: &str) -> crate::Rejecti
     );
     crate::Rejection::status(503).with_body("cluster unavailable")
 }
-
-/// Filter-metadata key naming the routed cluster after a health-based failover.
-pub(crate) const FALLBACK_FROM_KEY: &str = "lb.fallback_from";
 
 /// A resolved cluster: its interned name and load-balancer entry.
 type ResolvedCluster<'a> = (&'a Arc<str>, &'a ClusterEntry);

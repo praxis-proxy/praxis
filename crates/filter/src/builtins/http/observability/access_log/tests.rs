@@ -835,6 +835,20 @@ fn build_record_emits_filter_metadata() {
 }
 
 #[test]
+fn build_record_reads_failover_origin_when_metadata_is_full() {
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    for index in 0..crate::metadata::MAX_ENTRIES {
+        ctx.filter_metadata.insert(format!("field.{index}"), "value").unwrap();
+    }
+    assert!(ctx.filter_metadata.insert("lb.fallback_from", "web").is_err());
+    ctx.extensions.insert(crate::extensions::FailoverOrigin("web".into()));
+    let fields = [FieldToken::Metadata("lb.fallback_from".to_owned())];
+    let record = build_record_from_fields(&fields, &ctx, 200, None, 0);
+    assert_eq!(record.get("metadata.lb.fallback_from").map(String::as_str), Some("web"));
+}
+
+#[test]
 fn build_record_dashes_absent_metadata() {
     let fields = [FieldToken::Metadata("llm.model".to_owned())];
     let req = crate::test_utils::make_request(http::Method::GET, "/");
