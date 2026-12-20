@@ -275,6 +275,12 @@ after a `load_balancer` that can fail over. Pipeline validation rejects the
 reverse order. If a credential for the routed cluster is already queued,
 the load balancer refuses failover with 503.
 
+Do not configure failover on a route that requires a credential bound to its
+primary by `policy`. The route decision still names the primary after
+failover. The policy rejects the cluster mismatch with 503 before contacting
+the backup. For per-cluster credentials, use `credential_injection` after the
+load balancer and configure each destination independently.
+
 `circuit_breaker` must also run after such a `load_balancer`. Ahead of it,
 the breaker takes its token for the routed cluster, so the fallback's
 failures would trip the routed cluster's breaker, and its open circuit
