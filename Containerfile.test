@@ -18,10 +18,8 @@ FROM rust:1.96-alpine3.24
 
 # The full project directory is bind-mounted at /src. This includes
 # the host's target/ directory, but CARGO_TARGET_DIR redirects all
-# compilation to /cache/target (a named volume), so cargo never
-# reads or writes the host's target/. BINUTILS_DIR is similarly
-# redirected to /cache/praxis-binutils so `make test-conformance`
-# downloads h2spec there instead of into the host's target/.
+# compilation and h2spec reports to /cache/target (a named volume).
+# BINUTILS_DIR keeps the h2spec download in the same volume.
 ENV CARGO_TARGET_DIR=/cache/target
 ENV BINUTILS_DIR=/cache/praxis-binutils
 
@@ -33,6 +31,7 @@ ENV RUSTFLAGS="-C target-feature=-crt-static"
 # Tool Layer
 # -------------------------------------------------------------------
 
+# The prebuilt Linux h2spec binary needs the glibc loader from gcompat.
 RUN apk add --no-cache \
     musl-dev \
     openssl-dev \
@@ -40,6 +39,7 @@ RUN apk add --no-cache \
     cmake \
     make \
     g++ \
+    gcompat \
     curl
 
 # -------------------------------------------------------------------

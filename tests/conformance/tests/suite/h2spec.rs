@@ -5,7 +5,12 @@
 //!
 //! [h2spec]: https://github.com/summerwind/h2spec
 
-use std::{fs, process::Command};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use praxis_core::config::Config;
 use praxis_test_utils::{free_port, start_proxy, wait_for_http2};
@@ -31,9 +36,8 @@ fn h2spec_strict_conformance() {
     let proxy = start_proxy(&config);
     wait_for_http2(proxy.addr());
 
-    let dir = report_dir();
+    let dir = report_dir(std::env::var_os("CARGO_TARGET_DIR").as_deref());
     fs::create_dir_all(&dir).unwrap();
-    let report_path = format!("{dir}/h2spec.xml");
 
     let output = Command::new(&h2spec)
         .args([
@@ -46,8 +50,8 @@ fn h2spec_strict_conformance() {
             "--timeout",
             "5",
             "-j",
-            &report_path,
         ])
+        .arg(dir.join("h2spec.xml"))
         .output()
         .unwrap_or_else(|e| panic!("failed to execute h2spec at {}: {e}", h2spec.display()));
 
@@ -122,9 +126,12 @@ const PLATFORM_KNOWN_FAILURES: &[&str] = &[];
 // Test Utilities
 // -----------------------------------------------------------------------------
 
-/// Build the workspace-relative report directory path.
-fn report_dir() -> String {
-    format!("{}/../../target/praxis-conformance-tests", env!("CARGO_MANIFEST_DIR"))
+/// Resolve relative targets from the workspace where Make runs Cargo.
+fn report_dir(target: Option<&OsStr>) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(target.unwrap_or_else(|| OsStr::new("target")))
+        .join("praxis-conformance-tests")
 }
 
 /// h2spec's final summary counts.
@@ -214,7 +221,7 @@ fn evaluate_result(stdout: &str, exit_code: Option<i32>) -> Result<Vec<String>, 
 }
 
 /// Locate the `h2spec` binary in `$PATH`.
-fn find_h2spec() -> std::path::PathBuf {
+fn find_h2spec() -> PathBuf {
     std::env::var_os("PATH")
         .iter()
         .flat_map(|paths| std::env::split_paths(paths))
@@ -254,7 +261,9 @@ filter_chains:
 
 #[cfg(test)]
 mod tests {
-    use super::evaluate_result;
+    use std::{ffi::OsStr, path::Path};
+
+    use super::{evaluate_result, report_dir};
 
     const KNOWN: &str = "Sends invalid connection preface";
 
@@ -271,6 +280,33 @@ mod tests {
         }
         output.push_str(summary);
         output
+    }
+
+    #[test]
+    fn absolute_target_overrides_the_workspace_output_directory() {
+        let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("test cache");
+
+        assert_eq!(
+            report_dir(Some(cache.as_os_str())),
+            cache.join("praxis-conformance-tests"),
+            "an absolute CARGO_TARGET_DIR should select the cache volume"
+        );
+    }
+
+    #[test]
+    fn default_and_relative_targets_keep_reports_under_the_workspace() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        assert_eq!(
+            report_dir(None),
+            workspace.join("target/praxis-conformance-tests"),
+            "the default report location should stay under target/"
+        );
+        assert_eq!(
+            report_dir(Some(OsStr::new("custom"))),
+            workspace.join("custom/praxis-conformance-tests"),
+            "a relative CARGO_TARGET_DIR should resolve from the Make working directory"
+        );
     }
 
     #[test]
