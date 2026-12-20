@@ -143,7 +143,7 @@ jobs:
         run: |
           for delay in 0 10 20; do
             sleep "$delay"
-            if cargo fetch --locked; then
+            if cargo fetch --locked --target host-tuple; then
               exit 0
             else
               status=$?
