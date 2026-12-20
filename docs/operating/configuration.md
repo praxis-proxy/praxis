@@ -391,16 +391,16 @@ See [max-connections.yaml] for an example.
 Build with `--features path-normalization` (experimental). Without the
 feature, both keys below are unknown and the config fails to load.
 
-| Key | Values | Default | Effect |
-| --- | --- | --- | --- |
-| `path_normalization` | `none`, `canonical` | `none` | `canonical` refuses a rule path the listener would never deliver |
-| `escaped_slashes` | `reject`, `keep` | `reject` | `keep` accepts `%2F` and `%5C` in rule paths, in uppercase hex |
+| Key | Values | Default |
+| --- | --- | --- |
+| `path_normalization` | `none`, `canonical` | `none` |
+| `escaped_slashes` | `reject`, `keep` | `reject` |
 
 Both keys apply only to `protocol: http` listeners and are refused on TCP and
 UDP listeners. `escaped_slashes` has no effect under `path_normalization:
-none`. Use `keep` only for upstreams that carry an escaped slash inside one
-segment, such as GitLab project IDs, npm scoped packages or the `RabbitMQ`
-`%2F` vhost.
+none`. With `keep`, escaped separators retain the spelling `%2F` or `%5C`. Use
+this option only for upstreams that carry an escaped slash inside one segment,
+such as GitLab project IDs, npm scoped packages or the `RabbitMQ` `%2F` vhost.
 
 Request paths are not rewritten yet. A `canonical` listener only checks its
 rule paths: router `path` and `path_prefix`, `head_classifier` rule
