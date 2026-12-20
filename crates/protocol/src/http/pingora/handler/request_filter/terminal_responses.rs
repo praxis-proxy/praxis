@@ -134,7 +134,7 @@ pub(in crate::http) async fn prepare_terminal_response(
     headers: http::HeaderMap,
     source: Option<&mut dyn StreamingResponseBody>,
 ) -> Result<praxis_filter::Response, Rejection> {
-    prepare_terminal_response_until(pipeline, ctx, status, headers, source, None).await
+    prepare_terminal_response_until(pipeline, ctx, (status, headers), source, None).await
 }
 
 /// Bound the response hooks without cancelling the listener context writeback.
@@ -143,8 +143,7 @@ pub(in crate::http) async fn prepare_terminal_response(
 pub(super) async fn prepare_terminal_response_until(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
-    status: u16,
-    headers: http::HeaderMap,
+    (status, headers): (u16, http::HeaderMap),
     mut source: Option<&mut dyn StreamingResponseBody>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<praxis_filter::Response, Rejection> {

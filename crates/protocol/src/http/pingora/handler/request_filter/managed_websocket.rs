@@ -198,7 +198,7 @@ async fn run_claim(
     release_retry_state(ctx);
     let headers = offer.response_headers()?;
     let expires = Some(claim.context.session_deadline().into());
-    let prepared = prepare_terminal_response_until(pipeline, ctx, 101, headers, None, expires);
+    let prepared = prepare_terminal_response_until(pipeline, ctx, (101, headers), None, expires);
     let mut response = match Box::pin(prepared).await {
         Ok(response) => response,
         Err(rejection) => return Box::pin(reject(session, ctx, rejection)).await,
