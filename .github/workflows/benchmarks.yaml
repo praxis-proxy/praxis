@@ -82,20 +82,20 @@ jobs:
         run: |
           # A run that detected a regression uploads no baseline on purpose, so
           # the newest successful run is not always the one to compare against.
-          # Walk back through the recent successful runs to the newest that
-          # still has a baseline artifact.
+          runs="repos/${REPO}/actions/workflows/benchmarks.yaml/runs?branch=main&status=success"
           artifact_id=""
-          run_ids=$(gh api "repos/${REPO}/actions/workflows/benchmarks.yaml/runs?branch=main&status=success&per_page=20" \
-            --jq '.workflow_runs[].id')
-          while IFS= read -r run_id; do
-            [ -n "$run_id" ] || continue
-            artifact_id=$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts" \
-              --jq '[.artifacts[] | select(.name == "benchmark-baseline" and .expired == false)][0].id // empty')
-            if [ -n "$artifact_id" ]; then
-              echo "comparing against the baseline from run ${run_id}"
-              break
-            fi
-          done <<< "$run_ids"
+          for ((page = 1; ; page++)); do
+            run_ids=$(gh api "${runs}&per_page=20&page=${page}" --jq '.workflow_runs[].id')
+            [ -n "$run_ids" ] || break
+            while IFS= read -r run_id; do
+              artifact_id=$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts" \
+                --jq '[.artifacts[] | select(.name == "benchmark-baseline" and .expired == false)][0].id // empty')
+              if [ -n "$artifact_id" ]; then
+                echo "comparing against the baseline from run ${run_id}"
+                break 2
+              fi
+            done <<< "$run_ids"
+          done
           if [ -z "$artifact_id" ]; then
             echo "no earlier run has a baseline; this run's results become the baseline"
             echo "status=missing" >> "$GITHUB_OUTPUT"

@@ -54,15 +54,35 @@ class BenchmarkBaselineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result)
         self.assertEqual(self.output.read_text(), "status=missing\n")
 
-    def test_newer_run_without_artifact_keeps_the_older_baseline(self):
+    def test_history_must_be_exhausted_before_starting_a_baseline(self):
+        stub = r"""
+            gh() {
+                case "$2" in
+                    */workflows/*"&page=1") printf '%s\n' {20..1} ;;
+                    */workflows/*"&page=2") return "$page_status" ;;
+                    */runs/*/artifacts) return 0 ;;
+                    *) return 1 ;;
+                esac
+            }
+        """
+        for status, output in ((0, "status=missing\n"), (1, "")):
+            with self.subTest(status=status):
+                self.output.write_text("")
+                result = self.run_step("Download baseline", f"page_status={status}\n" + stub)
+                self.assertEqual(result.returncode, status, result)
+                self.assertEqual(self.output.read_text(), output)
+
+    def test_older_page_keeps_the_newest_available_baseline(self):
         with zipfile.ZipFile(self.root / "artifact.zip", "w") as archive:
             archive.writestr("benchmark-results.yaml", "previous")
         stub = r"""
             gh() {
                 case "$2" in
-                    */workflows/*) printf '3\n2\n1\n' ;;
-                    */runs/3/artifacts) return 0 ;;
+                    */workflows/*"&page=1") printf '%s\n' {23..4} ;;
+                    */workflows/*"&page=2") printf '3\n2\n1\n' ;;
                     */runs/2/artifacts) echo 42 ;;
+                    */runs/1/artifacts) return 1 ;;
+                    */runs/*/artifacts) return 0 ;;
                     */artifacts/42/zip) cat artifact.zip ;;
                     *) return 1 ;;
                 esac
