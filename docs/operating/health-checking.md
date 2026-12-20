@@ -277,9 +277,10 @@ the load balancer refuses failover with 503.
 
 Do not configure failover on a route that requires a credential bound to its
 primary by `policy`. The route decision still names the primary after
-failover. The policy rejects the cluster mismatch with 503 before contacting
-the backup. For per-cluster credentials, use `credential_injection` after the
-load balancer and configure each destination independently.
+failover. The policy rejects the cluster mismatch before contacting the
+backup. MCP tool calls receive a JSON-RPC error with HTTP 200. Other requests
+receive HTTP 503. For per-cluster credentials, use `credential_injection`
+after the load balancer and configure each destination independently.
 
 `circuit_breaker` must also run after such a `load_balancer`. Ahead of it,
 the breaker takes its token for the routed cluster, so the fallback's
