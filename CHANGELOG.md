@@ -388,6 +388,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   values with bytes that are not visible ASCII were dropped from what policy
   saw but still forwarded. They are now read as UTF-8, invalid bytes
   replaced by U+FFFD, so every header line stays visible to rules.
+- A `policy` request admitted on identity alone, such as an MCP `tools/list`,
+  `initialize` or notification beside entity routes, or an unclassified
+  request under `require_protocol_metadata: false`, now removes every request
+  header that an `assertions.request` entry targets or `strip:` matches. A
+  client could otherwise send a value under an asserted name, such as a forged
+  user header, or a credential listed under `strip:`, and the upstream
+  received it. These requests still set no asserted header and keep their
+  identity-only authorization.
 
 ## [0.9.0-beta] - 2026-12-14
 
