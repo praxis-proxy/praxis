@@ -11226,21 +11226,17 @@ fn inherited_http_request_authorization_is_refused_at_load() {
     let entity = "  - tool: echo\n    authorization:\n      pre_invocation: [allow]";
     let group = "groups:\n  restricted:\n    authorization:\n      pre_invocation: ['require(authenticated)']";
     let default = "  defaults:\n    http:\n      authorization:\n        pre_invocation: ['require(authenticated)']";
-    for (case, route, defaults, groups) in [
-        ("group", "    groups: restricted", "", group),
-        ("tag", "    meta: { tags: [restricted] }", "", group),
-        ("HTTP default", "", default, ""),
+    for (source, route, defaults, groups) in [
+        ("groups.restricted.", "    groups: restricted", "", group),
+        ("groups.restricted.", "    meta: { tags: [restricted] }", "", group),
+        ("global.defaults.http.", "", default, ""),
     ] {
         let (_dir, path) = write_mixed_admission_fixture(route, defaults, entity, groups);
         let error = try_build_filter(path)
             .err()
             .expect("construction must refuse inherited request authorization");
-        assert!(
-            error
-                .to_string()
-                .contains("with `authorization.pre_invocation` alongside"),
-            "{case}"
-        );
+        let expected = format!("`routes[0]` selects `http:` with `{source}authorization.pre_invocation`");
+        assert!(error.to_string().contains(&expected), "{error}");
     }
 }
 
@@ -11250,18 +11246,19 @@ fn http_authentication_is_refused_at_load() {
     let group = "groups:\n  restricted:\n    authentication: [jwt-user]";
     let default = "  defaults:\n    http:\n      authentication: [jwt-user]";
     let replacement = "    authentication: { replace_inherited: true, steps: [] }";
-    for (case, route, defaults, groups) in [
-        ("route", "    authentication: [jwt-user]", "", ""),
-        ("group", "    groups: restricted", "", group),
-        ("tag", "    meta: { tags: [restricted] }", "", group),
-        ("HTTP default", "", default, ""),
-        ("clear inheritance", replacement, "", ""),
+    for (source, route, defaults, groups) in [
+        ("", "    authentication: [jwt-user]", "", ""),
+        ("groups.restricted.", "    groups: restricted", "", group),
+        ("groups.restricted.", "    meta: { tags: [restricted] }", "", group),
+        ("global.defaults.http.", "", default, ""),
+        ("", replacement, "", ""),
     ] {
         let (_dir, path) = write_mixed_admission_fixture(route, defaults, entity, groups);
         let error = try_build_filter(path)
             .err()
             .expect("construction must refuse HTTP authentication");
-        assert!(error.to_string().contains("with `authentication` alongside"), "{case}");
+        let expected = format!("`routes[0]` selects `http:` with `{source}authentication`");
+        assert!(error.to_string().contains(&expected), "{error}");
     }
 }
 

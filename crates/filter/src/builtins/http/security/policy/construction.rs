@@ -216,26 +216,31 @@ fn validate_jwks_key(key: &serde_json::Value, name: &str, can_fetch: bool) -> Re
 pub(super) fn refuse_http_admission_rules(yaml: &str, policy: &PolicyConfig) -> Result<(), FilterError> {
     let doc: YamlValue = serde_yaml::from_str(yaml)
         .map_err(|_error| "policy: could not re-read the policy document to check HTTP admission rules")?;
-    let default = http_default(&doc);
     let routes = policy.routes.iter().enumerate();
     for (index, route) in routes.filter(|(_, route)| route.http.is_some()) {
-        let local = doc.get("routes").and_then(|routes| routes.get(index));
         let bundles = route_bundle_names(route);
-        let group_rules = bundles
-            .iter()
-            .map(|name| doc.get("groups").and_then(|groups| groups.get(name.as_str())));
-        if [local, default]
-            .into_iter()
-            .chain(group_rules)
-            .any(has_request_authorization)
+        if let Some(path) =
+            http_authorization_path(&doc, index, &bundles).or_else(|| http_authentication_path(policy, route, &bundles))
         {
-            return Err(http_admission_error(index, "authorization.pre_invocation"));
-        }
-        if has_http_authentication(policy, route, &bundles) {
-            return Err(http_admission_error(index, "authentication"));
+            return Err(http_admission_error(index, &path));
         }
     }
     Ok(())
+}
+
+/// Find the request authorization rule in the raw HTTP route, defaults or groups.
+fn http_authorization_path(doc: &YamlValue, index: usize, bundles: &[String]) -> Option<String> {
+    let local = doc.get("routes").and_then(|routes| routes.get(index));
+    if has_request_authorization(local) {
+        return Some("authorization.pre_invocation".to_owned());
+    }
+    if has_request_authorization(http_default(doc)) {
+        return Some("global.defaults.http.authorization.pre_invocation".to_owned());
+    }
+    bundles
+        .iter()
+        .find(|name| has_request_authorization(doc.get("groups").and_then(|groups| groups.get(name.as_str()))))
+        .map(|name| format!("groups.{name}.authorization.pre_invocation"))
 }
 
 /// The raw HTTP default layer, when declared.
@@ -252,21 +257,19 @@ fn has_request_authorization(section: Option<&YamlValue>) -> bool {
         .is_some_and(|steps| !steps.is_empty())
 }
 
-/// Whether the route or a layer it inherits changes the HTTP resolver list.
-fn has_http_authentication(policy: &PolicyConfig, route: &RouteEntry, bundles: &[String]) -> bool {
-    let group_auth = bundles.iter().filter_map(|name| policy.global.bundles.get(name));
-    let inherited = policy
-        .global
-        .defaults
-        .get(ENTITY_HTTP)
-        .into_iter()
-        .chain(group_auth)
-        .filter_map(|group| group.authentication.as_ref());
-    route
-        .authentication
+/// Find the rule that changes the HTTP resolver list, including inherited rules.
+fn http_authentication_path(policy: &PolicyConfig, route: &RouteEntry, bundles: &[String]) -> Option<String> {
+    let authenticates = |group: &PolicyGroup| group.authentication.as_ref().is_some_and(has_route_authentication);
+    if route.authentication.as_ref().is_some_and(has_route_authentication) {
+        return Some("authentication".to_owned());
+    }
+    if policy.global.defaults.get(ENTITY_HTTP).is_some_and(authenticates) {
+        return Some("global.defaults.http.authentication".to_owned());
+    }
+    bundles
         .iter()
-        .chain(inherited)
-        .any(has_route_authentication)
+        .find(|name| policy.global.bundles.get(name.as_str()).is_some_and(authenticates))
+        .map(|name| format!("groups.{name}.authentication"))
 }
 
 /// Whether an authentication block changes the inherited resolver list.
