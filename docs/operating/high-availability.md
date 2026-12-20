@@ -4,14 +4,16 @@ Run at least two Praxis pods behind a Service. Spread them across nodes and,
 where possible, zones. Keep enough [capacity](capacity-planning.md) to serve
 traffic while one pod is down.
 
-For a Deployment with two replicas, use a rolling update with
+For a Deployment you manage with two replicas, use a rolling update with
 `maxUnavailable: 0` and `maxSurge: 1`. Leave room to schedule the extra pod.
 Set `maxUnavailable: 1` on a matching PodDisruptionBudget to limit voluntary
 evictions during node drains.
 
 The [Praxis operator walkthrough][gateway] creates a Gateway with one proxy
-replica by default. To run two, add this annotation to the Gateway. Check
-the probes and termination grace period on the generated Deployment.
+replica by default. To run two, add this annotation to the Gateway. The
+operator sets the rolling update strategy and creates a PodDisruptionBudget
+with `minAvailable: 1`. Avoid adding a second budget for the same pods.
+Check the probes and termination grace period on the generated Deployment.
 
 ```yaml
 metadata:
