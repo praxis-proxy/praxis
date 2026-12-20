@@ -873,6 +873,28 @@ pub async fn resolve_upstream_candidates(
     Ok(ordered)
 }
 
+/// Revalidate a previously dialed socket against the full answer set before
+/// address ordering truncates it to the fallback limit.
+pub(crate) async fn resolve_upstream_pin(
+    upstream: &crate::connectivity::Upstream,
+    allow_private: bool,
+    pin: SocketAddr,
+) -> Result<Option<SocketAddr>, AddressResolutionError> {
+    let address = &*upstream.address;
+    if let Some(literal) = literal_socket_addr(address) {
+        return Ok((pin == literal).then_some(pin));
+    }
+    let answers = resolve_addresses(address).await?;
+    let lead = select_preferred_address(&answers, address)?;
+    let trusted = &upstream.connection.trusted_private_endpoints;
+    check_answer(address, lead.ip(), allow_private, trusted)?;
+    if !answers.contains(&pin) {
+        return Ok(None);
+    }
+    check_answer(address, pin.ip(), allow_private, trusted)?;
+    Ok(Some(pin))
+}
+
 /// Resolve `address`, refusing a private answer unless allowed or trusted.
 async fn resolve_checked(
     address: &str,

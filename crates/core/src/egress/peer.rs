@@ -13,7 +13,7 @@ use crate::{
         ConnectionOptions, Upstream,
         peer::{
             AddressResolutionError, MissingServerName, resolve_upstream_candidates, resolve_upstream_checked,
-            tls_server_name,
+            resolve_upstream_pin, tls_server_name,
         },
     },
 };
@@ -138,6 +138,21 @@ impl PeerSpec {
             .into_iter()
             .map(|address| Ok(Self::resolved(upstream, address)?))
             .collect()
+    }
+
+    /// Rebuild the original peer of a session, even when DNS now lists it
+    /// beyond the fallback limit. A removed socket yields `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_upstream`] for the pinned socket.
+    pub async fn pinned_from_upstream(
+        upstream: &Upstream,
+        allow_private: bool,
+        pin: SocketAddr,
+    ) -> Result<Option<Self>, UpstreamPeerError> {
+        let address = resolve_upstream_pin(upstream, allow_private, pin).await?;
+        Ok(address.map(|addr| Self::resolved(upstream, addr)).transpose()?)
     }
 
     /// The peer for `upstream` at its already checked `address`.

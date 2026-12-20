@@ -472,6 +472,32 @@ async fn fallback_peers_keep_the_endpoint_tls_name() {
 }
 
 #[tokio::test]
+async fn pinned_socket_survives_dns_reordering_beyond_the_dial_limit() {
+    let host = "staged-reordered-pin.invalid";
+    let mut answers: Vec<_> = (1..=5).map(|last| IpAddr::V4(Ipv4Addr::new(127, 0, 0, last))).collect();
+    let target = ClusterRef::resolve(&named(host, 8443, "tls: {}\n")).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.extensions = staged(&target);
+    let (upstream, _pinned) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pin = SocketAddr::new(REFUSING, 8443);
+
+    for _ in 0..2 {
+        seed_dns(host, &answers);
+        let peers = super::transport::build_cluster_peers(&upstream, true, deadline, Some(pin))
+            .await
+            .unwrap();
+        let [(_, Ok(peer))] = peers.as_slice() else {
+            panic!("only the original peer may receive a follow-up");
+        };
+        assert_eq!(peer.address, pin, "the pin retains the same socket");
+        assert_eq!(&*peer.sni, host, "the configured name still supplies SNI");
+        answers.rotate_left(1);
+    }
+}
+
+#[tokio::test]
 async fn cloud_metadata_is_never_a_fallback_address() {
     let host = "staged-fallback-metadata.invalid";
     let metadata = ["169.254.169.254", "fd00:ec2::254", "::ffff:169.254.169.254"];
