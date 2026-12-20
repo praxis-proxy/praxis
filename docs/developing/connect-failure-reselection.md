@@ -45,10 +45,16 @@ Request bodies are replayed unchanged and framing header changes are rejected.
 
 The installing router must check the backup's authorization, admission and
 application compatibility. It must decline a request whose stored state exists
-only at the original destination. Share request-specific state with the callback
-when the filter needs to update affinity accounting, newly created stored-state
-IDs or response attribution. The protocol's cluster metrics and response context
-name the replacement; application-specific bookkeeping remains the router's job.
+only at the original destination.
+
+The callback proposes a destination. Validation or a competing claim on the
+last slot can still prevent installation. Keep affinity, stored-state IDs and
+response attribution provisional until the response context names the
+replacement cluster. If both destinations share that cluster name, it cannot
+distinguish them. Use a transport observation to confirm a specific dial.
+Discard unconfirmed changes on cancellation or failure. The adapter sends
+no separate commit or rollback notification.
+
 For an endpoint in the pinned pipeline's health registry, passive feedback follows
 the replacement once its own upstream attempt starts.
 
