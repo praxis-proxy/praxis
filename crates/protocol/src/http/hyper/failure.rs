@@ -115,6 +115,12 @@ impl Failure {
         }
     }
 
+    /// A non-replayable or exhausted status retry can surface the upstream
+    /// 508 as a failure without any independent transport error.
+    pub(super) fn terminal_origin(&self) -> Option<ErrorOrigin> {
+        (!matches!(self.kind, FailureKind::Status(508))).then(|| self.origin())
+    }
+
     /// An upstream that resolved to nothing dialable.
     pub(super) fn peer(err: &UpstreamPeerError) -> Self {
         // A refused private or reserved address is an upstream reachability
@@ -525,6 +531,20 @@ mod tests {
             Failure::status(503, "x").error_type(),
             None,
             "a chosen status is not counted as a proxy error"
+        );
+    }
+
+    #[test]
+    fn terminal_status_retry_does_not_invent_a_transport_error_for_508() {
+        let loop_status = Failure::status(508, "retriable upstream status");
+        assert_eq!(loop_status.terminal_origin(), None);
+        assert_eq!(
+            Failure::status(503, "unavailable").terminal_origin(),
+            Some(ErrorOrigin::Other)
+        );
+        assert_eq!(
+            Failure::read_timeout(Duration::from_secs(1)).terminal_origin(),
+            Some(ErrorOrigin::Other)
         );
     }
 
