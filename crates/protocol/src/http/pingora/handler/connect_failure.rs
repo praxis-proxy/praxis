@@ -112,6 +112,13 @@ fn reselect(ctx: &mut PingoraRequestCtx, failed: Option<&Upstream>) -> Result<Op
     let target = handler.reselect(&failure).map_err(|error| error.to_string())?;
     if let Some(target) = &target {
         validate(target)?;
+        // Direct routers need not have run the load balancer. Resolve the
+        // failed address while it is still available to the adapter.
+        if ctx.selected_endpoint_index.is_none()
+            && let Some(cluster) = &ctx.cluster
+        {
+            ctx.selected_endpoint_index = registered_endpoint(ctx, cluster, &upstream.address);
+        }
     }
     Ok(target)
 }
@@ -129,15 +136,19 @@ fn validate(target: &ConnectFailureTarget) -> Result<(), String> {
     Ok(())
 }
 
+/// Look up a direct destination in the request's pinned health registry.
+fn registered_endpoint(ctx: &PingoraRequestCtx, cluster: &str, address: &str) -> Option<usize> {
+    ctx.pinned_pipeline
+        .as_ref()?
+        .health_registry()?
+        .get(cluster)?
+        .endpoint_index(address)
+}
+
 /// Replace routing and transport state while retaining the original retry policy and admission budget.
 fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
     replace_cluster_state(ctx, &mut target);
-    ctx.selected_endpoint_index = ctx
-        .pinned_pipeline
-        .as_ref()
-        .and_then(|pipeline| pipeline.health_registry())
-        .and_then(|registry| registry.get(&target.cluster))
-        .and_then(|health| health.endpoint_index(&target.upstream.address));
+    ctx.selected_endpoint_index = registered_endpoint(ctx, &target.cluster, &target.upstream.address);
     if let Some(lease) = ctx.endpoint_lease.take() {
         lease.release();
     } else if let (Some(selector), Some(upstream)) = (&ctx.endpoint_reselector, &ctx.upstream_for_retry) {
@@ -466,6 +477,19 @@ mod tests {
         reserve_capacity(&mut ctx, "west").expect("completion returned the slot");
         drop(ctx);
         reserve_capacity(&mut competing, "west").expect("cancellation returned the slot");
+    }
+
+    #[test]
+    fn direct_router_failure_uses_the_registered_primary_address() {
+        let (mut ctx, _, registry) = monitored_context();
+        ctx.selected_endpoint_index = None;
+        let (_, target) = admit_reselection(
+            &mut ctx,
+            pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused),
+        );
+        install(&mut ctx, target.expect("backup selected"));
+        let primary = registry.get("east").expect("registered primary");
+        assert!(!primary.endpoints().first().expect("east endpoint").is_healthy());
     }
 
     #[test]
