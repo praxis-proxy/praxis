@@ -2622,19 +2622,22 @@ impl PolicyFilter {
             Self::publish_response_output(ctx, host_custom.as_ref(), custom_state, violation.cloned());
         }
 
-        if let Some(rewrite) = rewrite_violation.as_ref()
-            && !rewrite_denial_fits(ctx, rewrite, body_bytes.len())
-        {
-            return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
-        }
         if !cmf_result.continue_processing || rewrite_violation.is_some() {
+            let denial = if let Some(rewrite) = rewrite_violation.as_ref() {
+                let Some(denial) = rewrite_denial(ctx, rewrite, body_bytes.len()) else {
+                    return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
+                };
+                denial
+            } else {
+                llm_deny_body(violation, body_bytes.len(), "inference post-phase deny")
+            };
             tracing::warn!(
                 target: "policy.filter",
                 model = %model,
                 ?violation,
                 "inference post-phase deny — replacing response body with the provider error envelope",
             );
-            *body = Some(llm_deny_body(violation, body_bytes.len(), "inference post-phase deny"));
+            *body = Some(denial);
         }
         Ok(FilterAction::Continue)
     }
@@ -2730,11 +2733,11 @@ impl PolicyFilter {
         if let Some(rewrite) = rewrite_violation.as_ref()
             && let Some(body) = buffered_body
         {
-            if !rewrite_denial_fits(ctx, rewrite, body.len()) {
+            let Some(denial) = rewrite_denial(ctx, rewrite, body.len()) else {
                 // The head may already be on the wire. Rejecting here aborts the stream.
                 return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
-            }
-            *body = llm_deny_body(Some(rewrite), body.len(), "inference payload rewrite");
+            };
+            *body = denial;
         }
         if !result.continue_processing || result.payload_modified {
             tracing::warn!(
@@ -3730,9 +3733,22 @@ fn flatten_claim(value: &serde_json::Value) -> String {
 /// instead of its redaction marker.
 pub(super) struct AssertedSecretHeaders(pub(super) SecretHeaderProvenance);
 
-/// A committed success response must carry at least the code-only denial.
-fn rewrite_denial_fits(ctx: &HttpFilterContext<'_>, rewrite: &PluginViolation, len: usize) -> bool {
-    !crate::context::ResponseEncoding::encoded(ctx) && len >= br#"{"error":{"code":""}}"#.len() + rewrite.code.len()
+/// Emit the full envelope unless a committed length requires a fitted one.
+fn rewrite_denial(ctx: &HttpFilterContext<'_>, rewrite: &PluginViolation, len: usize) -> Option<Bytes> {
+    if let Some(head) = crate::context::ResponseEncoding::committed(ctx) {
+        if head.encoded {
+            return None;
+        }
+        let Some(fixed) = head.fixed_length else {
+            return Some(super::error::llm_error_envelope_bytes(Some(rewrite)));
+        };
+        // Never allocate from an unverified length supplied by a header hook.
+        if fixed != len {
+            return None;
+        }
+    }
+    (len >= br#"{"error":{"code":""}}"#.len().saturating_add(rewrite.code.len()))
+        .then(|| llm_deny_body(Some(rewrite), len, "inference payload rewrite"))
 }
 
 /// Build an inference denial body that fits the committed response size.

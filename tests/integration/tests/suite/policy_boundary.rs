@@ -260,6 +260,33 @@ fn modified_inference_response_delivers_no_original_choices() {
     backend.join().expect("backend thread");
 }
 
+#[test]
+fn short_chunked_inference_mutation_returns_a_complete_denial() {
+    let (_dir, policy, calls) = redactor_policy("cmf.llm_output", "short-chunked");
+    let original = r#"{"choices":[{"message":{"content":"x"}}]}"#;
+    let (backend_port, backend) = praxis_test_utils::spawn_raw_http_backend(move |mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("backend timeout");
+        praxis_test_utils::read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{original}\r\n0\r\n\r\n",
+            original.len()
+        ).expect("send chunked completion");
+    });
+    let proxy = start_proxy(&proxy_config(free_port(), backend_port, &policy));
+    let (response, body) = request_response(proxy.addr());
+    assert_eq!(calls.try_recv().expect("redactor ran"), ["x"]);
+    assert_eq!(response.abort, None);
+    assert!(response.completion.is_some());
+    assert!(body.len() > original.len());
+    let denied: serde_json::Value = serde_json::from_slice(&body).expect("complete denial JSON");
+    assert_eq!(denied["error"]["code"], "llm.payload_rewrite_unsupported");
+    assert!(denied["error"]["message"].is_string());
+    backend.join().expect("backend thread");
+}
+
 /// Release a gated SSE backend even if an assertion exits the test early.
 struct SseRelease(Option<mpsc::Sender<()>>);
 

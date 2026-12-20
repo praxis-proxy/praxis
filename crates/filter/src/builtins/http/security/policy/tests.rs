@@ -7465,6 +7465,9 @@ async fn inference_round_trip(
     let mut response = crate::test_utils::make_response();
     response
         .headers
+        .insert("content-length", HeaderValue::from(response_body.len()));
+    response
+        .headers
         .insert("content-type", HeaderValue::from_static(content_type));
     ctx.response_header = Some(&mut response);
     let head_action = filter.on_response(&mut ctx).await.expect("response head phase ran");
@@ -7882,13 +7885,15 @@ async fn short_inference_mutation_aborts_when_the_denial_code_cannot_fit() {
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
     admit_inference(&filter, &mut ctx).await;
+    let original = br#"{"choices":[{"message":{"content":"x"}}]}"#;
     let mut response = json_response();
+    response
+        .headers
+        .insert("content-length", HeaderValue::from(original.len()));
     ctx.response_header = Some(&mut response);
     assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
     ctx.response_header = None;
-    let mut body = Some(bytes::Bytes::from_static(
-        br#"{"choices":[{"message":{"content":"x"}}]}"#,
-    ));
+    let mut body = Some(bytes::Bytes::from_static(original));
     let action = filter.on_response_body(&mut ctx, &mut body, true).await;
     assert!(matches!(action, Ok(FilterAction::Reject(_))));
 }
