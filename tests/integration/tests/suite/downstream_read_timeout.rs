@@ -388,6 +388,32 @@ mod h2 {
     }
 
     #[tokio::test]
+    async fn h2_pre_read_deadline_excludes_the_end_of_stream_hook() {
+        let backend = start_echo_backend();
+        let release = Arc::new(Notify::new());
+        let (proxy, entered) = upload_proxy(backend.port(), Some(IDLE), 1, Some(Arc::clone(&release)));
+
+        timeout(DEADLINE, async {
+            let mut client = connect(proxy.addr()).await;
+            let (mut response, mut upload) = open_upload(&mut client);
+            let payload = br#"{"model":"hello"}"#;
+            upload
+                .send_data(Bytes::from_static(payload), true)
+                .expect("complete upload");
+            tokio::select! {
+                result = &mut response => panic!("upload ended before the final hook: {result:?}"),
+                () = entered.notified() => {},
+            }
+            let early = timeout(IDLE + Duration::from_millis(200), &mut response).await;
+            release.notify_one();
+            let _elapsed = early.expect_err("the read budget must not interrupt a filter hook");
+            assert_response(response, 200, payload).await;
+        })
+        .await
+        .expect("releasing the hook must deliver the uploaded body");
+    }
+
+    #[tokio::test]
     async fn h2_pre_read_without_timeout_waits_and_releases_capacity_on_reset() {
         let backend = start_echo_backend();
         let (proxy, started) = start_upload_proxy(backend.port(), None, 1);
@@ -410,6 +436,8 @@ mod h2 {
     struct UploadStarted {
         /// Acknowledgment for the client fixture.
         started: Arc<Notify>,
+        /// When present, signal and hold the final body hook instead of signaling the first chunk.
+        release: Option<Arc<Notify>>,
     }
 
     #[async_trait::async_trait]
@@ -436,7 +464,12 @@ mod h2 {
             body: &mut Option<Bytes>,
             end_of_stream: bool,
         ) -> Result<FilterAction, FilterError> {
-            if !end_of_stream && body.as_ref().is_some_and(|body| !body.is_empty()) {
+            if let Some(release) = &self.release {
+                if end_of_stream {
+                    self.started.notify_one();
+                    timeout(DEADLINE, release.notified()).await?;
+                }
+            } else if !end_of_stream && body.as_ref().is_some_and(|body| !body.is_empty()) {
                 self.started.notify_one();
             }
             Ok(FilterAction::Continue)
@@ -449,6 +482,16 @@ mod h2 {
         idle: Option<Duration>,
         max_connections: u16,
     ) -> (ProxyGuard, Arc<Notify>) {
+        upload_proxy(backend_port, idle, max_connections, None)
+    }
+
+    /// Choose which body hook the fixture signals to the test.
+    fn upload_proxy(
+        backend_port: u16,
+        idle: Option<Duration>,
+        max_connections: u16,
+        release: Option<Arc<Notify>>,
+    ) -> (ProxyGuard, Arc<Notify>) {
         let started = Arc::new(Notify::new());
         let signal = Arc::clone(&started);
         let mut registry = FilterRegistry::with_builtins();
@@ -458,6 +501,7 @@ mod h2 {
                 FilterFactory::Http(Arc::new(move |_| {
                     Ok(Box::new(UploadStarted {
                         started: Arc::clone(&signal),
+                        release: release.clone(),
                     }))
                 })),
             )
