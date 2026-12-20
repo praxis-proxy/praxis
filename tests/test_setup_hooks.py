@@ -56,6 +56,13 @@ class SetupHooksTests(unittest.TestCase):
                 self.assertEqual(marker.read_text().strip(), checkout.name)
                 marker.unlink()
 
+    def test_linked_hook_failure_reaches_git(self):
+        with (self.linked / ".hooks/pre-commit").open("a") as hook:
+            hook.write("echo 'linked hook failed' >&2\nexit 23\n")
+        self.command(self.main, "make", "setup-hooks")
+        self.command(self.linked, "git", "hook", "run", "pre-commit", error="linked hook failed")
+        self.assertEqual((self.linked / "executed").read_text().strip(), self.linked.name)
+
     def test_custom_hooks_path_is_preserved(self):
         shared = self.main.parent / "shared hooks"
         self.command(self.main, "git", "config", "--global", "core.hooksPath", shared)
