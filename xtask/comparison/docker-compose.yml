@@ -43,7 +43,7 @@ services:
 
   envoy:
     network_mode: host
-    image: envoyproxy/envoy:v1.31-latest
+    image: envoyproxy/envoy:v1.40-latest
     volumes:
       - ./configs/envoy.yaml:/etc/envoy/envoy.yaml:ro
     deploy:

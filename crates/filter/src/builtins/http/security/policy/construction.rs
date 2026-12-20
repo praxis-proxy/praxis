@@ -7,16 +7,18 @@
 //! `base_dir`, crypto backend failures, and a build that cannot honor a FIPS
 //! requirement.
 
+use std::collections::BTreeSet;
+
 use ppe::praxis_policy_core::{
     CRYPTO_FAILED_CODE,
     config::{PolicyConfig, PolicyGroup, route_bundle_names},
     delegation::HOOK_TOKEN_DELEGATE,
     error::PluginError,
     identity::RouteIdentityConfig,
-    ratelimit_hook::HOOK_RATELIMIT_LLM_INPUT,
 };
 use praxis_core::connectivity::CidrRange;
 
+use super::routed_credential::CredentialContract;
 use crate::FilterError;
 
 // -----------------------------------------------------------------------------
@@ -133,7 +135,7 @@ pub(super) fn require_dpop_external_base_url(policy: &PolicyConfig) -> Result<()
     for plugin in policy.plugins.iter().filter(|plugin| plugin.kind == JWT_KIND) {
         check_issuers(&plugin.name, plugin.config.as_ref())?;
     }
-    for step in authentication_blocks(policy).flat_map(|block| block.steps.iter()) {
+    for step in authentication_blocks(policy).flat_map(RouteIdentityConfig::resolver_steps) {
         if jwt_plugins.contains(&step.name.as_str()) {
             check_issuers(&step.name, step.config_override.as_ref())?;
         }
@@ -153,7 +155,7 @@ pub(super) fn validate_jwks_sources(engine: &ppe::PolicyEngine, policy: &PolicyC
             )?;
         }
     }
-    for step in authentication_blocks(policy).flat_map(|block| &block.steps) {
+    for step in authentication_blocks(policy).flat_map(RouteIdentityConfig::resolver_steps) {
         if let Some(plugin) = engine.get_plugin(&step.name) {
             let config = plugin.trusted_config();
             if config.kind == JWT_KIND {
@@ -330,15 +332,15 @@ fn has_external_base_url(issuer: &serde_json::Value) -> bool {
 }
 
 // -----------------------------------------------------------------------------
-// Query credentials and delegation
+// Query credentials
 // -----------------------------------------------------------------------------
 
 /// Refuse a policy that reads a credential from the query string and also
-/// delegates.
+/// delegates or binds a routed provider credential.
 ///
-/// A delegated token replaces the inbound credential upstream, but the filter
-/// does not rewrite the URL, so the caller's query credential would be
-/// forwarded beside it. Checks each plugin's `config:` and every
+/// Either replaces the inbound credential upstream, but the filter does not
+/// rewrite the URL, so the caller's query credential would be forwarded beside
+/// it. Checks each plugin's `config:` and every
 /// `authentication:` step override.
 ///
 /// # Errors
@@ -346,58 +348,31 @@ fn has_external_base_url(issuer: &serde_json::Value) -> bool {
 /// Returns a [`FilterError`] naming the query-credential plugin.
 ///
 /// [`FilterError`]: FilterError
-pub(super) fn refuse_query_credentials_with_delegation(policy: &PolicyConfig) -> Result<(), FilterError> {
-    let delegates = policy.plugins.iter().any(|plugin| {
-        plugin.kind.starts_with(DELEGATOR_KIND_PREFIX) || plugin.hooks.iter().any(|hook| hook == HOOK_TOKEN_DELEGATE)
-    });
-    if !delegates {
+pub(super) fn refuse_forwarded_query_credentials(policy: &PolicyConfig) -> Result<(), FilterError> {
+    let replacement = if delegates(policy) {
+        "delegates; a delegated token"
+    } else if CredentialContract::from_config(policy)?.is_some_and(|contract| contract.opted_in()) {
+        "binds routed provider credentials; one"
+    } else {
         return Ok(());
-    }
-    let overrides = authentication_blocks(policy)
-        .flat_map(|block| block.steps.iter())
-        .map(|step| (step.name.as_str(), step.config_override.as_ref()));
-    let reader = policy
-        .plugins
-        .iter()
-        .map(|plugin| (plugin.name.as_str(), plugin.config.as_ref()))
-        .chain(overrides)
-        .find(|(_, config)| reads_query_credential(*config));
+    };
+    let reader = authentication_configs(policy).find(|(_, config)| reads_query_credential(config));
     match reader {
         Some((plugin, _)) => Err(format!(
             "policy: plugin '{plugin}' reads its credential from a query parameter and the policy \
-             delegates; a delegated token cannot be forwarded while the caller's query credential \
-             stays in the upstream URL. Use a header or cookie credential, or drop the delegation"
+             {replacement} cannot be forwarded while the caller's query credential stays in the \
+             upstream URL. Use a header or cookie credential"
         )
         .into()),
         None => Ok(()),
     }
 }
 
-/// Refuse a plugin declaring `ratelimit.llm_input`.
-///
-/// The filter never dispatches that hook, so such a limiter would never count
-/// and the policy would fail open on it.
-///
-/// # Errors
-///
-/// Returns a [`FilterError`] naming the plugin and the hook.
-///
-/// [`FilterError`]: FilterError
-pub(super) fn refuse_llm_input_limiters(policy: &PolicyConfig) -> Result<(), FilterError> {
-    let Some(plugin) = policy
-        .plugins
-        .iter()
-        .find(|plugin| plugin.hooks.iter().any(|hook| hook == HOOK_RATELIMIT_LLM_INPUT))
-    else {
-        return Ok(());
-    };
-    Err(format!(
-        "policy: plugin '{}' declares `{HOOK_RATELIMIT_LLM_INPUT}`, which this filter does not \
-         dispatch, so the limiter would never count; use `ratelimit.post_identity` on the `llm:` \
-         route instead (its bindings can read `llm.model_id`)",
-        plugin.name
-    )
-    .into())
+/// Whether the policy declares a plugin that mints delegated tokens.
+pub(super) fn delegates(policy: &PolicyConfig) -> bool {
+    policy.plugins.iter().any(|plugin| {
+        plugin.kind.starts_with(DELEGATOR_KIND_PREFIX) || plugin.hooks.iter().any(|hook| hook == HOOK_TOKEN_DELEGATE)
+    })
 }
 
 /// Refuse a bundled `file` secret provider without `base_dir`, which would
@@ -438,10 +413,52 @@ pub(super) fn require_file_secret_base_dir(policy: &PolicyConfig, host_file: boo
     .into())
 }
 
-/// Whether a plugin config names a `query_param` credential.
-fn reads_query_credential(config: Option<&serde_json::Value>) -> bool {
+/// Every plugin config and `authentication:` step override, with the plugin's
+/// name.
+fn authentication_configs(policy: &PolicyConfig) -> impl Iterator<Item = (&str, &serde_json::Value)> {
+    let overrides = authentication_blocks(policy)
+        .flat_map(RouteIdentityConfig::resolver_steps)
+        .map(|step| (step.name.as_str(), step.config_override.as_ref()));
+    policy
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.name.as_str(), plugin.config.as_ref()))
+        .chain(overrides)
+        .filter_map(|(name, config)| Some((name, config?)))
+}
+
+/// The request headers, lowercase, that the policy's plugins read a caller's
+/// credential from.
+///
+/// Read from the configuration because some resolvers, such as the API key
+/// one, never record the credential they accepted.
+pub(super) fn credential_source_headers(policy: &PolicyConfig) -> BTreeSet<String> {
+    authentication_configs(policy)
+        .filter_map(|(_, config)| {
+            let Some(credential) = configured_credential(config) else {
+                return config.get("header")?.as_str();
+            };
+            match credential.get("kind")?.as_str()? {
+                "cookie" => Some(http::header::COOKIE.as_str()),
+                "header" => credential.get("name")?.as_str(),
+                _ => None,
+            }
+        })
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The credential source a plugin config names: top-level `credential`, or
+/// `identity.credential` as `oauth/introspection` writes it.
+fn configured_credential(config: &serde_json::Value) -> Option<&serde_json::Value> {
     config
-        .and_then(|config| config.get("credential"))
+        .get("credential")
+        .or_else(|| config.get("identity")?.get("credential"))
+}
+
+/// Whether a plugin config names a `query_param` credential.
+fn reads_query_credential(config: &serde_json::Value) -> bool {
+    configured_credential(config)
         .and_then(|credential| credential.get("kind"))
         .and_then(serde_json::Value::as_str)
         == Some(QUERY_CREDENTIAL_KIND)
@@ -463,8 +480,38 @@ mod tests {
             filter::PolicyFilter,
             register_policy_plugin_factory,
         },
-        PluginError, engine_error, refuse_fips_blockers, require_dpop_external_base_url, require_file_secret_base_dir,
+        PluginError, credential_source_headers, engine_error, refuse_fips_blockers, require_dpop_external_base_url,
+        require_file_secret_base_dir,
     };
+
+    // -----------------------------------------------------------------------------
+    // Constants
+    // -----------------------------------------------------------------------------
+
+    /// Policy requiring the optional model-scoped rate limiter.
+    const LLM_INPUT_LIMITER_POLICY: &str = "plugins:
+  - name: per-model
+    kind: ratelimit/limitador
+    hooks: [ratelimit.llm_input]
+    config:
+      namespace: per-model
+      bindings:
+        model: llm.model_id
+      limits:
+        - max: 1
+          seconds: 60
+          variables: [model]
+routes:
+  - llm: \"*\"
+    rate_limits: [per-model]
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+
+    // -----------------------------------------------------------------------------
+    // Tests
+    // -----------------------------------------------------------------------------
 
     #[test]
     fn a_secret_failure_keeps_the_names_and_withholds_the_providers_text() {
@@ -560,6 +607,90 @@ mod tests {
     }
 
     #[test]
+    fn an_override_inside_a_when_do_step_is_checked_too() {
+        assert_nested_override_refused(
+            "routes:
+  - tool: echo
+    authentication:
+      - when: \"http.authorization.scheme == 'dpop'\"
+        do:
+          - name: jwt-user
+            config:
+              trusted_issuers:
+                - issuer: https://nested.test.local
+                  audiences: [api]
+                  algorithms: [RS256]
+                  decoding_key: { kind: pem_file, path: /unused.pem }
+                  dpop: { mode: required }
+",
+        );
+    }
+
+    #[test]
+    fn an_override_inside_a_first_applicable_branch_is_checked_too() {
+        assert_nested_override_refused(
+            "routes:
+  - tool: echo
+    authentication:
+      - first_applicable:
+          steps:
+            - when: \"http.authorization.scheme == 'dpop'\"
+              do:
+                - name: jwt-user
+                  config:
+                    trusted_issuers:
+                      - issuer: https://nested.test.local
+                        audiences: [api]
+                        algorithms: [RS256]
+                        decoding_key: { kind: pem_file, path: /unused.pem }
+                        dpop: { mode: required }
+",
+        );
+    }
+
+    #[test]
+    fn a_header_named_inside_a_branch_override_is_a_credential_source() {
+        let yaml = policy(
+            "",
+            "routes:
+  - tool: echo
+    authentication:
+      - first_applicable:
+          steps:
+            - when: \"http.authorization.scheme == 'bearer'\"
+              do: [jwt-user]
+            - when: { cel: \"'x-alt-key' in http.request_headers\" }
+              do:
+                - name: jwt-user
+                  config:
+                    credential: { kind: header, name: X-Alt-Key }
+",
+        );
+        let parsed = ppe::praxis_policy_core::config::parse_config(&yaml).expect("the fixture parses");
+        assert!(
+            credential_source_headers(&parsed).contains("x-alt-key"),
+            "a branch override's header must be stripped before a routed bind"
+        );
+    }
+
+    #[test]
+    fn an_introspection_credential_under_identity_is_a_credential_source() {
+        let yaml = "plugins:
+  - name: introspect
+    kind: oauth/introspection
+    hooks: [identity.resolve]
+    config:
+      identity:
+        credential: { kind: header, name: X-Introspect-Token }
+";
+        let parsed = ppe::praxis_policy_core::config::parse_config(yaml).expect("the fixture parses");
+        assert!(
+            credential_source_headers(&parsed).contains("x-introspect-token"),
+            "introspection names its credential under `identity`"
+        );
+    }
+
+    #[test]
     fn construction_refuses_a_dpop_issuer_without_an_external_base_url() {
         let (_dir, path) = write_policy(&policy("dpop: { mode: required }", ""));
         let Err(error) = PolicyFilter::new(filter_config(path), None) else {
@@ -573,35 +704,20 @@ mod tests {
     }
 
     #[test]
-    fn construction_refuses_an_llm_input_limiter_by_hook() {
-        let yaml = "plugins:
-  - name: per-model
-    kind: ratelimit/limitador
-    hooks: [ratelimit.llm_input]
-    config:
-      namespace: per-model
-      bindings:
-        model: llm.model_id
-      limits:
-        - max: 1
-          seconds: 60
-          variables: [model]
-routes:
-  - llm: \"*\"
-    rate_limits: [per-model]
-    authorization:
-      pre_invocation:
-        - \"require(authenticated)\"
-";
-        let (_dir, path) = write_policy(yaml);
-        let Err(error) = PolicyFilter::new(filter_config(path), None) else {
-            panic!("an llm_input limiter must fail construction");
-        };
-        let error = error.to_string();
-        assert!(
-            error.contains("'per-model'") && error.contains("ratelimit.llm_input"),
-            "the refusal must name the plugin and the hook"
-        );
+    fn llm_input_limiter_construction_matches_the_registered_feature() {
+        let (_dir, path) = write_policy(LLM_INPUT_LIMITER_POLICY);
+        let error = PolicyFilter::new(filter_config(path), None)
+            .err()
+            .map(|error| error.to_string());
+        if cfg!(feature = "policy-experimental-ratelimit") {
+            assert!(error.is_none(), "the registered llm_input limiter must construct");
+        } else {
+            let error = error.expect("an unavailable limiter must fail construction");
+            assert!(
+                error.contains("ratelimit/limitador"),
+                "the error must name the missing plugin kind"
+            );
+        }
     }
 
     #[test]
@@ -691,6 +807,16 @@ routes:
           {dpop}
 {extra}"
         )
+    }
+
+    /// Assert that `route`, whose nested override enables `DPoP` for
+    /// `https://nested.test.local` without a base URL, is refused.
+    fn assert_nested_override_refused(route: &str) {
+        let error = refusal(&policy("", route)).expect("a nested override enabling DPoP must be checked");
+        assert!(
+            error.contains("'https://nested.test.local'"),
+            "the refusal must name the nested override's issuer: {error}"
+        );
     }
 
     /// The refusal for `yaml`, if any.

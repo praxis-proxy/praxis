@@ -161,6 +161,7 @@ fn config(proxy: u16, probe: u16, endpoints: &[u16], route_policy: &str, cluster
         .collect::<String>();
     format!(
         r#"
+shutdown_timeout_secs: 1
 runtime:
   threads: 2
 insecure_options:
@@ -379,6 +380,7 @@ mod iterative {
     fn yaml(proxy: u16, child: u16, max_state: usize) -> String {
         format!(
             r#"
+shutdown_timeout_secs: 1
 runtime:
   threads: 2
 insecure_options:

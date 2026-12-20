@@ -173,6 +173,8 @@ pub(crate) fn reload_pipelines(
     live.with_live(|live| {
         reject_protocol_changes(new_config, live)?;
         reject_tcp_group_changes(new_config, old_config)?;
+        #[cfg(feature = "udp-proxy")]
+        reject_udp_changes(new_config, old_config, live)?;
         reject_forward_proxy_changes(new_config, old_config, live)?;
         Ok(())
     })
@@ -359,6 +361,39 @@ fn reject_protocol_changes(
     let name = &listener.name;
     let requested = listener.protocol;
     Err(format!("listener '{name}' protocol changed from {bound:?} to {requested:?}; a bound handler cannot switch protocols without a restart").into())
+}
+
+/// UDP associations retain their peer, source socket and listener admission policy.
+#[cfg(feature = "udp-proxy")]
+fn reject_udp_changes(
+    new_config: &Config,
+    old_config: &Config,
+    live: &ListenerPipelines,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for old in &old_config.listeners {
+        if !old.protocol.is_udp() || live.protocol(&old.name) != Some(old.protocol) {
+            continue;
+        }
+        let Some(new) = new_config.listeners.iter().find(|candidate| candidate.name == old.name) else {
+            return Err(format!("UDP listener '{}' removed; requires restart", old.name).into());
+        };
+        if new.address != old.address
+            || new.upstream != old.upstream
+            || new.cluster != old.cluster
+            || new.udp.unwrap_or_default() != old.udp.unwrap_or_default()
+            || new_config.insecure_options.allow_private_upstreams
+                != old_config.insecure_options.allow_private_upstreams
+            || new_config.insecure_options.allow_private_endpoints
+                != old_config.insecure_options.allow_private_endpoints
+        {
+            return Err(format!(
+                "UDP listener '{}' changed its bound address, target, limits or upstream permissions; requires restart",
+                old.name
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Reject reloads that change what a bound TCP listener captured at startup.
@@ -1445,6 +1480,34 @@ filter_chains:
             db1_ptr,
             "rejected reload must not swap the slot"
         );
+    }
+
+    #[cfg(feature = "udp-proxy")]
+    #[test]
+    fn udp_reload_rejects_captured_settings_atomically() -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = "listeners:\n  - {name: dns, protocol: udp, address: '127.0.0.1:1053', upstream: '8.8.8.8:53'}";
+        let (live, old, registry, shutdown, meta, cluster_meta) = setup_live_pipelines_from(Config::from_yaml(yaml)?);
+        let initial = meta.load_full();
+        for config in [
+            yaml.replace("1053", "1054"),
+            yaml.replace("8.8.8.8", "8.8.4.4"),
+            yaml.replace("dns", "other"),
+            format!("insecure_options: {{allow_private_upstreams: true}}\n{yaml}"),
+            yaml.replace("protocol: udp", "protocol: udp, udp: {idle_timeout_ms: 500}"),
+        ] {
+            let new = Config::from_yaml(&config)?;
+            let Err(error) = reload_tcp(&new, &old, &registry, &live, &meta, &cluster_meta, &shutdown, None) else {
+                return Err(format!("accepted a restart-only change: {config}").into());
+            };
+
+            assert!(error.to_string().contains("requires restart"), "{error}");
+            assert!(
+                Arc::ptr_eq(&meta.load_full(), &initial),
+                "rejected reload replaced listener metadata"
+            );
+        }
+
+        Ok(())
     }
 
     #[test]
@@ -3628,6 +3691,84 @@ filter_chains:
             None,
         )
         .expect("reload must reuse the custom registry and resolve the custom filter");
+    }
+
+    /// Pingora constructs a serving connector before calling the downstream
+    /// validator. Give it fixture roots even on hosts without keychain access.
+    #[cfg(all(target_os = "macos", feature = "pingora"))]
+    fn run_parity_with_fixture_roots() -> bool {
+        const ROOTS: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tls/tests/fixtures/svid/chain/roots.pem"
+        );
+        if std::env::var("SSL_CERT_FILE").as_deref() == Ok(ROOTS) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reload::tests::downstream_rejection_matches_across_all_four_paths",
+            ])
+            .env("SSL_CERT_FILE", ROOTS)
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        true
+    }
+
+    /// One downstream rule rejects the same input in every command and on reload.
+    #[test]
+    fn downstream_rejection_matches_across_all_four_paths() {
+        #[cfg(all(target_os = "macos", feature = "pingora"))]
+        if run_parity_with_fixture_roots() {
+            return;
+        }
+        let (live, old_config, registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
+        let mut candidate = valid_config();
+        candidate.insecure_options.allow_root = true;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_yaml::to_string(&candidate).unwrap()).unwrap();
+        let explicit = Some(file.path().to_str().unwrap());
+        let composition = || {
+            ServerComposition::standard().add_pipeline_validator(|ctx| {
+                Err(crate::CompositionError::new(format!(
+                    "rejected listener {}",
+                    ctx.listener().name
+                )))
+            })
+        };
+        let (config, baseline, _) = composition().load_config(explicit).unwrap();
+        let startup = crate::try_run_server_with_composition(config, composition(), baseline, None).unwrap_err();
+        let mut output = Vec::new();
+        let dump = composition().dump_config(explicit, &mut output).unwrap_err();
+        let validation = composition().load_and_validate(explicit).unwrap_err();
+        let (_, pipeline) = composition().into_parts();
+        let reload = reload_pipelines(
+            &candidate,
+            &old_config,
+            &registry,
+            &live,
+            &meta,
+            &cluster_meta,
+            &shutdown,
+            None,
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_slow_start_registry(),
+            &empty_subrequest_client(),
+            None,
+            &pipeline,
+            None,
+        )
+        .unwrap_err();
+        for error in [startup, validation, dump, reload] {
+            assert!(error.to_string().contains("rejected listener web"), "{error}");
+        }
+        assert!(output.is_empty());
     }
 
     #[test]

@@ -1,0 +1,19 @@
+# DNS over UDP and TCP
+#
+# Let DNS clients retry a truncated UDP answer over TCP on the same port.
+#
+# Usage:
+#   cargo run -p praxis-proxy --features udp-proxy -- -c examples/configs/protocols/udp-dns.yaml
+
+listeners:
+  - name: dns_udp
+    address: "127.0.0.1:1053"
+    protocol: udp
+    upstream: "127.0.0.1:11053"
+  - name: dns_tcp
+    address: "127.0.0.1:1053"
+    protocol: tcp
+    upstream: "127.0.0.1:11053"
+
+insecure_options:
+  allow_private_upstreams: true

@@ -15,6 +15,8 @@ mod target;
 mod trusted_private;
 mod upstream;
 
+#[cfg(feature = "udp-proxy")]
+pub use classification::udp_unicast_ip;
 pub use classification::{IpClassification, classify_ip};
 pub(crate) use classification::{classify_without_nat64, is_nat64};
 pub use connection_options::ConnectionOptions;

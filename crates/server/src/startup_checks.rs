@@ -424,6 +424,7 @@ const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
     ),
     ("chain-binding", cfg!(feature = "chain-binding")),
     ("cloud-events-filter", cfg!(feature = "cloud-events-filter")),
+    ("composition-config", cfg!(feature = "composition-config")),
     ("forward-proxy", cfg!(feature = "forward-proxy")),
     ("hedged-requests", cfg!(feature = "hedged-requests")),
     ("hyper", cfg!(feature = "hyper")),
@@ -439,6 +440,7 @@ const EXPERIMENTAL_FEATURES: &[(&str, bool)] = &[
     ("slow-start", cfg!(feature = "slow-start")),
     ("spiffe", cfg!(feature = "spiffe")),
     ("tls-health-check", cfg!(feature = "tls-health-check")),
+    ("udp-proxy", cfg!(feature = "udp-proxy")),
     ("upstream-binding", cfg!(feature = "upstream-binding")),
 ];
 

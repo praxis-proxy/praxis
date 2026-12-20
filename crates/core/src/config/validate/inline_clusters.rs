@@ -23,7 +23,12 @@ use crate::{
 };
 
 /// Filter type names whose config may define inline clusters.
-const CLUSTER_BEARING_FILTERS: &[&str] = &["load_balancer", "tcp_load_balancer"];
+const CLUSTER_BEARING_FILTERS: &[&str] = &[
+    "load_balancer",
+    "tcp_load_balancer",
+    #[cfg(feature = "udp-proxy")]
+    "udp_load_balancer",
+];
 
 /// Filter type whose config nests filter entries under `steps[].filters`.
 pub(in crate::config) const STEP_BEARING_FILTER: &str = "iterative_request_router";
@@ -223,9 +228,8 @@ fn resolve_entry_references(
 ) -> Result<bool, ProxyError> {
     let mut changed = false;
     if CLUSTER_BEARING_FILTERS.contains(&entry.filter_type.as_str()) {
-        let context = format!("chain '{chain_name}': filter '{}'", entry.filter_type);
         let mut clusters = extract_clusters(chain_name, entry)?;
-        if fill_references(&context, &mut clusters, declarations)? {
+        if fill_references(chain_name, &entry.filter_type, &mut clusters, declarations)? {
             write_clusters(entry, &clusters)?;
             changed = true;
         }
@@ -414,13 +418,20 @@ fn endpoint_bytes(endpoint: &Endpoint) -> usize {
 /// inline (where it never runs) or declares neither endpoints nor a
 /// matching top-level cluster.
 fn fill_references(
-    context: &str,
+    chain_name: &str,
+    filter_type: &str,
     clusters: &mut [Cluster],
     declarations: &ClusterDeclarations<'_>,
 ) -> Result<bool, ProxyError> {
+    let context = format!("chain '{chain_name}': filter '{filter_type}'");
     let mut filled = false;
     for cluster in clusters {
-        filled |= fill_cluster_reference(context, cluster, declarations)?;
+        #[cfg(feature = "udp-proxy")]
+        if filter_type == "udp_load_balancer" {
+            filled |= fill_udp_reference(&context, cluster, declarations)?;
+            continue;
+        }
+        filled |= fill_cluster_reference(&context, cluster, declarations)?;
     }
     Ok(filled)
 }
@@ -523,14 +534,8 @@ fn write_clusters(entry: &mut FilterEntry, clusters: &[Cluster]) -> Result<(), P
     Ok(())
 }
 
-/// Validate that every TCP listener's `cluster` reference resolves.
-///
-/// A TCP listener's `cluster` is consumed only by the `tcp_load_balancer`
-/// filter, which looks the name up in its own inline `clusters:` list. A
-/// name that matches none of those inline clusters is never resolvable, so
-/// every connection to the listener fails at connect time — a startup-time
-/// typo surfacing only as a total per-listener outage.
-pub(super) fn validate_tcp_listener_clusters(
+/// Check named TCP and UDP targets against the selectors in their listener chains.
+pub(super) fn validate_listener_cluster_selectors(
     listeners: &[Listener],
     chains: &[FilterChainConfig],
 ) -> Result<(), ProxyError> {
@@ -540,6 +545,11 @@ pub(super) fn validate_tcp_listener_clusters(
         chains.iter().map(|chain| (chain.name.as_str(), chain)).collect();
 
     for listener in listeners {
+        #[cfg(feature = "udp-proxy")]
+        if listener.protocol.is_udp() {
+            validate_udp_selector(listener, &chains_by_name)?;
+            continue;
+        }
         if listener.protocol != ProtocolKind::Tcp {
             continue;
         }
@@ -547,7 +557,7 @@ pub(super) fn validate_tcp_listener_clusters(
             continue;
         };
 
-        if !listener_defines_tcp_cluster(listener, &chains_by_name, cluster_name)? {
+        if !listener_defines_cluster(listener, &chains_by_name, cluster_name, "tcp_load_balancer")? {
             return Err(ProxyError::Config(format!(
                 "listener '{}': cluster '{cluster_name}' is not defined by any tcp_load_balancer \
                  filter in its chains (a TCP listener's cluster must name an inline \
@@ -557,35 +567,6 @@ pub(super) fn validate_tcp_listener_clusters(
         }
     }
     Ok(())
-}
-
-/// Whether any `tcp_load_balancer` filter in the listener's chains
-/// defines an inline cluster named `cluster_name`.
-///
-/// Short-circuiting on the first match is equivalent to collecting
-/// every name first: `validate_inline_clusters` has already parsed and
-/// validated every inline list by the time this check runs, so
-/// `extract_clusters` cannot surface a new error here.
-fn listener_defines_tcp_cluster(
-    listener: &Listener,
-    chains_by_name: &HashMap<&str, &FilterChainConfig>,
-    cluster_name: &str,
-) -> Result<bool, ProxyError> {
-    for chain_name in &listener.filter_chains {
-        let Some(chain) = chains_by_name.get(chain_name.as_str()) else {
-            continue;
-        };
-        for entry in &chain.filters {
-            if entry.filter_type == "tcp_load_balancer"
-                && extract_clusters(&chain.name, entry)?
-                    .iter()
-                    .any(|cluster| cluster.name.as_ref() == cluster_name)
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// Deserialize filter entries nested under an `iterative_request_router`
@@ -654,6 +635,98 @@ fn validate_inline_names(chain_name: &str, filter_type: &str, clusters: &[Cluste
 }
 
 // -----------------------------------------------------------------------------
+// Utilities
+// -----------------------------------------------------------------------------
+
+/// UDP listeners select from the authoritative top-level pool and health view.
+#[cfg(feature = "udp-proxy")]
+fn fill_udp_reference(
+    context: &str,
+    cluster: &mut Cluster,
+    declarations: &ClusterDeclarations<'_>,
+) -> Result<bool, ProxyError> {
+    let invalid = |reason: &str| ProxyError::Config(format!("{context}: UDP cluster '{}': {reason}", cluster.name));
+    let declared = declarations
+        .find(&cluster.name)
+        .ok_or_else(|| invalid("requires a top-level declaration"))?;
+    for definition in [&*cluster, declared] {
+        definition.validate_udp_options().map_err(invalid)?;
+    }
+    if cluster.health_check.is_some() {
+        return Err(invalid("declare health checks on the top-level cluster"));
+    }
+    if cluster.endpoints.is_empty() {
+        if cluster.load_balancer_strategy != crate::config::LoadBalancerStrategy::default()
+            && cluster.load_balancer_strategy != declared.load_balancer_strategy
+        {
+            return Err(invalid("configure the selection strategy on the top-level cluster"));
+        }
+        declarations.charge(context, &cluster.name, &declared.endpoints)?;
+        cluster.endpoints = declared.endpoints.clone();
+        cluster.load_balancer_strategy = declared.load_balancer_strategy.clone();
+        return Ok(true);
+    }
+    if cluster.endpoints != declared.endpoints || cluster.load_balancer_strategy != declared.load_balancer_strategy {
+        return Err(invalid(
+            "inline endpoints and strategy must match the top-level declaration",
+        ));
+    }
+    Ok(false)
+}
+
+/// Whether any matching selector in the listener's chains
+/// defines an inline cluster named `cluster_name`.
+///
+/// Short-circuiting on the first match is equivalent to collecting
+/// every name first: `validate_inline_clusters` has already parsed and
+/// validated every inline list by the time this check runs, so
+/// `extract_clusters` cannot surface a new error here.
+fn listener_defines_cluster(
+    listener: &Listener,
+    chains_by_name: &HashMap<&str, &FilterChainConfig>,
+    cluster_name: &str,
+    selector: &str,
+) -> Result<bool, ProxyError> {
+    for chain_name in &listener.filter_chains {
+        let Some(chain) = chains_by_name.get(chain_name.as_str()) else {
+            continue;
+        };
+        for entry in &chain.filters {
+            if entry.filter_type == selector
+                && extract_clusters(&chain.name, entry)?
+                    .iter()
+                    .any(|cluster| cluster.name.as_ref() == cluster_name)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Require precisely one selecting filter for pool routing and none for a fixed target.
+#[cfg(feature = "udp-proxy")]
+fn validate_udp_selector(listener: &Listener, chains: &HashMap<&str, &FilterChainConfig>) -> Result<(), ProxyError> {
+    let selectors = listener
+        .filter_chains
+        .iter()
+        .filter_map(|name| chains.get(name.as_str()))
+        .flat_map(|chain| &chain.filters)
+        .filter(|entry| entry.filter_type == "udp_load_balancer")
+        .count();
+    listener.validate_udp_selector_count(selectors)?;
+    if let Some(cluster) = &listener.cluster
+        && !listener_defines_cluster(listener, chains, cluster, "udp_load_balancer")?
+    {
+        return Err(ProxyError::Config(format!(
+            "UDP listener '{}': cluster routing requires one udp_load_balancer naming its cluster '{cluster}'",
+            listener.name
+        )));
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -683,7 +756,7 @@ mod tests {
         )
         .expect("listener yaml");
         let chains: Vec<FilterChainConfig> = Vec::new();
-        let err = super::validate_tcp_listener_clusters(&[listener], &chains).unwrap_err();
+        let err = super::validate_listener_cluster_selectors(&[listener], &chains).unwrap_err();
         assert!(
             err.to_string().contains("pool"),
             "the undefined cluster must be reported even with an unknown chain: {err}"

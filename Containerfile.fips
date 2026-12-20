@@ -65,7 +65,7 @@ ENV OPENSSL_NO_VENDOR=1 \
 # the manifest Red Hat's scanner reads to find pure-Rust cryptography that
 # leaves no symbol. Not a Red Hat package: installed from crates.io at a pinned
 # version (Rust Secure Code Working Group; see docs/developing/fips.md).
-ARG CARGO_AUDITABLE_VERSION=0.7.6
+ARG CARGO_AUDITABLE_VERSION=0.7.8
 RUN --mount=type=cache,id=praxis-fips-registry,target=/cargo/registry \
     cargo install cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" --locked
 

@@ -1,0 +1,15 @@
+# Fixed UDP upstream
+#
+# Relay unicast datagrams and their replies to one backend.
+#
+# Usage:
+#   cargo run -p praxis-proxy --features udp-proxy -- -c examples/configs/protocols/udp-proxy.yaml
+
+listeners:
+  - name: relay
+    address: "127.0.0.1:1053"
+    protocol: udp
+    upstream: "127.0.0.1:11053"
+
+insecure_options:
+  allow_private_upstreams: true
