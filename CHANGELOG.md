@@ -39,7 +39,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Experimental `cluster-grpc` library support lets external filters construct
   a single-RPC Tower service from a named cluster for tonic clients. It reuses
   cluster admission, endpoint selection, checked DNS, TLS/mTLS and the existing
-  HTTP/2 pool, with incremental bidirectional bodies and no RPC replay. Only a
+  HTTP/2 pool, with incremental bidirectional bodies and no RPC replay.
+  HTTP callouts and RPCs share runtime admission and peer circuits. Only a
   request that carries `END_STREAM` in its initial headers can reuse its
   exclusive connection; every initially open upload closes because Hyper cannot
   prove the final socket write has drained. HTTP/2 reset reasons remain visible

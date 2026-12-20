@@ -35,7 +35,7 @@ use praxis_core::{
         hyper::{DuplexBody, HyperConnector},
     },
     health::ClusterHealthState,
-    subrequest::SubRequestConnector,
+    subrequest::{DuplexAdmission, SubRequestConnector},
 };
 use praxis_tls::CachedCaCerts;
 use tower_service::Service;
@@ -196,7 +196,7 @@ impl<B: Body> Body for RpcBody<B> {
 /// RPC lifetime and one terminal transport-health observation.
 struct RpcLease {
     /// Shared runtime capacity held until both halves release the RPC.
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    runtime: Option<DuplexAdmission>,
     /// Existing selection and cluster admission, released by its Drop.
     lease: ClusterLease,
     /// Snapshot of this pipeline generation's health state.
@@ -208,9 +208,13 @@ struct RpcLease {
 impl RpcLease {
     /// Report connectivity only: application gRPC statuses do not imply bad transport.
     fn report(&self, failure: bool) {
-        if !self.reported.swap(true, Ordering::AcqRel)
-            && let Some(health) = &self.health
-        {
+        if self.reported.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(runtime) = &self.runtime {
+            runtime.report_transport(failure);
+        }
+        if let Some(health) = &self.health {
             let transition = health.observe_passive(self.lease.index, failure);
             if transition.is_some() {
                 tracing::debug!(
@@ -243,9 +247,13 @@ where
     let budget = upstream.connection.connect_budget();
     let started = tokio::time::Instant::now();
     let peer = peer_for_call(&upstream, trust_anchors, budget).await?;
-    let permit = runtime_permit(runtime, budget.saturating_sub(started.elapsed())).await?;
+    let wait = budget.saturating_sub(started.elapsed());
+    let admission = match runtime {
+        Some(shared) => Some(shared.admit_duplex(&peer, wait).await?),
+        None => None,
+    };
     let lease = Arc::new(RpcLease {
-        _permit: permit,
+        runtime: admission,
         lease,
         health,
         reported: AtomicBool::new(false),
@@ -259,16 +267,6 @@ where
             Err(error.into())
         },
     }
-}
-
-/// Wait for the same runtime slot as HTTP callouts before checking out or
-/// opening a connection. A standalone filter context can omit the client.
-async fn runtime_permit(
-    runtime: Option<SubRequestConnector>,
-    remaining: std::time::Duration,
-) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, FilterError> {
-    let Some(runtime) = runtime else { return Ok(None) };
-    Ok(runtime.try_acquire_permit(remaining).await?)
 }
 
 /// Resolve the selected cluster endpoint and attach the runtime trust policy.

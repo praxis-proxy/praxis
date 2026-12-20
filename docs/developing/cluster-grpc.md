@@ -53,6 +53,10 @@ does not install a local timer in this transport.
 - In a filter context with a subrequest client, each dispatched RPC also
   holds one `runtime.subrequest_max_connections` slot until both halves
   finish. HTTP callouts and RPCs share that ceiling.
+- When `runtime.subrequest_circuit_breaker` is configured, HTTP callouts
+  and RPCs share the circuit for the same resolved address and TLS server
+  name. An open circuit refuses either call before dialing. A cancelled
+  RPC releases its probe without recording a transport failure.
 
 Unsupported settings fail construction: `http.base_path`, read/write timeouts,
 `tls.verify: false`, and explicit retry policies other than `max_retries: 0`.

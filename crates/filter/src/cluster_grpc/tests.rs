@@ -135,6 +135,72 @@ async fn bidirectional_tonic_rpc_responds_before_upload_eof_without_reusing_uplo
     Ok(())
 }
 
+/// Trip a shared peer circuit on the first transport failure.
+fn breaker_client() -> SubRequestClient {
+    use praxis_core::{circuit::CircuitBreakerConfig, subrequest::SubRequestConnectorOptions};
+
+    praxis_tls::provider::install();
+    SubRequestClient::new(SubRequestConnector::with_options(SubRequestConnectorOptions {
+        keepalive_pool_size: 1,
+        max_connections: Some(1),
+        circuit_breaker: Some(CircuitBreakerConfig {
+            threshold: 1,
+            recovery_window: Duration::from_secs(30),
+            half_open_timeout: Duration::from_secs(30),
+        }),
+    }))
+}
+
+#[tokio::test]
+async fn failed_rpc_opens_the_peer_circuit_for_http_and_grpc() -> Result<(), FilterError> {
+    use praxis_core::subrequest::{SubRequest, SubRequestError};
+
+    let (_socket, address) = crate::test_support::refusing_addr();
+    let client = GrpcCluster::new(ClusterRef::resolve(&config(&address.to_string(), "")?)?)?;
+    let transport = breaker_client();
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.subrequest_client = Some(&transport);
+    let first = empty_call_error(&client, &ctx).await?;
+    assert!(!first.contains("circuit open"), "the initial RPC can dial");
+    let peer = PeerSpec::new(address, false, "");
+    let http = SubRequest {
+        method: Method::GET,
+        uri: Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+    };
+    let result = transport
+        .execute(&peer, &http, 1024, Duration::from_secs(1), None)
+        .await;
+    assert!(
+        matches!(result, Err(SubRequestError::CircuitOpen { .. })),
+        "HTTP must see the RPC failure"
+    );
+    let blocked = empty_call_error(&client, &ctx).await?;
+    assert!(blocked.contains("circuit open"), "unexpected RPC error: {blocked}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandoned_duplex_probes_release_their_slot_without_a_health_failure() -> Result<(), FilterError> {
+    let transport = breaker_client();
+    let peer = PeerSpec::new("127.0.0.1:1".parse()?, false, "");
+    let runtime = transport.connector();
+    let cancelled = runtime.admit_duplex(&peer, Duration::from_secs(1)).await?;
+    drop(cancelled);
+    let completed = runtime.admit_duplex(&peer, Duration::from_secs(1)).await?;
+    completed.report_transport(false);
+    completed.report_transport(true);
+    drop(completed);
+    assert_eq!(
+        transport.evict_idle_circuits(Duration::ZERO),
+        1,
+        "a healthy idle circuit retains no probe"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn rpc_and_http_callouts_share_runtime_admission() -> Result<(), FilterError> {
     let server = Server::start(None, false).await?;
