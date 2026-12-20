@@ -1305,7 +1305,7 @@ mod tests {
         assert!(session.read_request().await.unwrap());
         let _response = admin.response(&mut session).await;
         let extensions = session.req_header_mut().extensions_mut();
-        assert!(extensions.get::<tokio::sync::watch::Receiver<bool>>().is_some());
+        assert!(extensions.get::<watch::Receiver<bool>>().is_some());
     }
 
     /// Serve one raw HTTP request through `svc` over an in-memory stream.
