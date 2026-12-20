@@ -138,6 +138,10 @@ fn install(ctx: &mut PingoraRequestCtx, mut target: ConnectFailureTarget) {
 
 /// Settle admission for the failed cluster and publish the new selection.
 fn replace_cluster_state(ctx: &mut PingoraRequestCtx, target: &mut ConnectFailureTarget) {
+    if let Some(pipeline) = &ctx.pinned_pipeline {
+        super::health_util::record_passive_health_outcome(pipeline, Some(super::health_util::ErrorOrigin::Other), ctx);
+    }
+    ctx.upstream_response_status = None;
     target.publish_application(&mut ctx.extensions);
     if let Some(primary) = ctx.cluster.as_deref().filter(|name| *name != target.cluster.as_ref()) {
         praxis_filter::CircuitBreakerFilter::record_reselection_failure(&mut ctx.filter_state, primary);
@@ -405,6 +409,21 @@ mod tests {
     }
 
     #[test]
+    fn replacement_records_the_failed_primary_before_installing_the_backup() {
+        let (mut ctx, pipeline, registry) = monitored_context();
+        let primary = registry.get("east").expect("primary cluster");
+        let endpoint = primary.endpoints().first().expect("east endpoint");
+        assert!(endpoint.is_healthy());
+        install(&mut ctx, ConnectFailureTarget::new("west", upstream("west:443")));
+        assert!(!endpoint.is_healthy());
+        assert!(ctx.upstream_response_status.is_none());
+        ctx.upstream_contacted = true;
+        ctx.upstream_response_status = Some(200);
+        super::super::health_util::record_passive_health_outcome(&pipeline, None, &ctx);
+        assert!(!endpoint.is_healthy(), "backup success cannot recover east");
+    }
+
+    #[test]
     fn replacement_feedback_names_only_the_registered_backup_endpoint() {
         for address in ["west:443", "unregistered:443"] {
             let (mut ctx, pipeline, registry) = monitored_context();
@@ -423,6 +442,7 @@ mod tests {
                     .all(praxis_core::health::EndpointHealth::is_healthy)
             );
             ctx.upstream_contacted = true;
+            ctx.upstream_response_status = Some(503);
             super::super::health_util::record_passive_health_outcome(&pipeline, None, &ctx);
             let health = registry.get("west").expect("backup cluster");
             assert!(health.endpoints().first().expect("other endpoint").is_healthy());
@@ -675,7 +695,17 @@ mod tests {
         Arc<praxis_filter::FilterPipeline>,
         praxis_core::health::HealthRegistry,
     ) {
-        let clusters: Vec<praxis_core::config::Cluster> = serde_yaml::from_str("[{name: west, endpoints: ['other:443', 'west:443'], health_check: {type: tcp, passive_unhealthy_threshold: 1, passive_healthy_threshold: 1}}]").expect("health config");
+        let clusters: Vec<praxis_core::config::Cluster> = serde_yaml::from_str(
+            "
+- name: east
+  endpoints: ['east:443']
+  health_check: {type: tcp, passive_unhealthy_threshold: 1, passive_healthy_threshold: 1}
+- name: west
+  endpoints: ['other:443', 'west:443']
+  health_check: {type: tcp, passive_unhealthy_threshold: 1, passive_healthy_threshold: 1}
+",
+        )
+        .expect("health config");
         let registry = praxis_core::health::build_health_registry(&clusters);
         let mut pipeline =
             praxis_filter::FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins())
