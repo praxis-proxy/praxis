@@ -226,6 +226,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
 
+- HTTP requests now return 504 when the upstream misses the retry policy's
+  `request_timeout_ms` deadline for the first response, even with retries
+  disabled. A retry whose backoff would use the remaining time now leaves
+  the original response intact.
+
 - HTTP upstreams fall back across the addresses their name resolves to. When
   a TCP connect is refused, has no route, or times out, the next checked
   address is dialed within the attempt's connect budget

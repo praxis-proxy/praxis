@@ -9,7 +9,7 @@
 //! `error_while_proxy` hooks: the retry policy for connect and exchange
 //! failures, and no retry once the replay copy of the body is truncated.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use http::{Response, Version};
 use praxis_core::{
@@ -121,14 +121,29 @@ async fn fail(mut flight: Flight, failure: &Failure) -> Result<Response<ProxyBod
 // Attempts
 // -----------------------------------------------------------------------------
 
+/// Keep backoff, resolution and connection setup within the same request deadline.
+async fn open_session(
+    listener: &ListenerShared,
+    flight: &mut Flight,
+    upload: &Upload,
+) -> Result<(PeerSpec, HyperSession), Outcome> {
+    use crate::http::pingora::handler::retry::{before_deadline, policy_deadline};
+
+    let deadline = policy_deadline(&flight.ctx);
+    let expired = || Outcome::Failed(super::exchange::policy_timeout());
+    let selected = before_deadline(deadline, Box::pin(select_peer(listener, flight))).await;
+    let mut peer = selected.ok_or_else(expired)?.map_err(Outcome::Failed)?;
+    cap_write_timeout(&mut peer, deadline);
+
+    let dial = Box::pin(connect(listener, flight, upload, &peer));
+    let session = before_deadline(deadline, dial).await.ok_or_else(expired)??;
+    Ok((peer, session))
+}
+
 /// One attempt: choose and dial the peer, send the request, read the head.
 async fn attempt(listener: &ListenerShared, flight: &mut Flight, upload: &mut Upload) -> Outcome {
-    let peer = match Box::pin(select_peer(listener, flight)).await {
-        Ok(peer) => peer,
-        Err(failure) => return Outcome::Failed(failure),
-    };
-    let mut session = match Box::pin(connect(listener, flight, upload, &peer)).await {
-        Ok(session) => session,
+    let (peer, mut session) = match open_session(listener, flight, upload).await {
+        Ok(opened) => opened,
         Err(outcome) => return outcome,
     };
     // Reads are paced here from now on, so a read timeout is told apart
@@ -305,6 +320,16 @@ pub(super) fn record_attempt_failure(failure: &Failure, ctx: &mut PingoraRequest
         }
     }
     close_attempt(ctx);
+}
+
+/// Waiting for a pooled connection to accept the request head uses its write timeout.
+fn cap_write_timeout(peer: &mut PeerSpec, deadline: Option<Instant>) {
+    if let Some(end) = deadline {
+        let left = end.saturating_duration_since(Instant::now());
+        if peer.connection.write_timeout.is_none_or(|limit| left < limit) {
+            Arc::make_mut(&mut peer.connection).write_timeout = Some(left);
+        }
+    }
 }
 
 /// Materialize Hyper's effective budget before scaling, including its default.
@@ -585,7 +610,7 @@ mod tests {
     async fn fresh_connection_takes_its_connect_timing() {
         let upstream = Upstream::stalled().await;
         let mut flight = Flight::for_tests(empty_pipeline());
-        flight.ctx.upstream_connect_start = Some(std::time::Instant::now());
+        flight.ctx.upstream_connect_start = Some(Instant::now());
         let (upload, _client) = streaming_upload(&flight.ctx).await;
 
         let connected = connect(&listener_shared(), &mut flight, &upload, &upstream.peer()).await;

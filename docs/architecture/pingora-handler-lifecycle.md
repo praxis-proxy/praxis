@@ -448,8 +448,15 @@ with `allow_non_idempotent`, raise `max_retries` up to 15, make
 `retry_body_limit_bytes` tighter than Pingora's 64 KiB cap, and reselect an
 endpoint.
 
-Every attempt still needs a retriable outcome, available retry budget, time
-left within the configured request timeout, and a replayable body whose
+The retry policy's `request_timeout_ms` runs from request start through the
+final upstream response head, even with `max_retries: 0`. After backoff and
+DNS, Praxis caps the peer's connect, read and write timers at the remaining
+time. Pingora restarts its read timer on progress, so Praxis also checks the
+absolute deadline before forwarding the request and accepting a response
+head. A late response yields 504.
+
+A retry needs a retriable outcome, available retry budget, time left after
+the chosen backoff, and a replayable body whose
 larger original or final adapted length fits the limit. When
 selected-upstream body adaptation ran, `reseed_retry_body` reseeds only the
 adapted representation, and the replay guard counts

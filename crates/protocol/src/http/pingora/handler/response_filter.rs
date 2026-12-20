@@ -44,6 +44,7 @@ pub(super) async fn execute(
     upstream_response: &mut pingora_http::ResponseHeader,
     ctx: &mut PingoraRequestCtx,
 ) -> pingora_core::Result<()> {
+    super::upstream_peer::check_policy_deadline(ctx)?;
     ctx.connection_upgraded = false;
     let is_final = super::fail_to_proxy::is_final_response(upstream_response);
     if is_final {
@@ -736,6 +737,25 @@ mod tests {
         );
         assert!(!restore_http11_framing(&mut resp, Some(http::Version::HTTP_11), false));
         assert_eq!(resp.headers.get(http::header::TRANSFER_ENCODING).unwrap(), "chunked");
+    }
+
+    #[tokio::test]
+    async fn late_head_after_transport_progress_is_not_committed() -> pingora_core::Result<()> {
+        let mut ctx = make_ctx();
+        ctx.retry_policy = Some(std::sync::Arc::new(praxis_core::config::RetryPolicy {
+            request_timeout_ms: Some(100),
+            ..praxis_core::config::RetryPolicy::legacy_default()
+        }));
+        ctx.request_start = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let mut response = pingora_http::ResponseHeader::build(200, None)?;
+
+        let error = execute(&make_pipeline(), &mut response, &mut ctx)
+            .await
+            .expect_err("a late 200 must be discarded");
+        assert_eq!(error.etype(), &pingora_core::ErrorType::ReadTimedout);
+        assert!(!ctx.response_phase_done);
+        assert!(ctx.upstream_response_status.is_none());
+        Ok(())
     }
 
     #[tokio::test]

@@ -541,7 +541,7 @@ pub fn is_retriable(policy: &RetryPolicy, outcome: RetryOutcome) -> bool {
 /// - an authoritative replay copy of the body exists
 /// - body size ≤ `retry_body_limit_bytes`
 /// - method is idempotent OR `allow_non_idempotent`
-/// - `elapsed < request_timeout` (when configured)
+/// - `elapsed + backoff < request_timeout` (when configured)
 /// - retry budget has remaining capacity (when `budget` is provided)
 ///
 /// ```
@@ -577,17 +577,38 @@ pub fn should_retry(
     if !request_allows_retry(attempt, policy, outcome) {
         return RetryDecision::DoNotRetry;
     }
+    let backoff = compute_backoff(attempt.retries.saturating_add(1), policy.backoff.as_ref());
+    admit_retry(attempt.elapsed, backoff, policy, budget)
+}
+
+/// Keep the original outcome and retry token when the delay leaves no time to try again.
+fn admit_retry(
+    elapsed: Duration,
+    backoff: Duration,
+    policy: &RetryPolicy,
+    budget: Option<&ClusterRetryState>,
+) -> RetryDecision {
+    if let Some(timeout_ms) = policy.request_timeout_ms
+        && elapsed.saturating_add(backoff) >= Duration::from_millis(timeout_ms)
+    {
+        debug!(
+            ?elapsed,
+            ?backoff,
+            timeout_ms,
+            "skipping retry: no time left after backoff"
+        );
+        return RetryDecision::DoNotRetry;
+    }
     if let Some(state) = budget
         && !state.try_admit_retry()
     {
         debug!("skipping retry: budget exhausted");
         return RetryDecision::DoNotRetry;
     }
-    let backoff = compute_backoff(attempt.retries.saturating_add(1), policy.backoff.as_ref());
     RetryDecision::Retry { backoff }
 }
 
-/// Every [`should_retry`] guard that does not consume budget.
+/// Check the request and outcome before sampling a retry delay.
 fn request_allows_retry(attempt: &RetryAttempt, policy: &RetryPolicy, outcome: RetryOutcome) -> bool {
     if !is_retriable(policy, outcome) {
         debug!(?outcome, "outcome not retriable under policy");
@@ -608,7 +629,7 @@ fn request_allows_retry(attempt: &RetryAttempt, policy: &RetryPolicy, outcome: R
     body_and_method_allow_retry(attempt, policy)
 }
 
-/// The body-size, idempotency, and overall-timeout guards.
+/// The body-size and idempotency guards.
 fn body_and_method_allow_retry(attempt: &RetryAttempt, policy: &RetryPolicy) -> bool {
     let body_limit = policy.body_limit_bytes();
     if attempt.replay_body_bytes > body_limit {
@@ -621,15 +642,6 @@ fn body_and_method_allow_retry(attempt: &RetryAttempt, policy: &RetryPolicy) -> 
     }
     if !attempt.idempotent && !policy.allow_non_idempotent() {
         debug!("skipping retry: non-idempotent method without opt-in");
-        return false;
-    }
-    if let Some(timeout_ms) = policy.request_timeout_ms
-        && attempt.elapsed >= Duration::from_millis(timeout_ms)
-    {
-        debug!(
-            elapsed_ms = attempt.elapsed.as_millis(),
-            timeout_ms, "skipping retry: overall request timeout exceeded"
-        );
         return false;
     }
     true
@@ -806,6 +818,31 @@ mod tests {
             RetryDecision::DoNotRetry,
             "overall request timeout passed"
         );
+    }
+
+    #[test]
+    fn backoff_must_leave_time_for_the_retry_before_spending_a_token() {
+        let state = ClusterRetryState::new(Some(&RetryBudgetConfig {
+            min_retries_per_second: 1,
+            ..RetryBudgetConfig::default()
+        }));
+        let policy = RetryPolicy {
+            request_timeout_ms: Some(100),
+            ..RetryPolicy::legacy_default()
+        };
+        let elapsed = Duration::from_millis(90);
+        for delay in [10, 11] {
+            let decision = admit_retry(elapsed, Duration::from_millis(delay), &policy, Some(&state));
+            assert_eq!(decision, RetryDecision::DoNotRetry);
+            assert_eq!(state.budget().available(), 1, "a refused retry keeps its token");
+        }
+
+        let backoff = Duration::from_millis(9);
+        assert_eq!(
+            admit_retry(elapsed, backoff, &policy, Some(&state)),
+            RetryDecision::Retry { backoff }
+        );
+        assert_eq!(state.budget().available(), 0);
     }
 
     #[test]
