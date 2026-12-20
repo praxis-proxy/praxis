@@ -795,6 +795,15 @@ pub(super) enum ResponseCustomState {
 /// interpreter `code` and output `logs`, and listed MCP tool `description`
 /// are also projected. Token-ID arrays, images, and files are skipped.
 ///
+/// A policy with `tool:`, `prompt:`, `resource:` or `llm:` routes holds every
+/// request body until admission completes, under either `body_access`: no
+/// byte reaches the upstream before the allow, whether or not a protocol
+/// classifier also buffers. The hold is bounded by `max_buffer_bytes`, or
+/// `llm.max_request_bytes` when the policy has `llm:` routes; a larger body
+/// gets HTTP 413. Body hooks then run before any request-phase hook, so a
+/// classifier must tag the request in its body phase, ahead of `policy`. A
+/// policy with only `global:` and `http:` rules streams the request body.
+///
 /// `body_access: read_write` enables the JSON-RPC re-serialization
 /// round-trip so policy field mutators (`redact()`, `assign()`) rewrite
 /// the upstream request body and the downstream response. It also enables
@@ -3992,20 +4001,18 @@ impl HttpFilter for PolicyFilter {
         // race against an already-finished upstream write.
         // `StreamBuffer` accumulates chunks, calls our filter exactly
         // once at EOS with the full body, and forwards whatever we put
-        // back into `body`. `ReadOnly` inherits the default `Stream`.
+        // back into `body`.
         //
-        // Inference needs its own buffer because it has no classifier. A
-        // deferred identity is decided by the route at end of stream, so no
-        // byte may reach the upstream before then. A routed credential needs the
-        // entity's decision before `on_request` binds it.
+        // An entity decision runs at end of stream, so under `ReadOnly` the
+        // filter holds the body itself: a classifier may be absent or skip
+        // the request, and no chunk may reach the upstream before the allow.
+        // Inference keeps its own ceiling. A pure L7 policy keeps streaming.
         match self.cfg.body_access {
             BodyAccessMode::ReadOnly if self.llm_routes => BodyMode::StreamBuffer {
                 max_bytes: Some(self.cfg.llm.max_request_bytes),
             },
-            BodyAccessMode::ReadOnly if self.route_judges_identity || self.binds_after_body() => {
-                BodyMode::StreamBuffer {
-                    max_bytes: Some(self.cfg.max_buffer_bytes),
-                }
+            BodyAccessMode::ReadOnly if self.entity_routes => BodyMode::StreamBuffer {
+                max_bytes: Some(self.cfg.max_buffer_bytes),
             },
             BodyAccessMode::ReadOnly => BodyMode::Stream,
             // Both halves apply, so take whichever ceiling is lower.

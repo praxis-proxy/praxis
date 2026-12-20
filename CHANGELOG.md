@@ -334,6 +334,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   uninspectable prompt and resource responses already do. Tools that return
   media under a tool response rule need `failure_mode: open` or no response
   rule.
+- A `policy` with `tool:`, `prompt:` or `resource:` routes under
+  `body_access: read_only` now holds the request body until admission
+  completes. It streamed chunks to the upstream while the entity decision
+  waited for the end of the body, relying on the protocol classifier to
+  buffer, so with no classifier on the request (such as
+  `require_protocol_metadata: false`, or a classifier scoped by `conditions`)
+  part of a denied request had already been sent. The hold is bounded by
+  `max_buffer_bytes`; a larger body gets HTTP 413. The policy now decides in
+  the body pre-read, before any request-phase hook, so a custom classifier
+  must tag the request in its body phase, ahead of `policy`, as the bundled
+  ones do. Policies with only `global:` and `http:` rules still stream.
 
 ## [0.9.0-beta] - 2026-12-14
 

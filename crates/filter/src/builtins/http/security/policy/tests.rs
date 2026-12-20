@@ -7241,12 +7241,32 @@ fn inference_routes_buffer_the_request_body_in_read_only() {
         ),
         "an inference policy must ask for the whole body, bounded by llm.max_request_bytes",
     );
+}
 
+#[test]
+fn entity_routes_hold_the_request_body_until_admission_in_read_only() {
+    // Nothing else may buffer: no classifier is required, and none may apply.
     let (_dir, path) = write_tool_route_config();
-    assert!(
-        matches!(build_filter(path).request_body_mode(), BodyMode::Stream),
-        "an MCP policy keeps streaming: the classifier ahead of it already buffers",
+    let filter = PolicyFilter::new(
+        PolicyFilterConfig {
+            require_protocol_metadata: false,
+            max_buffer_bytes: 4096,
+            ..filter_config(path)
+        },
+        None,
+    )
+    .expect("filter should construct");
+    assert_eq!(
+        filter.request_body_mode(),
+        BodyMode::StreamBuffer { max_bytes: Some(4096) },
+        "no chunk of an entity request may reach the upstream before the decision",
     );
+}
+
+#[test]
+fn http_only_policies_keep_streaming_the_request_body() {
+    let (_dir, path) = write_l7_global_config();
+    assert_eq!(build_filter(path).request_body_mode(), BodyMode::Stream);
 }
 
 #[test]
