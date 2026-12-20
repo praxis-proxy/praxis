@@ -27,12 +27,21 @@ struct RetainedDestination {
 
 /// Recover the replacement for an admitted transport retry without another application choice.
 pub(super) fn retry_target(ctx: &mut PingoraRequestCtx) -> Option<Upstream> {
-    if !ctx.reselect_on_retry || ctx.endpoint_reselector.is_some() {
+    if ctx.endpoint_reselector.is_some() {
         return None;
     }
     let target = ctx.extensions.get::<RetainedDestination>()?;
-    ctx.rewritten_path.clone_from(&target.path);
-    Some(target.upstream.clone())
+    // Legacy policies keep the transport, but response hooks can still take
+    // the path when the backup sends an informational response.
+    if ctx.reselect_on_retry
+        || ctx
+            .upstream_for_retry
+            .as_ref()
+            .is_some_and(|peer| peer.address == target.upstream.address)
+    {
+        ctx.rewritten_path.clone_from(&target.path);
+    }
+    ctx.reselect_on_retry.then(|| target.upstream.clone())
 }
 
 /// Admit the existing transport retry before consulting a request's optional handler.
@@ -364,9 +373,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configured_retries_keep_the_backup_for_connect_and_status_failures() {
-        for status_failure in [false, true] {
-            let (mut ctx, calls) = configured_context();
+    async fn retries_keep_the_backup_for_connect_and_status_failures() {
+        for (configured, status_failure) in [(true, false), (true, true), (false, true)] {
+            let (mut ctx, calls) = retry_context(configured);
             let (_, target) = admit_reselection(
                 &mut ctx,
                 pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused),
@@ -792,11 +801,11 @@ mod tests {
         }
     }
 
-    /// A retry policy that exercises the configured transport-reselection path.
-    fn configured_context() -> (PingoraRequestCtx, Arc<AtomicUsize>) {
+    /// Exercise both configured reselection and legacy same-endpoint retries.
+    fn retry_context(configured: bool) -> (PingoraRequestCtx, Arc<AtomicUsize>) {
         let (mut ctx, calls) = context(3);
         ctx.retry_policy = Some(Arc::new(RetryPolicy {
-            configured: true,
+            configured,
             max_retries: Some(3),
             retriable_conditions: vec![
                 praxis_core::config::RetriableCondition::ConnectFailure,
