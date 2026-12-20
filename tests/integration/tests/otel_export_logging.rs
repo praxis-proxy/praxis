@@ -1,24 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Runtime export-failure logs from the Praxis process.
+//! Runtime export-failure logs from an isolated, OTLP-enabled Praxis process.
 
 #![forbid(unsafe_code)]
 #![cfg(feature = "otel")]
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, io, sync::mpsc, time::Duration};
+    use std::{error::Error, io, process::Command, sync::mpsc, time::Duration};
 
     use opentelemetry_proto::tonic::collector::trace::v1::{
         ExportTraceServiceRequest, ExportTraceServiceResponse,
         trace_service_server::{TraceService, TraceServiceServer},
     };
-    use praxis_test_utils::{PraxisProcess, bind_unique_port, free_port, http_send, parse_status};
+    use praxis_core::config::Config;
+    use praxis_test_utils::{bind_unique_port, free_port, http_send, parse_status, start_proxy};
 
     // ---------------------------------------------------------------------------
     // Constants
     // ---------------------------------------------------------------------------
+
+    /// Child marker for the test binary with the same feature set as the parent.
+    const CHILD: &str = "PRAXIS_OTEL_LOGGING_CHILD";
+
+    /// Printed before the tracing guard flushes and shuts down the SDK.
+    const RUNTIME_END: &str = "export logging fixture finished sending requests";
 
     /// Synthetic credential checked by the collector and echoed in its rejection.
     const COLLECTOR_TOKEN: &str = "fixture-collector-token";
@@ -32,20 +39,13 @@ mod tests {
 
     #[test]
     fn failed_span_exports_are_logged_during_runtime_without_credentials() -> Result<(), Box<dyn Error>> {
-        let (rejected, _runtime, collector_port) = start_collector()?;
-        let (proxy, address) = start_proxy(collector_port);
-        for _ in 0..3 {
-            let response = http_send(
-                &address,
-                "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            );
-            assert_eq!(parse_status(&response), 200);
+        if std::env::var_os(CHILD).is_some() {
+            return exercise_failed_exports();
         }
-
-        for _ in 0..3 {
-            rejected.recv_timeout(Duration::from_secs(15))?;
-        }
-        let logs = proxy.logs();
+        let output = run_child("tests::failed_span_exports_are_logged_during_runtime_without_credentials")?;
+        let (logs, _) = output
+            .split_once(RUNTIME_END)
+            .ok_or("child did not finish its requests")?;
         assert_eq!(
             logs.matches(EXPORT_ERROR).count(),
             1,
@@ -55,7 +55,6 @@ mod tests {
             logs.contains("OTLP span export failed"),
             "log should describe the failed export"
         );
-        assert!(!logs.contains(COLLECTOR_TOKEN), "logs contain an exporter credential");
         Ok(())
     }
 
@@ -107,22 +106,57 @@ mod tests {
         Ok((rejected, runtime, port))
     }
 
-    /// Start a proxy that writes JSON logs at the default info level.
-    fn start_proxy(collector_port: u16) -> (PraxisProcess, String) {
-        let proxy_port = free_port();
-        let address = format!("127.0.0.1:{proxy_port}");
-        let proxy = PraxisProcess::spawn_with_env(
-            &proxy_config(proxy_port, collector_port),
-            &address,
-            &[
-                ("RUST_LOG", "info"),
-                ("PRAXIS_LOG_FORMAT", "json"),
-                ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
-                ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", ""),
-                ("OTEL_RESOURCE_ATTRIBUTES", ""),
-            ],
+    /// Install production tracing in a fresh copy of this feature-enabled test binary.
+    fn run_child(test: &str) -> Result<String, Box<dyn Error>> {
+        let mut command = Command::new(std::env::current_exe()?);
+        for variable in [
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "OTEL_EXPORTER_OTLP_INSECURE",
+            "OTEL_EXPORTER_OTLP_TRACES_INSECURE",
+            "OTEL_RESOURCE_ATTRIBUTES",
+        ] {
+            command.env_remove(variable);
+        }
+        let output = command
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("RUST_LOG", "info")
+            .env("PRAXIS_LOG_FORMAT", "json")
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+            .output()?;
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
-        (proxy, address)
+        assert!(!logs.contains(COLLECTOR_TOKEN), "logs contain an exporter credential");
+        assert!(output.status.success(), "isolated OTLP test failed: {logs}");
+        Ok(logs)
+    }
+
+    /// Exercise live request spans and log the boundary before shutdown.
+    fn exercise_failed_exports() -> Result<(), Box<dyn Error>> {
+        let (rejected, _runtime, collector_port) = start_collector()?;
+        let config = Config::from_yaml(&proxy_config(free_port(), collector_port))?;
+        let _tracing = praxis_core::logging::init_tracing(&config)?;
+        let proxy = start_proxy(&config);
+        for _ in 0..3 {
+            let response = http_send(
+                proxy.addr(),
+                "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            assert_eq!(parse_status(&response), 200);
+        }
+
+        for _ in 0..3 {
+            rejected.recv_timeout(Duration::from_secs(15))?;
+        }
+        tracing::info!("{RUNTIME_END}");
+        Ok(())
     }
 
     /// Configure synchronous logging and one span per batch for deterministic export.
