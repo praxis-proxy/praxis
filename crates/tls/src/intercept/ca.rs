@@ -311,8 +311,10 @@ fn inspect_signer(signer: &X509, path: &str, now: i64) -> Result<String, String>
 /// Refuse a signer that can't issue server certificates: not a CA, a key
 /// usage without `keyCertSign`, or an extended key usage without
 /// `serverAuth`, which verifiers apply to every certificate in the chain.
-/// An extension that can't be read, such as one that appears twice, is
-/// refused rather than taken as absent.
+/// `anyExtendedKeyUsage` doesn't stand in for `serverAuth`: rustls's
+/// verifier accepts only `serverAuth` itself. An extension that can't be
+/// read, such as one that appears twice, is refused rather than taken as
+/// absent.
 fn check_usage(cert: &X509Certificate<'_>) -> Result<(), String> {
     let unreadable = |name: &str, err: X509Error| format!("unreadable {name}: {err}");
     let constraints = cert
@@ -335,7 +337,7 @@ fn check_usage(cert: &X509Certificate<'_>) -> Result<(), String> {
     let extended = cert
         .extended_key_usage()
         .map_err(|err| unreadable("extendedKeyUsage", err))?;
-    if extended.is_some_and(|ext| !ext.value.server_auth && !ext.value.any) {
+    if extended.is_some_and(|ext| !ext.value.server_auth) {
         return Err("extendedKeyUsage lacks serverAuth".to_owned());
     }
     Ok(())
@@ -678,6 +680,10 @@ mod tests {
                 "certificate 2 in the file: extendedKeyUsage lacks serverAuth",
             ),
             (
+                TestCaFlaw::AnyEkuOnly,
+                "certificate 2 in the file: extendedKeyUsage lacks serverAuth",
+            ),
+            (
                 TestCaFlaw::PathLenZero,
                 "certificate 2 in the file: path length constraint exceeded",
             ),
@@ -784,10 +790,9 @@ mod tests {
             &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::NotYetValid),
             "not valid until",
         );
-        assert_refused(
-            &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::ClientAuthOnly),
-            "serverAuth",
-        );
+        for flaw in [TestCaFlaw::ClientAuthOnly, TestCaFlaw::AnyEkuOnly] {
+            assert_refused(&gen_intercept_ca(TestCaKey::P256, flaw), "serverAuth");
+        }
         assert_refused(
             &gen_intercept_ca(TestCaKey::P256, TestCaFlaw::DuplicateKeyUsage),
             "unreadable keyUsage",

@@ -55,6 +55,9 @@ pub enum TestCaFlaw {
     NoKeyId,
     /// An extended key usage of `clientAuth` only.
     ClientAuthOnly,
+    /// An extended key usage of `anyExtendedKeyUsage` only, which rustls
+    /// clients reject.
+    AnyEkuOnly,
     /// Two `keyUsage` extensions, which X.509 forbids.
     DuplicateKeyUsage,
     /// Expires in ten days.
@@ -246,6 +249,7 @@ fn set_validity(builder: &mut X509Builder, flaw: TestCaFlaw) {
         | TestCaFlaw::NoKeyUsage
         | TestCaFlaw::NoKeyId
         | TestCaFlaw::ClientAuthOnly
+        | TestCaFlaw::AnyEkuOnly
         | TestCaFlaw::DuplicateKeyUsage
         | TestCaFlaw::PathLenZero
         | TestCaFlaw::NameConstrained
@@ -301,10 +305,21 @@ fn add_usage(builder: &mut X509Builder, flaw: TestCaFlaw) {
     if flaw == TestCaFlaw::DuplicateKeyUsage {
         builder.append_extension(usage.build().unwrap()).unwrap();
     }
+    add_extended_usage(builder, flaw);
+}
+
+/// An extended key usage of `clientAuth` or `anyExtendedKeyUsage` alone,
+/// for the flaws that call for one.
+fn add_extended_usage(builder: &mut X509Builder, flaw: TestCaFlaw) {
+    let mut extended = ExtendedKeyUsage::new();
     if flaw == TestCaFlaw::ClientAuthOnly {
-        let extended = ExtendedKeyUsage::new().client_auth().build().unwrap();
-        builder.append_extension(extended).unwrap();
+        extended.client_auth();
+    } else if flaw == TestCaFlaw::AnyEkuOnly {
+        extended.other("anyExtendedKeyUsage");
+    } else {
+        return;
     }
+    builder.append_extension(extended.build().unwrap()).unwrap();
 }
 
 /// A subject key identifier unless the flaw drops it, and an authority key
