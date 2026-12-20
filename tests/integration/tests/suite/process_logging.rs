@@ -160,6 +160,22 @@ filter_chains:
 #[cfg(feature = "policy-builtins")]
 #[test]
 fn policy_validation_warns_with_only_the_credential_header_name() {
+    let warning = credential_warning("global:\n  authentication: [jwt-user]");
+    assert!(warning.contains("global.assertions.request.strip"));
+    assert!(warning.contains("delegated token"));
+}
+
+#[cfg(feature = "policy-builtins")]
+#[test]
+fn hooks_validation_recommends_removal_after_policy() {
+    let warning = credential_warning("engine_settings: {dispatch: hooks}");
+    assert!(warning.contains("`request_remove` in a `headers` filter after `policy`"));
+    assert!(!warning.contains("global.assertions.request.strip"));
+}
+
+/// Validate the same resolver under each supported dispatch mode.
+#[cfg(feature = "policy-builtins")]
+fn credential_warning(settings: &str) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
     let policy = dir.path().join("policy.yaml");
     let config = dir.path().join("praxis.yaml");
@@ -167,7 +183,7 @@ fn policy_validation_warns_with_only_the_credential_header_name() {
     fs::write(
         &policy,
         format!(
-            "plugins:\n  - name: jwt-user\n    kind: identity/jwt\n    hooks: [identity.resolve]\n    config:\n      trusted_issuers:\n        - issuer: https://idp.example.com\n          audiences: [example]\n          algorithms: [HS256]\n          decoding_key: {{kind: secret, secret: {marker}}}\nglobal:\n  authentication: [jwt-user]\n"
+            "plugins:\n  - name: jwt-user\n    kind: identity/jwt\n    hooks: [identity.resolve]\n    config:\n      trusted_issuers:\n        - issuer: https://idp.example.com\n          audiences: [example]\n          algorithms: [HS256]\n          decoding_key: {{kind: secret, secret: {marker}}}\n{settings}\n"
         ),
     )
     .expect("write policy fixture");
@@ -189,12 +205,14 @@ fn policy_validation_warns_with_only_the_credential_header_name() {
         .expect("run offline validation");
     assert!(output.status.success(), "the policy fixture must validate");
     let logs = String::from_utf8_lossy(&output.stderr);
-    let diagnostic = logs.lines().find(|line| line.contains("may be forwarded upstream"));
-    assert!(
-        diagnostic.is_some_and(|line| line.contains("authorization")
-            && line.contains("global.assertions.request.strip")
-            && line.contains("delegated token")),
-        "the warning must identify the header, strip setting and effect on delegated tokens"
-    );
     assert!(!logs.contains(marker), "diagnostics must omit credential values");
+    let diagnostic = logs
+        .lines()
+        .find(|line| line.contains("may be forwarded upstream"))
+        .expect("JWT validation must warn about the inbound credential");
+    assert!(
+        diagnostic.contains("authorization"),
+        "the warning must name the credential header"
+    );
+    diagnostic.to_owned()
 }
