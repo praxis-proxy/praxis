@@ -309,6 +309,23 @@ mod h2 {
     const DEADLINE: Duration = Duration::from_secs(8);
 
     #[tokio::test]
+    async fn h2_pre_read_times_out_before_the_first_data_frame() {
+        let backend = start_echo_backend();
+        let (proxy, _started) = start_upload_proxy(backend.port(), Some(IDLE), 1);
+
+        timeout(DEADLINE, async {
+            let mut client = connect(proxy.addr()).await;
+            let (response, upload) = open_upload(&mut client);
+            timeout(IDLE * 2, assert_response(response, 408, b""))
+                .await
+                .expect("the first body read must have an idle deadline");
+            drop(upload);
+        })
+        .await
+        .expect("the upload must time out even without DATA");
+    }
+
+    #[tokio::test]
     async fn h2_pre_read_times_out_without_interrupting_a_sibling() {
         let backend = start_echo_backend();
         let (proxy, started) = start_upload_proxy(backend.port(), Some(IDLE), 2);
@@ -490,18 +507,23 @@ insecure_options:
         client.ready().await.expect("H2 client ready")
     }
 
-    /// Start a small JSON upload and wait for the proxy to consume the first chunk.
-    async fn partial_upload(
-        client: &mut SendRequest<Bytes>,
-        started: &Notify,
-    ) -> (ResponseFuture, h2::SendStream<Bytes>) {
+    /// Send a positive Content-Length without ending the request stream.
+    fn open_upload(client: &mut SendRequest<Bytes>) -> (ResponseFuture, h2::SendStream<Bytes>) {
         let payload = br#"{"model":"hello"}"#;
         let request = http::Request::post("http://localhost/upload")
             .header("content-type", "application/json")
             .header("content-length", payload.len())
             .body(())
             .expect("valid upload request");
-        let (mut response, mut upload) = client.send_request(request, false).expect("start H2 upload");
+        client.send_request(request, false).expect("start H2 upload")
+    }
+
+    /// Start a small JSON upload and wait for the proxy to consume the first chunk.
+    async fn partial_upload(
+        client: &mut SendRequest<Bytes>,
+        started: &Notify,
+    ) -> (ResponseFuture, h2::SendStream<Bytes>) {
+        let (mut response, mut upload) = open_upload(client);
         upload
             .send_data(Bytes::from_static(br#"{"model":"hel"#), false)
             .expect("send first upload chunk");
