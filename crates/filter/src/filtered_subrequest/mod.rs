@@ -117,7 +117,7 @@ use self::{
     attempt::AttemptResult,
     context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
     sanitize::{
-        apply_request_header_mutations, body_exceeds_limit, ensure_destination_host, fold_pending_into,
+        apply_request_header_mutations, body_exceeds_limit, ensure_destination_host, fold_head_into, fold_pending_into,
         response_body_overflow_limit, sanitize_subrequest_headers, sanitize_subresponse_headers, set_authority_host,
         streaming_transport_limit, strip_reserved_headers, subrequest_uri, subresponse_from_rejection,
     },
@@ -1201,7 +1201,7 @@ impl FilteredSubrequestExecutor {
                 if let Some(rejection) = rejection {
                     return Ok(RawResponse::Rejected(rejection));
                 }
-                fold_pending_into(&mut routed_req.headers, &mut filter_ctx);
+                fold_head_into(&mut routed_req.headers, &mut filter_ctx);
                 filter_ctx.request = head_req.insert(routed_req.clone());
             }
 

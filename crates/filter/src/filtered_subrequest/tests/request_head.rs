@@ -47,6 +47,23 @@ async fn head_facts_reach_body_hooks_routing_and_upstream() {
 }
 
 #[tokio::test]
+async fn grouped_head_add_preserves_existing_values_once() {
+    for buffered in [true, false] {
+        let mut request = post("/append", b"hi");
+        request.headers.insert("x-op", http::HeaderValue::from_static("first"));
+
+        let (status, _, sent) = run_callout(buffered, &request).await;
+
+        assert_eq!(status, 200, "the grouped head changes reach routing");
+        let values = sent
+            .lines()
+            .filter_map(|line| line.strip_prefix("x-op: "))
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["first", "lookup"], "append once (buffered = {buffered})");
+    }
+}
+
+#[tokio::test]
 async fn head_facts_reach_a_streaming_callout() {
     let (addr, backend) =
         spawn_capturing_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", Arc::default()).await;
@@ -202,6 +219,12 @@ impl HttpFilter for HeadPublisher {
             _ => {},
         }
         let value = http::HeaderValue::from_static("lookup");
+        if ctx.request.uri.path() == "/append" {
+            ctx.request_headers_to_set
+                .push((http::HeaderName::from_static("x-praxis-op"), value));
+            ctx.extra_request_headers.push(("x-op".into(), "lookup".to_owned()));
+            return Ok(FilterAction::Continue);
+        }
         for name in ["x-praxis-op", "x-op"] {
             ctx.pre_read_mutations.push(TrustedHeaderMutation::Set(
                 http::HeaderName::from_static(name),
