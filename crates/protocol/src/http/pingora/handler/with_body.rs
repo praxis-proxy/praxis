@@ -383,7 +383,7 @@ impl ProxyHttp for PingoraHttpHandler {
 
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut Self::CTX,
@@ -393,7 +393,7 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         let deadline = retry_util::grpc_deadline(ctx);
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-            return Err(expired_upload(ctx));
+            return Err(expired_upload(session, ctx));
         }
         // Pure no-op fast path (mirroring execute's own early returns,
         // which emit nothing): skip the pipeline Arc clone, span clone,
@@ -415,7 +415,7 @@ impl ProxyHttp for PingoraHttpHandler {
         let span = ctx.request_span.clone();
         let hooks = request_body_filter::execute(&pipeline, body, end_of_stream, ctx).instrument(span);
         let result = retry_util::within_grpc_deadline(deadline, std::pin::pin!(hooks)).await;
-        result.ok_or_else(|| expired_upload(ctx))?
+        result.ok_or_else(|| expired_upload(session, ctx))?
     }
 
     async fn upstream_response_trailer_filter(
@@ -824,7 +824,16 @@ async fn filter_response_body(
 }
 
 /// Use a body rejection because Pingora's HTTP/2 upload loop can swallow upstream write errors.
-fn expired_upload(ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
+fn expired_upload(session: &Session, ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
+    // Upload callbacks resume after the H2 writer completes its batch. A
+    // terminal response already reached the client, so only stop the upload.
+    if ctx.response_delivery_complete
+        && session.as_downstream().is_http2()
+        && session.response_written().is_some_and(fail_to_proxy::is_final_response)
+    {
+        return pingora_core::Error::explain(pingora_core::ErrorType::ReadTimedout, "upload expired after response")
+            .into_down();
+    }
     ctx.pending_rejection = Some(fail_to_proxy::deadline_rejection());
     upstream_peer::local_expiry(ctx).into_down()
 }

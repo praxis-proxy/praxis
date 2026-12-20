@@ -611,6 +611,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_h2_upload_keeps_the_status_already_sent_in_trailers() {
+        use pingora_proxy::ProxyHttp as _;
+        use praxis_core::grpc::GrpcDeadline;
+
+        let handler = handler_for_retry_tests();
+        let (mut session, response, mut upload) = h2_upload(5).await;
+        let mut ctx = queued_grpc_head(&session, Duration::from_secs(5));
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", "0".parse().unwrap());
+        handler
+            .upstream_response_trailer_filter(&mut session, &mut trailers, &mut ctx)
+            .await
+            .unwrap();
+        let tail = handler
+            .response_trailer_filter(&mut session, &mut trailers, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(tail, Some(Bytes::new()));
+        let mut client = response.await.unwrap().into_body();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), client.trailers())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.get("grpc-status").unwrap(), "0");
+
+        ctx.extensions
+            .insert(GrpcDeadline::new(std::time::Instant::now(), false, true));
+        upload.send_data(Bytes::from_static(b"late"), false).unwrap();
+        let mut body = tokio::time::timeout(Duration::from_secs(2), session.as_downstream_mut().read_request_body())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.as_deref(), Some(b"late".as_slice()));
+        let error = handler
+            .request_body_filter(&mut session, &mut body, false, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error.esource(), pingora_core::ErrorSource::Downstream));
+        assert!(ctx.pending_rejection.is_none());
+        assert!(ctx.response_delivery_complete);
+        assert_eq!(ctx.grpc_completion.as_ref().unwrap().raw_code(), 0);
+    }
+
+    #[tokio::test]
     async fn shorter_h2_write_timeout_remains_a_downstream_error() {
         use pingora_proxy::ProxyHttp as _;
 
