@@ -250,6 +250,43 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn successful_terminal_response_drains_the_upload_with_spare_capacity()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use praxis_filter::{FilterPipeline, FilterRegistry, TerminalResponse};
+
+        use crate::http::pingora::handler::request_filter::terminal_responses::run_terminal_response;
+
+        let (mut session, mut client) =
+            session_for(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 8\r\n\r\n").await?;
+        session.set_keepalive(None);
+        let mut ctx = PingoraRequestCtx {
+            _connection_permit: Some(Arc::new(Semaphore::new(2)).try_acquire_owned()?),
+            ..PingoraRequestCtx::default()
+        };
+        let pipeline = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins())?;
+        run_terminal_response(
+            &pipeline,
+            &mut session,
+            &mut ctx,
+            TerminalResponse::new(200).with_body("ok"),
+        )
+        .await;
+        let upload = async {
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response)).await??;
+            assert!(response.starts_with(b"HTTP/1.1 200") && response.ends_with(b"ok"));
+            tokio::time::sleep(PRESSURE_CHECK_INTERVAL.saturating_mul(2)).await;
+            client.write_all(b"finished").await
+        };
+        let ((), uploaded) = tokio::join!(finish_rejection(&mut session, &ctx), upload);
+        uploaded?;
+        let downstream = session.downstream_session.as_http1().ok_or("expected HTTP/1")?;
+        assert!(downstream.is_body_done(), "the server consumed the whole upload");
+        assert_eq!(downstream.body_bytes_read(), 8);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn discard_stops_at_the_native_read_crossing_the_budget()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
