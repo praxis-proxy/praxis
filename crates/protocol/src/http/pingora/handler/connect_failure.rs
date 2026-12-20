@@ -455,17 +455,17 @@ mod tests {
             .reserve_replacement("west")
             .expect("first slot")
             .expect("capped");
-        assert!(reserve_capacity(&mut ctx, "west").is_err());
+        let error = reserve_capacity(&mut ctx, "west").expect_err("full backup");
+        assert_eq!(error.etype(), &pingora_core::ErrorType::HTTPStatus(503));
         drop(occupied);
         reserve_capacity(&mut ctx, "west").expect("backup admitted");
-        assert!(pipeline.reserve_replacement("west").is_err());
+        let (mut competing, _) = context(1);
+        competing.pinned_pipeline = Some(pipeline);
+        reserve_capacity(&mut competing, "west").expect_err("the slot belongs to the first retry");
         retry_util::release_retry_state(&mut ctx);
         reserve_capacity(&mut ctx, "west").expect("completion returned the slot");
         drop(ctx);
-        assert!(
-            pipeline.reserve_replacement("west").is_ok(),
-            "cancellation returned the slot"
-        );
+        reserve_capacity(&mut competing, "west").expect("cancellation returned the slot");
     }
 
     #[test]
