@@ -1154,7 +1154,9 @@ where
     };
     tokio::select! {
         biased;
-        _ = shutdown_rx.changed() => Drive::Shutdown,
+        // A listener may finish a TLS handshake after stop was published.
+        // A fresh subscription considers the current value already seen.
+        _ = shutdown_rx.wait_for(|stop| *stop) => Drive::Shutdown,
         outcome = timed => outcome,
     }
 }
@@ -1627,6 +1629,15 @@ mod tests {
             TcpCloseReason::Error,
             "an I/O error must not be logged as 'completed'"
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_tcp_subscription_observes_an_existing_stop_before_forwarding() {
+        let (tx, _rx) = watch::channel(false);
+        tx.send(true).expect("send shutdown");
+        let mut late = tx.subscribe();
+        let result = drive_session(std::future::ready(()), &mut late, None, "10.0.0.1:5432").await;
+        assert!(matches!(result, Drive::Shutdown));
     }
 
     #[tokio::test]
