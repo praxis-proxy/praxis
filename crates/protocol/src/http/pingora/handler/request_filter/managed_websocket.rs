@@ -311,12 +311,22 @@ async fn drive(
         () = shutdown(lifecycle) => Ending::Closing(CloseCode::Away),
         () = tokio::time::sleep_until(expires.into()) => Ending::Closing(CloseCode::Away),
         result = &mut application => Ending::Finished(finished_code(&result, expires)),
-        result = relay(&mut wire, &inbound, &mut outbound) => result.map_or(Ending::PeerClosed, Ending::Closing),
+        result = relay(&mut wire, &inbound, &mut outbound) => relay_ending(result, expires),
     };
     drop(closing);
     drop(inbound);
     drop(outbound);
     Box::pin(finish(&mut wire, ending, application)).await
+}
+
+/// Prefer expiry when a blocked relay operation and the session timer
+/// become ready together. A peer that already closed still needs cleanup.
+fn relay_ending(code: Option<CloseCode>, expires: std::time::Instant) -> Ending {
+    match code {
+        None => Ending::PeerClosed,
+        Some(_) if has_expired(expires) => Ending::Closing(CloseCode::Away),
+        Some(reason) => Ending::Closing(reason),
+    }
 }
 
 /// Choose the close code for an application that returned on its own.
@@ -682,6 +692,16 @@ mod tests {
         assert_eq!(queued.deadline, Some(expires));
         assert!(queued.receipt.is_closed());
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_failure_at_expiry_uses_the_session_close_reason() {
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        let failure = || relay_ending(Some(CloseCode::Error), expires.into_std());
+        assert!(matches!(failure(), Ending::Closing(CloseCode::Error)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(failure(), Ending::Closing(CloseCode::Away)));
+        assert!(matches!(relay_ending(None, expires.into_std()), Ending::PeerClosed));
     }
 
     #[tokio::test(start_paused = true)]
