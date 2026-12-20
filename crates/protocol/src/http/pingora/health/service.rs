@@ -109,7 +109,7 @@ pub struct PingoraHealthService {
     require_loopback_host: bool,
 
     /// Lifecycle gate shared by the runtime and management service.
-    lifecycle: Option<LifecycleHandle>,
+    pub(super) lifecycle: Option<LifecycleHandle>,
 
     /// Policy controlling whether upstream health affects readiness status.
     readiness: ReadinessMode,
@@ -1286,6 +1286,25 @@ mod tests {
         let svc = PingoraAdminService::new(None, Some(registry.clone()), None, None, None, false)
             .require_loopback_host(require_loopback_host);
         (svc, registry)
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn metrics_keeps_the_drain_until_the_response_is_written() {
+        use pingora_core::apps::http_app::ServeHttp as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let health = PingoraHealthService::new(None, false).with_lifecycle(LifecycleHandle::new());
+        let (mut client, server) = tokio::io::duplex(2048);
+        client
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = pingora_core::protocols::http::ServerSession::new_http1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        let _response = health.response(&mut session).await;
+        let extensions = session.req_header_mut().extensions_mut();
+        assert!(extensions.get::<watch::Receiver<bool>>().is_some());
     }
 
     #[cfg(feature = "pingora")]

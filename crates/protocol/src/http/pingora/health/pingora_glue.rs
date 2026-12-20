@@ -87,10 +87,19 @@ impl AdminRequest for ServerSession {
 // Services
 // -----------------------------------------------------------------------------
 
+/// Pingora drops the request header after writing this response, before
+/// waiting for another request on a keep-alive connection.
+fn track_management_request(session: &mut ServerSession, lifecycle: Option<&LifecycleHandle>) {
+    if let Some(lifecycle) = lifecycle {
+        session.req_header_mut().extensions_mut().insert(lifecycle.track_work());
+    }
+}
+
 #[async_trait]
 impl ServeHttp for PingoraHealthService {
     /// Serve one request on the health and metrics listener.
     async fn response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
+        track_management_request(http_session, self.lifecycle.as_ref());
         self.respond(http_session)
     }
 }
@@ -99,14 +108,7 @@ impl ServeHttp for PingoraHealthService {
 impl ServeHttp for PingoraAdminService {
     /// Serve one request on the admin listener.
     async fn response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
-        if let Some(lifecycle) = &self.lifecycle {
-            // Pingora drops the request header after writing this response,
-            // before it waits for another request on a keep-alive connection.
-            http_session
-                .req_header_mut()
-                .extensions_mut()
-                .insert(lifecycle.track_work());
-        }
+        track_management_request(http_session, self.lifecycle.as_ref());
         self.respond(http_session).await
     }
 }
