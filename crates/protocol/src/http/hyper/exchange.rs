@@ -170,15 +170,10 @@ async fn drain(
         }
         match progress {
             Ok(Flush::Done) => return Ok(false),
-            Ok(Flush::Taken) => {
-                if head_ready(session)? {
-                    return Ok(true);
-                }
-            },
+            Ok(Flush::Taken) if head_ready(session)? => return Ok(true),
+            Ok(Flush::Taken) => {},
+            Ok(Flush::Blocked) if peek_head(session).await? => return Ok(true),
             Ok(Flush::Blocked) => {
-                if peek_head(session).await? {
-                    return Ok(true);
-                }
                 if let Some(failure) = upload.stalled_read(read_timeout) {
                     return Err(UploadEnd::Upstream(failure));
                 }
