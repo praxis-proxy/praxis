@@ -283,9 +283,37 @@ pub(crate) fn spawn_upstream(
     reload: UpstreamReload,
     shutdown: tokio::sync::watch::Receiver<bool>,
     file_hashes: Vec<Option<[u8; 32]>>,
-) -> std::thread::JoinHandle<()> {
+) -> Result<(), TlsError> {
     let set = ReloadSet::Upstream(reload);
-    spawn_watcher(move || watch_loop(set, file_hashes, shutdown))
+    start_upstream_watcher(
+        || tokio::runtime::Builder::new_current_thread().enable_all().build(),
+        move || watch_loop(set, file_hashes, shutdown),
+    )
+}
+
+/// Report thread and runtime startup errors before publishing a registry entry.
+fn start_upstream_watcher<F: Future<Output = ()> + 'static>(
+    build: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime> + Send + 'static,
+    watch: impl FnOnce() -> F + Send + 'static,
+) -> Result<(), TlsError> {
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("praxis-upstream-tls".to_owned())
+        .spawn(move || match build() {
+            Ok(runtime) => {
+                if ready.send(Ok(())).is_ok() {
+                    runtime.block_on(watch());
+                }
+            },
+            Err(error) => {
+                let _sent = ready.send(Err(error));
+            },
+        })
+        .map_err(TlsError::UpstreamWatcher)?;
+    started
+        .recv()
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .map_err(TlsError::UpstreamWatcher)
 }
 
 /// Run a watcher future on a dedicated current-thread runtime.
@@ -884,6 +912,15 @@ mod tests {
 
         let result = handle.join();
         assert!(result.is_ok(), "watcher thread should shut down cleanly");
+    }
+
+    #[test]
+    fn upstream_runtime_failure_reaches_the_caller() {
+        let result = start_upstream_watcher(|| Err(std::io::Error::other("runtime unavailable")), || async {});
+        assert!(
+            matches!(result, Err(TlsError::UpstreamWatcher(error)) if error.to_string() == "runtime unavailable"),
+            "registration must fail when the runtime cannot start"
+        );
     }
 
     #[test]

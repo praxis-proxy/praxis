@@ -140,7 +140,7 @@ impl UpstreamEntry {
             },
             shutdown_rx,
             baseline,
-        );
+        )?;
         Ok(Arc::new(Self {
             paths,
             client_cert,
