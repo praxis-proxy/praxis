@@ -1239,6 +1239,10 @@ impl StreamingResponseBody for CalloutStreamingBody {
     }
 
     async fn cancel(&mut self) {
+        // Recover the parent extensions synchronously, but keep the
+        // cluster slot until teardown finishes or cancellation is dropped.
+        #[cfg(feature = "chain-binding")]
+        let _lease = self.inner.as_mut().and_then(|inner| inner.continuation.lease.take());
         if let Some(upstream) = self.begin_cancel() {
             (*upstream).cancel().await;
         }
