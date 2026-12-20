@@ -259,7 +259,7 @@ pub(in crate::http) async fn run_parent_terminal_body_filters(
     end_of_stream: bool,
 ) -> Result<(), Rejection> {
     let result = {
-        let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
+        let Some(mut loan) = ctx.lend_filter_context(pipeline, None) else {
             warn!("request snapshot not set for terminal response body; sending as-is");
             return Ok(());
         };

@@ -14,13 +14,13 @@ use std::{
     fmt,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use http::HeaderMap;
 use hyper::body::{Body, Frame, SizeHint};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -41,6 +41,9 @@ const FLUSH_POLLS: u32 = 50; // checks, about 50 ms
 // ProxyBody
 // -----------------------------------------------------------------------------
 
+/// Success is true for EOF or trailers and false for the last declared HTTP/1 byte.
+pub(super) type Ack = Result<bool, std::io::ErrorKind>;
+
 /// The body hyper writes to the client.
 #[derive(Debug)]
 pub(super) struct ProxyBody {
@@ -49,6 +52,15 @@ pub(super) struct ProxyBody {
 }
 
 impl ProxyBody {
+    /// Stop a relay at the absolute deadline and acknowledge terminal delivery.
+    pub(super) fn track_delivery(&mut self, end: Instant, len: Option<usize>) -> Option<oneshot::Receiver<Ack>> {
+        let source = &mut self.source;
+        let Source::Relay { ack, .. } = source else { return None };
+        let (sent, received) = oneshot::channel();
+        *ack = Some((end, sent, len));
+        Some(received)
+    }
+
     /// No body.
     pub(super) fn empty() -> Self {
         Self {
@@ -80,13 +92,33 @@ impl Body for ProxyBody {
     type Error = BodyAborted;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BodyAborted>>> {
-        match &mut self.get_mut().source {
+        let source = &mut self.get_mut().source;
+        match source {
             Source::Full(bytes) => Poll::Ready(bytes.take().map(|bytes| Ok(Frame::data(bytes)))),
             Source::MetadataOnly { ended } => {
                 *ended = true;
                 Poll::Ready(None)
             },
-            Source::Relay { ended, frames } => poll_relay(frames, ended, cx),
+            Source::Relay { ended, frames, ack } => {
+                let frame = poll_relay(frames, ended, cx, ack.as_ref().map(|(end, ..)| *end));
+                let terminal = *ended;
+                if let (Some((_, _, Some(left))), Poll::Ready(Some(Ok(data)))) = (ack.as_mut(), &frame)
+                    && let Some(bytes) = data.data_ref()
+                {
+                    *left = left.saturating_sub(bytes.len());
+                    *ended = *left == 0;
+                }
+                if matches!(frame, Poll::Ready(Some(Err(_)))) {
+                    if !*ended && let Some((_, sent, _)) = ack.take() {
+                        let _sent = sent.send(Err(std::io::ErrorKind::TimedOut));
+                    }
+                    *source = Source::Full(None);
+                } else if *ended && let Some((_, sent, left)) = ack.take() {
+                    let complete = left.unwrap_or_default() == 0;
+                    let _sent = sent.send(complete.then_some(terminal).ok_or(std::io::ErrorKind::UnexpectedEof));
+                }
+                frame
+            },
         }
     }
 
@@ -126,6 +158,9 @@ enum Source {
     Relay {
         /// Whether the relay marked the end of the body.
         ended: bool,
+
+        /// Deadline, terminal acknowledgment and remaining HTTP/1 bytes.
+        ack: Option<(Instant, oneshot::Sender<Ack>, Option<usize>)>,
 
         /// The frames the relay sends.
         frames: mpsc::Receiver<Piece>,
@@ -171,6 +206,7 @@ impl Relay {
         let body = ProxyBody {
             source: Source::Relay {
                 ended: false,
+                ack: None,
                 frames: receiver,
             },
         };
@@ -266,14 +302,16 @@ fn poll_relay(
     frames: &mut mpsc::Receiver<Piece>,
     ended: &mut bool,
     cx: &mut Context<'_>,
+    deadline: Option<Instant>,
 ) -> Poll<Option<Result<Frame<Bytes>, BodyAborted>>> {
     if *ended {
         return Poll::Ready(None);
     }
-    let Poll::Ready(piece) = frames.poll_recv(cx) else {
-        return Poll::Pending;
-    };
-    Poll::Ready(match piece {
+    let piece = frames.poll_recv(cx);
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Poll::Ready(Some(Err(BodyAborted)));
+    }
+    Poll::Ready(match std::task::ready!(piece) {
         #[cfg(feature = "bandwidth")]
         Some(Piece::Paced(chunk, permit)) => {
             permit.commit_bytes(chunk.len());
@@ -389,6 +427,128 @@ mod tests {
         drop(body);
         assert!(pacer.reserve_download(4).delay().is_zero());
         assert!(pacer.reserve_download(5).delay() > Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn expired_relay_discards_queued_data_and_trailers() {
+        for data in [true, false] {
+            let (relay, mut body) = Relay::new();
+            let received = body.track_delivery(Instant::now(), None).unwrap();
+            if data {
+                relay.data(Bytes::from_static(b"late")).await.unwrap();
+            }
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", "0".parse().unwrap());
+            relay.trailers(trailers).await.unwrap();
+            drop(relay);
+            assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
+            assert!(body.is_end_stream());
+            assert!(body.frame().await.is_none());
+            assert!(matches!(received.await, Ok(Err(std::io::ErrorKind::TimedOut))));
+        }
+    }
+
+    /// Waking a waiting producer pauses the reader inside the channel receive.
+    #[cfg(feature = "bandwidth")]
+    struct DelayedWake(Instant);
+
+    #[cfg(feature = "bandwidth")]
+    impl std::task::Wake for DelayedWake {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Wake must pause the receive synchronously inside poll_recv"
+        )]
+        fn wake(self: std::sync::Arc<Self>) {
+            std::thread::sleep(self.0.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn expiry_during_dequeue_refunds_the_frame_without_acknowledging_it() {
+        let pacer = praxis_filter::TcpBandwidthPacer::new(None, Some(1), 8);
+        let (relay, mut body) = Relay::new();
+        let (_, permit) = pacer.reserve_download(8).acquire_prefix(8, None).await.unwrap();
+        relay.paced(Bytes::from_static(b"abcdefgh"), permit).await.unwrap();
+        relay.end().await.unwrap();
+        let deadline = Instant::now().checked_add(Duration::from_millis(50)).unwrap();
+        let received = body.track_delivery(deadline, Some(8)).unwrap();
+        let waker = std::task::Waker::from(std::sync::Arc::new(DelayedWake(deadline)));
+        let mut waiting = std::pin::pin!(relay.frames.reserve());
+        assert!(waiting.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+        assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
+        assert!(body.is_end_stream());
+        assert!(matches!(received.await, Ok(Err(std::io::ErrorKind::TimedOut))));
+        assert!(pacer.reserve_download(8).delay().is_zero());
+    }
+
+    #[tokio::test]
+    async fn relay_acknowledges_only_the_terminal_frame() {
+        let (relay, mut body) = Relay::new();
+        let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
+        let mut received = body.track_delivery(end, None).unwrap();
+        relay.data(Bytes::from_static(b"ok")).await.unwrap();
+        relay.trailers(HeaderMap::new()).await.unwrap();
+        assert!(body.frame().await.unwrap().unwrap().is_data());
+        assert!(matches!(received.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(body.frame().await.unwrap().unwrap().is_trailers());
+        assert!(received.try_recv().unwrap().unwrap());
+        assert!(body.frame().await.is_none());
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn expired_relay_refunds_unpolled_frames() {
+        let pacer = praxis_filter::TcpBandwidthPacer::new(None, Some(1), 8);
+        let (relay, mut body) = Relay::new();
+        let _received = body.track_delivery(Instant::now(), None).unwrap();
+        let (_, permit) = pacer.reserve_download(8).acquire_prefix(8, None).await.unwrap();
+        relay.paced(Bytes::from_static(b"abcdefgh"), permit).await.unwrap();
+        assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
+        assert!(pacer.reserve_download(8).delay().is_zero());
+    }
+
+    #[tokio::test]
+    async fn fixed_length_requires_every_byte_before_acknowledgment() {
+        for disconnect in [true, false] {
+            let (relay, mut body) = Relay::new();
+            let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
+            let mut received = body.track_delivery(end, Some(4)).unwrap();
+            relay.data(Bytes::from_static(b"ok")).await.unwrap();
+            assert!(body.frame().await.unwrap().unwrap().is_data());
+            assert!(!body.is_end_stream());
+            assert!(matches!(received.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            if disconnect {
+                drop(body);
+                received.await.unwrap_err();
+            } else {
+                relay.data(Bytes::from_static(b"ok")).await.unwrap();
+                assert!(body.frame().await.unwrap().unwrap().is_data());
+                assert!(body.is_end_stream());
+                assert!(!received.try_recv().unwrap().unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn premature_end_does_not_acknowledge_a_short_body() {
+        let (relay, mut body) = Relay::new();
+        let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
+        let received = body.track_delivery(end, Some(1)).unwrap();
+        relay.end().await.unwrap();
+        assert!(body.frame().await.is_none());
+        assert_eq!(received.await.unwrap(), Err(std::io::ErrorKind::UnexpectedEof));
+    }
+
+    #[tokio::test]
+    async fn dropped_relay_does_not_acknowledge_delivery() {
+        let (relay, mut body) = Relay::new();
+        let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
+        let received = body.track_delivery(end, None).unwrap();
+        drop(relay);
+        assert!(matches!(body.frame().await, Some(Err(BodyAborted))));
+        received.await.unwrap_err();
     }
 
     #[tokio::test]

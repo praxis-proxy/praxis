@@ -188,6 +188,9 @@ pub(super) fn should_retry(
         tracing::debug!(?outcome, "not retrying: the request started its last attempt");
         return RetryDecision::DoNotRetry;
     }
+    if super::retry_util::grpc_deadline(ctx).is_some_and(|end| std::time::Instant::now() >= end) {
+        return RetryDecision::DoNotRetry;
+    }
     let attempt = RetryAttempt {
         retries: ctx.retries,
         idempotent: ctx.request_is_idempotent,

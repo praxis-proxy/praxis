@@ -27,11 +27,10 @@ use praxis_filter::{BodyMode, CompressionConfig, FilterPipeline};
 use tokio::sync::Semaphore;
 use tracing::{Instrument as _, debug};
 
-#[cfg(feature = "bandwidth")]
-use super::bandwidth;
 #[cfg(feature = "forward-proxy")]
 use super::connect;
 use super::{
+    bandwidth,
     compression::{adjust_compression, configure_compression},
     connected_to_upstream, fail_to_proxy,
     health_util::{ended_by_client, record_passive_health},
@@ -41,7 +40,7 @@ use super::{
     request_body_filter, request_filter, response_body_filter, response_filter, response_trailer_filter,
     response_trailers,
     retry::is_dial_failure,
-    retry_util::{fall_back_to_next_address, handle_connect_failure, limit_attempts, release_retry_state},
+    retry_util::{self, fall_back_to_next_address, handle_connect_failure, limit_attempts, release_retry_state},
     span_util::record_response_span_attributes,
     upstream_peer, upstream_request, via,
 };
@@ -384,7 +383,7 @@ impl ProxyHttp for PingoraHttpHandler {
 
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut Self::CTX,
@@ -392,6 +391,10 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        let deadline = retry_util::grpc_deadline(ctx);
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(expired_upload(session, ctx));
+        }
         // Pure no-op fast path (mirroring execute's own early returns,
         // which emit nothing): skip the pipeline Arc clone, span clone,
         // and future instrumentation per chunk when no body filter can
@@ -410,14 +413,14 @@ impl ProxyHttp for PingoraHttpHandler {
         let pipeline = ctx.pipeline(&self.pipeline);
         record_streaming_writer(&pipeline, body.as_ref(), end_of_stream, ctx);
         let span = ctx.request_span.clone();
-        request_body_filter::execute(&pipeline, body, end_of_stream, ctx)
-            .instrument(span)
-            .await
+        let hooks = request_body_filter::execute(&pipeline, body, end_of_stream, ctx).instrument(span);
+        let result = retry_util::within_grpc_deadline(deadline, std::pin::pin!(hooks)).await;
+        result.ok_or_else(|| expired_upload(session, ctx))?
     }
 
     async fn upstream_response_trailer_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_trailers: &mut http::HeaderMap,
         ctx: &mut Self::CTX,
     ) -> Result<()>
@@ -425,9 +428,19 @@ impl ProxyHttp for PingoraHttpHandler {
         Self::CTX: Send + Sync,
     {
         let span = ctx.request_span.clone();
-        let _entered = span.enter();
+        let entered = span.enter();
         hop_by_hop::strip_reserved_internal_header_map(upstream_trailers);
         response_trailers::capture(upstream_trailers, ctx);
+        drop(entered);
+        // Only this hook propagates errors. The downstream trailer hook merely logs them.
+        if let Some(deadline) = retry_util::grpc_deadline(ctx) {
+            let work = self.response_trailer_filter(session, upstream_trailers, ctx);
+            let Some(result) = retry_util::within_grpc_deadline(Some(deadline), work).await else {
+                praxis_filter::cancel_download_pace(&mut ctx.extensions);
+                return Err(upstream_peer::local_expiry(ctx));
+            };
+            ctx.extensions.insert(PreparedTrailerBody(result?));
+        }
         Ok(())
     }
 
@@ -440,6 +453,9 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        if let Some(prepared) = ctx.extensions.remove::<PreparedTrailerBody>() {
+            return deliver_prepared_trailers(session, upstream_trailers, ctx, prepared).await;
+        }
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
         async {
@@ -480,6 +496,10 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        let deadline = retry_util::grpc_deadline(ctx);
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(upstream_peer::local_expiry(ctx));
+        }
         // Same silent fast path as the request side, keeping execute's
         // delivery-complete bookkeeping.
         if ctx.connection_upgraded {
@@ -487,6 +507,7 @@ impl ProxyHttp for PingoraHttpHandler {
         }
         if let Some(pinned) = &ctx.pinned_pipeline
             && !pinned.body_capabilities().needs_response_body
+            && !bandwidth::write_in_hook(session, &ctx.extensions)
         {
             if end_of_stream {
                 ctx.response_delivery_complete = true;
@@ -496,7 +517,9 @@ impl ProxyHttp for PingoraHttpHandler {
         let span = ctx.request_span.clone();
         let pipeline = ctx.pipeline(&self.pipeline);
         // Boxed so the fast path above, taken per chunk, keeps a small future.
-        Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span)).await
+        let hooks = Box::pin(filter_response_body(session, &pipeline, body, end_of_stream, ctx).instrument(span));
+        let result = retry_util::within_grpc_deadline(deadline, hooks).await;
+        result.ok_or_else(|| upstream_peer::local_expiry(ctx))?
     }
 
     fn fail_to_connect(
@@ -508,6 +531,8 @@ impl ProxyHttp for PingoraHttpHandler {
     ) -> Box<pingora_core::Error> {
         let span = ctx.request_span.clone();
         let _entered = span.enter();
+        // A failed fresh dial has already spent this retry.
+        ctx.spend_pending_retry();
         connected_to_upstream::record_attempt_failure(e.as_ref(), ctx);
         // A truncated replay buffer means a retry would resend a partial
         // request body — refuse rather than corrupt the request upstream.
@@ -605,6 +630,7 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         let span = ctx.request_span.clone();
         let _entered = span.enter();
+        retry_util::check_deadline(ctx, upstream_peer::local_expiry)?;
         // BodyDone applies to one attempt; retries replay downstream bytes.
         let pipeline = ctx.pipeline(&self.pipeline);
         pipeline.clear_request_body_done(&mut ctx.cached_body_done_indices);
@@ -673,7 +699,8 @@ impl ProxyHttp for PingoraHttpHandler {
         let client_span = ctx.upstream_client_span.clone();
         let exchange_span = ctx.upstream_exchange_span.clone();
         let upstream_ver = upstream_response.version;
-        async {
+        let deadline = retry_util::grpc_deadline(ctx);
+        let head = async {
             let result = response_filter::execute(&pipeline, upstream_response, ctx).await;
             close_keepalive_under_overload(session, ctx.overload.as_deref());
             result?;
@@ -684,7 +711,6 @@ impl ProxyHttp for PingoraHttpHandler {
             // the header.
             via::append_response_via(upstream_response, upstream_ver);
             adjust_compression(session, upstream_response, pipeline.compression_config());
-            #[cfg(feature = "bandwidth")]
             if !ended_at_head {
                 bandwidth::prepare_response_head(session, upstream_response, ctx);
             }
@@ -695,11 +721,10 @@ impl ProxyHttp for PingoraHttpHandler {
                 response_body_filter::end_at_head(session, &pipeline, upstream_response.status, ctx).await?;
             }
             Ok(())
-        }
-        .instrument(exchange_span)
-        .instrument(client_span)
-        .instrument(span)
-        .await
+        };
+        let work = head.instrument(exchange_span).instrument(client_span).instrument(span);
+        let result = retry_util::within_grpc_deadline(deadline, std::pin::pin!(work)).await;
+        result.ok_or_else(|| upstream_peer::local_expiry(ctx))?
     }
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
@@ -722,6 +747,10 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        // A pooled session is still refundable until upstream_request_filter.
+        if !reused {
+            ctx.spend_pending_retry();
+        }
         if let Some(fd_admission) = ctx.fd_admission.as_mut() {
             fd_admission.connected(!reused);
         }
@@ -785,12 +814,28 @@ async fn filter_response_body(
     end_of_stream: bool,
     ctx: &mut PingoraRequestCtx,
 ) -> Result<Option<Duration>> {
-    #[cfg(feature = "bandwidth")]
     super::body_prefix::restore_compression(session, &mut ctx.extensions);
     response_body_filter::execute(session, pipeline, body, end_of_stream, ctx).await?;
-    #[cfg(feature = "bandwidth")]
-    super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await?;
+    if let Err(error) = super::body_prefix::write_response_prefixes(session, ctx, body, end_of_stream).await {
+        ctx.response_delivery_complete = false;
+        return Err(error.into_down());
+    }
     Ok(None)
+}
+
+/// Use a body rejection because Pingora's HTTP/2 upload loop can swallow upstream write errors.
+fn expired_upload(session: &Session, ctx: &mut PingoraRequestCtx) -> Box<pingora_core::Error> {
+    // Upload callbacks resume after the H2 writer completes its batch. A
+    // terminal response already reached the client, so only stop the upload.
+    if ctx.response_delivery_complete
+        && session.as_downstream().is_http2()
+        && session.response_written().is_some_and(fail_to_proxy::is_final_response)
+    {
+        return pingora_core::Error::explain(pingora_core::ErrorType::ReadTimedout, "upload expired after response")
+            .into_down();
+    }
+    ctx.pending_rejection = Some(fail_to_proxy::deadline_rejection());
+    upstream_peer::local_expiry(ctx).into_down()
 }
 
 /// Whether a mid-proxy error must not be retried, whatever the policy says.
@@ -806,12 +851,16 @@ async fn filter_response_body(
 /// is not a reason to ask the upstream again.
 fn retry_is_final(session: &Session, error: &pingora_core::Error, ctx: &PingoraRequestCtx) -> bool {
     matches!(error.esource(), pingora_core::ErrorSource::Downstream)
+        || ctx.local_deadline_expired
         || ctx.upgrade_failure.is_some()
         || ctx.pending_rejection.is_some()
         || super::retry::streaming_writer_cannot_replay(ctx)
         || super::retry::replay_body_size(ctx) > praxis_core::config::MAX_RETRY_BODY_LIMIT_BYTES
         || session.response_written().is_some_and(fail_to_proxy::is_final_response)
 }
+
+/// The downstream callback consumes this result once, even for unchanged trailers.
+struct PreparedTrailerBody(Option<Bytes>);
 
 /// Run the trailer filters, or only the synthetic end of stream when no
 /// filter reads trailers.
@@ -865,8 +914,7 @@ async fn complete_trailer_task(
     ctx: &mut PingoraRequestCtx,
     outcome: response_trailer_filter::TrailerOutcome,
 ) -> Result<Option<Bytes>> {
-    #[cfg(feature = "bandwidth")]
-    if praxis_filter::limits_download(&ctx.extensions) && bandwidth::ensure_final_head(session, ctx).await? {
+    if bandwidth::write_in_hook(session, &ctx.extensions) && bandwidth::ensure_final_head(session, ctx).await? {
         super::body_prefix::restore_compression(session, &mut ctx.extensions);
         let (payload, end_with_body) = match outcome {
             response_trailer_filter::TrailerOutcome::Forward(body) => (body, false),
@@ -885,6 +933,43 @@ async fn complete_trailer_task(
         response_trailer_filter::TrailerOutcome::Forward(bytes) => bytes,
         response_trailer_filter::TrailerOutcome::Convert(bytes) => Some(bytes),
     })
+}
+
+/// Pingora ignores errors from the downstream trailer hook, so reset an expired stream before returning.
+async fn deliver_prepared_trailers(
+    session: &mut Session,
+    upstream_trailers: &mut http::HeaderMap,
+    ctx: &mut PingoraRequestCtx,
+    prepared: PreparedTrailerBody,
+) -> Result<Option<Bytes>> {
+    use pingora_core::protocols::http::HttpTask;
+
+    if !session.as_downstream().is_http2() {
+        return Ok(prepared.0);
+    }
+    let deadline = retry_util::grpc_deadline(ctx);
+    // DATA has already been written under the same cutoff. Send the
+    // terminal task now and leave only an empty EOS in Pingora's batch.
+    let task = match prepared.0 {
+        Some(body) => HttpTask::Body(Some(body), true),
+        None => HttpTask::Trailer(Some(Box::new(std::mem::take(upstream_trailers)))),
+    };
+    let write = session.write_response_tasks(vec![task]);
+    match retry_util::race_deadline(deadline, Box::pin(write)).await {
+        Some(Ok(_)) => {
+            ctx.response_delivery_complete = true;
+            Ok(Some(Bytes::new()))
+        },
+        Some(Err(error)) => {
+            abort_trailer_delivery(session, ctx).await;
+            Err(error)
+        },
+        None => {
+            upstream_trailers.clear();
+            session.as_downstream_mut().shutdown().await;
+            Err(upstream_peer::local_expiry(ctx))
+        },
+    }
 }
 
 /// Mark trailer delivery incomplete and terminate the downstream message.
@@ -999,6 +1084,52 @@ mod replay_tests {
         record_streaming_writer(&pipeline, body.as_ref(), false, &mut ctx);
         assert!(ctx.streaming_request_writer_ran);
         drop(ctx);
+    }
+
+    #[tokio::test]
+    async fn expired_rpc_stops_upload_and_download_even_without_body_hooks() {
+        let registry = FilterRegistry::with_builtins();
+        let pipeline = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
+        let handler = PingoraHttpHandler::new(
+            Arc::new(ArcSwap::from(Arc::clone(&pipeline))),
+            None,
+            None,
+            None,
+            "test".into(),
+            #[cfg(feature = "forward-proxy")]
+            None,
+            LifecycleHandle::new(),
+        );
+        let (_client, stream) = tokio::io::duplex(1024);
+        let mut session = Session::new_h1(Box::new(stream));
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.pinned_pipeline = Some(pipeline);
+        let mut body = Some(Bytes::from_static(b"frame"));
+        handler
+            .request_body_filter(&mut session, &mut body, false, &mut ctx)
+            .await
+            .unwrap();
+        ctx.extensions.insert(praxis_core::grpc::GrpcDeadline::new(
+            std::time::Instant::now(),
+            false,
+            false,
+        ));
+        let upload = handler
+            .request_body_filter(&mut session, &mut body, false, &mut ctx)
+            .await
+            .unwrap_err();
+        let download = handler
+            .response_body_filter(&mut session, &mut body, true, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(!ctx.response_delivery_complete);
+        assert!(ctx.local_deadline_expired);
+        assert!(retry_is_final(&session, &upload, &ctx));
+        assert!(ctx.pending_rejection.is_some());
+        drop(ctx);
+        for error in [upload, download] {
+            assert_eq!(error.etype(), &pingora_core::ErrorType::ConnectTimedout);
+        }
     }
 
     #[tokio::test]

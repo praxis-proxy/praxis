@@ -39,7 +39,7 @@ use crate::http::pingora::{
         response_body_filter::run_response_body,
         response_filter::{restore_http11_framing, run_response_filters, successful_connect_tunnel},
         response_trailers,
-        retry_util::response_status_retry,
+        retry_util::{grpc_deadline, response_status_retry},
         via::append_map_via,
     },
     metrics,
@@ -88,7 +88,8 @@ pub(super) async fn head(
     upload: &Upload,
     read_timeout: Option<Duration>,
 ) -> Outcome {
-    let mut head = match copy_head(&session, read_timeout) {
+    let saved = flight.ctx.extensions.remove::<Head>();
+    let mut head = match saved.map_or_else(|| copy_head(&session, read_timeout), Ok) {
         Ok(head) => head,
         Err(failure) => {
             release(&listener.connector, session, false);
@@ -101,8 +102,6 @@ pub(super) async fn head(
         let failure = Failure::status(502, "unsolicited 101 response from upstream");
         return after_failure(flight, upload, failure);
     }
-    strip_hop_by_hop_header_map(&mut head.response.headers, RESPONSE_HOP_BY_HOP);
-    strip_reserved_internal_header_map(&mut head.response.headers);
     head.source_bodyless = record_upstream_head(&mut flight.ctx, &head.response);
     if response_status_retry(&mut flight.ctx, head.response.status.as_u16()) {
         release(&listener.connector, session, false);
@@ -125,7 +124,8 @@ pub(super) async fn head(
 /// after the head instead. Any bandwidth wait for this chunk is left
 /// pending: the relay sleeps after the response head is available.
 async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
-    let read = read_chunk(&mut answer.session, answer.read_timeout);
+    let timeout = answer.read_timeout.filter(|limit| *limit < FIRST_CHUNK_GRACE);
+    let read = read_chunk(&mut answer.session, timeout);
     let Ok(first) = tokio::time::timeout(FIRST_CHUNK_GRACE, read).await else {
         return Outcome::Answered(Box::new(answer));
     };
@@ -156,6 +156,10 @@ async fn read_first(listener: &ListenerShared, flight: &mut Flight, mut answer: 
 async fn finish_empty(listener: &ListenerShared, flight: &mut Flight, mut answer: Answer) -> Outcome {
     match Box::pin(final_frames(flight, &mut answer.session)).await {
         Ok(frames) => {
+            let length = answer.response.headers.get(http::header::CONTENT_LENGTH);
+            let zero = length.is_some_and(|len| !len.is_empty() && len.as_bytes().iter().all(|byte| *byte == b'0'));
+            let empty = zero && frames == super::stream::FinalFrames::default();
+            answer.bodyless = empty && grpc_deadline(&flight.ctx).is_some();
             answer.start = Start::Ended(frames);
             Outcome::Answered(Box::new(answer))
         },
@@ -196,18 +200,36 @@ struct Head {
     version: Version,
 }
 
-/// Copy the session's head out, as the egress contract asks, before the
-/// session moves on to the body.
+/// Keep a timely 5xx until the response phase takes it or expiry skips that phase.
+pub(super) fn retain_server_error(
+    ctx: &mut PingoraRequestCtx,
+    session: &HyperSession,
+    read_timeout: Option<Duration>,
+) -> Result<(), Failure> {
+    ctx.extensions.insert(copy_head(session, read_timeout)?);
+    Ok(())
+}
+
+/// Apply each breaker's response conditions even if the deadline skipped the response phase.
+pub(super) fn settle_skipped_server_error(flight: &mut Flight) {
+    if let Some(head) = flight.ctx.extensions.remove::<Head>()
+        && let Some(mut loan) = flight.ctx.lend_filter_context(&flight.pipeline, None)
+    {
+        praxis_filter::CircuitBreakerFilter::settle_cancelled(&flight.pipeline, &mut loan.context, &head.response);
+    }
+}
+
+/// Copy and sanitize the head once, before the session moves on to the body.
 fn copy_head(session: &HyperSession, read_timeout: Option<Duration>) -> Result<Head, Failure> {
     let head = session.response_head().map_err(|err| Failure::exchange(&err))?;
     let status = StatusCode::from_u16(head.status).map_err(|err| Failure::internal(err.to_string()))?;
+    let mut headers = head.headers.clone();
+    strip_hop_by_hop_header_map(&mut headers, RESPONSE_HOP_BY_HOP);
+    strip_reserved_internal_header_map(&mut headers);
     Ok(Head {
         bodyless: false,
         read_timeout,
-        response: praxis_filter::Response {
-            headers: head.headers.clone(),
-            status,
-        },
+        response: praxis_filter::Response { headers, status },
         source_bodyless: false,
         version: head.version,
     })
@@ -220,6 +242,7 @@ fn record_upstream_head(ctx: &mut PingoraRequestCtx, response: &praxis_filter::R
     let status = response.status.as_u16();
     ctx.connection_upgraded = false;
     ctx.upstream_response_status = Some(status);
+    ctx.response_endpoint_index = ctx.selected_endpoint_index;
     praxis_core::subrequest::record_http_client_status(&ctx.upstream_client_span, status);
     response_trailers::capture(&response.headers, ctx);
     is_bodyless(ctx, response.status)
@@ -445,7 +468,7 @@ pub(super) async fn commit(
     }
 
     let (relay, body) = Relay::new();
-    spawn_relay(Relaying {
+    let relaying = Relaying {
         connector: listener.connector.clone(),
         flight,
         read_timeout,
@@ -453,14 +476,20 @@ pub(super) async fn commit(
         session,
         start,
         upload,
-    });
-    client_response(response.status, response.headers, body)
+    };
+    spawn_relay(relaying, body, response)
 }
 
 /// Start the task relaying the body, inside the request span.
-fn spawn_relay(relaying: Relaying) {
+fn spawn_relay(relaying: Relaying, mut body: ProxyBody, response: praxis_filter::Response) -> Response<ProxyBody> {
     let span = relaying.flight.ctx.request_span.clone();
-    drop(tokio::spawn(relaying.run().instrument(span)));
+    let delivered = grpc_deadline(&relaying.flight.ctx).and_then(|end| {
+        let header = response.headers.get(http::header::CONTENT_LENGTH);
+        let length = header.and_then(|value| value.to_str().ok()?.parse().ok());
+        body.track_delivery(end, length.filter(|_| relaying.flight.version != Version::HTTP_2))
+    });
+    drop(tokio::spawn(relaying.run(delivered).instrument(span)));
+    client_response(response.status, response.headers, body)
 }
 
 // -----------------------------------------------------------------------------
@@ -512,12 +541,7 @@ fn is_bodyless(ctx: &PingoraRequestCtx, status: StatusCode) -> bool {
 /// Read the next upstream body chunk within `read_timeout`.
 async fn read_chunk(session: &mut HyperSession, read_timeout: Option<Duration>) -> Result<Option<Bytes>, Failure> {
     let read = session.read_response_body();
-    let result = match read_timeout {
-        Some(limit) => tokio::time::timeout(limit, read)
-            .await
-            .map_err(|_elapsed| Failure::read_timeout(limit))?,
-        None => read.await,
-    };
+    let result = super::exchange::timed_read(read_timeout, read).await?;
     result.map_err(|err| Failure::exchange(&err))
 }
 
@@ -786,6 +810,7 @@ mod tests {
     #[test]
     fn recording_the_head_notes_the_status_and_a_trailers_only_grpc_status() {
         let mut ctx = ctx_for(Method::POST);
+        ctx.selected_endpoint_index = Some(1);
         ctx.connection_upgraded = true;
         let mut response = praxis_filter::Response {
             headers: HeaderMap::new(),
@@ -796,6 +821,7 @@ mod tests {
         let bodyless = record_upstream_head(&mut ctx, &response);
 
         assert!(!bodyless, "a 200 to a POST has a body");
+        assert_eq!(ctx.response_endpoint_index, Some(1));
         assert_eq!(ctx.upstream_response_status, Some(200), "the status is recorded");
         assert!(!ctx.connection_upgraded, "this backend never upgrades");
         assert!(ctx.grpc_completion.is_some(), "a gRPC status in the head is captured");
@@ -1045,6 +1071,38 @@ mod tests {
             Some("close"),
             "the commit must recheck the lifecycle"
         );
+    }
+
+    #[tokio::test]
+    async fn deadline_response_ends_at_the_declared_http1_length() {
+        for (wire, empty) in [
+            (
+                b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\ngrpc-status: 0\r\n\r\n".as_slice(),
+                true,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\ncontent-length: 00\r\ngrpc-status: 0\r\n\r\n".as_slice(),
+                true,
+            ),
+            (b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".as_slice(), false),
+        ] {
+            let mut flight = get_flight(empty_pipeline());
+            let end = std::time::Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let listener = listener_shared();
+            let (upload, _client) = streaming_upload(&flight.ctx).await;
+            let (_upstream, _connector, session) = answered(wire).await;
+            let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await).unwrap();
+            let mut response = commit(&listener, flight, upload, *answer).await;
+            if !empty {
+                let data = response.body_mut().frame().await.unwrap().unwrap().into_data().unwrap();
+                assert_eq!(data, "ok");
+            }
+            assert!(response.body().is_end_stream(), "unexpected extra poll, empty={empty}");
+        }
     }
 
     #[tokio::test]
@@ -1354,6 +1412,32 @@ mod tests {
             200,
             "another HTTP/2 stream must answer"
         );
+    }
+
+    #[tokio::test]
+    async fn first_read_tracks_only_a_timer_before_the_preread_grace() {
+        for limit in [Duration::from_millis(2), Duration::from_millis(25)] {
+            let (_upstream, _connector, session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n").await;
+            let mut flight = get_flight(empty_pipeline());
+            let (upload, _client) = streaming_upload(&flight.ctx).await;
+            let listener = listener_shared();
+            let end = std::time::Instant::now()
+                .checked_add(Duration::from_millis(75))
+                .unwrap();
+            flight
+                .ctx
+                .extensions
+                .insert(praxis_core::grpc::GrpcDeadline::new(end, false, true));
+            let mut work = Box::pin(head(&listener, &mut flight, session, &upload, Some(limit)));
+            assert!(futures::poll!(&mut work).is_pending());
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let result = work.await;
+            if limit < FIRST_CHUNK_GRACE {
+                assert!(matches!(result, Outcome::Failed(failure) if failure.read_due.is_some_and(|at| at < end)));
+            } else {
+                assert!(matches!(result, Outcome::Answered(_)));
+            }
+        }
     }
 
     #[tokio::test]

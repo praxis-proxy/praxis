@@ -8,13 +8,11 @@
 //! connect failures and response statuses, including backoff,
 //! endpoint reselection, and budget exhaustion tracking.
 
-use std::sync::Arc;
-#[cfg(feature = "pingora")]
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::Instant};
 
-use praxis_core::{config::RetryPolicy, retry::AdmissionLease};
 #[cfg(feature = "pingora")]
-use praxis_core::{connectivity::dial::MAX_ATTEMPTS_PER_REQUEST, grpc::GrpcDeadline};
+use praxis_core::connectivity::dial::MAX_ATTEMPTS_PER_REQUEST;
+use praxis_core::{config::RetryPolicy, grpc::GrpcDeadline, retry::AdmissionLease};
 use tracing::{debug, warn};
 
 use super::{metrics, retry};
@@ -98,15 +96,67 @@ pub(super) fn started_last_attempt(ctx: &PingoraRequestCtx) -> bool {
 /// When the request must be done by: the earlier of the retry policy's
 /// `request_timeout_ms`, counted from the request's start, and the gRPC
 /// deadline. `None` when it has neither.
-#[cfg(feature = "pingora")]
-fn request_deadline(ctx: &PingoraRequestCtx) -> Option<Instant> {
+pub(in crate::http) fn request_deadline(ctx: &PingoraRequestCtx) -> Option<Instant> {
     let timeout = ctx
         .retry_policy
         .as_ref()
         .and_then(|policy| policy.request_timeout_ms)
-        .and_then(|timeout_ms| ctx.request_start.checked_add(Duration::from_millis(timeout_ms)));
-    let grpc = ctx.extensions.get::<GrpcDeadline>().map(|deadline| deadline.deadline());
+        .and_then(|ms| ctx.request_start.checked_add(std::time::Duration::from_millis(ms)));
+    let grpc = grpc_deadline(ctx);
     timeout.into_iter().chain(grpc).min()
+}
+
+/// Convert a local expiry to the adapter's native error.
+type Expiry<E> = fn(&mut PingoraRequestCtx) -> E;
+
+/// Commit a Pingora retry reservation only when dispatch can proceed.
+#[cfg(any(feature = "pingora", test))]
+pub(in crate::http) fn check_deadline<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
+    check_time_left(ctx, expired)?;
+    ctx.spend_pending_retry();
+    Ok(())
+}
+
+/// Recheck before a dial or send without spending the retry reservation.
+pub(in crate::http) fn check_time_left<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
+    #[cfg(any(test, feature = "test-support"))]
+    super::upstream_peer::wait_for_upstream_retry_gate(ctx.retries);
+    #[cfg(test)]
+    deadline_tests::expire_on_resolution(ctx);
+    if request_deadline(ctx).is_some_and(|end| Instant::now() >= end) {
+        return Err(expired(ctx));
+    }
+    Ok(())
+}
+
+/// Read the absolute RPC deadline once before borrowing the request for I/O.
+pub(in crate::http) fn grpc_deadline(ctx: &PingoraRequestCtx) -> Option<Instant> {
+    ctx.extensions.get::<GrpcDeadline>().map(|deadline| deadline.deadline())
+}
+
+/// Bound the entire operation even when individual frames keep arriving.
+pub(in crate::http) async fn within_grpc_deadline<F: Future>(end: Option<Instant>, work: F) -> Option<F::Output> {
+    let result = race_deadline(end, work).await;
+    result.filter(|_| end.is_none_or(|at| Instant::now() < at))
+}
+
+/// Return the final poll's result for callers that distinguish an earlier timer from local expiry.
+pub(in crate::http) async fn race_deadline<F: Future>(end: Option<Instant>, work: F) -> Option<F::Output> {
+    match end {
+        None => Some(work.await),
+        Some(at) if Instant::now() >= at => None,
+        Some(at) => tokio::time::timeout_at(at.into(), work).await.ok(),
+    }
+}
+
+/// Retain the backoff until dispatch so local expiry can refund the admission.
+pub(in crate::http) async fn wait_for_retry<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
+    let end = request_deadline(ctx);
+    if let Some(delay) = ctx.pending_backoff.filter(|delay| !delay.is_zero()) {
+        let _elapsed = race_deadline(end, tokio::time::sleep(delay)).await;
+    }
+    let late = end.filter(|at| Instant::now() >= *at);
+    late.map_or(Ok(()), |_| Err(expired(ctx)))
 }
 
 /// Handle upstream connect failures with the policy-aware retry engine.
@@ -148,6 +198,7 @@ pub(in crate::http) fn connect_failure_retry(ctx: &mut PingoraRequestCtx, outcom
         retry::RetryDecision::Retry { backoff } => {
             ctx.retries += 1;
             ctx.pending_backoff = Some(backoff);
+            ctx.retry_failure_endpoint = ctx.selected_endpoint_index;
             // Legacy (unconfigured) policies keep the historical
             // retry-same-endpoint behavior; only operator-configured
             // policies opt into endpoint reselection.
@@ -306,5 +357,183 @@ fn clear_for_reselection(ctx: &mut PingoraRequestCtx) {
 fn record_retry_exhausted_if_attempted(ctx: &PingoraRequestCtx, cluster: ::metrics::SharedString) {
     if ctx.retries > 0 {
         metrics::record_upstream_retry(cluster, metrics::RETRY_RESULT_EXHAUSTED);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::http) mod deadline_tests {
+    use std::time::Duration;
+
+    use praxis_core::{config::RetryBudgetConfig, connectivity::Upstream, retry::ClusterRetryState};
+
+    use super::*;
+
+    /// A two-token budget with a single admitted request.
+    pub(in crate::http) fn retry_context(delay: Duration) -> (Arc<ClusterRetryState>, Box<PingoraRequestCtx>) {
+        let state = Arc::new(ClusterRetryState::new(Some(&RetryBudgetConfig {
+            min_retries_per_second: 2,
+            ..RetryBudgetConfig::default()
+        })));
+        let ctx = Box::new(PingoraRequestCtx {
+            cluster_admission: AdmissionLease::claim(&state),
+            pending_backoff: Some(delay),
+            ..PingoraRequestCtx::default()
+        });
+        (state, ctx)
+    }
+
+    /// Occupy this runtime's sole blocking worker so an uncached lookup cannot finish.
+    pub(in crate::http) fn pending_dns<F>(
+        address: &'static str,
+        resolve: impl FnOnce(Box<PingoraRequestCtx>) -> F,
+    ) -> std::io::Result<()>
+    where
+        F: Future<Output = Box<PingoraRequestCtx>>,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let _worker = runtime.spawn_blocking(move || wait.blocking_recv());
+        let (state, mut ctx) = retry_context(Duration::ZERO);
+        ctx.retries = 1;
+        ctx.upstream = Some(Upstream {
+            address: Arc::from(address),
+            ..missing_port()
+        });
+        assert!(state.try_admit_retry());
+        assert!(state.try_admit_retry());
+        let ctx = runtime.block_on(async {
+            let end = Instant::now() + Duration::from_millis(100);
+            ctx.extensions.insert(GrpcDeadline::new(end, false, false));
+            tokio::time::timeout(Duration::from_secs(2), resolve(ctx)).await
+        })?;
+        assert!(ctx.upstream_contacted && ctx.local_deadline_expired);
+        assert_eq!(state.budget().available(), 1);
+        drop(ctx);
+        drop(release);
+        Ok(())
+    }
+
+    /// Force synchronous resolution failure without a DNS dependency.
+    fn missing_port() -> Upstream {
+        Upstream {
+            address: Arc::from("missing-port"),
+            authority: None,
+            base_path: None,
+            connection: Arc::default(),
+            tls: None,
+        }
+    }
+
+    /// Advance just the marked request to its deadline after resolving a peer.
+    struct ExpireOnResolution;
+
+    /// Consume the marker at the dispatch check, never during the backoff.
+    pub(super) fn expire_on_resolution(ctx: &mut PingoraRequestCtx) {
+        if ctx.extensions.remove::<ExpireOnResolution>().is_some() {
+            assert!(ctx.upstream_contacted, "resolution was attempted");
+            ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
+        }
+    }
+
+    /// Exercise the resolution error with and without expiry at the dispatch check.
+    pub(in crate::http) fn failed_resolution(run: impl Fn(bool, Box<PingoraRequestCtx>) -> Box<PingoraRequestCtx>) {
+        for late in [false, true] {
+            let (state, mut ctx) = retry_context(Duration::ZERO);
+            ctx.retries = 1;
+            ctx.upstream = Some(missing_port());
+            assert!(state.try_admit_retry());
+            assert!(state.try_admit_retry());
+            if late {
+                ctx.extensions.insert(ExpireOnResolution);
+            }
+            let ctx = run(late, ctx);
+            assert!(ctx.extensions.get::<ExpireOnResolution>().is_none());
+            assert!(ctx.upstream_contacted, "resolution was attempted");
+            assert_eq!(ctx.local_deadline_expired, late);
+            drop(ctx);
+            assert_eq!(state.budget().available(), u64::from(late));
+        }
+    }
+
+    #[test]
+    fn expiry_refunds_a_retry_reservation_before_the_next_attempt() -> Result<(), String> {
+        let (state, mut ctx) = retry_context(Duration::ZERO);
+        ctx.pending_backoff = None;
+        ctx.request_is_idempotent = true;
+        ctx.retry_policy = Some(Arc::new(RetryPolicy {
+            retriable_status_codes: vec![503.try_into()?],
+            ..RetryPolicy::legacy_default()
+        }));
+        let end = Instant::now() + Duration::from_secs(60);
+        ctx.extensions.insert(GrpcDeadline::new(end, false, false));
+        assert!(state.try_admit_retry());
+        assert!(response_status_retry(&mut ctx, 503));
+        assert_eq!(state.budget().available(), 0);
+        assert!(ctx.pending_backoff.is_some());
+        ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
+        for _ in 0..2 {
+            ctx.record_local_expiry();
+            assert!(ctx.pending_backoff.is_none());
+            assert_eq!(state.budget().available(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expiry_refunds_an_admitted_retry_only_once() {
+        let (state, mut ctx) = retry_context(Duration::ZERO);
+        assert_eq!(state.active_requests(), 1);
+        assert!(state.try_admit_retry());
+        assert!(state.try_admit_retry());
+        ctx.extensions.insert(GrpcDeadline::new(Instant::now(), false, false));
+        for _ in 0..2 {
+            assert!(
+                wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(state.budget().available(), 1);
+        }
+        drop(ctx);
+        assert_eq!(state.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn expiry_refunds_a_retry_while_backoff_is_still_pending() {
+        let (state, mut ctx) = retry_context(Duration::from_secs(60));
+        assert!(state.try_admit_retry());
+        assert!(state.try_admit_retry());
+        {
+            let mut wait = Box::pin(wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry));
+            assert!(
+                futures::poll!(&mut wait).is_pending(),
+                "backoff must be pending before the deadline is armed"
+            );
+            assert_eq!(state.budget().available(), 0);
+        }
+        assert_eq!(ctx.pending_backoff, Some(Duration::from_secs(60)));
+        let end = Instant::now() + Duration::from_millis(50);
+        ctx.extensions.insert(GrpcDeadline::new(end, false, false));
+        let wait = wait_for_retry(&mut ctx, PingoraRequestCtx::record_local_expiry);
+        let result = tokio::time::timeout(Duration::from_secs(1), wait).await;
+        assert!(matches!(result, Ok(Err(()))));
+        assert!(ctx.local_deadline_expired);
+        assert!(ctx.pending_backoff.is_none());
+        drop(ctx);
+        assert_eq!(state.budget().available(), 1);
+    }
+
+    #[tokio::test]
+    async fn rpc_deadline_controls_the_entire_operation() {
+        assert_eq!(within_grpc_deadline(None, std::future::ready(7)).await, Some(7));
+        assert_eq!(
+            within_grpc_deadline(Some(Instant::now()), std::future::ready(7)).await,
+            None
+        );
+        let end = Instant::now().checked_add(Duration::from_millis(10));
+        assert_eq!(within_grpc_deadline(end, std::future::pending::<u8>()).await, None);
     }
 }

@@ -807,7 +807,7 @@ fn established_head(
 /// cut off midway gets none (see [`record_tunnel_failure`]).
 async fn finish_tunnel_response(pipeline: &FilterPipeline, ctx: &mut PingoraRequestCtx) {
     let result = {
-        let Some(mut loan) = ctx.lend_response_body_context(pipeline) else {
+        let Some(mut loan) = ctx.lend_filter_context(pipeline, None) else {
             return;
         };
         let response_header = loan.response_header;

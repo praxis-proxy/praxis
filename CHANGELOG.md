@@ -214,6 +214,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Filtered sub-requests now discard late hook results when a buffered step
   or recovery from an early transport failure exceeds its deadline (#1807).
 
+- Pingora and Hyper stop retrying once the overall request or gRPC deadline
+  expires, including during backoff. Active gRPC streams also stop when the
+  deadline passes during message delivery. An expired call no longer reaches a
+  backend with its original `grpc-timeout` value. Local deadline cancellation
+  leaves passive health counters unchanged.
+
 - A `policy` with entity routes (tool, prompt, resource) and no inference
   routes no longer rejects a request with a zero-byte body, of any method, as
   `config.missing_protocol_metadata` (#1752). Such a request skips entity

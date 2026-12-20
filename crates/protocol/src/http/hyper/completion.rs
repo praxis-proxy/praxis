@@ -45,6 +45,7 @@ pub(super) async fn run(flight: &mut Flight) {
 
 /// The metrics, health and cleanup steps, inside the request span.
 async fn finish(flight: &mut Flight) {
+    super::response::settle_skipped_server_error(flight);
     let pipeline = &flight.pipeline;
     let ctx = &mut flight.ctx;
     emit_request_metrics_for(flight.written_status, flight.method.as_str(), ctx);

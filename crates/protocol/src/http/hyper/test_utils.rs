@@ -470,7 +470,7 @@ impl Upstream {
     }
 
     /// Accept connections and hand each to `serve`.
-    async fn listen<S, F>(serve: S) -> Self
+    pub(super) async fn listen<S, F>(serve: S) -> Self
     where
         S: Fn(TcpStream) -> F + Send + 'static,
         F: Future<Output = ()> + Send + 'static,

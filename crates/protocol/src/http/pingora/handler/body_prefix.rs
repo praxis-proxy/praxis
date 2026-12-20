@@ -10,7 +10,9 @@ use pingora_core::{
     modules::http::compression::ResponseCompression, protocols::http::compression::ResponseCompressionCtx,
 };
 use pingora_proxy::Session;
-use praxis_filter::{PaceReservation, RequestExtensions};
+#[cfg(feature = "bandwidth")]
+use praxis_filter::PaceReservation;
+use praxis_filter::RequestExtensions;
 
 use super::super::context::PingoraRequestCtx;
 
@@ -45,7 +47,7 @@ pub(super) async fn write_response_prefixes(
     body: &mut Option<Bytes>,
     end: bool,
 ) -> pingora_core::Result<()> {
-    if !praxis_filter::limits_download(&ctx.extensions) {
+    if !super::bandwidth::write_in_hook(session, &ctx.extensions) {
         return Ok(());
     }
     if !super::bandwidth::ensure_final_head(session, ctx).await? {
@@ -54,7 +56,7 @@ pub(super) async fn write_response_prefixes(
     // StreamBuffer will emit these bytes at release or EOF. Its earlier grants
     // must still be present when the accumulated body reaches the writer.
     if end || ctx.response_body_buffer.is_none() || body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
-        write_chunk(session, &mut ctx.extensions, body.take(), false).await?;
+        super::bandwidth::write_download(session, Some(&mut ctx.extensions), body.take(), false).await?;
     }
     if end {
         flush_encoder(session).await?;
@@ -64,6 +66,7 @@ pub(super) async fn write_response_prefixes(
 }
 
 /// Consume the grants prepared by body filters or by the generated-response path.
+#[cfg(feature = "bandwidth")]
 pub(super) async fn write_chunk(
     session: &mut Session,
     extensions: &mut RequestExtensions,
@@ -95,7 +98,7 @@ pub(super) async fn finish_before_trailers(
     extensions: &mut RequestExtensions,
     payload: Option<Bytes>,
 ) -> pingora_core::Result<()> {
-    write_chunk(session, extensions, payload, false).await?;
+    super::bandwidth::write_download(session, Some(extensions), payload, false).await?;
     flush_encoder(session).await?;
     pause_compression(session, extensions);
     Ok(())
@@ -112,6 +115,7 @@ async fn flush_encoder(session: &mut Session) -> pingora_core::Result<()> {
 }
 
 /// Stop admission promptly when an HTTP/2 stream is reset.
+#[cfg(feature = "bandwidth")]
 async fn acquire_prefix(
     session: &mut Session,
     plan: &mut PaceReservation,

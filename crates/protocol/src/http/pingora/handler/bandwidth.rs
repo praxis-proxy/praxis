@@ -22,7 +22,7 @@ use praxis_filter::{ConnectionAlive, RequestExtensions};
 #[cfg(feature = "hyper")]
 use tokio::time::Instant;
 
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+#[cfg(feature = "pingora")]
 use super::super::context::PingoraRequestCtx;
 
 /// Remember the downstream connection on this request.
@@ -112,7 +112,7 @@ pub(in crate::http) async fn write_download(
 }
 
 /// Downstream head captured after response filters, so a body wait can send it first.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+#[cfg(feature = "pingora")]
 struct PacedResponseHead(pingora_http::ResponseHeader);
 
 /// Downstream version that decides how a paced head is framed.
@@ -129,7 +129,7 @@ pub(in crate::http) fn downstream_version(session: &Session) -> http::Version {
 ///
 /// Pingora can queue the head and DATA in one batch. Both copies need the same
 /// framing so the buffered HTTP/1 writer flushes even a burst with no delay.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+#[cfg(feature = "pingora")]
 pub(super) fn prepare_response_head(
     session: &Session,
     header: &mut pingora_http::ResponseHeader,
@@ -141,14 +141,25 @@ pub(super) fn prepare_response_head(
     }
 }
 
-/// Whether this head can carry a paced body.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+/// Deliver DATA in the hook when pacing or an absolute H2 deadline bounds each write.
+/// Pingora otherwise starts a new relative timeout for each DATA task in a batch.
+#[cfg(feature = "pingora")]
+pub(super) fn write_in_hook(session: &Session, extensions: &RequestExtensions) -> bool {
+    #[cfg(feature = "bandwidth")]
+    if praxis_filter::limits_download(extensions) {
+        return true;
+    }
+    session.as_downstream().is_http2() && extensions.get::<praxis_core::grpc::GrpcDeadline>().is_some()
+}
+
+/// Whether this head can carry a body written in the hook.
+#[cfg(feature = "pingora")]
 fn paced_download_has_body(
     session: &Session,
     header: &pingora_http::ResponseHeader,
     extensions: &RequestExtensions,
 ) -> bool {
-    praxis_filter::limits_download(extensions)
+    write_in_hook(session, extensions)
         && !header.status.is_informational()
         && header.status != http::StatusCode::NO_CONTENT
         && header.status != http::StatusCode::NOT_MODIFIED
@@ -187,7 +198,7 @@ fn frame_flushed_head(header: &mut pingora_http::ResponseHeader, version: http::
 }
 
 /// Informational heads leave the HTTP/1 body writer uninitialized until the final head.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+#[cfg(feature = "pingora")]
 fn final_head_written(session: &Session) -> bool {
     session
         .response_written()
@@ -195,7 +206,7 @@ fn final_head_written(session: &Session) -> bool {
 }
 
 /// Write the queued head before a paced payload. A failed write leaves no grant to settle.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+#[cfg(feature = "pingora")]
 pub(super) async fn ensure_final_head(
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
@@ -220,7 +231,7 @@ pub(super) async fn ensure_final_head(
 }
 
 /// Write and flush the stashed head. `false` when there is nothing to send.
-#[cfg(all(feature = "pingora", feature = "bandwidth"))]
+#[cfg(feature = "pingora")]
 async fn send_flushed_head(session: &mut Session, ctx: &mut PingoraRequestCtx) -> pingora_core::Result<bool> {
     let Some(PacedResponseHead(mut header)) = ctx.extensions.remove::<PacedResponseHead>() else {
         return Ok(false);

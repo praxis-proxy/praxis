@@ -158,7 +158,7 @@ pub(in crate::http) async fn run_response_body(
 
     let result = {
         let mut loan = ctx
-            .lend_response_body_context(pipeline)
+            .lend_filter_context(pipeline, None)
             .ok_or_else(|| "request snapshot not set when response body hooks are active".to_owned())?;
         let response_header = loan.response_header;
         pipeline

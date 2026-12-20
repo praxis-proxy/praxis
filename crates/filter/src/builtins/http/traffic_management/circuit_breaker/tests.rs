@@ -250,6 +250,40 @@ async fn on_response_records_server_error_as_failure() {
 }
 
 #[tokio::test]
+async fn breaker_settlement_counts_each_unfinished_top_level_token_once() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut entries = serde_yaml::from_str::<Vec<crate::FilterEntry>>(
+        "- filter: circuit_breaker\n  clusters:\n    - name: backend\n      consecutive_failures: 2\n      recovery_window_secs: 60",
+    )
+    .unwrap();
+    let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut head = crate::test_utils::make_response();
+    head.status = http::StatusCode::SERVICE_UNAVAILABLE;
+    for nested in [true, false, false] {
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("backend"));
+        if nested {
+            let in_transport = Arc::new(AtomicBool::new(false));
+            ctx.extensions
+                .insert(crate::filtered_subrequest::NestedTransportOutcome::new(&in_transport));
+        }
+        let action = pipeline.execute_http_request(&mut ctx).await.unwrap();
+        assert!(
+            matches!(action, FilterAction::Continue),
+            "only two distinct top-level failures count"
+        );
+        CircuitBreakerFilter::settle_cancelled(&pipeline, &mut ctx, &head);
+        CircuitBreakerFilter::settle_cancelled(&pipeline, &mut ctx, &head);
+    }
+    let mut next = crate::test_utils::make_filter_context(&req);
+    next.cluster = Some(Arc::from("backend"));
+    let action = pipeline.execute_http_request(&mut next).await.unwrap();
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 503));
+}
+
+#[tokio::test]
 async fn on_response_success_resets_failures() {
     let filter = make_filter(2, 30);
     let req = crate::test_utils::make_request(http::Method::GET, "/");
