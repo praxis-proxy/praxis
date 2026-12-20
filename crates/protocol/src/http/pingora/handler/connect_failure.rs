@@ -65,13 +65,12 @@ pub(super) struct BackupAdmission {
 
 /// Apply the backup's own ceiling before changing either request copy.
 fn reserve_capacity(ctx: &mut PingoraRequestCtx, cluster: &str) -> pingora_core::Result<()> {
-    if ctx.cluster.as_deref() == Some(cluster) && ctx.cluster_admission.is_some() {
-        return Ok(());
-    }
     if let Some(pipeline) = &ctx.pinned_pipeline
-        && let Some(lease) = pipeline.reserve_replacement(cluster).map_err(|error| {
-            pingora_core::Error::explain(pingora_core::ErrorType::HTTPStatus(503), error.to_string())
-        })?
+        && let Some(lease) = pipeline
+            .reserve_replacement(cluster, ctx.cluster_admission.as_deref())
+            .map_err(|error| {
+                pingora_core::Error::explain(pingora_core::ErrorType::HTTPStatus(503), error.to_string())
+            })?
     {
         ctx.extensions.insert(BackupAdmission { _lease: lease });
     }
@@ -508,7 +507,7 @@ mod tests {
         let (mut ctx, _) = context(1);
         ctx.pinned_pipeline = Some(Arc::clone(&pipeline));
         let occupied = pipeline
-            .reserve_replacement("west")
+            .reserve_replacement("west", None)
             .expect("first slot")
             .expect("capped");
         let error = reserve_capacity(&mut ctx, "west").expect_err("full backup");

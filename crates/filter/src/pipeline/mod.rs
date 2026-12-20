@@ -628,7 +628,9 @@ impl FilterPipeline {
     }
 
     /// Reserve a direct retry against the replacement cluster's connection
-    /// limit, returning no lease for a destination without a configured cap.
+    /// limit. Return no new lease when uncapped or when the current
+    /// admission holds the same counter. Multiple distinct caps remain
+    /// ambiguous even when the replacement has the original cluster name.
     ///
     /// # Errors
     ///
@@ -638,6 +640,7 @@ impl FilterPipeline {
     pub fn reserve_replacement(
         &self,
         cluster: &str,
+        current: Option<&praxis_core::retry::AdmissionLease>,
     ) -> Result<Option<Arc<praxis_core::retry::AdmissionLease>>, FilterError> {
         let mut limits = Vec::new();
         for_each_pipeline_filter(&self.filters, &mut |entry| {
@@ -650,6 +653,11 @@ impl FilterPipeline {
         });
         match limits.as_slice() {
             [] => Ok(None),
+            [limit]
+                if current.is_some_and(|held| !held.is_released() && std::ptr::eq(held.state(), limit.as_ref())) =>
+            {
+                Ok(None)
+            },
             [limit] => praxis_core::retry::AdmissionLease::claim(limit)
                 .map(Some)
                 .ok_or_else(|| "replacement cluster at max_connections".into()),
