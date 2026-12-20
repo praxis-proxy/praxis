@@ -40,8 +40,15 @@ class SetupHooksTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def test_install_from_either_checkout_runs_the_active_hook(self):
-        for source in (self.main, self.linked):
+    def test_primary_install_then_linked_reinstall(self):
+        self.assert_hook_dispatch(self.main, self.linked)
+
+    def test_linked_install_then_primary_reinstall(self):
+        self.assert_hook_dispatch(self.linked, self.main)
+
+    def assert_hook_dispatch(self, first, second):
+        self.assertFalse(self.hook.exists())
+        for source in (first, second):
             self.command(source, "make", "setup-hooks")
             for checkout in (self.main, self.linked):
                 self.command(checkout, "git", "hook", "run", "pre-commit")
