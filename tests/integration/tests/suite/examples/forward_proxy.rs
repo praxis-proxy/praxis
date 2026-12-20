@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     io::{self, Read as _, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use praxis_core::config::Config;
@@ -640,12 +640,6 @@ fn response_header_edits_reach_the_tunnel_200() {
 fn allowlist_example_releases_a_connection_whose_client_stopped_reading() {
     within(TRANSFER_DEADLINE, || {
         let (destination, port) = praxis_test_utils::bind_unique_port();
-        let destination = std::thread::spawn(move || {
-            let (stream, _peer) = destination.accept().unwrap();
-            let mut stream = bounded(stream);
-            let chunk = vec![b'd'; 65_536]; // 64 KiB
-            while stream.write_all(&chunk).is_ok() {}
-        });
         let yaml = allowlist_example_yaml(port, "")
             .replacen("idle_timeout_ms: 120000", "idle_timeout_ms: 500", 1)
             .replacen(
@@ -665,31 +659,72 @@ fn allowlist_example_releases_a_connection_whose_client_stopped_reading() {
 
         let stalled = connect_tunnel(proxy.addr(), &format!("localhost:{port}"));
         assert_eq!(stalled.status, 200, "the first CONNECT should open a tunnel");
-        std::thread::sleep(Duration::from_millis(200));
-
-        let while_open = connect_tunnel(proxy.addr(), "other.example.org:443");
         assert_eq!(
-            while_open.status, 503,
+            connect_tunnel(proxy.addr(), "other.example.org:443").status,
+            503,
             "the open tunnel should hold the listener's only connection slot"
         );
 
-        std::thread::sleep(Duration::from_secs(3));
-        let after_idle = connect_tunnel(proxy.addr(), "other.example.org:443");
-        assert_eq!(
-            after_idle.status, 403,
-            "a tunnel closed at its idle timeout must release the connection slot while its client \
-             still is not reading, but a CONNECT got {}",
-            after_idle.status
-        );
-
+        assert_destination_closes(destination);
+        assert_connect_slot_recovers(proxy.addr());
         drop(stalled);
-        destination.join().unwrap();
     });
 }
 
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Fill the unread client's receive path and require the destination to observe the proxy closing the tunnel.
+fn assert_destination_closes(destination: TcpListener) {
+    let closure_limit = Duration::from_secs(3);
+    let (closed, closure) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let (stream, _peer) = destination.accept().unwrap();
+        let mut stream = bounded(stream);
+        let chunk = vec![b'd'; 65_536]; // 64 KiB
+        let error = loop {
+            if let Err(error) = stream.write_all(&chunk) {
+                break error;
+            }
+        };
+        let _sent = closed.send(error);
+    });
+    let error = closure
+        .recv_timeout(closure_limit)
+        .expect("the destination should observe tunnel closure within 3 seconds of starting the stalled transfer");
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+        ),
+        "the proxy should close the destination connection at the tunnel idle timeout, got {error}"
+    );
+    writer.join().unwrap();
+}
+
+/// Wait for a denied CONNECT to reach the allowlist while the stalled client remains unread.
+fn assert_connect_slot_recovers(proxy: &str) {
+    // The destination can observe closure before downstream session teardown releases the slot.
+    // Leave room for the roughly five-second recovery seen on macOS.
+    let recovery_limit = Duration::from_secs(8);
+    let deadline = Instant::now() + recovery_limit;
+    loop {
+        let status = connect_tunnel(proxy, "other.example.org:443").status;
+        assert!(
+            Instant::now() < deadline,
+            "the listener should release the slot within {recovery_limit:?} of tunnel closure, last CONNECT got {status}"
+        );
+        if status == 403 {
+            return;
+        }
+        assert_eq!(
+            status, 503,
+            "CONNECT should report an occupied slot until it reaches the allowlist"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// Bytes each peer sends in the simultaneous-send test: far more than the
 /// loopback socket buffers hold between the peers and the proxy.

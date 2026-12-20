@@ -15,11 +15,11 @@ workspace = true
 
 [features]
 default = ["dev"]
-# Everything except the FIPS tasks: the proxy itself (echo, debug), the
-# benchmark harness and the filter-docs generator. Off for the FIPS targets,
-# which need only `cargo xtask fips` and must not compile the standard proxy
-# build to get it.
+# Lint parses filter source without linking the proxy or its test harnesses.
+filter-docs = ["dep:quote", "dep:syn"]
+# The default CLI links the proxy. FIPS tooling builds with no features.
 dev = [
+    "filter-docs",
     "dep:chrono",
     "dep:nix",
     "dep:plotters",
@@ -30,9 +30,7 @@ dev = [
     "dep:praxis-core",
     "dep:praxis-proxy-benchmarks",
     "dep:praxis-tests-rollout",
-    "dep:quote",
     "dep:serde_yaml",
-    "dep:syn",
     "dep:tokio",
     "dep:tracing",
     "dep:tracing-subscriber",
