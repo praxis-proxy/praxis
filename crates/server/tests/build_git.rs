@@ -54,6 +54,39 @@ mod tests {
         )
     }
 
+    #[test]
+    fn unstaged_tracked_files_outside_src_are_inputs_but_build_outputs_are_not() -> io::Result<()> {
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path();
+        let server = root.join("crates/server");
+        fs::create_dir_all(&server)?;
+        fs::create_dir(root.join("target"))?;
+        fs::write(root.join("target/binary"), "")?;
+        fs::write(root.join("README.md"), "initial")?;
+        assert!(
+            fixture_git()
+                .current_dir(root)
+                .args(["init", "--quiet"])
+                .status()?
+                .success()
+        );
+        assert!(
+            fixture_git()
+                .current_dir(root)
+                .args(["add", "--", "README.md"])
+                .status()?
+                .success()
+        );
+
+        fs::write(root.join("README.md"), "edited")?;
+        let (_, inputs) =
+            git::revision(&server, fixture_git).ok_or_else(|| io::Error::other("Git metadata missing"))?;
+        assert!(inputs.contains(&server.join("../../README.md")));
+        assert!(!inputs.iter().any(|path| path.starts_with(server.join("../../target"))));
+        assert!(!inputs.contains(&server.join("../..")));
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn revision_survives_a_non_utf8_git_directory() -> io::Result<()> {

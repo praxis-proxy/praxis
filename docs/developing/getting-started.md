@@ -372,7 +372,7 @@ every crate, but cache hits finish in milliseconds. Check hit rates with
 `sccache --show-stats`; see [sccache usage][sccache-usage] for configuration.
 
 Praxis embeds the Git revision in `praxis --version`. Changing branches,
-committing, or staging files can rebuild the server. If an unchanged
+committing, staging, or editing tracked files can rebuild the server. If an unchanged
 worktree keeps rebuilding it, run `cargo build -p praxis-proxy -v` and look
 for the `Dirty praxis-proxy` line to see which input triggered the rebuild.
 

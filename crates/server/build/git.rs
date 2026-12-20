@@ -15,7 +15,10 @@ use std::{
 /// references with the main checkout. Git resolves both kinds of paths.
 pub(super) fn revision(root: &Path, command: impl Fn() -> Command) -> Option<(Option<String>, Vec<PathBuf>)> {
     let sha = short_sha(command(), root);
-    let paths = watch_paths(root, command());
+    let paths = watch_paths(root, command()).map(|mut inputs| {
+        watch_tracked(&mut inputs, root, command());
+        inputs
+    });
     match (sha, paths) {
         (None, None) => None,
         (sha, paths) => Some((sha, paths.unwrap_or_default())),
@@ -57,6 +60,27 @@ fn watch_paths(root: &Path, mut git: Command) -> Option<Vec<PathBuf>> {
     // Cargo treats a missing input as dirty on every invocation.
     inputs.retain(|path| path.exists());
     Some(inputs)
+}
+
+/// Include tracked edits outside the source trees, without watching
+/// untracked build outputs or recursively watching the checkout.
+fn watch_tracked(inputs: &mut Vec<PathBuf>, root: &Path, mut git: Command) {
+    let Ok(output) = git.current_dir(root).args(["ls-files", "-z", "--", ":/"]).output() else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    // Each Cargo directive occupies a single UTF-8 line.
+    inputs.extend(
+        output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .filter(|name| !name.is_empty() && !name.contains(['\n', '\r']))
+            .map(|name| root.join(name))
+            .filter(|path| path.is_file()),
+    );
 }
 
 /// Resolve the commit independently of the watch paths.
