@@ -124,6 +124,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `make build` and `make all` skip benchmark compilation to save disk space.
+  Run `make build-benches` to compile the benchmarks separately.
+
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.
 
