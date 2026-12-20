@@ -281,7 +281,9 @@ mod tests {
         };
         let ((), uploaded) = tokio::join!(finish_rejection(&mut session, &ctx), upload);
         uploaded?;
-        let downstream = session.downstream_session.as_http1().ok_or("expected HTTP/1")?;
+        let ServerSession::H1(downstream) = session.downstream_session.as_mut() else {
+            return Err("expected an HTTP/1 session".into());
+        };
         assert!(downstream.is_body_done(), "the server consumed the whole upload");
         assert_eq!(downstream.body_bytes_read(), 8);
         Ok(())
