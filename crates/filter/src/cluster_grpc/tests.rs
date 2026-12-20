@@ -10,7 +10,7 @@ use http_body_util::{BodyExt as _, Empty};
 use praxis_core::{
     config::{Cluster, UpstreamHttpVersion},
     connectivity::peer::AddressResolutionError,
-    egress::UpstreamPeerError,
+    egress::{UpstreamPeerError, hyper::DuplexError},
     health::build_health_registry,
     subrequest::{SubRequest, SubRequestClient, SubRequestError},
 };
@@ -140,17 +140,17 @@ async fn bidirectional_tonic_rpc_responds_before_upload_eof_without_reusing_uplo
 
 /// Trip a shared peer circuit on the first transport failure.
 fn breaker_client() -> SubRequestClient {
-    breaker_with_recovery(Duration::from_secs(30))
+    breaker_with_recovery(Duration::from_secs(30), 1)
 }
 
 /// Use a zero recovery window to make a probe eligible without sleeping.
-fn breaker_with_recovery(recovery_window: Duration) -> SubRequestClient {
+fn breaker_with_recovery(recovery_window: Duration, slots: usize) -> SubRequestClient {
     use praxis_core::{circuit::CircuitBreakerConfig, subrequest::SubRequestConnectorOptions};
 
     praxis_tls::provider::install();
     SubRequestClient::new(SubRequestConnector::with_options(SubRequestConnectorOptions {
         keepalive_pool_size: 1,
-        max_connections: Some(1),
+        max_connections: Some(slots),
         circuit_breaker: Some(CircuitBreakerConfig {
             threshold: 1,
             recovery_window,
@@ -203,38 +203,67 @@ fn admission_deadline() -> Result<tokio::time::Instant, FilterError> {
 #[tokio::test]
 async fn expired_duplex_setup_preserves_the_next_recovery_probe() -> Result<(), FilterError> {
     let server = Server::start(None, false).await?;
-    let transport = breaker_with_recovery(Duration::ZERO);
+    let transport = breaker_with_recovery(Duration::ZERO, 2);
     let mut peer = PeerSpec::plain(server.address);
     Arc::make_mut(&mut peer.connection).http_version = UpstreamHttpVersion::H2;
-    let runtime = transport.connector();
-    let failed = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
-    failed.report_transport(true);
-    drop(failed);
+    reset_probe(server.address, &transport).await?;
     assert!(
         matches!(
-            DuplexAdmission::acquire(runtime, &peer, tokio::time::Instant::now()).await,
+            DuplexAdmission::acquire(Some(transport.connector()), &peer, tokio::time::Instant::now()).await,
             Err(SubRequestError::DeadlineExceeded)
         ),
         "an expired setup must leave the peer probe available"
     );
-    recover_via_grpc(server.address, &transport).await?;
+    recover_via_grpc(server.address, &transport, &peer).await?;
     assert_eq!(
         http_status(&transport, &peer).await?,
         200,
         "successful RPC recovery must immediately admit ordinary HTTP"
     );
-    assert_eq!(server.requests.load(Ordering::SeqCst), 2, "both calls reached the peer");
+    assert_eq!(
+        server.requests.load(Ordering::SeqCst),
+        4,
+        "two RPCs and two HTTP calls reached the peer"
+    );
+    Ok(())
+}
+
+/// Open the shared circuit with a reset from the actual peer.
+async fn reset_probe(address: SocketAddr, transport: &SubRequestClient) -> Result<(), FilterError> {
+    let client = GrpcCluster::new(ClusterRef::resolve(&config(&address.to_string(), "")?)?)?;
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.subrequest_client = Some(transport);
+    let mut call = client.prepare(&ctx)?;
+    let reset = Request::builder().uri("/test.Echo/Reset").body(Empty::<Bytes>::new())?;
+    let result = tokio::time::timeout(Duration::from_secs(3), call.call(reset)).await?;
+    let error = result.err().ok_or("the fixture must reset the first RPC")?;
+    assert!(
+        error
+            .downcast_ref::<DuplexError>()
+            .is_some_and(DuplexError::is_peer_failure),
+        "expected a peer reset, got {error}"
+    );
     Ok(())
 }
 
 /// Finish a real half-open probe through Tonic, including its response trailers.
-async fn recover_via_grpc(address: SocketAddr, transport: &SubRequestClient) -> Result<(), FilterError> {
+async fn recover_via_grpc(
+    address: SocketAddr,
+    transport: &SubRequestClient,
+    peer: &PeerSpec,
+) -> Result<(), FilterError> {
     let cluster = ClusterRef::resolve(&config(&address.to_string(), "")?)?;
     let client = GrpcCluster::new(cluster.clone())?;
     let request = make_request(Method::GET, "/");
     let mut ctx = make_filter_context(&request);
     ctx.subrequest_client = Some(transport);
     let (sender, mut replies) = open_with_context(&client, &ctx).await?;
+    assert_eq!(
+        http_status(transport, peer).await?,
+        200,
+        "response headers must release the probe while both RPC halves are live"
+    );
     sender.send("probe".to_owned()).await?;
     drop(sender);
     assert_eq!(next(&mut replies).await?.as_deref(), Some("probe"));
@@ -247,12 +276,10 @@ async fn abandoned_duplex_probes_release_their_slot_without_a_health_failure() -
     let transport = breaker_client();
     let peer = PeerSpec::new("127.0.0.1:1".parse()?, false, "");
     let runtime = transport.connector();
-    let cancelled = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
+    let cancelled = DuplexAdmission::acquire(Some(runtime), &peer, admission_deadline()?).await?;
     drop(cancelled);
-    let completed = DuplexAdmission::acquire(runtime, &peer, admission_deadline()?).await?;
-    completed.report_transport(false);
-    completed.report_transport(true);
-    drop(completed);
+    let next = DuplexAdmission::acquire(Some(runtime), &peer, admission_deadline()?).await?;
+    drop(next);
     assert_eq!(
         transport.evict_idle_circuits(Duration::ZERO),
         1,
@@ -964,6 +991,10 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
     while let Some(request) = connection.accept().await {
         let (request, mut respond) = request?;
         requests.fetch_add(1, Ordering::SeqCst);
+        if request.uri().path() == "/test.Echo/Reset" {
+            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+            continue;
+        }
         if let Some(reason) = reset {
             respond.send_reset(reason);
             continue;

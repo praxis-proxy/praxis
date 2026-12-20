@@ -31,7 +31,7 @@ use http_body::{Body, Frame, SizeHint};
 use praxis_core::{
     connectivity::Upstream,
     egress::{
-        Connector as _, EgressError, PeerSpec,
+        Connector as _, PeerSpec,
         hyper::{DuplexBody, HyperConnector},
     },
     health::ClusterHealthState,
@@ -196,7 +196,7 @@ impl<B: Body> Body for RpcBody<B> {
 /// RPC lifetime and one terminal transport-health observation.
 struct RpcLease {
     /// Shared runtime capacity held until both halves release the RPC.
-    runtime: Option<DuplexAdmission>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Existing selection and cluster admission, released by its Drop.
     lease: ClusterLease,
     /// Snapshot of this pipeline generation's health state.
@@ -210,9 +210,6 @@ impl RpcLease {
     fn report(&self, failure: bool) {
         if self.reported.swap(true, Ordering::AcqRel) {
             return;
-        }
-        if let Some(runtime) = &self.runtime {
-            runtime.report_transport(failure);
         }
         if let Some(health) = &self.health {
             let transition = health.observe_passive(self.lease.index, failure);
@@ -241,21 +238,20 @@ where
         .checked_add(selected.upstream.connection.connect_budget())
         .ok_or("invalid RPC setup deadline")?;
     let peer = peer_for_call(&selected.upstream, selected.trust_anchors, deadline).await?;
-    let admission = match selected.runtime {
-        Some(shared) => Some(DuplexAdmission::acquire(&shared, &peer, deadline).await?),
-        None => None,
-    };
+    let (admission, permit) = DuplexAdmission::acquire(selected.runtime.as_ref(), &peer, deadline).await?;
     let lease = Arc::new(RpcLease {
-        runtime: admission,
+        _permit: permit,
         lease: selected.lease,
         health: selected.health,
         reported: AtomicBool::new(false),
     });
     let request = rpc_request(request, &selected.upstream, &lease)?;
-    match connector.send_duplex(&peer, request, deadline).await {
+    match admission.send(connector, request).await {
         Ok(response) => Ok(finish_response(response, lease)),
         Err(error) => {
-            report_transport_error(&lease, error.kind());
+            if error.is_peer_failure() {
+                lease.report(true);
+            }
             Err(error.into())
         },
     }
@@ -301,16 +297,6 @@ fn finish_response(response: Response<DuplexBody>, lease: Arc<RpcLease>) -> Resp
         lease: (!ended).then_some(lease),
         observe: true,
     })
-}
-
-/// Count only a contacted peer's transport failure toward passive health.
-fn report_transport_error(lease: &RpcLease, error: &EgressError) {
-    if matches!(
-        error,
-        EgressError::Connect(_) | EgressError::Io(_) | EgressError::Aborted(_) | EgressError::Refused(_)
-    ) {
-        lease.report(true);
-    }
 }
 
 /// Only the generated method path comes from the caller, never the destination.

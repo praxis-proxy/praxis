@@ -45,6 +45,18 @@ impl DuplexError {
         &self.kind
     }
 
+    /// Count transport failures, excluding local setup and application upload errors.
+    pub fn is_peer_failure(&self) -> bool {
+        matches!(
+            self.kind,
+            EgressError::Connect(_) | EgressError::Io(_) | EgressError::Aborted(_) | EgressError::Refused(_)
+        ) && !self
+            .source
+            .as_deref()
+            .and_then(|error| error.downcast_ref::<hyper::Error>())
+            .is_some_and(hyper::Error::is_user)
+    }
+
     /// Preserve a Hyper error as the source while retaining its Praxis class.
     fn hyper(kind: EgressError, source: hyper::Error) -> Self {
         Self {

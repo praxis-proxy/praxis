@@ -55,8 +55,10 @@ does not install a local timer in this transport.
   finish. HTTP callouts and RPCs share that ceiling.
 - When `runtime.subrequest_circuit_breaker` is configured, HTTP callouts
   and RPCs share the circuit for the same resolved address and TLS server
-  name. An open circuit refuses either call before dialing. A cancelled
-  RPC releases its probe without recording a transport failure.
+  name. An open circuit refuses either call before dialing. Valid response
+  headers close a recovering circuit even while the RPC streams. Cancelling a
+  probe before headers leaves the circuit half-open until the probe timeout,
+  without recording a transport failure.
 
 Unsupported settings fail construction: `http.base_path`, read/write timeouts,
 `tls.verify: false`, and explicit retry policies other than `max_retries: 0`.

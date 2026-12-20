@@ -428,6 +428,14 @@ impl<'reg> CircuitGuard<'reg> {
         }
     }
 
+    /// A duplex transport failed before receiving response headers.
+    #[cfg(feature = "duplex-egress")]
+    pub(super) fn finalize_failure(mut self) {
+        if let Some(token) = self.token.take() {
+            self.registry.record_failure(&self.peer, token);
+        }
+    }
+
     /// Finalize the guard as a success regardless of later body outcome.
     pub(super) fn finalize_success(mut self) {
         if let Some(token) = self.token.take() {
