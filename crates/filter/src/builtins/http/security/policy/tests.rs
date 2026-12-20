@@ -10563,6 +10563,7 @@ async fn large_policy_response_without_identity_emits_a_fitted_error() {
     let served = response.unwrap();
     assert_eq!(served.len(), original_len);
     let parsed: serde_json::Value = serde_json::from_slice(&served).unwrap();
+    assert_eq!(parsed["id"], 1);
     assert_eq!(parsed["error"]["data"]["violation"], "identity.post_phase_unavailable");
     assert!(parsed.get("result").is_none());
     assert!(!served.windows(11).any(|part| part == b"123-45-6789"));
