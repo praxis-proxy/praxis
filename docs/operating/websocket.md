@@ -141,7 +141,9 @@ a write. Session expiry caps the deadline. `session_deadline` returns the expiry
 When racing an operation against `closed`, check `closed` first: both can
 become ready at expiry.
 
-A handshake whose session expires before Praxis accepts it gets a `503`.
+If the session expires before the handshake write starts, Praxis returns
+`503`. If the write itself stalls until expiry, Praxis closes the connection.
+A partial `101` response cannot be replaced.
 
 At session expiry or gateway shutdown, Praxis sends the client a Close frame
 with code 1001, stops message I/O, and resolves

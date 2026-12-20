@@ -207,7 +207,12 @@ async fn run_claim(
         Ok(response) => response,
         Err(rejection) => return Box::pin(reject(session, ctx, rejection)).await,
     };
-    let transport = Box::pin(offer.commit_filtered(session, response)).await?;
+    let Some(transport) = Box::pin(commit_before_expiry(offer, session, response, expires)).await? else {
+        // The 101 may already be partially written. Never send another head.
+        session.set_keepalive(None);
+        let _closed = tokio::time::timeout_at(expires.into(), session.as_downstream_mut().shutdown()).await;
+        return Ok(true);
+    };
     if Box::pin(drive(
         WebSocketSession::new(transport),
         claim.application,
@@ -220,6 +225,17 @@ async fn run_claim(
         ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
     }
     Ok(true)
+}
+
+/// An interrupted upgrade must end the connection before the application starts.
+async fn commit_before_expiry(
+    offer: PreparedLocalWebSocket,
+    session: &mut Session,
+    response: praxis_filter::Response,
+    expires: std::time::Instant,
+) -> pingora_core::Result<Option<crate::http::pingora::local_upgrade::LocalWebSocket<'_>>> {
+    let commit = Box::pin(offer.commit_filtered(session, response));
+    tokio::time::timeout_at(expires.into(), commit).await.ok().transpose()
 }
 
 /// Run the bounded response hooks and reject a claim that cannot commit.
@@ -665,6 +681,26 @@ mod tests {
         let queued = outbound.try_recv()?;
         assert_eq!(queued.deadline, Some(expires));
         assert!(queued.receipt.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_upgrade_write_stops_at_the_session_deadline() -> Result<(), FilterError> {
+        let (mut client, server) = tokio::io::duplex(256);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let offer = PreparedLocalWebSocket::prepare(&session)?;
+        let mut headers = offer.response_headers()?;
+        headers.insert("x-large", http::HeaderValue::from_bytes(&[b'x'; 1024])?);
+        let response = praxis_filter::Response {
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            headers,
+        };
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        let result = commit_before_expiry(offer, &mut session, response, expires.into_std()).await?;
+        assert!(result.is_none());
+        assert_eq!(tokio::time::Instant::now(), expires);
         Ok(())
     }
 
