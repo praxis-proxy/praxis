@@ -874,6 +874,75 @@ global:
     );
 }
 
+/// `dpop_replay_store: valkey` records proofs in the session store's Valkey
+/// server. With that server down, the default store still accepts a valid
+/// proof in memory and the request fails later, at the session load; the
+/// Valkey store refuses the proof itself, so the check went to Valkey.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "test fixture: the YAML literal is the bulk")]
+async fn a_valkey_dpop_replay_store_records_proofs_in_valkey() {
+    let issuer_key = p256_key();
+    let client_key = p256_key();
+    let public = String::from_utf8(issuer_key.public_key_to_pem().expect("public PEM")).expect("utf8 PEM");
+    // A port nothing listens on: the pool is refused at once, with no wait.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free local port")
+        .port();
+    let yaml = format!(
+        "plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    capabilities: [read_headers]
+    config:
+      credential: {{ kind: header, name: Authorization }}
+      trusted_issuers:
+        - issuer: \"{DPOP_ISSUER}\"
+          audiences: [api]
+          algorithms: [ES256]
+          decoding_key: {{ kind: pem, pem: {public:?} }}
+          dpop: {{ mode: required, algorithms: [ES256], external_base_url: \"{EXTERNAL_BASE_URL}\" }}
+      claim_mapper: standard
+global:
+  authentication: [jwt-user]
+  session_store: {{ kind: valkey, endpoint: \"127.0.0.1:{closed}\" }}
+  authorization:
+    pre_invocation:
+      - \"require(authenticated)\"
+"
+    );
+    let (_dir, path) = write_policy(&yaml);
+    let send = || {
+        let token = es256(&dpop_token_claims(&client_key), &issuer_key, "JWT", None);
+        let proof = dpop_proof(&client_key, &format!("{EXTERNAL_BASE_URL}/widgets"), &token);
+        request(
+            "/widgets",
+            &[("authorization", &format!("DPoP {token}")), ("dpop", &proof)],
+        )
+    };
+
+    let in_memory = PolicyFilter::new(filter_config(path.clone()), None).expect("the DPoP policy builds");
+    let rejection = header_phase(&in_memory, &send(), true)
+        .await
+        .expect("the session store's server is down");
+    assert_eq!(
+        violation(&rejection),
+        Some("session.load_failed"),
+        "the default store accepts the proof in memory; only the later session load fails"
+    );
+
+    let cfg =
+        serde_yaml::from_str(&format!("config_path: {path:?}\ndpop_replay_store: valkey")).expect("the option parses");
+    let shared = PolicyFilter::new(cfg, None).expect("the Valkey store connects lazily, so it builds without a server");
+    let rejection = header_phase(&shared, &send(), true)
+        .await
+        .expect("a proof the shared store cannot record must be denied");
+    assert_eq!(violation(&rejection), Some("auth.dpop_replay_unavailable"));
+}
+
 #[test]
 fn assertion_removal_does_not_repeat_remove_only_mutations() {
     let (governed, rendered) = removal_assertion_contract(None);

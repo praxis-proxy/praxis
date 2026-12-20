@@ -496,6 +496,7 @@ fn identity_only_fallbacks_beside_http_rules_warn_at_startup() {
         max_buffer_bytes: 10_485_760,
         llm: LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -608,6 +609,7 @@ fn filter_with(path: String, llm: LlmOptions) -> PolicyFilter {
             max_buffer_bytes: 10_485_760,
             llm,
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },

@@ -317,6 +317,7 @@ mod construction;
 mod context;
 mod credential_echo;
 mod credential_warning;
+mod dpop_replay;
 mod error;
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]

@@ -451,6 +451,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   query parameter) gets HTTP 500 (`policy.unstrippable_credential`). Routes
   without a `delegate(...)` step are unchanged. This needs a praxis-policy
   with `RawCredentialsExtension::delegation_unmet`.
+- The `policy` filter's new `dpop_replay_store: valkey` option records accepted
+  `DPoP` proofs in the Valkey server of the policy's `global.session_store`, so
+  replicas sharing it accept each proof once. The default, `memory`, keeps
+  Policy's per-process store: with several replicas, a captured proof could be
+  replayed once per replica while fresh. The option fails to load without the
+  `policy-valkey` feature and JWT support, without a `kind: valkey` session
+  store, or when a host factory replaces `identity/jwt`. A proof Valkey cannot
+  record is denied with `auth.dpop_replay_unavailable`.
 
 ## [0.9.0-beta] - 2026-12-14
 

@@ -59,6 +59,7 @@ use super::{
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
     credential_echo,
+    dpop_replay::DpopReplay,
     error::{
         VIOLATION_HEADER, auth_rejection, deny_with_body, json_rpc_error_envelope_bytes, json_rpc_error_rejection,
         llm_deny_rejection, llm_error_envelope_bytes_within, rate_limit_json_rpc_rejection, rate_limit_rejection,
@@ -1234,9 +1235,11 @@ impl PolicyFilter {
             format!("policy: failed to read config_path {}: {e}", cfg.config_path).into()
         })?;
 
+        let replay = DpopReplay::from_config(cfg.dpop_replay_store, &yaml)?;
         let session_store: Arc<dyn ppe::SessionStore> = Arc::new(ppe::MemorySessionStore::new());
         let mgr = Arc::new(PolicyEngine::default());
         Self::install_plugins(&mgr, Arc::clone(&session_store));
+        replay.install(&mgr);
 
         // The lazy connection pool must not bind to the temporary init runtime.
         let transport = Self::http_transport(
@@ -1265,6 +1268,7 @@ impl PolicyFilter {
         // would fail the reload with "no factory registered" for a config that
         // had been serving traffic.
         let builtin_jwt = !host.plugins.iter().any(|(kind, _)| kind == "identity/jwt");
+        replay.require_builtin_jwt(builtin_jwt)?;
         Self::register_host_plugins(&mgr, &host.plugins);
 
         // Parsed separately because the engine does not retain the document.
@@ -1377,6 +1381,7 @@ impl PolicyFilter {
                             .then(|| (init_key(&cfg.config_path, &yaml, "response"), cfg.init_timeout_secs)),
                         Arc::clone(&session_store),
                         &host,
+                        &replay,
                     )
                 })
                 .transpose()?
@@ -1535,9 +1540,11 @@ impl PolicyFilter {
         init: Option<(u64, u64)>,
         session_store: Arc<dyn ppe::SessionStore>,
         host: &super::HostRegistrations,
+        replay: &DpopReplay,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
+        replay.install(&manager);
         if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
             tracing::warn!(
                 target: "policy.filter",

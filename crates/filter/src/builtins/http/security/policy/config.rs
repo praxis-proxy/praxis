@@ -209,6 +209,28 @@ pub(crate) struct PolicyFilterConfig {
     #[serde(default)]
     pub context_headers: HashMap<ContextField, String>,
 
+    /// Where JWT identity plugins record accepted `DPoP` proofs, so a replayed
+    /// proof is refused. `memory` (default) keeps one store per issuer in this
+    /// process, so each Praxis replica accepts a proof once: behind a load
+    /// balancer, a captured proof can be replayed once per replica while it is
+    /// fresh. `valkey` records proofs in the Valkey server of the policy
+    /// document's `global.session_store` (`kind: valkey`), under the
+    /// `praxis:dpop-replay:v1` key prefix, so replicas sharing that server
+    /// accept a proof once between them. Set it when several replicas serve
+    /// `DPoP` traffic.
+    ///
+    /// With `valkey`, the filter fails to load if the build lacks the
+    /// `policy-valkey` feature or JWT support, the document declares no Valkey
+    /// session store, or a host registration replaces the `identity/jwt`
+    /// plugin. The connection opens on first use, and a proof Valkey cannot
+    /// record is denied with `auth.dpop_replay_unavailable`.
+    ///
+    /// ```yaml
+    /// dpop_replay_store: valkey
+    /// ```
+    #[serde(default)]
+    pub dpop_replay_store: DpopReplayStore,
+
     /// Static operator-supplied metadata for the `meta` extension slot.
     ///
     /// These values are per-deployment (not per-request) and populate
@@ -453,6 +475,18 @@ pub(crate) enum BodyAccessMode {
     ReadWrite,
 }
 
+/// Where JWT identity plugins record accepted `DPoP` proofs.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DpopReplayStore {
+    /// One in-memory store per issuer, in this process.
+    #[default]
+    Memory,
+
+    /// The Valkey server of the policy document's `global.session_store`.
+    Valkey,
+}
+
 // -----------------------------------------------------------------------------
 // SecretRefreshConfig
 // -----------------------------------------------------------------------------
@@ -543,7 +577,7 @@ impl TryFrom<u64> for RefreshInterval {
 mod tests {
     use std::time::Duration;
 
-    use super::{PolicyFilterConfig, RefreshInterval, SecretRefreshConfig};
+    use super::{DpopReplayStore, PolicyFilterConfig, RefreshInterval, SecretRefreshConfig};
 
     #[test]
     fn an_absent_secrets_block_refreshes_every_minute_and_watches_files() -> Result<(), serde_yaml::Error> {
@@ -555,6 +589,21 @@ mod tests {
             "the timer defaults to 60 seconds"
         );
         assert!(cfg.secrets.watch_files, "file watching defaults on");
+        Ok(())
+    }
+
+    #[test]
+    fn the_dpop_replay_store_defaults_to_memory() -> Result<(), serde_yaml::Error> {
+        let cfg: PolicyFilterConfig = serde_yaml::from_str("config_path: /etc/praxis/policy.yaml")?;
+        assert_eq!(
+            cfg.dpop_replay_store,
+            DpopReplayStore::Memory,
+            "proofs stay in process by default"
+        );
+
+        let cfg: PolicyFilterConfig =
+            serde_yaml::from_str("config_path: /etc/praxis/policy.yaml\ndpop_replay_store: valkey")?;
+        assert_eq!(cfg.dpop_replay_store, DpopReplayStore::Valkey);
         Ok(())
     }
 

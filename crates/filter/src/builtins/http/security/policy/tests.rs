@@ -1018,6 +1018,7 @@ fn build_filter_with_meta(config_path: String, context_meta: ContextMetaConfig) 
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta,
             secrets: SecretRefreshConfig::default(),
         },
@@ -1142,6 +1143,7 @@ fn build_filter_with_context(
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers,
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta,
             secrets: SecretRefreshConfig::default(),
         },
@@ -1466,6 +1468,7 @@ fn filter_config(config_path: String) -> PolicyFilterConfig {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }
@@ -1704,6 +1707,7 @@ fn rejects_zero_max_buffer_bytes() {
         max_buffer_bytes: 0,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -1728,6 +1732,7 @@ fn rejects_oversized_max_buffer_bytes() {
         max_buffer_bytes: praxis_core::config::MAX_BUFFER_BYTES + 1,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -2972,6 +2977,7 @@ async fn missing_protocol_metadata_passes_when_not_required() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -4425,6 +4431,7 @@ async fn response_phase_without_request_identity_fails_closed() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -5001,6 +5008,7 @@ fn try_build_filter_allowing_private(
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -6509,6 +6517,7 @@ routes:
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -7113,6 +7122,7 @@ fn build_filter_with_llm(config_path: String, llm: super::config::LlmOptions) ->
             max_buffer_bytes: 10_485_760,
             llm,
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -7510,22 +7520,12 @@ fn the_lower_ceiling_binds_when_both_apply() {
     let (_dir, path) = write_llm_route_config();
     let filter = PolicyFilter::new(
         PolicyFilterConfig {
-            environment: None,
-            config_path: path,
-            allow_private_idp: false,
-            trusted_private_endpoints: vec![],
-            trusted_proxies: vec![],
             body_access: BodyAccessMode::ReadWrite,
-            require_protocol_metadata: true,
-            init_timeout_secs: 30,
-            max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions {
                 max_request_bytes: 4096,
                 ..Default::default()
             },
-            context_headers: HashMap::default(),
-            context_meta: ContextMetaConfig::default(),
-            secrets: SecretRefreshConfig::default(),
+            ..filter_config(path)
         },
         None,
     )
@@ -7672,6 +7672,7 @@ pub(super) fn build_read_write_filter(config_path: String) -> PolicyFilter {
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -7699,6 +7700,7 @@ fn build_hook_read_write_filter(config_path: String) -> PolicyFilter {
             max_buffer_bytes: 10_485_760,
             llm,
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -10042,6 +10044,7 @@ async fn a_compressed_body_on_an_unclassified_mcp_policy_is_refused() {
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -12184,6 +12187,7 @@ fn an_http_route_beside_entity_routes_fails_filter_construction() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -12392,6 +12396,7 @@ fn minimal_cfg() -> PolicyFilterConfig {
         trusted_proxies: vec![],
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }
@@ -12441,6 +12446,7 @@ fn policy_filter_new_rejects_non_reserved_context_header() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers,
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
