@@ -157,6 +157,8 @@ When a method has a response hook, a nonempty response that is malformed or cont
 
 Policies with MCP entity routes cannot declare `authorization:` on an `http:` route. Use `global` for shared authorization; route-scoped `authentication:` remains supported.
 
+A `tool:`, `prompt:`, `resource:` or `llm:` route is an entity route even when its only declaration is `authentication:`, its own or one inherited from `global.defaults.<entity>` or a group. The request body is buffered and classified, and that route's resolvers judge the caller.
+
 Response-body hooks are awaited on the worker, for at most twice the engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60 seconds by default); other requests on the worker keep running while a hook waits on I/O. A hook that does not finish in time is cancelled and the response fails under the filter's `failure_mode`: `closed` truncates the response, `open` passes the body through unfiltered. A hook over `PolicyResponseContext` alone is the exception: the response content has already been released, so the response continues under either mode and the host reads an `llm.response_context_unavailable` violation from `PolicyResponseOutput`.
 
 The bound is checked only when the hook yields. A policy evaluator that computes without yielding holds its worker thread, so with `runtime.work_stealing: false` or one runtime thread other requests wait for it, and if it returns past the bound its verdict still applies.

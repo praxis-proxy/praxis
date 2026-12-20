@@ -25,7 +25,7 @@ use ppe::{
                 HOOK_CMF_RESOURCE_PRE_FETCH, HOOK_CMF_TOOL_POST_INVOKE, HOOK_CMF_TOOL_PRE_INVOKE,
             },
         },
-        config::{PolicyConfig, RouteEntry},
+        config::{PolicyConfig, PolicyGroup, RouteEntry, route_bundle_names, route_entity_identity},
         context::PluginContextTable,
         delegation::HOOK_TOKEN_DELEGATE,
         engine::PolicyEngine,
@@ -900,6 +900,11 @@ pub(super) enum ResponseCustomState {
 /// `http:` route. Use `global` for shared authorization; route-scoped
 /// `authentication:` remains supported.
 ///
+/// A `tool:`, `prompt:`, `resource:` or `llm:` route is an entity route even
+/// when its only declaration is `authentication:`, its own or one inherited
+/// from `global.defaults.<entity>` or a group. The request body is buffered
+/// and classified, and that route's resolvers judge the caller.
+///
 /// Response-body hooks are awaited on the worker, for at most twice the
 /// engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60
 /// seconds by default); other requests on the worker keep running while a
@@ -1282,10 +1287,17 @@ impl PolicyFilter {
         let mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
         let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
         let mcp_post = mcp_post_tool || mcp_post_prompt_resource;
-        // A route whose only declaration is a credential registers no hook, but
-        // its entity still has to be evaluated.
+        // A route whose only declaration is a credential or authentication
+        // registers no hook, but its entity still has to be evaluated: only
+        // the body names the route whose resolvers decide.
         let opted_in = credential.as_ref().is_some_and(CredentialContract::opted_in);
-        let mcp_routes = mcp_pre || mcp_post || (opted_in && policy_config.routes.iter().any(selects_mcp_entity));
+        let unhooked = |route: &RouteEntry| opted_in || route_authenticates(&policy_config, route);
+        let mcp_routes = mcp_pre
+            || mcp_post
+            || policy_config
+                .routes
+                .iter()
+                .any(|route| selects_mcp_entity(route) && unhooked(route));
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
         let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
@@ -1295,7 +1307,10 @@ impl PolicyFilter {
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
             || llm_post
             || limit_llm_input
-            || (opted_in && policy_config.routes.iter().any(|route| route.llm.is_some()));
+            || policy_config
+                .routes
+                .iter()
+                .any(|route| route.llm.is_some() && unhooked(route));
         let entity_routes = mcp_routes || llm_routes;
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
@@ -3845,6 +3860,21 @@ fn share_config(
 /// Whether a route selects a tool, prompt or resource.
 fn selects_mcp_entity(route: &RouteEntry) -> bool {
     route.tool.is_some() || route.prompt.is_some() || route.resource.is_some()
+}
+
+/// Whether an entity route stacks `authentication:` beyond `global:`: its own
+/// block, its entity default's, or a joined group's.
+fn route_authenticates(policy: &PolicyConfig, route: &RouteEntry) -> bool {
+    let Some((entity_type, _)) = route_entity_identity(route) else {
+        return false;
+    };
+    let declares = |group: Option<&PolicyGroup>| group.is_some_and(|group| group.authentication.is_some());
+    // Parsing moves top-level `groups:` into `global.bundles`; read both.
+    route.authentication.is_some()
+        || declares(policy.global.defaults.get(entity_type))
+        || route_bundle_names(route)
+            .iter()
+            .any(|name| declares(policy.global.bundles.get(name)) || declares(policy.groups.get(name)))
 }
 
 /// Whether an inference selector is the bare `*` catch-all.

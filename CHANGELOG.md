@@ -396,6 +396,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   user header, or a credential listed under `strip:`, and the upstream
   received it. These requests still set no asserted header and keep their
   identity-only authorization.
+- A `policy` `tool:`, `prompt:`, `resource:` or `llm:` route whose only
+  declaration is `authentication:`, its own or one inherited from
+  `global.defaults.<entity>` or a group, now runs that authentication. Such a
+  policy installed no entity hook, so the request was admitted on the global
+  resolvers alone, and a route with `replace_inherited: true` accepted the
+  credential it replaced. These policies now buffer and classify the request
+  body, so they need the protocol classifier for MCP routes, and they refuse
+  `authorization:` on an `http:` route at load, as other entity policies do.
 
 ## [0.9.0-beta] - 2026-12-14
 

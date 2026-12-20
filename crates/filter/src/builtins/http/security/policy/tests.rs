@@ -614,11 +614,33 @@ global:
 /// Both plugins validate the same HS256 material — only the HEADER each
 /// reads and the route each is bound to differ, which is precisely what
 /// route-scoping must select on.
+fn write_route_scoped_identity_config() -> (TempDir, String) {
+    write_two_resolver_config(
+        r#"  # `apl` is required for a route to run identity/policy at all — without
+  # a policy the body phase treats the route as passthrough.
+  - tool: open-tool
+    authorization:
+      pre_invocation:
+        - "require(authenticated)"
+  - tool: scoped-tool
+    authentication:
+      replace_inherited: true
+      steps:
+        - id-route
+    authorization:
+      pre_invocation:
+        - "require(authenticated)"
+"#,
+    )
+}
+
+/// Write the `id-global` and `id-route` resolvers, with `global.authentication`
+/// naming `id-global`, followed by the given `routes:` entries.
 #[expect(
     clippy::too_many_lines,
     reason = "test fixture — the YAML literal is the bulk; splitting utilities would obscure the shape under test"
 )]
-fn write_route_scoped_identity_config() -> (TempDir, String) {
+fn write_two_resolver_config(routes: &str) -> (TempDir, String) {
     let dir = TempDir::new().expect("create tempdir");
     let cfg_path = dir.path().join("cpex.yaml");
 
@@ -665,21 +687,7 @@ global:
   authentication:
     - id-global
 routes:
-  # `apl` is required for a route to run identity/policy at all — without
-  # a policy the body phase treats the route as passthrough.
-  - tool: open-tool
-    authorization:
-      pre_invocation:
-        - "require(authenticated)"
-  - tool: scoped-tool
-    authentication:
-      replace_inherited: true
-      steps:
-        - id-route
-    authorization:
-      pre_invocation:
-        - "require(authenticated)"
-"#
+{routes}"#
     );
 
     std::fs::write(&cfg_path, yaml).expect("write cpex.yaml");
@@ -758,6 +766,75 @@ async fn route_replace_inherited_excludes_global_resolver() {
         matches!(&action, FilterAction::Reject(rej) if rej.status == 401),
         "scoped-tool must NOT run the global resolver; Authorization-only must 401; got {action:?}",
     );
+}
+
+/// A route whose only declaration is `authentication:` still runs it: the
+/// body is buffered and classified and the route's resolver decides, so a
+/// caller carrying only the replaced global credential is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn route_with_only_authentication_runs_its_resolver() {
+    let replace = "    authentication:\n      replace_inherited: true\n      steps:\n        - id-route\n";
+    let tool_call: &[u8] =
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"admin-delete","arguments":{}}}"#;
+    let inference: &[u8] = br#"{"model":"admin-model","messages":[]}"#;
+    let cases = [
+        (format!("  - tool: admin-delete\n{replace}"), "/mcp", tool_call),
+        (
+            format!("  - llm: admin-model\n{replace}"),
+            "/v1/chat/completions",
+            inference,
+        ),
+    ];
+    let token = mint_jwt(&standard_claims("alice"));
+    for (routes, path, body) in cases {
+        let (_dir, config) = write_two_resolver_config(&routes);
+        let filter = build_filter(config);
+        let global = drive_buffered(&filter, path, "Authorization", &token, body).await;
+        assert!(
+            matches!(&global, FilterAction::Reject(rej) if rej.status == 401),
+            "{path}: the route replaced the global resolver; got {global:?}",
+        );
+        let routed = drive_buffered(&filter, path, "X-Route-Token", &token, body).await;
+        assert!(matches!(routed, FilterAction::Continue), "{path}: got {routed:?}");
+    }
+}
+
+/// Run a request carrying `token` in `header` through the buffered order:
+/// head, body, then headers. Returns the first action that is not a pass.
+async fn drive_buffered(
+    filter: &PolicyFilter,
+    path: &str,
+    header: &'static str,
+    token: &str,
+    body: &[u8],
+) -> FilterAction {
+    let mut req = make_request(Method::POST, path);
+    req.headers.insert(
+        header,
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    let mut ctx = make_filter_context(&req);
+    if path == "/mcp" {
+        ctx.filter_metadata
+            .insert("mcp.method", "tools/call")
+            .expect("entry must fit in the filter's metadata");
+        ctx.filter_metadata
+            .insert("mcp.name", "admin-delete")
+            .expect("entry must fit in the filter's metadata");
+    }
+    let head = filter.on_request_head(&mut ctx).await.expect("head ran");
+    if !matches!(head, FilterAction::Continue) {
+        return head;
+    }
+    let mut chunk = Some(bytes::Bytes::copy_from_slice(body));
+    let action = filter
+        .on_request_body(&mut ctx, &mut chunk, true)
+        .await
+        .expect("body phase ran");
+    if !matches!(action, FilterAction::BodyDone) {
+        return action;
+    }
+    filter.on_request(&mut ctx).await.expect("header phase ran")
 }
 
 /// Control: a route with NO `authentication:` block inherits the global

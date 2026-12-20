@@ -61,6 +61,23 @@ routes:
         - \"require(authenticated)\"
 ";
 
+/// Two recorded resolvers, `who` global and `key` unused until a section names it.
+const TWO_RESOLVERS: &str = "plugins:
+  - name: who
+    kind: {kind}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+  - name: key
+    kind: {kind}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+global:
+  authentication: [who]
+";
+
+/// An `authentication:` block that replaces the global resolver with `key`.
+const REPLACE_WITH_KEY: &str = "authentication: {replace_inherited: true, steps: [key]}";
+
 /// One `tools/call` body for `echo`.
 const TOOL_CALL: &[u8] =
     br#"{"jsonrpc":"2.0","id":"call-7","method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
@@ -241,6 +258,20 @@ async fn a_route_that_replaces_global_authentication_defers_identity() {
         FilterAction::Continue
     ));
     assert_eq!(plugins(&calls), ["pre", "key"], "the request phase runs no gate");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entity_default_authentication_is_judged_on_the_route() {
+    let yaml = format!("{TWO_RESOLVERS}  defaults:\n    tool:\n      {REPLACE_WITH_KEY}\nroutes:\n  - tool: echo\n");
+    assert_only_the_route_resolver_judges("test/head-default-auth", &yaml).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_authentication_is_judged_on_the_route() {
+    let yaml = format!(
+        "{TWO_RESOLVERS}groups:\n  admins:\n    {REPLACE_WITH_KEY}\nroutes:\n  - tool: echo\n    groups: [admins]\n"
+    );
+    assert_only_the_route_resolver_judges("test/head-group-auth", &yaml).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -583,6 +614,26 @@ fn head_mutations() -> [(&'static str, Mutate, &'static str); 4] {
 /// Run the head phase.
 async fn head(filter: &PolicyFilter, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
     filter.on_request_head(ctx).await.unwrap()
+}
+
+/// Assert that an `echo` call under `yaml` buffers its body and is judged
+/// by `key` alone, through the buffered order: head, body, then headers.
+async fn assert_only_the_route_resolver_judges(kind: &'static str, yaml: &str) {
+    let (_dir, path, calls) = recorded_policy(kind, yaml);
+    let filter = filter(path);
+    assert!(
+        matches!(filter.request_body_mode(), BodyMode::StreamBuffer { .. }),
+        "the body is held until the route decides"
+    );
+    let req = request(Some("alice"));
+    let mut ctx = context(&req, 1);
+    assert!(matches!(head(&filter, &mut ctx).await, FilterAction::Continue));
+    assert!(matches!(tool_body(&filter, &mut ctx).await, FilterAction::BodyDone));
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    assert_eq!(plugins(&calls), ["key"], "only the inherited route resolver judged it");
 }
 
 /// Run the classified `echo` tool call's body phase.
