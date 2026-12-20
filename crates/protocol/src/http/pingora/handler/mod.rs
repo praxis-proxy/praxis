@@ -595,19 +595,18 @@ mod tests {
         let mut client = response.await.unwrap().into_body();
         ctx.extensions
             .insert(GrpcDeadline::new(std::time::Instant::now(), false, true));
-        let sent = handler
+        let error = handler
             .response_trailer_filter(&mut session, &mut trailers, &mut ctx)
-            .await;
-        assert!(sent.is_err());
+            .await
+            .unwrap_err();
+        assert_eq!(error.etype(), &pingora_core::ErrorType::ConnectTimedout);
         assert!(trailers.is_empty());
         assert!(ctx.local_deadline_expired);
         assert_eq!(ctx.grpc_completion.as_ref().unwrap().raw_code(), 4);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), client.trailers())
-                .await
-                .unwrap()
-                .is_err()
-        );
+        let _reset = tokio::time::timeout(Duration::from_secs(2), client.trailers())
+            .await
+            .unwrap()
+            .unwrap_err();
     }
 
     #[tokio::test]

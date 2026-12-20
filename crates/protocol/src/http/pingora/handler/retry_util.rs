@@ -411,6 +411,7 @@ pub(in crate::http) mod deadline_tests {
         })?;
         assert!(ctx.upstream_contacted && ctx.local_deadline_expired);
         assert_eq!(state.budget().available(), 1);
+        drop(ctx);
         drop(release);
         Ok(())
     }
