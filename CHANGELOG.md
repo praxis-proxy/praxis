@@ -345,6 +345,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the body pre-read, before any request-phase hook, so a custom classifier
   must tag the request in its body phase, ahead of `policy`, as the bundled
   ones do. Policies with only `global:` and `http:` rules still stream.
+- The `policy` filter read a request body as raw bytes whatever its
+  `Content-Encoding`, so with `llm.require_model: false` or
+  `require_protocol_metadata: false` a compressed body hid its model or tool
+  from policy while the upstream could decode it. On a policy with entity or
+  `llm:` routes, a request whose `Content-Encoding` is not `identity` now
+  receives HTTP 415 (`policy.unsupported_content_encoding`). Request header
+  values with bytes that are not visible ASCII were dropped from what policy
+  saw but still forwarded. They are now read as UTF-8, invalid bytes
+  replaced by U+FFFD, so every header line stays visible to rules.
 
 ## [0.9.0-beta] - 2026-12-14
 

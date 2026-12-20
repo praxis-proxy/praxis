@@ -9537,6 +9537,111 @@ async fn a_malformed_body_is_not_reported_as_a_duplicate_key() {
     );
 }
 
+/// gzip of `{"model":"o1-pro","messages":[]}`, with mtime 0.
+const GZIP_DENIED_MODEL: &[u8] = &[
+    31, 139, 8, 0, 0, 0, 0, 0, 2, 19, 171, 86, 202, 205, 79, 73, 205, 81, 178, 82, 202, 55, 212, 45, 40, 202, 87, 210,
+    81, 202, 77, 45, 46, 78, 76, 79, 45, 86, 178, 138, 142, 173, 5, 0, 10, 142, 216, 148, 32, 0, 0, 0,
+];
+
+/// Run an authenticated request whose body carries `encoding` through the
+/// body phase.
+async fn dispatch_encoded(
+    filter: &PolicyFilter,
+    path: &str,
+    encoding: &'static str,
+    body: &'static [u8],
+) -> FilterAction {
+    let token = mint_jwt(&standard_claims("alice"));
+    let mut req = make_request(Method::POST, path);
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    req.headers
+        .append("content-encoding", HeaderValue::from_static(encoding));
+    let mut ctx = make_filter_context(&req);
+    filter
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(body)), true)
+        .await
+        .expect("filter ran")
+}
+
+/// Assert `action` refuses an encoded request body with 415.
+fn assert_encoding_refused(action: FilterAction, encoding: &str) {
+    let FilterAction::Reject(rejection) = action else {
+        panic!("a `{encoding}` body hides its content from policy and must be refused; got {action:?}");
+    };
+    assert_eq!(rejection.status, 415, "an unread coding is an unsupported media type");
+    assert!(
+        has_header(&rejection, "x-policy-violation", "policy.unsupported_content_encoding"),
+        "the refusal names its cause; got {:?}",
+        rejection.headers,
+    );
+    assert!(
+        has_header(&rejection, "accept-encoding", "identity"),
+        "the refusal names the coding policy reads; got {:?}",
+        rejection.headers,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_inference_body_is_refused() {
+    let (_dir, path) = write_llm_route_config();
+    let filter = build_filter_with_llm(
+        path,
+        super::config::LlmOptions {
+            require_model: false,
+            ..Default::default()
+        },
+    );
+
+    let plain = dispatch_inference_as(&filter, "alice", r#"{"model":"o1-pro","messages":[]}"#).await;
+    assert!(
+        matches!(plain, FilterAction::Reject(_)),
+        "control: o1-pro is denied in clear; got {plain:?}"
+    );
+    for encoding in ["gzip", "br", "deflate", "identity, gzip"] {
+        let action = dispatch_encoded(&filter, "/v1/chat/completions", encoding, GZIP_DENIED_MODEL).await;
+        assert_encoding_refused(action, encoding);
+    }
+
+    let allowed = br#"{"model":"allowed-model","messages":[]}"#;
+    for encoding in ["identity", "Identity"] {
+        let action = dispatch_encoded(&filter, "/v1/chat/completions", encoding, allowed).await;
+        assert!(
+            matches!(action, FilterAction::BodyDone),
+            "an identity coding is read as is; got {action:?}",
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_body_on_an_unclassified_mcp_policy_is_refused() {
+    let (_dir, path) = write_tool_route_config();
+    let filter = PolicyFilter::new(
+        PolicyFilterConfig {
+            environment: None,
+            config_path: path,
+            allow_private_idp: false,
+            trusted_private_endpoints: vec![],
+            trusted_proxies: vec![],
+            body_access: BodyAccessMode::ReadOnly,
+            require_protocol_metadata: false,
+            init_timeout_secs: 30,
+            max_buffer_bytes: 10_485_760,
+            llm: super::config::LlmOptions::default(),
+            context_headers: HashMap::default(),
+            context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
+        },
+        None,
+    )
+    .expect("filter should construct");
+
+    let action = dispatch_encoded(&filter, "/mcp", "gzip", GZIP_DENIED_MODEL).await;
+    assert_encoding_refused(action, "gzip");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn large_late_duplicates_and_malformed_json_have_distinct_policy_outcomes() {
     let (_dir, path) = write_llm_structured_config(CEL_TOOL_GUARD);

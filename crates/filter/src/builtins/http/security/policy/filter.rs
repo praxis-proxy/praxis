@@ -784,6 +784,19 @@ pub(super) enum ResponseCustomState {
 /// and content. This includes blocks inside tool results. Document URL and
 /// file references and base64 data are skipped.
 ///
+/// Policy reads a request body as sent and decodes no content coding. On a
+/// policy with entity or `llm:` routes, a request whose `Content-Encoding`
+/// names anything but `identity` (such as `gzip`, `deflate` or `br`)
+/// receives HTTP 415 with violation code `policy.unsupported_content_encoding`
+/// and `Accept-Encoding: identity`, even with `llm.require_model: false` or
+/// `require_protocol_metadata: false`. Clients on these routes send
+/// uncompressed bodies.
+///
+/// Rules see every request header line the upstream receives. A value is
+/// read as UTF-8, and bytes that are not UTF-8 (`obs-text`) are replaced by
+/// U+FFFD, so such a header is still present to policy, though no rule can
+/// match its exact bytes.
+///
 /// The CMF prompt text that policy steps and scanners read is projected from
 /// `system`, Responses `instructions`, `messages[].content`, legacy
 /// `prompt`, and `input`. For Responses and embeddings `input`, only text
@@ -3062,19 +3075,9 @@ impl PolicyFilter {
 
     /// Whether every Content-Encoding field names only identity codings.
     fn response_encoding_is_readable(ctx: &HttpFilterContext<'_>) -> bool {
-        ctx.response_header.as_ref().is_none_or(|response| {
-            response
-                .headers
-                .get_all(http::header::CONTENT_ENCODING)
-                .iter()
-                .all(|value| {
-                    value.to_str().ok().is_some_and(|value| {
-                        value
-                            .split(',')
-                            .all(|token| token.trim().eq_ignore_ascii_case("identity"))
-                    })
-                })
-        })
+        ctx.response_header
+            .as_ref()
+            .is_none_or(|response| codings_are_identity(&response.headers))
     }
 
     /// Reject an inference request over its configured body limit.
@@ -3902,6 +3905,30 @@ fn is_session_message(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>, body_se
     }
 }
 
+/// Whether every Content-Encoding field of `headers` names only identity
+/// codings. No field at all is identity.
+fn codings_are_identity(headers: &http::HeaderMap) -> bool {
+    headers.get_all(http::header::CONTENT_ENCODING).iter().all(|value| {
+        value.to_str().ok().is_some_and(|value| {
+            value
+                .split(',')
+                .all(|token| token.trim().eq_ignore_ascii_case("identity"))
+        })
+    })
+}
+
+/// HTTP 415 rejection for an entity request body in a content coding policy
+/// does not decode, so its content would be hidden from policy.
+fn encoded_body_rejection() -> Rejection {
+    Rejection::status(415)
+        .with_header("Content-Type", "text/plain")
+        .with_header("Accept-Encoding", "identity")
+        .with_header(VIOLATION_HEADER, "policy.unsupported_content_encoding")
+        .with_body(Bytes::from_static(
+            b"policy: the request body must not carry a Content-Encoding",
+        ))
+}
+
 /// Build a missing inference model violation.
 fn missing_model_violation() -> PluginViolation {
     PluginViolation::new("llm.model_missing", "request body carries no usable top-level `model`")
@@ -4138,6 +4165,16 @@ impl HttpFilter for PolicyFilter {
                 return Ok(FilterAction::BodyDone);
             }
             return Ok(action);
+        }
+
+        // Policy reads the body as sent, so a coded body would hide its
+        // content from policy while the upstream decodes and acts on it.
+        if !codings_are_identity(&ctx.request.headers) {
+            tracing::debug!(
+                target: "policy.filter",
+                "entity request body carries a Content-Encoding; refusing (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(encoded_body_rejection()));
         }
 
         // A streamed body arrives in chunks, so remember whether any carried bytes.
