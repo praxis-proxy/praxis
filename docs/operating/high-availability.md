@@ -39,10 +39,10 @@ admin:
 shutdown_drain_delay_secs: 3
 ```
 
-Move the liveness probe (`/healthy`), readiness probe (`/ready`) and
-Prometheus scrape (`/metrics`) from `admin.address` to port 9902 on each
-pod. Keep `admin.address` on loopback or omit it to disable the management
-API.
+For a Deployment you manage, move the liveness probe and any HTTP startup
+probe (`/healthy`), the readiness probe (`/ready`) and the Prometheus scrape
+(`/metrics`) from `admin.address` to port 9902 on each pod. Keep
+`admin.address` on loopback or omit it to disable the management API.
 
 Both [readiness modes](health-checking.md#ready-readiness) return 503
 during initialization. The default `serving` mode keeps healthy routes
