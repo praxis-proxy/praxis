@@ -264,8 +264,11 @@ Validation rejects a config unless:
 - both clusters have the same `http.application_protocol` and
   `http.application_provider`.
 
-A top-level cluster cannot set `fallback_cluster`. Inline outbound chains are
-held to the same rules.
+A top-level cluster cannot set `fallback_cluster`. Inline outbound chains
+follow the same validation rules. An unstaged HTTP callout can select a
+fallback endpoint, but the callout transport applies cluster retries and
+per-try timeouts only to staged destinations. Staging fixes the upstream
+before load balancing, so it bypasses health-based failover.
 
 Place `credential_injection` and any filter that binds a route credential
 after a `load_balancer` that can fail over. Pipeline validation rejects the
@@ -294,8 +297,8 @@ When a request fails over:
 - With `cluster_source: bound_upstream`, the bound cluster stays the primary,
   so `bound_upstream` conditions still see it.
 - The `cluster` access-log field and the upstream metrics name the fallback.
-  The load balancer sets the `lb.fallback_from` filter metadata to the routed
-  cluster; log it with the `metadata.lb.fallback_from` access-log field.
+  Log the original route with `metadata.lb.fallback_from`. This access-log
+  field remains available when the filter metadata map is full.
   `tcp_access_log` records it as `fallback_from`.
 - `praxis_lb_fallback_total{cluster="<routed>",fallback="<fallback>"}` counts
   the failover, for HTTP and TCP.
@@ -356,7 +359,8 @@ admin:
 healthy endpoints still makes `/ready` return `503`, even while its
 `fallback_cluster` is serving its traffic. Each replica probes on its own, so
 when they all observe the primary outage, all of them can report not-ready
-together and the failover is lost. Keep the default `readiness: serving` when using `fallback_cluster`.
+together and the failover is lost. Keep the default `readiness: serving` when
+using `fallback_cluster`.
 
 In both modes, `/ready` returns `503` while the replica is initializing,
 draining, or stopped, with `{"status":"initializing"}`,
