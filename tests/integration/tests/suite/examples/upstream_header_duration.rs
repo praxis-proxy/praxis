@@ -5,7 +5,9 @@
 
 use std::{
     collections::HashMap,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    net::TcpStream,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -64,6 +66,29 @@ fn delayed_final_headers_include_the_wait_after_continue() {
 }
 
 #[test]
+fn header_duration_includes_the_streaming_upload() {
+    let (started, uploading) = mpsc::channel();
+    let (port, backend) = spawn_raw_http_backend(move |stream| reply_after_upload(stream, &started));
+    let (proxy, admin) = example("slow_upload", port, free_port());
+    let mut client = TcpStream::connect(proxy.addr()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client
+        .write_all(b"POST /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\na")
+        .unwrap();
+    uploading.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(DELAY);
+    client.write_all(b"b").unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 204"));
+    backend.join().unwrap();
+
+    let metrics = scrape_until(&admin, "slow_upload", REQUEST_SUM);
+    assert_eq!(sample(&metrics, HEADER_COUNT), Some("1"));
+    assert!(seconds(&metrics, HEADER_SUM) >= DELAY.as_secs_f64());
+}
+
+#[test]
 fn waiting_for_the_response_body_only_increases_total_duration() {
     let body = PayloadSpec::padded(2, b"ok", b"", b' ').unwrap();
     let mut backend = start_payload_response_backend(body, PayloadResponseFraming::Fixed, Some(0));
@@ -116,6 +141,26 @@ fn disconnect_before_headers_adds_no_sample() {
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Signal when the first request byte reaches the backend and reply immediately after the second.
+fn reply_after_upload(mut stream: TcpStream, started: &mpsc::Sender<()>) {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+    }
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"a");
+    started.send(()).unwrap();
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"b");
+    stream
+        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        .unwrap();
+}
 
 /// Run the example with a distinct cluster per test in the process-wide recorder.
 fn example(cluster: &str, primary: u16, alternate: u16) -> (ProxyGuard, String) {
