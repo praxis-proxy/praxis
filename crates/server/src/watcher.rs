@@ -13,13 +13,13 @@ use std::{
     hash::Hasher as _,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use praxis_core::config::Config;
 use praxis_filter::FilterRegistry;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -196,14 +196,14 @@ fn should_skip_for_backoff(consecutive_failures: u32, last_failure: Option<Insta
     true
 }
 
-/// Sleep for `delay`, or never resolve when there is nothing to wait for.
-///
-/// Lets the event loop keep one uniform `select!` arm whether or not a
-/// deferred reload is pending.
-async fn sleep_or_pending(delay: Option<Duration>) {
-    match delay {
-        Some(delay) => tokio::time::sleep(delay).await,
-        None => std::future::pending().await,
+/// Wait for a deferred reload, resolving immediately if its backoff has elapsed.
+async fn wait_for_retry(reload_pending: bool, consecutive_failures: u32, last_failure: Option<Instant>) {
+    if !reload_pending {
+        return std::future::pending().await;
+    }
+
+    if let Some(delay) = backoff_remaining(consecutive_failures, last_failure) {
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -246,19 +246,13 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
     let mut reload_pending = arm_startup_retry(precheck_ok, &mut consecutive_failures, &mut last_failure);
 
     loop {
-        let retry_in = if reload_pending {
-            backoff_remaining(consecutive_failures, last_failure)
-        } else {
-            None
-        };
-
         tokio::select! {
             Some(()) = rx.recv() => {
                 tracing::debug!(debounce_ms = DEBOUNCE_MS, "config file change detected, debouncing");
                 drain_and_debounce(rx).await;
                 reload_pending = true;
             }
-            () = sleep_or_pending(retry_in) => {
+            () = wait_for_retry(reload_pending, consecutive_failures, last_failure) => {
                 tracing::debug!("backoff elapsed, retrying deferred config reload");
             }
             () = params.shutdown.cancelled() => {
@@ -1778,14 +1772,35 @@ mod tests {
         assert!(last.is_some(), "a failed pre-check must record the failure time");
     }
 
-    #[test]
-    fn clean_startup_precheck_leaves_nothing_pending() {
+    #[tokio::test(start_paused = true)]
+    async fn clean_startup_precheck_leaves_nothing_pending() {
         let mut failures = 0;
         let mut last = None;
         let pending = arm_startup_retry(true, &mut failures, &mut last);
         assert!(!pending, "a clean pre-check must not schedule a retry");
         assert_eq!(failures, 0, "a clean pre-check must not count as a failure");
         assert!(last.is_none(), "a clean pre-check must not record a failure time");
+
+        let retried = tokio::select! {
+            () = wait_for_retry(pending, failures, last) => true,
+            () = tokio::time::sleep(backoff_duration(1)) => false,
+        };
+        assert!(!retried, "an idle watcher must not wake to retry");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_reload_retries_without_a_new_event() -> Result<(), tokio::time::error::Elapsed> {
+        let mut failures = 0;
+        let mut last = None;
+        let pending = arm_startup_retry(false, &mut failures, &mut last);
+        assert!(should_skip_for_backoff(failures, last), "backoff must defer the retry");
+
+        tokio::time::advance(backoff_duration(failures).saturating_mul(2)).await;
+
+        let retry = wait_for_retry(pending, failures, last);
+        tokio::time::timeout(Duration::ZERO, retry).await?;
+        assert!(!should_skip_for_backoff(failures, last), "the retry must proceed");
+        Ok(())
     }
 
     #[test]
