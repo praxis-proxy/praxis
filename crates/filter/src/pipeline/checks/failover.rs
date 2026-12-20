@@ -265,12 +265,8 @@ fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence
     for pf in filters {
         flag_sink(pf, carry, precedence);
         let skipped = (!pf.conditions.is_empty()).then_some(carry);
-        let Some(branches) = continuing_branches(pf) else {
-            carry = skipped?;
-            continue;
-        };
         let entry = carry || (precedence.source)(pf);
-        carry = join(skipped, nested_branches_exit(branches, entry, precedence))?;
+        carry = join(skipped, nested_branches_exit(pf, entry, precedence))?;
     }
     Some(carry)
 }
@@ -278,14 +274,10 @@ fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence
 /// State leaving a nested host, or `None` when every path ends the request.
 /// Nested `SkipTo`/`ReEnter` continue at the next filter; a nested `Terminal`
 /// ends the path.
-fn nested_branches_exit<'a>(
-    branches: impl Iterator<Item = &'a ResolvedBranch>,
-    entry: bool,
-    precedence: &Precedence<'_>,
-) -> Option<bool> {
+fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precedence<'_>) -> Option<bool> {
     let mut carry = Some(entry);
     let mut exit = None;
-    for branch in branches {
+    for branch in continuing_branches(host)? {
         let Some(current) = carry else { break };
         let branch_seen = chain_exit(&branch.filters, current, precedence);
         match branch.rejoin {
