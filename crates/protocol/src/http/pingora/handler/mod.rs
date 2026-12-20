@@ -335,7 +335,7 @@ fn build_http_proxy_service(
     // Always use the body-capable handler: a reload may add body
     // filters, and compression init is one-shot in Pingora.
     debug!(listener = %listener.name, "loading HTTP handler with body filters");
-    let handler = PingoraHttpHandler::new(
+    let mut handler = PingoraHttpHandler::new(
         pipeline,
         downstream_read_timeout,
         downstream_keepalive_timeout_secs,
@@ -347,8 +347,8 @@ fn build_http_proxy_service(
         #[cfg(feature = "forward-proxy")]
         forward_proxy,
         lifecycle,
-    )
-    .for_listener(&overload, listener);
+    );
+    handler.overload = Arc::clone(&overload);
     build_service(config, listener, handler, cert_watcher_shutdowns, overload)
 }
 

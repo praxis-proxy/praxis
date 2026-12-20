@@ -119,6 +119,10 @@ pub struct FilterPipeline {
     #[cfg(feature = "managed-websocket")]
     websocket_routes: websocket::Routes,
 
+    /// Path handling for HTTP requests pinned to this generation.
+    #[cfg(feature = "path-normalization")]
+    path_slashes: Option<praxis_core::path::EscapedSlashes>,
+
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
 
@@ -299,6 +303,19 @@ impl FilterPipeline {
     /// Protocol adapters call this only after upgrade admission has accepted the request.
     pub fn mark_opaque_upgrade_requested(extensions: &mut RequestExtensions) {
         upgrade::mark_upgrade_requested(extensions);
+    }
+
+    /// Set the listener's path handling before publishing this generation.
+    #[cfg(feature = "path-normalization")]
+    pub fn set_path_slashes(&mut self, slashes: Option<praxis_core::path::EscapedSlashes>) {
+        self.path_slashes = slashes;
+    }
+
+    /// Return the escaped-slash policy, or `None` to keep the original path.
+    #[cfg(feature = "path-normalization")]
+    #[must_use]
+    pub const fn path_slashes(&self) -> Option<praxis_core::path::EscapedSlashes> {
+        self.path_slashes
     }
 
     /// Attach the listener's upgrade policy to this immutable pipeline generation.

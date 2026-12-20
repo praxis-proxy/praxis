@@ -113,11 +113,6 @@ pub(super) struct ListenerShared {
 
     /// Runtime trust anchors (`runtime.upstream_ca_file`) for upstream TLS.
     pub(super) trust_anchors: Option<Arc<CachedCaCerts>>,
-
-    /// The escaped-slash handling request paths are canonicalized under, on
-    /// a `path_normalization: canonical` listener.
-    #[cfg(feature = "path-normalization")]
-    pub(super) path_slashes: Option<praxis_core::path::EscapedSlashes>,
 }
 
 impl ListenerShared {
@@ -146,8 +141,6 @@ impl ListenerShared {
             pipeline,
             read_timeout: listener.downstream_read_timeout_ms.map(Duration::from_millis),
             trust_anchors,
-            #[cfg(feature = "path-normalization")]
-            path_slashes: listener.canonical_slashes(),
         }
     }
 }

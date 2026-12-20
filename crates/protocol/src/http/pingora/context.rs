@@ -722,6 +722,10 @@ impl PingoraRequestCtx {
             return Arc::clone(existing);
         }
         let pipeline = swap.load_full();
+        #[cfg(feature = "path-normalization")]
+        {
+            self.path_slashes = pipeline.path_slashes();
+        }
         // Extension preparation is once per request, when the pipeline is
         // pinned — not per filter context (body chunks build one each).
         pipeline.prepare_extensions(&mut self.extensions);
@@ -1437,6 +1441,27 @@ mod tests {
             Arc::ptr_eq(&loaded, &pipeline_a),
             "unpinned ctx should fall back to current ArcSwap value"
         );
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn path_handling_stays_with_the_pinned_pipeline() {
+        use praxis_core::path::EscapedSlashes;
+
+        let registry = FilterRegistry::with_builtins();
+        let mut strict = FilterPipeline::build(&mut [], &registry).unwrap();
+        strict.set_path_slashes(Some(EscapedSlashes::Reject));
+        let swap = arc_swap::ArcSwap::from_pointee(strict);
+        let mut active = default_ctx();
+        active.pin_pipeline(&swap);
+        let mut relaxed = FilterPipeline::build(&mut [], &registry).unwrap();
+        relaxed.set_path_slashes(Some(EscapedSlashes::Keep));
+        swap.store(Arc::new(relaxed));
+        active.pin_pipeline(&swap);
+        let mut fresh = default_ctx();
+        fresh.pin_pipeline(&swap);
+        assert_eq!(active.path_slashes, Some(EscapedSlashes::Reject));
+        assert_eq!(fresh.path_slashes, Some(EscapedSlashes::Keep));
     }
 
     #[test]
