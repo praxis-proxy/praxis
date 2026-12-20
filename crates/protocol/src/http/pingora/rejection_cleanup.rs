@@ -176,8 +176,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn global_pressure_interrupts_an_already_pending_upload_read()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let listener = Arc::new(Semaphore::new(2));
         let global = Arc::new(Semaphore::new(2));
         let ctx = PingoraRequestCtx {
+            _connection_permit: Some(listener.try_acquire_owned()?),
             _global_connection_permit: Some(Arc::clone(&global).try_acquire_owned()?),
             ..PingoraRequestCtx::default()
         };
