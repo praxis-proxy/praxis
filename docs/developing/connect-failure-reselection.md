@@ -48,12 +48,13 @@ application compatibility. It must decline a request whose stored state exists
 only at the original destination.
 
 The callback proposes a destination. Validation or a competing claim on the
-last slot can still prevent installation. Keep affinity, stored-state IDs and
-response attribution provisional until the response context names the
-replacement cluster. If both destinations share that cluster name, it cannot
-distinguish them. Use a transport observation to confirm a specific dial.
-Discard unconfirmed changes on cancellation or failure. The adapter sends
-no separate commit or rollback notification.
+last slot can still prevent installation. A distinct replacement cluster name
+in `on_response` confirms installation, even if the dial failed. Commit affinity,
+stored-state IDs and response attribution only when the replacement also
+returns an upstream response. Discard provisional changes on cancellation,
+failure or an absent `ctx.response_header`. If both destinations share a cluster
+name, use a transport observation to identify the dial. The adapter sends no
+separate commit or rollback notification.
 
 For an endpoint in the pinned pipeline's health registry, passive feedback follows
 the replacement once its own upstream attempt starts.
