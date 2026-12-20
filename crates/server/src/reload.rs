@@ -172,7 +172,7 @@ pub(crate) fn reload_pipelines(
 
     live.with_live(|live| {
         reject_protocol_changes(new_config, live)?;
-        reject_tcp_group_changes(new_config, old_config)?;
+        reject_tcp_group_changes(new_config, old_config, live)?;
         #[cfg(feature = "udp-proxy")]
         reject_udp_changes(new_config, old_config, live)?;
         reject_forward_proxy_changes(new_config, old_config, live)?;
@@ -398,36 +398,32 @@ fn reject_udp_changes(
 
 /// Reject reloads that change what a bound TCP listener captured at startup.
 ///
-/// A TCP listener group's backend service captures its upstream, cluster,
-/// timeouts, and `allow_private_upstreams` by value when it is built, and
-/// reads the pipeline slot of the group's first listener only. Changing
-/// the group key of a bound TCP listener, removing one, or flipping
-/// `allow_private_upstreams` while TCP listeners exist would be silently
-/// ignored (or leave a group reading a slot no longer swapped), so the
-/// whole reload is rejected. Listeners new to this reload are not bound and
-/// are not compared.
+/// The TCP service reads the pipeline of the group's first listener and
+/// captures its group key and `allow_private_upstreams` at startup. The
+/// last accepted config may also list listeners added by earlier reloads.
+/// Those listeners have no service until restart.
 fn reject_tcp_group_changes(
     new_config: &Config,
     old_config: &Config,
+    live: &ListenerPipelines,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut old_tcp = old_config
+    let mut bound_tcp = old_config
         .listeners
         .iter()
-        .filter(|listener| listener.protocol == ProtocolKind::Tcp)
+        .filter(|listener| {
+            listener.protocol == ProtocolKind::Tcp && live.protocol(&listener.name) == Some(listener.protocol)
+        })
         .peekable();
-    if old_tcp.peek().is_some()
+    if bound_tcp.peek().is_some()
         && old_config.insecure_options.allow_private_upstreams != new_config.insecure_options.allow_private_upstreams
     {
         return Err("allow_private_upstreams is captured by TCP listeners at startup; requires restart".into());
     }
-    for old in old_tcp {
+    for old in bound_tcp {
         let name = &old.name;
         let Some(new) = new_config.listeners.iter().find(|listener| listener.name == old.name) else {
             return Err(format!("TCP listener '{name}' removed; TCP listener topology requires a restart").into());
         };
-        if new.protocol != ProtocolKind::Tcp {
-            continue;
-        }
         if tcp_group_key(old) != tcp_group_key(new) {
             return Err(format!("TCP listener '{name}' changed upstream/cluster/timeouts; requires restart").into());
         }
@@ -2028,15 +2024,11 @@ filter_chains:
         );
     }
 
-    /// A listener added by reload has no bound handler and therefore no
-    /// recorded protocol, so its protocol is not compared against anything.
-    /// The reload applies to the bound listener and skips the new one.
     #[test]
-    fn new_tcp_listener_alongside_bound_http_listener_is_accepted() {
-        let (live, old_config, registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
-        let old_web_ptr = Arc::as_ptr(&live.get("web").unwrap().load());
-
-        let new_config = Config::from_yaml(
+    fn unbound_tcp_listener_can_be_added_edited_and_removed_across_reloads() -> ReloadResult<()> {
+        let (live, startup, registry, shutdown, meta, cluster_meta) = setup_live_pipelines();
+        let web = live.get("web").ok_or("missing bound HTTP listener")?;
+        let staged = Config::from_yaml(
             r#"
 listeners:
   - name: web
@@ -2067,44 +2059,33 @@ filter_chains:
             endpoints:
               - "10.0.0.1:5432"
 "#,
-        )
-        .unwrap();
-        let result = reload_pipelines(
-            &new_config,
-            &old_config,
-            &registry,
-            &live,
-            &meta,
-            &cluster_meta,
-            &shutdown,
-            None,
-            &empty_kv_stores(),
-            &empty_session_stores(),
-            &empty_slow_start_registry(),
-            &empty_subrequest_client(),
-            None,
-            &PipelineComposition::default(),
-            None,
-        );
+        )?;
+        let mut edited = staged.clone();
+        let db = edited
+            .listeners
+            .iter_mut()
+            .find(|listener| listener.name == "db")
+            .ok_or("missing staged listener")?;
+        db.tcp_session_timeout_ms = Some(1_000);
 
-        assert!(
-            result.is_ok(),
-            "adding a TCP listener next to a bound HTTP one is accepted: {result:?}"
-        );
-        assert_ne!(
-            Arc::as_ptr(&live.get("web").unwrap().load()),
-            old_web_ptr,
-            "the bound HTTP listener receives its rebuilt pipeline"
-        );
-        assert!(
-            live.get("db").is_none(),
-            "the new TCP listener has no handler to serve it until restart"
-        );
-        assert_eq!(
-            meta.load().get("db").map(|entry| entry.protocol),
-            Some(ProtocolKind::Tcp),
-            "the accepted reload publishes the new listener's metadata"
-        );
+        for (previous, next, expected) in [
+            (&startup, &staged, Some(ProtocolKind::Tcp)),
+            (&staged, &edited, Some(ProtocolKind::Tcp)),
+            (&edited, &startup, None),
+        ] {
+            let before = web.load_full();
+            reload_tcp(next, previous, &registry, &live, &meta, &cluster_meta, &shutdown, None)?;
+
+            assert!(!Arc::ptr_eq(&before, &web.load()), "the HTTP pipeline must be rebuilt");
+            assert!(live.get("db").is_none(), "the TCP listener stays unbound until restart");
+            assert_eq!(
+                meta.load().get("db").map(|entry| entry.protocol),
+                expected,
+                "metadata must reflect the accepted configuration"
+            );
+        }
+
+        Ok(())
     }
 
     #[test]
