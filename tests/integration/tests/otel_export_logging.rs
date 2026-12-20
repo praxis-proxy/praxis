@@ -58,12 +58,47 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn sdk_diagnostics_stay_out_of_exported_request_spans() -> Result<(), Box<dyn Error>> {
+        if std::env::var_os(CHILD).is_none() {
+            let logs = run_child("tests::sdk_diagnostics_stay_out_of_exported_request_spans")?;
+            assert!(
+                logs.contains("SDK queue is full"),
+                "process log must retain SDK diagnostics"
+            );
+            return Ok(());
+        }
+
+        let (exports, _runtime, collector_port) = start_collector()?;
+        let config = Config::from_yaml(&proxy_config(free_port(), collector_port))?;
+        let _tracing = praxis_core::logging::init_tracing(&config)?;
+        tracing::info_span!("http_request").in_scope(|| {
+            tracing::warn!(target: "opentelemetry_sdk", "SDK queue is full");
+            tracing::info!("request accepted");
+        });
+
+        let batch = exports.recv_timeout(Duration::from_secs(15))?;
+        let request = batch
+            .resource_spans
+            .iter()
+            .flat_map(|resource| &resource.scope_spans)
+            .flat_map(|scope| &scope.spans)
+            .find(|span| span.name == "http_request")
+            .ok_or("request span missing")?;
+        let events: Vec<_> = request.events.iter().map(|event| event.name.as_str()).collect();
+        assert_eq!(events, ["request accepted"]);
+        Ok(())
+    }
+
     // ---------------------------------------------------------------------------
     // Test Utilities
     // ---------------------------------------------------------------------------
 
+    /// Authenticated export attempts received by the local collector.
+    type Exports = mpsc::Receiver<ExportTraceServiceRequest>;
+
     /// Collector that rejects every span export and reports attempts with the credential.
-    struct RejectingCollector(mpsc::Sender<()>);
+    struct RejectingCollector(mpsc::Sender<ExportTraceServiceRequest>);
 
     #[tonic::async_trait]
     impl TraceService for RejectingCollector {
@@ -74,7 +109,7 @@ mod tests {
             if let Some(token) = request.metadata().get("x-collector-token")
                 && token == COLLECTOR_TOKEN
             {
-                let _notified = self.0.send(());
+                let _notified = self.0.send(request.into_inner());
                 return Err(tonic::Status::unauthenticated(format!(
                     "collector rejected {COLLECTOR_TOKEN}"
                 )));
@@ -84,7 +119,7 @@ mod tests {
     }
 
     /// Serve a collector on a port that stays bound from reservation to shutdown.
-    fn start_collector() -> io::Result<(mpsc::Receiver<()>, tokio::runtime::Runtime, u16)> {
+    fn start_collector() -> io::Result<(Exports, tokio::runtime::Runtime, u16)> {
         let (notifications, rejected) = mpsc::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -153,7 +188,7 @@ mod tests {
         }
 
         for _ in 0..3 {
-            rejected.recv_timeout(Duration::from_secs(15))?;
+            let _batch = rejected.recv_timeout(Duration::from_secs(15))?;
         }
         tracing::info!("{RUNTIME_END}");
         Ok(())
