@@ -109,6 +109,8 @@ fn breaker_covers(pf: &PipelineFilter, cluster: &str) -> bool {
 
 /// Filters to look for: does a `sink` run after a `source` on some path?
 struct Precedence<'a> {
+    /// Upper bound on visits to each top-level filter.
+    visits: Vec<u32>,
     /// Filter whose effect may carry forward.
     source: &'a dyn Fn(&PipelineFilter) -> bool,
     /// Filter that must not run after a source.
@@ -121,8 +123,13 @@ struct Precedence<'a> {
 
 impl<'a> Precedence<'a> {
     /// Look for `sink` filters running after `source` filters.
-    fn new(source: &'a dyn Fn(&PipelineFilter) -> bool, sink: &'a dyn Fn(&PipelineFilter) -> bool) -> Self {
+    fn new(
+        filters: &[PipelineFilter],
+        source: &'a dyn Fn(&PipelineFilter) -> bool,
+        sink: &'a dyn Fn(&PipelineFilter) -> bool,
+    ) -> Self {
         Self {
+            visits: visit_limits(filters),
             source,
             sink,
             record: Cell::new(false),
@@ -143,7 +150,7 @@ fn source_may_precede_sink(
     source: &dyn Fn(&PipelineFilter) -> bool,
     sink: &dyn Fn(&PipelineFilter) -> bool,
 ) -> bool {
-    let precedence = &Precedence::new(source, sink);
+    let precedence = &Precedence::new(filters, source, sink);
     let states = compute_top_level_states(filters, precedence);
     let mut edges = Vec::new();
     precedence.record.set(true);
@@ -224,6 +231,31 @@ fn continuing_branches(pf: &PipelineFilter) -> Option<impl Iterator<Item = &Reso
     }))
 }
 
+/// Only a top-level backward jump can revisit a nested host. Each such
+/// branch has one shared budget across all visits to its enclosing filter.
+fn visit_limits(filters: &[PipelineFilter]) -> Vec<u32> {
+    let mut visits = vec![1_u32; filters.len()];
+    for (index, host) in filters.iter().enumerate() {
+        let Some(branches) = continuing_branches(host) else {
+            continue;
+        };
+        for branch in branches {
+            if let RejoinTarget::ReEnter(start) = branch.rejoin
+                && let Some(span) = visits.get_mut(start..=index)
+            {
+                let budget = branch.max_iterations.unwrap_or(u32::MAX);
+                for count in span {
+                    *count = count.saturating_add(budget);
+                }
+            }
+            if branch.condition.is_none() && matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal) {
+                break;
+            }
+        }
+    }
+    visits
+}
+
 /// Outgoing `(target, source_may_have_run)` edges of a top-level filter.
 fn top_level_edges(
     index: usize,
@@ -240,9 +272,10 @@ fn top_level_edges(
     let Some(branches) = continuing_branches(pf) else {
         return;
     };
+    let visits = precedence.visits.get(index).copied().unwrap_or(1);
     let mut carry = seen_in || (precedence.source)(pf);
     for branch in branches {
-        let branch_seen = chain_exit(&branch.filters, carry, precedence);
+        let branch_seen = chain_exit(branch, carry, precedence, visits);
         match branch.rejoin {
             RejoinTarget::Next => match branch_seen {
                 Some(seen) => carry = seen,
@@ -266,13 +299,14 @@ fn top_level_edges(
 
 /// State at the end of a branch sub-chain entered with `seen_in`, or `None`
 /// when every path through it ends the request.
-fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence<'_>) -> Option<bool> {
+fn chain_exit(branch: &ResolvedBranch, seen_in: bool, precedence: &Precedence<'_>, visits: u32) -> Option<bool> {
+    let visits = branch.max_iterations.map_or(visits, |limit| visits.min(limit));
     let mut carry = seen_in;
-    for pf in filters {
+    for pf in &branch.filters {
         flag_sink(pf, carry, precedence);
         let skipped = (!pf.conditions.is_empty()).then_some(carry);
         let entry = carry || (precedence.source)(pf);
-        carry = join(skipped, nested_branches_exit(pf, entry, precedence))?;
+        carry = join(skipped, nested_branches_exit(pf, entry, precedence, visits))?;
     }
     Some(carry)
 }
@@ -280,12 +314,12 @@ fn chain_exit(filters: &[PipelineFilter], seen_in: bool, precedence: &Precedence
 /// State leaving a nested host, or `None` when every path ends the request.
 /// Nested `SkipTo`/`ReEnter` continue at the next filter; a nested `Terminal`
 /// ends the path.
-fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precedence<'_>) -> Option<bool> {
+fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precedence<'_>, visits: u32) -> Option<bool> {
     let mut carry = Some(entry);
     let mut exit = None;
     for branch in continuing_branches(host)? {
         let Some(current) = carry else { break };
-        let branch_seen = chain_exit(&branch.filters, current, precedence);
+        let branch_seen = chain_exit(branch, current, precedence, visits);
         match branch.rejoin {
             RejoinTarget::Next if branch.condition.is_none() => carry = branch_seen,
             RejoinTarget::Next => carry = join(carry, branch_seen),
@@ -298,8 +332,9 @@ fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precede
                 exit = join(exit, branch_seen);
                 // Once the limit is spent, the executor skips this branch
                 // before running its filters and tries the next sibling.
-                let bounded = matches!(branch.rejoin, RejoinTarget::ReEnter(_)) && branch.max_iterations.is_some();
-                if !bounded && branch.condition.is_none() {
+                let exhaustible = matches!(branch.rejoin, RejoinTarget::ReEnter(_))
+                    && branch.max_iterations.is_some_and(|limit| visits > limit);
+                if !exhaustible && branch.condition.is_none() {
                     carry = None;
                 }
             },
@@ -407,7 +442,12 @@ mod tests {
 
     #[test]
     fn bounded_nested_reentry_can_reach_a_sibling_breaker_after_exhaustion() {
-        for limit in [None, Some(1)] {
+        for (outer_limit, limit, reaches) in [
+            (1, Some(1), false),
+            (2, Some(1), true),
+            (2, Some(2), false),
+            (2, None, false),
+        ] {
             let mut reenter = make_branch_with_filters("retry", vec![]);
             reenter.rejoin = RejoinTarget::ReEnter(0);
             reenter.max_iterations = limit;
@@ -419,14 +459,14 @@ mod tests {
             let mut host = noop_filter("wrapper");
             let mut outer = make_branch_with_filters("outer", vec![nested]);
             outer.rejoin = RejoinTarget::ReEnter(0);
-            outer.max_iterations = Some(2);
+            outer.max_iterations = Some(outer_limit);
             host.branches.push(outer);
             let hit = source_may_precede_sink(
                 &[host, noop_filter("load_balancer")],
                 &|pf| pf.filter.name() == "circuit_breaker",
                 &|pf| pf.filter.name() == "load_balancer",
             );
-            assert_eq!(hit, limit.is_some());
+            assert_eq!(hit, reaches);
         }
     }
 
