@@ -147,16 +147,18 @@ fn backend(status: u16) -> (BackendGuard, RequestLog) {
 fn completed_metrics(admin: &str, cluster: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     let label = format!("cluster=\"{cluster}\"");
-    loop {
+    let scrape = || {
         let (status, body) = http_get(admin, "/metrics", None);
         assert_eq!(status, 200, "scrape");
-        let samples = body
-            .lines()
+        body.lines()
             .filter(|line| line.contains(&label))
             .collect::<Vec<_>>()
-            .join("\n");
-        if count(&samples, "praxis_http_requests_total", "") > 0 {
-            return samples;
+            .join("\n")
+    };
+    loop {
+        if count(&scrape(), "praxis_http_requests_total", "") > 0 {
+            // The first scrape can span updates to different counter shards.
+            return scrape();
         }
         assert!(Instant::now() < deadline, "missing request completion for {cluster}");
         std::thread::sleep(Duration::from_millis(25));
