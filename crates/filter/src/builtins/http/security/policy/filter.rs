@@ -405,6 +405,13 @@ pub(super) enum ResponseCustomState {
 /// A request without a resolved subject has no policy session.
 /// The filter ignores `X-Session-Id` for session selection.
 ///
+/// A mapped claim selects the session for label storage. It leaves
+/// `agent.session_id` unset. For a Limitador binding that used that attribute,
+/// issue a nonempty string `session_id` claim on every applicable request,
+/// grant the plugin `read_claims` and bind `claim.session_id` after identity
+/// resolution. Include `subject.id` in the counter key to separate users who
+/// share a claim value. A missing or unreadable binding returns HTTP 400.
+///
 /// Header assertions project verified identity and mapped claims onto the wire.
 /// `assertions.request` sets upstream headers; `assertions.response` controls
 /// headers sent to the client. Incoming values for asserted names are removed
