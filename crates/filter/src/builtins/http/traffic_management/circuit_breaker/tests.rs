@@ -233,7 +233,7 @@ async fn successful_backup_does_not_clear_the_failed_primary_dial() {
     ctx.cluster = Some(Arc::from("backend"));
     ctx.current_filter_id = Some(0);
     drop(filter.on_request(&mut ctx).await.unwrap());
-    super::CircuitBreakerFilter::record_reselection_failure(&mut ctx.filter_state, "backend");
+    CircuitBreakerFilter::record_reselection_failure(&mut ctx.filter_state, "backend");
     ctx.cluster = Some(Arc::from("backup"));
     ctx.response_header = Some(&mut resp);
     drop(filter.on_response(&mut ctx).await.unwrap());
