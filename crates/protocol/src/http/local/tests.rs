@@ -720,6 +720,25 @@ async fn exact_limit_and_plus_one_are_enforced_before_handoff_and_after_filterin
     assert_eq!(result.response_bytes, 0);
 }
 
+#[tokio::test]
+async fn response_over_limit_after_commit_aborts_without_writing_the_tail() {
+    let state = State::default();
+    let mut owner = Fixture::owner(state.clone());
+    owner.response_bytes = 65_537;
+    owner.routes.first_mut().unwrap().response_limit = 65_536;
+    let pipeline = pipeline(vec![owner]);
+    let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+    assert_eq!(result.status, 200);
+    assert_eq!(result.outcome, LocalOutcome::LimitExceeded);
+    assert_eq!(result.response_bytes, 65_536);
+    let events = state.events();
+    for event in ["headers", "write", "abort"] {
+        assert_eq!(events.iter().filter(|seen| *seen == event).count(), 1, "{event}");
+    }
+    assert_eq!(state.inner.lock().unwrap().source_cancels, 1);
+    assert_complete(&state, 1);
+}
+
 #[test]
 fn counter_overflow_is_a_sticky_limit_violation() {
     let mut counter = LocalByteCounter::new(u64::MAX);
