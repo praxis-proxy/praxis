@@ -205,13 +205,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `runAsUser: 100` can change the primary group. If access depends on GID
   101, also set `runAsGroup: 101` where permitted or grant access to the
   pod's effective identity.
-  Keep mounted private TLS keys at mode `0600`, owned by the effective
-  UID. If old and new pods run as different UIDs during a rolling update,
+  Let each UID traverse the parent directories of its TLS keys and logs,
+  append to existing logs and write to directories where it creates logs.
+  Keep private keys at mode `0600`, owned by the effective UID.
+  If old and new pods run as different UIDs during a rolling update,
   mount a separate key file for each UID. With one shared file, stop old
   pods before changing ownership and restore the old owner before rollback.
   Verify key rotation on each version that remains in service.
-  Give each UID permission to append to existing access logs and traverse
-  parent directories. Creating logs also requires directory write access.
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
