@@ -163,6 +163,10 @@ jobs:
       - name: Set up Rust
         uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
+      - name: Test feature selection
+        if: matrix.target == 'check-features-pingora'
+        run: python3 -B -m unittest discover -s tests -p test_check_feature.py
+
       - name: Check each optional feature in isolation
         env:
           TARGET: ${{ matrix.target }}
