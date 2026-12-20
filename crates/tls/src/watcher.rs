@@ -152,13 +152,13 @@ impl ReloadSet {
         }
     }
 
-    /// Reload the material, returning whether all of it loaded.
-    fn reload(&self, inputs: &mut Vec<Option<[u8; 32]>>) -> bool {
+    /// Keep parsed upstream material private until the files have been rechecked.
+    fn reload(&self, inputs: &mut Vec<Option<[u8; 32]>>) -> Option<PendingReload<'_>> {
         match self {
             Self::Server(server) => {
                 let cert_ok = reload_cert(&server.current, &server.pair);
                 let verifier_ok = reload_client_verifier(server.verifier.as_ref());
-                cert_ok && verifier_ok
+                (cert_ok && verifier_ok).then_some(PendingReload::Server)
             },
             Self::Upstream(upstream) => reload_upstream(upstream, inputs),
         }
@@ -532,12 +532,13 @@ async fn reload_tracked_with<AfterLoad: FnOnce()>(
         ReloadSet::Server(_) => watched_file_hashes(set).await,
         ReloadSet::Upstream(_) => Vec::new(),
     };
-    if !reload_with_backoff(set, backoff_ms, &mut loaded) {
+    let Some(candidate) = reload_with_backoff(set, backoff_ms, &mut loaded) else {
         return false;
-    }
+    };
     after_load();
     let after = watched_file_hashes(set).await;
     if loaded == after {
+        candidate.publish();
         *file_hashes = loaded;
         true
     } else {
@@ -549,10 +550,14 @@ async fn reload_tracked_with<AfterLoad: FnOnce()>(
 /// Reload the watched material and update `backoff_ms`, returning whether it
 /// loaded. A failure is retried on the backoff timer, so a file caught
 /// mid-write heals without waiting for the next change.
-fn reload_with_backoff(set: &ReloadSet, backoff_ms: &mut u64, loaded: &mut Vec<Option<[u8; 32]>>) -> bool {
+fn reload_with_backoff<'slots>(
+    set: &'slots ReloadSet,
+    backoff_ms: &mut u64,
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Option<PendingReload<'slots>> {
     let reloaded = set.reload(loaded);
-    *backoff_ms = next_backoff(reloaded, *backoff_ms);
-    if !reloaded {
+    *backoff_ms = next_backoff(reloaded.is_some(), *backoff_ms);
+    if reloaded.is_none() {
         tracing::warn!(
             retry_in_ms = *backoff_ms,
             "TLS material reload failed; retrying after backoff"
@@ -718,14 +723,45 @@ fn verifier_extra_dirs(reload: Option<&ClientVerifierReload>) -> Vec<PathBuf> {
 // Upstream Reload
 // -----------------------------------------------------------------------------
 
-/// Reload an upstream cluster's material into its live slots.
-///
-/// Both configured materials are loaded and validated before either is
-/// published: a rotation whose identity parses but whose CA bundle does not
-/// leaves both slots on their previous values, so the proxy never serves a
-/// half-applied rotation while the retry backoff waits for the files to
-/// heal.
-fn reload_upstream(upstream: &UpstreamReload, loaded: &mut Vec<Option<[u8; 32]>>) -> bool {
+/// Upstream slots are updated only after a second read confirms the parsed inputs.
+enum PendingReload<'slots> {
+    /// Server certificates and verifiers use their existing independent reloads.
+    Server,
+    /// Validated material from the cluster's configured paths.
+    Upstream {
+        /// Live cluster slots.
+        upstream: &'slots UpstreamReload,
+        /// A replacement client identity when it changed.
+        identity: Option<Arc<CachedClientCert>>,
+        /// A parsed CA bundle when configured.
+        ca: Option<Arc<CachedCaCerts>>,
+    },
+}
+
+impl PendingReload<'_> {
+    /// Install only the changed material after confirming the disk snapshot.
+    fn publish(self) {
+        let Self::Upstream { upstream, identity, ca } = self else {
+            return;
+        };
+        if let (Some(slot), Some(material)) = (&upstream.client_cert, identity) {
+            slot.store(material);
+            tracing::info!("upstream client certificate hot-reloaded successfully");
+        }
+        if let (Some(slot), Some(material)) = (&upstream.ca, ca)
+            && slot.load().der_certs() != material.der_certs()
+        {
+            slot.store(material);
+            tracing::info!("upstream CA bundle hot-reloaded successfully");
+        }
+    }
+}
+
+/// Parse both upstream inputs before scheduling either slot for publication.
+fn reload_upstream<'slots>(
+    upstream: &'slots UpstreamReload,
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Option<PendingReload<'slots>> {
     let identity = match load_identity(upstream, loaded) {
         Ok(identity) => identity.filter(|next| {
             upstream
@@ -735,27 +771,17 @@ fn reload_upstream(upstream: &UpstreamReload, loaded: &mut Vec<Option<[u8; 32]>>
         }),
         Err(error) => {
             tracing::warn!(error = %error, "upstream client certificate reload failed, keeping previous material");
-            return false;
+            return None;
         },
     };
     let ca = match load_ca(upstream, loaded) {
         Ok(ca) => ca,
         Err(error) => {
             tracing::warn!(error = %error, identity_changed = identity.is_some(), "upstream CA bundle reload failed, keeping previous material");
-            return false;
+            return None;
         },
     };
-    if let (Some(slot), Some(material)) = (&upstream.client_cert, identity) {
-        slot.store(material);
-        tracing::info!("upstream client certificate hot-reloaded successfully");
-    }
-    if let (Some(slot), Some(material)) = (&upstream.ca, ca)
-        && slot.load().der_certs() != material.der_certs()
-    {
-        slot.store(material);
-        tracing::info!("upstream CA bundle hot-reloaded successfully");
-    }
-    true
+    (!loaded.contains(&None)).then_some(PendingReload::Upstream { upstream, identity, ca })
 }
 
 /// Use the same digest as the polling path on a loader's in-memory input.
@@ -960,12 +986,12 @@ mod tests {
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "one fixture drives the partial failure and the repair through both slots"
     )]
-    fn reload_upstream_publishes_neither_material_on_a_partial_failure() {
+    async fn reload_upstream_publishes_neither_material_on_a_partial_failure() {
         crate::test_utils::ensure_crypto_provider();
         let certs = gen_test_certs();
         let ca = crate::test_utils::gen_ca_file();
@@ -1001,15 +1027,15 @@ mod tests {
         let before_identity = identity_slot.load_full();
         let before_ca = ca_slot.load_full();
 
+        let set = ReloadSet::Upstream(upstream);
+        let mut backoff = 0;
         let mut loaded = Vec::new();
         assert!(
-            reload_upstream(&upstream, &mut loaded),
+            reload_tracked(&set, &mut backoff, &mut loaded).await,
             "an unchanged first poll succeeds"
         );
         let files = || {
-            upstream
-                .paths
-                .watched()
+            set.watched_paths()
                 .iter()
                 .map(|path| file_digest(path))
                 .collect::<Vec<_>>()
@@ -1026,7 +1052,7 @@ mod tests {
         std::fs::copy(&rotated.key_path, &key_path).expect("rotate the key");
         std::fs::write(&ca_path, "not a CA").expect("break the CA");
         assert!(
-            !reload_upstream(&upstream, &mut Vec::new()),
+            !reload_tracked(&set, &mut backoff, &mut loaded).await,
             "a half-readable rotation must fail the reload"
         );
         assert!(
@@ -1043,7 +1069,7 @@ mod tests {
         std::fs::copy(&replacement.ca_path, &ca_path).expect("repair the CA");
         loaded.clear();
         assert!(
-            reload_upstream(&upstream, &mut loaded),
+            reload_tracked(&set, &mut backoff, &mut loaded).await,
             "a fully readable rotation must succeed"
         );
         assert_ne!(loaded, initial, "a transient load cannot claim the old baseline");
@@ -1089,6 +1115,20 @@ mod tests {
             expected.der_certs(),
             "the fixture must rotate the CA"
         );
+        // A candidate contradicted by the post-load read must never reach the slot.
+        let original_bytes = std::fs::read(ca_path).unwrap();
+        let initial = vec![file_digest(ca_path)];
+        let mut baseline = initial.clone();
+        let mut backoff = 0;
+        std::fs::copy(&replacement.ca_path, ca_path).unwrap();
+        let accepted = reload_tracked_with(&set, &mut backoff, &mut baseline, || {
+            std::fs::write(ca_path, original_bytes).unwrap();
+        })
+        .await;
+        assert!(!accepted);
+        assert_eq!(baseline, initial);
+        assert!(Arc::ptr_eq(&before, &ca_slot.load_full()));
+
         let (notifications, events) = mpsc::channel(1);
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(watch_events(set, vec![file_digest(ca_path)], shutdown, events));
