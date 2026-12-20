@@ -12,9 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 
-use super::config::EvictionPolicy;
+use super::{ObservedBinding, config::EvictionPolicy};
 
 /// Maximum second chances granted per eviction under the LRU policy.
 /// Bounds the per-insert eviction cost independent of store size: an
@@ -140,6 +140,24 @@ impl SessionStore {
         }
     }
 
+    /// Refresh or replace only the binding this request observed. A late
+    /// response cannot overwrite a winner or resurrect an expired session.
+    /// Return whether the key is still live and its cookie can be renewed.
+    pub(super) fn rebind(&self, binding: &ObservedBinding, endpoint: &Arc<str>) -> bool {
+        let Some(mut entry) = self.map.get_mut(binding.key.as_str()) else {
+            return false;
+        };
+        let now = Instant::now();
+        if now.duration_since(entry.last_accessed) >= self.ttl {
+            return false;
+        }
+        if entry.endpoint == binding.endpoint {
+            entry.endpoint = Arc::clone(endpoint);
+            entry.last_accessed = now;
+        }
+        true
+    }
+
     /// Insert or update a session mapping.
     ///
     /// If at capacity and the key is new, evicts one entry according to policy.
@@ -154,6 +172,18 @@ impl SessionStore {
             existing.last_accessed = Instant::now();
             return;
         }
+        self.insert_new(key, endpoint);
+    }
+
+    /// Two simultaneous misses for the same key must keep the first binding.
+    pub(super) fn bind_if_absent(&self, key: &str, endpoint: Arc<str>) {
+        if !self.map.contains_key(key) {
+            self.insert_new(key, endpoint);
+        }
+    }
+
+    /// Make space and claim a vacant key, rechecking under the shard lock.
+    fn insert_new(&self, key: &str, endpoint: Arc<str>) {
         self.maybe_sweep(Instant::now());
 
         // Evict until under the bound: a concurrent-put race can leave the
@@ -173,15 +203,15 @@ impl SessionStore {
         // update callers pass a borrow and allocate nothing.
         let key: Arc<str> = Arc::from(key);
         let queued_key = Arc::clone(&key);
-        self.map.insert(
-            key,
-            SessionEntry {
-                endpoint,
-                last_accessed: now,
-                enqueued_at: now,
-                generation,
-            },
-        );
+        let Entry::Vacant(slot) = self.map.entry(key) else {
+            return;
+        };
+        drop(slot.insert(SessionEntry {
+            endpoint,
+            last_accessed: now,
+            enqueued_at: now,
+            generation,
+        }));
         // Enqueue after the insert so evict_one's lazy-discard invariant
         // (every queued key was in the map at enqueue time) holds. The
         // queue lock is never taken while holding a map shard guard.
@@ -527,6 +557,22 @@ mod tests {
         thread::sleep(Duration::from_millis(5));
         assert!(store.get("sess1").is_none());
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn rebind_cannot_restore_a_missing_or_expired_key() {
+        let store = SessionStore::new(100, Duration::ZERO, EvictionPolicy::Lru);
+        let observed = ObservedBinding {
+            key: "session".into(),
+            endpoint: Arc::from("10.0.0.1:80"),
+        };
+        let replacement = Arc::from("10.0.0.2:80");
+        assert!(!store.rebind(&observed, &replacement), "missing key must stay absent");
+        assert!(store.is_empty());
+
+        store.put(&observed.key, Arc::clone(&observed.endpoint));
+        assert!(!store.rebind(&observed, &replacement), "expired key cannot renew");
+        assert!(store.get(&observed.key).is_none());
     }
 
     #[test]

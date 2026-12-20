@@ -226,6 +226,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
 
+- After a reload removes an endpoint from an inline `load_balancer` cluster,
+  `sticky_sessions` routes existing sessions to a current endpoint and
+  restores affinity there, even without health checks.
+
 - HTTP upstreams fall back across the addresses their name resolves to. When
   a TCP connect is refused, has no route, or times out, the next checked
   address is dialed within the attempt's connect budget

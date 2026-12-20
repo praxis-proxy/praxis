@@ -584,6 +584,42 @@ async fn endpoint_authority_reselection_names_the_new_endpoint() {
 }
 
 #[tokio::test]
+async fn sticky_pins_follow_inline_membership_even_when_health_tracks_other_endpoints() -> Result<(), crate::FilterError>
+{
+    let first = "127.0.0.1:8080";
+    let second = "127.0.0.1:8081";
+    let retired = "127.0.0.1:8082";
+    let lb = LoadBalancerFilter::new(&[test_cluster("web", &[first, second])]);
+    let registry = health_registry("web", &[retired, first], &[]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+
+    for (pinned, expected, index) in [
+        (second, second, None),
+        (first, first, Some(1)),
+        (retired, first, Some(1)),
+    ] {
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("web"));
+        ctx.health_registry = Some(&registry);
+        ctx.pinned_endpoint_address = Some(Arc::from(pinned));
+
+        drop(lb.on_request(&mut ctx).await?);
+
+        assert_eq!(ctx.upstream_addr(), Some(expected), "wrong selection for pin {pinned}");
+        assert_eq!(
+            ctx.selected_endpoint_index, index,
+            "health must track the serving address"
+        );
+        assert_eq!(
+            ctx.endpoint_lease.is_some(),
+            pinned == retired,
+            "only a new pick takes a lease"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn endpoint_authority_names_a_pinned_endpoint() {
     let lb = LoadBalancerFilter::new(&[endpoint_authority_cluster("mixed", &["api-a.example.com:8080"])]);
     let req = crate::test_utils::make_request(http::Method::GET, "/");

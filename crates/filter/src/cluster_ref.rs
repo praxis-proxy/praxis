@@ -54,9 +54,6 @@ struct ClusterRefInner {
     /// Interned cluster name, used as `ctx.cluster` and the health key.
     name: Arc<str>,
 
-    /// The cluster's endpoint addresses, as configured, for pinned callouts.
-    endpoints: Box<[Arc<str>]>,
-
     /// Resolved cluster state, built by the load balancer's own constructor.
     entry: ClusterEntry,
 
@@ -98,11 +95,6 @@ impl ClusterRef {
         Ok(Self {
             inner: Arc::new(ClusterRefInner {
                 name: Arc::clone(&cluster.name),
-                endpoints: cluster
-                    .endpoints
-                    .iter()
-                    .map(|endpoint| Arc::from(endpoint.address()))
-                    .collect(),
                 entry: build_cluster_entry(cluster)?,
                 #[cfg(feature = "slow-start")]
                 ramp: crate::load_balancing::slow_start::binding_for_cluster(cluster),
@@ -209,10 +201,8 @@ impl ClusterRef {
     /// Returns [`FilterError`] when `endpoint` is not one of the cluster's
     /// endpoints, for example after a config reload removed it.
     pub(crate) fn endpoint(&self, endpoint: &str) -> Result<Arc<str>, FilterError> {
-        self.inner
-            .endpoints
-            .iter()
-            .find(|candidate| candidate.as_ref() == endpoint)
+        self.entry()
+            .endpoint(endpoint)
             .map(Arc::clone)
             .ok_or_else(|| -> FilterError {
                 format!(

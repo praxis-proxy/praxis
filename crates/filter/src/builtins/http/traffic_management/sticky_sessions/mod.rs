@@ -52,7 +52,15 @@ use crate::{
     filter::{HttpFilter, HttpFilterContext},
 };
 
-/// Metadata key for the session identifier extracted from the request.
+/// Binding seen by this filter invocation before the upstream attempt.
+struct ObservedBinding {
+    /// Identifier from the original request, before any header rewrites.
+    key: String,
+    /// Store owner that this response is allowed to replace.
+    endpoint: Arc<str>,
+}
+
+/// Metadata key for an unbound session identifier extracted from the request.
 const META_SESSION_KEY: &str = "sticky_sessions.session_key";
 /// Maximum allowed session key length (bytes) to prevent memory exhaustion.
 const MAX_SESSION_KEY_LEN: usize = 256;
@@ -188,36 +196,20 @@ impl StickySessionsFilter {
             .unwrap_or(true)
     }
 
-    /// Try to route to an existing pinned endpoint for the given session.
-    ///
-    /// Returns `true` if the request was routed (caller should short-circuit),
-    /// `false` if no usable binding exists.
+    /// Offer a known endpoint to the balancer unless health requires failover.
     fn apply_pinned_route(
         cfg: &ClusterSessionConfig,
         ctx: &mut HttpFilterContext<'_>,
-        store: &SessionStore,
         cluster_name: &str,
-        session_key: &str,
-    ) -> bool {
-        let Some(endpoint) = store.get(session_key) else {
-            return false;
-        };
-        if Self::is_endpoint_healthy(ctx, cluster_name, &endpoint) {
-            debug!(cluster = %cluster_name, session = %session_key, endpoint = %endpoint, "session affinity hit: routing to pinned endpoint");
-            ctx.pinned_endpoint_address = Some(endpoint);
-            return true;
+        binding: &ObservedBinding,
+    ) {
+        let endpoint = &binding.endpoint;
+        if cfg.failover && !Self::is_endpoint_healthy(ctx, cluster_name, endpoint) {
+            debug!(cluster = %cluster_name, session = %binding.key, %endpoint, "pinned endpoint unhealthy, failing over");
+            return;
         }
-        if cfg.failover {
-            // Keep the stale binding: the response phase re-pins this key to
-            // the endpoint the load balancer actually served, and only keys
-            // already present in the store are ever re-pinned.
-            debug!(cluster = %cluster_name, session = %session_key, endpoint = %endpoint, "pinned endpoint unhealthy, failing over");
-            false
-        } else {
-            debug!(cluster = %cluster_name, session = %session_key, endpoint = %endpoint, "pinned endpoint unhealthy, failover disabled — routing anyway");
-            ctx.pinned_endpoint_address = Some(endpoint);
-            true
-        }
+        debug!(cluster = %cluster_name, session = %binding.key, %endpoint, "routing to pinned endpoint");
+        ctx.pinned_endpoint_address = Some(Arc::clone(endpoint));
     }
 
     /// Handle response for cookie-type persistence.
@@ -235,20 +227,18 @@ impl StickySessionsFilter {
         }
 
         let cookie_name = cfg.persistence.cookie_name().unwrap_or("_praxis_route");
-        // A client-supplied cookie value is adopted only when it is already
-        // bound in the store (an established session, possibly failing over);
-        // any unknown value gets a fresh server-minted ID. Adopting unknown
-        // client values would let an attacker flood the store with arbitrary
-        // keys and evict legitimate sessions.
-        let session_key = ctx
-            .filter_metadata
-            .get(META_SESSION_KEY)
-            .map(String::from)
-            .or_else(|| Self::find_request_cookie(ctx, cookie_name))
-            .filter(|key| store.get(key).is_some())
-            .unwrap_or_else(generate_session_id);
-
-        store.put(&session_key, Arc::clone(endpoint));
+        // Renew the same cookie even when another response has already
+        // moved its binding. Unknown client values never become store keys.
+        let minted;
+        let session_key = if let Some(binding) = ctx.get_filter_state::<ObservedBinding>()
+            && store.rebind(binding, endpoint)
+        {
+            &binding.key
+        } else {
+            minted = generate_session_id();
+            store.put(&minted, Arc::clone(endpoint));
+            &minted
+        };
 
         let default_attrs;
         let cookie_attrs = if let Some(attrs) = cfg.persistence.cookie_attributes() {
@@ -257,7 +247,7 @@ impl StickySessionsFilter {
             default_attrs = CookieAttributes::default();
             &default_attrs
         };
-        let set_cookie = cookie::build_set_cookie(cookie_name, &session_key, cookie_attrs, cfg.ttl_secs);
+        let set_cookie = cookie::build_set_cookie(cookie_name, session_key, cookie_attrs, cfg.ttl_secs);
 
         if let Some(resp) = ctx.response_header.as_mut()
             && let Ok(val) = http::header::HeaderValue::from_str(&set_cookie)
@@ -314,43 +304,41 @@ impl StickySessionsFilter {
                     endpoint = %endpoint,
                     "learned session binding from upstream"
                 );
-                store.put(session_id, Arc::clone(endpoint));
+                store.bind_if_absent(session_id, Arc::clone(endpoint));
                 return;
             }
         }
 
-        // Nothing learned from this response. If the client presented a key
-        // that is already bound (e.g. its pinned endpoint just failed over),
-        // re-pin that existing binding to the endpoint that actually served —
-        // backends set their session cookie once, so failed-over sessions
-        // would otherwise bounce on every request. Only keys already in the
-        // store are re-pinned; unknown client values are never adopted.
-        if let Some(session_key) = ctx.filter_metadata.get(META_SESSION_KEY)
-            && let Some(current) = store.get(session_key)
-            && current != *endpoint
+        // A backend need only set its session cookie once. Re-pin that
+        // established session after failover unless another response won.
+        if let Some(binding) = ctx.get_filter_state::<ObservedBinding>()
+            && binding.endpoint != *endpoint
         {
-            debug!(
-                session_id = %session_key,
-                endpoint = %endpoint,
-                "re-pinning existing session to serving endpoint after failover"
-            );
-            store.put(session_key, Arc::clone(endpoint));
+            store.rebind(binding, endpoint);
         }
+    }
+
+    /// Whether this exchange reached request forwarding on `endpoint`.
+    fn forwarded_to(ctx: &HttpFilterContext<'_>, endpoint: &str) -> bool {
+        ctx.upstream_reached
+            && ctx
+                .extensions
+                .get::<crate::UpstreamForwardedEndpoint>()
+                .is_some_and(|forwarded| forwarded.0.as_ref() == endpoint)
     }
 
     /// Handle response for header-type persistence.
     fn handle_header_response(ctx: &HttpFilterContext<'_>, store: &SessionStore, endpoint: &Arc<str>) {
-        let Some(session_key) = ctx.filter_metadata.get(META_SESSION_KEY) else {
-            return;
-        };
-        let forwarded_to_endpoint = ctx
-            .extensions
-            .get::<crate::UpstreamForwardedEndpoint>()
-            .is_some_and(|forwarded| forwarded.0 == *endpoint);
-        if !ctx.upstream_reached || !forwarded_to_endpoint {
+        if !Self::forwarded_to(ctx, endpoint) {
             return;
         }
-        store.put(session_key, Arc::clone(endpoint));
+        if let Some(binding) = ctx.get_filter_state::<ObservedBinding>() {
+            if binding.endpoint != *endpoint {
+                store.rebind(binding, endpoint);
+            }
+        } else if let Some(session_key) = ctx.filter_metadata.get(META_SESSION_KEY) {
+            store.bind_if_absent(session_key, Arc::clone(endpoint));
+        }
     }
 }
 
@@ -394,13 +382,18 @@ impl HttpFilter for StickySessionsFilter {
             return Ok(FilterAction::Continue);
         };
 
-        if Self::apply_pinned_route(cfg, ctx, &store, &cluster_name, &session_key) {
-            return Ok(FilterAction::Continue);
+        if let Some(endpoint) = store.get(&session_key) {
+            let binding = ObservedBinding {
+                key: session_key,
+                endpoint,
+            };
+            Self::apply_pinned_route(cfg, ctx, &cluster_name, &binding);
+            ctx.insert_filter_state(binding);
+        } else {
+            ctx.filter_metadata
+                .insert(META_SESSION_KEY, session_key)
+                .unwrap_or_else(FilterMetadata::log_loss);
         }
-
-        ctx.filter_metadata
-            .insert(META_SESSION_KEY, session_key)
-            .unwrap_or_else(FilterMetadata::log_loss);
 
         Ok(FilterAction::Continue)
     }
@@ -420,6 +413,16 @@ impl HttpFilter for StickySessionsFilter {
             Some(u) => Arc::clone(&u.address),
             None => return Ok(FilterAction::Continue),
         };
+
+        // Lease cleanup can precede the response hooks after a hedge.
+        // Compare the request-time pin to the final endpoint instead.
+        if ctx
+            .get_filter_state::<ObservedBinding>()
+            .is_some_and(|binding| binding.endpoint != endpoint)
+            && !Self::forwarded_to(ctx, &endpoint)
+        {
+            return Ok(FilterAction::Continue);
+        }
 
         match &cfg.persistence {
             PersistenceConfig::Cookie { .. } => Self::handle_cookie_response(cfg, ctx, &store, &endpoint),

@@ -341,6 +341,7 @@ filter_chains:
             load_balancer_strategy: round_robin
             endpoints: ["127.0.0.1:{first_port}", "127.0.0.1:{second_port}"]
       - filter: headers
+        request_remove: [X-Session-Id]
         response_set:
           - name: X-Reload-Marker
             value: "{marker}"
@@ -394,6 +395,51 @@ fn unchanged_reload_retains_header_binding_without_old_request() {
         parse_body(&retained),
         "reload-first",
         "zero-overlap reload must retain the preexisting binding"
+    );
+}
+
+#[test]
+fn reload_rebinds_header_session_when_inline_endpoint_is_removed() {
+    use std::sync::atomic::Ordering;
+
+    let (retired, hits) = start_request_counting_backend("retired");
+    let alternate = start_backend_with_shutdown("alternate");
+    let replacement = start_backend_with_shutdown("replacement");
+    let proxy_port = free_port();
+    let initial = header_reload_yaml(proxy_port, retired.port(), alternate.port(), "v1");
+    let reloaded = header_reload_yaml(proxy_port, alternate.port(), replacement.port(), "v2");
+    let proxy = praxis_test_utils::start_reloadable_proxy(&initial);
+    let pinned = "GET /session HTTP/1.1\r\nHost: localhost\r\nX-Session-Id: retained\r\nConnection: close\r\n\r\n";
+    let unbound = "GET /session HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    assert_eq!(parse_body(&http_send(proxy.addr(), pinned)), "retired");
+    let probe = proxy.reload_until(
+        &reloaded,
+        || http_send(proxy.addr(), unbound),
+        |raw| {
+            parse_header_all(raw, "x-reload-marker")
+                .iter()
+                .any(|value| value == "v2")
+        },
+    );
+    assert_eq!(parse_header_all(&probe, "x-reload-marker"), ["v2"]);
+    assert_eq!(parse_body(&probe), "alternate");
+    let before = hits.load(Ordering::SeqCst);
+
+    assert_eq!(
+        parse_body(&http_send(proxy.addr(), pinned)),
+        "replacement",
+        "removed pin must fall back to round robin"
+    );
+    assert_eq!(
+        parse_body(&http_send(proxy.addr(), pinned)),
+        "replacement",
+        "the new binding must bypass the next round-robin pick"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        before,
+        "retired endpoint received a request"
     );
 }
 

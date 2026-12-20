@@ -117,9 +117,8 @@ impl EndpointAuthorities {
 
     /// The `Host` value for `address`.
     ///
-    /// An address outside the configured set (a session-affinity pin to an
-    /// endpoint a reload removed) is derived on the spot, so it still names
-    /// itself instead of sending the downstream `Host`.
+    /// An address outside the configured set still names itself. The caller
+    /// decides which addresses are eligible for selection.
     fn get(&self, address: &str) -> Option<HeaderValue> {
         if let Some(authority) = self.by_address.get(address) {
             return Some(authority.clone());
@@ -255,7 +254,7 @@ mod tests {
         assert_eq!(
             resolver.for_address("removed.example.com:8080").unwrap(),
             "removed.example.com:8080",
-            "a pinned address a reload removed should still name itself"
+            "the resolver should derive the authority independently of endpoint selection"
         );
         assert!(
             resolver.for_address("not an address").is_none(),
