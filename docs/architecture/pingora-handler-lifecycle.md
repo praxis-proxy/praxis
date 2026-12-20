@@ -305,7 +305,9 @@ Pingora connects to the backend.
    The status alone cannot identify which hop detected a loop. The breaker
    releases its slot when it sees the response head. A later body read error
    counts toward passive endpoint failure without changing that breaker
-   decision.
+   decision. A 508 releases a half-open probe slot without completing
+   recovery. The breaker waits for its probe timeout before admitting
+   another probe.
 
 Source: `upstream_request.rs`, `hop_by_hop.rs`,
 `via.rs`; reserved prefixes:
