@@ -146,7 +146,6 @@ impl LoadBalancerFilter {
     ///
     /// Mirrors the listener-level connection cap: `503` with `Retry-After: 1`,
     /// so a client backs off the same way whichever ceiling shed it.
-    #[must_use]
     pub fn cluster_overloaded(cluster: &Arc<str>) -> crate::Rejection {
         crate::metrics::record_cluster_overload_reject(SharedString::from(Arc::clone(cluster)));
         crate::Rejection::status(503)
