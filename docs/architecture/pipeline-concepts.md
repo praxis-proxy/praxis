@@ -50,10 +50,14 @@ FilterPipeline.filters = [
 ]
 ```
 
-The branch in `preprocessing` can rejoin at the `routing` entry in `main`
-because both chains share one pipeline. Each named rejoin target must be
-unique across all chains the listener references. A second entry named
-`routing` would fail the build with `rejoin target 'routing' is ambiguous`.
+The `shortcut_to_routing` branch in `preprocessing` targets `routing` in
+`main` because both chains share one pipeline. The jump requires the host
+filter to emit the result `status: fast_path`. The example's `headers`
+filter only adds `X-Preprocess`, so the branch stays inactive.
+
+Each named rejoin target must be unique across all chains the listener
+references. A second entry named `routing` would fail the build with
+`rejoin target 'routing' is ambiguous`.
 
 The construction sequence in `crates/server/src/pipelines.rs`:
 
