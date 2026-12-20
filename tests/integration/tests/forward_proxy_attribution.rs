@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Praxis Contributors
 
 #![forbid(unsafe_code)]
-#![cfg(all(feature = "forward-proxy", feature = "cloud-events-filter"))]
 
 //! Keep CONNECT attribution metrics isolated from other listeners in the shared suite.
 
