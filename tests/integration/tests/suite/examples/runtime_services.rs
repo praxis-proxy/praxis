@@ -25,6 +25,12 @@ use praxis_filter::{
     FilterAction, FilterError, FilterFactory, FilterRegistry, HttpFilter, HttpFilterContext, TerminalResponse,
 };
 use praxis_test_utils::free_port;
+#[cfg(feature = "udp-proxy")]
+use praxis_test_utils::udp::{Backend, listener_addr, receive, socket};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
 
 /// Marks the child process that owns the real server runtime.
 const CHILD_ENV: &str = "PRAXIS_RUNTIME_COMPOSITION_CHILD";
@@ -36,6 +42,111 @@ const GATE_ENV: &str = "PRAXIS_RUNTIME_COMPOSITION_GATE";
 const MODE_ENV: &str = "PRAXIS_RUNTIME_COMPOSITION_MODE";
 /// Maximum time allowed for each observable lifecycle transition.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[test]
+fn validation_does_not_start_embedding_services() {
+    let mut config = super::load_example_config("operations/runtime-services.yaml", 8080, Default::default());
+    let started = Arc::new(AtomicBool::new(false));
+    let worker = ValidationWorker(Arc::clone(&started));
+    let composition = ServerComposition::standard().add_runtime_service("validation-worker", worker);
+    praxis::validate_config_with_composition(&mut config, composition).expect("validate example composition");
+    assert!(!started.load(Ordering::Acquire));
+}
+
+#[test]
+fn dump_does_not_start_embedding_services() {
+    let started = Arc::new(AtomicBool::new(false));
+    let path = praxis_test_utils::example_config_path("operations/runtime-services.yaml");
+    let mut output = Vec::new();
+    ServerComposition::standard()
+        .add_runtime_service("validation-worker", ValidationWorker(Arc::clone(&started)))
+        .dump_config(Some(&path), &mut output)
+        .expect("dump embedded configuration");
+    assert!(!output.is_empty());
+    assert!(!started.load(Ordering::Acquire));
+}
+
+#[test]
+fn composed_runtime_services_gate_real_listeners_and_admin_readiness() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        run_server_child();
+        return;
+    }
+
+    run_scenario(Scenario::Success);
+    run_scenario(Scenario::Failure);
+    run_scenario(Scenario::PendingShutdown);
+    run_scenario(Scenario::PostReadyFailure);
+}
+
+#[cfg(feature = "udp-proxy")]
+#[test]
+fn udp_forwarding_waits_for_all_runtime_services() -> std::io::Result<()> {
+    let backend = Backend::bind("127.0.0.1:0")?;
+    let upstream = backend.socket.local_addr()?;
+    let listener = listener_addr()?;
+    let metrics = free_port();
+    let config = format!(
+        "listeners: [{{name: relay, protocol: udp, address: '{listener}', upstream: '{upstream}'}}]
+admin: {{metrics_address: '127.0.0.1:{metrics}'}}
+insecure_options: {{allow_private_upstreams: true, allow_root: true}}
+runtime: {{threads: 1}}
+shutdown_drain_delay_secs: 0
+shutdown_timeout_secs: 1"
+    );
+    let dir = tempfile::tempdir()?;
+    let gate = dir.path().join("ready");
+    let child = spawn_child(&config, &gate, Scenario::Success);
+    fs::write(gate.with_extension("second"), b"ready")?;
+    assert!(
+        wait_until(|| gate.with_extension("second.ack").exists()),
+        "second service did not initialize"
+    );
+    assert!(
+        wait_until(|| http_status(metrics, "/ready") == Some(503)),
+        "readiness must wait for both services"
+    );
+
+    let client = socket("127.0.0.1:0")?;
+    client.send_to(b"queued", listener)?;
+    assert!(
+        matches!(
+            backend.packets.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "the backend received a datagram before all services were ready"
+    );
+    fs::write(gate, b"ready")?;
+    let (payload, peer) = backend.next_packet()?;
+    assert_eq!(
+        payload, b"queued",
+        "the proxy must forward the queued datagram after readiness"
+    );
+    backend.socket.send_to(b"reply", peer)?;
+    assert_eq!(
+        receive(&client)?,
+        (b"reply".to_vec(), listener),
+        "queued client must receive the upstream reply"
+    );
+    assert!(
+        wait_until(|| http_status(metrics, "/ready") == Some(200)),
+        "ready services must release readiness"
+    );
+    assert!(
+        child.terminate().status.success(),
+        "ready child failed graceful shutdown"
+    );
+
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
 
 /// Initialization behavior exercised in a fresh child process.
 #[derive(Clone, Copy)]
@@ -174,17 +285,6 @@ impl RuntimeService for ValidationWorker {
     }
 }
 
-/// Validation resolves the example composition without starting its service.
-#[test]
-fn validation_does_not_start_embedding_services() {
-    let mut config = super::load_example_config("operations/runtime-services.yaml", 8080, Default::default());
-    let started = Arc::new(AtomicBool::new(false));
-    let worker = ValidationWorker(Arc::clone(&started));
-    let composition = ServerComposition::standard().add_runtime_service("validation-worker", worker);
-    praxis::validate_config_with_composition(&mut config, composition).expect("validate example composition");
-    assert!(!started.load(Ordering::Acquire));
-}
-
 /// Child process killed on panic unless explicitly terminated.
 struct ChildGuard {
     /// Running test child.
@@ -222,21 +322,6 @@ impl Drop for ChildGuard {
             drop(child.wait());
         }
     }
-}
-
-/// Prove composition registration, HTTP/TCP gating, admin readiness, failure,
-/// and graceful shutdown through the public serving entry point.
-#[test]
-fn composed_runtime_services_gate_real_listeners_and_admin_readiness() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        run_server_child();
-        return;
-    }
-
-    run_scenario(Scenario::Success);
-    run_scenario(Scenario::Failure);
-    run_scenario(Scenario::PendingShutdown);
-    run_scenario(Scenario::PostReadyFailure);
 }
 
 /// Run one lifecycle scenario in a fresh process so signals and global runtime

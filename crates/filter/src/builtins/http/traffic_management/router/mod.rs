@@ -44,7 +44,7 @@ use self::config::{
 };
 use self::{
     config::{RouterConfig, RouterRouteConfig},
-    matching::{PendingRouteHeaders, RouteHeaderSource, route_matches_request, should_stop_early, update_best_match},
+    matching::{PendingRouteHeaders, RouteHeaderSource, route_matches_request, route_path_len, update_best_match},
 };
 #[cfg(feature = "upstream-binding")]
 use crate::pipeline::catalog::ClusterApplicationCatalog;
@@ -289,15 +289,17 @@ impl RouterFilter {
     ) -> Option<&ResolvedRoute> {
         let mut best: Option<(matching::Specificity, &ResolvedRoute)> = None;
 
-        for resolved in &self.routes {
-            let route = &resolved.route;
+        let mut remaining = self.routes.iter();
+        while let Some(resolved) = remaining.next() {
             if !route_matches_request(resolved, path, host, req_headers, self.multi_level_subdomain_matching) {
                 continue;
             }
-            best = update_best_resolved(best, resolved);
-            if should_stop_early(best.map(|(s, r)| (s, &r.route)), route) {
-                break;
+
+            // For an empty path, a length-one catch-all can precede a length-zero exact match.
+            if best.is_none() && !path.is_empty() {
+                remaining = same_length_suffix(remaining.as_slice(), route_path_len(&resolved.route)).iter();
             }
+            best = update_best_resolved(best, resolved);
         }
 
         best.map(|(_, r)| r)
@@ -354,17 +356,21 @@ fn update_best_resolved<'a>(
     }
 }
 
-/// Sorts routes by specificity: exact paths first, then longest prefix.
+/// Equal-length peers may still win on exactness or constraints. All shorter routes follow them.
+fn same_length_suffix(suffix: &[ResolvedRoute], length: usize) -> &[ResolvedRoute] {
+    let same_length = |next: &ResolvedRoute| route_path_len(&next.route) == length;
+    if !suffix.first().is_some_and(same_length) {
+        return &[];
+    }
+    let end = suffix.partition_point(same_length);
+    suffix.split_at(end).0
+}
+
+/// Sort routes by descending effective length, with exact paths first within each length.
 fn sort_routes(routes: &mut [RouterRouteConfig]) {
     routes.sort_by(|a, b| {
-        let a_len = match &a.route.path_match {
-            PathMatch::Exact { path } => path.len(),
-            PathMatch::Prefix { path_prefix } => crate::path_match::path_prefix_specificity(path_prefix),
-        };
-        let b_len = match &b.route.path_match {
-            PathMatch::Exact { path } => path.len(),
-            PathMatch::Prefix { path_prefix } => crate::path_match::path_prefix_specificity(path_prefix),
-        };
+        let a_len = route_path_len(&a.route);
+        let b_len = route_path_len(&b.route);
         b_len.cmp(&a_len).then_with(|| {
             let a_exact = u8::from(a.route.path_match.is_exact());
             let b_exact = u8::from(b.route.path_match.is_exact());

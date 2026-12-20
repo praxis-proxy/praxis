@@ -10,7 +10,7 @@ use std::{
 
 use ppe::praxis_policy_core::{context::PluginContextTable, extensions::RequestExtension, identity::IdentityPayload};
 
-use super::request_facts::RequestFacts;
+use super::{request_facts::RequestFacts, routed_credential::CredentialState};
 use crate::filter::HttpFilterContext;
 
 // -----------------------------------------------------------------------------
@@ -36,6 +36,8 @@ pub(super) struct RequestState {
     pub(super) inference_model: Option<String>,
     /// Representation selected from this instance's final response head.
     pub(super) inference_response_kind: InferenceResponseKind,
+    /// The routed provider credential between evaluation and routing.
+    pub(super) credential: CredentialState,
     /// Upstream response headers captured after this filter's header-phase work.
     pub(super) response_headers: HashMap<String, String>,
     /// Upstream response status captured with [`Self::response_headers`].
@@ -44,6 +46,9 @@ pub(super) struct RequestState {
     pub(super) metadata_response_dispatch: MetadataResponseDispatch,
     /// Which rate-limit stages have run.
     pub(super) limits: LimitStages,
+    /// Whether any request body chunk delivered to this instance carried
+    /// bytes. A streamed body's end-of-stream call may carry none.
+    pub(super) request_body_seen: bool,
     /// The context table between hook invocations.
     table: TableSlot,
 }
@@ -89,11 +94,65 @@ enum Admission {
 
 /// The rate-limit stages that have run for this instance, each at most once.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent fact per stage; they are set and read individually, \
+              and several can be true for one request"
+)]
 pub(super) struct LimitStages {
     /// `ratelimit.pre_identity` ran.
     pub(super) pre_identity: bool,
     /// `ratelimit.post_identity` ran.
     pub(super) post_identity: bool,
+    /// `ratelimit.llm_input` ran.
+    pub(super) llm_input: bool,
+    /// `ratelimit.llm_input` ran and allowed the request. `llm_input` alone
+    /// is also set by a deny, so it cannot tell the two apart.
+    pub(super) llm_input_admitted: bool,
+    /// Where the `ratelimit.llm_output` report is in its lifecycle.
+    pub(super) llm_output: OutputReport,
+}
+
+/// Lifecycle of the one `ratelimit.llm_output` report a request may owe.
+///
+/// The report is armed at the final response head and sent from whichever
+/// path ends the request first. Moving from `Due` to `Sent` is the single
+/// transition that makes the report fire exactly once.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum OutputReport {
+    /// No report is owed: the request was not admitted, the upstream did
+    /// not answer with a non-streamed 2xx, or the head is not final yet.
+    #[default]
+    NotDue,
+    /// A report is owed and nothing has sent it.
+    Due,
+    /// A path claimed the report, so no other path may send it.
+    Sent,
+}
+
+impl OutputReport {
+    /// Record that a report is owed. Only a report that is not yet owed
+    /// becomes due, so a sent report is never reopened.
+    pub(super) fn arm(&mut self) {
+        if matches!(self, Self::NotDue) {
+            *self = Self::Due;
+        }
+    }
+
+    /// Claim the right to send the report. Returns `true` to exactly one
+    /// caller, and only when the report was due.
+    pub(super) fn claim(&mut self) -> bool {
+        let due = matches!(self, Self::Due);
+        if due {
+            *self = Self::Sent;
+        }
+        due
+    }
+
+    /// Whether a report is owed and still unsent.
+    pub(super) fn is_due(self) -> bool {
+        matches!(self, Self::Due)
+    }
 }
 
 /// Where the context table is between invocations.
@@ -128,6 +187,24 @@ impl RequestState {
         match std::mem::replace(&mut self.table, TableSlot::Lost) {
             TableSlot::Fresh => Ok(None),
             TableSlot::Held(table) => Ok(Some(table)),
+            TableSlot::Lost => Err(TableLost),
+        }
+    }
+
+    /// A copy of the table, leaving the slot as it was.
+    ///
+    /// A dispatch that times out loses the table it took. The caller keeps this
+    /// copy to put back, so a failed side report cannot break later hooks.
+    ///
+    /// # Errors
+    ///
+    /// [`TableLost`] when an earlier invocation never returned the table.
+    ///
+    /// [`TableLost`]: TableLost
+    pub(super) fn clone_table(&self) -> Result<Option<PluginContextTable>, TableLost> {
+        match &self.table {
+            TableSlot::Fresh => Ok(None),
+            TableSlot::Held(table) => Ok(Some(table.clone())),
             TableSlot::Lost => Err(TableLost),
         }
     }
@@ -215,7 +292,7 @@ pub(super) fn state_mut<'c>(ctx: &'c mut HttpFilterContext<'_>) -> &'c mut Reque
 mod tests {
     use http::Method;
 
-    use super::{IdentityPayload, PluginContextTable, RequestState, state, state_mut};
+    use super::{IdentityPayload, LimitStages, OutputReport, PluginContextTable, RequestState, state, state_mut};
     use crate::test_utils::{make_filter_context, make_request};
 
     #[test]
@@ -233,6 +310,22 @@ mod tests {
         );
         state_mut(&mut ctx).restore_table(PluginContextTable::new());
         assert!(matches!(state_mut(&mut ctx).take_table(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_cloned_table_leaves_the_slot_untouched() {
+        let mut state = RequestState::default();
+        assert!(matches!(state.clone_table(), Ok(None)), "no hook has run yet");
+        state.restore_table(PluginContextTable::new());
+        assert!(matches!(state.clone_table(), Ok(Some(_))), "a held table is copied");
+        assert!(
+            matches!(state.take_table(), Ok(Some(_))),
+            "cloning did not take the table out of the slot"
+        );
+        assert!(
+            state.clone_table().is_err(),
+            "a taken table reads as lost until restored"
+        );
     }
 
     #[test]
@@ -298,6 +391,50 @@ mod tests {
         state.admit();
         assert!(state.is_admitted());
         assert!(state.take_held_identity().is_none());
+    }
+
+    #[test]
+    fn a_report_that_was_never_armed_cannot_be_claimed() {
+        let mut report = OutputReport::default();
+        assert_eq!(report, OutputReport::NotDue, "a request owes no report by default");
+        assert!(!report.claim(), "nothing is owed, so nothing can be claimed");
+        assert_eq!(report, OutputReport::NotDue, "a failed claim changes nothing");
+    }
+
+    #[test]
+    fn an_armed_report_is_claimed_by_exactly_one_caller() {
+        let mut report = OutputReport::default();
+        report.arm();
+        assert!(report.is_due(), "arming makes the report due");
+        assert!(report.claim(), "the first claim owns the dispatch");
+        assert!(!report.claim(), "a second claim must not dispatch again");
+        assert_eq!(report, OutputReport::Sent);
+    }
+
+    #[test]
+    fn arming_never_reopens_a_sent_report() {
+        let mut report = OutputReport::default();
+        report.arm();
+        assert!(report.claim());
+        report.arm();
+        assert_eq!(report, OutputReport::Sent, "a late arm must not allow a second report");
+        assert!(!report.claim());
+    }
+
+    #[test]
+    fn arming_twice_still_owes_one_report() {
+        let mut report = OutputReport::default();
+        report.arm();
+        report.arm();
+        assert!(report.claim());
+        assert!(!report.claim(), "two arms are still one report");
+    }
+
+    #[test]
+    fn a_request_starts_unadmitted_with_no_report_owed() {
+        let stages = LimitStages::default();
+        assert!(!stages.llm_input_admitted, "admission is recorded only on an allow");
+        assert_eq!(stages.llm_output, OutputReport::NotDue);
     }
 
     /// An empty bearer identity.

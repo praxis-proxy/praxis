@@ -83,6 +83,13 @@ direct dispatch, IRR, retries, and selected-upstream adaptation. Use
 `declared_cluster_metadata`, and `nested_bound_upstream_readers` only for
 routing filters whose capabilities must be visible to pipeline validation.
 
+A router in any crate reports the upstream it chose by returning a
+`RouteDecisionPublisher` from `route_decision_publisher`; see
+[Route decisions](../architecture/upstream-binding.md#route-decisions). A
+filter that sets that upstream's credential declares `binds_route_credential`,
+and one that sets a credential of its own declares
+`injects_upstream_credential`, so validation can keep the two apart.
+
 A filter may declare both `request_body_access` (pre-read) and
 `bound_upstream_request_body_access` (the barrier). Core picks one effective
 phase per filter from whether it carries a `bound_upstream` request condition,
@@ -458,20 +465,22 @@ access but a global size limit is configured.
 ### Body Hooks
 
 ```rust
-// Async
 async fn on_request_body(
     &self, ctx: &mut HttpFilterContext<'_>,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> Result<FilterAction, FilterError>;
 
-// Sync (upstream constraint)
-fn on_response_body(
+async fn on_response_body(
     &self, ctx: &mut HttpFilterContext<'_>,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> Result<FilterAction, FilterError>;
 ```
+
+Timeouts, client-close cancellation, and what a response body hook can change
+after the response head is sent are in
+[Response Body Hooks](../architecture/payload-processing.md#response-body-hooks).
 
 Override `needs_request_context() -> true` to access request headers in body
 hooks.

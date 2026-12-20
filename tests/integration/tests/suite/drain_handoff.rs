@@ -14,6 +14,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -21,8 +22,11 @@ use std::{
 
 use praxis_test_utils::{PraxisProcess, free_port, http_get};
 
-/// Drain window long enough for the readiness polls and all three probes.
-const DRAIN_DELAY_SECS: u64 = 40; // 40 s
+/// Allow for readiness and the serial HTTP/1, HTTP/2 and upgrade probes.
+const MULTI_PROBE_DRAIN_DELAY_SECS: u64 = 40; // 40 s
+
+/// Shorter window for a single HTTP/1 exchange.
+const DRAIN_DELAY_SECS: u64 = 10; // 10 s
 
 /// Drain window for the HTTP/2 GOAWAY check: long enough to observe the frame,
 /// short enough to keep the test quick.
@@ -48,7 +52,10 @@ fn drain_marks_http1_and_spares_http2_and_upgrades() {
     let port = free_port();
     let admin_port = free_port();
     let admin = format!("127.0.0.1:{admin_port}");
-    let mut proxy = PraxisProcess::spawn(&proxy_config(port, admin_port, upstream.port()), &admin);
+    let mut proxy = PraxisProcess::spawn(
+        &proxy_config_with_drain(port, admin_port, upstream.port(), MULTI_PROBE_DRAIN_DELAY_SECS),
+        &admin,
+    );
 
     wait_for_ready(&admin, 200, "the proxy must serve before the drain starts");
     proxy.signal("TERM");
@@ -187,7 +194,7 @@ fn sighup_does_not_stop_the_proxy() {
     let port = free_port();
     let admin_port = free_port();
     let admin = format!("127.0.0.1:{admin_port}");
-    let mut proxy = PraxisProcess::spawn(&proxy_config(port, admin_port, upstream.port()), &admin);
+    let mut proxy = PraxisProcess::spawn(&proxy_config_with_drain(port, admin_port, upstream.port(), 0), &admin);
 
     wait_for_ready(&admin, 200, "the proxy must serve before SIGHUP");
     proxy.signal("HUP");
@@ -228,7 +235,7 @@ fn in_flight_request_finishes_during_the_drain_delay() {
 
     wait_for_ready(&admin, 200, "the proxy must serve before the in-flight request");
     let request = thread::spawn(move || http1_get_keepalive(port));
-    thread::sleep(Duration::from_millis(200));
+    upstream.wait_for_request();
 
     proxy.signal("TERM");
     wait_for_ready(&admin, 503, "the drain must begin while the request is in flight");
@@ -287,7 +294,7 @@ fn draining_http2_connection_receives_goaway_and_finishes_its_stream() {
         let (response, _send) = sender.send_request(request, true).expect("send request");
         (sender, response, connection)
     });
-    thread::sleep(Duration::from_millis(200));
+    upstream.wait_for_request();
 
     let started = Instant::now();
     proxy.signal("TERM");
@@ -387,7 +394,7 @@ fn pingora_http2_drain_finishes_streams_and_defers_goaway() {
         let (response, _send) = sender.send_request(request, true).expect("send request");
         (sender, response, connection)
     });
-    thread::sleep(Duration::from_millis(200));
+    upstream.wait_for_request();
 
     let started = Instant::now();
     proxy.signal("TERM");
@@ -484,7 +491,7 @@ fn overload_rejection_during_drain_closes_http1() {
     holder
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .expect("request through the holder");
-    thread::sleep(Duration::from_millis(200));
+    upstream.wait_for_request();
 
     proxy.signal("TERM");
     wait_for_ready(&admin, 503, "the drain must fail readiness immediately");
@@ -571,7 +578,7 @@ fn terminal_reply_config(port: u16, admin_port: u16, upstream: u16) -> String {
     format!(
         r#"
 shutdown_timeout_secs: 60
-shutdown_drain_delay_secs: 40
+shutdown_drain_delay_secs: {DRAIN_DELAY_SECS}
 runtime:
   threads: 2
 insecure_options:
@@ -608,11 +615,20 @@ struct Upstream {
     port: u16,
     shutdown: Arc<AtomicBool>,
     hold: Arc<(Mutex<bool>, Condvar)>,
+    /// A complete request head arrived while responses were held.
+    arrived: mpsc::Receiver<()>,
 }
 
 impl Upstream {
     fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Wait until a response is blocked so the drain starts with a request in flight.
+    fn wait_for_request(&self) {
+        self.arrived
+            .recv_timeout(Duration::from_secs(10))
+            .expect("upstream must receive a request before the drain starts");
     }
 
     fn release(&self) {
@@ -625,6 +641,7 @@ impl Upstream {
 impl Drop for Upstream {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.release();
         drop(TcpStream::connect(("127.0.0.1", self.port)));
     }
 }
@@ -637,6 +654,7 @@ fn start_upstream(hold_responses: bool) -> Upstream {
     let accept_shutdown = Arc::clone(&shutdown);
     let hold = Arc::new((Mutex::new(!hold_responses), Condvar::new()));
     let response_hold = Arc::clone(&hold);
+    let (notify, arrived) = mpsc::sync_channel(1);
     thread::spawn(move || {
         for stream in listener.incoming() {
             if accept_shutdown.load(Ordering::Acquire) {
@@ -644,6 +662,7 @@ fn start_upstream(hold_responses: bool) -> Upstream {
             }
             let Ok(mut stream) = stream else { break };
             let hold = Arc::clone(&response_hold);
+            let notify = notify.clone();
             thread::spawn(move || {
                 let mut buffer = Vec::new();
                 let mut chunk = [0_u8; 1024];
@@ -671,6 +690,9 @@ fn start_upstream(hold_responses: bool) -> Upstream {
                         }
                         let (released, wake) = &*hold;
                         let mut released = released.lock().expect("wait for the upstream release");
+                        if !*released {
+                            let _notified = notify.try_send(());
+                        }
                         while !*released {
                             released = wake.wait(released).expect("wait for the upstream release");
                         }
@@ -681,7 +703,12 @@ fn start_upstream(hold_responses: bool) -> Upstream {
             });
         }
     });
-    Upstream { port, shutdown, hold }
+    Upstream {
+        port,
+        shutdown,
+        hold,
+        arrived,
+    }
 }
 
 /// Returns the index just past the HTTP head terminator, if present.

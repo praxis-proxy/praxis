@@ -490,8 +490,8 @@ impl HttpFilter for IterativeRequestRouterFilter {
         readers
     }
 
-    fn nested_bound_upstream_matchers(&self) -> Vec<(String, praxis_core::config::ApplicationMatch)> {
-        let mut matchers: Vec<(String, praxis_core::config::ApplicationMatch)> = self
+    fn nested_bound_upstream_matchers(&self) -> Vec<(String, praxis_core::config::BoundUpstreamMatch)> {
+        let mut matchers: Vec<(String, praxis_core::config::BoundUpstreamMatch)> = self
             .reachable_steps()
             .flat_map(|(name, pipeline)| {
                 pipeline

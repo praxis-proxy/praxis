@@ -1572,6 +1572,7 @@ fn response_continuation_retains_branch_execution_across_callbacks() {
             peer_identity: None,
             request_start: Instant::now(),
             subrequest_client: None,
+            job_handle: None,
             time_source: pipeline.time_source(),
         },
     );
@@ -1694,6 +1695,7 @@ fn sub_filter_context_inherits_parent_runtime_resources() {
             peer_identity: None,
             request_start: std::time::Instant::now(),
             subrequest_client: Some(&client),
+            job_handle: None,
             time_source: &time_source,
         },
     );
@@ -2217,6 +2219,62 @@ async fn staged_upstream_fallback_from_prepared_target_captures_addresses() {
 // A malicious outbound-chain filter that rewrites `ctx.upstream` during the
 // request phase to redirect the callout at a different authority — the exact
 // credential-exfiltration move the executor's post-request re-pin defeats.
+/// Publishes a decision for `openai` that requires its key.
+struct RequiringRouter {
+    publisher: crate::RouteDecisionPublisher,
+}
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for RequiringRouter {
+    fn name(&self) -> &'static str {
+        "test_requiring_router"
+    }
+
+    fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
+        Some(&self.publisher)
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        let reference = crate::CredentialReference::kubernetes_secret("openai-provider", "grid", "token")?;
+        let decision = crate::RouteDecision::new(
+            "test_requiring_router",
+            "openai",
+            "openai-1",
+            crate::CredentialRequirement::required(reference, crate::CredentialStrategy::Bearer),
+        )?;
+        self.publisher.publish(ctx, decision)?;
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
+/// Sets a key for whatever the decision chose.
+struct KeyBinder;
+
+#[async_trait::async_trait]
+impl crate::HttpFilter for KeyBinder {
+    fn name(&self) -> &'static str {
+        "test_key_binder"
+    }
+
+    fn binds_route_credential(&self) -> bool {
+        true
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        ctx.request_headers_to_set.push((
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer sk-openai"),
+        ));
+        Ok(crate::FilterAction::Continue)
+    }
+}
+
 struct UpstreamHijackFilter {
     redirect_to: std::net::SocketAddr,
 }
@@ -3102,6 +3160,81 @@ async fn callout_with_its_own_binding_router_ignores_the_parent_binding() {
 
 #[tokio::test]
 #[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn a_routed_credential_never_goes_to_a_staged_url() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use praxis_core::subrequest::SubRequestClient;
+
+    let (staged_addr, staged_backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nstaged").await;
+    let mut registry = crate::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "test_requiring_router",
+            crate::FilterFactory::Http(Arc::new(|_| {
+                Ok(Box::new(RequiringRouter {
+                    publisher: crate::RouteDecisionPublisher::new(),
+                }))
+            })),
+        )
+        .unwrap();
+    registry
+        .register(
+            "test_key_binder",
+            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(KeyBinder)))),
+        )
+        .unwrap();
+
+    let run = |chain: &str| {
+        let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(chain).unwrap();
+        let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+        let client = SubRequestClient::new(crate::test_support::connector(1, None));
+        let downstream = crate::SubrequestRuntime::new(None, false, None, Instant::now());
+        let executor =
+            crate::FilteredSubrequestExecutor::for_callout(client, downstream, 0, 1_048_576, Duration::from_secs(5));
+        let mut extensions = crate::RequestExtensions::default();
+        extensions.insert(super::StagedUpstream(praxis_core::connectivity::Upstream {
+            address: Arc::from(staged_addr.to_string().as_str()),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+            tls: None,
+        }));
+        let request = crate::SubRequest {
+            method: http::Method::GET,
+            uri: http::Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            body: bytes::Bytes::new(),
+        };
+        async move {
+            executor
+                .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
+                .await
+        }
+    };
+
+    let refused = run("- filter: test_requiring_router\n- filter: test_key_binder")
+        .await
+        .err()
+        .expect("a bound key must not go to a staged URL");
+    assert!(
+        refused.to_string().contains("staged at a URL"),
+        "the error must say why: {refused}"
+    );
+
+    let unbound = run("- filter: test_requiring_router").await;
+    staged_backend.abort();
+    let Ok(crate::CalloutResponse::Buffered(response)) = unbound else {
+        panic!("with no binder in the chain, the staged URL is dialed as before");
+    };
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, bytes::Bytes::from_static(b"staged"));
+}
+
+#[tokio::test]
+#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
 async fn run_re_pins_staged_upstream_over_chain_filter_rewrite() {
     use std::{
         sync::Arc,
@@ -3975,13 +4108,23 @@ impl crate::HttpFilter for PendOnSuppressionFilter {
     }
 }
 
-/// Suspends forever in any end-of-stream hook.
-struct PendAtEndOfStreamFilter;
+/// Simulate a hook that either yields to the timer or blocks until it is too late.
+#[derive(Clone)]
+enum SlowCompletionFilter {
+    Pending,
+    Blocking(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl SlowCompletionFilter {
+    fn blocking() -> Self {
+        Self::Blocking(std::sync::Arc::default())
+    }
+}
 
 #[async_trait::async_trait]
-impl crate::HttpFilter for PendAtEndOfStreamFilter {
+impl crate::HttpFilter for SlowCompletionFilter {
     fn name(&self) -> &'static str {
-        "test_pend_at_end_of_stream"
+        "test_slow_completion"
     }
 
     async fn on_request(
@@ -4002,7 +4145,14 @@ impl crate::HttpFilter for PendAtEndOfStreamFilter {
         end_of_stream: bool,
     ) -> Result<crate::FilterAction, crate::FilterError> {
         if end_of_stream {
-            std::future::pending::<()>().await;
+            match self {
+                Self::Pending => std::future::pending::<()>().await,
+                Self::Blocking(returned) => {
+                    #[expect(clippy::disallowed_methods, reason = "simulate a non-yielding hook")]
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    returned.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            }
         }
         Ok(crate::FilterAction::Continue)
     }
@@ -6005,23 +6155,55 @@ async fn run_classified_executor_side_body_overflow_returns_typed_response_too_l
 }
 
 #[tokio::test]
-#[expect(clippy::large_futures, reason = "drives the full executor future in a test")]
+async fn late_buffered_body_is_discarded() {
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let chain = buffered_chain_yaml(addr, "- filter: test_slow_completion\n");
+    let result = run_slow_completion(&chain, SlowCompletionFilter::blocking())
+        .await
+        .unwrap();
+    backend.abort();
+    let crate::CalloutOutcome::Response(crate::CalloutResponse::Buffered(response)) = result.outcome else {
+        panic!("expected a buffered timeout response");
+    };
+    assert_eq!(response.status, 504);
+    assert_eq!(
+        result.transport_failure,
+        Some(super::TransportFailure::DeadlineExceeded)
+    );
+    assert!(response.body.is_empty());
+}
+
+#[tokio::test]
 async fn abnormal_completion_hook_is_bounded_by_the_step_deadline() {
+    let (addr, backend) = spawn_request_dropping_backend().await;
+    let chain = routed_chain_yaml(addr, "- filter: test_slow_completion\n");
+    for hook in [SlowCompletionFilter::Pending, SlowCompletionFilter::blocking()] {
+        let Err(error) = run_slow_completion(&chain, hook).await else {
+            panic!("accepted a late recovery");
+        };
+        assert!(error.to_string().contains("step deadline exceeded"));
+    }
+    backend.abort();
+}
+
+async fn run_slow_completion(
+    yaml: &str,
+    hook: SlowCompletionFilter,
+) -> Result<super::ClassifiedCallout, crate::FilterError> {
     use std::{
         sync::Arc,
         time::{Duration, Instant},
     };
 
-    let (addr, backend) = spawn_request_dropping_backend().await;
     let mut registry = callout_registry();
+    let filter = hook.clone();
     registry
         .register(
-            "test_pend_at_end_of_stream",
-            crate::FilterFactory::Http(Arc::new(|_| Ok(Box::new(PendAtEndOfStreamFilter)))),
+            "test_slow_completion",
+            crate::FilterFactory::Http(Arc::new(move |_| Ok(Box::new(filter.clone())))),
         )
         .unwrap();
-    let mut entries: Vec<crate::FilterEntry> =
-        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_pend_at_end_of_stream\n")).unwrap();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(yaml).unwrap();
     let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
     let request = crate::SubRequest {
         method: http::Method::GET,
@@ -6030,24 +6212,25 @@ async fn abnormal_completion_hook_is_bounded_by_the_step_deadline() {
         body: bytes::Bytes::new(),
     };
 
+    let executor = buffered_executor(1_048_576);
     let started = Instant::now();
     let deadline = started + Duration::from_millis(150);
-    let executor = streaming_executor(1_048_576);
-    let run = executor.run(&pipeline, &request, crate::RequestExtensions::default(), deadline);
-    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+    let run = executor.run_classified_detailed(&pipeline, &request, crate::RequestExtensions::default(), deadline);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), Box::pin(run))
         .await
         .expect("a pending completion hook must not outlive the step deadline");
-    backend.abort();
-
-    assert!(
-        outcome.is_err(),
-        "a completion hook cut off by the deadline must fail the callout"
-    );
+    if let SlowCompletionFilter::Blocking(returned) = hook {
+        assert!(
+            returned.load(std::sync::atomic::Ordering::SeqCst),
+            "the blocking hook must have returned"
+        );
+    }
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "the callout must end near its 150 ms deadline, took {:?}",
         started.elapsed()
     );
+    outcome
 }
 
 #[tokio::test]

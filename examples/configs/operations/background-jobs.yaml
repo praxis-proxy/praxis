@@ -1,0 +1,47 @@
+# Background Jobs
+#
+# Enable the background job runtime so filters can submit fire-and-forget
+# async work (response storage, deferred webhooks) without blocking the
+# request path.
+#
+# `jobs:` configures the runtime: bounded queue, fixed worker pool, and
+# per-job timeouts. Submission is opt-in per listener through `job_queue`.
+# Listeners without `job_queue` cannot enqueue work.
+#
+# Usage:
+#   cargo run -p praxis-proxy --features jobs-config -- \
+#     -c examples/configs/operations/background-jobs.yaml
+#   curl http://localhost:8080/
+
+jobs:
+  queue_size: 50
+  workers: 4
+  timeout_secs: 120
+
+listeners:
+  - name: with-jobs
+    address: "127.0.0.1:8080"
+    job_queue: default
+    filter_chains:
+      - main
+
+  - name: without-jobs
+    address: "127.0.0.1:8081"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:9090"
+
+insecure_options:
+  allow_private_endpoints: true
