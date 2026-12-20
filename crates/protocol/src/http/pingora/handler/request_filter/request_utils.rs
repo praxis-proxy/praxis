@@ -148,12 +148,15 @@ pub(in crate::http) fn create_request_span_for(
     let method = bounded_span_field(method);
     let path = if path.is_empty() { "/" } else { bounded_span_field(path) };
     let protocol_version = http_version_label(ctx.client_http_version.unwrap_or(http::Version::HTTP_11));
-    let host = headers.get("host").and_then(|v| v.to_str().ok());
-    let authority = host.and_then(|h| h.parse::<http::uri::Authority>().ok());
+    let host = headers.get(http::header::HOST);
+    // Share the header storage so parsing a long authority to find its port
+    // does not copy the entire value before the span field is bounded.
+    let authority =
+        host.and_then(|value| http::uri::Authority::from_maybe_shared(bytes::Bytes::from_owner(value.clone())).ok());
     let server_address = authority
         .as_ref()
         .map(|a| a.host().trim_matches(['[', ']']))
-        .or(host)
+        .or_else(|| host.and_then(|value| value.to_str().ok()))
         .map(bounded_span_field);
     let server_port = authority.as_ref().and_then(http::uri::Authority::port_u16);
     let url_scheme = if ctx.downstream_tls { "https" } else { "http" };
