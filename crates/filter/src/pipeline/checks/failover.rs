@@ -276,7 +276,10 @@ fn nested_branches_exit(branches: &[ResolvedBranch], entry: bool, precedence: &P
             },
             RejoinTarget::SkipTo(_) | RejoinTarget::ReEnter(_) => {
                 exit = join(exit, branch_seen);
-                if branch.condition.is_none() {
+                // Once the limit is spent, the executor skips this branch
+                // before running its filters and tries the next sibling.
+                let bounded = matches!(branch.rejoin, RejoinTarget::ReEnter(_)) && branch.max_iterations.is_some();
+                if !bounded && branch.condition.is_none() {
                     carry = None;
                 }
             },
@@ -329,6 +332,31 @@ mod tests {
                 });
                 assert_eq!(hit, conditional, "nested {nested}, conditional {conditional}");
             }
+        }
+    }
+
+    #[test]
+    fn bounded_nested_reentry_can_reach_a_sibling_breaker_after_exhaustion() {
+        for limit in [None, Some(1)] {
+            let mut reenter = make_branch_with_filters("retry", vec![]);
+            reenter.rejoin = RejoinTarget::ReEnter(0);
+            reenter.max_iterations = limit;
+            let mut nested = noop_filter("request_id");
+            nested.branches.push(reenter);
+            nested
+                .branches
+                .push(make_branch_with_filters("later", vec![noop_filter("circuit_breaker")]));
+            let mut host = noop_filter("wrapper");
+            let mut outer = make_branch_with_filters("outer", vec![nested]);
+            outer.rejoin = RejoinTarget::ReEnter(0);
+            outer.max_iterations = Some(2);
+            host.branches.push(outer);
+            let hit = source_may_precede_sink(
+                &[host, noop_filter("load_balancer")],
+                &|pf| pf.filter.name() == "circuit_breaker",
+                &|pf| pf.filter.name() == "load_balancer",
+            );
+            assert_eq!(hit, limit.is_some());
         }
     }
 
