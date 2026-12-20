@@ -412,7 +412,7 @@ fn assert_default_body_limit_response(raw: &str) {
 }
 
 /// Check that the installed formatter supplied the body-limit response.
-fn assert_custom_body_limit_response(raw: &str) {
+pub(super) fn assert_custom_body_limit_response(raw: &str) {
     assert_eq!(parse_status(raw), 413, "{raw}");
     assert_eq!(
         parse_header(raw, "content-type").as_deref(),
@@ -508,7 +508,7 @@ impl HttpFilter for InstallBodyErrorFormatter {
 }
 
 /// Test formatter standing in for a provider-specific external filter.
-struct TestErrorFormatter;
+pub(super) struct TestErrorFormatter;
 
 impl ErrorResponseFormatter for TestErrorFormatter {
     fn format(&self, context: &ErrorResponseContext<'_>) -> FormattedErrorResponse {
