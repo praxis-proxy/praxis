@@ -221,6 +221,7 @@ mod tests {
         // Pingora's short native timers advance in real time.
         downstream.set_read_timeout(Some(Duration::from_millis(600)));
         let result = tokio::time::timeout(Duration::from_secs(3), linger(downstream, &ctx)).await?;
+        drop(ctx);
         let Err(error) = result else {
             return Err("cleanup ended before the native timeout".into());
         };
@@ -257,7 +258,7 @@ mod tests {
 
         use crate::http::pingora::handler::request_filter::terminal_responses::run_terminal_response;
 
-        let (mut session, mut client) =
+        let (mut session, client) =
             session_for(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 8\r\n\r\n").await?;
         session.set_keepalive(None);
         let mut ctx = PingoraRequestCtx {
@@ -272,20 +273,32 @@ mod tests {
             TerminalResponse::new(200).with_body("ok"),
         )
         .await;
-        let upload = async {
-            let mut response = Vec::new();
-            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response)).await??;
-            assert!(response.starts_with(b"HTTP/1.1 200") && response.ends_with(b"ok"));
-            tokio::time::sleep(PRESSURE_CHECK_INTERVAL.saturating_mul(2)).await;
-            client.write_all(b"finished").await
-        };
-        let ((), uploaded) = tokio::join!(finish_rejection(&mut session, &ctx), upload);
+        let ((), uploaded) = tokio::join!(
+            finish_rejection(&mut session, &ctx),
+            finish_upload_after_response(client)
+        );
+        drop(ctx);
         uploaded?;
         let ServerSession::H1(downstream) = session.downstream_session.as_mut() else {
             return Err("expected an HTTP/1 session".into());
         };
         assert!(downstream.is_body_done(), "the server consumed the whole upload");
         assert_eq!(downstream.body_bytes_read(), 8);
+        Ok(())
+    }
+
+    /// Finish the upload only after the terminal response has reached the client.
+    async fn finish_upload_after_response(
+        mut client: tokio::io::DuplexStream,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response)).await??;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200") && response.ends_with(b"ok"),
+            "the entire response must arrive before the upload finishes"
+        );
+        tokio::time::sleep(PRESSURE_CHECK_INTERVAL.saturating_mul(2)).await;
+        client.write_all(b"finished").await?;
         Ok(())
     }
 
