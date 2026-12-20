@@ -37,7 +37,7 @@ Supported strategies: - `round_robin` (default): cycles through endpoints in ord
 | `clusters[].health_check.healthy_threshold` | integer | no | Consecutive successes required to mark an endpoint healthy. |
 | `clusters[].health_check.interval_ms` | integer | no | Probe interval in milliseconds. |
 | `clusters[].health_check.passive_healthy_threshold` | integer | no | Consecutive successes to mark an endpoint healthy again via passive observation. `None` disables passive recovery (active checks must recover it). |
-| `clusters[].health_check.passive_unhealthy_threshold` | integer | no | Consecutive response failures (5xx or connect error) to mark an endpoint unhealthy via passive observation. `None` disables passive checking. |
+| `clusters[].health_check.passive_unhealthy_threshold` | integer | no | Consecutive response failures (5xx or connect error) to mark an endpoint unhealthy via passive observation. `None` disables passive ejection. |
 | `clusters[].health_check.path` | string | no | HTTP path to probe (only used for `http` type). |
 | `clusters[].health_check.timeout_ms` | integer | no | Probe timeout in milliseconds. Must be less than `interval_ms`. |
 | `clusters[].health_check.unhealthy_threshold` | integer | no | Consecutive failures required to mark an endpoint unhealthy. |

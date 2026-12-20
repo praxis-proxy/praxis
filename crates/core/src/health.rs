@@ -181,6 +181,17 @@ impl EndpointHealth {
         }
         transitioned
     }
+
+    /// Break the opposite streak without counting toward an active probe threshold.
+    #[expect(clippy::expect_used, reason = "poisoned mutex is unrecoverable")]
+    fn reset_opposite_streak(&self, is_failure: bool) {
+        let mut inner = self.inner.lock().expect("health lock poisoned");
+        if is_failure {
+            inner.consecutive_successes = 0;
+        } else {
+            inner.consecutive_failures = 0;
+        }
+    }
 }
 
 impl Default for EndpointHealth {
@@ -335,11 +346,14 @@ impl ClusterHealthEntry {
 
     /// Record one passive health observation for the endpoint at `idx`.
     ///
-    /// A failure counts toward `passive_unhealthy_threshold` and a success
-    /// toward `passive_healthy_threshold`; either is ignored when its
-    /// threshold is not configured or `idx` is out of range. Returns the
-    /// transition this observation caused, if any, so the caller can log it
-    /// and record metrics.
+    /// Each observation resets the opposite streak. It counts toward a
+    /// transition only when its own passive threshold is set. With neither
+    /// threshold set or an unknown index, the observation has no effect.
+    /// Returns the transition this observation caused, if any.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the endpoint's health mutex is poisoned.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -349,27 +363,36 @@ impl ClusterHealthEntry {
     /// let entry = ClusterHealthEntry::new(
     ///     vec![EndpointHealth::new()],
     ///     vec![Arc::from("a:80")],
-    ///     Some(1),
+    ///     Some(2),
     ///     None,
     /// );
+    /// assert_eq!(entry.observe_passive(0, true), None);
+    /// assert_eq!(entry.observe_passive(0, false), None);
+    /// assert_eq!(entry.observe_passive(0, true), None);
     /// assert_eq!(
     ///     entry.observe_passive(0, true),
-    ///     Some(PassiveTransition::Unhealthy { threshold: 1 })
+    ///     Some(PassiveTransition::Unhealthy { threshold: 2 })
     /// );
     /// ```
     #[must_use]
     pub fn observe_passive(&self, idx: usize, is_failure: bool) -> Option<PassiveTransition> {
         let endpoint = self.endpoints.get(idx)?;
-        if is_failure {
-            let threshold = self.passive_unhealthy_threshold?;
-            endpoint
+        match (
+            is_failure,
+            self.passive_unhealthy_threshold,
+            self.passive_healthy_threshold,
+        ) {
+            (_, None, None) => None,
+            (true, Some(threshold), _) => endpoint
                 .record_failure(threshold)
-                .then_some(PassiveTransition::Unhealthy { threshold })
-        } else {
-            let threshold = self.passive_healthy_threshold?;
-            endpoint
+                .then_some(PassiveTransition::Unhealthy { threshold }),
+            (false, _, Some(threshold)) => endpoint
                 .record_success(threshold)
-                .then_some(PassiveTransition::Recovered { threshold })
+                .then_some(PassiveTransition::Recovered { threshold }),
+            (true, None, Some(_)) | (false, Some(_), None) => {
+                endpoint.reset_opposite_streak(is_failure);
+                None
+            },
         }
     }
 
@@ -520,6 +543,62 @@ mod tests {
             Some(PassiveTransition::Recovered { threshold: 2 }),
             "the threshold-th success restores the endpoint"
         );
+    }
+
+    #[test]
+    fn passive_success_resets_failures_without_enabling_recovery() {
+        let entry = passive_entry(Some(2), None);
+        let endpoint = &entry.endpoints()[0];
+
+        for failed in [true, false, true] {
+            assert_eq!(entry.observe_passive(0, failed), None, "failures must be consecutive");
+        }
+        assert!(endpoint.is_healthy(), "separated failures must not eject");
+        assert_eq!(
+            entry.observe_passive(0, true),
+            Some(PassiveTransition::Unhealthy { threshold: 2 }),
+            "the next failure completes the streak"
+        );
+
+        assert!(!endpoint.record_success(3), "first active success");
+        assert_eq!(entry.observe_passive(0, false), None, "passive recovery is disabled");
+        assert!(!endpoint.record_success(3), "only two active successes");
+        assert!(endpoint.record_success(3), "third active success recovers");
+    }
+
+    #[test]
+    fn passive_failure_resets_successes_without_enabling_ejection() {
+        let entry = passive_entry(None, Some(2));
+        let endpoint = &entry.endpoints()[0];
+        endpoint.mark_unhealthy();
+
+        for failed in [false, true, false] {
+            assert_eq!(entry.observe_passive(0, failed), None, "successes must be consecutive");
+        }
+        assert!(!endpoint.is_healthy(), "separated successes must not recover");
+        assert_eq!(
+            entry.observe_passive(0, false),
+            Some(PassiveTransition::Recovered { threshold: 2 }),
+            "the next success completes the streak"
+        );
+
+        assert!(!endpoint.record_failure(3), "first active failure");
+        assert_eq!(entry.observe_passive(0, true), None, "passive ejection is disabled");
+        assert!(!endpoint.record_failure(3), "only two active failures");
+        assert!(endpoint.record_failure(3), "third active failure ejects");
+    }
+
+    #[test]
+    fn disabled_passive_checks_leave_active_streaks_intact() {
+        let entry = passive_entry(None, None);
+        let endpoint = &entry.endpoints()[0];
+
+        assert!(!endpoint.record_failure(2), "first active failure");
+        assert_eq!(entry.observe_passive(0, false), None, "passive success is ignored");
+        assert!(endpoint.record_failure(2), "second active failure ejects");
+        assert!(!endpoint.record_success(2), "first active success");
+        assert_eq!(entry.observe_passive(0, true), None, "passive failure is ignored");
+        assert!(endpoint.record_success(2), "second active success recovers");
     }
 
     #[test]
