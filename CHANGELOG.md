@@ -201,10 +201,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   kubelet verifies `runAsNonRoot` against the image's user and cannot
   resolve a name, so pods that set `runAsNonRoot` without an explicit
   `runAsUser` failed with `CreateContainerConfigError` and never started.
-  The image default changes from `100:101` to `1001:1001`. If the platform
-  assigns a UID or the pod sets `runAsUser`, grant access to that effective
-  UID. For example, keep mounted private TLS keys at mode `0600` and set
-  their owner to the UID that runs Praxis. Give that UID permission to
+  The image default changes from `100:101` to `1001:1001`. Setting only
+  `runAsUser: 100` can change the primary group. If access depends on GID
+  101, also set `runAsGroup: 101` where permitted or grant access to the
+  pod's effective identity.
+  Keep mounted private TLS keys at mode `0600` and set
+  their owner to the UID that runs Praxis, including any platform override.
+  Give that UID permission to
   append to existing access logs and traverse each parent directory. If
   Praxis creates a log file, it also needs write access to its directory.
 
