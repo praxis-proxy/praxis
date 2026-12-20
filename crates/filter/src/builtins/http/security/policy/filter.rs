@@ -3627,9 +3627,16 @@ impl PolicyFilter {
                 .iter()
                 .any(|plugin| plugin.trusted_config().passes_conditions(&extensions));
         }
+        let authenticated = Self::admitted_identity(ctx)
+            .and_then(|identity| identity.subject.as_ref()?.id.as_ref())
+            .is_some();
         self.llm_route_table.as_ref().is_some_and(|config| {
-            self.stream_response_policy
-                .requires_completion(config, model, self.cfg.context_meta.scope.as_deref())
+            self.stream_response_policy.requires_completion(
+                config,
+                model,
+                self.cfg.context_meta.scope.as_deref(),
+                authenticated,
+            )
         })
     }
 

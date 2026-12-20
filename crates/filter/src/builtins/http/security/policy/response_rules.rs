@@ -43,19 +43,34 @@ pub(super) struct StreamResponsePolicy {
     revocation: bool,
 }
 
+/// Whether each kind of admitted request needs a buffered response.
+#[derive(Clone, Copy)]
+struct CompletionRequirement {
+    /// The subject has an ID, so PPE sets the authenticated marker.
+    authenticated: bool,
+    /// No authenticated subject was established.
+    anonymous: bool,
+}
+
 /// Post-phase annotations for one model selector.
 #[derive(Default)]
 struct RouteResponsePolicies {
     /// An annotation that applies independently of request scope.
-    unscoped: Option<bool>,
+    unscoped: Option<CompletionRequirement>,
     /// Each scoped annotation's requirement for a non-streaming completion.
-    scoped: HashMap<String, bool>,
+    scoped: HashMap<String, CompletionRequirement>,
 }
 
 impl StreamResponsePolicy {
     /// Resolve the output annotation in the same order as PPE 0.9.
-    pub(super) fn requires_completion(&self, config: &PolicyConfig, model: &str, scope: Option<&str>) -> bool {
-        let annotation = self.annotation(model, scope);
+    pub(super) fn requires_completion(
+        &self,
+        config: &PolicyConfig,
+        model: &str,
+        scope: Option<&str>,
+        authenticated: bool,
+    ) -> bool {
+        let annotation = self.annotation(model, scope, authenticated);
         if annotation == Some(true) {
             return true;
         }
@@ -67,22 +82,29 @@ impl StreamResponsePolicy {
             return true;
         }
         annotation
-            .or_else(|| self.annotation(&matched?.name, scope))
+            .or_else(|| self.annotation(&matched?.name, scope, authenticated))
             .unwrap_or_default()
     }
 
     /// A scoped output annotation takes precedence over an unscoped one.
-    fn annotation(&self, name: &str, scope: Option<&str>) -> Option<bool> {
+    fn annotation(&self, name: &str, scope: Option<&str>, authenticated: bool) -> Option<bool> {
         let policies = self.routes.get(name)?;
         scope
             .and_then(|scope| policies.scoped.get(scope).copied())
             .or(policies.unscoped)
+            .map(|need| {
+                if authenticated {
+                    need.authenticated
+                } else {
+                    need.anonymous
+                }
+            })
     }
 }
 
 impl RouteResponsePolicies {
     /// Record the annotation installed at this scope.
-    fn insert(&mut self, scope: Option<&str>, requires_completion: bool) {
+    fn insert(&mut self, scope: Option<&str>, requires_completion: CompletionRequirement) {
         if let Some(scope) = scope {
             self.scoped.insert(scope.to_owned(), requires_completion);
         } else {
@@ -220,7 +242,7 @@ fn compile_response_layer(source: &str, section: Option<&Value>) -> Result<Compi
 }
 
 /// An empty post phase installs no annotation and can fall back to another scope.
-fn route_requires_completion(route: &CompiledRoute, config: &PolicyConfig) -> Option<bool> {
+fn route_requires_completion(route: &CompiledRoute, config: &PolicyConfig) -> Option<CompletionRequirement> {
     if route.result.is_empty() && route.post_invocation.is_empty() {
         return None;
     }
@@ -231,13 +253,17 @@ fn route_requires_completion(route: &CompiledRoute, config: &PolicyConfig) -> Op
             .find(|plugin| plugin.name == name)
             .is_some_and(|plugin| plugin.mode == PluginMode::Disabled || route_supports_metadata_plugin(route, plugin))
     };
-    Some(
+    let required = |authenticated| {
         !route.result.is_empty()
             || route
                 .post_invocation
                 .iter()
-                .any(|effect| rejects_stream(effect, &metadata_plugin, false)),
-    )
+                .any(|effect| rejects_stream(effect, &metadata_plugin, false, authenticated))
+    };
+    Some(CompletionRequirement {
+        authenticated: required(true),
+        anonymous: required(false),
+    })
 }
 
 /// The EOF engine must retain the plugin, and the effective route must still grant its capability.
@@ -258,7 +284,12 @@ fn route_supports_metadata_plugin(route: &CompiledRoute, plugin: &PluginConfig) 
 
 /// A denial on request facts is enforcement. Denials scoped to host response
 /// metadata are published as observations by the existing EOF dispatcher.
-fn rejects_stream(effect: &Effect, metadata_plugin: &impl Fn(&str) -> bool, observation: bool) -> bool {
+fn rejects_stream(
+    effect: &Effect,
+    metadata_plugin: &impl Fn(&str) -> bool,
+    observation: bool,
+    authenticated: bool,
+) -> bool {
     match effect {
         Effect::Deny { .. } => !observation,
         Effect::Plugin { name } => !metadata_plugin(name),
@@ -268,13 +299,14 @@ fn rejects_stream(effect: &Effect, metadata_plugin: &impl Fn(&str) -> bool, obse
                     rejects_stream(
                         effect,
                         metadata_plugin,
-                        observation || reads_only_response_metadata(condition),
+                        observation || reads_only_response_metadata(condition, authenticated),
+                        authenticated,
                     )
                 })
         },
         Effect::Sequential(effects) | Effect::Parallel(effects) => effects
             .iter()
-            .any(|effect| rejects_stream(effect, metadata_plugin, observation)),
+            .any(|effect| rejects_stream(effect, metadata_plugin, observation, authenticated)),
         Effect::FieldOp { path, .. } => content_key(path),
         Effect::Allow | Effect::Taint { .. } | Effect::Restrict { .. } => false,
         Effect::Pdp { .. } | Effect::WhenPdp { .. } | Effect::Fetch(_) | Effect::Delegate(_) | Effect::Elicit(_) => {
@@ -284,7 +316,7 @@ fn rejects_stream(effect: &Effect, metadata_plugin: &impl Fn(&str) -> bool, obse
 }
 
 /// Recognize the trusted attributes filled in by the metadata-only response dispatcher.
-fn reads_only_response_metadata(expression: &Expression) -> bool {
+fn reads_only_response_metadata(expression: &Expression, authenticated: bool) -> bool {
     match expression {
         Expression::Condition(condition) => match condition {
             Condition::Comparison { key, .. }
@@ -296,9 +328,23 @@ fn reads_only_response_metadata(expression: &Expression) -> bool {
             },
         },
         Expression::And(parts) | Expression::Or(parts) => {
-            !parts.is_empty() && parts.iter().all(reads_only_response_metadata)
+            // PPE compiles require(authenticated, status) as !authenticated OR !status.
+            // Drop only neutral terms and still require a response fact.
+            let mut remaining = parts
+                .iter()
+                .filter(|part| {
+                    !(authenticated
+                        && matches!(
+                            (expression, *part),
+                            (Expression::Or(_), Expression::Condition(Condition::IsFalse { key }))
+                            | (Expression::And(_), Expression::Condition(Condition::IsTrue { key }))
+                            if key == "authenticated"
+                        ))
+                })
+                .peekable();
+            remaining.peek().is_some() && remaining.all(|part| reads_only_response_metadata(part, authenticated))
         },
-        Expression::Not(inner) => reads_only_response_metadata(inner),
+        Expression::Not(inner) => reads_only_response_metadata(inner, authenticated),
         Expression::Always => false,
     }
 }
@@ -736,11 +782,36 @@ routes:
             ("unmatched", Some("tenant"), false),
         ] {
             assert_eq!(
-                guard.requires_completion(&config, model, scope),
+                guard.requires_completion(&config, model, scope, false),
                 expected,
                 "{model}, {scope:?}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_response_observation_requires_an_admitted_subject() {
+        let yaml = r#"
+routes:
+  - llm: quota
+    authorization:
+      post_invocation:
+        - "require(authenticated, http.status == 429)"
+  - llm: withheld
+    authorization:
+      post_invocation:
+        - "authenticated: deny('withheld', 'withheld')"
+  - llm: either
+    authorization:
+      post_invocation:
+        - "authenticated | http.status == 429: deny('withheld', 'withheld')"
+"#;
+        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
+        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        assert!(!guard.requires_completion(&config, "quota", None, true));
+        assert!(guard.requires_completion(&config, "quota", None, false));
+        assert!(guard.requires_completion(&config, "withheld", None, true));
+        assert!(guard.requires_completion(&config, "either", None, true));
     }
 
     #[test]
@@ -754,8 +825,8 @@ routes:
 "#;
         let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
         let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
-        assert!(guard.requires_completion(&config, "protected", None));
-        assert!(!guard.requires_completion(&config, "unprotected", None));
+        assert!(guard.requires_completion(&config, "protected", None, false));
+        assert!(!guard.requires_completion(&config, "unprotected", None, false));
     }
 
     #[test]
@@ -772,9 +843,9 @@ routes:
 "#;
         let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
         let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
-        assert!(guard.requires_completion(&config, "one", None));
-        assert!(guard.requires_completion(&config, "two", None));
-        assert!(!guard.requires_completion(&config, "three", None));
+        assert!(guard.requires_completion(&config, "one", None, false));
+        assert!(guard.requires_completion(&config, "two", None, false));
+        assert!(!guard.requires_completion(&config, "three", None, false));
     }
 
     #[test]
@@ -796,9 +867,9 @@ routes:
         let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
         let mut guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
         guard.revocation = true;
-        assert!(guard.requires_completion(&config, "protected", None));
-        assert!(!guard.requires_completion(&config, "exempt", None));
-        assert!(guard.requires_completion(&config, "unmatched", None));
+        assert!(guard.requires_completion(&config, "protected", None, false));
+        assert!(!guard.requires_completion(&config, "exempt", None, false));
+        assert!(guard.requires_completion(&config, "unmatched", None, false));
     }
 
     #[test]
@@ -824,8 +895,8 @@ routes:
 "#;
         let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
         let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
-        assert!(!guard.requires_completion(&config, "can-observe", None));
-        assert!(guard.requires_completion(&config, "needs-completion", None));
+        assert!(!guard.requires_completion(&config, "can-observe", None, false));
+        assert!(guard.requires_completion(&config, "needs-completion", None, false));
     }
 
 

@@ -6817,7 +6817,7 @@ fn write_llm_response_fact_config() -> (TempDir, String) {
         .expect("read response-context policy")
         .replace(
             "        - \"require(completion.tokens.total > 100)\"",
-            "        - \"require(http.status == 429)\"\n        - \"require(http.response_headers.server == 'quota')\"",
+            "        - \"require(authenticated, http.status == 429)\"\n        - \"require(http.response_headers.server == 'quota')\"",
         );
     std::fs::write(&path, yaml).expect("write response-fact policy");
     (dir, path)
@@ -8862,6 +8862,8 @@ async fn hyper_no_content_response_dispatches_metadata_policy_on_headers() {
 async fn metadata_only_rules_read_response_status_and_headers() {
     for (status, server, allowed) in [
         (http::StatusCode::TOO_MANY_REQUESTS, "quota", true),
+        (http::StatusCode::TOO_MANY_REQUESTS, "origin", false),
+        (http::StatusCode::OK, "quota", false),
         (http::StatusCode::OK, "origin", false),
     ] {
         let (_dir, path) = write_llm_response_fact_config();
