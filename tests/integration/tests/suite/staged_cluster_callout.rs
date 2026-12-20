@@ -360,6 +360,28 @@ fn cluster_callout_runs_the_request_head_phase() {
 }
 
 #[test]
+fn cluster_callout_retries_with_the_pre_head_hash_key() {
+    // With equal weights, /callout starts at the second endpoint and
+    // advances to the third. Rehashing "inference" would pick the first.
+    let unavailable = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+    let first = start_raw_backend(unavailable);
+    let second = start_raw_backend(unavailable);
+    let third = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive");
+    let outbound = "\n            - filter: head_classifier\n              rules:\n                \
+                    - path_prefix: /callout\n                  class: inference\n";
+    let policy = "    load_balancer_strategy:\n      consistent_hash:\n        header: x-praxis-head-class\n    \
+                  retry_policy:\n      max_retries: 1\n      retriable_conditions: [status_5xx]\n";
+    let cluster = cluster_yaml(&[first.port(), second.port(), third.port()], policy);
+    let config = config(free_port(), outbound, &cluster, Mode::Buffered);
+    let proxy = start_full_proxy_with_registry(&config, &registry());
+
+    let (status, body) = http_get(proxy.addr(), "/", None);
+
+    assert_eq!(status, 200, "the retry must follow the original hash key");
+    assert_eq!(body, "live", "the third endpoint answered the retry");
+}
+
+#[test]
 fn cluster_callout_fails_over_to_second_endpoint() {
     let dead = free_port();
     let live = start_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive");

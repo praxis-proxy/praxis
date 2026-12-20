@@ -1691,7 +1691,13 @@ impl FilteredSubrequestExecutor {
                             credentials,
                             body_bound,
                         };
-                        if let Some((next, reservation)) = attempt::next_endpoint(&mut filter_ctx, pinned, &target) {
+                        // The cluster was staged against the original request. Reuse
+                        // that immutable snapshot for its hash key, then restore
+                        // the filtered request for all later hooks.
+                        let filtered = std::mem::replace(&mut filter_ctx.request, &sub_req);
+                        let retry = attempt::next_endpoint(&mut filter_ctx, pinned, &target);
+                        filter_ctx.request = filtered;
+                        if let Some((next, reservation)) = retry {
                             // The retried attempt's response arrived, so settle its
                             // deferred observation now; it must never follow the
                             // next attempt's stream.
