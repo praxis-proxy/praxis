@@ -18,24 +18,24 @@ use crate::{
 };
 
 /// One authorized duplex exchange. Only the transport can report its result.
-pub struct DuplexAdmission<'a> {
+pub struct DuplexAdmission<'call> {
     /// Send only to the peer whose circuit admitted this request.
-    peer: &'a PeerSpec,
+    peer: &'call PeerSpec,
     /// One setup budget, including the wait for capacity.
     deadline: Instant,
     /// Resolve the shared circuit at response headers, like streaming HTTP.
-    circuit: Option<CircuitGuard<'a>>,
+    circuit: Option<CircuitGuard<'call>>,
 }
 
-impl<'a> DuplexAdmission<'a> {
+impl<'call> DuplexAdmission<'call> {
     /// Reserve an exchange and a capacity permit to hold through both stream halves.
     ///
     /// # Errors
     ///
     /// Returns a circuit or admission refusal before a connection can be opened.
     pub async fn acquire<C: Connector>(
-        connector: Option<&'a SubRequestConnector<C>>,
-        peer: &'a PeerSpec,
+        connector: Option<&'call SubRequestConnector<C>>,
+        peer: &'call PeerSpec,
         deadline: Instant,
     ) -> Result<(Self, Option<OwnedSemaphorePermit>), SubRequestError> {
         let pending = connector
@@ -67,7 +67,7 @@ impl<'a> DuplexAdmission<'a> {
     }
 
     /// Recheck after the capacity wait and leave cancelled attempts neutral.
-    fn reserve(registry: &'a CircuitBreakerRegistry, key: PeerKey) -> Result<CircuitGuard<'a>, SubRequestError> {
+    fn reserve(registry: &'call CircuitBreakerRegistry, key: PeerKey) -> Result<CircuitGuard<'call>, SubRequestError> {
         let CircuitCheck::Allowed(token) = registry.try_acquire(key.clone()) else {
             return Err(SubRequestError::CircuitOpen { peer: key.to_string() });
         };
