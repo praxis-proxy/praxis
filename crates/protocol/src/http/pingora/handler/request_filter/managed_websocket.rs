@@ -234,7 +234,14 @@ async fn commit_before_expiry(
     // both a second response and the final flush on Pingora's success path.
     tokio::time::timeout_at(expires.into(), commit)
         .await
-        .map_err(|_| pingora_core::Error::new_down(pingora_core::ErrorType::WriteError))?
+        .map_err(|elapsed| {
+            pingora_core::Error::because(
+                pingora_core::ErrorType::WriteError,
+                "WebSocket upgrade expired",
+                elapsed,
+            )
+            .into_down()
+        })?
 }
 
 /// Run the bounded response hooks and reject a claim that cannot commit.
@@ -724,6 +731,7 @@ mod tests {
         let mut ctx = PingoraRequestCtx::default();
         let failure = crate::http::pingora::handler::fail_to_proxy::execute(&mut session, &error, &mut ctx);
         let outcome = tokio::time::timeout(Duration::from_secs(1), Box::pin(failure)).await?;
+        drop(ctx);
         assert!(!outcome.can_reuse_downstream);
         assert_eq!(outcome.error_code, 0, "do not send a second head");
         Ok(())
