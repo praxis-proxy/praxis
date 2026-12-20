@@ -443,6 +443,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `global` to it. A policy with only `global:` and `http:` rules keeps
   authorizing at the HTTP layer. This needs a praxis-policy with
   `PolicyEngine::has_entity_catchall_for`.
+- When a `policy` `delegate(...)` step minted no token and the request still
+  proceeded (`on_error: continue`, or a lenient delegator), the filter
+  forwarded the caller's own credential upstream where a delegated token was
+  expected. The filter now removes the inbound credential the token would
+  have replaced, so the upstream receives neither; one it cannot remove (a
+  query parameter) gets HTTP 500 (`policy.unstrippable_credential`). Routes
+  without a `delegate(...)` step are unchanged. This needs a praxis-policy
+  with `RawCredentialsExtension::delegation_unmet`.
 
 ## [0.9.0-beta] - 2026-12-14
 

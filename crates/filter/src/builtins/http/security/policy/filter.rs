@@ -621,6 +621,9 @@ pub(super) enum ResponseCustomState {
 /// (`policy.unstrippable_credential`). A delegation none of whose tokens
 /// forms a valid upstream header receives HTTP 500
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
+/// When a `delegate(...)` step mints nothing and the request still proceeds
+/// (`on_error: continue`), the filter removes the inbound credential the
+/// token would have replaced, so the upstream receives neither.
 ///
 /// Credentials the filter handled do not reach the client in the response
 /// head. It removes the header each delegated token and a routed credential
@@ -3241,11 +3244,12 @@ impl PolicyFilter {
                 result.violation.as_ref(),
             )));
         }
+        // Reuse the admitted identity so mid-exchange token expiry cannot cause a late deny.
+        // Stored first: an unmet delegation strips the credentials it recorded.
+        Self::store_identity(ctx, identity);
         if let Some(rejection) = self.apply_http_grants(ctx, &result) {
             return Ok(FilterAction::Reject(rejection));
         }
-        // Reuse the admitted identity so mid-exchange token expiry cannot cause a late deny.
-        Self::store_identity(ctx, identity);
         Self::hold_plan(ctx, &mut result);
         tracing::trace!(target: "policy.filter", "http authz allow");
         Ok(FilterAction::Continue)
@@ -4838,14 +4842,20 @@ fn missing_protocol_metadata_rejection() -> Rejection {
 /// values. The request state keeps the credentials, so the response phase can
 /// remove their echoes.
 ///
+/// A `delegate` step that minted nothing (denied, failed, or stepped over by
+/// `on_error: continue`) leaves the request allowed but undelegated. The
+/// inbound credentials are then stripped as on success, so the upstream
+/// never receives the caller's credential in the delegated one's place.
+///
 /// # Errors
 ///
 /// Returns a rejection, attaching nothing, when a token would be forwarded
 /// while an inbound credential sits where it cannot be stripped (a query
 /// parameter, or a location this build does not know): the upstream would
-/// receive the caller's credential beside the delegated one. Also rejects
-/// when delegation ran but no token forms a valid header, so the inbound
-/// credential is never forwarded in the delegated one's place.
+/// receive the caller's credential beside the delegated one. The same holds
+/// for an unmet delegation. Also rejects when delegation ran but no token
+/// forms a valid header, so the inbound credential is never forwarded in the
+/// delegated one's place.
 pub(super) fn attach_delegated_tokens(
     ctx: &mut HttpFilterContext<'_>,
     extensions: Option<&Extensions>,
@@ -4856,6 +4866,9 @@ pub(super) fn attach_delegated_tokens(
     let outbound = delegated_headers(raw);
     if outbound.is_empty() {
         if raw.delegated_tokens.is_empty() {
+            if raw.delegation_unmet {
+                strip_undelegated_inbound(ctx, raw)?;
+            }
             return Ok(0);
         }
         tracing::warn!(
@@ -4877,6 +4890,67 @@ pub(super) fn attach_delegated_tokens(
         strip_inbound_header(ctx, &inbound.source, &attached);
     }
     Ok(count)
+}
+
+/// Strip the inbound credentials a `delegate` step meant to replace but
+/// minted nothing for: those in `raw` and those the admitted identity
+/// recorded, since the engine's extensions may not carry them. Logs the
+/// count only.
+///
+/// # Errors
+///
+/// Returns [`unstrippable_credential_rejection`] when one cannot be
+/// stripped.
+///
+/// [`unstrippable_credential_rejection`]: unstrippable_credential_rejection
+fn strip_undelegated_inbound(
+    ctx: &mut HttpFilterContext<'_>,
+    raw: &ppe::praxis_policy_core::extensions::raw_credentials::RawCredentialsExtension,
+) -> Result<(), Rejection> {
+    let sources = undelegated_sources(ctx, raw);
+    if let Some(source) = sources.iter().find(|source| inbound_source_header(source).is_none()) {
+        tracing::warn!(
+            target: "policy.filter",
+            source = %source,
+            "refusing to forward the request: delegation minted no token and the inbound \
+             credential cannot be stripped from the upstream request",
+        );
+        return Err(unstrippable_credential_rejection());
+    }
+    let none = std::collections::HashSet::new();
+    for source in &sources {
+        strip_inbound_header(ctx, source, &none);
+    }
+    if !sources.is_empty() {
+        tracing::debug!(
+            target: "policy.filter",
+            count = sources.len(),
+            "delegation minted no token; stripped the inbound credential it would replace",
+        );
+    }
+    Ok(())
+}
+
+/// The distinct locations of the inbound credentials in `raw` and in the
+/// admitted identity.
+fn undelegated_sources(
+    ctx: &HttpFilterContext<'_>,
+    raw: &ppe::praxis_policy_core::extensions::raw_credentials::RawCredentialsExtension,
+) -> Vec<Credential> {
+    let admitted = state(ctx)
+        .and_then(|state| state.identity.as_ref())
+        .and_then(|identity| identity.raw_credentials.as_ref());
+    let mut sources: Vec<Credential> = Vec::new();
+    for inbound in raw
+        .inbound_tokens
+        .values()
+        .chain(admitted.into_iter().flat_map(|raw| raw.inbound_tokens.values()))
+    {
+        if !sources.contains(&inbound.source) {
+            sources.push(inbound.source.clone());
+        }
+    }
+    sources
 }
 
 /// Refuse delegation while an inbound credential in `raw` sits where it

@@ -1272,7 +1272,7 @@ impl HookHandler<CredentialBindHook> for Quota {
 }
 
 /// Builds a [`Delegator`] that registers its hook in Rust, with no `hooks:`.
-struct DelegatorFactory;
+pub(super) struct DelegatorFactory;
 
 impl PluginFactory for DelegatorFactory {
     fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
