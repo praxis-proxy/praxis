@@ -604,8 +604,8 @@ mod tests {
         downstream::DownstreamBody,
         failure::FailureKind,
         test_utils::{
-            Client, Script, Upstream, answered, client_request, conditional_pipeline, empty_pipeline, listener_shared,
-            scripted_pipeline, session_to, streaming_upload, truncated_upload,
+            BodyHook, Client, Script, Upstream, answered, client_request, conditional_pipeline, empty_pipeline,
+            listener_shared, scripted_pipeline, session_to, streaming_upload, truncated_upload,
         },
     };
 
@@ -1373,8 +1373,8 @@ mod tests {
 
     #[tokio::test]
     async fn response_status_rewrite_keeps_http2_connection_usable() {
-        let (peer, connector, server) = start_open_h2_stream_fixture().await;
-        let session = opened_h2_session(&connector, &peer).await;
+        let (peer, connector, server) = start_open_h2_stream_fixture(None).await;
+        let session = opened_h2_session(&connector, &peer, Method::GET).await;
         let pipeline = rewrite_pipeline(StatusCode::NO_CONTENT, None, Arc::new(Mutex::new(Vec::new())));
         let mut flight = get_flight(pipeline);
         let (request, _client) = client_request(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n").await;
@@ -1389,17 +1389,66 @@ mod tests {
         server.abort();
     }
 
-    /// Keep two upstream response-body streams open until the connection test ends.
-    async fn start_open_h2_stream_fixture() -> (PeerSpec, HyperConnector, tokio::task::JoinHandle<()>) {
+    #[tokio::test]
+    async fn stalled_post_replaces_a_held_h2_prefix_with_a_client_error() {
+        let prefix = Some(Bytes::from_static(b"partial"));
+        let (peer, connector, server) = start_open_h2_stream_fixture(prefix.clone()).await;
+        let session = opened_h2_session(&connector, &peer, Method::POST).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let (mut flight, upload, _client) = stalled_post(Arc::new(move |body, end| {
+            observed.lock().unwrap().push((body.clone(), end));
+            Ok(FilterAction::Continue)
+        }))
+        .await;
+        let mut listener = listener_shared();
+        listener.connector = connector;
+        let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await).unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(3), commit(&listener, flight, upload, *answer))
+            .await
+            .expect("a stalled POST must end the hold without an upstream read timeout")
+            .unwrap();
+        server.abort();
+        assert_eq!(*calls.lock().unwrap(), [(prefix, false)]);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(!body.is_empty());
+        assert!(!body.windows(7).any(|part| part == b"partial"));
+    }
+
+    /// A client sends only the first byte of a POST and keeps the socket open.
+    async fn stalled_post(hook: BodyHook) -> (Flight, Upload, Client) {
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(16) };
+        let mut flight = Flight::for_tests(scripted_pipeline(Script {
+            response_body: Some((mode, hook)),
+            ..Script::default()
+        }));
+        *flight.ctx = http11_ctx(Method::POST);
+        flight.ctx.response_body_mode = mode;
+        let (request, client) = client_request(b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\nx").await;
+        let body = DownstreamBody::new(request.into_body(), Some(Duration::from_millis(250)));
+        let upload = Upload::new(body, &flight.ctx);
+        (flight, upload, client)
+    }
+
+    /// Keep up to two HTTP/2 streams open after sending an optional response prefix.
+    async fn start_open_h2_stream_fixture(
+        prefix: Option<Bytes>,
+    ) -> (PeerSpec, HyperConnector, tokio::task::JoinHandle<()>) {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = socket.accept().await.unwrap();
             let mut connection = h2::server::handshake(stream).await.unwrap();
             let mut pending = Vec::new();
-            while let Some(Ok((_request, mut respond))) = connection.accept().await {
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
                 let response = Response::builder().status(200).body(()).unwrap();
-                pending.push(respond.send_response(response, false).unwrap());
+                let mut body = respond.send_response(response, false).unwrap();
+                if let Some(chunk) = prefix.clone() {
+                    body.send_data(chunk, false).unwrap();
+                }
+                pending.push((request, body));
                 assert!(
                     pending.len() <= 2,
                     "the fixture holds the two expected body streams open"
@@ -1413,19 +1462,22 @@ mod tests {
     }
 
     /// Open a first upstream stream whose response body has no end marker.
-    async fn opened_h2_session(connector: &HyperConnector, peer: &PeerSpec) -> HyperSession {
+    async fn opened_h2_session(connector: &HyperConnector, peer: &PeerSpec, method: Method) -> HyperSession {
         let mut session = connector.connect(peer, Duration::from_secs(5)).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(http::header::HOST, HeaderValue::from_static("upstream.test"));
+        let finish = method == Method::GET;
         session
             .send_request_head(RequestHead {
-                headers: headers.clone(),
-                method: Method::GET,
+                headers,
+                method,
                 target: "/".to_owned(),
             })
             .await
             .unwrap();
-        session.finish_request().await.unwrap();
+        if finish {
+            session.finish_request().await.unwrap();
+        }
         session.read_response_head().await.unwrap();
         session
     }

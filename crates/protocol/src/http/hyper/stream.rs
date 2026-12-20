@@ -151,6 +151,9 @@ impl Relaying {
                     self.start = Start::Ended(frames.map_err(Ended::Filter)?);
                 },
                 Step::Upstream(Err(failure)) => return Err(Ended::Upstream(failure)),
+                // The upstream may need request EOF before sending another byte.
+                // While the response is replaceable, stop both directions.
+                Step::Upload(UploadStep::Client(Err(failure))) => return Err(Ended::Downstream(failure)),
                 Step::Upload(step) => {
                     if let Some(ended) = self.take_upload_step(step).await {
                         return Err(ended);
