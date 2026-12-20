@@ -160,8 +160,10 @@ async fn rpc_and_http_callouts_share_runtime_admission() -> Result<(), FilterErr
     );
     drop((sender, replies));
     released(&cluster).await?;
-    let permit = connector.try_acquire_permit(Duration::ZERO).await?;
-    assert!(permit.is_some(), "cancellation releases the runtime slot");
+    assert!(
+        connector.try_acquire_permit(Duration::ZERO).await?.is_some(),
+        "cancellation releases the runtime slot"
+    );
     Ok(())
 }
 
@@ -479,10 +481,10 @@ async fn stream_reset_is_not_replayed_and_counts_as_passive_failure() -> Result<
     let mut ctx = make_filter_context(&request);
     ctx.health_registry = Some(&registry);
     let mut call = client.prepare(&ctx)?;
-    let response = call
+    match call
         .call(Request::builder().uri("/test.Echo/Chat").body(Empty::<Bytes>::new())?)
-        .await;
-    match response {
+        .await
+    {
         Err(_) => {},
         Ok(response) => {
             let Err(_) = response.into_body().collect().await else {
