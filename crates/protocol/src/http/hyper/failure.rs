@@ -117,8 +117,12 @@ impl Failure {
 
     /// A non-replayable or exhausted status retry can surface the upstream
     /// 508 as a failure without any independent transport error.
-    pub(super) fn terminal_origin(&self) -> Option<ErrorOrigin> {
-        (!matches!(self.kind, FailureKind::Status(508))).then(|| self.origin())
+    pub(super) fn terminal_origin(&self, extensions: &mut praxis_filter::RequestExtensions) -> Option<ErrorOrigin> {
+        if matches!(self.kind, FailureKind::Status(508)) {
+            extensions.insert(praxis_filter::UnfilteredLoopResponse);
+            return None;
+        }
+        Some(self.origin())
     }
 
     /// An upstream that resolved to nothing dialable.
@@ -536,16 +540,19 @@ mod tests {
 
     #[test]
     fn terminal_status_retry_does_not_invent_a_transport_error_for_508() {
+        let mut extensions = praxis_filter::RequestExtensions::default();
         let loop_status = Failure::status(508, "retriable upstream status");
-        assert_eq!(loop_status.terminal_origin(), None);
+        assert_eq!(loop_status.terminal_origin(&mut extensions), None);
+        assert!(extensions.remove::<praxis_filter::UnfilteredLoopResponse>().is_some());
         assert_eq!(
-            Failure::status(503, "unavailable").terminal_origin(),
+            Failure::status(503, "unavailable").terminal_origin(&mut extensions),
             Some(ErrorOrigin::Other)
         );
         assert_eq!(
-            Failure::read_timeout(Duration::from_secs(1)).terminal_origin(),
+            Failure::read_timeout(Duration::from_secs(1)).terminal_origin(&mut extensions),
             Some(ErrorOrigin::Other)
         );
+        assert!(extensions.get::<praxis_filter::UnfilteredLoopResponse>().is_none());
     }
 
     #[test]

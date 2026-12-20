@@ -68,6 +68,15 @@ struct ActiveCircuitToken {
     nested_outcome: Option<crate::filtered_subrequest::NestedTransportOutcome>,
 }
 
+impl ActiveCircuitToken {
+    /// Distinguish a missing upstream response from an exhausted 508 status retry.
+    /// A nested call has its own outcome even if it inherits the outer marker.
+    fn failed_before_head(&self, ctx: &HttpFilterContext<'_>) -> bool {
+        ctx.upstream_reached
+            && (self.nested_outcome.is_some() || ctx.extensions.get::<crate::UnfilteredLoopResponse>().is_none())
+    }
+}
+
 impl Drop for ActiveCircuitToken {
     fn drop(&mut self) {
         let Some(token) = self.token.take() else {
@@ -362,17 +371,15 @@ impl HttpFilter for CircuitBreakerFilter {
                 debug!(cluster = %active.cluster, "recording upstream success");
                 breaker.record_success(token);
             },
-            None if ctx.upstream_reached => {
+            None if active.failed_before_head(ctx) => {
                 // Reached the upstream but received no response header (a
                 // connect or read failure): a genuine upstream failure.
                 warn!(cluster = %active.cluster, "recording upstream failure (no response header)");
                 breaker.record_failure(token);
             },
             None => {
-                // Rejected or aborted before the upstream was contacted, so
-                // this request carries no signal about the cluster: release
-                // the token without recording success or failure.
-                debug!(cluster = %active.cluster, "releasing circuit token: upstream not reached");
+                // A local rejection or a loop refusal carries no cluster health signal.
+                debug!(cluster = %active.cluster, "releasing circuit token without a health observation");
                 breaker.release(token);
             },
         }

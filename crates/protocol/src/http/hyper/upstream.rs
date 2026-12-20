@@ -109,7 +109,7 @@ async fn fail(mut flight: Flight, failure: &Failure) -> Result<Response<ProxyBod
     if let Some(error_type) = failure.error_type() {
         flight.ctx.stamp_error_type(error_type);
     }
-    flight.error = failure.terminal_origin();
+    flight.error = failure.terminal_origin(&mut flight.ctx.extensions);
     if let Some(reply) = reply::failure(failure, &flight.ctx, flight.version) {
         return Ok(flight.reply(reply).await);
     }
