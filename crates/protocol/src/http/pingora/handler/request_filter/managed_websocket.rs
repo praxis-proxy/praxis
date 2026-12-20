@@ -514,6 +514,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn silent_peer_shares_the_cleanup_budget_with_the_application() -> Result<(), FilterError> {
+        let (done, completed) = oneshot::channel();
+        let probe = Probe::Cleanup(Duration::from_secs(3), done);
+        let started = tokio::time::Instant::now();
+        let (result, cleanup) = tokio::join!(Box::pin(drive_probe_with_peer(probe, None, false)), async {
+            completed.await.map(|()| started.elapsed())
+        },);
+        let driven = result?;
+        assert!(!driven.failed);
+        assert_eq!(driven.peer_closed.as_secs(), 10);
+        assert_eq!(cleanup?.as_secs(), 13);
+        assert!(driven.finished.as_secs() <= 15);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_closes_peer_and_awaits_cleanup() -> Result<(), FilterError> {
         let lifecycle = LifecycleHandle::new();
         let (done, completed) = oneshot::channel();
@@ -621,7 +637,7 @@ mod tests {
         }
     }
 
-    /// Outcome of driving a probe against a peer that answers Close.
+    /// Outcome of driving a probe through the closing handshake.
     struct Driven {
         /// Whether the driver reported a failure.
         failed: bool,
@@ -631,19 +647,33 @@ mod tests {
         finished: Duration,
     }
 
-    /// Wait for the server's 1001 Close, answer it, and return when it arrived.
-    async fn answer_close(client: &mut tokio::io::DuplexStream) -> Result<tokio::time::Instant, FilterError> {
+    /// Read the server's 1001 Close and optionally acknowledge it.
+    async fn read_close(
+        client: &mut tokio::io::DuplexStream,
+        reply: bool,
+    ) -> Result<tokio::time::Instant, FilterError> {
         let mut received = Vec::new();
         while !received.ends_with(b"\x88\x02\x03\xe9") {
             received.push(client.read_u8().await?);
         }
         let arrived = tokio::time::Instant::now();
-        client.write_all(b"\x88\x80abcd").await?;
+        if reply {
+            client.write_all(b"\x88\x80abcd").await?;
+        }
         Ok(arrived)
     }
 
     /// Run a probe with a ten second session and a cooperative peer.
     async fn drive_probe(probe: Probe, lifecycle: Option<&LifecycleHandle>) -> Result<Driven, FilterError> {
+        drive_probe_with_peer(probe, lifecycle, true).await
+    }
+
+    /// Keep the client alive until the driver returns even when it never replies.
+    async fn drive_probe_with_peer(
+        probe: Probe,
+        lifecycle: Option<&LifecycleHandle>,
+        reply: bool,
+    ) -> Result<Driven, FilterError> {
         let (mut client, server) = tokio::io::duplex(2048);
         client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
         let mut session = Session::new_h1(Box::new(server));
@@ -658,7 +688,7 @@ mod tests {
             let failed = Box::pin(drive(wire, Box::new(probe), context, closing, lifecycle)).await;
             (failed, started.elapsed())
         };
-        let ((failed, finished), peer_closed) = tokio::join!(driver, answer_close(&mut client));
+        let ((failed, finished), peer_closed) = tokio::join!(driver, read_close(&mut client, reply));
         Ok(Driven {
             failed,
             peer_closed: peer_closed?.duration_since(started),
