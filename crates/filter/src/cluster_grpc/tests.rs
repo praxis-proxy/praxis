@@ -136,6 +136,36 @@ async fn bidirectional_tonic_rpc_responds_before_upload_eof_without_reusing_uplo
 }
 
 #[tokio::test]
+async fn rpc_and_http_callouts_share_runtime_admission() -> Result<(), FilterError> {
+    let server = Server::start(None, false).await?;
+    let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "")?)?;
+    let client = GrpcCluster::new(cluster.clone())?;
+    let connector = crate::test_support::connector(1, Some(1)).without_admission_wait();
+    let transport = SubRequestClient::new(connector.clone());
+    let request = make_request(Method::GET, "/");
+    let mut ctx = make_filter_context(&request);
+    ctx.subrequest_client = Some(&transport);
+
+    let occupied = connector.try_acquire_permit(Duration::ZERO).await?;
+    let error = empty_call_error(&client, &ctx).await?;
+    assert!(error.contains("admission unavailable"), "unexpected error: {error}");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0, "no dial before admission");
+    assert_eq!(cluster.active_requests(), 0, "refusal releases the cluster lease");
+    drop(occupied);
+
+    let (sender, replies) = open_with_context(&client, &ctx).await?;
+    assert!(
+        connector.try_acquire_permit(Duration::ZERO).await.is_err(),
+        "an open RPC holds the runtime slot"
+    );
+    drop((sender, replies));
+    released(&cluster).await?;
+    let permit = connector.try_acquire_permit(Duration::ZERO).await?;
+    assert!(permit.is_some(), "cancellation releases the runtime slot");
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelling_a_response_releases_admission_and_allows_a_new_rpc() -> Result<(), FilterError> {
     let server = Server::start(None, false).await?;
     let cluster = ClusterRef::resolve(&config(&server.address.to_string(), "max_connections: 1")?)?;
@@ -355,7 +385,7 @@ async fn empty_call_error(client: &GrpcCluster, ctx: &HttpFilterContext<'_>) -> 
         .call(Request::builder().uri("/test.Echo/Chat").body(Empty::<Bytes>::new())?)
         .await
     {
-        Ok(_response) => Err("an invalid local TLS name was accepted".into()),
+        Ok(_response) => Err("RPC unexpectedly passed local setup".into()),
         Err(error) => Ok(error.to_string()),
     }
 }

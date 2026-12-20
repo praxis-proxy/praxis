@@ -44,12 +44,15 @@ does not install a local timer in this transport.
   Explicit IP endpoints retain Core's operator-configured-address behavior;
   metadata literals are rejected at cluster resolution.
 - `connection_timeout_ms` bounds TCP setup. `total_connection_timeout_ms`
-  bounds setup using Core's connect budget, with DNS charged to that budget.
+  bounds setup, including DNS and the wait for runtime admission.
   `idle_timeout_ms` governs idle pooled connections, not a live RPC.
 - Selection uses the shared `ClusterRef` strategy, health, slow start and
   admission. Existing all-unhealthy panic mode still applies. An RPC never
   changes endpoint mid-stream. Both stream halves hold the selection until
   completion or cancellation, including `max_connections` admission.
+- In a filter context with a subrequest client, each dispatched RPC also
+  holds one `runtime.subrequest_max_connections` slot until both halves
+  finish. HTTP callouts and RPCs share that ceiling.
 
 Unsupported settings fail construction: `http.base_path`, read/write timeouts,
 `tls.verify: false`, and explicit retry policies other than `max_retries: 0`.

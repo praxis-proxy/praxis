@@ -35,6 +35,7 @@ use praxis_core::{
         hyper::{DuplexBody, HyperConnector},
     },
     health::ClusterHealthState,
+    subrequest::SubRequestConnector,
 };
 use praxis_tls::CachedCaCerts;
 use tower_service::Service;
@@ -96,11 +97,9 @@ impl GrpcCluster {
             selected: Some(SelectedCall {
                 upstream,
                 trust_anchors,
-                lease: Arc::new(RpcLease {
-                    lease,
-                    health,
-                    reported: AtomicBool::new(false),
-                }),
+                runtime: ctx.subrequest_client.map(|client| client.connector().clone()),
+                lease,
+                health,
             }),
         })
     }
@@ -120,8 +119,12 @@ struct SelectedCall {
     upstream: Upstream,
     /// Runtime roots used only when the cluster has no CA of its own.
     trust_anchors: Option<Arc<CachedCaCerts>>,
-    /// Admission, endpoint load, and passive-health ownership.
-    lease: Arc<RpcLease>,
+    /// Runtime admission shared with ordinary HTTP callouts.
+    runtime: Option<SubRequestConnector>,
+    /// Cluster admission and endpoint load.
+    lease: ClusterLease,
+    /// Health state captured at selection.
+    health: Option<ClusterHealthState>,
 }
 
 impl<B> Service<Request<B>> for GrpcCall
@@ -192,6 +195,8 @@ impl<B: Body> Body for RpcBody<B> {
 
 /// RPC lifetime and one terminal transport-health observation.
 struct RpcLease {
+    /// Shared runtime capacity held until both halves release the RPC.
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Existing selection and cluster admission, released by its Drop.
     lease: ClusterLease,
     /// Snapshot of this pipeline generation's health state.
@@ -231,11 +236,20 @@ where
     let SelectedCall {
         upstream,
         trust_anchors,
+        runtime,
         lease,
+        health,
     } = selected;
     let budget = upstream.connection.connect_budget();
     let started = tokio::time::Instant::now();
     let peer = peer_for_call(&upstream, trust_anchors, budget).await?;
+    let permit = runtime_permit(runtime, budget.saturating_sub(started.elapsed())).await?;
+    let lease = Arc::new(RpcLease {
+        _permit: permit,
+        lease,
+        health,
+        reported: AtomicBool::new(false),
+    });
     let request = rpc_request(request, &upstream, &lease)?;
     let remaining = budget.saturating_sub(started.elapsed());
     match connector.send_duplex(&peer, request, remaining).await {
@@ -245,6 +259,16 @@ where
             Err(error.into())
         },
     }
+}
+
+/// Wait for the same runtime slot as HTTP callouts before checking out or
+/// opening a connection. A standalone filter context can omit the client.
+async fn runtime_permit(
+    runtime: Option<SubRequestConnector>,
+    remaining: std::time::Duration,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, FilterError> {
+    let Some(runtime) = runtime else { return Ok(None) };
+    Ok(runtime.try_acquire_permit(remaining).await?)
 }
 
 /// Resolve the selected cluster endpoint and attach the runtime trust policy.
