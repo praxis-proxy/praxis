@@ -300,8 +300,8 @@ Pingora connects to the backend.
    whose `Via` already names `praxis` three or more times. This includes a
    fourth distinct Praxis hop. Removing or overwriting `Via` can reset the
    count. The check splits entries on commas, including commas in comments.
-   A 508 from the next hop leaves circuit breakers and passive health
-   unchanged.
+   A completed 508 from the next hop leaves the cluster's `circuit_breaker`
+   filter and passive endpoint health unchanged.
 
 Source: `upstream_request.rs`, `hop_by_hop.rs`,
 `via.rs`; reserved prefixes:
