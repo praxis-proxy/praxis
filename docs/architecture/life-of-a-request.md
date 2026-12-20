@@ -90,8 +90,10 @@ the internal `BranchOutcome` when a branch finishes normally.
 
 If no branch matches, the outcome is also `Continue`. A loop requires
 `max_iterations`. Once the limit is reached, the pipeline skips that branch.
-For `Terminal`, the top-level pipeline forwards the request only if the
-branch selected an upstream. Otherwise it returns 500.
+For `Terminal`, the top-level pipeline forwards the request if evaluating
+branches on that host filter produced a new upstream selection. An earlier
+matching `rejoin: next` branch on the same host can supply that selection.
+Without a new selection, the pipeline returns 500.
 
 A branch filter can reject the request (`Reject`) or answer it directly
 (`TerminalResponse` or `StreamingTerminalResponse`) before the rejoin point.
