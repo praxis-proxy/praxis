@@ -874,8 +874,17 @@ impl crate::HttpFilter for PendingCircuitResponse {
 async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
     use std::time::{Duration, Instant};
 
+    use praxis_core::circuit::CircuitState;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    for (streaming, upstream_status) in [(false, 200), (true, 200), (false, 503), (true, 503)] {
+
+    for (streaming, upstream_status, expected) in [
+        (false, 200, CircuitState::Closed),
+        (true, 200, CircuitState::Closed),
+        (false, 503, CircuitState::Open),
+        (true, 503, CircuitState::Open),
+        (false, 508, CircuitState::HalfOpen),
+        (true, 508, CircuitState::HalfOpen),
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let backend = tokio::spawn(async move {
@@ -884,12 +893,8 @@ async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(socket.read_u8().await.unwrap());
             }
-            let response = if upstream_status == 200 {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()
-            } else {
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".as_slice()
-            };
-            socket.write_all(response).await.unwrap();
+            let response = format!("HTTP/1.1 {upstream_status} Test\r\nContent-Length: 0\r\n\r\n");
+            socket.write_all(response.as_bytes()).await.unwrap();
             head
         });
         let filter = Arc::new(make_filter(1, 0));
@@ -978,11 +983,7 @@ async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
         );
         assert_eq!(
             breaker.inner.state(),
-            if upstream_status == 200 {
-                praxis_core::circuit::CircuitState::Closed
-            } else {
-                praxis_core::circuit::CircuitState::Open
-            },
+            expected,
             "observed upstream {upstream_status} must settle the cancelled probe"
         );
     }

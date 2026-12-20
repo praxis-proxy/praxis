@@ -352,8 +352,12 @@ impl NestedTransportOutcome {
 
     /// Record the transport's response classification before async hooks run.
     pub(crate) fn response(&self, status: u16) {
-        self.state
-            .store(u8::from(status >= 500).saturating_add(2), Ordering::Release);
+        let state = match status {
+            508 => 0, // A loop refusal carries no signal for the cluster breaker.
+            500.. => 3,
+            _ => 2,
+        };
+        self.state.store(state, Ordering::Release);
     }
 
     /// Whether cancellation should count as an upstream failure.
