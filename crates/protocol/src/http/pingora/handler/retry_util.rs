@@ -382,6 +382,39 @@ pub(in crate::http) mod deadline_tests {
         (state, ctx)
     }
 
+    /// Occupy this runtime's sole blocking worker so an uncached lookup cannot finish.
+    pub(in crate::http) fn pending_dns<F>(
+        address: &'static str,
+        resolve: impl FnOnce(Box<PingoraRequestCtx>) -> F,
+    ) -> std::io::Result<()>
+    where
+        F: Future<Output = Box<PingoraRequestCtx>>,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let _worker = runtime.spawn_blocking(move || wait.blocking_recv());
+        let (state, mut ctx) = retry_context(Duration::ZERO);
+        ctx.retries = 1;
+        ctx.upstream = Some(Upstream {
+            address: Arc::from(address),
+            ..missing_port()
+        });
+        assert!(state.try_admit_retry());
+        assert!(state.try_admit_retry());
+        let ctx = runtime.block_on(async {
+            let end = Instant::now() + Duration::from_millis(100);
+            ctx.extensions.insert(GrpcDeadline::new(end, false, false));
+            tokio::time::timeout(Duration::from_secs(2), resolve(ctx)).await
+        })?;
+        assert!(ctx.upstream_contacted && ctx.local_deadline_expired);
+        assert_eq!(state.budget().available(), 1);
+        drop(release);
+        Ok(())
+    }
+
     /// Force synchronous resolution failure without a DNS dependency.
     fn missing_port() -> Upstream {
         Upstream {

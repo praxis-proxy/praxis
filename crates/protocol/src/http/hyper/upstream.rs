@@ -1134,6 +1134,19 @@ mod tests {
     }
 
     #[test]
+    fn pending_dns_expires_before_checkout() -> std::io::Result<()> {
+        use crate::http::pingora::handler::retry_util::deadline_tests::pending_dns;
+
+        pending_dns("127.0.022:80", |ctx| async {
+            let mut flight = Flight::for_tests(empty_pipeline());
+            flight.ctx = ctx;
+            let result = select_peer(&listener_shared(), &mut flight).await;
+            assert!(matches!(result, Err(error) if error.kind == FailureKind::ReadTimeout));
+            std::mem::take(&mut flight.ctx)
+        })
+    }
+
+    #[test]
     fn late_resolution_error_refunds_the_retry() {
         use futures::FutureExt as _;
 

@@ -494,6 +494,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_dns_expires_before_checkout() -> std::io::Result<()> {
+        super::super::retry_util::deadline_tests::pending_dns("127.0.021:80", |mut ctx| async {
+            let error = execute(&mut ctx).await.unwrap_err();
+            assert_eq!(error.etype(), &pingora_core::ErrorType::ConnectTimedout);
+            assert!(ctx.dial_plan.is_none());
+            ctx
+        })
+    }
+
+    #[test]
     fn late_resolution_error_refunds_the_retry() {
         use futures::FutureExt as _;
 
