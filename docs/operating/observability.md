@@ -151,8 +151,10 @@ A response limit can interrupt a successful HTTP response. For example, if
 the client already received `200`, the request counter and access log keep
 that status. The warning and request span report `response_size_limit`. Before
 the final status is sent, the proxy can return a complete `502` instead.
-The local limit never triggers a retry or changes passive health. An upstream
-`5xx` still counts as an upstream failure.
+The local limit never triggers a retry or changes passive health. On a direct
+proxy exchange, an upstream `5xx` still counts as a failure. If a hedged
+response exceeds its buffer, the proxy loses the status during buffering.
+That status does not contribute to passive health.
 
 The type is set first-write-wins on the request context at the sites that end
 a request (the terminal failure hook and the request- and body-filter
