@@ -215,6 +215,8 @@ mod tests {
 
         headers.append("via", HeaderValue::from_static(via_value(Version::HTTP_2)));
         assert!(is_via_loop(&headers), "three own entries are a loop");
+        headers.append("via", HeaderValue::from_static(via_value(Version::HTTP_11)));
+        assert!(is_via_loop(&headers), "four own entries are still a loop");
     }
 
     #[test]
