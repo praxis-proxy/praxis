@@ -12,7 +12,7 @@ use praxis_test_utils::{
 };
 use serde_json::{Value, json};
 
-use super::{ok_response, recorded, send_connect_head, wait_for_records};
+use super::fixtures::{ok_response, recorded, send_connect_head, wait_for_records};
 
 #[test]
 fn connect_outcomes_leave_the_routed_cluster_uncredited() {
@@ -149,7 +149,7 @@ fn assert_access_records(log: &Path, app: u16) {
     );
 }
 
-/// The recorder is process-wide, so count increases since the initial scrape.
+/// This binary owns the process-wide recorder. Each outcome adds exactly one sample.
 fn assert_metrics(before: &str, after: &str) {
     let cluster = "cluster=\"mixed-app\"";
     assert!(
@@ -188,9 +188,10 @@ fn assert_metrics(before: &str, after: &str) {
                     .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
                     .sum()
             };
-            assert!(
-                count(after) > count(before),
-                "missing CONNECT {class} sample for {metric}"
+            assert_eq!(
+                count(after).checked_sub(count(before)),
+                Some(1),
+                "expected one CONNECT {class} sample for {metric}"
             );
         }
     }
