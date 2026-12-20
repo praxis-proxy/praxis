@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn collects_a_selector_only_declared_in_an_inline_branch() {
         let pipeline = build(
-            r#"
+            "
 - filter: headers
   request_add: [{name: X-Branch, value: active}]
   branch_chains:
@@ -77,7 +77,7 @@ mod tests {
         - name: nested
           filters:
             - filter: selecting
-"#,
+",
         );
         assert_eq!(pipeline.request_path_selectors(), vec![("selecting", prefix("/api"))]);
     }
