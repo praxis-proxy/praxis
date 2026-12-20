@@ -33,8 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   escapes of unreserved characters decoded, other escapes in uppercase hex,
   and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
   segment, or an escaped slash under `EscapedSlashes::Reject` has no
-  canonical form. Nothing calls them yet, so request handling and config
-  loading are unchanged.
+  canonical form. Opted-in listeners check rule paths at load and on reload.
+  Request handling is unchanged.
 
 - `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
   build, so a policy can `fetch` metadata without the whole `policy-builtins`
