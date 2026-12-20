@@ -585,9 +585,11 @@ fn cookie_response_repins_known_value_after_failover() {
 
     let req = crate::test_utils::make_request(http::Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.filter_metadata
-        .insert(META_SESSION_KEY, "sessA")
-        .expect("entry must fit in the filter's metadata");
+    ctx.current_filter_id = Some(0);
+    ctx.insert_filter_state(ObservedBinding {
+        key: "sessA".into(),
+        endpoint: Arc::from("10.0.0.1:80"),
+    });
     let mut resp = crate::test_utils::make_response();
     ctx.response_header = Some(&mut resp);
 
@@ -704,30 +706,68 @@ async fn retired_cookie_pin_ignores_retained_hedge_failure_after_lease_cleanup()
 }
 
 #[tokio::test]
-async fn late_response_to_a_valid_pin_does_not_undo_a_new_learn_binding() -> Result<(), FilterError> {
-    let (sticky, store) = bound_filter("type: learn, cookie_name: SID")?;
+async fn late_response_to_a_valid_pin_preserves_the_new_binding_and_cookie_renewal() -> Result<(), FilterError> {
     let original = "127.0.0.1:8080";
     let replacement = "127.0.0.1:8081";
-    store.put("session", Arc::from(original));
     let cluster = praxis_core::config::Cluster::with_defaults("backend", vec![original.into()]);
     let lb = crate::LoadBalancerFilter::new(&[cluster]);
     let mut req = crate::test_utils::make_request(http::Method::GET, "/");
     req.headers
         .insert(http::header::COOKIE, http::HeaderValue::from_static("SID=session"));
-    let mut response = crate::test_utils::make_response();
-    let mut ctx = sticky_context(&req);
 
-    drop(sticky.on_request(&mut ctx).await?);
-    drop(lb.on_request(&mut ctx).await?);
-    assert_eq!(ctx.upstream_addr(), Some(original));
-    store.put("session", Arc::from(replacement));
+    for (mode, renewal) in [("learn", None), ("cookie", Some("session"))] {
+        let (sticky, store) = bound_filter(&format!("type: {mode}, cookie_name: SID"))?;
+        store.put("session", Arc::from(original));
+        let mut response = crate::test_utils::make_response();
+        let mut ctx = sticky_context(&req);
+        drop(sticky.on_request(&mut ctx).await?);
+        drop(lb.on_request(&mut ctx).await?);
+        assert_eq!(ctx.upstream_addr(), Some(original));
+        store.put("session", Arc::from(replacement));
 
-    ctx.response_header = Some(&mut response);
-    ctx.upstream_reached = true;
-    ctx.extensions
-        .insert(crate::UpstreamForwardedEndpoint(Arc::from(original)));
-    drop(sticky.on_response(&mut ctx).await?);
-    assert_eq!(store.get("session").as_deref(), Some(replacement));
+        ctx.response_header = Some(&mut response);
+        ctx.upstream_reached = true;
+        ctx.extensions
+            .insert(crate::UpstreamForwardedEndpoint(Arc::from(original)));
+        drop(sticky.on_response(&mut ctx).await?);
+        assert_eq!(store.get("session").as_deref(), Some(replacement));
+        let cookie = response
+            .headers
+            .get(http::header::SET_COOKIE)
+            .and_then(|value| cookie::extract_set_cookie_value(value.to_str().unwrap(), "SID"));
+        assert_eq!(cookie, renewal);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_header_requests_preserve_the_first_completed_binding() -> Result<(), FilterError> {
+    let (sticky, store) = bound_filter("type: header, header_name: X-Session-Id")?;
+    let first = "127.0.0.1:8081";
+    let second = "127.0.0.1:8082";
+    let cluster = praxis_core::config::Cluster::with_defaults("backend", vec![first.into(), second.into()]);
+    let lb = crate::LoadBalancerFilter::new(&[cluster]);
+    store.put("retired", Arc::from("127.0.0.1:8080"));
+
+    for session in ["retired", "new"] {
+        let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+        req.headers
+            .insert("x-session-id", http::HeaderValue::from_static(session));
+        let mut early = sticky_context(&req);
+        let mut late = sticky_context(&req);
+        for ctx in [&mut early, &mut late] {
+            drop(sticky.on_request(ctx).await?);
+            drop(lb.on_request(ctx).await?);
+        }
+        for (ctx, forwarded) in [(&mut early, first), (&mut late, second)] {
+            assert_eq!(ctx.upstream_addr(), Some(forwarded));
+            ctx.upstream_reached = true;
+            ctx.extensions
+                .insert(crate::UpstreamForwardedEndpoint(Arc::from(forwarded)));
+            drop(sticky.on_response(ctx).await?);
+            assert_eq!(store.get(session).as_deref(), Some(first));
+        }
+    }
     Ok(())
 }
 
@@ -751,9 +791,11 @@ fn learn_response_repins_existing_binding_after_failover() {
 
     let req = crate::test_utils::make_request(http::Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.filter_metadata
-        .insert(META_SESSION_KEY, "sess1")
-        .expect("entry must fit in the filter's metadata");
+    ctx.current_filter_id = Some(0);
+    ctx.insert_filter_state(ObservedBinding {
+        key: "sess1".into(),
+        endpoint: Arc::from("10.0.0.1:80"),
+    });
     let mut resp = crate::test_utils::make_response();
     ctx.response_header = Some(&mut resp);
 
