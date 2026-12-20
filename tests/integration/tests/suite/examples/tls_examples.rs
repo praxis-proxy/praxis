@@ -432,7 +432,7 @@ fn upstream_hot_reload_example_presents_rotated_identity() {
 /// DER-decode the first certificate in a PEM file.
 fn read_pem_cert(path: &std::path::Path) -> Vec<u8> {
     use rustls::pki_types::pem::PemObject as _;
-    let pem = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let pem = std::fs::read_to_string(path).expect("read test certificate");
     rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
         .expect("one PEM certificate")
