@@ -147,6 +147,7 @@ connection, so lean-build checks work. Library consumers that depend on
 | `upstream-binding` | off (experimental) | Logical upstream binding. | On when a pipeline gates filters on the bound cluster's application metadata or dispatches from the binding. Implied by `iterative-request-router` and `bound-upstream-request-body`. |
 | `iterative-request-router` | off (experimental) | The `iterative_request_router` filter. | On for callout and failover pipelines (the AI gateway relies on it). No extra dependencies; pulls in `upstream-binding`. |
 | `router-json-aliases` | off (experimental) | The `router` filter's JSON-alias body-routing groundwork. | Groundwork only, not wired into routing. |
+| `path-normalization` | off (experimental) | Validates HTTP rule paths and normalizes incoming paths. | Enable to opt individual HTTP listeners into canonical paths. |
 | `udp-proxy` | off (experimental) | Unicast UDP forwarding and load balancing on either network backend. | Enable for [UDP listeners](configuration.md#udp-listeners). |
 | `slow-start` | off (experimental) | Per-cluster `slow_start` config. | The key is rejected unless the feature is on. |
 | `forward-proxy` | off (experimental) | The listener `forward_proxy` block, the HTTP CONNECT runtime, and absolute-form forwarding of plain `http://` requests. | On for an egress gateway in front of `HTTP_PROXY`/`HTTPS_PROXY` clients. The key is rejected unless the feature is on. |
