@@ -54,6 +54,8 @@ pub mod memory;
 pub mod next_hop_headers;
 /// Graduated process pressure for overload gauges.
 pub mod overload;
+/// Canonical request-path form and its refusals.
+pub mod path;
 /// Reserved internal header prefixes for proxy-internal metadata.
 pub mod reserved_headers;
 /// Shared retry budget and per-cluster active-request tracking.

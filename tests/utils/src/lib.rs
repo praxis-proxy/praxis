@@ -25,6 +25,10 @@
 pub mod example_config;
 pub mod filters;
 pub mod fips;
+// Run the same advisory in the integration harness, which skips server unit tests.
+#[cfg(test)]
+#[path = "../../../crates/server/src/host_checks.rs"]
+mod host_checks;
 pub mod load;
 pub mod net;
 pub mod payload;
@@ -32,6 +36,8 @@ pub mod process;
 pub mod process_metrics;
 pub mod proxy;
 pub mod tls_probe;
+#[cfg(feature = "udp-proxy")]
+pub mod udp;
 
 pub use example_config::{allow_loopback_endpoints, example_config_path, load_example_config, patch_yaml};
 pub use fips::{FIPS_HOST_ENV, approved_mode, assert_fips_host_if_declared, expect_approved_mode, fips_host};

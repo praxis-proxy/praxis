@@ -155,6 +155,32 @@ async fn on_request_sets_upstream_least_connections() {
 }
 
 #[tokio::test]
+async fn dropping_request_context_releases_least_connections_reservation() {
+    let cluster = cluster_with_strategy(
+        "web",
+        &["127.0.0.1:8080"],
+        LoadBalancerStrategy::Simple(SimpleStrategy::LeastConnections),
+    );
+    let lb = LoadBalancerFilter::new(&[cluster]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    {
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("web"));
+        drop(lb.on_request(&mut ctx).await.unwrap());
+        assert_eq!(
+            least_connections_load(&lb, "web", "127.0.0.1:8080"),
+            Some(1),
+            "selection should reserve the endpoint"
+        );
+    }
+    assert_eq!(
+        least_connections_load(&lb, "web", "127.0.0.1:8080"),
+        Some(0),
+        "dropping a cancelled request context should release the endpoint"
+    );
+}
+
+#[tokio::test]
 async fn on_request_sets_upstream_consistent_hash() {
     let cluster = cluster_with_strategy(
         "web",

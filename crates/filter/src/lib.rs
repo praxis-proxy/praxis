@@ -64,6 +64,7 @@ mod factory;
 mod filter;
 mod filtered_subrequest;
 mod grpc_response;
+pub mod jobs;
 pub mod json_ops;
 pub mod json_size;
 pub(crate) mod load_balancing;
@@ -78,9 +79,12 @@ mod pipeline;
 mod registration;
 mod registry;
 mod results;
+mod route_decision;
 pub mod sse;
 mod tcp_filter;
 mod trace_context;
+#[cfg(feature = "udp-proxy")]
+mod udp_filter;
 
 /// Test-only helpers.
 #[cfg(test)]
@@ -131,8 +135,8 @@ pub use bandwidth::{
 #[cfg(not(feature = "bandwidth"))]
 pub use bandwidth_absent::{
     ConnectionAlive, cancel_bandwidth, cancel_download_pace, cancel_upload_pace, commit_download_pace,
-    commit_upload_pace, connection_close_reason, download_pace_delay, reserve_generated_download, settle_bandwidth,
-    settle_download_write, upload_pace_delay,
+    commit_upload_pace, connection_close_reason, download_grants_pending, download_pace_delay,
+    reserve_generated_download, settle_bandwidth, settle_download_write, upload_pace_delay,
 };
 pub use binding::ChainBindingContext;
 #[cfg(feature = "chain-binding")]
@@ -143,9 +147,9 @@ pub use builtins::BasicAuthFilter;
 #[cfg(feature = "bandwidth")]
 pub use builtins::{BandwidthLimitFilter, BandwidthMode};
 pub use builtins::{
-    CircuitBreakerFilter, ContainsValue, CredentialInjectionFilter, DisallowedOriginMode, EndpointReselector,
-    EndpointSelectorFilter, GuardrailsAction, GuardrailsFilter, LoadBalancerFilter, PiiKind, RateLimitMode,
-    RateLimitScope, RedirectStatus, RouterFilter, RuleTargetKind, SessionStore, SessionStoreRegistry,
+    CircuitBreakerFilter, ContainsValue, CredentialInjectionFilter, DisallowedOriginMode, EndpointLease,
+    EndpointReselector, EndpointSelectorFilter, GuardrailsAction, GuardrailsFilter, LoadBalancerFilter, PiiKind,
+    RateLimitMode, RateLimitScope, RedirectStatus, RouterFilter, RuleTargetKind, SessionStore, SessionStoreRegistry,
     StickySessionsFilter, access_record_already_emitted, bodyless_response, emit_access_record, encode_trailer_frame,
     has_dot_dot_traversal, http::payload_processing::compression_config::CompressionConfig, mark_access_record_emitted,
     normalize_rewritten_path, shutdown_access_log_sinks,
@@ -187,14 +191,16 @@ pub use extensions::{
     AuthenticatedIdentity, ClientResponseHeadersCommitted, ClusterNotContacted, ExportedSpanTraceId, RequestExtensions,
     ResponseTrailersPending, UpstreamForwardedEndpoint,
 };
+#[cfg(feature = "udp-proxy")]
+pub use factory::UdpFilterFactory;
 pub use factory::{
     EmptyFilterConfig, FilterFactory, HttpFilterFactory, TcpFilterFactory, http_builtin, parse_filter_config,
     tcp_builtin,
 };
 pub use filter::{Filter, FilterContext, FilterError, HttpFilter};
 pub use filtered_subrequest::{
-    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, FilteredSubrequestExecutor, StagedResponseMode,
-    StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, ClassifiedCallout, FilteredSubrequestExecutor,
+    StagedResponseMode, StagedUpstream, StagedUpstreamFallback, StreamBodySuppressed, SubrequestRuntime,
 };
 #[cfg(feature = "chain-binding")]
 pub use filtered_subrequest::{DialedEndpoint, StagedCluster};
@@ -215,10 +221,16 @@ pub use praxis_core::{
 pub use praxis_tls::TlsPeerIdentity;
 pub use registry::{FilterRegistry, SecurityClass};
 pub use results::{FilterResultSet, matches_filter_result};
+pub use route_decision::{
+    CredentialReference, CredentialRequirement, CredentialStrategy, KubernetesSecretReference, RouteDecision,
+    RouteDecisionError, RouteDecisionPublisher,
+};
 #[cfg(feature = "bandwidth")]
 pub use tcp_filter::TcpConnectState;
 pub use tcp_filter::{TcpFilter, TcpFilterContext, TcpLbSelection};
 pub use trace_context::TraceContext;
+#[cfg(feature = "udp-proxy")]
+pub use udp_filter::{UdpCloseEvent, UdpFilter, UdpFilterContext};
 
 // -----------------------------------------------------------------------------
 // Custom Filter Registration
@@ -293,6 +305,7 @@ pub(crate) mod test_utils {
             metrics_route: None,
             peer_identity: None,
             subrequest_client: None,
+            job_handle: None,
             subrequest_response_mode: crate::SubRequestResponseMode::Buffered,
             request: req,
             request_body_bytes: 0,
@@ -311,6 +324,7 @@ pub(crate) mod test_utils {
             route_retry_policy: None,
             hedge_policy: None,
             cluster_admission: None,
+            endpoint_lease: None,
             endpoint_reselector: None,
             pinned_endpoint_address: None,
             time_source: &praxis_core::time::SystemTimeSource,
@@ -354,6 +368,92 @@ pub(crate) mod test_utils {
             .expect("the hook must register its activity gauge")
             .parse()
             .expect("activity gauge values must be numeric")
+    }
+
+    /// The built-ins plus `test_route_publisher`, which publishes a decision
+    /// for its `cluster`, and `test_credential_binder`.
+    #[cfg(test)]
+    pub(crate) fn route_decision_registry() -> crate::FilterRegistry {
+        let mut registry = crate::FilterRegistry::with_builtins();
+        let publisher = crate::FilterFactory::Http(std::sync::Arc::new(|config| {
+            let cluster = config
+                .get("cluster")
+                .and_then(serde_yaml::Value::as_str)
+                .ok_or("test_route_publisher needs a cluster")?;
+            Ok(Box::new(RoutePublisherFilter {
+                cluster: cluster.to_owned(),
+                publisher: crate::RouteDecisionPublisher::new(),
+            }))
+        }));
+        let binder = crate::FilterFactory::Http(std::sync::Arc::new(|_| Ok(Box::new(CredentialBinderFilter))));
+        for (name, factory) in [("test_route_publisher", publisher), ("test_credential_binder", binder)] {
+            registry.register(name, factory).expect("test filter names are unique");
+        }
+        registry
+    }
+
+    /// Publishes a decision that needs no credential.
+    #[cfg(test)]
+    struct RoutePublisherFilter {
+        /// The cluster every request goes to.
+        cluster: String,
+
+        /// The handle under test.
+        publisher: crate::RouteDecisionPublisher,
+    }
+
+    #[cfg(test)]
+    #[async_trait::async_trait]
+    impl crate::HttpFilter for RoutePublisherFilter {
+        fn name(&self) -> &'static str {
+            "test_route_publisher"
+        }
+
+        fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
+            Some(&self.publisher)
+        }
+
+        fn selected_clusters(&self) -> Vec<String> {
+            vec![self.cluster.clone()]
+        }
+
+        fn selects_cluster(&self) -> bool {
+            true
+        }
+
+        async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<crate::FilterAction, crate::FilterError> {
+            let decision = crate::RouteDecision::new(
+                "test_route_publisher",
+                &self.cluster,
+                "candidate",
+                crate::CredentialRequirement::NotRequired,
+            )?;
+            self.publisher.publish(ctx, decision)?;
+            Ok(crate::FilterAction::Continue)
+        }
+    }
+
+    /// Declares that it binds a routed credential, and binds nothing.
+    #[cfg(test)]
+    struct CredentialBinderFilter;
+
+    #[cfg(test)]
+    #[async_trait::async_trait]
+    impl crate::HttpFilter for CredentialBinderFilter {
+        fn name(&self) -> &'static str {
+            "test_credential_binder"
+        }
+
+        fn binds_route_credential(&self) -> bool {
+            true
+        }
+
+        async fn on_request(
+            &self,
+            _ctx: &mut HttpFilterContext<'_>,
+        ) -> Result<crate::FilterAction, crate::FilterError> {
+            Ok(crate::FilterAction::Continue)
+        }
     }
 
     /// Renders the current Prometheus metrics output as a string.
@@ -454,7 +554,6 @@ pub(crate) mod test_utils {
     }
 }
 
-#[cfg(feature = "chain-binding")]
 pub use filtered_subrequest::TransportFailure as CalloutTransportFailure;
 #[cfg(feature = "chain-binding")]
 pub use outbound_http::{OutboundHttpClient, OutboundHttpOutcome, OutboundHttpRequirements};

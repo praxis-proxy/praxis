@@ -85,6 +85,8 @@ Options are in
 | ------ | ------------- |
 | [admin-interface.yaml](configs/operations/admin-interface.yaml) | Exposes separate admin API and health/metrics listeners |
 | [admin-kv-store.yaml](configs/operations/admin-kv-store.yaml) | Serves runtime key-value stores on the admin API for an application that embeds Praxis and registers the stores in code |
+| [background-jobs.yaml](configs/operations/background-jobs.yaml) | Enable the background job runtime so filters can submit fire-and-forget async work (response storage, deferred webhooks) without blocking the request path |
+| [composition-config.yaml](configs/operations/composition-config.yaml) | Bundles a listener as the distribution default for offline configuration dumps |
 | [container-default.yaml](configs/operations/container-default.yaml) | Default config for containerized deployments |
 | [drain-handoff.yaml](configs/operations/drain-handoff.yaml) | Readiness-first SIGTERM handoff: `/ready` reports draining immediately while the listener keeps accepting for `shutdown_drain_delay_secs`, then closes existing HTTP/1 connections cleanly |
 | [file-descriptor-limits.yaml](configs/operations/file-descriptor-limits.yaml) | Size and protect the proxy's open file descriptor budget: pin the process limit, shed requests with 503 before descriptors run out, and close idle keep-alive clients and pooled upstream connections so they cannot pin descriptors |
@@ -93,6 +95,7 @@ Options are in
 | [max-connections.yaml](configs/operations/max-connections.yaml) | HTTP listeners return 503 with Retry-After: 1. TCP listeners close the socket immediately |
 | [multi-listener.yaml](configs/operations/multi-listener.yaml) | Demonstrates multiple HTTP listeners, each with its own filter pipeline |
 | [production-gateway.yaml](configs/operations/production-gateway.yaml) | Combines TLS, logging, timeouts, security headers, path routing, and load balancing |
+| [runtime-services.yaml](configs/operations/runtime-services.yaml) | Demonstrates a proxy listener that waits for an embedding service to initialize |
 
 ### Payload Processing
 
@@ -131,6 +134,7 @@ Options are in
 | File | Description |
 | ------ | ------------- |
 | [grpc-http2-upstream.yaml](configs/protocols/grpc-http2-upstream.yaml) | Praxis proxies to upstreams over HTTP/1.1 by default. gRPC backends speak HTTP/2 only, and a call's outcome (`grpc-status`) arrives in response trailers, which no HTTP/1.1 leg can carry |
+| [managed-websocket-callout.yaml](configs/protocols/managed-websocket-callout.yaml) | An embedded application accepts a WebSocket and streams an HTTP callout response |
 | [mixed-protocol.yaml](configs/protocols/mixed-protocol.yaml) | HTTP and TCP listeners run on a single server instance |
 | [tcp-consistent-hash.yaml](configs/protocols/tcp-consistent-hash.yaml) | TCP consistent-hash load balancing (client IP affinity) |
 | [tcp-least-connections.yaml](configs/protocols/tcp-least-connections.yaml) | TCP least-connections load balancing |
@@ -151,6 +155,10 @@ Options are in
 | [tls-termination.yaml](configs/protocols/tls-termination.yaml) | HTTPS on the listener; plain HTTP to the backend |
 | [tls-verify-disabled.yaml](configs/protocols/tls-verify-disabled.yaml) | Plain HTTP listener; TLS to the upstream with certificate verification disabled |
 | [tls-version-constraint.yaml](configs/protocols/tls-version-constraint.yaml) | Restrict accepted TLS versions via `min_version` |
+| [udp-dns.yaml](configs/protocols/udp-dns.yaml) | Let DNS clients retry a truncated UDP answer over TCP on the same port |
+| [udp-per-packet.yaml](configs/protocols/udp-per-packet.yaml) | Distribute datagrams from a telemetry sender across two collectors |
+| [udp-proxy.yaml](configs/protocols/udp-proxy.yaml) | Relay unicast datagrams and their replies to one backend |
+| [udp-session-affinity.yaml](configs/protocols/udp-session-affinity.yaml) | Pin clients sharing a source IP to the same upstream |
 | [upstream-ca-file.yaml](configs/protocols/upstream-ca-file.yaml) | Sets a trusted CA bundle for all upstream TLS connections via `runtime.upstream_ca_file` |
 | [upstream-tls.yaml](configs/protocols/upstream-tls.yaml) | Plain HTTP on the listener; TLS to the upstream |
 | [websocket.yaml](configs/protocols/websocket.yaml) | HTTP listener that explicitly permits opaque WebSocket passthrough |
@@ -177,16 +185,21 @@ Options are in
 | [policy-api-key.yaml](configs/security/policy-api-key.yaml) | Authenticates generic HTTP traffic with API keys using the Praxis Policy Engine |
 | [policy-assertions.yaml](configs/security/policy-assertions.yaml) | Projects policy-derived identity into request headers and removes credentials that should not reach the upstream |
 | [policy-basic.yaml](configs/security/policy-basic.yaml) | Authenticates generic HTTP traffic with usernames and passwords using the Praxis Policy Engine |
+| [policy-conditional-auth.yaml](configs/security/policy-conditional-auth.yaml) | Accepts an API key either as `Authorization: Bearer <key>` or in `X-Api-Key`, choosing the resolver per request with an exclusive `first_applicable:` group in the policy |
 | [policy-context.yaml](configs/security/policy-context.yaml) | Demonstrates the host-supplied context surface: `context_headers` maps reserved-prefix HTTP headers to agent / framework extension fields so APL rules can reference them; `context_meta` stamps operator-defined scope, tags, and properties onto every policy evaluation |
 | [policy-file-secret.yaml](configs/security/policy-file-secret.yaml) | Injects an upstream API key read from a file, such as a mounted Kubernetes Secret, so the key never appears in the proxy or policy configuration |
 | [policy-http.yaml](configs/security/policy-http.yaml) | Generic-HTTP authorization for non-MCP traffic using the Praxis Policy Engine |
 | [policy-jwt-fips.yaml](configs/security/policy-jwt-fips.yaml) | Authenticates generic HTTP traffic with asymmetric JWTs, verified through the system OpenSSL FIPS provider |
 | [policy-llm-input.yaml](configs/security/policy-llm-input.yaml) | Denies inference requests by what they ask of the model, using the normalized `llm.input.*` facts the proxy derives from the request body: offered tools, tool choice, completion cap, and ordered instructions |
+| [policy-llm-rate-limit.yaml](configs/security/policy-llm-rate-limit.yaml) | Rate limits inference requests per model at the `ratelimit.llm_input` stage with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador`, experimental) |
+| [policy-llm-token-rate-limit.yaml](configs/security/policy-llm-token-rate-limit.yaml) | Limits inference by tokens per model with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador` with `unit: tokens`, experimental). `ratelimit.llm_input` denies a request once the model's budget is used up, and `ratelimit.llm_output` charges the tokens the response reports, so the budget advances by what the model actually spent |
 | [policy-llm.yaml](configs/security/policy-llm.yaml) | Authorizes body-addressed inference requests against `llm:` policy routes |
 | [policy-mcp-response.yaml](configs/security/policy-mcp-response.yaml) | Inspects `resources/read` and `prompts/get` responses with `resource:` and `prompt:` policy routes, so `result.*` rules can redact or deny resource and prompt text before it reaches the client |
+| [policy-mcp-routed-credential.yaml](configs/security/policy-mcp-routed-credential.yaml) | Sends an MCP server the key its router chose, for tool calls and for the session methods around them |
 | [policy-query-credential.yaml](configs/security/policy-query-credential.yaml) | Authenticates requests whose API key arrives in the query string, as WebSocket and SSE clients that cannot set headers send it |
 | [policy-rate-limit.yaml](configs/security/policy-rate-limit.yaml) | Rate limits requests in two stages with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador`, experimental) |
 | [policy-request-context.yaml](configs/security/policy-request-context.yaml) | Supplies request and trace identifiers, a timestamp, and the deployment environment to policy rules in both request and response phases |
+| [policy-routed-credential.yaml](configs/security/policy-routed-credential.yaml) | Sends each inference request the API key of the provider its router chose |
 | [policy-secret-refresh.yaml](configs/security/policy-secret-refresh.yaml) | Re-reads the policy's declared secret values in the background, so requests after a successful refresh send a rotated credential upstream without a restart or config reload |
 | [policy.yaml](configs/security/policy.yaml) | Embeds the Praxis Policy Engine in-process to enforce multi-source identity, APL route policy, RFC 8693 OAuth 2.0 token exchange, field redaction, session taint, audit emission, and (under `body_access: read_write`) request / response body rewriting |
 
@@ -196,6 +209,7 @@ Options are in
 | ------ | ------------- |
 | [authority-from-endpoint.yaml](configs/traffic-management/authority-from-endpoint.yaml) | Sends each upstream request's Host header as the address of the endpoint the load balancer picked, so one cluster can front endpoints that answer to different hostnames |
 | [authority-override.yaml](configs/traffic-management/authority-override.yaml) | Demonstrates overriding the HTTP Host header sent to a specific upstream cluster, including requests received over HTTP/2 |
+| [bandwidth-limiting.yaml](configs/traffic-management/bandwidth-limiting.yaml) | Limits HTTP/1 downloads and both TCP directions |
 | [basic-reverse-proxy.yaml](configs/traffic-management/basic-reverse-proxy.yaml) | Minimal config: one listener, one upstream, default filter chain |
 | [bound-upstream-condition.yaml](configs/traffic-management/bound-upstream-condition.yaml) | Gates a filter on the logical upstream the router bound for the request |
 | [bound-upstream-dispatch.yaml](configs/traffic-management/bound-upstream-dispatch.yaml) | Selects an upstream endpoint straight from the logical binding, with no second router |

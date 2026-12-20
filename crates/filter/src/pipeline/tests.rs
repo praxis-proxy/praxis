@@ -278,6 +278,7 @@ async fn built_binding_router_resolves_metadata_from_pipeline_catalog() {
   conditions:
     - when:
         bound_upstream:
+          cluster: inference
           application_provider: openai
   request_set: [{name: x-bound, value: "true"}]
 - filter: load_balancer
@@ -311,6 +312,184 @@ async fn built_binding_router_resolves_metadata_from_pipeline_catalog() {
         ctx.pending_header_value(&HeaderName::from_static("x-bound")),
         Ok(PendingHeaderResult::Value("true".to_owned())),
         "the bound_upstream condition must queue the catalog-matched header value"
+    );
+}
+
+#[cfg(feature = "upstream-binding")]
+#[tokio::test]
+async fn one_publication_decides_and_binds_before_branches_run() {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: test_route_publisher
+  cluster: inference
+  branch_chains:
+    - name: bound
+      chains:
+        - name: inline
+          filters:
+            - filter: headers
+              conditions: [{when: {bound_upstream: {cluster: inference}}}]
+              request_set: [{name: x-bound, value: "true"}]
+- filter: load_balancer
+  clusters:
+    - name: inference
+      http: {application_protocol: openai_responses, application_provider: openai}
+      endpoints: ["127.0.0.1:9"]
+"#,
+    )
+    .unwrap();
+    let pipeline = build_with_publisher(&mut entries);
+    let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+    assert!(
+        errors.is_empty(),
+        "the publisher must count as the binding router: {errors:?}"
+    );
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+
+    let _action = pipeline.execute_http_request(&mut ctx).await.unwrap();
+
+    assert_eq!(
+        ctx.route_decision().map(crate::RouteDecision::cluster),
+        Some("inference"),
+        "the decision must be recorded"
+    );
+    assert_eq!(ctx.bound_cluster(), Some("inference"), "the same cluster must be bound");
+    assert_eq!(
+        ctx.bound_application_protocol(),
+        Some("openai_responses"),
+        "the binding must carry the catalog's metadata"
+    );
+    assert!(ctx.bound_upstream_frozen(), "the executor must freeze the binding");
+    assert_eq!(
+        ctx.pending_header_value(&HeaderName::from_static("x-bound")),
+        Ok(PendingHeaderResult::Value("true".to_owned())),
+        "the publisher's own branch must already see the binding"
+    );
+}
+
+#[cfg(feature = "upstream-binding")]
+#[test]
+fn cluster_condition_requires_a_preceding_producer_and_a_reachable_cluster() {
+    let reader = "- filter: headers\n  conditions: [{when: {bound_upstream: {cluster: reasoning}}}]";
+    for (first, second, expected) in [
+        ("- {filter: test_route_publisher, cluster: reasoning}", reader, None),
+        (
+            reader,
+            "- {filter: test_route_publisher, cluster: reasoning}",
+            Some("no preceding filter"),
+        ),
+        (
+            "- {filter: test_route_publisher, cluster: small}",
+            reader,
+            Some("matches no bindable cluster"),
+        ),
+    ] {
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&format!("{first}\n{second}")).unwrap();
+        let pipeline = build_with_publisher(&mut entries);
+        let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+        match expected {
+            None => assert!(errors.is_empty(), "untagged cluster should be bindable: {errors:?}"),
+            Some(message) => assert!(errors.iter().any(|error| error.contains(message)), "{errors:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "upstream-binding")]
+#[tokio::test]
+async fn a_publisher_binds_nothing_when_no_filter_reads_the_binding() {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: test_route_publisher
+  cluster: inference
+- filter: load_balancer
+  clusters: [{name: inference, endpoints: ["127.0.0.1:9"]}]
+"#,
+    )
+    .unwrap();
+    let pipeline = build_with_publisher(&mut entries);
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+
+    let _action = pipeline.execute_http_request(&mut ctx).await.unwrap();
+
+    assert!(ctx.route_decision().is_some(), "the decision must be recorded");
+    assert_eq!(ctx.bound_cluster(), None, "no filter asked for a binding");
+}
+
+#[cfg(feature = "upstream-binding")]
+#[test]
+fn misplaced_publishers_are_refused_when_the_binding_is_read() {
+    let reader = r#"
+- filter: headers
+  conditions: [{when: {bound_upstream: {application_provider: openai}}}]
+  request_set: [{name: x-bound, value: "true"}]
+- filter: load_balancer
+  clusters:
+    - name: inference
+      http: {application_provider: openai}
+      endpoints: ["127.0.0.1:9"]
+"#;
+    let publisher = "- {filter: test_route_publisher, cluster: inference}";
+    let router = r#"- {filter: router, routes: [{path_prefix: "/", cluster: inference}]}"#;
+    let branch = "
+- filter: headers
+  branch_chains:
+    - name: inline
+      chains: [{name: inline, filters: [{filter: test_route_publisher, cluster: inference}]}]";
+    let looped = "
+- filter: test_route_publisher
+  cluster: inference
+  name: decide
+- filter: headers
+  branch_chains:
+    - name: again
+      max_iterations: 1
+      rejoin: decide
+      on_result: {filter: headers, key: action, result: again}
+      chains: [{name: noop, filters: [{filter: headers}]}]";
+    for (routing, expected) in [
+        (
+            format!("{router}\n{publisher}"),
+            "publishes a second logical upstream binding",
+        ),
+        (
+            branch.to_owned(),
+            "publishes a logical upstream binding inside a branch",
+        ),
+        (looped.to_owned(), "re-enters where the binding router runs again"),
+    ] {
+        let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&format!("{routing}\n{reader}")).unwrap();
+        let pipeline = build_with_publisher(&mut entries);
+        let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+        assert!(
+            errors.iter().any(|error| error.contains(expected)),
+            "expected {expected:?}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn credential_binder_checks_run_when_a_pipeline_is_built() {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: router
+  routes: [{path_prefix: "/", cluster: inference}]
+- filter: test_credential_binder
+- filter: load_balancer
+  clusters: [{name: inference, endpoints: ["127.0.0.1:9"]}]
+"#,
+    )
+    .unwrap();
+    let pipeline = build_with_publisher(&mut entries);
+
+    let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("no filter in this pipeline publishes a route decision")),
+        "the binder must be refused: {errors:?}"
     );
 }
 
@@ -1178,8 +1357,8 @@ async fn upgrade_admission_rejects_unconditional_required_response_before_dispat
     assert_eq!(evidence.phase(), "response_body", "identify the required phase");
 }
 
-#[test]
-fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
+#[tokio::test]
+async fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline_with_response_conditions(vec![(
         Box::new(ResponseBodyInspectorFilter {
@@ -1196,7 +1375,10 @@ fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
     ctx.response_header = Some(&mut resp);
 
     let mut body = Some(Bytes::from_static(b"response data"));
-    let _result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap();
+    let _result = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
 
     assert_eq!(
         chunks.lock().unwrap().len(),
@@ -1205,8 +1387,8 @@ fn response_body_condition_when_no_match_skips_filter_with_ctx_header() {
     );
 }
 
-#[test]
-fn response_body_condition_when_match_executes_filter_with_ctx_header() {
+#[tokio::test]
+async fn response_body_condition_when_match_executes_filter_with_ctx_header() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline_with_response_conditions(vec![(
         Box::new(ResponseBodyInspectorFilter {
@@ -1223,13 +1405,81 @@ fn response_body_condition_when_match_executes_filter_with_ctx_header() {
     ctx.response_header = Some(&mut resp);
 
     let mut body = Some(Bytes::from_static(b"response data"));
-    let _result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap();
+    let _result = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
 
     assert_eq!(
         chunks.lock().unwrap().len(),
         1,
         "response body filter should execute when ctx response status matches"
     );
+}
+
+#[tokio::test]
+async fn response_body_returns_the_lent_header_on_return_and_unwind() {
+    let pipeline =
+        make_pipeline_with_response_conditions(vec![(Box::new(PanicAtEndOfStream), vec![when_status(&[200])])]);
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let mut resp = crate::context::Response {
+        status: StatusCode::OK,
+        headers: HeaderMap::from_iter([(::http::header::HeaderName::from_static("x-kept"), "1".parse().unwrap())]),
+    };
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.response_header = Some(&mut resp);
+
+    let mut body = Some(Bytes::from_static(b"chunk"));
+    let _action = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, false)
+        .await
+        .unwrap();
+    assert!(ctx.response_header.is_some(), "a normal return puts the header back");
+
+    let mut end_of_stream_body = None;
+    let unwound = {
+        let mut call = std::pin::pin!(pipeline.execute_http_response_body(&mut ctx, &mut end_of_stream_body, true));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        }))
+    };
+
+    assert!(unwound.is_err(), "the matching body hook must run and unwind");
+    let header = ctx
+        .response_header
+        .as_deref()
+        .expect("an unwinding hook leaves the header lent back");
+    assert_eq!(header.status, StatusCode::OK);
+    assert_eq!(header.headers.get("x-kept").unwrap(), "1");
+}
+
+/// Response-body filter that unwinds at end of stream.
+struct PanicAtEndOfStream;
+
+#[async_trait]
+impl HttpFilter for PanicAtEndOfStream {
+    fn name(&self) -> &'static str {
+        "panic_at_end_of_stream"
+    }
+
+    async fn on_request(&self, _ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+    }
+
+    async fn on_response_body(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        assert!(!end_of_stream, "body hook unwinds at end of stream");
+        Ok(FilterAction::Continue)
+    }
 }
 
 #[tokio::test]
@@ -1721,8 +1971,8 @@ async fn execute_selected_upstream_request_body_skips_filters_not_executed_in_re
     );
 }
 
-#[test]
-fn execute_response_body_read_only() {
+#[tokio::test]
+async fn execute_response_body_read_only() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline(vec![Box::new(ResponseBodyInspectorFilter {
         chunks: Arc::clone(&chunks),
@@ -1731,7 +1981,10 @@ fn execute_response_body_read_only() {
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
     let mut body = Some(Bytes::from_static(b"response data"));
-    let _result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap();
+    let _result = pipeline
+        .execute_http_response_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
 
     assert_eq!(
         chunks.lock().unwrap().len(),
@@ -3612,6 +3865,8 @@ async fn skip_to_excludes_skipped_filters_from_response() {
     );
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3627,6 +3882,7 @@ async fn skip_to_excludes_skipped_filters_from_response() {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -3701,6 +3957,8 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
     );
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3718,6 +3976,7 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         pipeline_extensions: Vec::new(),
         time_source: Arc::new(praxis_core::time::SystemTimeSource),
         buffer_cap: praxis_core::config::DEFAULT_MAX_BUFFER_BYTES,
@@ -3755,7 +4014,12 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
 
     log.lock().unwrap().clear();
     let mut body = Some(Bytes::from_static(b"payload"));
-    drop(pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(
+        pipeline
+            .execute_http_response_body(&mut ctx, &mut body, true)
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         log.lock().unwrap().clone(),
         vec!["C", "A"],
@@ -3768,6 +4032,8 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
     let log: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3804,6 +4070,7 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         pipeline_extensions: Vec::new(),
         time_source: Arc::new(praxis_core::time::SystemTimeSource),
         buffer_cap: praxis_core::config::DEFAULT_MAX_BUFFER_BYTES,
@@ -3848,6 +4115,8 @@ async fn all_executed_filters_run_on_response() {
     let log: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3882,6 +4151,7 @@ async fn all_executed_filters_run_on_response() {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -4084,6 +4354,8 @@ async fn skipped_filter_skips_its_branches() {
     parent.branches = vec![branch];
 
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -4099,6 +4371,7 @@ async fn skipped_filter_skips_its_branches() {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -4593,8 +4866,8 @@ async fn multiple_filters_independently_signal_body_done() {
     );
 }
 
-#[test]
-fn body_done_response_body_skips_filter_on_subsequent_chunks() {
+#[tokio::test]
+async fn body_done_response_body_skips_filter_on_subsequent_chunks() {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pipeline = make_pipeline(vec![Box::new(ResponseBodyDoneAfterFirstFilter {
         chunks: Arc::clone(&chunks),
@@ -4606,11 +4879,17 @@ fn body_done_response_body_skips_filter_on_subsequent_chunks() {
     drop(
         pipeline
             .execute_http_response_body(&mut ctx, &mut body1, false)
+            .await
             .unwrap(),
     );
 
     let mut body2 = Some(Bytes::from_static(b"resp2"));
-    drop(pipeline.execute_http_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(
+        pipeline
+            .execute_http_response_body(&mut ctx, &mut body2, true)
+            .await
+            .unwrap(),
+    );
 
     let seen = chunks.lock().unwrap();
     assert_eq!(
@@ -4644,6 +4923,7 @@ async fn request_body_done_does_not_suppress_response_body() {
     drop(
         pipeline
             .execute_http_response_body(&mut ctx, &mut resp_body, true)
+            .await
             .unwrap(),
     );
 
@@ -5062,7 +5342,7 @@ impl HttpFilter for BodyLoggingFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -5125,7 +5405,7 @@ impl HttpFilter for RequestBodyDoneWithResponseFilter {
         Ok(FilterAction::BodyDone)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -5411,7 +5691,7 @@ impl HttpFilter for ResponseBodyInspectorFilter {
         BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -5663,7 +5943,7 @@ impl HttpFilter for ResponseBodyDoneAfterFirstFilter {
         BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -5736,6 +6016,8 @@ fn with_body_indices(mut pipeline: FilterPipeline) -> FilterPipeline {
 /// explicit body capabilities (defaults everywhere else).
 fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilter>) -> FilterPipeline {
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -5751,6 +6033,7 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -6185,6 +6468,8 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
     let body_capabilities = compute_body_capabilities(&filters);
 
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6200,6 +6485,7 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -6232,6 +6518,8 @@ fn make_pipeline_with_conditions(
     let body_capabilities = compute_body_capabilities(&filters);
 
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6247,6 +6535,7 @@ fn make_pipeline_with_conditions(
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -6279,6 +6568,8 @@ fn make_pipeline_with_response_conditions(
     let body_capabilities = compute_body_capabilities(&filters);
 
     with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6294,6 +6585,7 @@ fn make_pipeline_with_response_conditions(
         #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
         bound_clusters: Vec::new(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: false,
         trace_context_filter_indices: Vec::new(),
         pipeline_extensions: Vec::new(),
@@ -6342,6 +6634,18 @@ fn tcp_access_log_entry() -> FilterEntry {
 }
 
 /// Register a noop HTTP filter whose type name is `name`.
+/// Build `entries` with the route decision test filters registered.
+fn build_with_publisher(entries: &mut [FilterEntry]) -> FilterPipeline {
+    FilterPipeline::build_with_chains(
+        entries,
+        &crate::test_utils::route_decision_registry(),
+        &HashMap::new(),
+        &praxis_core::config::InsecureOptions::default(),
+        &[],
+    )
+    .unwrap()
+}
+
 fn register_named_filter(registry: &mut FilterRegistry, name: &'static str, class: SecurityClass) {
     let factory = FilterFactory::Http(Arc::new(move |_| Ok(Box::new(NamedNoopFilter(name)))));
     registry
@@ -6454,7 +6758,7 @@ impl HttpFilter for StatefulFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -6680,7 +6984,7 @@ impl HttpFilter for AllPhaseErrorFilter {
         Err("request body error".into())
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         _ctx: &mut crate::HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -6792,14 +7096,14 @@ async fn identity_none_after_request_body_error_closed() {
     );
 }
 
-#[test]
-fn identity_none_after_response_body_error_closed() {
+#[tokio::test]
+async fn identity_none_after_response_body_error_closed() {
     let pipeline = make_pipeline(vec![Box::new(AllPhaseErrorFilter)]);
     let req = crate::test_utils::make_request(Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.executed_filter_indices = vec![true];
     let mut body = Some(Bytes::from_static(b"data"));
-    let result = pipeline.execute_http_response_body(&mut ctx, &mut body, true);
+    let result = pipeline.execute_http_response_body(&mut ctx, &mut body, true).await;
     assert!(result.is_err(), "should propagate error");
     assert!(
         ctx.current_filter_id.is_none(),
@@ -6987,6 +7291,8 @@ fn streaming_capability_not_detected_for_normal_filter() {
 fn streaming_capability_detected_when_filter_declares_it() {
     let streaming_pf = super::test_filters::streaming_capable_filter();
     let pipeline = with_body_indices(FilterPipeline {
+        #[cfg(feature = "managed-websocket")]
+        websocket_routes: crate::pipeline::websocket::Routes::default(),
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -7003,6 +7309,7 @@ fn streaming_capability_detected_when_filter_declares_it() {
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         subrequest_client: None,
+        job_handle: None,
         may_select_streaming_subrequest_response: true,
         trace_context_filter_indices: Vec::new(),
         time_source: Arc::new(praxis_core::time::SystemTimeSource),
@@ -7252,7 +7559,7 @@ mod filter_duration_metrics_tests {
             Ok(FilterAction::Continue)
         }
 
-        fn on_response_body(
+        async fn on_response_body(
             &self,
             _ctx: &mut crate::HttpFilterContext<'_>,
             _body: &mut Option<Bytes>,
@@ -7347,7 +7654,12 @@ mod filter_duration_metrics_tests {
         ctx.response_header = Some(&mut resp);
 
         let mut body = Some(Bytes::from_static(b"resp"));
-        drop(pipeline.execute_http_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(
+            pipeline
+                .execute_http_response_body(&mut ctx, &mut body, true)
+                .await
+                .unwrap(),
+        );
 
         assert_filter_metric(&crate::test_utils::render_metrics(), "all_streams", "response", "body");
     }
@@ -7864,6 +8176,7 @@ async fn reenter_over_the_real_router_republishes_or_fails_closed() {
     - {{path_prefix: "/", cluster: a}}
 - filter: path_rewrite
   add_prefix: "{prefix}"
+  conditions: [{{when: {{bound_upstream: {{cluster: a}}}}}}]
   branch_chains:
     - name: again
       rejoin: route
@@ -10759,4 +11072,39 @@ fn named_noop_pf(filter_id: usize, name: &'static str) -> PipelineFilter {
 async fn pre_read(pipeline: &FilterPipeline, ctx: &mut crate::HttpFilterContext<'_>) -> FilterAction {
     let mut body = Some(Bytes::from_static(b"{}"));
     pipeline.execute_http_request_body(ctx, &mut body, true).await.unwrap()
+}
+
+#[tokio::test]
+async fn hookless_response_body_pass_matches_the_async_pass() {
+    let registry = FilterRegistry::with_builtins();
+    let pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
+    assert!(!pipeline.has_response_body_hooks(), "an empty chain has no body hooks");
+    let req = crate::test_utils::make_request(Method::GET, "/");
+    let chunk = Bytes::from_static(b"hello");
+
+    let mut awaited = crate::test_utils::make_filter_context(&req);
+    let mut body = Some(chunk.clone());
+    let awaited_action = pipeline
+        .execute_http_response_body_with_response_header(&mut awaited, &mut body, false, None)
+        .await
+        .unwrap();
+    let mut recorded = crate::test_utils::make_filter_context(&req);
+    let recorded_action = pipeline.record_response_body(&mut recorded, Some(&chunk));
+
+    assert!(
+        matches!(awaited_action, FilterAction::Continue),
+        "no hook releases or rejects"
+    );
+    assert!(
+        matches!(recorded_action, FilterAction::Continue),
+        "the sync pass agrees"
+    );
+    assert_eq!(
+        recorded.response_body_bytes, awaited.response_body_bytes,
+        "both count the chunk"
+    );
+    assert_eq!(
+        recorded.body_done_indices, awaited.body_done_indices,
+        "both size the done flags"
+    );
 }

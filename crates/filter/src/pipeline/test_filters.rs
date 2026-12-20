@@ -14,6 +14,7 @@ use crate::{
     any_filter::AnyFilter,
     body::{BodyAccess, BodyMode},
     filter::{HttpFilter, HttpFilterContext},
+    route_decision::RouteDecisionPublisher,
 };
 
 pub(in crate::pipeline) fn selector_filter(name: &'static str, clusters: &[&str]) -> PipelineFilter {
@@ -47,6 +48,34 @@ pub(in crate::pipeline) fn fallback_lb(name: &'static str, clusters: &[&str], fa
 pub(in crate::pipeline) fn noop_filter(name: &'static str) -> PipelineFilter {
     capability_filter(CapabilityFilter {
         name,
+        ..CapabilityFilter::default()
+    })
+}
+
+/// A router that publishes its choice as a route decision.
+pub(in crate::pipeline) fn publisher_filter(name: &'static str) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name,
+        route_decision_publisher: Some(RouteDecisionPublisher::new()),
+        selects_cluster: true,
+        ..CapabilityFilter::default()
+    })
+}
+
+/// A filter that sets the credential a route decision requires.
+pub(in crate::pipeline) fn credential_binder(name: &'static str) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name,
+        binds_route_credential: true,
+        ..CapabilityFilter::default()
+    })
+}
+
+/// A filter that sets an upstream credential of its own.
+pub(in crate::pipeline) fn credential_injector(name: &'static str) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name,
+        injects_upstream_credential: true,
         ..CapabilityFilter::default()
     })
 }
@@ -205,6 +234,9 @@ fn capability_filter(filter: CapabilityFilter) -> PipelineFilter {
 )]
 struct CapabilityFilter {
     name: &'static str,
+    binds_route_credential: bool,
+    injects_upstream_credential: bool,
+    route_decision_publisher: Option<RouteDecisionPublisher>,
     selects_cluster: bool,
     selected_clusters: Vec<String>,
     load_balancer_clusters: Vec<String>,
@@ -231,6 +263,18 @@ struct CapabilityFilter {
 impl HttpFilter for CapabilityFilter {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn binds_route_credential(&self) -> bool {
+        self.binds_route_credential
+    }
+
+    fn injects_upstream_credential(&self) -> bool {
+        self.injects_upstream_credential
+    }
+
+    fn route_decision_publisher(&self) -> Option<&RouteDecisionPublisher> {
+        self.route_decision_publisher.as_ref()
     }
 
     fn selects_cluster(&self) -> bool {

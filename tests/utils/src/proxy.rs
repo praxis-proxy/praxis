@@ -20,7 +20,7 @@ use std::{
 };
 
 use praxis_core::{
-    ServerRuntime as _,
+    ProxyError, ServerRuntime as _,
     backend::Runtime,
     config::{Config, ConfigFile, ExpandedFilterChains, Listener, ProtocolKind},
     health::{HealthRegistry, build_health_registry},
@@ -35,9 +35,47 @@ use praxis_protocol::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Constants
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+
+/// The network backend this harness tests, as `praxis --version` names it.
+const NETWORK_BACKEND: &str = if cfg!(feature = "hyper") { "hyper" } else { "pingora" };
+
+/// Policy features this harness and its subprocess proxies must carry.
+const POLICY_FEATURES: &[(&str, bool)] = &[
+    ("policy-api-key", cfg!(feature = "policy-api-key")),
+    ("policy-api-key-fips", cfg!(feature = "policy-api-key-fips")),
+    ("policy-builtins", cfg!(feature = "policy-builtins")),
+    ("policy-crypto-default", cfg!(feature = "policy-crypto-default")),
+    ("policy-crypto-fips", cfg!(feature = "policy-crypto-fips")),
+    ("policy-engine", cfg!(feature = "policy-engine")),
+    (
+        "policy-experimental-ratelimit",
+        cfg!(feature = "policy-experimental-ratelimit"),
+    ),
+    ("policy-jwt", cfg!(feature = "policy-jwt")),
+    ("policy-jwt-fips", cfg!(feature = "policy-jwt-fips")),
+    ("policy-jwt-openssl-fips", cfg!(feature = "policy-jwt-openssl-fips")),
+];
+
+/// The granular features `policy-builtins` stands for.
+const POLICY_BUNDLE: &[&str] = &[
+    "policy-api-key",
+    "policy-cedar",
+    "policy-cel",
+    "policy-crypto-default",
+    "policy-delegator-vault",
+    "policy-elicitation-ciba",
+    "policy-engine",
+    "policy-experimental-ratelimit",
+    "policy-jwt",
+    "policy-metadata-http",
+    "policy-oauth",
+    "policy-opa",
+    "policy-secrets-vault",
+    "policy-valkey",
+];
 
 /// Maximum time to wait for the proxy server thread to join on
 /// [`ProxyGuard`] shutdown before giving up.
@@ -91,12 +129,12 @@ pub const PRAXIS_BIN_ENV: &str = "PRAXIS_BIN";
 /// Uses [`PRAXIS_BIN_ENV`] when set. Coverage runs select a binary beside the
 /// running test executable. Other runs use `CARGO_BIN_EXE_praxis` or the
 /// isolated `CARGO_TARGET_DIR` fallback. Every selected binary must match the
-/// harness's backend and Policy selection.
+/// harness's backend, UDP feature and Policy selection.
 ///
 /// # Panics
 ///
 /// Panics if [`PRAXIS_BIN_ENV`] names a file that does not exist or whose
-/// `--version` reports a different network backend or Policy selection than
+/// `--version` reports a different network backend, UDP feature or Policy selection than
 /// this harness was built with, or if `cargo build` for the `praxis` binary fails or the binary
 /// is still missing or mismatched afterward.
 ///
@@ -308,6 +346,11 @@ fn build_target_dir() -> PathBuf {
     } else {
         target
     };
+    let target = if cfg!(feature = "udp-proxy") {
+        target.join("udp")
+    } else {
+        target
+    };
     let default_bundle =
         effective_policy_features(&selected_policy_features()) == effective_policy_features(&["policy-builtins"]);
     let target = if default_bundle { target } else { target.join("policy") };
@@ -317,40 +360,6 @@ fn build_target_dir() -> PathBuf {
         target.join("default-actions")
     }
 }
-
-/// Policy features this harness and its subprocess proxies must carry.
-const POLICY_FEATURES: &[(&str, bool)] = &[
-    ("policy-api-key", cfg!(feature = "policy-api-key")),
-    ("policy-api-key-fips", cfg!(feature = "policy-api-key-fips")),
-    ("policy-builtins", cfg!(feature = "policy-builtins")),
-    ("policy-crypto-default", cfg!(feature = "policy-crypto-default")),
-    ("policy-crypto-fips", cfg!(feature = "policy-crypto-fips")),
-    ("policy-engine", cfg!(feature = "policy-engine")),
-    (
-        "policy-experimental-ratelimit",
-        cfg!(feature = "policy-experimental-ratelimit"),
-    ),
-    ("policy-jwt", cfg!(feature = "policy-jwt")),
-    ("policy-jwt-fips", cfg!(feature = "policy-jwt-fips")),
-    ("policy-jwt-openssl-fips", cfg!(feature = "policy-jwt-openssl-fips")),
-];
-
-/// The granular features `policy-builtins` stands for.
-const POLICY_BUNDLE: &[&str] = &[
-    "policy-api-key",
-    "policy-cedar",
-    "policy-cel",
-    "policy-crypto-default",
-    "policy-delegator-vault",
-    "policy-elicitation-ciba",
-    "policy-engine",
-    "policy-experimental-ratelimit",
-    "policy-jwt",
-    "policy-oauth",
-    "policy-opa",
-    "policy-secrets-vault",
-    "policy-valkey",
-];
 
 /// The Policy features selected for this harness.
 pub fn selected_policy_features() -> Vec<&'static str> {
@@ -385,7 +394,13 @@ fn effective_policy_features<'name>(names: &[&'name str]) -> std::collections::B
 fn backend_build_args() -> Vec<String> {
     let policy = selected_policy_features();
     let is_default_bundle = effective_policy_features(&policy) == effective_policy_features(&["policy-builtins"]);
-    if !cfg!(feature = "hyper") && is_default_bundle && !cfg!(feature = "overload-actions") {
+    if is_default_bundle
+        && !cfg!(any(
+            feature = "hyper",
+            feature = "overload-actions",
+            feature = "udp-proxy"
+        ))
+    {
         return Vec::new();
     }
     let backend = if cfg!(feature = "hyper") { "hyper" } else { "pingora" };
@@ -400,16 +415,14 @@ fn backend_build_args() -> Vec<String> {
 fn subprocess_features(backend: &str, policy: &[&str]) -> String {
     [backend, "config-reload", "admin-api"]
         .into_iter()
+        .chain(cfg!(feature = "udp-proxy").then_some("udp-proxy"))
         .chain(policy.iter().copied())
         .chain(cfg!(feature = "overload-actions").then_some("overload-actions"))
         .collect::<Vec<_>>()
         .join(",")
 }
 
-/// The network backend this harness tests, as `praxis --version` names it.
-const NETWORK_BACKEND: &str = if cfg!(feature = "hyper") { "hyper" } else { "pingora" };
-
-/// Validate the executable's backend and Policy profile from one version run.
+/// Validate the executable's backend, UDP feature and Policy profile with one version run.
 fn binary_profile_matches(path: &Path) -> Result<(), String> {
     let probe = || Command::new(path).arg("--version").output();
     let mut result = probe();
@@ -429,6 +442,9 @@ fn binary_profile_matches(path: &Path) -> Result<(), String> {
         return Err(format!("{} --version failed with {}", path.display(), output.status));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.lines().any(|line| line == "udp proxy: enabled") != cfg!(feature = "udp-proxy") {
+        return Err(format!("{} UDP feature differs from the test suite", path.display()));
+    }
     backend_version_matches(path, &stdout)?;
     policy_version_matches(path, &stdout)
 }
@@ -497,9 +513,13 @@ fn resolve_listener_pipeline(config: &Config, listener: &Listener, registry: &Fi
         .for_listener(listener)
         .unwrap_or_else(|err| panic!("{err}"));
 
+    #[cfg(feature = "pingora")]
+    let registry = registry.for_pingora_listener(listener);
+    #[cfg(not(feature = "pingora"))]
+    let registry = registry.for_protocol(listener.protocol);
     let mut pipeline = FilterPipeline::build_with_chains(
         &mut entries,
-        registry,
+        &registry,
         &chains,
         &config.insecure_options,
         &config.clusters,
@@ -784,23 +804,32 @@ pub fn start_proxy_with_registry(config: &Config, registry: &FilterRegistry) -> 
     guard
 }
 
-/// Build a backend [`Runtime`] with HTTP and TCP protocols
-/// and spawn background health check probes.
-fn build_full_server(config: &Config) -> FullServer {
-    let registry = praxis::build_full_registry();
-    build_full_server_with_registry(config, &registry, KvStoreRegistry::new(), |_| {})
-}
-
 /// Build a backend [`Runtime`] with a caller-supplied filter
 /// registry and KV store registry, HTTP and TCP protocols, and
 /// background health probes.
-#[expect(clippy::too_many_lines, reason = "test utility wiring")]
 fn build_full_server_with_registry<Configure>(
     config: &Config,
     registry: &FilterRegistry,
     kv_stores: KvStoreRegistry,
     configure: Configure,
 ) -> FullServer
+where
+    Configure: FnOnce(&Arc<praxis_core::overload::Signal>),
+{
+    try_build_full_server_with_registry(config, registry, kv_stores, configure)
+        .expect("test server config must resolve and register")
+}
+
+/// Build a backend [`Runtime`] with a caller-supplied filter
+/// registry and KV store registry, configured protocols, and
+/// background health probes.
+#[expect(clippy::too_many_lines, reason = "test utility wiring")]
+fn try_build_full_server_with_registry<Configure>(
+    config: &Config,
+    registry: &FilterRegistry,
+    kv_stores: KvStoreRegistry,
+    configure: Configure,
+) -> Result<FullServer, ProxyError>
 where
     Configure: FnOnce(&Arc<praxis_core::overload::Signal>),
 {
@@ -834,7 +863,7 @@ where
         &session_stores,
         &subrequest_client,
     )
-    .expect("pipeline resolution should succeed in test");
+    .map_err(|error| ProxyError::Config(format!("pipeline resolution should succeed in test: {error}")))?;
     let pipelines = Arc::new(pipelines);
     configure(&pipelines.overload());
     let listener_meta = health::new_listener_meta_store(health::listener_meta_from_config(config));
@@ -844,16 +873,32 @@ where
     let mut cert_watchers = FixtureCertWatchers::default();
 
     if config.listeners.iter().any(|l| l.protocol == ProtocolKind::Http) {
-        let shutdowns = Box::new(Http)
-            .register(&mut runtime, config, &pipelines)
-            .expect("HTTP protocol registration should succeed in test");
+        let shutdowns =
+            Box::new(Http)
+                .register(&mut runtime, config, &pipelines)
+                .map_err(|ProxyError::Config(reason)| {
+                    ProxyError::Config(format!("HTTP protocol registration should succeed in test: {reason}"))
+                })?;
         cert_watchers.push(CertWatcherShutdowns::new(shutdowns));
     }
 
     if config.listeners.iter().any(|l| l.protocol == ProtocolKind::Tcp) {
-        let shutdowns = Box::new(Tcp)
-            .register(&mut runtime, config, &pipelines)
-            .expect("TCP protocol registration should succeed in test");
+        let shutdowns =
+            Box::new(Tcp)
+                .register(&mut runtime, config, &pipelines)
+                .map_err(|ProxyError::Config(reason)| {
+                    ProxyError::Config(format!("TCP protocol registration should succeed in test: {reason}"))
+                })?;
+        cert_watchers.push(CertWatcherShutdowns::new(shutdowns));
+    }
+
+    #[cfg(feature = "udp-proxy")]
+    if config
+        .listeners
+        .iter()
+        .any(|listener| listener.protocol == ProtocolKind::Udp)
+    {
+        let shutdowns = Box::new(praxis_protocol::udp::Udp).register(&mut runtime, config, &pipelines)?;
         cert_watchers.push(CertWatcherShutdowns::new(shutdowns));
     }
 
@@ -898,7 +943,7 @@ where
     }
 
     let health = spawn_test_health_checks(config, &health_registry);
-    (runtime, health, cert_watchers, pipelines.overload())
+    Ok((runtime, health, cert_watchers, pipelines.overload()))
 }
 
 /// Spawn background health check tasks for tests.
@@ -934,7 +979,7 @@ fn spawn_test_health_checks(config: &Config, registry: &HealthRegistry) -> Optio
     })
 }
 
-/// Start a full proxy server (HTTP + TCP protocols) in a
+/// Start a full proxy server with every configured protocol in a
 /// background thread.
 ///
 /// Returns a [`ProxyGuard`] that shuts down the server when
@@ -950,8 +995,7 @@ fn spawn_test_health_checks(config: &Config, registry: &HealthRegistry) -> Optio
 /// [`wait_for_tcp`]: crate::net::wait::wait_for_tcp
 /// [`wait_for_tls`]: crate::net::tls::wait_for_tls
 pub fn start_full_proxy(config: &Config) -> ProxyGuard {
-    let runtime = build_full_server(config);
-    start_full_proxy_runtime(config, runtime)
+    try_start_full_proxy(config).expect("test server config must resolve and register")
 }
 
 /// Start HTTP/TCP protocols with a caller-controlled overload signal, without
@@ -967,11 +1011,13 @@ pub fn start_full_proxy_with_overload<Configure>(
 where
     Configure: FnOnce(&Arc<praxis_core::overload::Signal>),
 {
+    let listener = first_full_proxy_listener(config).expect("test server requires a listener");
     let registry = praxis::build_full_registry();
     let server = build_full_server_with_registry(config, &registry, KvStoreRegistry::new(), configure);
     let signal = Arc::clone(&server.3);
-    let guard = start_full_proxy_runtime(config, server);
-    crate::net::wait::wait_for_tcp(guard.addr());
+    let guard = start_full_proxy_runtime(listener, server);
+
+    wait_for_transport(guard.addr(), listener.protocol, || {}).expect("wait for full proxy transport");
     (guard, signal)
 }
 
@@ -986,8 +1032,9 @@ where
 /// Panics if `config.listeners` is empty or pipeline resolution
 /// fails.
 pub fn start_full_proxy_with_registry(config: &Config, registry: &FilterRegistry) -> ProxyGuard {
+    let listener = first_full_proxy_listener(config).expect("test server requires a listener");
     let runtime = build_full_server_with_registry(config, registry, KvStoreRegistry::new(), |_| {});
-    start_full_proxy_runtime(config, runtime)
+    start_full_proxy_runtime(listener, runtime)
 }
 
 /// Start a full proxy server whose pipelines and admin KV API share
@@ -1001,20 +1048,29 @@ pub fn start_full_proxy_with_registry(config: &Config, registry: &FilterRegistry
 /// Panics if `config.listeners` is empty or pipeline resolution
 /// fails.
 pub fn start_full_proxy_with_kv_stores(config: &Config, kv_stores: &KvStoreRegistry) -> ProxyGuard {
+    let listener = first_full_proxy_listener(config).expect("test server requires a listener");
     let registry = praxis::build_full_registry();
     let runtime = build_full_server_with_registry(config, &registry, kv_stores.clone(), |_| {});
-    start_full_proxy_runtime(config, runtime)
+    start_full_proxy_runtime(listener, runtime)
+}
+
+/// Start a full test proxy with every configured listener, without waiting for traffic.
+///
+/// # Errors
+///
+/// Returns a configuration error if there are no listeners, a pipeline cannot be
+/// resolved, or a configured listener fails to register.
+pub fn try_start_full_proxy(config: &Config) -> Result<ProxyGuard, ProxyError> {
+    let listener = first_full_proxy_listener(config)?;
+    let registry = praxis::build_full_registry();
+    let runtime = try_build_full_server_with_registry(config, &registry, KvStoreRegistry::new(), |_| {})?;
+
+    Ok(start_full_proxy_runtime(listener, runtime))
 }
 
 /// Spawn a fully configured proxy runtime in a background thread.
-fn start_full_proxy_runtime(config: &Config, server: FullServer) -> ProxyGuard {
-    let addr = config
-        .listeners
-        .first()
-        .expect("config must have at least one listener")
-        .address
-        .clone();
-    spawn_runtime(addr, server.0, server.1, server.2)
+fn start_full_proxy_runtime(listener: &Listener, server: FullServer) -> ProxyGuard {
+    spawn_runtime(listener.address.clone(), server.0, server.1, server.2)
 }
 
 /// Runtime and all background fixture resources, plus its controlled signal.
@@ -1171,6 +1227,10 @@ pub(crate) fn spawn_process_lifetime_server(
     registry: Option<FilterRegistry>,
     addr: &str,
 ) {
+    let protocol = config
+        .listeners
+        .first()
+        .map_or(ProtocolKind::Http, |listener| listener.protocol);
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let result = match registry {
@@ -1181,16 +1241,21 @@ pub(crate) fn spawn_process_lifetime_server(
         let _ = sender.send(result);
     });
 
-    let readiness = std::panic::catch_unwind(|| crate::net::wait::wait_for_http(addr));
+    let check = || assert_server_running(&receiver);
+    if protocol == ProtocolKind::Http {
+        crate::net::wait::wait_for_http_checked(addr, check);
+    } else {
+        wait_for_transport(addr, protocol, check).expect("wait for test server transport");
+    }
+}
+
+/// A process-lifetime server must still be running when its listener becomes ready.
+fn assert_server_running(receiver: &mpsc::Receiver<Result<(), String>>) {
     match receiver.try_recv() {
         Ok(Ok(())) => panic!("process-lifetime test server exited before readiness"),
         Ok(Err(error)) => panic!("process-lifetime test server failed before readiness: {error}"),
         Err(TryRecvError::Disconnected) => panic!("server thread ended without a result"),
-        Err(TryRecvError::Empty) => {
-            if let Err(failure) = readiness {
-                std::panic::resume_unwind(failure);
-            }
-        },
+        Err(TryRecvError::Empty) => {},
     }
 }
 
@@ -1314,8 +1379,99 @@ pub fn registry_with(name: &str, make: fn() -> Box<dyn HttpFilter>) -> FilterReg
 }
 
 // -----------------------------------------------------------------------------
+// Utility Functions
+// -----------------------------------------------------------------------------
+
+/// Select the listener whose address and protocol drive the fixture's readiness checks.
+fn first_full_proxy_listener(config: &Config) -> Result<&Listener, ProxyError> {
+    config
+        .listeners
+        .first()
+        .ok_or_else(|| ProxyError::Config("test server requires at least one listener".to_owned()))
+}
+
+/// Wait for the transport selected by the first bound listener.
+fn wait_for_transport(addr: &str, protocol: ProtocolKind, check: impl Fn()) -> std::io::Result<()> {
+    if protocol.is_udp() {
+        #[cfg(feature = "udp-proxy")]
+        let ready = addr
+            .parse()
+            .map_err(std::io::Error::other)
+            .and_then(|addr| crate::udp::wait_ready_checked(addr, &check));
+        #[cfg(not(feature = "udp-proxy"))]
+        let ready = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "UDP fixtures require the praxis-test-utils/udp-proxy feature",
+        ));
+        check();
+        return ready;
+    }
+
+    crate::net::wait::wait_for_tcp_checked(addr, check);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
+
+/// Exercise both the default and coverage deadlines without changing the parent environment.
+#[cfg(test)]
+pub(crate) fn assert_startup_failure<T>(test: &str, child: &str, start: impl FnOnce() -> T) {
+    use crate::net::wait::READY_TIMEOUT_ENV_VAR;
+
+    if let Some(sentinel) = std::env::var_os(child) {
+        assert_prompt_startup_error(start);
+        std::fs::write(sentinel, b"returned").expect("completion sentinel");
+        return;
+    }
+
+    for override_ms in [None, Some("30000")] {
+        let directory = tempfile::tempdir().expect("sentinel directory");
+        let sentinel = directory.path().join("completed");
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(child, &sentinel)
+            .env_remove(READY_TIMEOUT_ENV_VAR);
+        if let Some(value) = override_ms {
+            command.env(READY_TIMEOUT_ENV_VAR, value);
+        }
+        let output = command.output().expect("run child test executable");
+        assert!(
+            output.status.success(),
+            "child failed with timeout override {override_ms:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(sentinel).expect("child completion sentinel"), b"returned");
+    }
+}
+
+/// A failed server must report its own error before the caller runs out of time.
+#[cfg(test)]
+fn assert_prompt_startup_error<T>(start: impl FnOnce() -> T) {
+    use crate::net::wait::{DEFAULT_HTTP_TIMEOUT, ready_timeout};
+
+    let timeout = ready_timeout(DEFAULT_HTTP_TIMEOUT);
+    let started = Instant::now();
+    let Err(failure) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start)) else {
+        panic!("startup must fail");
+    };
+    let elapsed = started.elapsed();
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("panic text");
+    assert!(
+        message.contains("server failed before readiness"),
+        "the server error must reach the test caller: {message}"
+    );
+    assert!(
+        elapsed < timeout,
+        "startup error took {elapsed:?} with a {timeout:?} deadline"
+    );
+}
 
 #[cfg(test)]
 mod tests {
@@ -1324,70 +1480,6 @@ mod tests {
     use std::sync::mpsc::RecvTimeoutError;
 
     use super::*;
-
-    /// A fake proxy whose version report and exit code are controlled by the test.
-    #[cfg(unix)]
-    fn fake_proxy(path: &Path, version: &str, exit_code: i32) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let script = format!("#!/bin/sh\ncat <<'PRAXIS_VERSION'\n{version}\nPRAXIS_VERSION\nexit {exit_code}\n");
-        // Parallel spawns can inherit a writable FD until exec and cause ETXTBSY.
-        // Keep fixture writes out of this process and wait for the writer to exit.
-        assert!(
-            Command::new("/bin/sh")
-                .args(["-c", "printf '%s' \"$2\" > \"$1\"", "fake-proxy"])
-                .arg(path)
-                .arg(script)
-                .status()
-                .unwrap()
-                .success(),
-            "write fake proxy at {}",
-            path.display()
-        );
-        let mut permissions = std::fs::metadata(path).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(path, permissions).unwrap();
-    }
-
-    /// Version output matching the features compiled into this test utility.
-    #[cfg(unix)]
-    fn matching_version() -> String {
-        let policy = selected_policy_features();
-        let policy = if policy.is_empty() {
-            "none".to_owned()
-        } else {
-            policy.join(",")
-        };
-        format!("praxis test\nnetwork backend: {NETWORK_BACKEND}\npolicy features: {policy}\n")
-    }
-
-    /// Version output with the opposite backend and the same Policy profile.
-    #[cfg(unix)]
-    fn opposite_backend_version() -> String {
-        let opposite = if NETWORK_BACKEND == "pingora" {
-            "hyper"
-        } else {
-            "pingora"
-        };
-        matching_version().replace(
-            &format!("network backend: {NETWORK_BACKEND}"),
-            &format!("network backend: {opposite}"),
-        )
-    }
-
-    /// Run the explicit-bin test body in a child with a private environment.
-    #[cfg(unix)]
-    fn explicit_bin_child(executable: &Path, binary: &Path, sentinel: &Path) -> std::process::Output {
-        Command::new(executable)
-            .args([
-                "--exact",
-                "proxy::tests::explicit_binary_override_accepts_match_and_rejects_wrong_backend",
-                "--nocapture",
-            ])
-            .env("PRAXIS_EXPLICIT_BINARY_CHILD", sentinel)
-            .env(PRAXIS_BIN_ENV, binary)
-            .output()
-            .unwrap()
-    }
 
     #[test]
     fn coverage_profile_follows_the_running_test_artifact() {
@@ -1404,24 +1496,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn binary_version_requires_successful_matching_backend_and_policy() {
-        let directory = tempfile::tempdir().unwrap();
+    fn binary_version_requires_successful_matching_backend_and_policy() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
         let binary = directory.path().join("praxis");
         let matching = matching_version();
         fake_proxy(&binary, &matching, 0);
-        binary_profile_matches(&binary).unwrap();
+        binary_profile_matches(&binary)?;
+
         for invalid in [
+            version_with_udp(!cfg!(feature = "udp-proxy")),
             opposite_backend_version(),
             matching.replace("network backend: ", "backend: "),
             matching.replace("policy features: ", "features: "),
             matching.replace("policy features: ", "policy features: policy-invalid,"),
         ] {
             fake_proxy(&binary, &invalid, 0);
-            binary_profile_matches(&binary).unwrap_err();
+            let result = binary_profile_matches(&binary);
+            assert!(
+                matches!(result, Err(reason) if !reason.is_empty()),
+                "binary must reject {invalid}"
+            );
         }
+
         fake_proxy(&binary, &matching, 7);
-        let error = binary_profile_matches(&binary).unwrap_err();
-        assert!(error.contains("failed with"), "{error}");
+        let result = binary_profile_matches(&binary);
+        assert!(
+            matches!(result, Err(reason) if reason.contains("failed with")),
+            "nonzero version status must fail"
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1640,13 +1743,40 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines, reason = "child process and startup-error assertions")]
+    #[should_panic(expected = "server exited before readiness")]
+    fn clean_exit_before_readiness_fails_startup() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(Ok(())).expect("report server exit");
+        assert_server_running(&receiver);
+    }
+
+    #[test]
+    #[should_panic(expected = "server thread ended without a result")]
+    fn disconnected_server_before_readiness_fails_startup() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(sender);
+        assert_server_running(&receiver);
+    }
+
+    #[test]
+    #[should_panic(expected = "server failed before readiness: missing certificate")]
+    fn startup_error_retains_its_cause() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender
+            .send(Err("missing certificate".to_owned()))
+            .expect("report server error");
+        assert_server_running(&receiver);
+    }
+
+    #[test]
     fn reloadable_startup_failure_does_not_exit_parent() {
-        const CHILD: &str = "PRAXIS_RELOAD_STARTUP_FAILURE_CHILD";
-        if let Some(sentinel) = std::env::var_os(CHILD) {
-            let port = crate::net::free_port();
-            let yaml = format!(
-                r#"
+        assert_startup_failure(
+            "proxy::tests::reloadable_startup_failure_does_not_exit_parent",
+            "PRAXIS_RELOAD_STARTUP_FAILURE_CHILD",
+            || {
+                let port = crate::net::free_port();
+                let yaml = format!(
+                    r#"
 listeners:
   - name: default
     address: "127.0.0.1:{port}"
@@ -1664,41 +1794,11 @@ filter_chains:
 insecure_options:
   allow_root: true
 "#
-            );
-            Config::from_yaml(&yaml).expect("startup fault must follow config parsing");
-            let Err(failure) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start_reloadable_proxy(&yaml)))
-            else {
-                panic!("startup must fail");
-            };
-            let message = failure
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| failure.downcast_ref::<&str>().copied())
-                .expect("panic text");
-            assert!(
-                message.contains("server failed before readiness"),
-                "the returnable server error must reach the test caller: {message}"
-            );
-            std::fs::write(sentinel, b"returned").expect("completion sentinel");
-            return;
-        }
-
-        let directory = tempfile::tempdir().expect("sentinel directory");
-        let sentinel = directory.path().join("completed");
-        let output = Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "proxy::tests::reloadable_startup_failure_does_not_exit_parent",
-            ])
-            .env(CHILD, &sentinel)
-            .output()
-            .expect("run child test executable");
-        assert!(
-            output.status.success(),
-            "child failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+                );
+                Config::from_yaml(&yaml).expect("startup fault must follow config parsing");
+                start_reloadable_proxy(&yaml)
+            },
         );
-        assert_eq!(std::fs::read(sentinel).expect("child completion sentinel"), b"returned");
     }
 
     /// Stop and reap the probe endpoint on success and during assertion unwinding.
@@ -1820,34 +1920,35 @@ insecure_options:
         );
     }
 
-    /// The Policy selections the harness supports, by profile name.
-    fn profiles() -> Vec<(&'static str, Vec<&'static str>)> {
-        vec![
-            ("engine only", vec!["policy-crypto-default", "policy-engine"]),
-            ("JWT only", vec!["policy-crypto-default", "policy-engine", "policy-jwt"]),
-            (
-                "API-key only",
-                vec!["policy-api-key", "policy-crypto-default", "policy-engine"],
-            ),
-            (
-                "limiter only",
-                vec![
-                    "policy-crypto-default",
-                    "policy-engine",
-                    "policy-experimental-ratelimit",
-                ],
-            ),
-            (
-                "FIPS JWT",
-                vec![
-                    "policy-crypto-fips",
-                    "policy-engine",
-                    "policy-jwt-fips",
-                    "policy-jwt-openssl-fips",
-                ],
-            ),
-            ("policy-free", vec![]),
-        ]
+    #[test]
+    fn full_proxy_requires_at_least_one_listener() -> Result<(), serde_yaml::Error> {
+        let config: Config = serde_yaml::from_str("listeners: []")?;
+        let result = try_start_full_proxy(&config);
+
+        assert!(
+            matches!(result, Err(ProxyError::Config(message)) if message.contains("at least one listener")),
+            "empty listener configuration must return a configuration error"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn udp_subprocess_build_matches_the_harness_feature() {
+        let args = backend_build_args();
+        let enabled = args
+            .windows(2)
+            .filter_map(|pair| {
+                pair.first()
+                    .filter(|flag| *flag == "--features")
+                    .and_then(|_| pair.last())
+            })
+            .flat_map(|features| features.split(','))
+            .any(|name| name == "udp-proxy");
+        assert_eq!(
+            enabled,
+            cfg!(feature = "udp-proxy"),
+            "proxy subprocess and test harness must agree on UDP support"
+        );
     }
 
     #[test]
@@ -1908,5 +2009,110 @@ insecure_options:
             None,
             "an older binary reports nothing"
         );
+    }
+
+    // -----------------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------------
+
+    /// A fake proxy whose version report and exit code are controlled by the test.
+    #[cfg(unix)]
+    fn fake_proxy(path: &Path, version: &str, exit_code: i32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\ncat <<'PRAXIS_VERSION'\n{version}\nPRAXIS_VERSION\nexit {exit_code}\n");
+        // Parallel spawns can inherit a writable FD until exec and cause ETXTBSY.
+        // Keep fixture writes out of this process and wait for the writer to exit.
+        assert!(
+            Command::new("/bin/sh")
+                .args(["-c", "printf '%s' \"$2\" > \"$1\"", "fake-proxy"])
+                .arg(path)
+                .arg(script)
+                .status()
+                .unwrap()
+                .success(),
+            "write fake proxy at {}",
+            path.display()
+        );
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Version output matching the features compiled into this test utility.
+    #[cfg(unix)]
+    fn matching_version() -> String {
+        version_with_udp(cfg!(feature = "udp-proxy"))
+    }
+
+    /// Version output with the requested UDP support and the harness's backend and policy.
+    #[cfg(unix)]
+    fn version_with_udp(enabled: bool) -> String {
+        let policy = selected_policy_features();
+        let policy = if policy.is_empty() {
+            "none".to_owned()
+        } else {
+            policy.join(",")
+        };
+        let udp = if enabled { "enabled" } else { "disabled" };
+        format!("praxis test\nudp proxy: {udp}\nnetwork backend: {NETWORK_BACKEND}\npolicy features: {policy}\n")
+    }
+
+    /// Version output with the opposite backend and the same Policy profile.
+    #[cfg(unix)]
+    fn opposite_backend_version() -> String {
+        let opposite = if NETWORK_BACKEND == "pingora" {
+            "hyper"
+        } else {
+            "pingora"
+        };
+        matching_version().replace(
+            &format!("network backend: {NETWORK_BACKEND}"),
+            &format!("network backend: {opposite}"),
+        )
+    }
+
+    /// Run the explicit-bin test body in a child with a private environment.
+    #[cfg(unix)]
+    fn explicit_bin_child(executable: &Path, binary: &Path, sentinel: &Path) -> std::process::Output {
+        Command::new(executable)
+            .args([
+                "--exact",
+                "proxy::tests::explicit_binary_override_accepts_match_and_rejects_wrong_backend",
+                "--nocapture",
+            ])
+            .env("PRAXIS_EXPLICIT_BINARY_CHILD", sentinel)
+            .env(PRAXIS_BIN_ENV, binary)
+            .output()
+            .unwrap()
+    }
+
+    /// The Policy selections the harness supports, by profile name.
+    fn profiles() -> Vec<(&'static str, Vec<&'static str>)> {
+        vec![
+            ("engine only", vec!["policy-crypto-default", "policy-engine"]),
+            ("JWT only", vec!["policy-crypto-default", "policy-engine", "policy-jwt"]),
+            (
+                "API-key only",
+                vec!["policy-api-key", "policy-crypto-default", "policy-engine"],
+            ),
+            (
+                "limiter only",
+                vec![
+                    "policy-crypto-default",
+                    "policy-engine",
+                    "policy-experimental-ratelimit",
+                ],
+            ),
+            (
+                "FIPS JWT",
+                vec![
+                    "policy-crypto-fips",
+                    "policy-engine",
+                    "policy-jwt-fips",
+                    "policy-jwt-openssl-fips",
+                ],
+            ),
+            ("policy-free", vec![]),
+        ]
     }
 }

@@ -192,6 +192,7 @@ fn filter_policy_block(
     };
     mapping.remove("result");
     mapping.remove("authentication");
+    mapping.remove("credential_bind");
     let Some(authorization) = mapping.get_mut("authorization").and_then(Value::as_mapping_mut) else {
         return Ok(0);
     };
@@ -255,26 +256,20 @@ fn effect_unavailable_in_metadata_view(effect: &Effect, metadata_plugins: &HashS
     match effect {
         Effect::FieldOp { path, .. } => content_key(path),
         Effect::When { condition, body, .. } => {
-            expression_reads_response_content(condition)
-                || body
-                    .iter()
-                    .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
+            expression_reads_response_content(condition) || any_unavailable(body, metadata_plugins)
         },
-        Effect::Sequential(effects) | Effect::Parallel(effects) => effects
-            .iter()
-            .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins)),
+        Effect::Sequential(effects) | Effect::Parallel(effects) => any_unavailable(effects, metadata_plugins),
         Effect::Pdp {
             call,
             on_allow,
             on_deny,
         } => {
             yaml_reads_response_content(&call.args)
-                || on_allow
-                    .iter()
-                    .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
-                || on_deny
-                    .iter()
-                    .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
+                || any_unavailable(on_allow, metadata_plugins)
+                || any_unavailable(on_deny, metadata_plugins)
+        },
+        Effect::WhenPdp { call, body, .. } => {
+            yaml_reads_response_content(&call.args) || any_unavailable(body, metadata_plugins)
         },
         Effect::Plugin { name } => !metadata_plugins.contains(name),
         Effect::Allow | Effect::Deny { .. } | Effect::Taint { .. } | Effect::Restrict { .. } => false,
@@ -282,6 +277,13 @@ fn effect_unavailable_in_metadata_view(effect: &Effect, metadata_plugins: &HashS
         // from the metadata-only response document.
         Effect::Fetch(_) | Effect::Delegate(_) | Effect::Elicit(_) => true,
     }
+}
+
+/// Whether any of `effects` is unavailable in the metadata view.
+fn any_unavailable(effects: &[Effect], metadata_plugins: &HashSet<String>) -> bool {
+    effects
+        .iter()
+        .any(|effect| effect_unavailable_in_metadata_view(effect, metadata_plugins))
 }
 
 /// Whether an expression references completion or result fields.
@@ -320,6 +322,7 @@ fn yaml_reads_response_content(value: &Value) -> bool {
 
 /// Check attribute-like tokens outside quoted string literals.
 fn unquoted_tokens_read_response_content(value: &str) -> bool {
+    let value = dotted_subscripts(value);
     let mut token = String::new();
     let mut quote = None;
     for character in value.chars() {
@@ -344,6 +347,44 @@ fn unquoted_tokens_read_response_content(value: &str) -> bool {
         }
     }
     content_key(&token)
+}
+
+/// Rewrite quoted subscripts such as `llm['output']` as `llm.output`, so the
+/// token scan sees the attribute path CEL reads.
+fn dotted_subscripts(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(open) = rest.find('[') {
+        let (before, from_open) = rest.split_at(open);
+        out.push_str(before);
+        if let Some((key, after)) = quoted_subscript(from_open) {
+            out.push('.');
+            out.push_str(key);
+            rest = after;
+        } else {
+            out.push('[');
+            rest = from_open.get(1..).unwrap_or_default();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The key of a `['key']` or `["key"]` subscript at the start of `text`, and
+/// the text after it. Only identifier keys qualify: a key such as `x-result`
+/// is no attribute path, so it stays quoted and the scan skips it.
+fn quoted_subscript(text: &str) -> Option<(&str, &str)> {
+    let inner = text.strip_prefix('[')?.trim_start();
+    let quote = inner.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
+    let (key, after) = inner.get(1..)?.split_once(quote)?;
+    let identifier = !key.is_empty()
+        && key
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_');
+    if !identifier {
+        return None;
+    }
+    Some((key, after.trim_start().strip_prefix(']')?))
 }
 
 /// Whether a policy attribute belongs to the unavailable response body.
@@ -530,6 +571,48 @@ routes:
             .expect("metadata rule remains");
         assert!(filtered.contains("custom.phase"));
         assert!(filtered.contains("run(metadata)"));
+    }
+
+    #[test]
+    fn drops_cel_when_rules_that_read_content() {
+        let yaml = format!(
+            r#"{PLUGINS}
+global:
+  pdp:
+    - kind: cel
+routes:
+  - llm: "*"
+    authorization:
+      post_invocation:
+        - when: {{ cel: "result.x == 1" }}
+          do: [deny]
+        - when: {{ cel: "llm['output'].tokens.total > 10" }}
+          do: [deny]
+        - when: {{ cel: "'x-tenant' in http.request_headers" }}
+          do: ["run(metadata)"]
+"#,
+        );
+        let filtered = metadata_only_policy(&yaml)
+            .expect("filter policy")
+            .expect("metadata rule remains");
+        assert!(!filtered.contains("result.x"), "a `result` condition needs the body");
+        assert!(
+            !filtered.contains("llm['output']"),
+            "a subscripted `llm.output` needs the body"
+        );
+        assert!(filtered.contains("x-tenant"), "a header condition stays: {filtered}");
+    }
+
+    #[test]
+    fn subscripts_read_as_dotted_paths() {
+        assert_eq!(dotted_subscripts("llm['output'].tokens"), "llm.output.tokens");
+        assert_eq!(dotted_subscripts(r#"completion["text"]"#), "completion.text");
+        assert_eq!(dotted_subscripts("list[0] + x['a"), "list[0] + x['a");
+        assert_eq!(dotted_subscripts("llm[ 'output' ].text"), "llm.output.text");
+        assert!(!unquoted_tokens_read_response_content("http.request_headers['result']"));
+        assert!(!unquoted_tokens_read_response_content(
+            "http.response_headers['x-result'] == 'limited'"
+        ));
     }
 
     #[test]

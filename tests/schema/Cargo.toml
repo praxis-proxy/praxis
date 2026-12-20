@@ -8,6 +8,7 @@ readme.workspace = true
 publish = false
 
 [features]
+udp-proxy = ["praxis-test-utils/udp-proxy"]
 # The network backend of the proxy under test; see tests/integration/Cargo.toml.
 default = ["pingora"]
 pingora = ["praxis-test-utils/pingora"]
@@ -19,6 +20,7 @@ upstream-binding = ["praxis-core/upstream-binding"]
 slow-start = ["praxis-core/slow-start"]
 fallback-cluster = ["praxis-core/fallback-cluster"]
 forward-proxy = ["praxis-core/forward-proxy"]
+jobs-config = ["praxis-core/jobs-config"]
 cloud-events-filter = ["praxis-filter/cloud-events-filter"]
 
 [lints]

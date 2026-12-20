@@ -343,6 +343,8 @@ pub(super) fn response_trailer_filter_indices(filters: &[PipelineFilter]) -> Vec
         .filter_map(|(idx, pf)| match &pf.filter {
             AnyFilter::Http(f) if f.response_trailer_access() => Some(idx),
             AnyFilter::Http(_) | AnyFilter::Tcp(_) => None,
+            #[cfg(feature = "udp-proxy")]
+            AnyFilter::Udp(_) => None,
         })
         .collect()
 }
@@ -363,6 +365,8 @@ fn accumulate_caps_inner(caps: &mut BodyCapabilities, filters: &[PipelineFilter]
         let http_filter = match &pf.filter {
             AnyFilter::Http(f) => f.as_ref(),
             AnyFilter::Tcp(_) => continue,
+            #[cfg(feature = "udp-proxy")]
+            AnyFilter::Udp(_) => continue,
         };
 
         if !in_branch {
@@ -1579,7 +1583,7 @@ mod tests {
     /// A request condition gating on `bound_upstream`, for phase-inference tests.
     #[cfg(feature = "bound-upstream-request-body")]
     fn bound_upstream_condition() -> praxis_core::config::Condition {
-        use praxis_core::config::{ApplicationMatch, Condition, ConditionMatch};
+        use praxis_core::config::{Condition, ConditionMatch};
 
         Condition::When(ConditionMatch {
             grpc: None,
@@ -1588,7 +1592,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: None,
                 application_provider: Some("openai".to_owned()),
             }),

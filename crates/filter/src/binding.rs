@@ -84,6 +84,13 @@ pub(crate) struct ResolutionStack {
     /// Names currently being resolved, innermost last.
     active: RefCell<Vec<Box<str>>>,
 
+    /// Factories for independent HTTP subrequests, shared by every step and callout in this build.
+    #[cfg(all(
+        feature = "bandwidth",
+        any(feature = "chain-binding", feature = "iterative-request-router")
+    ))]
+    subrequest_registry: std::cell::OnceCell<FilterRegistry>,
+
     /// Cluster handles resolved so far in this build, by name.
     ///
     /// The stack is the one value shared by every binding context of a build,
@@ -102,6 +109,11 @@ impl ResolutionStack {
     pub(crate) fn new() -> Self {
         Self {
             active: RefCell::new(Vec::new()),
+            #[cfg(all(
+                feature = "bandwidth",
+                any(feature = "chain-binding", feature = "iterative-request-router")
+            ))]
+            subrequest_registry: std::cell::OnceCell::new(),
             #[cfg(feature = "chain-binding")]
             clusters: RefCell::new(HashMap::new()),
             #[cfg(feature = "chain-binding")]
@@ -350,7 +362,7 @@ impl<'a> ChainBindingContext<'a> {
         let mut next_filter_id: usize = 0;
         let filters = crate::pipeline::build_branch::resolve_chain_filters_with_stack(
             entries,
-            self.registry,
+            self.subrequest_registry(),
             self.chains,
             0,
             &mut next_filter_id,
@@ -361,7 +373,7 @@ impl<'a> ChainBindingContext<'a> {
             self.outbound_depth,
             self.top_level_clusters,
         )?;
-        Ok(FilterPipeline::from_filters(filters))
+        FilterPipeline::from_nested_filters(filters)
     }
 
     /// Resolve a top-level cluster into a handle a callout can be staged at.
@@ -374,7 +386,8 @@ impl<'a> ChainBindingContext<'a> {
     /// # Errors
     ///
     /// Returns [`FilterError`] if no top-level cluster has this name, or its
-    /// TLS material or authority override cannot be prepared.
+    /// TLS material or authority override cannot be prepared, or a literal
+    /// endpoint is a cloud metadata address.
     #[cfg(feature = "chain-binding")]
     pub fn cluster(&self, name: &str) -> Result<ClusterRef, FilterError> {
         if let Some(cached) = self.stack.clusters.borrow().get(name) {
@@ -394,6 +407,19 @@ impl<'a> ChainBindingContext<'a> {
 
     /// The active registry, used by the builder to instantiate filters.
     pub(crate) fn registry(&self) -> &'a FilterRegistry {
+        self.registry
+    }
+
+    /// A step or callout uses the executor's HTTP writer. Listener branches keep the listener's writer.
+    #[cfg(any(feature = "chain-binding", feature = "iterative-request-router"))]
+    fn subrequest_registry(&self) -> &FilterRegistry {
+        #[cfg(feature = "bandwidth")]
+        {
+            self.stack
+                .subrequest_registry
+                .get_or_init(|| self.registry.for_protocol(praxis_core::config::ProtocolKind::Http))
+        }
+        #[cfg(not(feature = "bandwidth"))]
         self.registry
     }
 
@@ -436,7 +462,7 @@ impl<'a> ChainBindingContext<'a> {
         let mut next_filter_id: usize = 0;
         let filters = crate::pipeline::build_branch::resolve_chain_filters_with_stack(
             &mut entries,
-            self.registry,
+            self.subrequest_registry(),
             self.chains,
             0,
             &mut next_filter_id,
@@ -447,7 +473,7 @@ impl<'a> ChainBindingContext<'a> {
             self.outbound_depth + 1,
             self.top_level_clusters,
         )?;
-        let pipeline = FilterPipeline::from_filters(filters);
+        let pipeline = FilterPipeline::from_nested_filters(filters)?;
         Self::reject_non_http_filters(&pipeline, name)?;
         Self::reject_terminal_filters(&pipeline, name)?;
         // A bound outbound chain is a real pipeline, so hold it to the same
@@ -475,6 +501,8 @@ impl<'a> ChainBindingContext<'a> {
         let requirements = match &filter {
             crate::AnyFilter::Http(http) => http.outbound_http_requirements(),
             crate::AnyFilter::Tcp(_) => None,
+            #[cfg(feature = "udp-proxy")]
+            crate::AnyFilter::Udp(_) => None,
         }
         .ok_or_else(|| -> FilterError { format!("filter '{name}' does not support outbound_chain").into() })?;
         let reference = serde_yaml::from_value(outbound.clone())
@@ -2142,6 +2170,67 @@ mod tests {
             ctx.cluster("weather-mcp").expect("declared cluster").name().to_owned()
         });
         assert_eq!(name, "weather-mcp");
+    }
+
+    #[test]
+    fn cluster_rejects_literal_cloud_metadata_endpoints() {
+        for endpoint in ["169.254.169.254:80", "[fd00:ec2::254]:80"] {
+            let yaml = format!("name: upstream\nendpoints: ['127.0.0.1:8080', '{endpoint}']");
+            let clusters = [serde_yaml::from_str(&yaml).expect("cluster yaml")];
+            let Err(error) = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream")) else {
+                panic!("binding accepted metadata endpoint {endpoint}");
+            };
+            assert!(error.to_string().contains("is a cloud metadata address"), "{error}");
+        }
+    }
+
+    #[test]
+    fn cluster_reports_unset_http_options_and_plaintext() -> Result<(), FilterError> {
+        let clusters = [declared_cluster("upstream")];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), None);
+        assert_eq!(cluster.base_path(), None);
+        assert!(!cluster.uses_tls());
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_reports_fixed_authority_normalized_path_and_tls() -> Result<(), FilterError> {
+        let clusters = [serde_yaml::from_str(
+            r#"
+name: upstream
+endpoints: ["127.0.0.1:8443"]
+http:
+  authority: Storage.Example:443
+  base_path: /storage/
+tls: {}
+"#,
+        )?];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), Some("Storage.Example:443"));
+        assert_eq!(cluster.base_path(), Some("/storage"));
+        assert!(cluster.uses_tls());
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_reports_no_fixed_authority_or_prefix_for_endpoint_authority_and_root_path() -> Result<(), FilterError> {
+        let clusters = [serde_yaml::from_str(
+            r#"
+name: upstream
+endpoints: ["127.0.0.1:80", "127.0.0.1:8080"]
+http:
+  authority: { from: endpoint }
+  base_path: /
+"#,
+        )?];
+        let cluster = with_cluster_ctx(&clusters, |ctx| ctx.cluster("upstream"))?;
+
+        assert_eq!(cluster.authority(), None);
+        assert_eq!(cluster.base_path(), None);
+        Ok(())
     }
 
     #[test]

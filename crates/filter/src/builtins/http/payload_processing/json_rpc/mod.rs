@@ -142,6 +142,14 @@ impl HttpFilter for JsonRpcFilter {
         false
     }
 
+    fn may_write_request_header(&self, name: &str) -> bool {
+        let headers = &self.config.headers;
+        [&headers.id, &headers.kind, &headers.method]
+            .into_iter()
+            .flatten()
+            .any(|header| header.eq_ignore_ascii_case(name))
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         BodyAccess::ReadOnly(crate::BodyRequirement::Required)
     }

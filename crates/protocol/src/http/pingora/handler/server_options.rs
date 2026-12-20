@@ -9,16 +9,16 @@
 
 use pingora_core::{apps::HttpServerOptions, protocols::http::v2::server::H2Options};
 
-/// Build [`HttpServerOptions`] with h2c enabled.
+/// Build [`HttpServerOptions`] for the listener's downstream protocols.
 ///
 /// `allow_connect` turns on CONNECT method proxying for the listener
 /// (its `forward_proxy.enabled` flag); without it the proxy layer
 /// answers CONNECT with 405 before any handler hook runs.
 ///
 /// [`HttpServerOptions`]: pingora_core::apps::HttpServerOptions
-pub(super) fn h2c_server_options(allow_connect: bool) -> HttpServerOptions {
+pub(super) fn http_server_options(h2c: bool, allow_connect: bool) -> HttpServerOptions {
     let mut opts = HttpServerOptions::default();
-    opts.h2c = true;
+    opts.h2c = h2c;
     opts.allow_connect_method_proxying = allow_connect;
     opts
 }

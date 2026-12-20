@@ -7,7 +7,7 @@ use std::{borrow::Cow, collections::HashMap, convert::Infallible};
 
 use http::header::HeaderName;
 use praxis_core::{
-    config::{ApplicationMatch, Condition, ConditionMatch, SelectedUpstreamMatch},
+    config::{BoundUpstreamMatch, Condition, ConditionMatch, SelectedUpstreamMatch},
     grpc::GrpcKind,
 };
 
@@ -59,11 +59,12 @@ impl SelectedUpstream<'_> {
 /// A read-only view of the request's bound logical upstream metadata,
 /// consulted by `bound_upstream` conditions.
 ///
-/// Empty (both fields `None`) before the `router` binds an upstream, or
-/// when the bound cluster declares no application metadata. Cheap to copy
-/// (two borrowed string slices).
+/// All fields borrow from the binding. An untagged cluster still has a name.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BoundUpstreamView<'a> {
+    /// Name published by the binding router, if any.
+    pub(crate) cluster: Option<&'a str>,
+
     /// The bound cluster's declared `application_protocol`, if any.
     pub(crate) protocol: Option<&'a str>,
 
@@ -78,7 +79,8 @@ impl BoundUpstreamView<'_> {
     /// A set field with no bound value (unbound request, or a cluster
     /// that declares nothing for it) never matches. A predicate with no
     /// field set is vacuously true, but validation rejects that shape.
-    fn matches(self, want: &ApplicationMatch) -> bool {
+    pub(crate) fn matches(self, want: &BoundUpstreamMatch) -> bool {
+        let cluster_ok = want.cluster.as_deref().is_none_or(|name| self.cluster == Some(name));
         let protocol_ok = want
             .application_protocol
             .as_deref()
@@ -87,7 +89,7 @@ impl BoundUpstreamView<'_> {
             .application_provider
             .as_deref()
             .is_none_or(|p| self.provider == Some(p));
-        protocol_ok && provider_ok
+        cluster_ok && protocol_ok && provider_ok
     }
 }
 
@@ -1173,6 +1175,51 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    fn bound_upstream_cluster_matches_an_untagged_binding_by_exact_name() {
+        let want = serde_yaml::from_str("cluster: reasoning").unwrap();
+        for (cluster, expected) in [
+            (Some("reasoning"), true),
+            (Some("Reasoning"), false),
+            (Some("small"), false),
+            (None, false),
+        ] {
+            let view = BoundUpstreamView {
+                cluster,
+                ..Default::default()
+            };
+            assert_eq!(view.matches(&want), expected, "{cluster:?}");
+        }
+    }
+
+    #[test]
+    fn bound_upstream_cluster_and_metadata_match_the_same_binding() {
+        let want = serde_yaml::from_str("{cluster: reasoning, application_protocol: chat, application_provider: vllm}")
+            .unwrap();
+        let binding = BoundUpstreamView {
+            cluster: Some("reasoning"),
+            protocol: Some("chat"),
+            provider: Some("vllm"),
+        };
+        assert!(binding.matches(&want), "all three fields match");
+        for mismatch in [
+            BoundUpstreamView {
+                cluster: Some("small"),
+                ..binding
+            },
+            BoundUpstreamView {
+                protocol: Some("other"),
+                ..binding
+            },
+            BoundUpstreamView {
+                provider: None,
+                ..binding
+            },
+        ] {
+            assert!(!mismatch.matches(&want), "{mismatch:?}");
+        }
+    }
+
+    #[test]
     fn bound_upstream_protocol_only_matches() {
         let req = make_request(Method::POST, "/v1/responses", HeaderMap::new());
         let view = bound_view(Some("openai_responses"), Some("openai"));
@@ -1807,7 +1854,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(ApplicationMatch {
+            bound_upstream: Some(BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: protocol.map(str::to_owned),
                 application_provider: provider.map(str::to_owned),
             }),
@@ -1817,7 +1865,11 @@ mod tests {
 
     /// Build a bound-upstream view from optional protocol/provider metadata.
     fn bound_view<'a>(protocol: Option<&'a str>, provider: Option<&'a str>) -> BoundUpstreamView<'a> {
-        BoundUpstreamView { protocol, provider }
+        BoundUpstreamView {
+            cluster: None,
+            protocol,
+            provider,
+        }
     }
 
     /// Evaluate conditions against a bound-upstream view alone, with no load

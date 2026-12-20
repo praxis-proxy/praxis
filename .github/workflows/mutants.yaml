@@ -4,15 +4,8 @@ name: Mutation Testing
 # Workflow Settings
 # ------------------------------------------------------------------------------
 #
-# The full workspace has over 11,000 mutants. At about 20 seconds per mutant,
-# a serial run takes over 60 hours, beyond the shared workflow's two-hour limit.
-#
-# Pass/fail policy (issue #1390):
-#   - Each shard calls cargo mutants directly (not make) to preserve exit codes.
-#   - Exit 0/2/3 (all caught / survived / timeout) → shard passes, results uploaded.
-#   - Exit 4 (tool error) → shard fails immediately.
-#   - A summary job aggregates all 32 shards, computes the kill ratio, and
-#     fails only when it drops below the baseline in .github/mutants-baseline.json.
+# Each shard tests its unmodified baseline before mutating code. Only
+# completed shards contribute to the kill-ratio and timeout ratchets.
 
 on:
   schedule:
@@ -26,12 +19,23 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  MUTATION_SHARDS: "64"
   CARGO_TERM_COLOR: always
   # Every mutant rebuilds a slightly changed crate; reuse compiler work.
   CARGO_INCREMENTAL: "1"
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.matrix.outputs.shards }}
+    steps:
+      - id: matrix
+        run: echo "shards=$(jq -cn --argjson count "$MUTATION_SHARDS" '[range($count)]')" >> "$GITHUB_OUTPUT"
+
   mutants:
+    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     permissions:
@@ -40,17 +44,14 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        shard: [
-          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-          16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-        ]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@2a0d28ddd3690ed73347ddbe59d08dac02f604ce # v0.5.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: mutants
 
@@ -77,7 +78,7 @@ jobs:
             --package praxis-proxy-filter \
             --package praxis-proxy-protocol \
             --package praxis-proxy-tls \
-            --shard "${MUTANTS_SHARD}/32" \
+            --shard "${MUTANTS_SHARD}/${MUTATION_SHARDS}" \
             --sharding round-robin \
             --jobs 2
           exit_code=$?
@@ -96,6 +97,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-shard-${{ matrix.shard }}
+          overwrite: true
           path: mutants.out/
           if-no-files-found: error
           retention-days: 7
@@ -112,6 +114,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check scoring of complete and interrupted shards
+        run: python3 -m unittest discover -s tests -p test_mutation_summary.py
+
       - name: Download all shard results
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -119,110 +124,4 @@ jobs:
           path: all-results/
 
       - name: Aggregate results and check ratchet
-        run: |
-          expected=32
-          shopt -s nullglob
-          shards=(all-results/mutants-shard-*/)
-          shopt -u nullglob
-          found=${#shards[@]}
-          if [ "$found" -lt "$expected" ]; then
-            echo "::error::Only ${found}/${expected} shard results found."
-            exit 1
-          fi
-
-          caught=0
-          missed=0
-          timeout=0
-          unviable=0
-
-          for dir in "${shards[@]}"; do
-            if [ -f "${dir}caught.txt" ]; then
-              n=$(grep -c '.' "${dir}caught.txt" 2>/dev/null || true)
-              caught=$((caught + n))
-            fi
-            if [ -f "${dir}missed.txt" ]; then
-              n=$(grep -c '.' "${dir}missed.txt" 2>/dev/null || true)
-              missed=$((missed + n))
-            fi
-            if [ -f "${dir}timeout.txt" ]; then
-              n=$(grep -c '.' "${dir}timeout.txt" 2>/dev/null || true)
-              timeout=$((timeout + n))
-            fi
-            if [ -f "${dir}unviable.txt" ]; then
-              n=$(grep -c '.' "${dir}unviable.txt" 2>/dev/null || true)
-              unviable=$((unviable + n))
-            fi
-          done
-
-          tested=$((caught + missed))
-          total=$((tested + timeout + unviable))
-
-          if [ "$tested" -eq 0 ]; then
-            echo "::error::No mutants were tested — something is wrong."
-            exit 1
-          fi
-
-          kill_pct=$((caught * 100 / tested))
-
-          baseline=$(python3 -c "
-          import json, sys
-          b = json.load(open('.github/mutants-baseline.json'))
-          v = b['min_kill_ratio']
-          if not isinstance(v, int) or isinstance(v, bool):
-              print(f'::error::min_kill_ratio must be an integer, got {v!r}', file=sys.stderr)
-              sys.exit(1)
-          print(v)
-          ")
-          max_timeout=$(python3 -c "
-          import json, sys
-          b = json.load(open('.github/mutants-baseline.json'))
-          v = b['max_timeout']
-          if not isinstance(v, int) or isinstance(v, bool):
-              print(f'::error::max_timeout must be an integer, got {v!r}', file=sys.stderr)
-              sys.exit(1)
-          print(v)
-          ")
-
-          {
-            echo "## Mutation Testing Summary"
-            echo ""
-            echo "| Metric | Count |"
-            echo "|--------|------:|"
-            echo "| Caught (killed) | $caught |"
-            echo "| Survived (missed) | $missed |"
-            echo "| Timed out | $timeout |"
-            echo "| Unviable | $unviable |"
-            echo "| **Total** | **$total** |"
-            echo ""
-            echo "**Kill ratio: ${kill_pct}%** (baseline: ${baseline}%)"
-            echo "**Timeouts: ${timeout}** (max: ${max_timeout})"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          failed=0
-
-          if [ "$kill_pct" -lt "$baseline" ]; then
-            {
-              echo ""
-              echo "> **❌ Kill ratio ${kill_pct}% dropped below the ${baseline}% baseline.**"
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Kill ratio ${kill_pct}% is below baseline ${baseline}%"
-            failed=1
-          fi
-
-          if [ "$timeout" -gt "$max_timeout" ]; then
-            {
-              echo ""
-              echo "> **❌ Timeout count ${timeout} exceeds the ${max_timeout} cap.**"
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Timeout count ${timeout} exceeds cap ${max_timeout}"
-            failed=1
-          fi
-
-          if [ "$failed" -eq 1 ]; then
-            exit 1
-          fi
-
-          {
-            echo ""
-            echo "> **✅ PASSED**: kill ratio and timeout count within limits."
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: python3 tests/mutation_summary.py

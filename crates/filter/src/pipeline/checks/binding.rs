@@ -31,10 +31,12 @@ use crate::body::BodyAccess;
 use crate::{
     any_filter::AnyFilter,
     body::BodyMode,
+    condition::BoundUpstreamView,
     pipeline::{
         body::{RequestBodyPhase, effective_request_body_phase},
         branch::{RejoinTarget, ResolvedBranch},
-        filter::{ANSWERING_FILTERS, PipelineFilter},
+        checks::control_flow::{always_answers, reachable_from},
+        filter::PipelineFilter,
     },
 };
 
@@ -181,35 +183,6 @@ fn binding_router_index(filters: &[PipelineFilter]) -> Option<usize> {
         .map(|&(idx, _)| idx)
 }
 
-/// Top-level filters reachable from the filter at `start`.
-///
-/// With a `binding_router`, the walk stops at that router, so from the pipeline
-/// entry the result is the set of filters some path reaches before anything is
-/// bound. A conditional router still lets control fall through to its
-/// successor, since skipping it binds nothing; its branch edges only run once
-/// it has bound.
-fn reachable_from(filters: &[PipelineFilter], start: usize, binding_router: Option<usize>) -> Vec<bool> {
-    let mut successors = vec![Vec::new(); filters.len()];
-    for (from, to) in binding_control_flow_edges(filters) {
-        let crosses_router = Some(from) == binding_router
-            && !(to == from + 1 && filters.get(from).is_some_and(|pf| !pf.conditions.is_empty()));
-        if !crosses_router && let Some(next) = successors.get_mut(from) {
-            next.push(to);
-        }
-    }
-    let mut reached = vec![false; filters.len()];
-    let mut pending = vec![start];
-    while let Some(idx) = pending.pop() {
-        if let Some(slot) = reached.get_mut(idx)
-            && !*slot
-        {
-            *slot = true;
-            pending.extend(successors.get(idx).into_iter().flatten().copied());
-        }
-    }
-    reached
-}
-
 /// Whether this pipeline or one of its branches observes or consumes the
 /// logical upstream binding.
 ///
@@ -225,36 +198,6 @@ pub(in crate::pipeline) fn uses_bound_upstream(filters: &[PipelineFilter]) -> bo
                     || !nested_bound_upstream_readers(filter.as_ref()).is_empty())
             || pf.branches.iter().any(|branch| uses_bound_upstream(&branch.filters))
     })
-}
-
-/// Control-flow edges `(from, to)` over the top-level pipeline: the
-/// fall-through `i -> i+1`, plus each `SkipTo`/`ReEnter` branch rejoin that
-/// transfers control to another in-range filter. `Next` is the fall-through
-/// already modeled and `Terminal` reaches no later filter, so neither adds an
-/// edge. A filter that always ends the request, or always leaves through an
-/// unconditional `SkipTo`/`Terminal` branch, has no fall-through.
-fn binding_control_flow_edges(filters: &[PipelineFilter]) -> Vec<(usize, usize)> {
-    let len = filters.len();
-    let mut edges = Vec::new();
-    for (idx, pf) in filters.iter().enumerate() {
-        let unconditional_terminal = pf.conditions.is_empty() && always_answers(pf);
-        let unconditional_skip = pf.conditions.is_empty()
-            && pf.branches.iter().any(|branch| {
-                branch.condition.is_none() && matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal)
-            });
-        if idx + 1 < len && !unconditional_terminal && !unconditional_skip {
-            edges.push((idx, idx + 1));
-        }
-        for branch in &pf.branches {
-            match branch.rejoin {
-                RejoinTarget::SkipTo(target) | RejoinTarget::ReEnter(target) if target < len => {
-                    edges.push((idx, target));
-                },
-                RejoinTarget::SkipTo(_) | RejoinTarget::ReEnter(_) | RejoinTarget::Terminal | RejoinTarget::Next => {},
-            }
-        }
-    }
-    edges
 }
 
 /// `iterative_request_router` coexisting with a top-level `router` or
@@ -500,7 +443,7 @@ impl<'a> ClusterScan<'a> {
         let mut endings = Endings::default();
         let mut fell_through = true;
         for pf in filters.iter().skip(start) {
-            let always = match binding_condition_state(&pf.conditions, self.metadata) {
+            let always = match binding_condition_state(&pf.conditions, catalog_view(self.cluster, self.metadata)) {
                 BindingConditionState::Never => continue,
                 BindingConditionState::Maybe => false,
                 BindingConditionState::Always => true,
@@ -647,13 +590,10 @@ impl<'a> ClusterScan<'a> {
 
 /// Whether request conditions always, never, or only sometimes match for the
 /// bound cluster's application metadata.
-fn binding_condition_state(
-    conditions: &[Condition],
-    metadata: Option<&crate::pipeline::catalog::ClusterApplicationMetadata>,
-) -> BindingConditionState {
+fn binding_condition_state(conditions: &[Condition], view: BoundUpstreamView<'_>) -> BindingConditionState {
     let mut state = BindingConditionState::Always;
     for condition in conditions {
-        match single_binding_condition_state(condition, metadata) {
+        match single_binding_condition_state(condition, view) {
             BindingConditionState::Never => return BindingConditionState::Never,
             BindingConditionState::Maybe => state = BindingConditionState::Maybe,
             BindingConditionState::Always => {},
@@ -663,10 +603,7 @@ fn binding_condition_state(
 }
 
 /// Classify one `when` or `unless` condition for a known bound cluster.
-fn single_binding_condition_state(
-    condition: &Condition,
-    metadata: Option<&crate::pipeline::catalog::ClusterApplicationMetadata>,
-) -> BindingConditionState {
+fn single_binding_condition_state(condition: &Condition, view: BoundUpstreamView<'_>) -> BindingConditionState {
     let (kind_when, matcher) = match condition {
         Condition::When(matcher) => (true, matcher),
         Condition::Unless(matcher) => (false, matcher),
@@ -681,11 +618,7 @@ fn single_binding_condition_state(
     let Some(bound) = &matcher.bound_upstream else {
         return BindingConditionState::Maybe;
     };
-    let matches = bound.application_protocol.as_deref().is_none_or(|expected| {
-        metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::protocol) == Some(expected)
-    }) && bound.application_provider.as_deref().is_none_or(|expected| {
-        metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::provider) == Some(expected)
-    });
+    let matches = view.matches(bound);
     match (kind_when, matches, has_unknown) {
         (true, false, _) | (false, true, false) => BindingConditionState::Never,
         (_, true, true) => BindingConditionState::Maybe,
@@ -989,7 +922,7 @@ fn check_bound_matchers(
         for bound in when_bound_matchers(&pf.conditions) {
             if !matcher_satisfiable(bound, bindable, catalog) {
                 errors.push(format!(
-                    "filter '{}' has a bound_upstream condition that matches no bindable cluster's application metadata",
+                    "filter '{}' has a bound_upstream condition that matches no bindable cluster",
                     pf.filter.name(),
                 ));
             }
@@ -999,7 +932,7 @@ fn check_bound_matchers(
                 if !matcher_satisfiable(&bound, bindable, catalog) {
                     errors.push(format!(
                         "filter '{}' step '{step}' has a bound_upstream condition that matches no bindable \
-                         cluster's application metadata",
+                         cluster",
                         pf.filter.name(),
                     ));
                 }
@@ -1013,22 +946,29 @@ fn check_bound_matchers(
 
 /// Whether some bindable cluster's catalog metadata satisfies `bound`.
 fn matcher_satisfiable(
-    bound: &praxis_core::config::ApplicationMatch,
+    bound: &praxis_core::config::BoundUpstreamMatch,
     bindable: &std::collections::HashSet<String>,
     catalog: &crate::pipeline::catalog::ClusterApplicationCatalog,
 ) -> bool {
-    bindable.iter().any(|cluster| {
-        let metadata = catalog.lookup(cluster);
-        bound.application_protocol.as_deref().is_none_or(|expected| {
-            metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::protocol) == Some(expected)
-        }) && bound.application_provider.as_deref().is_none_or(|expected| {
-            metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::provider) == Some(expected)
-        })
-    })
+    bindable
+        .iter()
+        .any(|cluster| catalog_view(cluster, catalog.lookup(cluster)).matches(bound))
+}
+
+/// View used by validation for one possible router decision, including an untagged cluster.
+fn catalog_view<'a>(
+    cluster: &'a str,
+    metadata: Option<&'a crate::pipeline::catalog::ClusterApplicationMetadata>,
+) -> BoundUpstreamView<'a> {
+    BoundUpstreamView {
+        cluster: Some(cluster),
+        protocol: metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::protocol),
+        provider: metadata.and_then(crate::pipeline::catalog::ClusterApplicationMetadata::provider),
+    }
 }
 
 /// The `bound_upstream` matchers of the `when` conditions in `conditions`.
-fn when_bound_matchers(conditions: &[Condition]) -> impl Iterator<Item = &praxis_core::config::ApplicationMatch> {
+fn when_bound_matchers(conditions: &[Condition]) -> impl Iterator<Item = &praxis_core::config::BoundUpstreamMatch> {
     conditions.iter().filter_map(|condition| match condition {
         Condition::When(matcher) => matcher.bound_upstream.as_ref(),
         Condition::Unless(_) => None,
@@ -1040,7 +980,7 @@ fn when_bound_matchers(conditions: &[Condition]) -> impl Iterator<Item = &praxis
 #[cfg(feature = "iterative-request-router")]
 pub(in crate::pipeline) fn bound_when_matchers(
     filters: &[PipelineFilter],
-) -> Vec<praxis_core::config::ApplicationMatch> {
+) -> Vec<praxis_core::config::BoundUpstreamMatch> {
     let mut matchers = Vec::new();
     collect_bound_when_matchers(filters, &mut matchers);
     matchers
@@ -1049,7 +989,7 @@ pub(in crate::pipeline) fn bound_when_matchers(
 /// Append the `when: bound_upstream` matchers of `filters` and their branches
 /// to `out`.
 #[cfg(feature = "iterative-request-router")]
-fn collect_bound_when_matchers(filters: &[PipelineFilter], out: &mut Vec<praxis_core::config::ApplicationMatch>) {
+fn collect_bound_when_matchers(filters: &[PipelineFilter], out: &mut Vec<praxis_core::config::BoundUpstreamMatch>) {
     for pf in filters {
         out.extend(when_bound_matchers(&pf.conditions).cloned());
         for branch in &pf.branches {
@@ -1094,16 +1034,6 @@ fn hosts_bound_consumer(pf: &PipelineFilter) -> bool {
 // Utilities
 // -----------------------------------------------------------------------------
 
-/// Whether the filter answers every request itself, so nothing after it runs
-/// and a bound request that reaches it needs no load balancer.
-///
-/// Only the built-in filters in [`ANSWERING_FILTERS`] qualify. Declaring
-/// terminal responses (see [`may_answer`]) says a filter *may* answer, which is
-/// not enough to drop the path past it.
-fn always_answers(pf: &PipelineFilter) -> bool {
-    ANSWERING_FILTERS.contains(&pf.filter.name())
-}
-
 /// Whether the filter declares that it sometimes answers the request itself
 /// (a cache, say) without being one of the built-ins that always do. Coverage
 /// counts both outcomes: the answered path is served, and the continuing path
@@ -1136,7 +1066,7 @@ fn nested_bound_upstream_readers(filter: &dyn crate::filter::HttpFilter) -> Vec<
 #[cfg(feature = "iterative-request-router")]
 fn nested_bound_upstream_matchers(
     filter: &dyn crate::filter::HttpFilter,
-) -> Vec<(String, praxis_core::config::ApplicationMatch)> {
+) -> Vec<(String, praxis_core::config::BoundUpstreamMatch)> {
     filter.nested_bound_upstream_matchers()
 }
 
@@ -1145,7 +1075,7 @@ fn nested_bound_upstream_matchers(
 #[cfg(not(feature = "iterative-request-router"))]
 fn nested_bound_upstream_matchers(
     _filter: &dyn crate::filter::HttpFilter,
-) -> Vec<(String, praxis_core::config::ApplicationMatch)> {
+) -> Vec<(String, praxis_core::config::BoundUpstreamMatch)> {
     Vec::new()
 }
 
@@ -1218,10 +1148,13 @@ mod tests {
         test_filters::{bound_body_filter, dual_phase_body_filter},
     };
     use crate::pipeline::{
-        checks::tests::{
-            body_filter, bound_condition, conditional_branch, conditional_host_with_branch, host_with_branch,
-            host_with_named_branch, make_branch_with_filters, make_condition, make_skip_branch, make_terminal_branch,
-            named_noop_filter,
+        checks::{
+            control_flow::control_flow_edges,
+            tests::{
+                body_filter, bound_condition, conditional_branch, conditional_host_with_branch, host_with_branch,
+                host_with_named_branch, make_branch_with_filters, make_condition, make_skip_branch,
+                make_terminal_branch, named_noop_filter,
+            },
         },
         test_filters::{
             binding_router, bound_lb, lb_filter, metadata_filter, noop_filter_with_conditions, selector_filter,
@@ -2775,7 +2708,7 @@ mod tests {
         let filters = vec![named_noop_filter("a", vec![]), named_noop_filter("b", vec![])];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1)],
             "a filter without branches only falls through to the next filter"
         );
@@ -2792,7 +2725,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 2), (1, 2)],
             "an unconditional SkipTo replaces the host's fall-through edge"
         );
@@ -2809,7 +2742,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (0, 2), (1, 2)],
             "a conditional SkipTo keeps the fall-through edge alongside the jump"
         );
@@ -2826,7 +2759,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (0, 2), (1, 2)],
             "a SkipTo on a conditional host keeps the fall-through, since the host may not run"
         );
@@ -2837,7 +2770,7 @@ mod tests {
         let filters = vec![terminal_filter("redirect"), named_noop_filter("unreachable", vec![])];
 
         assert!(
-            binding_control_flow_edges(&filters).is_empty(),
+            control_flow_edges(&filters).is_empty(),
             "a filter that always answers has no fall-through edge"
         );
     }
@@ -2849,7 +2782,7 @@ mod tests {
         let filters = vec![host, named_noop_filter("later", vec![])];
 
         assert!(
-            binding_control_flow_edges(&filters).is_empty(),
+            control_flow_edges(&filters).is_empty(),
             "an out-of-range SkipTo adds no edge and still replaces the fall-through"
         );
     }
@@ -2898,7 +2831,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: None,
                 application_provider: Some("openai".to_owned()),
             }),
@@ -3274,7 +3208,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (1, 2), (1, 0)],
             "a ReEnter adds a back edge and a Next rejoin adds nothing beyond the fall-through"
         );
@@ -3287,7 +3221,7 @@ mod tests {
         let filters = vec![host, named_noop_filter("after", vec![])];
 
         assert!(
-            binding_control_flow_edges(&filters).is_empty(),
+            control_flow_edges(&filters).is_empty(),
             "an unconditional terminal branch always ends the request at its host"
         );
     }
@@ -3359,7 +3293,7 @@ mod tests {
             "a cache that may answer still lets a miss reach the bound load balancer: {errors:?}"
         );
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (1, 2)],
             "only the built-in answering filters drop their fall-through edge"
         );
@@ -3464,7 +3398,7 @@ mod tests {
         ];
 
         assert_eq!(
-            binding_control_flow_edges(&filters),
+            control_flow_edges(&filters),
             vec![(0, 1), (1, 2), (1, 0)],
             "a bounded ReEnter loop still exits through the fall-through, so both edges stay"
         );
@@ -3537,7 +3471,10 @@ mod tests {
             Some(Arc::from("openai")),
         );
 
-        let state = binding_condition_state(&[bound_unless(Some("openai_responses"), None)], Some(&metadata));
+        let state = binding_condition_state(
+            &[bound_unless(Some("openai_responses"), None)],
+            catalog_view("inference", Some(&metadata)),
+        );
 
         assert!(
             matches!(state, BindingConditionState::Never),
@@ -3556,14 +3493,15 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: None,
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: Some("openai_responses".to_owned()),
                 application_provider: None,
             }),
             selected_upstream: None,
         });
 
-        let state = binding_condition_state(&[condition], Some(&metadata));
+        let state = binding_condition_state(&[condition], catalog_view("inference", Some(&metadata)));
 
         assert!(
             matches!(state, BindingConditionState::Maybe),
@@ -3582,7 +3520,8 @@ mod tests {
             methods: None,
             headers: None,
             headers_present: Some(vec!["x-model".to_owned()]),
-            bound_upstream: Some(praxis_core::config::ApplicationMatch {
+            bound_upstream: Some(praxis_core::config::BoundUpstreamMatch {
+                cluster: None,
                 application_protocol: Some("openai_responses".to_owned()),
                 application_provider: None,
             }),
@@ -3590,7 +3529,10 @@ mod tests {
         };
 
         for condition in [Condition::When(matcher.clone()), Condition::Unless(matcher)] {
-            let state = binding_condition_state(std::slice::from_ref(&condition), Some(&metadata));
+            let state = binding_condition_state(
+                std::slice::from_ref(&condition),
+                catalog_view("inference", Some(&metadata)),
+            );
             assert!(
                 matches!(state, BindingConditionState::Maybe),
                 "a matching bound tag paired with headers_present depends on the request: {condition:?}"

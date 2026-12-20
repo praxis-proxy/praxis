@@ -17,6 +17,8 @@ name = "json_size_heap"
 harness = false
 
 [features]
+# Experimental unicast UDP listeners. Off by default.
+udp-proxy = ["praxis-core/udp-proxy"]
 default = ["policy-builtins"]
 managed-websocket = []
 # The `policy` filter and the Policy engine, with no builtin plugin and no
@@ -50,6 +52,7 @@ policy-jwt = ["policy-engine", "ppe/jwt"]
 policy-jwt-openssl-fips = ["policy-engine", "ppe/jwt-openssl-fips"]
 policy-jwt-fips = ["policy-jwt-openssl-fips", "policy-crypto-fips"]
 policy-oauth = ["policy-engine", "ppe/oauth"]
+policy-metadata-http = ["policy-engine", "ppe/metadata-http"]
 policy-delegator-vault = ["policy-engine", "ppe/delegator-vault"]
 policy-elicitation-ciba = ["policy-engine", "ppe/elicitation-ciba"]
 policy-cedar = ["policy-engine", "ppe/cedar"]

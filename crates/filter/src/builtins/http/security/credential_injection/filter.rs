@@ -162,6 +162,10 @@ impl HttpFilter for CredentialInjectionFilter {
         "credential_injection"
     }
 
+    fn injects_upstream_credential(&self) -> bool {
+        true
+    }
+
     fn may_end_request(&self) -> bool {
         false
     }

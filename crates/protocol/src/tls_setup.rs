@@ -111,18 +111,30 @@ pub fn build_listener_tls(
     Ok((server_config, None))
 }
 
-/// Build Pingora `TlsSettings` for a listener from [`build_listener_tls`].
+/// Build HTTP listener TLS with the same protocol selection as the cleartext listener.
+#[cfg(any(feature = "pingora", feature = "hyper"))]
+pub(crate) fn build_http_listener_tls(
+    tls: &ListenerTls,
+    listener: &praxis_core::config::Listener,
+) -> Result<BuiltListenerTls, ProxyError> {
+    let (mut config, watcher) = build_listener_tls(tls, &listener.address, "HTTP", true)?;
+    if listener.http1_only {
+        Arc::make_mut(&mut config)
+            .alpn_protocols
+            .retain(|protocol| protocol == b"http/1.1");
+    }
+    Ok((config, watcher))
+}
+
+/// Wrap the selected listener TLS configuration in Pingora settings.
 ///
 /// Returns the settings and the cert watcher's optional shutdown sender,
 /// exactly as [`build_listener_tls`] does.
 #[cfg(feature = "pingora")]
 pub(crate) fn build_tls_settings(
-    tls: &ListenerTls,
+    (server_config, shutdown_tx): BuiltListenerTls,
     address: &str,
-    context_label: &str,
-    advertise_http_alpn: bool,
 ) -> Result<(TlsSettings, Option<watch::Sender<bool>>), ProxyError> {
-    let (server_config, shutdown_tx) = build_listener_tls(tls, address, context_label, advertise_http_alpn)?;
     let settings = TlsSettings::with_server_config(server_config)
         .map_err(|error| ProxyError::Config(format!("TLS for {address}: {error}")))?;
     Ok((settings, shutdown_tx))

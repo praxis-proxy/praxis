@@ -82,7 +82,9 @@ where
 /// Convert transport failures into a gateway status and error classification.
 pub(super) fn classify_transport_failure(error: &SubRequestError) -> (u16, TransportFailure) {
     match error {
-        SubRequestError::AdmissionTimeout { .. } => (503, TransportFailure::AdmissionTimeout),
+        SubRequestError::AdmissionTimeout { .. } | SubRequestError::AdmissionUnavailable { .. } => {
+            (503, TransportFailure::AdmissionTimeout)
+        },
         SubRequestError::CircuitOpen { .. } => (503, TransportFailure::CircuitOpen),
         SubRequestError::Connect(_) => (502, TransportFailure::Connect),
         SubRequestError::InvalidRequest(_) => (502, TransportFailure::InvalidRequest),
@@ -113,7 +115,9 @@ pub(super) fn stream_termination_cause(kind: TransportFailure) -> StreamTerminat
 /// Map transport detail to the provider-neutral completion classification.
 pub(super) fn termination_cause(error: &SubRequestError) -> StreamTerminationCause {
     match error {
-        SubRequestError::AdmissionTimeout { .. } => StreamTerminationCause::AdmissionTimeout,
+        SubRequestError::AdmissionTimeout { .. } | SubRequestError::AdmissionUnavailable { .. } => {
+            StreamTerminationCause::AdmissionTimeout
+        },
         SubRequestError::CircuitOpen { .. } => StreamTerminationCause::CircuitOpen,
         SubRequestError::Connect(_) => StreamTerminationCause::Connect,
         SubRequestError::DeadlineExceeded => StreamTerminationCause::DeadlineExceeded,

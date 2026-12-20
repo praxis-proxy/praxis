@@ -788,7 +788,7 @@ impl HttpFilter for CloudEventsFilter {
         BodyAccess::None
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -1270,9 +1270,11 @@ mod tests {
                         version: http::Version::HTTP_11,
                         headers: http::HeaderMap::new(),
                         body: bytes::Bytes::new(),
+                        trailers: None,
                     },
                 )),
                 transport_failure: Some(failure),
+                dial_attempts: 1,
             };
             assert_eq!(super::delivery_status(result).await, Err(expected));
         }
@@ -1286,6 +1288,7 @@ mod tests {
             version: http::Version::HTTP_11,
             headers: http::HeaderMap::new(),
             body: bytes::Bytes::new(),
+            trailers: None,
         };
         let failures: [(crate::FilterError, &str); 3] = [
             (
@@ -1302,6 +1305,7 @@ mod tests {
                     body: Box::new(FailingDeliveryBody(Some(error), true)),
                 }),
                 transport_failure: None,
+                dial_attempts: 1,
             };
             assert_eq!(super::delivery_status(outcome).await, Err(expected));
         }
@@ -1736,7 +1740,7 @@ mod tests {
         assert!(!ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
 
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert!(ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
     }
 
@@ -1777,7 +1781,7 @@ mod tests {
         assert!(!ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
 
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert!(ctx.get_filter_state::<super::CloudEventsState>().unwrap().emitted);
     }
 

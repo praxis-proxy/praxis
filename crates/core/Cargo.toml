@@ -16,6 +16,8 @@ name = "praxis_core"
 workspace = true
 
 [features]
+# Experimental unicast UDP listeners. Off by default.
+udp-proxy = []
 # TLS and HTTPS active probes. Off by default.
 tls-health-check = []
 # The Pingora network backend: `backend::Runtime` and `backend::Connector`
@@ -114,6 +116,7 @@ rcgen = { workspace = true }
 serde_json = { workspace = true }
 h2 = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+proptest = { workspace = true }
 # `test_utils::gen_test_certs` mints a real CA PEM for the runtime trust-anchor tests.
 praxis-tls = { workspace = true, features = ["bench-utils"] }
 tempfile = { workspace = true }
