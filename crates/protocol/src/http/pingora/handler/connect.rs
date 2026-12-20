@@ -1198,7 +1198,13 @@ pub(super) fn set_forward_host(session: &mut Session) -> pingora_core::Result<()
 /// proxy egresses with its path and query as received.
 #[cfg(feature = "path-normalization")]
 pub(super) fn is_absolute_form(session: &Session) -> bool {
-    !matches!(forward_target(session), ForwardTarget::NotAbsolute)
+    !session.as_downstream().is_http2() && absolute_target(session.req_header().raw_path())
+}
+
+/// The HTTP/1 forward proxy leaves origin-form and asterisk-form alone.
+/// CONNECT has already taken its own path before this check.
+fn absolute_target(target: &[u8]) -> bool {
+    !target.starts_with(b"/") && target != b"*"
 }
 
 /// Gate and forward an absolute-form request (`GET http://host/path`) on a
@@ -1269,7 +1275,7 @@ fn forward_target(session: &Session) -> ForwardTarget {
 /// target is absolute-form, and is [`ForwardTarget::Invalid`] when
 /// [`forward_destination`] cannot read a destination from it.
 fn classify_target(target: &[u8]) -> ForwardTarget {
-    if target.starts_with(b"/") || target == b"*" {
+    if !absolute_target(target) {
         return ForwardTarget::NotAbsolute;
     }
     std::str::from_utf8(target)

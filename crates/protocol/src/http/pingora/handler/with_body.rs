@@ -364,7 +364,7 @@ impl ProxyHttp for PingoraHttpHandler {
             // A forwarded target belongs to its destination: path and query
             // go upstream as received.
             #[cfg(feature = "path-normalization")]
-            if connect::is_absolute_form(session) {
+            if ctx.path_slashes.is_some() && connect::is_absolute_form(session) {
                 ctx.path_slashes = None;
             }
         }
