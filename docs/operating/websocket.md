@@ -129,9 +129,11 @@ The session limit covers the whole session, starting when Praxis offers the
 handshake to the filter. The operation limit covers one application operation,
 including delivery to the client.
 
-Without the `managed-websocket` feature, the limits are accepted and have no
-effect. They never affect WebSockets passed through to an upstream. A config
-reload applies new limits to new sessions only.
+Without the `managed-websocket` feature, the limits have no effect. With it,
+a filter must decide within the session limit even on an unreserved path.
+If the decision expires, Praxis returns `503` before trying another filter
+or forwarding the upgrade. Once an upgrade passes through to an upstream,
+these limits no longer apply. A reload changes limits for new sessions only.
 
 An application calls `ManagedWebSocketContext::operation_deadline` once when
 an operation starts and uses that deadline for dispatch, streaming, and
