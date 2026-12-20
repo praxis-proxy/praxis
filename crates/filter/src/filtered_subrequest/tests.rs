@@ -11,6 +11,23 @@ use http::HeaderMap;
 
 mod runtime_buffer;
 
+#[test]
+fn nested_failover_origins_belong_to_their_own_exchange() {
+    use crate::extensions::{FailoverOrigin, RequestExtensions};
+
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(FailoverOrigin("parent".into()));
+    super::enter_nested_upstream_scope(&mut extensions, false);
+    assert!(extensions.get::<FailoverOrigin>().is_none());
+    extensions.insert(FailoverOrigin("child".into()));
+    super::enter_nested_upstream_scope(&mut extensions, false);
+    assert!(extensions.get::<FailoverOrigin>().is_none());
+    super::restore_parent_upstream_scope(&mut extensions);
+    assert_eq!(extensions.get::<FailoverOrigin>().unwrap().0.as_ref(), "child");
+    super::restore_parent_upstream_scope(&mut extensions);
+    assert_eq!(extensions.get::<FailoverOrigin>().unwrap().0.as_ref(), "parent");
+}
+
 /// Counts request-mode evaluation while remaining a non-buffering body reader.
 struct RequestModeProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 

@@ -153,7 +153,7 @@ use crate::{
     actions::Rejection,
     cancel_bandwidth,
     context::PendingStreamChunks,
-    extensions::{RequestExtensions, SelectedClusterApplication},
+    extensions::{FailoverOrigin, RequestExtensions, SelectedClusterApplication},
     results::RetainedFilterResults,
     route_decision,
 };
@@ -298,16 +298,28 @@ pub(super) struct PeerPreparationGate {
 
 /// Parent transport signals suspended while a child sub-request executes.
 #[derive(Default)]
-struct ParentTransportOutcomes(Vec<(Option<NestedTransportOutcome>, Option<crate::UpstreamForwardedEndpoint>)>);
+struct ParentTransportOutcomes(Vec<ParentTransport>);
+
+/// Exchange-local transport signals saved at one nesting depth.
+struct ParentTransport {
+    /// Parent circuit-breaker signal.
+    outcome: Option<NestedTransportOutcome>,
+    /// Endpoint that received the parent request.
+    forwarded: Option<crate::UpstreamForwardedEndpoint>,
+    /// Routed cluster before the parent failed over.
+    origin: Option<FailoverOrigin>,
+}
 
 /// Keep child cancellation from changing its parent's circuit outcome.
 fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
     #[cfg(feature = "bandwidth")]
     crate::BandwidthLimitFilter::enter_body_scope(extensions);
-    let parent = extensions.remove::<NestedTransportOutcome>();
     let mut stack = extensions.remove::<ParentTransportOutcomes>().unwrap_or_default();
-    let forwarded = extensions.remove::<crate::UpstreamForwardedEndpoint>();
-    stack.0.push((parent, forwarded));
+    stack.0.push(ParentTransport {
+        outcome: extensions.remove(),
+        forwarded: extensions.remove(),
+        origin: extensions.remove(),
+    });
     extensions.insert(stack);
 }
 
@@ -317,15 +329,19 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
     crate::BandwidthLimitFilter::leave_body_scope(extensions);
     extensions.remove::<NestedTransportOutcome>();
     extensions.remove::<crate::UpstreamForwardedEndpoint>();
+    extensions.remove::<FailoverOrigin>();
     let Some(mut stack) = extensions.remove::<ParentTransportOutcomes>() else {
         return;
     };
-    if let Some((parent, forwarded)) = stack.0.pop() {
-        if let Some(parent) = parent {
-            extensions.insert(parent);
+    if let Some(parent) = stack.0.pop() {
+        if let Some(outcome) = parent.outcome {
+            extensions.insert(outcome);
         }
-        if let Some(forwarded) = forwarded {
+        if let Some(forwarded) = parent.forwarded {
             extensions.insert(forwarded);
+        }
+        if let Some(origin) = parent.origin {
+            extensions.insert(origin);
         }
     }
     if !stack.0.is_empty() {
