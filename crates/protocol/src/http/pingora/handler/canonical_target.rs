@@ -33,11 +33,26 @@ pub(in crate::http) fn canonicalize_session(
         return Some(Rejection::status(400));
     }
     match canonical_target(&header.uri, slashes) {
-        Ok(Some(uri)) => session.req_header_mut().set_uri(uri),
+        Ok(Some(uri)) => return set_canonical_uri(session.req_header_mut(), uri).err(),
         Ok(None) => {},
         Err(rejection) => return Some(rejection),
     }
     None
+}
+
+/// Pingora obtains an absolute-form authority from the raw target when
+/// there is no Host header. Preserve that authority across a path rewrite.
+#[cfg(feature = "pingora")]
+fn set_canonical_uri(header: &mut pingora_http::RequestHeader, uri: Uri) -> Result<(), Rejection> {
+    use pingora_http::authority::{RawTargetAuthority, raw_target_authority};
+
+    if let RawTargetAuthority::Absolute { scheme, authority, .. } = raw_target_authority(header.raw_path()) {
+        let path = uri.path_and_query().ok_or_else(|| Rejection::status(400))?;
+        let target = [scheme, b"://", authority, path.as_str().as_bytes()].concat();
+        return header.set_raw_path(&target).map_err(|_err| Rejection::status(400));
+    }
+    header.set_uri(uri);
+    Ok(())
 }
 
 /// The canonical form of `uri` under `slashes`: `Ok(None)` when its path is
@@ -135,6 +150,21 @@ mod tests {
             session.req_header().raw_path(),
             b"/api/v1?q=%61",
             "the upstream gets the canonical target"
+        );
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn absolute_form_without_host_keeps_its_upstream_authority() {
+        let mut session = session_for("GET http://a.example:8080/a//b?q=%61 HTTP/1.0\r\n\r\n").await;
+        assert!(canonicalize_session(&mut session, &ctx(Some(EscapedSlashes::Reject))).is_none());
+        let head = session.req_header();
+        assert!(!head.headers.contains_key(http::header::HOST));
+        assert_eq!(head.uri.path(), "/a/b");
+        assert_eq!(head.raw_path(), b"http://a.example:8080/a/b?q=%61");
+        assert_eq!(
+            pingora_http::authority::raw_target_authority(head.raw_path()).authority(),
+            Some(b"a.example:8080".as_slice())
         );
     }
 
