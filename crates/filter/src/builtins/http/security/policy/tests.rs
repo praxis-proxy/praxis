@@ -11219,7 +11219,7 @@ fn a_later_http_route_is_checked_for_request_authorization() {
         error
             .to_string()
             .contains("`routes[2]` selects `http:` with `authorization.pre_invocation`"),
-        "{error}"
+        "expected the HTTP authorization error to identify the third route"
     );
 }
 
@@ -11262,7 +11262,7 @@ fn inherited_http_request_authorization_is_refused_at_load() {
             .err()
             .expect("construction must refuse inherited request authorization");
         let expected = format!("`routes[0]` selects `http:` with `{source}authorization.pre_invocation`");
-        assert!(error.to_string().contains(&expected), "{error}");
+        assert!(error.to_string().contains(&expected), "missing policy path: {expected}");
     }
 }
 
@@ -11284,7 +11284,7 @@ fn http_authentication_is_refused_at_load() {
             .err()
             .expect("construction must refuse HTTP authentication");
         let expected = format!("`routes[0]` selects `http:` with `{source}authentication`");
-        assert!(error.to_string().contains(&expected), "{error}");
+        assert!(error.to_string().contains(&expected), "missing policy path: {expected}");
     }
 }
 
