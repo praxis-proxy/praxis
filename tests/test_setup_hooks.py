@@ -76,6 +76,13 @@ class SetupHooksTests(unittest.TestCase):
         self.command(self.linked, "git", "hook", "run", "pre-commit")
         self.assertEqual((self.linked / "executed").read_text().strip(), self.linked.name)
 
+    def test_migrated_hook_falls_back_to_primary_script_when_linked_hooks_are_absent(self):
+        self.hook.symlink_to("../../.hooks/pre-commit")
+        shutil.rmtree(self.linked / ".hooks")
+        self.command(self.main, "make", "setup-hooks")
+        self.command(self.linked, "git", "hook", "run", "pre-commit")
+        self.assertEqual((self.linked / "executed").read_text().strip(), self.main.name)
+
     def test_worktree_override_explains_how_to_install_the_shared_hook(self):
         self.command(self.main, "git", "config", "extensions.worktreeConfig", "true")
         self.command(self.linked, "git", "config", "--worktree", "core.hooksPath", ".hooks")

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+set -euo pipefail
+
+# Git runs pre-commit from the active worktree root.
+if [[ -e ./.hooks/pre-commit || -L ./.hooks/pre-commit ]]; then
+    exec ./.hooks/pre-commit "$@"
+fi
+
+# Sparse worktrees may omit .hooks. Git lists the primary worktree first.
+IFS= read -r -d '' primary < <(git worktree list --porcelain -z)
+exec "${primary#worktree }/.hooks/pre-commit" "$@"

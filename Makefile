@@ -1190,7 +1190,7 @@ lint-containers: ## builder and runtime Alpine releases match
 lint-extra: check-prereqs-extra ## typos + taplo + shellcheck + actionlint
 	typos
 	taplo fmt --check
-	shellcheck .hooks/pre-commit .hooks/setup xtask/assets/fips/verify-image.sh
+	shellcheck .hooks/pre-commit .hooks/pre-commit-wrapper .hooks/setup xtask/assets/fips/verify-image.sh
 	actionlint
 
 generate-filter-docs: ## regenerate the per-filter docs under docs/filters/

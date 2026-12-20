@@ -23,10 +23,10 @@ hooks=$(git rev-parse --git-path hooks)
 mkdir -p "$hooks"
 hook="$hooks/pre-commit"
 
-# Git shares this directory but runs pre-commit from the active worktree root.
+# Stage the shared hook next to its destination for an atomic rename.
 temp=$(mktemp "$hook.XXXXXX")
 trap 'rm -f "$temp"' EXIT
-printf '%s\n' '#!/bin/sh' 'exec ./.hooks/pre-commit "$@"' > "$temp"
+cp .hooks/pre-commit-wrapper "$temp"
 
 # Replace the old symlink without following it into the primary checkout.
 if [[ -L $hook ]]; then
