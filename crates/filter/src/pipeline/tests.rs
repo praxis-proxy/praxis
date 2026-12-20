@@ -64,8 +64,7 @@ fn replacement_capacity_distinguishes_shared_and_independent_limits() {
     pipeline.filters.push(capped_lb(counter()));
     let error = pipeline
         .reserve_replacement("backup")
-        .err()
-        .expect("distinct limits must be ambiguous");
+        .expect_err("distinct limits must be ambiguous");
     assert!(error.to_string().contains("ambiguous"));
     assert_eq!(shared.active_requests.load(Ordering::Relaxed), 0);
 }
