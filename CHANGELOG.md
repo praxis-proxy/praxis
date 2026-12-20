@@ -205,11 +205,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `runAsUser: 100` can change the primary group. If access depends on GID
   101, also set `runAsGroup: 101` where permitted or grant access to the
   pod's effective identity.
-  Keep mounted private TLS keys at mode `0600` and set
-  their owner to the UID that runs Praxis, including any platform override.
-  Give that UID permission to
-  append to existing access logs and traverse each parent directory. If
-  Praxis creates a log file, it also needs write access to its directory.
+  Keep mounted private TLS keys at mode `0600`, owned by the effective
+  UID. If old and new pods run as different UIDs during a rolling update,
+  mount a separate key file for each UID. With one shared file, stop old
+  pods before changing ownership and restore the old owner before rollback.
+  Verify key rotation on each version that remains in service.
+  Give each UID permission to append to existing access logs and traverse
+  parent directories. Creating logs also requires directory write access.
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
