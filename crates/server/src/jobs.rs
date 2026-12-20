@@ -162,15 +162,22 @@ async fn run_workers(
 }
 
 /// Close submission and stop remaining work within the server's cleanup budget.
-async fn finish_shutdown(mut rx: mpsc::Receiver<QueuedJob>, mut tasks: JoinSet<()>, deadline: Option<Instant>) {
+async fn finish_shutdown(mut rx: mpsc::Receiver<QueuedJob>, tasks: JoinSet<()>, deadline: Option<Instant>) {
     rx.close();
     debug!(queued = rx.len(), "discarding waiting background jobs");
 
-    // A submitter may still hold a slot reserved just before close.
-    while let Some(job) = rx.recv().await {
-        drop(job);
-    }
+    // A sender can hold a reserved slot past the deadline. Keep discarding
+    // late sends without delaying cancellation of jobs already running.
+    let discard = async {
+        while let Some(job) = rx.recv().await {
+            drop(job);
+        }
+    };
+    tokio::join!(finish_running(tasks, deadline), discard);
+}
 
+/// Give active jobs until the cleanup deadline, then cancel any that remain.
+async fn finish_running(mut tasks: JoinSet<()>, deadline: Option<Instant>) {
     if let Some(deadline) = deadline
         && tokio::time::timeout_at(deadline.into(), drain(&mut tasks))
             .await
@@ -408,6 +415,32 @@ mod tests {
             8,
             "late send must be discarded"
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reserved_slot_cannot_extend_the_running_job_deadline() -> Result<(), Box<dyn std::error::Error>> {
+        let (submitter, queue) = JobRuntimeSubmitter::new(1, 8);
+        let slot = submitter.tx.try_reserve()?;
+        let (mut running, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            running.closed().await;
+        });
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(1)).unwrap();
+        let hold_slot = async {
+            submitter.tx.closed().await;
+            tokio::time::timeout(Duration::from_secs(2), stopped)
+                .await
+                .expect("the job must stop while the sender still holds its slot")
+                .expect_err("cancellation drops the sender");
+            assert!(
+                tokio::time::Instant::now() >= deadline,
+                "running jobs get the full grace period"
+            );
+            drop(slot);
+        };
+        tokio::join!(finish_shutdown(queue, tasks, Some(deadline.into_std())), hold_slot);
         Ok(())
     }
 
