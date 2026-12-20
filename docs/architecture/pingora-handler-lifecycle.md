@@ -427,6 +427,8 @@ The `logging` hook records the outcome of every completed request:
 3. Counts upstream errors and status >= 500 as failures. A local gRPC
    deadline leaves both counters unchanged, even after successful messages.
    An upstream 5xx still counts if the deadline later interrupts its body.
+   If a deadline cancels a retry before dispatch, a failed dial still counts
+   against the endpoint that refused the connection.
 4. Calls `record_failure` or `record_success` with the configured threshold.
    When consecutive failures reach `passive_unhealthy_threshold`, the
    endpoint is marked unhealthy; when consecutive successes reach

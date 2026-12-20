@@ -2155,6 +2155,7 @@ mod tests {
         for dispatched in [None, Some(false), Some(true)] {
             let pipeline = retry_with_health();
             let mut ctx = Box::pin(body_filtered_attempt(&pipeline)).await;
+            ctx.pinned_pipeline = Some(Arc::clone(&pipeline));
             let policy = Arc::make_mut(ctx.retry_policy.as_mut().unwrap());
             policy.retriable_conditions = vec![praxis_core::config::RetriableCondition::ConnectFailure];
             assert!(retry_util::connect_failure_retry(
