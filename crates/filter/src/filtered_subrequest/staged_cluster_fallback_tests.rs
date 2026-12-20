@@ -46,7 +46,7 @@ const SERVING: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 /// One port that refuses on IPv4 loopback and serves on IPv6 loopback.
 struct SplitPort {
     /// Keeps the IPv4 side of the port reserved and refusing.
-    _refusing: std::net::TcpStream,
+    refusing: std::net::TcpStream,
 
     /// The IPv6 listener.
     listener: TcpListener,
@@ -75,7 +75,7 @@ async fn split_port() -> Option<SplitPort> {
         let port = addr.port();
         if let Ok(listener) = TcpListener::bind(SocketAddr::new(SERVING, port)).await {
             return Some(SplitPort {
-                _refusing: refusing,
+                refusing,
                 listener,
                 port,
             });
@@ -208,7 +208,7 @@ async fn streaming_callout_falls_back_to_the_names_next_address() {
     let target = ClusterRef::resolve(&declared).unwrap();
     let pipeline = pipeline(&[declared]);
     let endpoint = format!("{host}:{}", split.port);
-    let _heads = serve(split.listener);
+    let mut heads = serve(split.listener);
     let (mut extensions, dialed) = reported(&target);
     extensions.insert(super::StagedResponseMode(SubRequestResponseMode::Streaming));
 
@@ -222,7 +222,37 @@ async fn streaming_callout_falls_back_to_the_names_next_address() {
         panic!("expected a streaming response");
     };
     assert_eq!(response.status, 200, "the second address answers");
+    let follow_up = dialed.follow_up().unwrap();
+    assert_eq!(follow_up.stream_peer, Some(SocketAddr::new(SERVING, split.port)));
+    // Bring up the preferred address after the stream opened on the fallback.
+    drop(split.refusing);
+    let preferred = TcpListener::bind(SocketAddr::new(REFUSING, split.port)).await.unwrap();
+    let mut replies = serve(preferred);
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(follow_up.clone());
+    let reply = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), extensions)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    for _ in 0..2 {
+        let request = heads.try_recv().unwrap().to_ascii_lowercase();
+        assert!(
+            request.contains(&format!("host: {endpoint}\r\n")),
+            "the stream and its reply keep the endpoint Host"
+        );
+    }
+    seed_dns(host, &[REFUSING]);
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(follow_up);
+    let stale = run_buffered(&executor(Duration::from_secs(5)), &pipeline, &get(), extensions)
+        .await
+        .unwrap();
+    assert_eq!(stale.status, 502, "the stream address is no longer a candidate");
     assert_eq!(drain(&mut body).await.unwrap(), b"ok", "the stream is intact");
+    assert!(
+        replies.try_recv().is_err(),
+        "the preferred address must not take the reply"
+    );
     assert_eq!(
         dialed.get().as_deref(),
         Some(endpoint.as_str()),
@@ -376,7 +406,10 @@ fn first_peer_gets_the_entire_setup_budget_including_tls() {
     ));
     let budget = Duration::from_secs(10);
     let mut remaining = Some(budget);
-    assert!(super::transport::cap_fallback_connect(&mut peer, &mut remaining, None));
+    assert!(
+        super::transport::cap_fallback_connect(&mut peer, &mut remaining, None),
+        "the first peer has the full budget"
+    );
     assert_eq!(remaining, Some(budget));
     assert_eq!(peer.unwrap().connection.total_connection_timeout, Some(budget));
 }
@@ -419,7 +452,7 @@ async fn fallback_peers_keep_the_endpoint_tls_name() {
     let (upstream, _pinned) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    let peers = super::transport::build_cluster_peers(&upstream, true, deadline)
+    let peers = super::transport::build_cluster_peers(&upstream, true, deadline, None)
         .await
         .unwrap();
 
@@ -452,7 +485,7 @@ async fn cloud_metadata_is_never_a_fallback_address() {
     let (upstream, _pinned) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    let peers = super::transport::build_cluster_peers(&upstream, true, deadline)
+    let peers = super::transport::build_cluster_peers(&upstream, true, deadline, None)
         .await
         .unwrap();
 

@@ -1428,8 +1428,8 @@ impl FilteredSubrequestExecutor {
                 // and ends the attempt as a timeout.
                 let allow_private = pipeline.allow_private_upstreams();
                 #[cfg(feature = "chain-binding")]
-                let built = if pinned_cluster.is_some() {
-                    transport::build_cluster_peers(&upstream, allow_private, attempt_deadline).await
+                let built = if let Some(pinned) = &pinned_cluster {
+                    transport::build_cluster_peers(&upstream, allow_private, attempt_deadline, pinned.stream_peer).await
                 } else {
                     build_peers(&upstream, &fallback_addresses, allow_private, attempt_deadline).await
                 };
@@ -1550,8 +1550,8 @@ impl FilteredSubrequestExecutor {
                             selected.address = Arc::clone(address);
                         }
                         #[cfg(feature = "chain-binding")]
-                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), &*peer) {
-                            dialed.set(Arc::clone(address));
+                        if let (Some(dialed), Ok(candidate)) = (dialed.as_ref(), &*peer) {
+                            dialed.set(Arc::clone(address), candidate.address);
                         }
                         let outcome = match &*peer {
                             Ok(peer) => {
@@ -1603,8 +1603,8 @@ impl FilteredSubrequestExecutor {
                             selected.address = Arc::clone(address);
                         }
                         #[cfg(feature = "chain-binding")]
-                        if let (Some(dialed), Ok(_)) = (dialed.as_ref(), &*peer) {
-                            dialed.set(Arc::clone(address));
+                        if let (Some(dialed), Ok(candidate)) = (dialed.as_ref(), &*peer) {
+                            dialed.set(Arc::clone(address), candidate.address);
                         }
                         let outcome = match &*peer {
                             Ok(peer) => {

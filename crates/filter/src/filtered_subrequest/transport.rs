@@ -97,6 +97,7 @@ pub(super) async fn build_cluster_peers(
     upstream: &Upstream,
     allow_private: bool,
     attempt_deadline: Instant,
+    stream_peer: Option<std::net::SocketAddr>,
 ) -> Option<Vec<BuiltPeer>> {
     let resolving = PeerSpec::candidates_from_upstream(upstream, allow_private);
     let endpoint = || Arc::clone(&upstream.address);
@@ -106,6 +107,9 @@ pub(super) async fn build_cluster_peers(
                 .into_iter()
                 .enumerate()
                 .filter(|(index, peer)| *index == 0 || !classify_ip(&peer.address.ip()).is_cloud_metadata())
+                // A reply belongs to the original stream's peer. Fail closed if
+                // it no longer appears among the validated addresses.
+                .filter(|(_, peer)| stream_peer.is_none_or(|address| address == peer.address))
                 .map(|(_, peer)| (endpoint(), Ok(peer)))
                 .collect(),
         ),

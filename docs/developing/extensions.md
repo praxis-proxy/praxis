@@ -693,8 +693,10 @@ A pinned callout differs from the rules above in four ways:
 
 An address pin claims its own `max_connections` slot. To reply to an open
 cluster stream, insert the destination returned by `dialed.follow_up()` into
-the reply's extensions. It targets the stream's resolved cluster and endpoint
-and shares its admission, so the reply can proceed when the cluster is full.
+the reply's extensions. It dials only the socket that accepted the stream and
+fails if that address is no longer a validated candidate for the endpoint.
+The configured endpoint still determines Host and TLS identity. The reply
+shares admission with the stream, so it can proceed when the cluster is full.
 Once the shared slot is released, staging that destination claims a fresh slot.
 
 Passive health, credentials, and the cluster's TLS, authority, and
