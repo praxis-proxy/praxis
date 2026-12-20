@@ -871,13 +871,11 @@ mod tests {
 
     #[test]
     fn streaming_size_limit_emits_one_warning_with_the_observed_and_allowed_bytes() {
-        use std::io::{Read as _, Seek as _};
-
         use crate::http::pingora::handler::logging_util::emit_completion_observers;
 
-        let mut output = tempfile::tempfile().unwrap();
+        let output = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(output.try_clone().unwrap())
+            .with_writer(output.reopen().unwrap())
             .with_ansi(false)
             .without_time()
             .finish();
@@ -890,9 +888,7 @@ mod tests {
             emit_completion_observers(&pipeline, 200, &mut ctx);
         });
 
-        output.rewind().unwrap();
-        let mut logs = String::new();
-        output.read_to_string(&mut logs).unwrap();
+        let logs = std::fs::read_to_string(output.path()).unwrap();
         assert_eq!(logs.matches("response_size_limit").count(), 1, "{logs}");
         assert!(logs.contains("actual=101"), "{logs}");
         assert!(logs.contains("limit=100"), "{logs}");
