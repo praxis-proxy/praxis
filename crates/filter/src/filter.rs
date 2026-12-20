@@ -363,6 +363,13 @@ pub trait HttpFilter: Send + Sync {
         Vec::new()
     }
 
+    /// The shared capacity counter for a capped replacement cluster, if any.
+    /// A direct retry can switch clusters without running this filter again.
+    #[cfg(feature = "connect-failure-reselection")]
+    fn replacement_capacity(&self, _cluster: &str) -> Option<Arc<praxis_core::retry::ClusterRetryState>> {
+        None
+    }
+
     /// Application metadata for the clusters this filter declares.
     ///
     /// The pipeline folds every filter's declarations into a single

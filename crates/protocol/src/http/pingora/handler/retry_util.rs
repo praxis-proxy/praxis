@@ -266,6 +266,8 @@ fn budget_state(ctx: &PingoraRequestCtx) -> Option<&praxis_core::retry::ClusterR
 /// Releasing a lease twice is a no-op, so this runs safely after a phase
 /// that already released, and after one that was cancelled before it could.
 pub(in crate::http) fn release_retry_state(ctx: &mut PingoraRequestCtx) {
+    #[cfg(feature = "connect-failure-reselection")]
+    drop(ctx.extensions.remove::<super::connect_failure::BackupAdmission>());
     if let Some(lease) = ctx.cluster_admission.take()
         && lease.release()
         && ctx.filter_metadata.contains_key("lb.selected")

@@ -23,8 +23,14 @@ reselection does not create a fresh retry budget. The originating cluster's
 admission lease remains held until request completion. Passive health records
 the failed dial against the registered primary endpoint before the handoff.
 When the cluster changes, its circuit breaker records that failure too.
-The backup response cannot change those results. The callback must check backup admission
-because the pipeline does not run the backup's circuit breaker.
+The backup response cannot change those results.
+
+A backup that has a load balancer with `max_connections` in the pinned
+pipeline must also have an available slot. The adapter reserves it through
+request completion or cancellation. It refuses the handoff when the backup
+is full or several load balancers declare separate limits for that name.
+The callback must still check admission for external destinations and
+circuit breakers, which the adapter does not run again.
 
 `ConnectFailureTarget` supplies the replacement cluster and full `Upstream`,
 including TLS, authority, connection settings and base path. Call

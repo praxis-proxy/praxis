@@ -36,6 +36,10 @@ pub(super) fn handle(
 ) -> Box<pingora_core::Error> {
     let (error, target) = admit_reselection(ctx, error);
     if let Some(target) = target {
+        if let Err(mut error) = reserve_capacity(ctx, &target.cluster) {
+            error.set_retry(false);
+            return error;
+        }
         if let Err(mut error) = apply_headers(session.req_header_mut(), &target) {
             error.set_retry(false);
             return error;
@@ -43,6 +47,28 @@ pub(super) fn handle(
         install(ctx, target);
     }
     error
+}
+
+/// A backup slot distinct from the original cluster's retry budget.
+/// Dropping the request also returns the slot on cancellation.
+pub(super) struct BackupAdmission {
+    /// The sole owner of the replacement reservation.
+    _lease: Arc<praxis_core::retry::AdmissionLease>,
+}
+
+/// Apply the backup's own ceiling before changing either request copy.
+fn reserve_capacity(ctx: &mut PingoraRequestCtx, cluster: &str) -> pingora_core::Result<()> {
+    if ctx.cluster.as_deref() == Some(cluster) && ctx.cluster_admission.is_some() {
+        return Ok(());
+    }
+    if let Some(pipeline) = &ctx.pinned_pipeline
+        && let Some(lease) = pipeline.reserve_replacement(cluster).map_err(|error| {
+            pingora_core::Error::explain(pingora_core::ErrorType::HTTPStatus(503), error.to_string())
+        })?
+    {
+        ctx.extensions.insert(BackupAdmission { _lease: lease });
+    }
+    Ok(())
 }
 
 /// Consult the handler only after the existing retry engine admits the failure.
@@ -405,6 +431,40 @@ mod tests {
         assert_eq!(
             wire.headers.get(http::header::UPGRADE).expect("websocket upgrade"),
             "websocket"
+        );
+    }
+
+    #[test]
+    fn backup_capacity_is_shared_and_returned_on_completion_or_abort() {
+        let mut filters = serde_yaml::from_str::<Vec<praxis_filter::FilterEntry>>(
+            "
+- filter: router
+  routes: [{path_prefix: '/', cluster: west}]
+- filter: load_balancer
+  clusters: [{name: west, endpoints: ['west:443'], max_connections: 1}]
+",
+        )
+        .expect("filters");
+        let pipeline = Arc::new(
+            praxis_filter::FilterPipeline::build(&mut filters, &praxis_filter::FilterRegistry::with_builtins())
+                .expect("pipeline"),
+        );
+        let (mut ctx, _) = context(1);
+        ctx.pinned_pipeline = Some(Arc::clone(&pipeline));
+        let occupied = pipeline
+            .reserve_replacement("west")
+            .expect("first slot")
+            .expect("capped");
+        assert!(reserve_capacity(&mut ctx, "west").is_err());
+        drop(occupied);
+        reserve_capacity(&mut ctx, "west").expect("backup admitted");
+        assert!(pipeline.reserve_replacement("west").is_err());
+        retry_util::release_retry_state(&mut ctx);
+        reserve_capacity(&mut ctx, "west").expect("completion returned the slot");
+        drop(ctx);
+        assert!(
+            pipeline.reserve_replacement("west").is_ok(),
+            "cancellation returned the slot"
         );
     }
 

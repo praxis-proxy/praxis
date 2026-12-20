@@ -627,6 +627,35 @@ impl FilterPipeline {
         self.filters.iter().any(|pf| pf.filter.name() == type_name)
     }
 
+    /// Reserve a direct retry against the replacement cluster's connection
+    /// limit, returning no lease for a destination without a configured cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cluster is full or multiple load balancers
+    /// declare separate limits for the same destination.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub fn reserve_replacement(
+        &self,
+        cluster: &str,
+    ) -> Result<Option<Arc<praxis_core::retry::AdmissionLease>>, FilterError> {
+        let mut limits = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |entry| {
+            if let AnyFilter::Http(filter) = &entry.filter
+                && let Some(limit) = filter.replacement_capacity(cluster)
+            {
+                limits.push(limit);
+            }
+        });
+        match limits.as_slice() {
+            [] => Ok(None),
+            [limit] => praxis_core::retry::AdmissionLease::claim(limit)
+                .map(Some)
+                .ok_or_else(|| "replacement cluster at max_connections".into()),
+            _ => Err("ambiguous replacement cluster capacity".into()),
+        }
+    }
+
     /// Whether a filter at any depth binds a routed credential.
     pub(crate) fn binds_route_credential(&self) -> bool {
         /// Whether `node` or a filter in its branches binds one.

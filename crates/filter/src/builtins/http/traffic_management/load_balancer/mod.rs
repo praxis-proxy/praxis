@@ -415,6 +415,14 @@ impl HttpFilter for LoadBalancerFilter {
         }
     }
 
+    #[cfg(feature = "connect-failure-reselection")]
+    fn replacement_capacity(&self, cluster: &str) -> Option<Arc<praxis_core::retry::ClusterRetryState>> {
+        self.clusters
+            .get(cluster)
+            .filter(|entry| entry.retry_state.max_concurrent.is_some())
+            .map(|entry| Arc::clone(&entry.retry_state))
+    }
+
     fn load_balancer_clusters(&self) -> Vec<String> {
         self.clusters.keys().map(ToString::to_string).collect()
     }
