@@ -353,6 +353,7 @@ impl PingoraTcpProxy {
         if let Some(pacer) = state.pacer {
             let mut state = state;
             let prefix = std::mem::take(&mut state.peeked);
+            let session_deadline = self.session_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
             let work = Box::pin(paced_session(&mut counted, &mut upstream, pacer, prefix));
             let bound = Box::pin(Self::bound_forward(
                 work,
@@ -364,7 +365,14 @@ impl PingoraTcpProxy {
             ))
             .await;
             if matches!(bound, Drive::IdleTimeout) {
-                close_idle_gracefully(&mut counted, &mut upstream, state.upstream_addr, state.deadline).await;
+                close_idle_gracefully(
+                    &mut counted,
+                    &mut upstream,
+                    state.upstream_addr,
+                    state.deadline,
+                    session_deadline,
+                )
+                .await;
             }
             return session_end(bound, state.upstream_addr);
         }
@@ -400,6 +408,7 @@ impl PingoraTcpProxy {
                 .await
                 .map_err(CopyFault::Forward)
         };
+        let session_deadline = self.session_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
         let bound = Box::pin(Self::bound_forward(
             copy,
             shutdown_rx,
@@ -410,7 +419,14 @@ impl PingoraTcpProxy {
         ))
         .await;
         if matches!(bound, Drive::IdleTimeout) {
-            close_idle_gracefully(client, upstream, state.upstream_addr, state.deadline).await;
+            close_idle_gracefully(
+                client,
+                upstream,
+                state.upstream_addr,
+                state.deadline,
+                session_deadline,
+            )
+            .await;
         }
         session_end(bound, state.upstream_addr)
     }
@@ -1200,9 +1216,14 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    // Cap the shutdown phase at half the budget so a stalled client shutdown
+    // cannot leave the drains with no time; an early shutdown returns the rest
+    // of the budget to the drains.
+    let now = tokio::time::Instant::now();
+    let shutdown_deadline = now + close_budget(deadline) / 2;
     tokio::join!(
-        Box::pin(shutdown_quietly(client, upstream_addr, deadline)),
-        Box::pin(shutdown_quietly(upstream, upstream_addr, deadline))
+        Box::pin(shutdown_quietly(client, upstream_addr, shutdown_deadline)),
+        Box::pin(shutdown_quietly(upstream, upstream_addr, shutdown_deadline))
     );
     tokio::join!(
         Box::pin(drain_quietly(client, upstream_addr, deadline)),
@@ -1216,12 +1237,14 @@ async fn close_idle_gracefully<C, U>(
     upstream: &mut U,
     upstream_addr: &str,
     deadline: Option<tokio::time::Instant>,
+    session_deadline: Option<tokio::time::Instant>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
     let close_deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
     let close_deadline = deadline.map_or(close_deadline, |deadline| deadline.min(close_deadline));
+    let close_deadline = session_deadline.map_or(close_deadline, |deadline| deadline.min(close_deadline));
     close_both_quietly(client, upstream, upstream_addr, close_deadline).await;
 }
 
@@ -2156,6 +2179,36 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), close)
             .await
             .expect("both attempts must finish at the shared deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_both_drains_upstream_after_a_stalled_client_shutdown() {
+        let upstream_drained = Rc::new(Cell::new(false));
+        let mut client = RecordingStalledShutdown(Rc::new(Cell::new(false)));
+        let mut upstream = RecordingDrainStream {
+            drained: Rc::clone(&upstream_drained),
+        };
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+
+        let close = close_both_quietly(&mut client, &mut upstream, "10.0.0.1:5432", deadline);
+        tokio::pin!(close);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut close)
+                .await
+                .is_err()
+        );
+        assert!(!upstream_drained.get(), "drains start after the shutdown phase");
+
+        tokio::time::advance(SHUTDOWN_GRACE_TIMEOUT / 2).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut close)
+                .await
+                .is_err()
+        );
+        assert!(
+            upstream_drained.get(),
+            "the upstream drain gets its own budget even when the client shutdown stalls"
+        );
     }
 
     #[tokio::test]
