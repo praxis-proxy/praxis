@@ -538,6 +538,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failover_keeps_open_connections_on_the_backup_after_recovery() {
+        let mut lb = TcpLoadBalancerFilter::new(&[
+            test_cluster("db", &["10.0.0.1:5432"]),
+            test_cluster("spare", &["10.0.0.2:5432"]),
+        ]);
+        // Exercise the runtime table independently of the optional YAML key.
+        drop(lb.fallbacks.insert(Arc::from("db"), Arc::from("spare")));
+        let state = Arc::new(ClusterHealthEntry::new(
+            vec![EndpointHealth::new()],
+            vec![Arc::from("10.0.0.1:5432")],
+            None,
+            None,
+        ));
+        let registry: HealthRegistry = Arc::new(HashMap::from([(Arc::from("db"), Arc::clone(&state))]));
+        state.endpoints()[0].mark_unhealthy();
+        let mut existing = make_ctx_with_health("db", &registry);
+        lb.on_connect(&mut existing).await.unwrap();
+        assert_eq!(existing.upstream_addr.as_deref(), Some("10.0.0.2:5432"));
+
+        state.endpoints()[0].mark_healthy();
+        let mut fresh = make_ctx_with_health("db", &registry);
+        lb.on_connect(&mut fresh).await.unwrap();
+        assert_eq!(fresh.upstream_addr.as_deref(), Some("10.0.0.1:5432"));
+        assert!(fresh.fallback_from.is_none());
+        assert_eq!(existing.fallback_from.as_deref(), Some("db"));
+        assert_eq!(existing.cluster.as_deref(), Some("spare"));
+        lb.on_disconnect(&mut existing).await.unwrap();
+        assert!(existing.lb_selection.is_none());
+        assert!(fresh.lb_selection.is_some());
+    }
+
+    #[tokio::test]
     async fn panic_mode_still_routes_when_all_unhealthy() {
         crate::test_utils::install_metrics_recorder();
 

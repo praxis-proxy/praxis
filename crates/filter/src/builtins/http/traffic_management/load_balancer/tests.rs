@@ -792,6 +792,34 @@ async fn on_request_errors_when_cluster_has_no_endpoints() {
 // Health-based failover tests
 // -----------------------------------------------------------------------------
 
+#[tokio::test]
+async fn failover_rechecks_health_on_each_request() {
+    let mut lb = LoadBalancerFilter::new(&[
+        test_cluster("web", &["127.0.0.1:8080"]),
+        test_cluster("spare", &["127.0.0.1:9090"]),
+    ]);
+    // Exercise the runtime table independently of the optional YAML key.
+    lb.clusters.get_mut("web").unwrap().fallback_cluster = Some(Arc::from("spare"));
+    assert_eq!(lb.failover_routes(), [("web".to_owned(), "spare".to_owned())]);
+    assert_eq!(lb.fallback_clusters(), ["spare"]);
+
+    let registry = health_registry("web", &["127.0.0.1:8080"], &[0]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    for (expected, address, from) in [
+        ("spare", "127.0.0.1:9090", Some("web")),
+        ("web", "127.0.0.1:8080", None),
+    ] {
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("web"));
+        ctx.health_registry = Some(&registry);
+        assert!(matches!(lb.on_request(&mut ctx).await.unwrap(), FilterAction::Continue));
+        assert_eq!(ctx.cluster.as_deref(), Some(expected));
+        assert_eq!(ctx.filter_metadata.get("lb.fallback_from"), from);
+        assert_eq!(&*ctx.upstream.unwrap().address, address);
+        registry["web"].endpoints()[0].mark_healthy();
+    }
+}
+
 #[cfg(feature = "fallback-cluster")]
 mod failover_tests {
     use std::sync::atomic::Ordering;

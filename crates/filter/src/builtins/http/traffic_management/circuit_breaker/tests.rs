@@ -26,6 +26,7 @@ clusters:
     )
     .unwrap();
     let filter = CircuitBreakerFilter::from_config(&yaml).unwrap();
+    assert_eq!(filter.circuit_breaker_clusters(), ["backend"]);
     assert_eq!(
         filter.name(),
         "circuit_breaker",
