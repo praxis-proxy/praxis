@@ -119,6 +119,18 @@ make release
 make check
 ```
 
+Development builds and tests keep file names and line numbers in backtraces.
+To inspect local variables and types in a debugger, enable full debug
+information for workspace crates:
+
+```console
+CARGO_PROFILE_DEV_DEBUG=full cargo build -p praxis-proxy
+CARGO_PROFILE_DEV_DEBUG=full cargo test -p praxis-proxy-core --lib --no-run
+```
+
+Dependencies keep line tables in both cases. Switching debug levels can
+leave both sets of artifacts in `target/debug`.
+
 ### Test
 
 ```console

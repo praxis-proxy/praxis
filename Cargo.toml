@@ -188,11 +188,15 @@ debug = 2
 strip = false
 lto = false
 
+[profile.dev]
+# Tests inherit dev. Keep file and line numbers without embedding full
+# debug information in every test executable.
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
-# Line tables keep file:line in backtraces through dependencies; full
-# debuginfo for every dependency mostly costs link time and target/ space.
-# Workspace crates keep full debuginfo for the debugger.
+# Keep dependencies small even when debugging workspace crates with
+# CARGO_PROFILE_DEV_DEBUG=full.
 debug = "line-tables-only"
 
 [workspace.lints.rust]
