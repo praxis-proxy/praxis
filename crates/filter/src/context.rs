@@ -680,7 +680,12 @@ const PRE_READ_HEADERS_STATE: usize = usize::MAX;
 
 /// Mutations already visible in the request passed to the current body hook.
 #[derive(Clone)]
-pub(crate) struct AppliedPreReadHeaders(pub(crate) Vec<TrustedHeaderMutation>);
+pub(crate) struct AppliedPreReadHeaders {
+    /// Effective request shared by body hooks and conditions.
+    pub(crate) request: Box<Request>,
+    /// Trusted provenance in forwarding order.
+    pub(crate) mutations: Vec<TrustedHeaderMutation>,
+}
 
 /// Return the context state when a hook completes or its future is cancelled.
 struct PreReadContextLoan<'a, Restore: FnMut(&mut HttpFilterContext<'a>)> {
@@ -1532,7 +1537,7 @@ impl HttpFilterContext<'_> {
         let applied = self.applied_pre_read_headers();
         self.prior_pre_read_mutations
             .iter()
-            .chain(applied.into_iter().flat_map(|applied| applied.0.iter()))
+            .chain(applied.into_iter().flat_map(|applied| applied.mutations.iter()))
             .chain(&self.pre_read_mutations)
     }
 
@@ -1645,7 +1650,7 @@ impl HttpFilterContext<'_> {
             return replayed_result(values, name);
         }
         let applied = self.applied_pre_read_headers();
-        if applied.is_some_and(|applied| applied.0.iter().any(|mutation| mutation.matches_header(name))) {
+        if applied.is_some_and(|applied| applied.mutations.iter().any(|mutation| mutation.matches_header(name))) {
             let values = self
                 .request
                 .headers
@@ -1926,6 +1931,17 @@ fn require_unique_value(values: Vec<String>, name: &HeaderName, source: &str) ->
 pub(crate) struct EffectiveHeaders<'c, 'r>(pub(crate) &'c HttpFilterContext<'r>);
 
 impl EffectiveHeaders<'_, '_> {
+    /// Read the same surviving values as the body hook. The mutation log
+    /// identifies touched names, but may include values already overwritten.
+    fn committed_headers(&self, name: &HeaderName) -> Option<&HeaderMap> {
+        let applied = self.0.applied_pre_read_headers()?;
+        applied
+            .mutations
+            .iter()
+            .any(|mutation| mutation.matches_header(name))
+            .then_some(&applied.request.headers)
+    }
+
     /// What the pending and trusted mutations say about `name`, before the
     /// original request is consulted.
     ///
@@ -1939,7 +1955,19 @@ impl EffectiveHeaders<'_, '_> {
         match ctx.queued_header_value(name).map_err(|_e| ambiguous(name))? {
             PendingHeaderResult::Removed => Ok(TrustedHeaderState::Removed),
             PendingHeaderResult::Value(v) => Ok(TrustedHeaderState::Value(v)),
-            PendingHeaderResult::Absent => ctx.resolve_trusted_header_state(name).map_err(|_e| ambiguous(name)),
+            PendingHeaderResult::Absent => {
+                let Some(headers) = self.committed_headers(name) else {
+                    return ctx.resolve_trusted_header_state(name).map_err(|_e| ambiguous(name));
+                };
+                require_unique_bytes(headers.get_all(name).iter(), name)?;
+                match headers.get(name) {
+                    Some(value) => value
+                        .to_str()
+                        .map(|text| TrustedHeaderState::Value(text.to_owned()))
+                        .map_err(|_error| ambiguous(name)),
+                    None => Ok(TrustedHeaderState::Removed),
+                }
+            },
         }
     }
 }
@@ -1963,6 +1991,9 @@ impl HeaderSource for EffectiveHeaders<'_, '_> {
         // compared as bytes so one that isn't text still counts as present.
         if let Some(present) = pending_presence(ctx, name)? {
             return Ok(present);
+        }
+        if let Some(headers) = self.committed_headers(name) {
+            return require_unique_bytes(headers.get_all(name).iter(), name);
         }
         match trusted_presence(ctx.trusted_mutations(), name)? {
             Some(present) => Ok(present),

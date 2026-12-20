@@ -54,8 +54,7 @@ impl Drop for PreReadHeaderPass<'_, '_> {
         self.ctx.request_headers_to_set.clear();
         self.ctx.extra_request_headers.clear();
         self.ctx.request_header_mutations.clear();
-        self.headers.finish(self.ctx);
-        self.cached.0 = self.headers.request.take();
+        self.cached.0 = self.headers.finish(self.ctx);
     }
 }
 
@@ -65,10 +64,8 @@ impl Drop for PreReadHeaderPass<'_, '_> {
 /// pre-read. Body hooks can copy this snapshot directly. The public queues
 /// hold only mutations that have yet to be applied to the snapshot.
 pub(super) struct PreReadHeaders {
-    /// Snapshot created only when a filter changes headers.
-    request: Option<Box<Request>>,
-    /// All committed writes, independent of a hook's filter state.
-    mutations: Option<Arc<AppliedPreReadHeaders>>,
+    /// Snapshot and committed writes, allocated only after the first mutation.
+    applied: Option<Arc<AppliedPreReadHeaders>>,
     /// Offset separating earlier chunks from this chunk's writes.
     prior_len: usize,
     /// Application semantics for extra headers.
@@ -80,16 +77,17 @@ impl PreReadHeaders {
     fn new(ctx: &mut HttpFilterContext<'_>, mode: PreReadHeaderMode, request: Option<Box<Request>>) -> Self {
         let prior = std::mem::take(&mut ctx.prior_pre_read_mutations);
         let mut headers = Self {
-            request,
-            mutations: None,
+            applied: None,
             prior_len: prior.len(),
             mode,
         };
-        if headers.request.is_none() {
-            headers.apply(ctx.request, &prior);
-        }
-        if !prior.is_empty() {
-            headers.mutations = Some(Arc::new(AppliedPreReadHeaders(prior)));
+        if let Some(request) = request {
+            headers.applied = Some(Arc::new(AppliedPreReadHeaders {
+                request,
+                mutations: prior,
+            }));
+        } else if !prior.is_empty() {
+            headers.apply(ctx.request, prior);
         }
         headers.commit_hook(ctx);
         headers
@@ -97,7 +95,7 @@ impl PreReadHeaders {
 
     /// The effective request, if headers have changed during pre-read.
     pub(super) fn request(&self) -> Option<&Request> {
-        self.request.as_deref()
+        self.applied.as_deref().map(|applied| applied.request.as_ref())
     }
 
     /// Commit this hook's mutations before any later hook reads the request.
@@ -114,14 +112,10 @@ impl PreReadHeaders {
         ctx.extra_request_headers.clear();
         ctx.request_header_mutations.clear();
         if !mutations.is_empty() {
-            self.apply(ctx.request, &mutations);
             ctx.clear_applied_pre_read_headers();
-            match &mut self.mutations {
-                Some(committed) => Arc::make_mut(committed).0.extend(mutations),
-                None => self.mutations = Some(Arc::new(AppliedPreReadHeaders(mutations))),
-            }
+            self.apply(ctx.request, mutations);
         }
-        if let Some(committed) = &self.mutations
+        if let Some(committed) = &self.applied
             && !ctx.has_applied_pre_read_headers()
         {
             ctx.set_applied_pre_read_headers(Arc::clone(committed));
@@ -129,23 +123,27 @@ impl PreReadHeaders {
     }
 
     /// Return the prior log and this chunk's log to the caller for forwarding.
-    fn finish(&mut self, ctx: &mut HttpFilterContext<'_>) {
+    fn finish(&mut self, ctx: &mut HttpFilterContext<'_>) -> Option<Box<Request>> {
         ctx.clear_applied_pre_read_headers();
-        if let Some(committed) = self.mutations.take() {
-            let AppliedPreReadHeaders(mut mutations) = Arc::unwrap_or_clone(committed);
-            ctx.pre_read_mutations = mutations.split_off(self.prior_len);
-            ctx.prior_pre_read_mutations = mutations;
-        }
+        let mut applied = Arc::unwrap_or_clone(self.applied.take()?);
+        ctx.pre_read_mutations = applied.mutations.split_off(self.prior_len);
+        ctx.prior_pre_read_mutations = applied.mutations;
+        Some(applied.request)
     }
 
     /// Apply mutations to a snapshot without touching the adapter's request.
-    fn apply(&mut self, original: &Request, mutations: &[TrustedHeaderMutation]) {
-        if !mutations.is_empty() {
-            let request = self.request.get_or_insert_with(|| Box::new(original.clone()));
-            for mutation in mutations {
-                mutation.apply_to(&mut request.headers);
-            }
+    fn apply(&mut self, original: &Request, mutations: Vec<TrustedHeaderMutation>) {
+        let committed = self.applied.get_or_insert_with(|| {
+            Arc::new(AppliedPreReadHeaders {
+                request: Box::new(original.clone()),
+                mutations: Vec::new(),
+            })
+        });
+        let applied = Arc::make_mut(committed);
+        for mutation in &mutations {
+            mutation.apply_to(&mut applied.request.headers);
         }
+        applied.mutations.extend(mutations);
     }
 }
 
@@ -177,6 +175,42 @@ mod tests {
         TrustedHeaderMutation,
         test_utils::{make_filter_context, make_request},
     };
+
+    #[test]
+    fn conditions_see_only_the_surviving_values_in_the_snapshot() -> Result<(), &'static str> {
+        use crate::{condition::HeaderSource as _, context::EffectiveHeaders};
+
+        let mut request = make_request(Method::POST, "/");
+        let name = HeaderName::from_static("x-locale");
+        request.headers.insert(name.clone(), HeaderValue::from_static("en"));
+        let mut ctx = make_filter_context(&request);
+        let mut cache = PreReadRequestHeaders::default();
+        let mut pass = PreReadHeaderPass::new(&mut ctx, PreReadHeaderMode::Proxy, &mut cache);
+        pass.ctx
+            .pre_read_mutations
+            .push(TrustedHeaderMutation::Add(name.clone(), "fr".to_owned()));
+        pass.headers.commit_hook(pass.ctx);
+        assert!(EffectiveHeaders(pass.ctx).header(&name).is_err());
+        assert!(EffectiveHeaders(pass.ctx).contains(&name).is_err());
+
+        let opaque = HeaderValue::from_bytes(&[0xFF]).map_err(|_error| "invalid fixture")?;
+        for value in [opaque, HeaderValue::from_static("es")] {
+            pass.ctx
+                .pre_read_mutations
+                .push(TrustedHeaderMutation::Set(name.clone(), value));
+            pass.headers.commit_hook(pass.ctx);
+        }
+        let effective = EffectiveHeaders(pass.ctx);
+        assert_eq!(
+            effective
+                .header(&name)
+                .map_err(|_error| "overwritten value")?
+                .as_deref(),
+            Some("es")
+        );
+        assert!(effective.contains(&name).map_err(|_error| "overwritten value")?);
+        Ok(())
+    }
 
     #[test]
     fn committed_extras_match_each_forwarding_path() -> Result<(), &'static str> {
