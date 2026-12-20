@@ -130,9 +130,23 @@ pub(super) fn pending_rejection(rejection: Rejection, ctx: &PingoraRequestCtx, v
         .get::<GrpcErrorMapping>()
         .filter(|_mapping| rejection.status >= 400)
     {
-        return trailers_only(mapping, rejection.status, grpc_error_message(&rejection), version);
+        return trailers_only(mapping, rejection.status, pending_grpc_message(&rejection), version);
     }
     plain_rejection(rejection)
+}
+
+/// Use a reason phrase for finalized envelopes and preserve the response
+/// phase's generic fallback when a filter supplies no diagnostic.
+fn pending_grpc_message(rejection: &Rejection) -> &str {
+    if rejection.finalized_error_envelope {
+        return grpc_error_message(rejection);
+    }
+    rejection
+        .body
+        .as_deref()
+        .and_then(|body| str::from_utf8(body).ok())
+        .filter(|text| !text.is_empty())
+        .unwrap_or("proxy error")
 }
 
 /// Whether `rejection` drops the connection instead of being written.
@@ -683,6 +697,25 @@ mod tests {
             "only the reason phrase is exposed"
         );
         assert!(reply.body.is_none(), "the gRPC rejection is trailers-only");
+    }
+
+    #[test]
+    fn pending_grpc_rejection_preserves_the_generic_fallback() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(GrpcErrorMapping::new(GrpcKind::Grpc, true));
+
+        for refusal in [
+            Rejection::status(403),
+            Rejection::status(403).with_body(""),
+            Rejection::status(403).with_body(vec![0xFF]),
+        ] {
+            let reply = pending_rejection(refusal, &ctx, Version::HTTP_2);
+            assert_eq!(
+                reply.headers.get("grpc-message").unwrap(),
+                "proxy error",
+                "a pending rejection without usable text keeps its fallback"
+            );
+        }
     }
 
     #[test]
