@@ -100,8 +100,9 @@ pub(super) async fn dispatch(
             ctx.extensions.get().cloned(),
             pipeline.managed_websocket_limits(),
         );
-        let expires = context.session_deadline().into();
-        let Ok(decision) = tokio::time::timeout_at(expires, filter.on_managed_websocket(&context)).await else {
+        let expires = context.session_deadline();
+        let decision = tokio::time::timeout_at(expires.into(), filter.on_managed_websocket(&context)).await;
+        let Some(decision) = decision.ok().filter(|_| !has_expired(expires)) else {
             return Box::pin(reject(session, ctx, Rejection::status(503))).await;
         };
         match decision {

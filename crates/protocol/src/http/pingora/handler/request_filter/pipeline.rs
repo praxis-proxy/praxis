@@ -1430,6 +1430,10 @@ mod tests {
                     "/pass" => ManagedWebSocketDecision::Pass,
                     "/reject" => ManagedWebSocketDecision::Reject(Rejection::status(403)),
                     "/stuck-claim" => std::future::pending().await,
+                    "/slow-pass" => {
+                        tokio::time::sleep_until(context.session_deadline().into()).await;
+                        ManagedWebSocketDecision::Pass
+                    },
                     "/slow-claim" => {
                         tokio::time::sleep_until(context.session_deadline().into()).await;
                         ManagedWebSocketDecision::Claim(Box::new(Self))
@@ -1664,7 +1668,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn claim_that_outlasts_the_session_is_rejected() {
             let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
-            for path in ["/slow-claim", "/stuck-claim"] {
+            for path in ["/slow-claim", "/stuck-claim", "/slow-pass"] {
                 let (mut client, server) = tokio::io::duplex(2048);
                 let head = format!(
                     "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
