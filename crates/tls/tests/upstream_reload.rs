@@ -286,16 +286,16 @@ fn a_partially_broken_rotation_publishes_neither_material() {
         "the CA must keep the previous bundle while its file is unreadable"
     );
 
-    // Repairing the CA publishes both materials together.
+    // Repairing the original CA releases the pending identity without replacing the CA slot.
     std::fs::write(&ca_path, valid_ca).expect("repair the CA");
-    let recovered = wait_for(Duration::from_secs(12), || {
-        let cert_rotated = cached
-            .client_cert()
-            .is_some_and(|cert| !Arc::ptr_eq(&cert, &before_cert));
-        let ca_rotated = cached.ca().is_some_and(|ca| !Arc::ptr_eq(&ca, &before_ca));
-        cert_rotated && ca_rotated
-    });
-    assert!(recovered, "a repaired rotation must publish both materials");
+    let expected = pem_first_block(&fixture.second.pem).expect("rotated leaf");
+    assert!(
+        wait_for(Duration::from_secs(12), || serves_identity(&cached, Some(&expected))),
+        "a repaired rotation must publish the rotated leaf"
+    );
+    let restored = cached.ca().expect("restored CA bundle");
+    assert_eq!(restored.der_certs(), before_ca.der_certs());
+    assert!(Arc::ptr_eq(&restored, &before_ca));
 }
 
 #[test]

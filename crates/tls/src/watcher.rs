@@ -735,15 +735,26 @@ fn reload_upstream(upstream: &UpstreamReload) -> bool {
             return false;
         },
     };
-    if let (Some(slot), Some(material)) = (&upstream.client_cert, identity) {
+    if let (Some(slot), Some(material)) = (&upstream.client_cert, identity)
+        && !same_identity(&slot.load(), &material)
+    {
         slot.store(material);
         tracing::info!("upstream client certificate hot-reloaded successfully");
     }
-    if let (Some(slot), Some(material)) = (&upstream.ca, ca) {
+    if let (Some(slot), Some(material)) = (&upstream.ca, ca)
+        && slot.load().der_certs() != material.der_certs()
+    {
         slot.store(material);
         tracing::info!("upstream CA bundle hot-reloaded successfully");
     }
     true
+}
+
+/// Keep the existing allocation and converted material across unchanged polls.
+fn same_identity(current: &CachedClientCert, next: &CachedClientCert) -> bool {
+    current.cert_der() == next.cert_der()
+        && current.key_der().len() == next.key_der().len()
+        && openssl::memcmp::eq(current.key_der(), next.key_der())
 }
 
 /// Load the rotated client identity; `Ok(None)` when none is watched.
@@ -964,6 +975,10 @@ mod tests {
         };
         let before_identity = identity_slot.load_full();
         let before_ca = ca_slot.load_full();
+
+        assert!(reload_upstream(&upstream), "an unchanged first poll succeeds");
+        assert!(Arc::ptr_eq(&before_identity, &identity_slot.load_full()));
+        assert!(Arc::ptr_eq(&before_ca, &ca_slot.load_full()));
 
         // A rotation whose identity files are valid but whose CA file is
         // broken must publish nothing at all.
