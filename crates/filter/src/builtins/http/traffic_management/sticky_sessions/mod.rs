@@ -52,9 +52,15 @@ use crate::{
     filter::{HttpFilter, HttpFilterContext},
 };
 
-/// Original session key for a pin the load balancer may reject after a reload.
-const META_PIN_KEY: &str = "sticky_sessions.pin_key";
-/// Metadata key for the session identifier extracted from the request.
+/// Binding seen by this filter invocation before the upstream attempt.
+struct ObservedBinding {
+    /// Identifier from the original request, before any header rewrites.
+    key: String,
+    /// Store owner that this response is allowed to replace.
+    endpoint: Arc<str>,
+}
+
+/// Metadata key for an unbound session identifier extracted from the request.
 const META_SESSION_KEY: &str = "sticky_sessions.session_key";
 /// Maximum allowed session key length (bytes) to prevent memory exhaustion.
 const MAX_SESSION_KEY_LEN: usize = 256;
@@ -190,35 +196,20 @@ impl StickySessionsFilter {
             .unwrap_or(true)
     }
 
-    /// Try to route to an existing pinned endpoint for the given session.
-    ///
-    /// Returns whether the load balancer has a candidate pin to check.
+    /// Offer a known endpoint to the balancer unless health requires failover.
     fn apply_pinned_route(
         cfg: &ClusterSessionConfig,
         ctx: &mut HttpFilterContext<'_>,
-        store: &SessionStore,
         cluster_name: &str,
-        session_key: &str,
-    ) -> bool {
-        let Some(endpoint) = store.get(session_key) else {
-            return false;
-        };
-        if Self::is_endpoint_healthy(ctx, cluster_name, &endpoint) {
-            debug!(cluster = %cluster_name, session = %session_key, endpoint = %endpoint, "session affinity hit: routing to pinned endpoint");
-            ctx.pinned_endpoint_address = Some(endpoint);
-            return true;
+        binding: &ObservedBinding,
+    ) {
+        let endpoint = &binding.endpoint;
+        if cfg.failover && !Self::is_endpoint_healthy(ctx, cluster_name, endpoint) {
+            debug!(cluster = %cluster_name, session = %binding.key, %endpoint, "pinned endpoint unhealthy, failing over");
+            return;
         }
-        if cfg.failover {
-            // Keep the stale binding: the response phase re-pins this key to
-            // the endpoint the load balancer actually served, and only keys
-            // already present in the store are ever re-pinned.
-            debug!(cluster = %cluster_name, session = %session_key, endpoint = %endpoint, "pinned endpoint unhealthy, failing over");
-            false
-        } else {
-            debug!(cluster = %cluster_name, session = %session_key, endpoint = %endpoint, "pinned endpoint unhealthy, failover disabled — routing anyway");
-            ctx.pinned_endpoint_address = Some(endpoint);
-            true
-        }
+        debug!(cluster = %cluster_name, session = %binding.key, %endpoint, "routing to pinned endpoint");
+        ctx.pinned_endpoint_address = Some(Arc::clone(endpoint));
     }
 
     /// Handle response for cookie-type persistence.
@@ -398,14 +389,18 @@ impl HttpFilter for StickySessionsFilter {
             return Ok(FilterAction::Continue);
         };
 
-        let key = if Self::apply_pinned_route(cfg, ctx, &store, &cluster_name, &session_key) {
-            META_PIN_KEY
+        if let Some(endpoint) = store.get(&session_key) {
+            let binding = ObservedBinding {
+                key: session_key,
+                endpoint,
+            };
+            Self::apply_pinned_route(cfg, ctx, &cluster_name, &binding);
+            ctx.insert_filter_state(binding);
         } else {
-            META_SESSION_KEY
-        };
-        ctx.filter_metadata
-            .insert(key, session_key)
-            .unwrap_or_else(FilterMetadata::log_loss);
+            ctx.filter_metadata
+                .insert(META_SESSION_KEY, session_key)
+                .unwrap_or_else(FilterMetadata::log_loss);
+        }
 
         Ok(FilterAction::Continue)
     }
@@ -426,16 +421,16 @@ impl HttpFilter for StickySessionsFilter {
             None => return Ok(FilterAction::Continue),
         };
 
-        // Only a strategy pick sets `lb.selected`. A valid pin needs no
-        // rewrite and a local response cannot confirm a replacement.
-        if ctx.filter_metadata.contains_key("lb.selected")
-            && let Some(key) = ctx.filter_metadata.remove(META_PIN_KEY)
+        // Lease cleanup can precede the response hooks after a hedge.
+        // Compare the request-time pin to the final endpoint instead.
+        if let Some(binding) = ctx.remove_filter_state::<ObservedBinding>()
+            && binding.endpoint != endpoint
         {
             if !Self::forwarded_to(ctx, &endpoint) {
                 return Ok(FilterAction::Continue);
             }
             ctx.filter_metadata
-                .insert(META_SESSION_KEY, key)
+                .insert(META_SESSION_KEY, binding.key)
                 .unwrap_or_else(FilterMetadata::log_loss);
         }
 
