@@ -1129,14 +1129,18 @@ impl HttpFilterContext<'_> {
         self.grpc_completion.as_ref()
     }
 
-    /// Request-scoped [`TraceContext`] id, else inbound `x-request-id`.
+    /// Request-scoped [`TraceContext`] ID, else a valid inbound `x-request-id`.
     ///
     /// [`TraceContext`]: crate::trace_context::TraceContext
     pub fn request_id(&self) -> Option<&str> {
         if let Some(tc) = self.extensions.get::<crate::trace_context::TraceContext>() {
             return Some(tc.request_id());
         }
-        self.request.headers.get("x-request-id").and_then(|v| v.to_str().ok())
+        self.request
+            .headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| crate::builtins::http::is_valid_inbound_id(id))
     }
 
     /// Inject hop `x-request-id` and `traceparent` when [`TraceContext`] is present.
@@ -2226,6 +2230,16 @@ mod tests {
             Some("abc-123"),
             "request ID should return header value"
         );
+    }
+
+    #[test]
+    fn request_id_ignores_invalid_inbound_header_without_trace_context() {
+        let mut req = crate::test_utils::make_request(Method::GET, "/");
+        for value in ["has space".to_owned(), "a".repeat(129)] {
+            req.headers.insert("x-request-id", value.parse().unwrap());
+            let ctx = crate::test_utils::make_filter_context(&req);
+            assert_eq!(ctx.request_id(), None);
+        }
     }
 
     #[test]

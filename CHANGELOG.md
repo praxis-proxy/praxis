@@ -252,7 +252,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - `trace_context` reuses an inbound `x-request-id` only when the `request_id`
   filter would accept it (at most 128 bytes of ASCII alphanumerics, `-`, `_`,
-  `.` and `:`), and generates a fresh one otherwise.
+  `.` and `:`), and generates a fresh one otherwise. Without a trace context,
+  access logs omit invalid inbound IDs and show `-` for the request ID.
 
 - Request spans record at most 2,048 bytes each of the HTTP method, `url.path`,
   `server.address` and `user_agent.original`, so an oversized client value is
