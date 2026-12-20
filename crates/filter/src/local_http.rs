@@ -27,7 +27,9 @@ use crate::{FilterError, HttpFilterContext};
 /// Explicit compatibility with a pipeline containing local routes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalCompatibility {
-    /// Head, response, and streaming response-body hooks support local traffic.
+    /// Head, request, response and streaming response-body hooks support local traffic.
+    /// Policies that ran unwind in reverse order on the response, including
+    /// the policy that rejected a request before the handler was constructed.
     /// Record whole-field header sets and removals with
     /// [`record_response_header_effects`].
     ///
@@ -108,7 +110,8 @@ pub trait LocalHttpHandler: Send {
     /// Service initialization belongs here, never in the filter's factory.
     ///
     /// # Errors
-    /// Before commitment, errors become local 500 responses.
+    /// Before commitment, a request-body limit fault produces a local 413.
+    /// Other handler errors produce a local 500.
     async fn execute(
         &mut self,
         ctx: &mut HttpFilterContext<'_>,
