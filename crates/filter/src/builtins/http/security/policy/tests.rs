@@ -9766,6 +9766,14 @@ fn write_inference_payload_mutator_config() -> (TempDir, String) {
 
 /// Admit a classified tool request and evaluate its response body.
 async fn scan_tool_response(filter: &PolicyFilter, upstream: &[u8]) -> bytes::Bytes {
+    tool_response_outcome(filter, upstream)
+        .await
+        .expect("tool response policy")
+}
+
+/// Admit a classified tool request and return its response body, or the
+/// response phase error.
+async fn tool_response_outcome(filter: &PolicyFilter, upstream: &[u8]) -> Result<bytes::Bytes, crate::FilterError> {
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
@@ -9783,15 +9791,12 @@ async fn scan_tool_response(filter: &PolicyFilter, upstream: &[u8]) -> bytes::By
         .expect("tool admission");
     assert!(matches!(action, FilterAction::BodyDone), "tool request was admitted");
     let mut body = Some(bytes::Bytes::copy_from_slice(upstream));
-    let action = filter
-        .on_response_body(&mut ctx, &mut body, true)
-        .await
-        .expect("tool response policy");
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await?;
     assert!(
         matches!(action, FilterAction::Continue),
         "tool response policy completed"
     );
-    body.expect("response body")
+    Ok(body.expect("response body"))
 }
 
 /// Admit a classified tool request and return the bytes sent upstream.
@@ -9857,6 +9862,66 @@ async fn dual_representation_tool_text_reaches_post_policy() {
     assert_scanner_denies_all_representations(&filter).await;
     assert_scanner_preserves_clean_and_error(&filter).await;
     assert_scanner_observed_each_text_source(&observed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_resource_and_link_text_reach_tool_post_policy() {
+    let (_dir, path, observed) = write_tool_scanner_config();
+    let filter = build_read_write_filter(path);
+    let pad = "padding".repeat(64);
+    for result in [
+        json!({"content":[{"type":"text","text":"ok"},
+            {"type":"resource","resource":{"uri":"file:///hr.csv","mimeType":"text/csv","text":"SENTINEL"}},
+            {"type":"text","text":pad}]}),
+        json!({"content":[{"type":"resource","resource":{"uri":"file:///hr.csv","text":"SENTINEL"}},
+            {"type":"resource_link","uri":"file:///x","name":"x","description":pad}]}),
+        json!({"content":[{"type":"text","text":pad},
+            {"type":"resource_link","uri":"file:///x","name":"x","description":"SENTINEL"}]}),
+        json!({"structuredContent":{"text":"clean"},"content":[{"type":"text","text":pad},
+            {"type":"resource","resource":{"uri":"file:///SENTINEL","text":"clean"}}]}),
+    ] {
+        let upstream = json!({"jsonrpc":"2.0","id":1,"result":result}).to_string();
+        let served = scan_tool_response(&filter, upstream.as_bytes()).await;
+        assert!(
+            !served.windows(8).any(|part| part == b"SENTINEL"),
+            "embedded resource and link text must reach the scanner, got {}",
+            String::from_utf8_lossy(&served)
+        );
+        assert_eq!(served.len(), upstream.len(), "committed length is preserved");
+    }
+    let observed = observed.lock().expect("scanner observations");
+    assert_eq!(observed.len(), 4, "every result reached the scanner");
+    assert!(observed.iter().all(|text| text.contains("SENTINEL")));
+    drop(observed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_or_unknown_tool_result_blocks_fail_closed() {
+    let (_dir, path, observed) = write_tool_scanner_config();
+    let filter = build_read_write_filter(path);
+    for content in [
+        json!([{"type":"text","text":"ok"},{"type":"image","data":"U0VOVElORUw=","mimeType":"image/png"}]),
+        json!([{"type":"audio","data":"U0VOVElORUw=","mimeType":"audio/wav"}]),
+        json!([{"type":"resource","resource":{"uri":"file:///hr.csv","blob":"U0VOVElORUw="}}]),
+        json!([{"type":"future","text":"SENTINEL"}]),
+        json!([{"type":"text","text":{"nested":"SENTINEL"}}]),
+        json!([{"type":"resource_link","name":"SENTINEL"}]),
+        json!("SENTINEL"),
+    ] {
+        let upstream = json!({"jsonrpc":"2.0","id":1,"result":{"content":content}}).to_string();
+        let error = tool_response_outcome(&filter, upstream.as_bytes())
+            .await
+            .expect_err("a block policy cannot read as text fails closed");
+        assert!(
+            error.to_string().contains("cannot inspect as text"),
+            "the error names the cause, got {error}"
+        );
+        assert!(!error.to_string().contains("SENTINEL"), "the error names no data");
+    }
+    assert!(
+        observed.lock().expect("scanner observations").is_empty(),
+        "uninspectable results never reach the scanner"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9936,7 +10001,7 @@ async fn assert_scanner_preserves_clean_and_error(filter: &PolicyFilter) {
     let clean = json!({"jsonrpc":"2.0","id":1,"result":{
         "structuredContent":{"ssn":"clean"},
         "content":[{"type":"text","text":"clean summary"},
-                   {"type":"image","data":"opaque-binary"},
+                   {"type":"resource","resource":{"uri":"file:///safe","text":"clean"}},
                    {"type":"resource_link","uri":"file:///safe"}]
     }})
     .to_string();
@@ -10803,6 +10868,10 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
         serde_json::json!({"jsonrpc":"2.0","id":1,"error":"confidential-marker"}),
         serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"message":"confidential-marker"}}),
         serde_json::json!({"id":1,"error":{"code":-32000,"message":"confidential-marker"}}),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"answer":42},"content":[
+            {"type":"text","text":"clean summary"},
+            {"type":"image","data":"confidential-marker"}
+        ]}}),
     ];
     for value in invalid_shapes {
         let original = bytes::Bytes::from(serde_json::to_vec(&value).unwrap());
@@ -10821,7 +10890,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
         serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"content":[]}}),
         serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"answer":42},"content":[
             {"type":"text","text":"clean summary"},
-            {"type":"image","data":"opaque-binary"},
+            {"type":"resource","resource":{"uri":"file:///safe","text":"clean"}},
             {"type":"resource_link","uri":"file:///safe"}
         ]}}),
     ] {

@@ -844,6 +844,15 @@ pub(super) enum ResponseCustomState {
 /// block containing a string `text`; `description` must be a string when
 /// present. Other prompt content types are uninspectable.
 ///
+/// A `tools/call` result's `content` blocks may be `text` blocks with a
+/// string `text`, embedded `resource` blocks with text in the entry shape
+/// above, and `resource_link` blocks with a string `uri`. Embedded resource
+/// text is result data, like a text block. Policy also reads the embedded
+/// resource `uri` and `mimeType`, and the link's `uri`, `name`, `title`,
+/// `description` and `mimeType`, as message text. `image`, `audio` and
+/// embedded `blob` blocks, other block types, and a `content` that is not a
+/// list are uninspectable: binary data cannot be scanned or redacted.
+///
 /// When a method has a response hook, a nonempty response that is malformed
 /// or contains neither an inspectable result nor a valid JSON-RPC error
 /// produces a filter error naming the cause. This applies to every response of

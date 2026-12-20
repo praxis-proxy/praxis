@@ -324,6 +324,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   error. A classifier or a case-folding or first-wins upstream could
   otherwise act on a method, tool name or argument that policy never judged.
   The check runs whether or not the policy has `llm:` routes.
+- `policy` tool response rules, scanners and `post_invocation` steps now read
+  embedded `resource` text in `tools/call` results as result data, and the
+  resource URI and MIME type and `resource_link` fields as message text. They
+  read only `text` blocks before, so data in an embedded resource shipped
+  unchecked. When a tool response hook exists, a result with an `image`,
+  `audio` or embedded `blob` block, an unknown block type, or a `content`
+  that is not a list is uninspectable and fails under `failure_mode`, as
+  uninspectable prompt and resource responses already do. Tools that return
+  media under a tool response rule need `failure_mode: open` or no response
+  rule.
 
 ## [0.9.0-beta] - 2026-12-14
 
