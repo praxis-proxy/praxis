@@ -432,6 +432,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   every header value that contains the routed secret, a delegated token or a
   caller token an identity plugin recorded, such as a JWT. Other values
   under the same name stay. Response bodies are not scanned.
+- A `policy` with entity routes now applies `global` and
+  `global.defaults.<entity>` to a tool, prompt, resource or model that no
+  route names. Before, adding one `tool:` route let every other tool, prompt
+  and resource past `global` authorization unchecked. The request now runs
+  those rules, and under `body_access: read_write` so does the response: an
+  unrouted name's response rules run, an uninspectable response fails closed
+  as on a route, and a model's response is judged where before it passed
+  unread. A policy that left a name unrouted to keep it open now applies
+  `global` to it. A policy with only `global:` and `http:` rules keeps
+  authorizing at the HTTP layer. This needs a praxis-policy with
+  `PolicyEngine::has_entity_catchall_for`.
 
 ## [0.9.0-beta] - 2026-12-14
 

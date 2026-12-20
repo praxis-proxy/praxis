@@ -886,6 +886,13 @@ pub(super) enum ResponseCustomState {
 /// response-only route adds no request-phase route rule; identity checks and
 /// `global` policy still apply.
 ///
+/// Once a policy has `tool:`, `prompt:`, `resource:` or `llm:` routes, a
+/// name no route matches still runs `global` and `global.defaults.<entity>`,
+/// as a route stacks them: on its request, and under `read_write` on its
+/// response, where an uninspectable response fails closed as on a route. These
+/// rules alone do not add entity routes, so a policy with only `global:` and
+/// `http:` rules keeps authorizing at the HTTP layer.
+///
 /// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
 /// On a `resource:` route, `result.content` (the entry's `text`) and
 /// `result.mime_type` (`mimeType`) can be changed or removed; `uri` and `blob`
@@ -1311,11 +1318,10 @@ impl PolicyFilter {
         // Split by entity: each post hook evaluates with the content
         // projected from its response (`ToolResult`, `PromptResult`,
         // `Resource`), and an uninspectable response fails closed.
-        let mcp_post_tool = mgr.has_hooks_for(HOOK_CMF_TOOL_POST_INVOKE);
-        let mcp_post_prompt = mgr.has_hooks_for(HOOK_CMF_PROMPT_POST_INVOKE);
-        let mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
-        let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
-        let mcp_post = mcp_post_tool || mcp_post_prompt_resource;
+        let mut mcp_post_tool = mgr.has_hooks_for(HOOK_CMF_TOOL_POST_INVOKE);
+        let mut mcp_post_prompt = mgr.has_hooks_for(HOOK_CMF_PROMPT_POST_INVOKE);
+        let mut mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
+        let mcp_post = mcp_post_tool || mcp_post_prompt || mcp_post_resource;
         // A route whose only declaration is a credential or authentication
         // registers no hook, but its entity still has to be evaluated: only
         // the body names the route whose resolvers decide.
@@ -1327,7 +1333,7 @@ impl PolicyFilter {
                 .routes
                 .iter()
                 .any(|route| selects_mcp_entity(route) && unhooked(route));
-        let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
+        let mut llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
         let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
         Self::refuse_read_only_report(&cfg, limit_llm_output)?;
@@ -1341,6 +1347,15 @@ impl PolicyFilter {
                 .iter()
                 .any(|route| route.llm.is_some() && unhooked(route));
         let entity_routes = mcp_routes || llm_routes;
+        // A name no route matches runs a catch-all built from `global` and
+        // `global.defaults.<entity>`, which `has_hooks_for` leaves out so it
+        // does not change the dispatch shape above. Once entity hooks
+        // dispatch, judge an unrouted name's response by that catch-all too.
+        mcp_post_tool |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_TOOL_POST_INVOKE);
+        mcp_post_prompt |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_PROMPT_POST_INVOKE);
+        mcp_post_resource |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_RESOURCE_POST_FETCH);
+        llm_post |= llm_routes && mgr.has_entity_catchall_for(HOOK_CMF_LLM_OUTPUT);
+        let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         let stream_response_policy = if llm_post {

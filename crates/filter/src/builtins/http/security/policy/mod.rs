@@ -509,6 +509,11 @@ mod fips_startup_tests;
 
 #[cfg(test)]
 #[cfg(feature = "policy-builtins")]
+#[expect(clippy::expect_used, reason = "tests")]
+mod unrouted_entity_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,

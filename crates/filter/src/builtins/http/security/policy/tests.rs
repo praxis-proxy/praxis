@@ -59,12 +59,12 @@ fn hs256(claims: &serde_json::Value, secret: &[u8]) -> String {
 }
 
 /// Mint an HS256 JWT signed with [`TEST_SECRET`].
-fn mint_jwt(claims: &serde_json::Value) -> String {
+pub(super) fn mint_jwt(claims: &serde_json::Value) -> String {
     hs256(claims, TEST_SECRET.as_bytes())
 }
 
 /// Standard token claims: test issuer + audience, fresh `exp`.
-fn standard_claims(subject: &str) -> serde_json::Value {
+pub(super) fn standard_claims(subject: &str) -> serde_json::Value {
     json!({
         "iss": TEST_ISSUER,
         "aud": TEST_AUDIENCE,
@@ -6944,7 +6944,7 @@ async fn apply_inference_response_body(
 }
 
 /// Build a final JSON response head for policy boundary tests.
-fn json_response() -> crate::context::Response {
+pub(super) fn json_response() -> crate::context::Response {
     let mut response = crate::test_utils::make_response();
     response
         .headers
@@ -7658,7 +7658,7 @@ async fn inference_request_without_a_token_is_rejected_by_identity() {
 }
 
 /// Build a read-write inference policy filter.
-fn build_read_write_filter(config_path: String) -> PolicyFilter {
+pub(super) fn build_read_write_filter(config_path: String) -> PolicyFilter {
     PolicyFilter::new(
         PolicyFilterConfig {
             environment: None,
@@ -7728,7 +7728,7 @@ const INFERENCE_REQUEST: &[u8] = br#"{"model":"gpt-4o","messages":[{"role":"user
 const WITHIN_BUDGET_RESPONSE: &str = r#"{"model":"gpt-4o","usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}]}"#;
 
 /// Return a completion over the token budget.
-const OVER_BUDGET_RESPONSE: &str = r#"{"model":"gpt-4o","usage":{"prompt_tokens":5000,"completion_tokens":4999,"total_tokens":9999},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"a long answer"}}]}"#;
+pub(super) const OVER_BUDGET_RESPONSE: &str = r#"{"model":"gpt-4o","usage":{"prompt_tokens":5000,"completion_tokens":4999,"total_tokens":9999},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"a long answer"}}]}"#;
 
 /// Return a short completion over the token budget.
 const TINY_OVER_BUDGET_RESPONSE: &str = r#"{"usage":{"total_tokens":9999}}"#;
@@ -10220,7 +10220,7 @@ async fn an_ambiguous_body_is_rejected_before_structured_policy_runs() {
 // -----------------------------------------------------------------------------
 
 /// Write a policy with the standard JWT preamble and the supplied routes.
-fn write_entity_config_with_routes(routes: &str) -> (TempDir, String) {
+pub(super) fn write_entity_config_with_routes(routes: &str) -> (TempDir, String) {
     let dir = TempDir::new().expect("create tempdir");
     let cfg_path = dir.path().join("cpex.yaml");
     let yaml = format!(
@@ -10581,7 +10581,7 @@ fn write_tool_result_pipeline_config() -> (TempDir, String) {
 }
 
 /// A tool result long enough to hold a replacement deny envelope.
-const ROOMY_MCP_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok, and long enough that a replacement error envelope fits inside the committed content length without being trimmed"}]}}"#;
+pub(super) const ROOMY_MCP_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok, and long enough that a replacement error envelope fits inside the committed content length without being trimmed"}]}}"#;
 
 #[test]
 fn a_post_only_tool_route_is_an_entity_route() {
@@ -10748,7 +10748,7 @@ const RESOURCE_REQUEST: &[u8] =
 
 /// Run a post-only entity exchange with `response` as the upstream body.
 /// Returns the served body, or the response phase's error when it fails closed.
-async fn post_only_exchange(
+pub(super) async fn post_only_exchange(
     path: String,
     method: &str,
     name: &str,
@@ -12238,7 +12238,7 @@ async fn a_global_block_does_authorize_classified_mcp_traffic() {
 
 /// Preamble variant that puts the rule in the `global` authorization block
 /// rather than on an `http:` route.
-fn write_entity_config_with_global_authz(routes: &str) -> (TempDir, String) {
+pub(super) fn write_entity_config_with_global_authz(routes: &str) -> (TempDir, String) {
     let dir = TempDir::new().expect("create tempdir");
     let cfg_path = dir.path().join("cpex.yaml");
     let yaml = format!(
