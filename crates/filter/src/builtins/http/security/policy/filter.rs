@@ -401,7 +401,9 @@ pub(super) enum ResponseCustomState {
 /// JWT with a mapped, nonempty `session_id` claim. PPE binds that claim to the
 /// authenticated subject.
 /// Without the claim, PPE derives the session from the authenticated subject
-/// and the resolved caller and gateway workload identities, when available.
+/// and any available caller and gateway workload `client_id` values. If both
+/// client IDs are absent, requests from the same subject share session labels
+/// even when their caller workloads differ.
 /// A request without a resolved subject has no policy session.
 /// The filter ignores `X-Session-Id` for session selection.
 ///
