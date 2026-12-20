@@ -353,7 +353,9 @@ impl PingoraTcpProxy {
         if let Some(pacer) = state.pacer {
             let mut state = state;
             let prefix = std::mem::take(&mut state.peeked);
-            let session_deadline = self.session_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+            let session_deadline = self
+                .session_timeout
+                .map(|timeout| tokio::time::Instant::now() + timeout);
             let work = Box::pin(paced_session(&mut counted, &mut upstream, pacer, prefix));
             let bound = Box::pin(Self::bound_forward(
                 work,
@@ -408,7 +410,9 @@ impl PingoraTcpProxy {
                 .await
                 .map_err(CopyFault::Forward)
         };
-        let session_deadline = self.session_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+        let session_deadline = self
+            .session_timeout
+            .map(|timeout| tokio::time::Instant::now() + timeout);
         let bound = Box::pin(Self::bound_forward(
             copy,
             shutdown_rx,
@@ -419,14 +423,7 @@ impl PingoraTcpProxy {
         ))
         .await;
         if matches!(bound, Drive::IdleTimeout) {
-            close_idle_gracefully(
-                client,
-                upstream,
-                state.upstream_addr,
-                state.deadline,
-                session_deadline,
-            )
-            .await;
+            close_idle_gracefully(client, upstream, state.upstream_addr, state.deadline, session_deadline).await;
         }
         session_end(bound, state.upstream_addr)
     }
