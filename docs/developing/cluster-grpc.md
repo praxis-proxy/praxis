@@ -57,8 +57,10 @@ No RPC is replayed, including a refused stream or failed connection. Start a
 new RPC to select again.
 
 For a reset before response headers, the transport preserves Hyper's error
-source so tonic maps `REFUSED_STREAM` to `Unavailable`, `CANCEL` to
-`Cancelled`, and `INTERNAL_ERROR` to `Internal`.
+source. With its default features, Tonic 0.14.9 maps `REFUSED_STREAM` to
+`Unavailable`, `CANCEL` to `Cancelled`, and `INTERNAL_ERROR` to `Internal`.
+Tonic requires its `server` feature for this mapping even on clients. With
+only `channel` and `codegen` enabled, all three resets return `Unknown`.
 
 Each active RPC reserves one HTTP/2 connection. A cleanly completed connection
 is pooled only when the request carried `END_STREAM` in its initial headers;
