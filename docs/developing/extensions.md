@@ -616,8 +616,9 @@ What the executor does with a staged cluster:
   TLS handshake fails, the attempt dials the next address the name resolves
   to, for up to four addresses. They share the attempt's deadline and connect
   budget (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
-  whichever is longer). An address whose callout circuit is
-  open is skipped. Every address passes the private-address check, and cloud
+  whichever is longer). With a single dialable address, the configured
+  timeouts apply unchanged. An address with an open callout circuit is
+  skipped. Every address passes the private-address check, and cloud
   metadata addresses are never dialed. `Host`, SNI, credentials, and the
   reported endpoint stay those of the configured endpoint. A fallback is not a
   retry: it needs no `retry_policy`, takes no retry budget, and applies to

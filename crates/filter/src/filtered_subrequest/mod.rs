@@ -1515,9 +1515,11 @@ impl FilteredSubrequestExecutor {
                 }
                 #[cfg(feature = "chain-binding")]
                 let dials_before = dial_attempts.load(Ordering::Acquire);
-                // A cluster's connect budget covers all of its endpoint's addresses.
+                // Only address fallback shares a setup budget. A lone dial keeps
+                // the configured timeouts, including an unset total timeout.
                 #[cfg(feature = "chain-binding")]
-                let mut connect_budget = pinned_cluster.as_ref().map(|_| upstream.connection.connect_budget());
+                let mut connect_budget = (pinned_cluster.is_some() && peers.len() > 1)
+                    .then(|| upstream.connection.connect_budget());
                 #[cfg(not(feature = "chain-binding"))]
                 let mut connect_budget = None;
                 let result = if streaming {
