@@ -150,6 +150,11 @@ impl TcpLbSelection {
         }
     }
 
+    /// Does this claim still describe the upstream selected for the connection?
+    pub(crate) fn matches(&self, cluster: &str, address: Option<&str>) -> bool {
+        self.cluster.as_ref() == cluster && Some(self.endpoint.as_ref()) == address
+    }
+
     /// Check whether this filter owns the slot, independent of mutable context.
     pub(crate) fn belongs_to(
         &self,

@@ -291,6 +291,20 @@ impl TcpFilter for TcpLoadBalancerFilter {
             "tcp_load_balancer: no cluster set in context (is a cluster configured on the listener?)".into()
         })?;
         let cluster_name = cluster.as_ref();
+        // A prior balancer can route to a backup that only it declares.
+        // Retain its claim only while both selected values still match.
+        if ctx
+            .fallback_from
+            .as_ref()
+            .is_some_and(|from| self.clusters.contains_key(from))
+            && !self.clusters.contains_key(cluster_name)
+            && ctx
+                .lb_selection
+                .as_ref()
+                .is_some_and(|slot| slot.matches(cluster_name, ctx.upstream_addr.as_deref()))
+        {
+            return Ok(FilterAction::Continue);
+        }
         let strategy =
             self.clusters.get(cluster_name).cloned().ok_or_else(|| -> FilterError {
                 format!("tcp_load_balancer: unknown cluster '{cluster_name}'").into()
@@ -555,6 +569,12 @@ mod tests {
         state.endpoints()[0].mark_unhealthy();
         let mut existing = make_ctx_with_health("db", &registry);
         lb.on_connect(&mut existing).await.unwrap();
+        assert_eq!(existing.upstream_addr.as_deref(), Some("10.0.0.2:5432"));
+
+        let second = TcpLoadBalancerFilter::new(&[test_cluster("db", &["10.0.0.1:5432"])]);
+        second.on_connect(&mut existing).await.unwrap();
+        second.on_disconnect(&mut existing).await.unwrap();
+        assert!(existing.lb_selection.is_some());
         assert_eq!(existing.upstream_addr.as_deref(), Some("10.0.0.2:5432"));
 
         state.endpoints()[0].mark_healthy();
