@@ -1583,6 +1583,7 @@ pub(crate) mod tests {
         let transport = callout.begin_cancel().expect("transport still pending cancellation");
         let mut parent = crate::RequestExtensions::default();
         callout.swap_extensions(&mut parent);
+        drop(callout);
         assert_eq!(parent.get::<u32>(), Some(&42));
         assert!(
             parent.get::<super::StreamBodySuppressed>().is_none(),
