@@ -438,8 +438,8 @@ mod tests {
         assert!(err.contains("path: '/docs/O''Reilly/'"), "{err}");
         assert!(err.contains("path_prefix: '/docs/O''Reilly'"), "{err}");
         let exact = router("path: \"/docs//O'Reilly\"");
-        let err = load_err(&config(&[CANONICAL], &exact));
-        assert!(err.contains("use '/docs/O''Reilly' instead"), "{err}");
+        let exact_err = load_err(&config(&[CANONICAL], &exact));
+        assert!(exact_err.contains("use '/docs/O''Reilly' instead"), "{exact_err}");
     }
 
     #[test]
