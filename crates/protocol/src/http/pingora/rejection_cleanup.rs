@@ -206,6 +206,28 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn pressure_checks_preserve_the_native_body_read_timeout()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let ctx = PingoraRequestCtx {
+            _connection_permit: Some(Arc::new(Semaphore::new(2)).try_acquire_owned()?),
+            ..PingoraRequestCtx::default()
+        };
+        let (mut session, _client) = session_for(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\n").await?;
+        send_rejection(&mut session, praxis_filter::Rejection::status(403)).await;
+        let ServerSession::H1(downstream) = session.downstream_session.as_mut() else {
+            return Err("expected an HTTP/1 session".into());
+        };
+        // Pingora's short native timers advance in real time.
+        downstream.set_read_timeout(Some(Duration::from_millis(600)));
+        let result = tokio::time::timeout(Duration::from_secs(3), linger(downstream, &ctx)).await?;
+        let Err(error) = result else {
+            return Err("cleanup ended before the native timeout".into());
+        };
+        assert_eq!(error.etype(), &pingora_core::ErrorType::ReadTimedout);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn active_upload_can_finish_during_lingering_cleanup() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     {
