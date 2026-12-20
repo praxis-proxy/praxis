@@ -236,8 +236,10 @@ async fn reset_probe(address: SocketAddr, transport: &SubRequestClient) -> Resul
     ctx.subrequest_client = Some(transport);
     let mut call = client.prepare(&ctx)?;
     let reset = Request::builder().uri("/test.Echo/Reset").body(Empty::<Bytes>::new())?;
-    let result = tokio::time::timeout(Duration::from_secs(3), call.call(reset)).await?;
-    let error = result.err().ok_or("the fixture must reset the first RPC")?;
+    let error = tokio::time::timeout(Duration::from_secs(3), call.call(reset))
+        .await?
+        .err()
+        .ok_or("the fixture must reset the first RPC")?;
     assert!(
         error
             .downcast_ref::<DuplexError>()
