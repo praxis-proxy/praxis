@@ -207,12 +207,7 @@ async fn run_claim(
         Ok(response) => response,
         Err(rejection) => return Box::pin(reject(session, ctx, rejection)).await,
     };
-    let Some(transport) = Box::pin(commit_before_expiry(offer, session, response, expires)).await? else {
-        // The 101 may already be partially written. Never send another head.
-        session.set_keepalive(None);
-        let _closed = tokio::time::timeout_at(expires.into(), session.as_downstream_mut().shutdown()).await;
-        return Ok(true);
-    };
+    let transport = Box::pin(commit_before_expiry(offer, session, response, expires)).await?;
     if Box::pin(drive(
         WebSocketSession::new(transport),
         claim.application,
@@ -233,9 +228,13 @@ async fn commit_before_expiry(
     session: &mut Session,
     response: praxis_filter::Response,
     expires: std::time::Instant,
-) -> pingora_core::Result<Option<crate::http::pingora::local_upgrade::LocalWebSocket<'_>>> {
+) -> pingora_core::Result<crate::http::pingora::local_upgrade::LocalWebSocket<'_>> {
     let commit = Box::pin(offer.commit_filtered(session, response));
-    tokio::time::timeout_at(expires.into(), commit).await.ok().transpose()
+    // A partial 101 cannot be replaced. The downstream write error prevents
+    // both a second response and the final flush on Pingora's success path.
+    tokio::time::timeout_at(expires.into(), commit)
+        .await
+        .map_err(|_| pingora_core::Error::new_down(pingora_core::ErrorType::WriteError))?
 }
 
 /// Run the bounded response hooks and reject a claim that cannot commit.
@@ -718,9 +717,15 @@ mod tests {
             headers,
         };
         let expires = tokio::time::Instant::now() + Duration::from_secs(1);
-        let result = commit_before_expiry(offer, &mut session, response, expires.into_std()).await?;
-        assert!(result.is_none());
+        let Err(error) = commit_before_expiry(offer, &mut session, response, expires.into_std()).await else {
+            return Err("stalled upgrade completed".into());
+        };
         assert_eq!(tokio::time::Instant::now(), expires);
+        let mut ctx = PingoraRequestCtx::default();
+        let failure = crate::http::pingora::handler::fail_to_proxy::execute(&mut session, &error, &mut ctx);
+        let outcome = tokio::time::timeout(Duration::from_secs(1), Box::pin(failure)).await?;
+        assert!(!outcome.can_reuse_downstream);
+        assert_eq!(outcome.error_code, 0, "do not send a second head");
         Ok(())
     }
 
