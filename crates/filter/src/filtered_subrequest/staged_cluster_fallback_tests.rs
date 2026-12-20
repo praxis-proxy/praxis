@@ -368,6 +368,20 @@ async fn admission_wait_does_not_spend_the_connect_budget() {
 }
 
 #[test]
+fn first_peer_gets_the_entire_setup_budget_including_tls() {
+    let mut peer = Ok(praxis_core::egress::PeerSpec::new(
+        SocketAddr::new(SERVING, 443),
+        true,
+        "weather.example",
+    ));
+    let budget = Duration::from_secs(10);
+    let mut remaining = Some(budget);
+    assert!(super::transport::cap_fallback_connect(&mut peer, &mut remaining, None));
+    assert_eq!(remaining, Some(budget));
+    assert_eq!(peer.unwrap().connection.total_connection_timeout, Some(budget));
+}
+
+#[test]
 fn fallback_connect_timeouts_shrink_to_the_remaining_budget() {
     let spec = || Ok(praxis_core::egress::PeerSpec::plain(SocketAddr::new(SERVING, 80)));
     let undialed = praxis_core::subrequest::RequestProgress::default();

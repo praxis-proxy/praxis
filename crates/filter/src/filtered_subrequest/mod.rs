@@ -1528,8 +1528,8 @@ impl FilteredSubrequestExecutor {
                         Err(SubRequestError::Connect("filtered_subrequest: no addresses to dial".to_owned()))
                     };
                     for (index, (address, peer)) in peers.iter_mut().enumerate() {
-                        let previous = forwarding.as_ref().map(|(_, progress)| progress);
-                        if index > 0 && !transport::cap_fallback_connect(peer, &mut connect_budget, previous) {
+                        let previous = forwarding.as_ref().filter(|_| index > 0).map(|(_, progress)| progress);
+                        if !transport::cap_fallback_connect(peer, &mut connect_budget, previous) {
                             break;
                         }
                         // Recompute the remaining budget before every fallback
@@ -1582,8 +1582,8 @@ impl FilteredSubrequestExecutor {
                 } else {
                     let mut attempt = None;
                     for (index, (address, peer)) in peers.iter_mut().enumerate() {
-                        let previous = forwarding.as_ref().map(|(_, progress)| progress);
-                        if index > 0 && !transport::cap_fallback_connect(peer, &mut connect_budget, previous) {
+                        let previous = forwarding.as_ref().filter(|_| index > 0).map(|(_, progress)| progress);
+                        if !transport::cap_fallback_connect(peer, &mut connect_budget, previous) {
                             break;
                         }
                         // Recompute the remaining budget before every fallback
