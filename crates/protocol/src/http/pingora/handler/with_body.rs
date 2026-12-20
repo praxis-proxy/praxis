@@ -535,7 +535,7 @@ impl ProxyHttp for PingoraHttpHandler {
         let span = ctx.request_span.clone();
         let _entered = span.enter();
         // A failed fresh dial has already spent this retry.
-        ctx.pending_backoff = None;
+        ctx.spend_pending_retry();
         connected_to_upstream::record_attempt_failure(e.as_ref(), ctx);
         // A truncated replay buffer means a retry would resend a partial
         // request body — refuse rather than corrupt the request upstream.
@@ -754,7 +754,7 @@ impl ProxyHttp for PingoraHttpHandler {
     {
         // A pooled session is still refundable until upstream_request_filter.
         if !reused {
-            ctx.pending_backoff = None;
+            ctx.spend_pending_retry();
         }
         if let Some(fd_admission) = ctx.fd_admission.as_mut() {
             fd_admission.connected(!reused);

@@ -2150,6 +2150,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_connect_retry_keeps_the_failed_endpoint_until_dispatch() {
+        use crate::http::pingora::handler::{health_util, retry::RetryOutcome, retry_util, upstream_peer};
+        for dispatched in [None, Some(false), Some(true)] {
+            let pipeline = retry_with_health();
+            let mut ctx = Box::pin(body_filtered_attempt(&pipeline)).await;
+            let policy = Arc::make_mut(ctx.retry_policy.as_mut().unwrap());
+            policy.retriable_conditions = vec![praxis_core::config::RetriableCondition::ConnectFailure];
+            assert!(retry_util::connect_failure_retry(
+                &mut ctx,
+                RetryOutcome::ConnectFailure
+            ));
+            if let Some(sent) = dispatched {
+                retry_util::wait_for_retry(&mut ctx, |_| ()).await.unwrap();
+                let _target = upstream_peer::prepare_attempt(&mut ctx).unwrap();
+                assert_eq!(ctx.selected_endpoint_index, Some(1));
+                if sent {
+                    ctx.spend_pending_retry();
+                }
+            }
+            ctx.record_local_expiry();
+            health_util::record_passive_health_outcome(&pipeline, None, &ctx);
+            let endpoints = pipeline.health_registry().unwrap()["web"].endpoints();
+            assert_eq!(endpoints[0].is_healthy(), dispatched == Some(true));
+            assert!(
+                endpoints[1].is_healthy(),
+                "local expiry gives the new endpoint no sample"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn resolved_retry_only_spends_its_token_if_dispatched() {
         use praxis_core::{connectivity::peer, grpc::GrpcDeadline};
 

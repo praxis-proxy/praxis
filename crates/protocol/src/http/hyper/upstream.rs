@@ -205,7 +205,7 @@ async fn select_peer(listener: &ListenerShared, flight: &mut Flight) -> Result<P
     .ok_or_else(|| local_expiry(&mut flight.ctx))?;
     check_time_left(&mut flight.ctx, local_expiry)?;
     let mut peer = resolved.map_err(|err| {
-        flight.ctx.pending_backoff = None;
+        flight.ctx.spend_pending_retry();
         Failure::peer(&err)
     })?;
     apply_overload_connection(&mut peer.connection, &listener.overload);
@@ -233,9 +233,11 @@ async fn acquire(
     peer: &PeerSpec,
 ) -> Result<HyperSession, EgressError> {
     let reservation = ctx.pending_backoff.take();
+    let failure = ctx.retry_failure_endpoint.take();
     let session = connector.connect(peer, peer.connection.connect_budget()).await?;
     if session.reused() {
         ctx.pending_backoff = reservation;
+        ctx.retry_failure_endpoint = failure;
     }
     Ok(session)
 }
@@ -320,7 +322,7 @@ async fn exchange_by_deadline(
     let result = race_deadline(deadline, Box::pin(exchange(flight, session, upload, timeouts))).await;
     if let Some(sent) = dispatched {
         if sent.load(Ordering::Acquire) {
-            flight.ctx.pending_backoff = None;
+            flight.ctx.spend_pending_retry();
         } else {
             flight.ctx.refund_pending_retry();
         }

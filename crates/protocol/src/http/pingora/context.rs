@@ -445,6 +445,9 @@ pub struct PingoraRequestCtx {
     /// Pending backoff delay to apply before the next `upstream_peer` call.
     pub pending_backoff: Option<std::time::Duration>,
 
+    /// Endpoint whose transport failure led to a retry that has yet to dispatch.
+    pub(in crate::http) retry_failure_endpoint: Option<usize>,
+
     /// SNI the failed attempt presented, kept when a retry clears
     /// `upstream_for_retry` to reselect so the next attempt presents the
     /// same name instead of deriving one from the new endpoint.
@@ -579,6 +582,12 @@ macro_rules! filter_context {
 }
 
 impl PingoraRequestCtx {
+    /// A new attempt supersedes the transport failure that prompted it.
+    pub(in crate::http) fn spend_pending_retry(&mut self) {
+        self.pending_backoff = None;
+        self.retry_failure_endpoint = None;
+    }
+
     /// Return an admission if the next attempt has yet to dispatch.
     pub(in crate::http) fn refund_pending_retry(&mut self) {
         if let Some(lease) = self.pending_backoff.take().and(self.cluster_admission.as_ref()) {
@@ -939,6 +948,7 @@ impl Default for PingoraRequestCtx {
             endpoint_lease: None,
             endpoint_reselector: None,
             pending_backoff: None,
+            retry_failure_endpoint: None,
             prior_attempt_sni: None,
             reselect_on_retry: false,
             upstream: None,

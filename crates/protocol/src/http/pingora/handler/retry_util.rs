@@ -113,7 +113,7 @@ type Expiry<E> = fn(&mut PingoraRequestCtx) -> E;
 #[cfg(any(feature = "pingora", test))]
 pub(in crate::http) fn check_deadline<E>(ctx: &mut PingoraRequestCtx, expired: Expiry<E>) -> Result<(), E> {
     check_time_left(ctx, expired)?;
-    ctx.pending_backoff = None;
+    ctx.spend_pending_retry();
     Ok(())
 }
 
@@ -198,6 +198,7 @@ pub(in crate::http) fn connect_failure_retry(ctx: &mut PingoraRequestCtx, outcom
         retry::RetryDecision::Retry { backoff } => {
             ctx.retries += 1;
             ctx.pending_backoff = Some(backoff);
+            ctx.retry_failure_endpoint = ctx.selected_endpoint_index;
             // Legacy (unconfigured) policies keep the historical
             // retry-same-endpoint behavior; only operator-configured
             // policies opt into endpoint reselection.
