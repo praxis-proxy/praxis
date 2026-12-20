@@ -96,7 +96,12 @@ impl TlsProbe {
     ) -> Result<ProbeTlsState, String> {
         let built_from_cert = tls.client_cert();
         let built_from_ca = tls.ca();
-        let connector = Arc::new(build_connector(tls, runtime_ca, version)?);
+        let connector = Arc::new(build_connector(
+            tls.verify(),
+            built_from_cert.as_deref(),
+            built_from_ca.as_deref().or(runtime_ca),
+            version,
+        )?);
         Ok(ProbeTlsState {
             connector,
             built_from_cert,
@@ -292,15 +297,16 @@ fn cached_tls(cluster: &Cluster) -> Result<CachedClusterTls, String> {
 
 /// Configure rustls with cached replacement trust and no TLS session resumption.
 fn build_connector(
-    tls: &CachedClusterTls,
-    runtime_ca: Option<&CachedCaCerts>,
+    verify: bool,
+    client: Option<&CachedClientCert>,
+    ca: Option<&CachedCaCerts>,
     version: UpstreamHttpVersion,
 ) -> Result<TlsConnector, String> {
-    let roots = Arc::new(trust_store(tls.ca().as_deref().or(runtime_ca))?);
+    let roots = Arc::new(trust_store(ca)?);
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .ok_or("TLS crypto provider is not installed")?;
-    let mut config = client_config(tls, roots, provider)?;
+    let mut config = client_config(verify, client, roots, provider)?;
     config.require_ems = true;
     config.resumption = rustls::client::Resumption::disabled();
     config.alpn_protocols = match version {
@@ -316,7 +322,8 @@ fn build_connector(
 
 /// Configure trusted server identities and optional client authentication.
 fn client_config(
-    tls: &CachedClusterTls,
+    verify: bool,
+    client: Option<&CachedClientCert>,
     roots: Arc<rustls::RootCertStore>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<rustls::ClientConfig, String> {
@@ -324,7 +331,7 @@ fn client_config(
         .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
         .map_err(|error| error.to_string())?
         .with_root_certificates(Arc::clone(&roots));
-    let mut config = match tls.client_cert() {
+    let mut config = match client {
         Some(client) => builder
             .with_client_auth_cert(
                 client
@@ -338,7 +345,7 @@ fn client_config(
             .map_err(|error| error.to_string())?,
         None => builder.with_no_client_auth(),
     };
-    if !tls.verify() {
+    if !verify {
         skip_identity_verification(&mut config, roots, provider)?;
     }
     Ok(config)
@@ -510,7 +517,7 @@ mod tests {
             (UpstreamHttpVersion::H2, vec![b"h2".to_vec()]),
             (UpstreamHttpVersion::Auto, vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
         ] {
-            let connector = build_connector(&tls, None, version)?;
+            let connector = TlsProbe::build_state(&tls, None, version)?.connector;
             assert!(
                 connector.config().require_ems,
                 "TLS 1.2 must require Extended Master Secret like upstream connections"
