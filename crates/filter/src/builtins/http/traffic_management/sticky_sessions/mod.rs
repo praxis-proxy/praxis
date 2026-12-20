@@ -52,6 +52,8 @@ use crate::{
     filter::{HttpFilter, HttpFilterContext},
 };
 
+/// Original session key for a pin the load balancer may reject after a reload.
+const META_PIN_KEY: &str = "sticky_sessions.pin_key";
 /// Metadata key for the session identifier extracted from the request.
 const META_SESSION_KEY: &str = "sticky_sessions.session_key";
 /// Maximum allowed session key length (bytes) to prevent memory exhaustion.
@@ -190,8 +192,7 @@ impl StickySessionsFilter {
 
     /// Try to route to an existing pinned endpoint for the given session.
     ///
-    /// Returns `true` if the request was routed (caller should short-circuit),
-    /// `false` if no usable binding exists.
+    /// Returns whether the load balancer has a candidate pin to check.
     fn apply_pinned_route(
         cfg: &ClusterSessionConfig,
         ctx: &mut HttpFilterContext<'_>,
@@ -338,19 +339,22 @@ impl StickySessionsFilter {
         }
     }
 
+    /// Whether this exchange reached request forwarding on `endpoint`.
+    fn forwarded_to(ctx: &HttpFilterContext<'_>, endpoint: &str) -> bool {
+        ctx.upstream_reached
+            && ctx
+                .extensions
+                .get::<crate::UpstreamForwardedEndpoint>()
+                .is_some_and(|forwarded| forwarded.0.as_ref() == endpoint)
+    }
+
     /// Handle response for header-type persistence.
     fn handle_header_response(ctx: &HttpFilterContext<'_>, store: &SessionStore, endpoint: &Arc<str>) {
-        let Some(session_key) = ctx.filter_metadata.get(META_SESSION_KEY) else {
-            return;
-        };
-        let forwarded_to_endpoint = ctx
-            .extensions
-            .get::<crate::UpstreamForwardedEndpoint>()
-            .is_some_and(|forwarded| forwarded.0 == *endpoint);
-        if !ctx.upstream_reached || !forwarded_to_endpoint {
-            return;
+        if let Some(session_key) = ctx.filter_metadata.get(META_SESSION_KEY)
+            && Self::forwarded_to(ctx, endpoint)
+        {
+            store.put(session_key, Arc::clone(endpoint));
         }
-        store.put(session_key, Arc::clone(endpoint));
     }
 }
 
@@ -394,12 +398,13 @@ impl HttpFilter for StickySessionsFilter {
             return Ok(FilterAction::Continue);
         };
 
-        if Self::apply_pinned_route(cfg, ctx, &store, &cluster_name, &session_key) {
-            return Ok(FilterAction::Continue);
-        }
-
+        let key = if Self::apply_pinned_route(cfg, ctx, &store, &cluster_name, &session_key) {
+            META_PIN_KEY
+        } else {
+            META_SESSION_KEY
+        };
         ctx.filter_metadata
-            .insert(META_SESSION_KEY, session_key)
+            .insert(key, session_key)
             .unwrap_or_else(FilterMetadata::log_loss);
 
         Ok(FilterAction::Continue)
@@ -420,6 +425,19 @@ impl HttpFilter for StickySessionsFilter {
             Some(u) => Arc::clone(&u.address),
             None => return Ok(FilterAction::Continue),
         };
+
+        // Only a strategy pick sets `lb.selected`. A valid pin needs no
+        // rewrite and a local response cannot confirm a replacement.
+        if ctx.filter_metadata.contains_key("lb.selected")
+            && let Some(key) = ctx.filter_metadata.remove(META_PIN_KEY)
+        {
+            if !Self::forwarded_to(ctx, &endpoint) {
+                return Ok(FilterAction::Continue);
+            }
+            ctx.filter_metadata
+                .insert(META_SESSION_KEY, key)
+                .unwrap_or_else(FilterMetadata::log_loss);
+        }
 
         match &cfg.persistence {
             PersistenceConfig::Cookie { .. } => Self::handle_cookie_response(cfg, ctx, &store, &endpoint),

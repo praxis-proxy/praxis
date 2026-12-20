@@ -618,6 +618,69 @@ fn cookie_response_skips_store_when_no_response_header() {
     );
 }
 
+#[tokio::test]
+async fn learn_rebinds_a_retired_pin_only_after_forwarding_to_the_replacement() -> Result<(), FilterError> {
+    let (sticky, store) = bound_learn_filter()?;
+    let retired = "127.0.0.1:8080";
+    let replacement = "127.0.0.1:8081";
+    store.put("session", Arc::from(retired));
+    let cluster = praxis_core::config::Cluster::with_defaults("backend", vec![replacement.into()]);
+    let lb = crate::LoadBalancerFilter::new(&[cluster]);
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    req.headers
+        .insert(http::header::COOKIE, http::HeaderValue::from_static("SID=session"));
+
+    for forwarded in [false, true] {
+        let mut response = crate::test_utils::make_response();
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("backend"));
+        drop(sticky.on_request(&mut ctx).await?);
+        assert_eq!(ctx.pinned_endpoint_address.as_deref(), Some(retired));
+        drop(lb.on_request(&mut ctx).await?);
+        assert_eq!(ctx.upstream_addr(), Some(replacement));
+
+        ctx.response_header = Some(&mut response);
+        if forwarded {
+            ctx.upstream_reached = true;
+            ctx.extensions
+                .insert(crate::UpstreamForwardedEndpoint(Arc::from(replacement)));
+        }
+        drop(sticky.on_response(&mut ctx).await?);
+        let expected = if forwarded { replacement } else { retired };
+        assert_eq!(store.get("session").as_deref(), Some(expected));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_response_to_a_valid_pin_does_not_undo_a_new_learn_binding() -> Result<(), FilterError> {
+    let (sticky, store) = bound_learn_filter()?;
+    let original = "127.0.0.1:8080";
+    let replacement = "127.0.0.1:8081";
+    store.put("session", Arc::from(original));
+    let cluster = praxis_core::config::Cluster::with_defaults("backend", vec![original.into()]);
+    let lb = crate::LoadBalancerFilter::new(&[cluster]);
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    req.headers
+        .insert(http::header::COOKIE, http::HeaderValue::from_static("SID=session"));
+    let mut response = crate::test_utils::make_response();
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("backend"));
+
+    drop(sticky.on_request(&mut ctx).await?);
+    drop(lb.on_request(&mut ctx).await?);
+    assert_eq!(ctx.upstream_addr(), Some(original));
+    store.put("session", Arc::from(replacement));
+
+    ctx.response_header = Some(&mut response);
+    ctx.upstream_reached = true;
+    ctx.extensions
+        .insert(crate::UpstreamForwardedEndpoint(Arc::from(original)));
+    drop(sticky.on_response(&mut ctx).await?);
+    assert_eq!(store.get("session").as_deref(), Some(replacement));
+    Ok(())
+}
+
 #[test]
 fn learn_response_repins_existing_binding_after_failover() {
     let store = SessionStore::new(100, Duration::from_secs(3600), config::EvictionPolicy::Lru);
@@ -1223,4 +1286,23 @@ async fn nested_fallback_binds_the_address_that_forwarded_the_request() {
         }
         backend.abort();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test Utilities
+// ---------------------------------------------------------------------------
+
+/// A learn-mode filter and the store shared with the next pipeline.
+type BoundLearnFilter = (Box<dyn HttpFilter>, Arc<SessionStore>);
+
+/// Bind the learn-mode fixture to its session store.
+fn bound_learn_filter() -> Result<BoundLearnFilter, FilterError> {
+    let yaml = serde_yaml::from_str(
+        "clusters: [{name: backend, type: learn, cookie_name: SID, storage: local, max_entries: 1000, ttl_secs: 3600}]",
+    )?;
+    let sticky = StickySessionsFilter::from_config(&yaml)?;
+    let stores = Arc::new(SessionStoreRegistry::new());
+    sticky.bind_session_stores(&stores);
+    let store = stores.get_or_create("backend", 1000, Duration::from_secs(3600), config::EvictionPolicy::Lru);
+    Ok((sticky, store))
 }

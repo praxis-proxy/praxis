@@ -3,7 +3,10 @@
 
 //! Resolved cluster entry: strategy, connection options, and TLS config.
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::Ordering},
+};
 
 use arc_swap::ArcSwap;
 use metrics::SharedString;
@@ -56,6 +59,9 @@ pub(crate) struct ClusterEntry {
     /// when the cluster sets no authority.
     pub(super) authority: AuthorityResolver,
 
+    /// Configured addresses that a session pin or staged callout can select.
+    endpoints: HashSet<Arc<str>>,
+
     /// Connection options derived from the cluster config.
     pub(super) opts: Arc<ConnectionOptions>,
 
@@ -99,6 +105,11 @@ pub(crate) struct ClusterEntry {
 }
 
 impl ClusterEntry {
+    /// Look up an address in this pipeline's cluster, independent of health checks.
+    pub(crate) fn endpoint(&self, address: &str) -> Option<&Arc<str>> {
+        self.endpoints.get(address)
+    }
+
     /// The fixed upstream `Host` shared by all attempts, if configured.
     #[cfg(feature = "chain-binding")]
     pub(crate) fn fixed_authority(&self) -> Option<&str> {
@@ -330,16 +341,7 @@ fn sni_candidate(host: &str) -> Option<&str> {
 /// address the authority is taken from, cannot be parsed as a valid HTTP
 /// authority.
 pub(crate) fn build_cluster_entry(cluster: &Cluster) -> Result<ClusterEntry, FilterError> {
-    let endpoints = build_weighted_endpoints(cluster);
-    let total_weight: u32 = endpoints.iter().map(|ep| ep.weight).sum();
-    debug!(
-        cluster = %cluster.name,
-        endpoints = endpoints.len(),
-        total_weight,
-        "cluster registered"
-    );
-
-    let strategy = Arc::new(build_strategy(&cluster.load_balancer_strategy, endpoints));
+    let (strategy, endpoints) = build_selection(cluster);
     let retry_policy = Arc::new(cluster.retry_policy.clone().unwrap_or_else(RetryPolicy::legacy_default));
     let retry_state = Arc::new(
         ClusterRetryState::new(retry_policy.retry_budget.as_ref()).with_max_concurrent(cluster.max_connections),
@@ -347,6 +349,7 @@ pub(crate) fn build_cluster_entry(cluster: &Cluster) -> Result<ClusterEntry, Fil
     Ok(ClusterEntry {
         name: Arc::clone(&cluster.name),
         authority: AuthorityResolver::build(cluster)?,
+        endpoints,
         opts: Arc::new(ConnectionOptions::from(cluster)),
         strategy,
         tls: build_cached_tls(cluster)?,
@@ -361,6 +364,22 @@ pub(crate) fn build_cluster_entry(cluster: &Cluster) -> Result<ClusterEntry, Fil
         panic_mode_logged: std::sync::atomic::AtomicBool::new(false),
         default_reselector: std::sync::OnceLock::new(),
     })
+}
+
+/// Resolve strategy picks and session pins against the same endpoint addresses.
+fn build_selection(cluster: &Cluster) -> (Arc<Strategy>, HashSet<Arc<str>>) {
+    let endpoints = build_weighted_endpoints(cluster);
+    let total_weight: u32 = endpoints.iter().map(|ep| ep.weight).sum();
+    debug!(
+        cluster = %cluster.name,
+        endpoints = endpoints.len(),
+        total_weight,
+        "cluster registered"
+    );
+
+    let addresses = endpoints.iter().map(|ep| Arc::clone(&ep.address)).collect();
+    let strategy = Arc::new(build_strategy(&cluster.load_balancer_strategy, endpoints));
+    (strategy, addresses)
 }
 
 /// Pre-cache TLS material for a cluster, failing closed on unreadable material.

@@ -463,15 +463,11 @@ impl HttpFilter for LoadBalancerFilter {
         // Session affinity: a preceding filter pinned an endpoint address.
         // Build a proper Upstream with the cluster's TLS and connection options.
         if let Some(pinned_addr) = ctx.pinned_endpoint_address.take() {
-            // Health state is built from the cluster's configured endpoints,
-            // so an unknown index means the pinned address left the cluster
-            // (e.g. a config reload); fall through to normal selection rather
-            // than routing to a removed endpoint. Recording the index also
-            // lets passive health checks observe pinned traffic.
-            let pinned_index = health.and_then(|h| h.endpoint_index(&pinned_addr));
-            if health.is_none() || pinned_index.is_some() {
+            // Health tracks top-level clusters, which may omit or differ from
+            // the inline cluster that serves this request.
+            if entry.endpoint(&pinned_addr).is_some() {
                 debug!(cluster = %cluster_name, upstream = %pinned_addr, "using pinned endpoint from session affinity");
-                ctx.selected_endpoint_index = pinned_index;
+                ctx.selected_endpoint_index = health.and_then(|state| state.endpoint_index(&pinned_addr));
                 // Known limitation: a pinned request is served directly without
                 // a retry policy, retry budget, endpoint reselector, or
                 // `max_connections` admission, so it is not retried or failed
