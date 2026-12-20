@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.96.0-alpine3.24
+FROM docker.io/library/rust:1.100.1-alpine3.24
 
 # The prebuilt h2spec conformance tool needs the glibc loader supplied by gcompat.
 RUN apk add --no-cache bash cmake curl g++ gcompat git linux-headers make musl-dev openssl openssl-dev pkgconf \
