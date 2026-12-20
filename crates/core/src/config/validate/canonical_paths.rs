@@ -266,6 +266,7 @@ fn replacement(rule: &RulePath, canonical: &str) -> String {
     let matched = rule.path.strip_suffix('/').unwrap_or(&rule.path);
     match canonicalize_path(matched, EscapedSlashes::Keep) {
         Ok(base) if rule.matcher != Matcher::Exact && base.ends_with('/') => {
+            let base = base.replace('\'', "''");
             let subtree = base.strip_suffix('/').filter(|rest| !rest.is_empty()).unwrap_or("/");
             let alternatives = if rule.matcher == Matcher::Prefix {
                 format!("use path: '{base}' for that path alone, or path_prefix: '{subtree}' for everything under it")
@@ -274,7 +275,7 @@ fn replacement(rule: &RulePath, canonical: &str) -> String {
             };
             format!("no path_prefix matches the same requests once paths are canonical; {alternatives}")
         },
-        Ok(_) | Err(_) => format!("use '{canonical}' instead"),
+        Ok(_) | Err(_) => format!("use '{}' instead", canonical.replace('\'', "''")),
     }
 }
 
@@ -428,6 +429,17 @@ mod tests {
             keep_err.contains("no path_prefix matches the same requests"),
             "keep gives the same guidance: {keep_err}"
         );
+    }
+
+    #[test]
+    fn apostrophes_are_doubled_in_yaml_path_hints() {
+        let prefix = router("path_prefix: \"/docs/O'Reilly//\"");
+        let err = load_err(&config(&[CANONICAL], &prefix));
+        assert!(err.contains("path: '/docs/O''Reilly/'"), "{err}");
+        assert!(err.contains("path_prefix: '/docs/O''Reilly'"), "{err}");
+        let exact = router("path: \"/docs//O'Reilly\"");
+        let err = load_err(&config(&[CANONICAL], &exact));
+        assert!(err.contains("use '/docs/O''Reilly' instead"), "{err}");
     }
 
     #[test]
