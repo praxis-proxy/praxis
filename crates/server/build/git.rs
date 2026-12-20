@@ -94,13 +94,26 @@ fn short_sha(mut git: Command, root: &Path) -> Option<String> {
         .map(|sha| sha.trim_end().to_owned())
 }
 
-/// Track a packed reference and its transition back to a loose one.
+/// Follow symbolic refs to the final branch, including a packed target
+/// and its transition back to a loose one.
 fn watch_branch(inputs: &mut Vec<PathBuf>, common: &Path, reference: &str) {
-    let branch = common.join("refs").join(reference);
-    if !branch.is_file() {
-        inputs.push(common.join("packed-refs"));
+    let refs = common.join("refs");
+    let mut branch = refs.join(reference);
+    while !inputs.contains(&branch) {
+        if !branch.is_file() {
+            inputs.push(common.join("packed-refs"));
+            watch_existing(inputs, &branch);
+            break;
+        }
+        inputs.push(branch.clone());
+        let Ok(content) = fs::read_to_string(&branch) else {
+            break;
+        };
+        let Some(target) = content.trim_end().strip_prefix("ref: refs/") else {
+            break;
+        };
+        branch = refs.join(target);
     }
-    watch_existing(inputs, &branch);
 }
 
 /// Watch an existing directory when a file may be created later.

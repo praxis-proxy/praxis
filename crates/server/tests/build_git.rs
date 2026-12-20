@@ -118,6 +118,25 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_branch_tracks_its_loose_or_packed_target() -> io::Result<()> {
+        let checkout = checkout()?;
+        let root = checkout.path();
+        let metadata = root.join(".git");
+        let head = metadata.join("HEAD");
+        let index = metadata.join("index");
+        let alias = metadata.join("refs/heads/main");
+        let target = metadata.join("refs/heads/topic");
+        fs::write(&alias, "ref: refs/heads/topic\n")?;
+        fs::write(&target, COMMIT)?;
+        assert_inputs(root, &[head.clone(), index.clone(), alias.clone(), target.clone()])?;
+
+        fs::remove_file(target)?;
+        let packed = metadata.join("packed-refs");
+        fs::write(&packed, format!("{COMMIT} refs/heads/topic\n"))?;
+        assert_inputs(root, &[head, index, alias, packed, metadata.join("refs/heads")])
+    }
+
+    #[test]
     fn packed_branch_tracks_commits_until_a_loose_reference_appears() -> io::Result<()> {
         let checkout = checkout()?;
         let root = checkout.path();
