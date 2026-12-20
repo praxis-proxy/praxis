@@ -888,7 +888,8 @@ pub(crate) async fn resolve_upstream_pin(
     let lead = select_preferred_address(&answers, address)?;
     let trusted = &upstream.connection.trusted_private_endpoints;
     check_answer(address, lead.ip(), allow_private, trusted)?;
-    if !answers.contains(&pin) {
+    // A pin must not hide a disallowed leading answer from the callout.
+    if super::classify_ip(&lead.ip()).is_cloud_metadata() || !answers.contains(&pin) {
         return Ok(None);
     }
     check_answer(address, pin.ip(), allow_private, trusted)?;

@@ -141,7 +141,8 @@ impl PeerSpec {
     }
 
     /// Rebuild the original peer of a session, even when DNS now lists it
-    /// beyond the fallback limit. A removed socket yields `None`.
+    /// beyond the fallback limit. A removed socket or a leading cloud
+    /// metadata address yields `None`.
     ///
     /// # Errors
     ///

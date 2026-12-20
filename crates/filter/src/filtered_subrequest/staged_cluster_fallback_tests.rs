@@ -520,4 +520,11 @@ async fn cloud_metadata_is_never_a_fallback_address() {
         .map(|(_, peer)| peer.as_ref().unwrap().address.ip())
         .collect();
     assert_eq!(dials, [REFUSING], "private opt-in never admits a metadata address");
+
+    seed_dns(host, &[IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), REFUSING]);
+    let pin = SocketAddr::new(REFUSING, 80);
+    let pinned = super::transport::build_cluster_peers(&upstream, true, deadline, Some(pin))
+        .await
+        .unwrap();
+    assert!(pinned.is_empty(), "a pin must not hide the leading metadata address");
 }
