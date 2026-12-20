@@ -460,10 +460,14 @@ mod h2 {
 
         async fn on_request_body(
             &self,
-            _context: &mut HttpFilterContext<'_>,
+            context: &mut HttpFilterContext<'_>,
             body: &mut Option<Bytes>,
             end_of_stream: bool,
         ) -> Result<FilterAction, FilterError> {
+            // The readiness probe also gets a final body callback.
+            if context.request.uri.path() != "/upload" {
+                return Ok(FilterAction::Continue);
+            }
             if let Some(release) = &self.release {
                 if end_of_stream {
                     self.started.notify_one();
