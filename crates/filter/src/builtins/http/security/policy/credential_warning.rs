@@ -17,15 +17,17 @@ use serde_json::Value;
 /// Warn once per credential header whose original value may be forwarded.
 pub(super) fn warn_on_forwarded_credentials(policy: &PolicyConfig) {
     let remedy = if policy.dispatch_mode().is_policy() {
-        "Add the header to `global.assertions.request.strip` to remove it"
+        "add it to `global.assertions.request.strip`"
     } else {
-        "Remove the header with `request_remove` in a `headers` filter after `policy`"
+        "use `request_remove` in a `headers` filter after `policy`"
     };
     for name in uncovered_headers(policy) {
         tracing::warn!(
             target: "policy.filter",
             header = %name,
-            "the caller credential may be forwarded upstream after authentication. {remedy}"
+            "the caller credential may be forwarded upstream after authentication. \
+             Removing this header also removes any delegated token written to it. \
+             If delegation does not use this header, {remedy}"
         );
     }
 }

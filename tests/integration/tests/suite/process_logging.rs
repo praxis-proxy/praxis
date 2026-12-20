@@ -191,9 +191,10 @@ fn policy_validation_warns_with_only_the_credential_header_name() {
     let logs = String::from_utf8_lossy(&output.stderr);
     let diagnostic = logs.lines().find(|line| line.contains("may be forwarded upstream"));
     assert!(
-        diagnostic
-            .is_some_and(|line| line.contains("authorization") && line.contains("global.assertions.request.strip")),
-        "the warning must name the header and the global strip setting"
+        diagnostic.is_some_and(|line| line.contains("authorization")
+            && line.contains("global.assertions.request.strip")
+            && line.contains("delegated token")),
+        "the warning must identify the header, strip setting and effect on delegated tokens"
     );
     assert!(!logs.contains(marker), "diagnostics must omit credential values");
 }

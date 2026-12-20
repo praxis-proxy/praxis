@@ -408,12 +408,13 @@ pub(super) enum ResponseCustomState {
 /// See [Header assertions].
 ///
 /// At load, `policy` warns when an authentication resolver reads a credential
-/// from a header outside `global.assertions.request`. Add the named header to
-/// `global.assertions.request.strip` to remove it before forwarding. The check
-/// considers conditional authentication branches. A configured delegator
-/// removes caller credentials only when it attaches a token. The warning
-/// includes the header name and removal guidance. With `dispatch: hooks`,
-/// use `request_remove` in a `headers` filter after `policy`.
+/// from a header outside `global.assertions.request`. The check includes
+/// conditional authentication branches. A delegator removes caller credentials
+/// only when it attaches a token. Before stripping a header, check whether
+/// delegation writes to it. Request assertions and later filters can also
+/// remove the delegated token. If delegation does not use that header, add it
+/// to `global.assertions.request.strip`. With `dispatch: hooks`, use
+/// `request_remove` in a `headers` filter after `policy`.
 ///
 /// Request correlation is captured at this filter's first head, request, or body
 /// callback and reused in response hooks. `request.trace_id` prefers the
