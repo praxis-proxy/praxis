@@ -467,19 +467,27 @@ async fn server_trust_hostname_and_h2_alpn_fail_closed() -> Result<(), FilterErr
     let certs = gen_test_certs();
     let wrong_ca = gen_test_certs();
     let server = Server::start(Some(acceptor(&certs, false, true)?), false).await?;
-    for (ca, name) in [(&wrong_ca, "localhost"), (&certs, "wrong.example")] {
+    let trusted = tls_config(&certs, None, "localhost");
+    let client = GrpcCluster::new(ClusterRef::resolve(&config(&server.address.to_string(), &trusted)?)?)?;
+    let (sender, mut replies) = open(&client).await?;
+    sender.send("trusted".to_owned()).await?;
+    assert_eq!(next(&mut replies).await?, Some("trusted".to_owned()));
+    drop((sender, replies));
+    for (ca, name, expected) in [
+        (&wrong_ca, "localhost", "BadSignature"),
+        (&certs, "wrong.example", "not valid for name"),
+    ] {
         let client = GrpcCluster::new(ClusterRef::resolve(&config(
             &server.address.to_string(),
             &tls_config(ca, None, name),
         )?)?)?;
-        assert!(rpc_fails(&client).await);
+        let error = rpc_error(&client).await.ok_or("untrusted server was accepted")?;
+        assert!(error.contains(expected), "unexpected trust error: {error}");
     }
     let server = Server::start(Some(acceptor(&certs, false, false)?), false).await?;
-    let client = GrpcCluster::new(ClusterRef::resolve(&config(
-        &server.address.to_string(),
-        &tls_config(&certs, None, "localhost"),
-    )?)?)?;
-    assert!(rpc_fails(&client).await, "TLS without h2 must not downgrade");
+    let client = GrpcCluster::new(ClusterRef::resolve(&config(&server.address.to_string(), &trusted)?)?)?;
+    let error = rpc_error(&client).await.ok_or("TLS without h2 must not downgrade")?;
+    assert!(error.contains("requires TLS ALPN h2"), "unexpected ALPN error: {error}");
     Ok(())
 }
 
@@ -862,13 +870,19 @@ async fn next(stream: &mut tonic::Streaming<String>) -> Result<Option<String>, F
 
 /// TLS 1.3 failures may surface while opening or reading the RPC.
 async fn rpc_fails(client: &GrpcCluster) -> bool {
-    match open(client).await {
-        Err(error) => !error.is::<tokio::time::error::Elapsed>(),
+    rpc_error(client).await.is_some()
+}
+
+/// The failure an RPC reports, ignoring a hang so a regression cannot pass as a rejection.
+async fn rpc_error(client: &GrpcCluster) -> Option<String> {
+    let error = match open(client).await {
+        Err(error) => error,
         Ok((sender, mut response)) => {
             drop(sender);
-            matches!(next(&mut response).await, Err(error) if !error.is::<tokio::time::error::Elapsed>())
+            next(&mut response).await.err()?
         },
-    }
+    };
+    (!error.is::<tokio::time::error::Elapsed>()).then(|| error.to_string())
 }
 
 /// Allow the HTTP/2 driver to observe cancellation and drop its request body.
