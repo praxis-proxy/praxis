@@ -153,14 +153,14 @@ impl ReloadSet {
     }
 
     /// Reload the material, returning whether all of it loaded.
-    fn reload(&self) -> bool {
+    fn reload(&self, inputs: &mut Vec<Option<[u8; 32]>>) -> bool {
         match self {
             Self::Server(server) => {
                 let cert_ok = reload_cert(&server.current, &server.pair);
                 let verifier_ok = reload_client_verifier(server.verifier.as_ref());
                 cert_ok && verifier_ok
             },
-            Self::Upstream(upstream) => reload_upstream(upstream),
+            Self::Upstream(upstream) => reload_upstream(upstream, inputs),
         }
     }
 
@@ -507,7 +507,9 @@ async fn drain_and_debounce(
 
 /// Reloads and records a digest baseline that matches what the load installed.
 ///
-/// Digests are taken before and after the load. When they differ, a file
+/// Upstream loads hash the exact buffers passed to the PEM parsers. This
+/// catches a transient rotation even if the files roll back during parsing.
+/// Server loads use the pre-load hashes. If either differs from disk, a file
 /// changed while it was being read, so no baseline is recorded and the caller
 /// schedules another reload. Recording the pre-load digests would leave a
 /// baseline for bytes that were never installed, and the next poll would skip
@@ -526,14 +528,17 @@ async fn reload_tracked_with<AfterLoad: FnOnce()>(
     file_hashes: &mut Vec<Option<[u8; 32]>>,
     after_load: AfterLoad,
 ) -> bool {
-    let before = watched_file_hashes(set).await;
-    if !reload_with_backoff(set, backoff_ms) {
+    let mut loaded = match set {
+        ReloadSet::Server(_) => watched_file_hashes(set).await,
+        ReloadSet::Upstream(_) => Vec::new(),
+    };
+    if !reload_with_backoff(set, backoff_ms, &mut loaded) {
         return false;
     }
     after_load();
     let after = watched_file_hashes(set).await;
-    if before == after {
-        *file_hashes = after;
+    if loaded == after {
+        *file_hashes = loaded;
         true
     } else {
         tracing::debug!("watched files changed during the reload; scheduling another");
@@ -544,8 +549,8 @@ async fn reload_tracked_with<AfterLoad: FnOnce()>(
 /// Reload the watched material and update `backoff_ms`, returning whether it
 /// loaded. A failure is retried on the backoff timer, so a file caught
 /// mid-write heals without waiting for the next change.
-fn reload_with_backoff(set: &ReloadSet, backoff_ms: &mut u64) -> bool {
-    let reloaded = set.reload();
+fn reload_with_backoff(set: &ReloadSet, backoff_ms: &mut u64, loaded: &mut Vec<Option<[u8; 32]>>) -> bool {
+    let reloaded = set.reload(loaded);
     *backoff_ms = next_backoff(reloaded, *backoff_ms);
     if !reloaded {
         tracing::warn!(
@@ -720,15 +725,15 @@ fn verifier_extra_dirs(reload: Option<&ClientVerifierReload>) -> Vec<PathBuf> {
 /// leaves both slots on their previous values, so the proxy never serves a
 /// half-applied rotation while the retry backoff waits for the files to
 /// heal.
-fn reload_upstream(upstream: &UpstreamReload) -> bool {
-    let identity = match load_identity(upstream) {
+fn reload_upstream(upstream: &UpstreamReload, loaded: &mut Vec<Option<[u8; 32]>>) -> bool {
+    let identity = match load_identity(upstream, loaded) {
         Ok(identity) => identity,
         Err(error) => {
             tracing::warn!(error = %error, "upstream client certificate reload failed, keeping previous material");
             return false;
         },
     };
-    let ca = match load_ca(upstream) {
+    let ca = match load_ca(upstream, loaded) {
         Ok(ca) => ca,
         Err(error) => {
             tracing::warn!(error = %error, "upstream CA bundle reload failed, keeping previous material");
@@ -750,6 +755,12 @@ fn reload_upstream(upstream: &UpstreamReload) -> bool {
     true
 }
 
+/// Use the same digest as the polling path on a loader's in-memory input.
+fn input_digest(input: &[u8]) -> Option<[u8; 32]> {
+    let digest = openssl::hash::hash(openssl::hash::MessageDigest::sha256(), input).ok()?;
+    digest.as_ref().try_into().ok()
+}
+
 /// Keep the existing allocation and converted material across unchanged polls.
 fn same_identity(current: &CachedClientCert, next: &CachedClientCert) -> bool {
     current.cert_der() == next.cert_der()
@@ -765,11 +776,18 @@ fn same_identity(current: &CachedClientCert, next: &CachedClientCert) -> bool {
 /// or parsed.
 ///
 /// [`TlsError`]: crate::TlsError
-fn load_identity(upstream: &UpstreamReload) -> Result<Option<Arc<CachedClientCert>>, TlsError> {
+fn load_identity(
+    upstream: &UpstreamReload,
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Result<Option<Arc<CachedClientCert>>, TlsError> {
     let Some((cert_path, key_path)) = upstream.paths.client_identity() else {
         return Ok(None);
     };
-    CachedClientCert::from_pem_files(cert_path, key_path).map(|material| Some(Arc::new(material)))
+    CachedClientCert::from_pem_files_observed(cert_path, key_path, |cert, key| {
+        loaded.push(input_digest(cert));
+        loaded.push(input_digest(key));
+    })
+    .map(|material| Some(Arc::new(material)))
 }
 
 /// Load the rotated CA bundle; `Ok(None)` when none is watched.
@@ -779,11 +797,15 @@ fn load_identity(upstream: &UpstreamReload) -> Result<Option<Arc<CachedClientCer
 /// Returns [`TlsError`] when the CA file cannot be read or parsed.
 ///
 /// [`TlsError`]: crate::TlsError
-fn load_ca(upstream: &UpstreamReload) -> Result<Option<Arc<CachedCaCerts>>, TlsError> {
+fn load_ca(
+    upstream: &UpstreamReload,
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Result<Option<Arc<CachedCaCerts>>, TlsError> {
     let Some(ca_path) = upstream.paths.ca_path() else {
         return Ok(None);
     };
-    CachedCaCerts::from_pem_file(ca_path).map(|material| Some(Arc::new(material)))
+    CachedCaCerts::from_pem_file_observed(ca_path, |ca| loaded.push(input_digest(ca)))
+        .map(|material| Some(Arc::new(material)))
 }
 
 // -----------------------------------------------------------------------------
@@ -976,7 +998,21 @@ mod tests {
         let before_identity = identity_slot.load_full();
         let before_ca = ca_slot.load_full();
 
-        assert!(reload_upstream(&upstream), "an unchanged first poll succeeds");
+        let mut loaded = Vec::new();
+        assert!(
+            reload_upstream(&upstream, &mut loaded),
+            "an unchanged first poll succeeds"
+        );
+        let files = || {
+            upstream
+                .paths
+                .watched()
+                .iter()
+                .map(|path| file_digest(path))
+                .collect::<Vec<_>>()
+        };
+        let initial = files();
+        assert_eq!(loaded, initial);
         assert!(Arc::ptr_eq(&before_identity, &identity_slot.load_full()));
         assert!(Arc::ptr_eq(&before_ca, &ca_slot.load_full()));
 
@@ -987,7 +1023,7 @@ mod tests {
         std::fs::copy(&rotated.key_path, &key_path).expect("rotate the key");
         std::fs::write(&ca_path, "not a CA").expect("break the CA");
         assert!(
-            !reload_upstream(&upstream),
+            !reload_upstream(&upstream, &mut Vec::new()),
             "a half-readable rotation must fail the reload"
         );
         assert!(
@@ -1002,7 +1038,13 @@ mod tests {
         // Repairing the CA publishes both materials together.
         let replacement = crate::test_utils::gen_ca_file();
         std::fs::copy(&replacement.ca_path, &ca_path).expect("repair the CA");
-        assert!(reload_upstream(&upstream), "a fully readable rotation must succeed");
+        loaded.clear();
+        assert!(
+            reload_upstream(&upstream, &mut loaded),
+            "a fully readable rotation must succeed"
+        );
+        assert_ne!(loaded, initial, "a transient load cannot claim the old baseline");
+        assert_eq!(loaded, files(), "use only the bytes installed by this load");
         assert!(
             !Arc::ptr_eq(&before_identity, &identity_slot.load_full()),
             "the repaired rotation must publish the identity"

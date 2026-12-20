@@ -111,6 +111,14 @@ fn keys_match_error_detail(error: &rustls::Error) -> String {
 pub(crate) fn load_cert_and_key(
     pair: &CertKeyPair,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
+    load_cert_and_key_observed(pair, |_, _| {})
+}
+
+/// Let a watcher fingerprint exactly the PEM input consumed by this load.
+pub(crate) fn load_cert_and_key_observed(
+    pair: &CertKeyPair,
+    observe: impl FnOnce(&[u8], &[u8]),
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
     let cert_pem = Zeroizing::new(std::fs::read(&pair.cert_path).map_err(|err| TlsError::FileLoadError {
         path: pair.cert_path.clone(),
         detail: format!("failed to read cert: {err}"),
@@ -121,6 +129,7 @@ pub(crate) fn load_cert_and_key(
         detail: format!("failed to read key: {err}"),
     })?);
 
+    observe(&cert_pem, &key_pem);
     let certs = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| TlsError::FileLoadError {

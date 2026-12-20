@@ -178,8 +178,15 @@ impl CachedCaCerts {
     ///
     /// [`TlsError`]: crate::TlsError
     pub fn from_pem_file(ca_path: &str) -> Result<Self, TlsError> {
+        Self::from_pem_file_observed(ca_path, |_| {})
+    }
+
+    /// Expose the CA input to the watcher before parsing it.
+    pub(crate) fn from_pem_file_observed(ca_path: &str, observe: impl FnOnce(&[u8])) -> Result<Self, TlsError> {
+        let pem = read_pem_file(ca_path)?;
+        observe(&pem);
         let mut roots = rustls::RootCertStore::empty();
-        let certs = load_and_validate_certs(ca_path, "CA")?
+        let certs = parse_and_validate_certs(ca_path, &pem, "CA")?
             .into_iter()
             .enumerate()
             .filter_map(|(index, der)| {
@@ -321,6 +328,15 @@ impl CachedClientCert {
     ///
     /// [`TlsError`]: crate::TlsError
     pub fn from_pem_files(cert_path: &str, key_path: &str) -> Result<Self, TlsError> {
+        Self::from_pem_files_observed(cert_path, key_path, |_, _| {})
+    }
+
+    /// Expose the identity input to the watcher before parsing it.
+    pub(crate) fn from_pem_files_observed(
+        cert_path: &str,
+        key_path: &str,
+        observe: impl FnOnce(&[u8], &[u8]),
+    ) -> Result<Self, TlsError> {
         // Same parsing and key-match checks the listener path runs, so a
         // pair that could never complete an upstream handshake fails at
         // config time rather than on the first connection.
@@ -330,7 +346,7 @@ impl CachedClientCert {
             key_path: key_path.to_owned(),
             server_names: Vec::new(),
         };
-        let (certs, key) = crate::setup::loader::load_cert_and_key(&pair)?;
+        let (certs, key) = crate::setup::loader::load_cert_and_key_observed(&pair, observe)?;
         let cert_der: Vec<Vec<u8>> = certs.iter().map(|cert| cert.to_vec()).collect();
         let key_der = Zeroizing::new(key.secret_der().to_vec());
         crate::setup::loader::certify(certs, key, &pair)?;
@@ -482,11 +498,11 @@ fn validate_ca_der(der: &[u8], roots: &mut rustls::RootCertStore) -> Result<(), 
         .map_err(|error| error.to_string())
 }
 
-/// Read a PEM certificate file, parse its certificates, and validate
+/// Parse a PEM certificate bundle and validate
 /// that at least one is present.
-fn load_and_validate_certs(path: &str, context: &str) -> Result<Vec<Vec<u8>>, TlsError> {
+fn parse_and_validate_certs(path: &str, pem: &[u8], context: &str) -> Result<Vec<Vec<u8>>, TlsError> {
     tracing::debug!(path, context, "loading certificates");
-    let certs = parse_cert_pem(path)?;
+    let certs = parse_cert_pem(path, pem)?;
     if certs.is_empty() {
         return Err(TlsError::FileLoadError {
             path: path.to_owned(),
@@ -496,12 +512,11 @@ fn load_and_validate_certs(path: &str, context: &str) -> Result<Vec<Vec<u8>>, Tl
     Ok(certs)
 }
 
-/// Read a PEM certificate file and return DER-encoded certificate bytes.
-fn parse_cert_pem(cert_path: &str) -> Result<Vec<Vec<u8>>, TlsError> {
+/// Return the DER-encoded certificate bytes in a PEM bundle.
+fn parse_cert_pem(cert_path: &str, pem: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
     use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
-    let pem = read_pem_file(cert_path)?;
-    CertificateDer::pem_slice_iter(&pem)
+    CertificateDer::pem_slice_iter(pem)
         .map(|item| item.map(|cert| cert.to_vec()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| TlsError::FileLoadError {
