@@ -36,6 +36,7 @@ jobs:
     # run needs roughly twice that.
     timeout-minutes: 240
     permissions:
+      actions: read
       contents: read
     env:
       CARGO_NET_RETRY: "5"
@@ -44,6 +45,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check baseline handling
+        run: python3 -B -m unittest discover -s tests -p test_benchmark_baseline.py
 
       - name: Set up Rust
         uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
@@ -81,15 +85,17 @@ jobs:
           # Walk back through the recent successful runs to the newest that
           # still has a baseline artifact.
           artifact_id=""
-          for run_id in $(gh api "repos/${REPO}/actions/workflows/benchmarks.yaml/runs?branch=main&status=success&per_page=20" \
-              --jq '.workflow_runs[].id'); do
+          run_ids=$(gh api "repos/${REPO}/actions/workflows/benchmarks.yaml/runs?branch=main&status=success&per_page=20" \
+            --jq '.workflow_runs[].id')
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
             artifact_id=$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts" \
               --jq '[.artifacts[] | select(.name == "benchmark-baseline" and .expired == false)][0].id // empty')
             if [ -n "$artifact_id" ]; then
               echo "comparing against the baseline from run ${run_id}"
               break
             fi
-          done
+          done <<< "$run_ids"
           if [ -z "$artifact_id" ]; then
             echo "no earlier run has a baseline; this run's results become the baseline"
             echo "status=missing" >> "$GITHUB_OUTPUT"
@@ -121,6 +127,7 @@ jobs:
         env:
           THRESHOLD: ${{ env.THRESHOLD }}
         run: |
+          set -o pipefail
           cargo run --locked --offline -p xtask -- benchmark compare \
             baseline.yaml benchmark-results.yaml \
             --threshold "$THRESHOLD" | tee compare-output.txt
@@ -135,12 +142,12 @@ jobs:
             echo '```'
             if [ "${{ steps.compare.outcome }}" = "failure" ]; then
               echo ""
-              echo "> **Warning**: Regression detected. Review results for CI noise vs genuine regression."
+              echo "> **Warning**: Comparison failed. Check the table for regressions and the logs for errors."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload baseline
-        if: steps.compare.outcome != 'failure'
+        if: steps.baseline.outputs.status == 'missing' || steps.compare.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-baseline
