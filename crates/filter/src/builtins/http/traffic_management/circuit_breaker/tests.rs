@@ -990,7 +990,7 @@ async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
             1,
             "pending response hook must still own the half-open token"
         );
-        assert_eq!(breaker.inner.state(), praxis_core::circuit::CircuitState::HalfOpen);
+        assert_eq!(breaker.inner.state(), CircuitState::HalfOpen);
         match tokio::time::timeout(Duration::from_secs(2), worker)
             .await
             .unwrap()
