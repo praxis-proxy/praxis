@@ -3,10 +3,7 @@
 
 //! Early responses must not leave uploads on connections offered for reuse.
 
-use std::{
-    convert::Infallible,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{convert::Infallible, sync::atomic::AtomicUsize};
 
 use http_body_util::Empty;
 use tokio::{
