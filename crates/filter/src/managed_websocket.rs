@@ -203,6 +203,16 @@ pub trait ManagedWebSocketIo: Send {
     /// # Errors
     /// Returns an error if the message is rejected or cannot be sent.
     async fn send(&mut self, message: ManagedWebSocketMessage) -> Result<(), FilterError>;
+
+    /// Deliver a message within the same operation budget as the upstream work.
+    /// The protocol relay drops expired queued messages and closes the transport
+    /// if it cannot finish an in-progress frame by the deadline.
+    ///
+    /// # Errors
+    /// Returns an error on timeout, rejection or transport failure.
+    async fn send_until(&mut self, message: ManagedWebSocketMessage, deadline: Instant) -> Result<(), FilterError> {
+        tokio::time::timeout_at(deadline.into(), self.send(message)).await?
+    }
 }
 
 /// An owned application selected during handshake admission.

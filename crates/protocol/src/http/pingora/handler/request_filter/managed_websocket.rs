@@ -376,12 +376,8 @@ async fn relay(
             return Some(CloseCode::Away);
         };
         match event {
-            Ok(ReadEvent::Outbound(Some((message, receipt)))) => {
-                let Ok(result) = tokio::time::timeout(WRITE_LIMIT, wire.send(message)).await else {
-                    return Some(CloseCode::Error);
-                };
-                let _sent = receipt.send(result);
-                if wire.is_terminal() {
+            Ok(ReadEvent::Outbound(Some(request))) => {
+                if !write_message(wire, request).await {
                     return Some(CloseCode::Error);
                 }
             },
@@ -419,7 +415,36 @@ fn is_session_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 /// Application write and its completion receipt.
-type WriteRequest = (Message, oneshot::Sender<tungstenite::Result<()>>);
+#[derive(Debug)]
+struct WriteRequest {
+    /// Complete message waiting for transport capacity.
+    message: Message,
+    /// Absolute operation cutoff, when the caller supplies one.
+    deadline: Option<tokio::time::Instant>,
+    /// Dropped by an application that cancels its send.
+    receipt: oneshot::Sender<tungstenite::Result<()>>,
+}
+
+/// Return whether the relay may continue. The codec marks an interrupted
+/// write terminal because the peer may already have received a partial frame.
+async fn write_message(wire: &mut WebSocketSession<'_>, request: WriteRequest) -> bool {
+    let WriteRequest {
+        message,
+        deadline,
+        mut receipt,
+    } = request;
+    let now = tokio::time::Instant::now();
+    let limit = now.checked_add(WRITE_LIMIT).unwrap_or(now);
+    let expires = deadline.map_or(limit, |deadline| deadline.min(limit));
+    let result = tokio::select! {
+        biased;
+        () = receipt.closed() => return !wire.is_terminal(),
+        () = tokio::time::sleep_until(expires) => Err(tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into())),
+        result = wire.send(message), if now < expires => result,
+    };
+    let _sent = receipt.send(result);
+    !wire.is_terminal()
+}
 
 /// Bounded application-side message I/O.
 struct ApplicationIo {
@@ -448,13 +473,37 @@ impl ManagedWebSocketIo for ApplicationIo {
     }
 
     async fn send(&mut self, message: ManagedWebSocketMessage) -> Result<(), FilterError> {
+        self.enqueue(message, None).await
+    }
+
+    async fn send_until(
+        &mut self,
+        message: ManagedWebSocketMessage,
+        deadline: std::time::Instant,
+    ) -> Result<(), FilterError> {
+        let expires = deadline.into();
+        tokio::time::timeout_at(expires, self.enqueue(message, Some(expires))).await?
+    }
+}
+
+impl ApplicationIo {
+    /// Enqueue a frame with its operation deadline and await transport completion.
+    async fn enqueue(
+        &mut self,
+        message: ManagedWebSocketMessage,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), FilterError> {
         let message = match message {
             ManagedWebSocketMessage::Text(text) => Message::text(text),
             ManagedWebSocketMessage::Binary(bytes) => Message::Binary(bytes),
         };
         let (receipt, written) = oneshot::channel();
         self.outgoing
-            .send((message, receipt))
+            .send(WriteRequest {
+                message,
+                deadline,
+                receipt,
+            })
             .await
             .map_err(|_closed| SessionClosed)?;
         Ok(written.await.map_err(|_closed| SessionClosed)??)
@@ -583,6 +632,48 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn application_send_carries_its_cutoff_into_the_queue() -> Result<(), FilterError> {
+        let (_inbound, incoming) = mpsc::channel(1);
+        let (outgoing, mut outbound) = mpsc::channel(1);
+        let mut io = ApplicationIo { incoming, outgoing };
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        let message = ManagedWebSocketMessage::Text("queued".to_owned());
+        assert!(io.send_until(message, expires.into_std()).await.is_err());
+        let queued = outbound.try_recv()?;
+        assert_eq!(queued.deadline, Some(expires));
+        assert!(queued.receipt.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_writes_skip_queued_frames_and_end_partial_writes() -> Result<(), FilterError> {
+        let (mut client, server) = tokio::io::duplex(2048);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let mut wire = WebSocketSession::new(LocalWebSocket::commit(&mut session).await?);
+        let started = tokio::time::Instant::now();
+        let (receipt, written) = oneshot::channel();
+        let expired = WriteRequest {
+            message: Message::text("expired"),
+            deadline: Some(started),
+            receipt,
+        };
+        assert!(write_message(&mut wire, expired).await);
+        assert!(written.await?.is_err());
+        let (receipt, written) = oneshot::channel();
+        let blocked = WriteRequest {
+            message: Message::binary(vec![1; 8192]),
+            deadline: Some(started + Duration::from_secs(1)),
+            receipt,
+        };
+        assert!(!write_message(&mut wire, blocked).await);
+        assert!(written.await?.is_err());
+        assert_eq!(started.elapsed().as_secs(), 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_wire_write_ends_relay_with_error() -> Result<(), FilterError> {
         let (mut client, server) = tokio::io::duplex(2048);
@@ -594,7 +685,13 @@ mod tests {
         let (inbound, _incoming) = mpsc::channel(1);
         let (outgoing, mut outbound) = mpsc::channel(1);
         let (receipt, written) = oneshot::channel();
-        outgoing.send((Message::text("reply"), receipt)).await?;
+        outgoing
+            .send(WriteRequest {
+                message: Message::text("reply"),
+                deadline: None,
+                receipt,
+            })
+            .await?;
         assert_eq!(relay(&mut wire, &inbound, &mut outbound).await, Some(CloseCode::Error));
         assert!(written.await?.is_err());
         Ok(())

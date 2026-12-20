@@ -135,7 +135,9 @@ reload applies new limits to new sessions only.
 
 An application calls `ManagedWebSocketContext::operation_deadline` once when
 an operation starts and uses that deadline for dispatch, streaming, and
-delivery. Session expiry caps it. `session_deadline` returns the expiry itself.
+delivery. Pass it to `io.send_until(message, deadline)`. The relay discards
+expired queued messages and closes the transport if a frame times out during
+a write. Session expiry caps the deadline. `session_deadline` returns the expiry itself.
 When racing an operation against `closed`, check `closed` first: both can
 become ready at expiry.
 

@@ -246,7 +246,7 @@ mod managed {
                         pending.extend_from_slice(&chunk);
                         while let Some(end) = pending.windows(2).position(|bytes| bytes == b"\n\n") {
                             let event = pending.drain(..end + 2).collect::<Vec<_>>();
-                            io.send(Text(String::from_utf8(event).unwrap())).await?;
+                            io.send_until(Text(String::from_utf8(event).unwrap()), deadline).await?;
                         }
                     }
                     Ok(())
