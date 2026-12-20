@@ -4,55 +4,60 @@ How YAML configuration becomes a running filter pipeline, and how filters
 pass results to branch conditions. For design principles and protocol
 adapters, see the [Architecture Overview](overview.md).
 
+Compare the public and internal listeners in [`composed-chains.yaml`][composed]
+to see how they share chains. For named rejoin targets, follow along with
+[`branch-chains.yaml`][branches].
+
+[composed]: ../../examples/configs/pipeline/composed-chains.yaml
+[branches]: ../../examples/configs/pipeline/branch-chains.yaml
+
 ## Terminology
 
 | Term | Definition |
 |------|-----------|
-| **Filter** | A processing unit implementing `HttpFilter` or `TcpFilter`. Runs once per request. |
+| **Filter** | A set of hooks implementing `HttpFilter` or `TcpFilter`. |
 | **Chain** | A named, reusable group of filters defined in YAML under `filter_chains`. Chains are a config-only concept. |
 | **Pipeline** | The runtime execution list: a flat `Vec<PipelineFilter>` built by concatenating one or more chains. |
 | **Branch** | A conditional diversion within a pipeline, triggered by a filter's result output. |
 
 ## The Two Meanings of "Name"
 
-Branch chain configuration uses two kinds of name, and mixing them up is the
-most common misconfiguration.
+Branch conditions identify the filter that produced a result by type.
+A named `rejoin` identifies one filter entry in the pipeline.
 
 | Concept | Source | Example | Used by |
 |---------|--------|---------|---------|
 | Type name | `HttpFilter::name()` return value | `"guardrails"` | `on_result.filter` in branch conditions |
 | Entry name | `name:` field on a filter entry | `name: routing` | `rejoin` targets in branch chains |
 
-For example, a router filter with `name: routing` has type name `"router"`
-and entry name `"routing"`: a branch condition uses `filter: router`, and a
-rejoin target uses `rejoin: routing`.
+In `branch-chains.yaml`, the `router` filter has `name: routing`. The
+`shortcut_to_routing` branch uses `rejoin: routing` to target that entry.
 
 ## How Chains Become a Pipeline
 
-Chains exist only in configuration. At startup, the chains a listener
-references are concatenated into one flat pipeline:
+At startup, Praxis concatenates each listener's chains in the order listed.
+In `branch-chains.yaml`, the `web` listener runs the filters in `preprocessing`
+before those in `main`.
 
 ```text
-YAML config
-  filter_chains:
-    - name: security       [ip_acl, cors]
-    - name: routing        [router, load_balancer]
-
-  listeners:
-    - name: web
-      filter_chains: [security, routing]
-
+filter_chains: [preprocessing, main]
         |
         |  resolve_pipelines()   (crates/server/src/pipelines.rs)
         v
-
-FilterPipeline.filters = [ip_acl, cors, router, load_balancer]
+FilterPipeline.filters = [
+    cors, forwarded_headers, headers,                                    # preprocessing
+    request_id, headers, headers, headers, headers, router, load_balancer # main
+]
 ```
 
-Chain boundaries disappear at runtime, so nothing records which chain a
-filter came from. Filter entry names span the whole pipeline: a branch in the
-"security" chain can rejoin at a filter named `routing` in the "routing"
-chain.
+The `shortcut_to_routing` branch in `preprocessing` targets `routing` in
+`main` because both chains share one pipeline. The jump requires the host
+filter to emit the result `status: fast_path`. The example's `headers`
+filter only adds `X-Preprocess`, so the branch stays inactive.
+
+Each named rejoin target must be unique across all chains the listener
+references. A second entry named `routing` would fail the build with
+`rejoin target 'routing' is ambiguous`.
 
 The construction sequence in `crates/server/src/pipelines.rs`:
 
@@ -67,21 +72,21 @@ The construction sequence in `crates/server/src/pipelines.rs`:
 
 ## Filter Execution Order
 
-**Request phase**: filters run forward, index 0 to N.
-
-**Response phase**: filters run in reverse, index N
-to 0. Only filters that ran during the
-request phase run in the response phase.
-
-**Body phases**: request body filters run forward,
-response body filters run in reverse. Filters that
-returned `BodyDone` are skipped on subsequent body
-chunks.
+Request filters run forward, from index 0 to N. Response filters run in
+reverse, from N to 0. Only filters that ran in the request phase can run in
+the response phase.
 
 ```text
 Request:   [F0] -> [F1] -> [F2] -> [F3] -> upstream
-Response:  [F3] <- [F2] <- [F1] <- [F0] <- upstream
+Response:  [F0] <- [F1] <- [F2] <- [F3] <- upstream
 ```
+
+An HTTP body can arrive in several chunks. For each chunk, the pipeline
+calls eligible `on_request_body` hooks in forward order or `on_response_body`
+hooks in reverse order. A hook can return `BodyDone` when it needs no more
+data. The pipeline skips that filter for the remaining chunks of the attempt.
+On retry, Pingora clears the request body completion marks before replaying
+chunks. See [Body Buffering](body-buffering.md) for delivery modes.
 
 [Life of a Request](life-of-a-request.md) walks through every step.
 
@@ -172,8 +177,8 @@ Condition syntax is in
 
 ### Body-phase conditions in StreamBuffer mode
 
-Body-inspecting filters use `BodyMode::StreamBuffer`, so their body hooks
-run in pre-read, before the request phase. There, a body filter's
+When the planner selects `BodyMode::StreamBuffer`, body hooks run in
+pre-read, before the request phase. There, a body filter's
 `conditions.headers` are evaluated against the *effective* request headers:
 the original request overlaid with headers that earlier pre-read filters
 promoted from the body (in prior passes and earlier in the same pass).
