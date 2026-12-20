@@ -422,8 +422,9 @@ The `logging` hook records the outcome of every completed request:
 
 1. Looks up the cluster name and selected endpoint index from the context.
 2. Gets the `ClusterHealthEntry` from the pipeline's health registry.
-3. Counts upstream errors and status >= 500 as failures, everything else as
-   success.
+3. Skips a 508 loop response unless a separate upstream error occurs.
+   Upstream errors and other statuses >= 500 count as failures. A retry
+   starts with no response status from the previous attempt.
 4. Calls `record_failure` or `record_success` with the configured threshold.
    When consecutive failures reach `passive_unhealthy_threshold`, the
    endpoint is marked unhealthy; when consecutive successes reach

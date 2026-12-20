@@ -954,6 +954,20 @@ mod tests {
     }
 
     #[test]
+    fn passive_health_counts_a_transport_failure_after_loop_headers() {
+        let (pipeline, mut ctx) = make_passive_scenario(Some(1), Some(1));
+        let entry = pipeline.health_registry().unwrap().get("test-cluster").unwrap();
+        ctx.upstream_response_status = Some(508);
+        let mut error = make_error();
+        error.as_down();
+        health_util::record_passive_health(&pipeline, Some(&error), &ctx);
+        assert!(entry.endpoints()[0].is_healthy());
+        error.as_up();
+        health_util::record_passive_health(&pipeline, Some(&error), &ctx);
+        assert!(!entry.endpoints()[0].is_healthy());
+    }
+
+    #[test]
     fn passive_health_ignores_loop_responses_without_resetting_failures() {
         let (pipeline, mut ctx) = make_passive_scenario(Some(2), Some(1));
         let entry = pipeline.health_registry().unwrap().get("test-cluster").unwrap();

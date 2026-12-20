@@ -75,8 +75,10 @@ pub(in crate::http) fn record_passive_health_outcome(
     // after endpoint selection, which would otherwise record a spurious
     // observation against the untouched endpoint and skew a real failure
     // streak.
-    // A forwarding loop is request-specific. Preserve the existing health streak.
-    if !ctx.upstream_contacted || ctx.upstream_response_status == Some(508) {
+    // A loop response alone says nothing about the endpoint. A separate
+    // upstream error while reading its body still counts as a failure.
+    let loop_response = ctx.upstream_response_status == Some(508);
+    if !ctx.upstream_contacted || (loop_response && error != Some(ErrorOrigin::Other)) {
         return;
     }
     let upstream_failed = ctx.upstream_response_status.is_some_and(|status| status >= 500);
