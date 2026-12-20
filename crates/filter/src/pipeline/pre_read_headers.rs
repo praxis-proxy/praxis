@@ -196,16 +196,25 @@ mod tests {
     use super::{PreReadHeaderMode, PreReadHeaderPass, PreReadRequestHeaders};
     use crate::{
         TrustedHeaderMutation,
+        condition::{ConditionError, HeaderSource as _},
+        context::EffectiveHeaders,
         test_utils::{make_filter_context, make_request},
     };
 
+    /// Both condition lookups must identify the same ambiguous header.
+    fn assert_ambiguous(effective: &EffectiveHeaders<'_, '_>, name: &HeaderName) {
+        assert!(
+            matches!(effective.header(name), Err(ConditionError::AmbiguousHeader { header }) if header == *name),
+            "value lookup must reject conflicting values for {name}"
+        );
+        assert!(
+            matches!(effective.contains(name), Err(ConditionError::AmbiguousHeader { header }) if header == *name),
+            "presence lookup must reject conflicting values for {name}"
+        );
+    }
+
     #[test]
     fn conditions_see_only_the_surviving_values_in_the_snapshot() -> Result<(), &'static str> {
-        use crate::{
-            condition::{ConditionError, HeaderSource as _},
-            context::EffectiveHeaders,
-        };
-
         let mut request = make_request(Method::POST, "/");
         let name = HeaderName::from_static("x-locale");
         request.headers.insert(name.clone(), HeaderValue::from_static("en"));
@@ -216,14 +225,7 @@ mod tests {
             .pre_read_mutations
             .push(TrustedHeaderMutation::Add(name.clone(), "fr".to_owned()));
         pass.headers.commit_hook(pass.ctx);
-        assert!(matches!(
-            EffectiveHeaders(pass.ctx).header(&name),
-            Err(ConditionError::AmbiguousHeader { header }) if header == name
-        ));
-        assert!(matches!(
-            EffectiveHeaders(pass.ctx).contains(&name),
-            Err(ConditionError::AmbiguousHeader { header }) if header == name
-        ));
+        assert_ambiguous(&EffectiveHeaders(pass.ctx), &name);
 
         let opaque = HeaderValue::from_bytes(&[0xFF]).map_err(|_error| "invalid fixture")?;
         for value in [opaque, HeaderValue::from_static("es")] {
