@@ -500,6 +500,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_after_checkout_refunds_only_a_pooled_retry() {
+        use pingora_proxy::ProxyHttp as _;
+        use praxis_core::grpc::GrpcDeadline;
+
+        let handler = handler_for_retry_tests();
+        for reused in [true, false] {
+            let (state, mut ctx) = retry_util::deadline_tests::retry_context(Duration::ZERO);
+            assert!(state.try_admit_retry());
+            assert!(state.try_admit_retry());
+            ctx.retries = 1;
+            ctx.upstream_for_retry = Some(Upstream {
+                address: Arc::from("127.0.0.1:8080"),
+                connection: Arc::default(),
+                tls: None,
+                authority: None,
+                base_path: None,
+            });
+            let (_client, stream) = tokio::io::duplex(1024);
+            let mut session = pingora_proxy::Session::new_h1(Box::new(stream));
+            let peer = handler.upstream_peer(&mut session, &mut ctx).await.unwrap();
+            handler
+                .connected_to_upstream(&mut session, reused, &peer, 0, None, &mut ctx)
+                .await
+                .unwrap();
+            ctx.extensions
+                .insert(GrpcDeadline::new(std::time::Instant::now(), false, true));
+            let mut req = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
+            let result = handler.upstream_request_filter(&mut session, &mut req, &mut ctx).await;
+            assert!(result.is_err());
+            assert!(ctx.local_deadline_expired);
+            assert_eq!(state.budget().available(), u64::from(reused));
+        }
+    }
+
+    #[tokio::test]
     async fn the_last_attempt_still_falls_back() {
         use pingora_proxy::ProxyHttp as _;
 

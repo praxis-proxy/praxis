@@ -142,7 +142,8 @@ pub(super) async fn execute(ctx: &mut PingoraRequestCtx) -> pingora_core::Result
     Arc::make_mut(&mut connection).limit_connect_to(dial.remaining.min(remaining));
     let mut peer = peer_at(target.upstream, &connection, dial.address)?;
     observe_dial(ctx, remaining, &connection);
-    super::retry_util::check_deadline(ctx, local_expiry)?;
+    // Checkout may reuse a connection without dispatching the retry.
+    super::retry_util::check_time_left(ctx, local_expiry)?;
     // Mark when this dial's TCP connect completes, so a failure after it (in
     // the TLS handshake) is not taken for a dead address.
     let probe = ctx.tcp_connect_probe.insert(super::retry::TcpConnectProbe::default());
