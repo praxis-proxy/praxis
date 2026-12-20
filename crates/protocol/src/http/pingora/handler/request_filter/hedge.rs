@@ -445,7 +445,13 @@ async fn run_attempt(plan: Box<AttemptPlan>, address: Arc<str>, is_primary: bool
     {
         *slot = Some(miss);
     }
-    observe(plan.as_ref(), address.as_ref(), attempt.status, transport_fault);
+    observe(
+        plan.cluster.as_ref(),
+        plan.health.as_ref(),
+        address.as_ref(),
+        attempt.status,
+        transport_fault,
+    );
     attempt
 }
 
@@ -570,8 +576,14 @@ fn subrequest_from(plan: &AttemptPlan, authority: Option<http::HeaderValue>) -> 
 /// sees only the winner. A 5xx or a connect, I/O, or deadline miss is
 /// recorded here because that hook never sees the losing attempt. An error
 /// the endpoint did not cause is not recorded.
-fn observe(plan: &AttemptPlan, address: &str, status: Option<u16>, transport_fault: bool) {
-    let Some(cluster) = plan.cluster.as_ref() else {
+fn observe(
+    cluster: Option<&Arc<str>>,
+    registry: Option<&HealthRegistry>,
+    address: &str,
+    status: Option<u16>,
+    transport_fault: bool,
+) {
+    let Some(cluster) = cluster else {
         return;
     };
     let endpoint_fault = match status {
@@ -579,7 +591,7 @@ fn observe(plan: &AttemptPlan, address: &str, status: Option<u16>, transport_fau
         None => transport_fault,
     };
     if endpoint_fault
-        && let Some(health) = plan.health.as_ref().and_then(|registry| registry.get(cluster.as_ref()))
+        && let Some(health) = registry.and_then(|entries| entries.get(cluster.as_ref()))
         && let Some(idx) = health.endpoint_index(address)
     {
         super::super::health_util::record_hedge_attempt(health.as_ref(), cluster, idx, true);
@@ -879,6 +891,28 @@ fn client_status(status: Option<u16>) -> u16 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_hedge_ignores_a_loop_but_counts_an_endpoint_failure() {
+        use praxis_core::health::{ClusterHealthEntry, EndpointHealth};
+
+        let cluster = Arc::<str>::from("backup");
+        let address = "10.0.0.1:80";
+        let health = Arc::new(ClusterHealthEntry::new(
+            vec![EndpointHealth::new()],
+            vec![Arc::from(address)],
+            Some(1),
+            Some(1),
+        ));
+        let registry: HealthRegistry = Arc::new(std::collections::HashMap::from([(
+            Arc::clone(&cluster),
+            Arc::clone(&health),
+        )]));
+        observe(Some(&cluster), Some(&registry), address, Some(508), false);
+        assert!(health.endpoints().first().unwrap().is_healthy());
+        observe(Some(&cluster), Some(&registry), address, Some(503), false);
+        assert!(!health.endpoints().first().unwrap().is_healthy());
+    }
 
     #[test]
     fn accept_sse_in_later_field_stays_streaming() {
