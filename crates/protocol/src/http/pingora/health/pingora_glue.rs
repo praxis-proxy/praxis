@@ -99,6 +99,14 @@ impl ServeHttp for PingoraHealthService {
 impl ServeHttp for PingoraAdminService {
     /// Serve one request on the admin listener.
     async fn response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
+        if let Some(lifecycle) = &self.lifecycle {
+            // Pingora drops the request header after writing this response,
+            // before it waits for another request on a keep-alive connection.
+            http_session
+                .req_header_mut()
+                .extensions_mut()
+                .insert(lifecycle.track_work());
+        }
         self.respond(http_session).await
     }
 }
@@ -112,7 +120,8 @@ impl ServeHttp for PingoraAdminService {
 /// When `admin_addr` is loopback, requests with a non-loopback `Host` are
 /// rejected. Register recorder upkeep separately if `/api/stats` is enabled.
 pub fn add_admin_api(runtime: &mut PingoraServerRuntime, admin_addr: &str, options: AdminEndpointOptions) {
-    add_admin_api_to_pingora_server(runtime.server_mut(), admin_addr, options);
+    let lifecycle = runtime.lifecycle();
+    register_admin(runtime.server_mut(), admin_addr, options, Some(lifecycle));
 }
 
 /// Add the health and metrics listener on the runtime, installing the
@@ -194,9 +203,20 @@ pub fn add_prometheus_upkeep(runtime: &mut PingoraServerRuntime, recorder: Prome
 /// When `admin_addr` is loopback, requests with a non-loopback `Host` are
 /// rejected. Register recorder upkeep separately if `/api/stats` is enabled.
 pub fn add_admin_api_to_pingora_server(server: &mut Server, admin_addr: &str, options: AdminEndpointOptions) {
+    register_admin(server, admin_addr, options, None);
+}
+
+/// Register the runtime's lifecycle only on listeners owned by that runtime.
+fn register_admin(
+    server: &mut Server,
+    admin_addr: &str,
+    options: AdminEndpointOptions,
+    lifecycle: Option<LifecycleHandle>,
+) {
     let verbose = options.verbose;
     let require_loopback_host = admin_host::is_loopback_host(admin_addr);
-    let admin = PingoraAdminService::from_options(admin_addr, options);
+    let mut admin = PingoraAdminService::from_options(admin_addr, options);
+    admin.lifecycle = lifecycle;
     let mut service = Service::new("admin".to_owned(), admin);
     service.add_tcp(admin_addr);
     info!(

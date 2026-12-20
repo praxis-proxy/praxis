@@ -308,6 +308,9 @@ pub struct AdminEndpointOptions {
 ///
 /// [`respond`]: PingoraAdminService::respond
 pub struct PingoraAdminService {
+    /// Runtime drain for active admin requests, absent on a standalone server.
+    #[cfg(feature = "pingora")]
+    pub(super) lifecycle: Option<LifecycleHandle>,
     /// Shared health registry for per-cluster status reporting.
     health_registry: Option<HealthRegistry>,
 
@@ -351,6 +354,8 @@ impl PingoraAdminService {
             log_level,
             require_loopback_host: false,
             stats,
+            #[cfg(feature = "pingora")]
+            lifecycle: None,
             legacy_probe_warning_logged: AtomicBool::new(false),
         }
     }
@@ -1281,6 +1286,26 @@ mod tests {
         let svc = PingoraAdminService::new(None, Some(registry.clone()), None, None, None, false)
             .require_loopback_host(require_loopback_host);
         (svc, registry)
+    }
+
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn admin_keeps_the_drain_until_the_response_is_written() {
+        use pingora_core::apps::http_app::ServeHttp as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut admin = PingoraAdminService::new(None, None, None, None, None, false);
+        admin.lifecycle = Some(LifecycleHandle::new());
+        let (mut client, server) = tokio::io::duplex(2048);
+        client
+            .write_all(b"GET /api/log-level HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = pingora_core::protocols::http::ServerSession::new_http1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        let _response = admin.response(&mut session).await;
+        let extensions = session.req_header_mut().extensions_mut();
+        assert!(extensions.get::<tokio::sync::watch::Receiver<bool>>().is_some());
     }
 
     /// Serve one raw HTTP request through `svc` over an in-memory stream.
