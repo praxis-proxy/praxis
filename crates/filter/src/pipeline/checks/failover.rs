@@ -215,7 +215,11 @@ fn top_level_edges(
     for branch in &pf.branches {
         let branch_seen = chain_exit(&branch.filters, carry, precedence);
         match branch.rejoin {
-            RejoinTarget::Next => carry = carry || branch_seen.unwrap_or(false),
+            RejoinTarget::Next => match branch_seen {
+                Some(seen) => carry = seen,
+                None if branch.condition.is_none() => return,
+                None => {},
+            },
             RejoinTarget::Terminal if branch.condition.is_none() => return,
             RejoinTarget::Terminal => {},
             RejoinTarget::SkipTo(target) | RejoinTarget::ReEnter(target) => {
@@ -254,6 +258,7 @@ fn nested_branches_exit(branches: &[ResolvedBranch], entry: bool, precedence: &P
         let Some(current) = carry else { break };
         let branch_seen = chain_exit(&branch.filters, current, precedence);
         match branch.rejoin {
+            RejoinTarget::Next if branch.condition.is_none() => carry = branch_seen,
             RejoinTarget::Next => carry = join(carry, branch_seen),
             RejoinTarget::Terminal => {
                 if branch.condition.is_none() {
@@ -269,4 +274,44 @@ fn nested_branches_exit(branches: &[ResolvedBranch], entry: bool, precedence: &P
         }
     }
     join(exit, carry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::tests::{conditional_branch, make_branch_with_filters, make_condition, make_terminal_branch},
+        *,
+    };
+    use crate::pipeline::test_filters::noop_filter;
+
+    #[test]
+    fn terminal_descendant_stops_failover_ordering_only_on_taken_paths() {
+        for depth in 1..=2 {
+            for conditional in [false, true] {
+                let mut child = noop_filter("request_id");
+                child.branches.push(make_terminal_branch("stop", vec![]));
+                for _ in 1..depth {
+                    let mut parent = noop_filter("wrapper");
+                    parent.branches.push(make_branch_with_filters("nested", vec![child]));
+                    child = parent;
+                }
+                let mut breaker = noop_filter("circuit_breaker");
+                breaker.conditions.push(make_condition());
+                breaker.branches.push(if conditional {
+                    conditional_branch("optional", vec![child], RejoinTarget::Next)
+                } else {
+                    make_branch_with_filters("always", vec![child])
+                });
+                let hit = source_may_precede_sink(
+                    &[breaker, noop_filter("load_balancer")],
+                    &|pf| pf.filter.name() == "circuit_breaker",
+                    &|pf| pf.filter.name() == "load_balancer",
+                );
+                assert_eq!(
+                    hit, conditional,
+                    "only a skipped branch reaches the load balancer, depth {depth}"
+                );
+            }
+        }
+    }
 }
