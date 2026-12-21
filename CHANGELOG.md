@@ -91,13 +91,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   to load. Uncharged, for now: event streams, a request that ends before its
   response body does (such as a client disconnect), a response over
   `max_buffer_bytes`, and extra hedge or retry attempts.
-- Background job runtime: filters can submit fire-and-forget async work
-  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
-  bounded channel and fixed worker pool with per-job timeouts, runs on a
-  dedicated thread, and discards queued jobs at shutdown. Running async jobs
-  get until the cleanup deadline. Submission is opt-in per listener via
-  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
-  and job outcome reporting are tracked in #1816 and #1815 (#807).
+- Filters can submit background work through `HttpFilterContext.job_handle`
+  on listeners with `job_queue` (#807). Use `submit` for fire-and-forget work
+  or `submit_tracked` for a receipt with the job ID and a single result.
+  It reports success, failure, timeout, cancellation or a worker panic in
+  builds that unwind (#1815). The fixed worker pool discards queued jobs at
+  shutdown and gives running jobs until the cleanup deadline. Changes to
+  `jobs:` require a restart. See #1816 for the queued-byte limit.
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it

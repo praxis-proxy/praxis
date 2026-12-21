@@ -86,7 +86,7 @@ Options are in
 | ------ | ------------- |
 | [admin-interface.yaml](configs/operations/admin-interface.yaml) | Exposes separate admin API and health/metrics listeners |
 | [admin-kv-store.yaml](configs/operations/admin-kv-store.yaml) | Serves runtime key-value stores on the admin API for an application that embeds Praxis and registers the stores in code |
-| [background-jobs.yaml](configs/operations/background-jobs.yaml) | Enable the background job runtime so filters can submit fire-and-forget async work (response storage, deferred webhooks) without blocking the request path |
+| [background-jobs.yaml](configs/operations/background-jobs.yaml) | Run background work and let filters observe the result after the request ends |
 | [composition-config.yaml](configs/operations/composition-config.yaml) | Bundles a listener as the distribution default for offline configuration dumps |
 | [container-default.yaml](configs/operations/container-default.yaml) | Default config for containerized deployments |
 | [drain-handoff.yaml](configs/operations/drain-handoff.yaml) | Readiness-first SIGTERM handoff: `/ready` reports draining immediately while the listener keeps accepting for `shutdown_drain_delay_secs`, then closes existing HTTP/1 connections cleanly |
