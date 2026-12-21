@@ -48,12 +48,25 @@ pub(super) async fn write_response_prefixes(
     if !praxis_filter::limits_download(&ctx.extensions) {
         return Ok(());
     }
-    if !super::bandwidth::ensure_final_head(session, ctx).await? {
-        return Ok(());
-    }
     // StreamBuffer will emit these bytes at release or EOF. Its earlier grants
     // must still be present when the accumulated body reaches the writer.
-    if end || ctx.response_body_buffer.is_none() || body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+    let delivering = end || ctx.response_body_buffer.is_none() || body.as_ref().is_some_and(|chunk| !chunk.is_empty());
+    if delivering {
+        // The pipeline has already approved this delivery, so committing the
+        // head here cannot race a body-phase rejection anymore.
+        if !super::bandwidth::ensure_final_head(session, ctx).await? {
+            return Ok(());
+        }
+    } else if session.response_header_hold() {
+        // The head is held while a bounded buffer still accumulates: writing
+        // the paced head now would commit the status before the body filters
+        // can still reject the whole response. The first delivered chunk or
+        // end of stream writes it instead.
+        return Ok(());
+    } else if !super::bandwidth::ensure_final_head(session, ctx).await? {
+        return Ok(());
+    }
+    if delivering {
         write_chunk(session, &mut ctx.extensions, body.take(), false).await?;
     }
     if end {

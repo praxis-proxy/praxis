@@ -510,8 +510,10 @@ async fn invalid_kept_or_removed_subtrees_prevent_redaction_and_capture() -> Res
             let mut body = Some(input.clone());
             let mut ctx = crate::test_utils::make_filter_context(&req);
             let action = filter.on_response_body(&mut ctx, &mut body, true).await?;
-            let bad_request = matches!(action, FilterAction::Reject(reply) if reply.status == 400);
-            assert!(bad_request, "expected rejection for {input:?}");
+            // A malformed upstream response blames the upstream (500), not
+            // the client (400): the json_body blame split.
+            let rejected = matches!(action, FilterAction::Reject(reply) if reply.status == 500);
+            assert!(rejected, "expected rejection for {input:?}");
             assert_eq!(body, Some(input));
             assert_eq!(ctx.filter_metadata.get("captured"), None);
         }
@@ -1514,10 +1516,15 @@ async fn content_types_set_but_response_ops_empty_passes_through() {
 }
 
 /// Apply the same invalid-UTF-8 policy oracle to request and response hooks.
-fn assert_invalid_utf8_policy(mode: &str, action: Result<FilterAction, crate::FilterError>) {
+///
+/// The expected status blames the body's sender: 400 for a malformed request,
+/// 500 for a malformed upstream response.
+fn assert_invalid_utf8_policy(mode: &str, expected_status: u16, action: Result<FilterAction, crate::FilterError>) {
     match mode {
         "continue" => assert!(matches!(action, Ok(FilterAction::Continue))),
-        "reject" => assert!(matches!(action, Ok(FilterAction::Reject(r)) if r.status == 400)),
+        "reject" => {
+            assert!(matches!(action, Ok(FilterAction::Reject(r)) if r.status == expected_status));
+        },
         "error" => {
             action.expect_err("invalid UTF-8 must return a filter error");
         },
@@ -1539,13 +1546,13 @@ async fn invalid_utf8_obeys_request_and_response_failure_policies() {
             .expect("entry must fit in the filter's metadata");
         let mut request = Some(original.clone());
         let action = filter.on_request_body(&mut ctx, &mut request, true).await;
-        assert_invalid_utf8_policy(mode, action);
+        assert_invalid_utf8_policy(mode, 400, action);
         assert_eq!(request.as_ref(), Some(&original));
         assert_eq!(ctx.filter_metadata.get("trusted"), Some("keep"));
 
         let mut response = Some(original.clone());
         let action = filter.on_response_body(&mut ctx, &mut response, true).await;
-        assert_invalid_utf8_policy(mode, action);
+        assert_invalid_utf8_policy(mode, 500, action);
         assert_eq!(response.as_ref(), Some(&original));
         assert_eq!(ctx.filter_metadata.get("trusted"), Some("keep"));
     }
