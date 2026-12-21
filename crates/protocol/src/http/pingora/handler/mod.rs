@@ -305,10 +305,7 @@ fn build_http_proxy_service(
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<OverloadProxyService, praxis_core::ProxyError> {
-    crate::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline.load())?;
-    #[cfg(feature = "local-http")]
-    crate::http::local::require_supported_adapter(&pipeline.load())
-        .map_err(|error| praxis_core::ProxyError::Config(error.to_string()))?;
+    crate::http::validate_pipeline_support(&listener.name, Some(listener.protocol), &pipeline.load())?;
     let downstream_read_timeout = listener.downstream_read_timeout_ms.map(Duration::from_millis);
     let downstream_keepalive_timeout_secs = listener
         .downstream_keepalive_timeout_ms

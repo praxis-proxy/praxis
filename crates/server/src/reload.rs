@@ -212,10 +212,9 @@ pub(crate) fn reload_pipelines(
     };
 
     // Reject unsupported candidate pipelines before publishing the reload.
-    #[cfg(feature = "local-http")]
     for name in new_pipelines.listener_names() {
         if let Some(slot) = new_pipelines.get(name) {
-            praxis_protocol::http::local::require_supported_adapter(&slot.load())?;
+            praxis_protocol::http::validate_local_http_support(&slot.load())?;
         }
     }
 

@@ -155,3 +155,8 @@ tracing-subscriber = { workspace = true }
 name = "local-http"
 path = "examples/local_http.rs"
 required-features = ["local-http"]
+
+# Embedders can enable local routes without enabling this crate's coordinator.
+[[test]]
+name = "local_http_admission"
+required-features = ["praxis-filter/local-http"]

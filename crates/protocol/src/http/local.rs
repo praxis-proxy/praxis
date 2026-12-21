@@ -17,19 +17,10 @@ use praxis_filter::{
     local_http::{LocalCancellation, LocalClaim, LocalHttpHandler, LocalOutcome, LocalResponse},
 };
 
+pub use super::validate_local_http_support as require_supported_adapter;
+
 /// Time to await local cleanup before continuing managed completion.
 const LOCAL_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Live adapters currently cannot install local-handler pipelines.
-///
-/// # Errors
-/// Returns an error until the adapter implements all local transport duties.
-pub fn require_supported_adapter(pipeline: &FilterPipeline) -> Result<(), FilterError> {
-    if pipeline.has_local_http_routes() {
-        return Err("local HTTP serving is unsupported by this adapter; see praxis-proxy/praxis#854".into());
-    }
-    Ok(())
-}
 
 /// Managed completion handed to the adapter once, including failed delivery.
 #[derive(Clone, Copy, Debug)]

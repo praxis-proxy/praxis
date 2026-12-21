@@ -295,12 +295,9 @@ pub(crate) fn resolve_pipelines_with_composition(
             &config.insecure_options,
             &config.clusters,
         )?;
-        praxis_protocol::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline)?;
+        praxis_protocol::http::validate_pipeline_support(&listener.name, Some(listener.protocol), &pipeline)?;
         let listener_session_stores = Arc::new(session_stores.candidate());
         pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
-        #[cfg(feature = "local-http")]
-        praxis_protocol::http::local::require_supported_adapter(&pipeline)
-            .map_err(|error| format!("listener '{}': {error}", listener.name))?;
         let listener_job_handle = if listener.job_queue.is_some() { job_handle } else { None };
         configure_pipeline(
             &mut pipeline,

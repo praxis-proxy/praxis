@@ -900,6 +900,8 @@ test-hyper: ## unit tests resolved as the hyper build
 		--features $(HYPER_FEATURES_QUALIFIED) $(_NOCAPTURE)
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-proxy-protocol --features hyper,bandwidth,local-http --lib $(_NOCAPTURE)
+	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
+		-p praxis-proxy-protocol --features hyper,praxis-filter/local-http --test local_http_admission $(_NOCAPTURE)
 
 # The suites on hyper. The proxy each suite starts in process is the hyper
 # build, and the tests that spawn the binary get the hyper binary through
@@ -1006,10 +1008,10 @@ else
 test-harness: ## shared test utility self-checks
 	cargo test -p praxis-test-utils --lib $(_NOCAPTURE)
 
-# Everything outside tests/, one pass, every feature on, then the filter and
-# core crates in their lean configs: the full feature set compiles out the
-# tests that only exist without `policy-engine` or `upstream-binding`, so
-# nothing else ever runs them.
+# Everything outside tests/, one pass, every feature on, then adapter admission
+# with only the filter's local HTTP feature, and lean filter and core builds.
+# The full feature set compiles out tests that only exist without
+# `policy-engine` or `upstream-binding`, so nothing else ever runs them.
 test-unit: ## everything outside tests/, all features, plus lean runs
 	$(call require-features,$(UNIT_FEATURES))
 	cargo test --workspace --features $(UNIT_FEATURES) \
@@ -1022,6 +1024,7 @@ test-unit: ## everything outside tests/, all features, plus lean runs
 		--exclude praxis-test-utils \
 		--exclude praxis-tests-benches \
 		$(_NOCAPTURE)
+	cargo test -p praxis-proxy-protocol --features praxis-filter/local-http --test local_http_admission $(_NOCAPTURE)
 	cargo test -p praxis-proxy-filter --no-default-features $(_NOCAPTURE)
 	cargo test -p praxis-proxy-core --no-default-features $(_NOCAPTURE)
 

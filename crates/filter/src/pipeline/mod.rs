@@ -329,6 +329,24 @@ impl FilterPipeline {
         )
     }
 
+    /// Whether this pipeline or an embedded pipeline owns local HTTP routes.
+    /// Adapters can check this even when built without the local coordinator.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "local-http"),
+        expect(clippy::unused_self, reason = "builds without local HTTP have no routes")
+    )]
+    pub fn has_local_http_routes(&self) -> bool {
+        #[cfg(feature = "local-http")]
+        {
+            self.nested_local_routes || local_validation::owns_routes(&self.filters)
+        }
+        #[cfg(not(feature = "local-http"))]
+        {
+            false
+        }
+    }
+
     /// Whether this pipeline requires downstream managed WebSocket admission.
     #[must_use]
     #[cfg_attr(

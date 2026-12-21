@@ -178,17 +178,10 @@ impl ListenerPipelines {
     /// ```
     pub fn swap(&self, listener_name: &str, new_pipeline: Arc<FilterPipeline>) {
         if let Some(slot) = self.pipelines.get(listener_name) {
-            if let Err(error) = crate::http::validate_managed_websocket_support(
-                listener_name,
-                self.protocol(listener_name),
-                &new_pipeline,
-            ) {
+            if let Err(error) =
+                crate::http::validate_pipeline_support(listener_name, self.protocol(listener_name), &new_pipeline)
+            {
                 tracing::warn!(%error, "refusing incompatible listener pipeline");
-                return;
-            }
-            #[cfg(feature = "local-http")]
-            if let Err(error) = crate::http::local::require_supported_adapter(&new_pipeline) {
-                tracing::warn!(listener = listener_name, %error, "refusing incompatible listener pipeline");
                 return;
             }
             slot.store(new_pipeline);

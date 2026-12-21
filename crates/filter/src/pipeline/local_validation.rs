@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Whether a route exists anywhere, including forbidden branch subtrees.
-fn owns_routes(filters: &[PipelineFilter]) -> bool {
+pub(super) fn owns_routes(filters: &[PipelineFilter]) -> bool {
     filters.iter().any(|filter| {
         matches!(&filter.filter, AnyFilter::Http(http) if !http.local_http_routes().is_empty())
             || filter.branches.iter().any(|branch| owns_routes(&branch.filters))
@@ -24,11 +24,6 @@ fn owns_routes(filters: &[PipelineFilter]) -> bool {
     reason = "pipeline concerns are split across modules"
 )]
 impl FilterPipeline {
-    /// Whether this pipeline or an embedded pipeline owns local routes.
-    pub fn has_local_http_routes(&self) -> bool {
-        self.nested_local_routes || owns_routes(&self.filters)
-    }
-
     /// Enforce local safety even when ordering/security checks are skipped.
     ///
     /// # Errors
