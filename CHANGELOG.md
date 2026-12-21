@@ -19,13 +19,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Experimental `path-normalization` feature: HTTP listeners take
+  `path_normalization: none | canonical` (default `none`) and
+  `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP
+  listeners. A `canonical` listener refuses, at load and on reload, a router,
+  `head_classifier` or `when`/`unless` rule path that is not already
+  canonical, and the error gives the spelling to use. Request paths are not
+  rewritten yet, and listeners that leave `path_normalization` unset are not
+  checked, so existing configs load unchanged. Startup and reload warn for
+  each `none` listener with path rules, since encoded and dot-segment
+  spellings can bypass them, and list the noncanonical router rules a
+  `canonical` listener skips behind a rewrite.
+
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,
   escapes of unreserved characters decoded, other escapes in uppercase hex,
   and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
   segment, or an escaped slash under `EscapedSlashes::Reject` has no
-  canonical form. Nothing calls them yet, so request handling and config
-  loading are unchanged.
+  canonical form. Opted-in listeners check rule paths at load and on reload.
+  Request handling is unchanged.
 
 - MCP entity request policies can match the classified tool name, prompt name,
   or resource URI and the JSON-RPC request ID (#1273).

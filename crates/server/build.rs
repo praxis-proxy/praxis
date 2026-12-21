@@ -260,12 +260,15 @@ fn emit_version_env() {
     println!("cargo:rustc-env=PRAXIS_VERSION={version}");
     println!("cargo:rustc-env=PRAXIS_POLICY_FEATURES={}", policy_features());
     println!("cargo:rustc-env=PRAXIS_NETWORK_BACKEND={}", network_backend());
-    let udp = if cfg!(feature = "udp-proxy") {
-        "enabled"
-    } else {
-        "disabled"
-    };
+    let udp = enabled_or_disabled(cfg!(feature = "udp-proxy"));
     println!("cargo:rustc-env=PRAXIS_UDP_PROXY={udp}");
+    let paths = enabled_or_disabled(cfg!(feature = "path-normalization"));
+    println!("cargo:rustc-env=PRAXIS_PATH_NORMALIZATION={paths}");
+}
+
+/// The word `praxis --version` prints for a feature that is `on` or off.
+fn enabled_or_disabled(on: bool) -> &'static str {
+    if on { "enabled" } else { "disabled" }
 }
 
 /// The network backend this build compiled in, `hyper` or `pingora`, which

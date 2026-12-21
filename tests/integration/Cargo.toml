@@ -82,6 +82,8 @@ bandwidth = ["praxis/bandwidth"]
 forward-proxy = ["praxis/forward-proxy"]
 # Off by default; runs the background-jobs example test against a proxy built with it.
 jobs-config = ["praxis/jobs-config"]
+# Off by default; checks rule paths against listener path settings across a reload.
+path-normalization = ["praxis/path-normalization", "praxis-test-utils/path-normalization"]
 # Functional coverage for the embedded runtime-services example.
 runtime-services = ["praxis/runtime-services"]
 # Offline fallback selection and downstream validation.
