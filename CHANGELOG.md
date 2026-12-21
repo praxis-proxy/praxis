@@ -40,7 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keeps its signature and does not check `fallback_cluster`. Pipeline
   validation rejects `credential_injection` ahead of a load balancer that can
   fail over, and the load balancer answers 503 rather than fail over with a
-  credential queued for the routed cluster. It also rejects a
+  credential queued for the routed cluster. A failed-over request that a
+  branch then routes to a third cluster also gets 503. Validation also rejects a
   `circuit_breaker` for a routed cluster ahead of such a load balancer, and
   warns when the breaker covers only the fallback. `sticky_sessions` reads the
   session key with the effective cluster's config after a failover.

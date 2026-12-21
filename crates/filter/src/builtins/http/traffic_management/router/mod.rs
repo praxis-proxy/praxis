@@ -34,9 +34,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::header::HeaderName;
 use praxis_core::config::{PathMatch, Route};
-#[cfg(feature = "upstream-binding")]
-use tracing::warn;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 #[cfg(feature = "router-json-aliases")]
 use self::config::{
@@ -335,19 +333,40 @@ impl RouterFilter {
             );
             return FilterAction::Reject(Rejection::status(500));
         }
+        let cluster = match effective_cluster(ctx, &resolved.route.cluster) {
+            Ok(cluster) => cluster,
+            Err(rejection) => return FilterAction::Reject(rejection),
+        };
         ctx.metrics_route = Some(resolved.metrics_label.clone());
-        // A branch can revisit this route with the backup address already
-        // selected. Name the backup again: a route to another cluster may
-        // have replaced it since the failover.
-        let backup = ctx
-            .extensions
-            .get::<crate::extensions::FailoverOrigin>()
-            .filter(|origin| ctx.upstream.is_some() && origin.routed == resolved.route.cluster)
-            .map(|origin| Arc::clone(&origin.fallback));
-        ctx.cluster = Some(backup.unwrap_or_else(|| Arc::clone(&resolved.route.cluster)));
+        ctx.cluster = Some(cluster);
         ctx.route_retry_policy = resolved.retry_policy.as_ref().map(Arc::clone);
         ctx.hedge_policy = resolved.hedge_policy.as_ref().map(Arc::clone);
         FilterAction::Continue
+    }
+}
+
+/// The cluster that serves a request matched to `routed`.
+///
+/// A branch can run the router again after a failover, with the backup's
+/// address already selected. The backup keeps serving its own route. A route to
+/// any other cluster is refused: later filters would act for that cluster, and
+/// `credential_injection` would send its secret to the backup.
+fn effective_cluster(ctx: &HttpFilterContext<'_>, routed: &Arc<str>) -> Result<Arc<str>, Rejection> {
+    let failover = ctx
+        .extensions
+        .get::<crate::extensions::FailoverOrigin>()
+        .filter(|_| ctx.upstream.is_some());
+    match failover {
+        None => Ok(Arc::clone(routed)),
+        Some(origin) if [&origin.routed, &origin.fallback].contains(&routed) => Ok(Arc::clone(&origin.fallback)),
+        Some(origin) => {
+            warn!(
+                fallback = %origin.fallback,
+                attempted = %routed,
+                "request failed over and was then routed to another cluster; refusing it",
+            );
+            Err(Rejection::status(503).with_body("cluster unavailable"))
+        },
     }
 }
 

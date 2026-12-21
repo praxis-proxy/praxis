@@ -292,6 +292,9 @@ pass it without being counted.
 
 When a request fails over:
 
+- A branch that runs the `router` again must match the primary's or the
+  fallback's route. The endpoint is already chosen, so a route to any other
+  cluster is refused with 503.
 - An endpoint pinned by `sticky_sessions` for the primary is ignored for that
   request, even with `failover: false`. If the fallback has its own sticky
   config, it records the endpoint that served in its own store, but that
