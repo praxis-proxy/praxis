@@ -441,8 +441,8 @@ At startup, Praxis logs a warning for each `canonical` listener set to
 `escaped_slashes: keep`, and for each `none` listener whose chains match
 request paths with a router, `head_classifier`, condition, rewrite or `policy`
 filter. A catch-all `/` prefix does not count. Reloads repeat the `none`
-warning, and warn for each added `canonical` listener set to `keep`. A config
-that fails the check fails to load. A reload that fails it is refused and the
+warning, and warn for each listener they add or switch to `canonical` with
+`keep`. A config that fails the check fails to load. A reload that fails it is refused and the
 old config keeps serving. A reload that moves a listener from `canonical` to
 `none`, or from `reject` to `keep` while it stays `canonical`, logs a warning
 naming the listener and still applies.

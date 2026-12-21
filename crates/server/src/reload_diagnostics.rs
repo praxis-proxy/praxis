@@ -478,19 +478,27 @@ pub(crate) fn warn_weakened_path_handling(old: &Config, new: &Config) {
 const RELOAD_NOTE: &str = " (proposed reload; applies if publication succeeds)";
 
 /// Repeat the startup path-rule warnings for a reloaded config, and warn for
-/// each `canonical` listener with `escaped_slashes: keep` the reload adds.
+/// each listener the reload adds or switches to `canonical` with
+/// `escaped_slashes: keep`.
 #[cfg(feature = "path-normalization")]
 pub(crate) fn warn_reload_path_rules(old: &Config, new: &Config) {
     let old_by_name = listeners_by_name(old);
-    let added_kept = new.listeners.iter().filter(|listener| {
-        !old_by_name.contains_key(listener.name.as_str())
-            && listener.path_normalization() == PathNormalization::Canonical
-            && listener.escaped_slashes() == EscapedSlashes::Keep
+    let newly_kept = new.listeners.iter().filter(|listener| {
+        canonical_keep(listener)
+            && !old_by_name
+                .get(listener.name.as_str())
+                .is_some_and(|old_l| canonical_keep(old_l))
     });
-    for listener in added_kept {
+    for listener in newly_kept {
         crate::startup_checks::warn_kept_escaped_slash_listener(&listener.name, RELOAD_NOTE);
     }
     crate::startup_checks::warn_unchecked_path_rules(new, RELOAD_NOTE);
+}
+
+/// Whether `listener` is `canonical` with `escaped_slashes: keep`.
+#[cfg(feature = "path-normalization")]
+fn canonical_keep(listener: &praxis_core::config::Listener) -> bool {
+    listener.path_normalization() == PathNormalization::Canonical && listener.escaped_slashes() == EscapedSlashes::Keep
 }
 
 // -----------------------------------------------------------------------------
@@ -854,6 +862,13 @@ mod tests {
         assert!(
             unchanged.is_empty(),
             "an unchanged kept listener does not warn again: {unchanged:?}"
+        );
+        let switched = capture_warnings(|| {
+            warn_reload_path_rules(&config_with_listener_line("    path_normalization: none\n"), &old);
+        });
+        assert!(
+            switched.len() == 1 && switched[0].contains("listener 'web' sets escaped_slashes: keep"),
+            "an existing listener switched to canonical with keep warns: {switched:?}"
         );
     }
 
