@@ -179,10 +179,7 @@ mod managed {
 
     #[cfg(feature = "chain-binding")]
     mod callout {
-        use std::{
-            sync::Arc,
-            time::{Duration, Instant},
-        };
+        use std::{sync::Arc, time::Duration};
 
         use praxis_filter::{CalloutOutcome, CalloutResponse, OutboundHttpRequirements, SubRequest};
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -238,7 +235,7 @@ mod managed {
                     headers: Default::default(),
                     body: input.into(),
                 };
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = context.operation_deadline();
                 let operation = async {
                     let result = context.send_http(&request, 5, 1024, deadline).await?;
                     let CalloutOutcome::Response(CalloutResponse::Streaming { mut body, .. }) = result.outcome else {
@@ -249,21 +246,34 @@ mod managed {
                         pending.extend_from_slice(&chunk);
                         while let Some(end) = pending.windows(2).position(|bytes| bytes == b"\n\n") {
                             let event = pending.drain(..end + 2).collect::<Vec<_>>();
-                            io.send(Text(String::from_utf8(event).unwrap())).await?;
+                            io.send_until(Text(String::from_utf8(event).unwrap()), deadline).await?;
                         }
                     }
                     Ok(())
                 };
-                tokio::select! {
-                    () = context.closed() => { self.0.notify_one(); Ok(()) },
-                    result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap().inspect_err(|error| eprintln!("{error}")),
-                }
+                // The deadline can equal session expiry, so the operation may
+                // time out before the close notification arrives.
+                let result = tokio::select! {
+                    biased;
+                    () = context.closed() => Ok(()),
+                    result = tokio::time::timeout_at(deadline.into(), operation) => result.unwrap_or_else(|elapsed| Err(elapsed.into())),
+                };
+                self.0.notify_one();
+                result
             }
+        }
+
+        /// What ends the session while the callout is still streaming.
+        #[derive(Clone, Copy, PartialEq)]
+        enum End {
+            Disconnect,
+            Expiry,
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn managed_callout_streams_and_cancels() {
-            Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
+            for end in [End::Disconnect, End::Expiry] {
+                Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
                 let (backend, backend_port) = praxis_test_utils::bind_unique_port();
                 backend.set_nonblocking(true).unwrap();
                 let backend = tokio::net::TcpListener::from_std(backend).unwrap();
@@ -297,11 +307,17 @@ mod managed {
                     // disposed of the incomplete upstream connection.
                     assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
                 });
-                let config = super::super::super::load_example_config(
+                let mut config = super::super::super::load_example_config(
                     "protocols/managed-websocket-callout.yaml",
                     free_port(),
                     HashMap::from([("127.0.0.1:3000", backend_port)]),
                 );
+                let limits = &mut config.listeners[0].upgrade_policy.as_mut().unwrap().managed_websocket;
+                assert_eq!(limits.session_timeout_secs.get(), 1800);
+                assert_eq!(limits.operation_timeout_secs.get(), 60);
+                if end == End::Expiry {
+                    limits.session_timeout_secs = 3.try_into().unwrap();
+                }
                 let closed = Arc::new(tokio::sync::Notify::new());
                 let observed = Arc::clone(&closed);
                 let mut registry = praxis_filter::FilterRegistry::with_builtins();
@@ -322,10 +338,19 @@ mod managed {
                 };
                 socket.send(Message::text("hello")).await.unwrap();
                 assert_eq!(socket.next().await.unwrap().unwrap(), Message::text("data: first\n\n"));
-                socket.close(None).await.unwrap();
+                match end {
+                    End::Disconnect => socket.close(None).await.unwrap(),
+                    End::Expiry => {
+                        let Message::Close(Some(frame)) = socket.next().await.unwrap().unwrap() else {
+                            panic!("expected a close frame at session expiry");
+                        };
+                        assert_eq!(u16::from(frame.code), 1001);
+                    },
+                }
                 closed.notified().await;
                 upstream.await.unwrap();
             })).await.unwrap();
+            }
         }
     }
 }

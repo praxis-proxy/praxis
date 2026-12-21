@@ -98,6 +98,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   get until the cleanup deadline. Submission is opt-in per listener via
   `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
   and job outcome reporting are tracked in #1816 and #1815 (#807).
+
+- `upgrade_policy.managed_websocket` sets `session_timeout_secs` (default
+  3600) and `operation_timeout_secs` (default 300) for experimental managed
+  WebSocket sessions (#1812). Applications read the resulting absolute
+  deadlines from `ManagedWebSocketContext::operation_deadline` and
+  `session_deadline`, and `send_http` caps its deadline at both limits, so a
+  callout that asked for more than 300 seconds now ends there.
+
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it
@@ -201,7 +209,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no limit on the TLS handshake. The hyper backend already applied this
   budget. (#1599)
 
+- **Breaking:** Rust embedders that build `UpgradePolicy` with a struct
+  literal must set the new `managed_websocket` field, for example to
+  `ManagedWebSocketLimits::default()`. `ManagedWebSocketContext::new` is no
+  longer `const`, so call it at runtime. (#1812)
+
 ### Fixed
+
+- A managed WebSocket application still running at session expiry, gateway
+  shutdown, or a transport failure is notified and gets up to 5 seconds to
+  cancel its upstream work. Before, it was dropped without notice. (#1812)
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused

@@ -3,9 +3,12 @@
 
 //! Filter-facing contracts for locally managed WebSocket sessions.
 
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::Uri;
+use praxis_core::config::ManagedWebSocketLimits;
 
 use crate::{AuthenticatedIdentity, FilterError, Rejection};
 
@@ -15,6 +18,10 @@ pub struct ManagedWebSocketContext {
     target: Uri,
     /// Identity established by authentication filters, when present.
     identity: Option<AuthenticatedIdentity>,
+    /// Absolute session cutoff shared with the transport driver.
+    session_deadline: Instant,
+    /// Budget for each application operation.
+    operation_timeout: Duration,
     /// Outbound chain of the accepted claimant.
     #[cfg(feature = "chain-binding")]
     outbound_http: Option<crate::OutboundHttpClient>,
@@ -23,12 +30,20 @@ pub struct ManagedWebSocketContext {
 }
 
 impl ManagedWebSocketContext {
-    /// Build the context from the approved target and authenticated identity.
+    /// Build the context with the default session and operation limits.
     #[must_use]
-    pub const fn new(target: Uri, identity: Option<AuthenticatedIdentity>) -> Self {
+    pub fn new(target: Uri, identity: Option<AuthenticatedIdentity>) -> Self {
+        Self::with_limits(target, identity, ManagedWebSocketLimits::default())
+    }
+
+    /// Build the context and start the session lifetime set by the listener.
+    #[must_use]
+    pub fn with_limits(target: Uri, identity: Option<AuthenticatedIdentity>, limits: ManagedWebSocketLimits) -> Self {
         Self {
             target,
             identity,
+            session_deadline: deadline_after(Duration::from_secs(limits.session_timeout_secs.get())),
+            operation_timeout: Duration::from_secs(limits.operation_timeout_secs.get()),
             #[cfg(feature = "chain-binding")]
             outbound_http: None,
             closing: None,
@@ -57,8 +72,11 @@ impl ManagedWebSocketContext {
 
     /// Dispatch an operation through the accepted claimant's outbound chain.
     ///
-    /// The caller must race streaming body consumption and downstream delivery
-    /// against the same deadline and [session closure](Self::closed).
+    /// Pass the [operation deadline](Self::operation_deadline) taken when the
+    /// operation started. A later `deadline` is capped by the listener's
+    /// operation limit and session expiry. The caller must race streaming body
+    /// consumption and downstream delivery against the same deadline and
+    /// [session closure](Self::closed).
     ///
     /// # Errors
     /// Returns an error when the chain is absent, the request exceeds
@@ -69,8 +87,9 @@ impl ManagedWebSocketContext {
         request: &crate::SubRequest,
         max_request_bytes: usize,
         max_response_bytes: usize,
-        deadline: std::time::Instant,
+        deadline: Instant,
     ) -> Result<crate::OutboundHttpOutcome, FilterError> {
+        let deadline = deadline.min(self.operation_deadline());
         if request.body.len() > max_request_bytes {
             return Err("managed WebSocket HTTP request exceeds its body limit".into());
         }
@@ -91,8 +110,27 @@ impl ManagedWebSocketContext {
         }
     }
 
+    /// Return the absolute time at which the driver ends the session.
+    #[must_use]
+    pub const fn session_deadline(&self) -> Instant {
+        self.session_deadline
+    }
+
+    /// Start an operation budget and return its absolute deadline, capped by
+    /// session expiry.
+    ///
+    /// Call this once per operation and use the result for dispatch,
+    /// streaming, and delivery. Each call starts a new budget.
+    #[must_use]
+    pub fn operation_deadline(&self) -> Instant {
+        deadline_after(self.operation_timeout).min(self.session_deadline)
+    }
+
     /// Wait until the driver ends the session. Race this against the entire
     /// operation, including dispatch and streaming, so cancellation drops it.
+    ///
+    /// After this resolves, the application has a short, bounded interval to
+    /// finish cleanup and return before the driver drops it.
     pub async fn closed(&self) {
         if let Some(closing) = &self.closing {
             let _closed = closing.clone().changed().await;
@@ -112,6 +150,12 @@ impl ManagedWebSocketContext {
     pub const fn identity(&self) -> Option<&AuthenticatedIdentity> {
         self.identity.as_ref()
     }
+}
+
+/// Return the instant `timeout` from now on the runtime's clock.
+fn deadline_after(timeout: Duration) -> Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(timeout).unwrap_or(now).into_std()
 }
 
 /// An operation raced with orderly session teardown.
@@ -159,12 +203,27 @@ pub trait ManagedWebSocketIo: Send {
     /// # Errors
     /// Returns an error if the message is rejected or cannot be sent.
     async fn send(&mut self, message: ManagedWebSocketMessage) -> Result<(), FilterError>;
+
+    /// Deliver a message within the same operation budget as the upstream work.
+    /// The protocol relay drops expired queued messages and closes the transport
+    /// if it cannot finish an in-progress frame by the deadline.
+    ///
+    /// # Errors
+    /// Returns an error on timeout, rejection or transport failure.
+    async fn send_until(&mut self, message: ManagedWebSocketMessage, deadline: Instant) -> Result<(), FilterError> {
+        tokio::time::timeout_at(deadline.into(), self.send(message)).await?
+    }
 }
 
 /// An owned application selected during handshake admission.
 #[async_trait]
 pub trait ManagedWebSocketApplication: Send + 'static {
     /// Run after the protocol layer commits the upgrade.
+    ///
+    /// When the session ends first, [`ManagedWebSocketContext::closed`]
+    /// resolves and message I/O stops. Cancel outstanding work and return
+    /// promptly: the driver drops the application when its cleanup interval
+    /// elapses.
     ///
     /// # Errors
     /// Returns an application failure, which ends the upgraded session.
@@ -203,10 +262,40 @@ mod tests {
             ManagedWebSocketDecision::Pass
         ));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_expiry_caps_operation_deadlines() {
+        let started = tokio::time::Instant::now().into_std();
+        let context = ManagedWebSocketContext::with_limits(Uri::from_static("/"), None, limits(10, 4));
+        assert_eq!(context.session_deadline() - started, Duration::from_secs(10));
+        assert_eq!(context.operation_deadline() - started, Duration::from_secs(4));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(context.operation_deadline() - started, Duration::from_secs(9));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(context.operation_deadline(), context.session_deadline());
+    }
+
+    #[cfg(feature = "chain-binding")]
+    #[tokio::test(start_paused = true)]
+    async fn http_callout_cannot_outlive_the_session() {
+        let context = ManagedWebSocketContext::with_limits(Uri::from_static("/"), None, limits(1, 300));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let request = crate::SubRequest {
+            method: http::Method::POST,
+            uri: Uri::from_static("/"),
+            headers: http::HeaderMap::new(),
+            body: Bytes::new(),
+        };
+        let late = deadline_after(Duration::from_secs(30));
+        let Err(error) = context.send_http(&request, 0, 1024, late).await else {
+            unreachable!("expired session should reject the callout");
+        };
+        assert_eq!(error.to_string(), "managed WebSocket HTTP deadline elapsed");
+    }
+
     #[cfg(feature = "chain-binding")]
     #[tokio::test]
     async fn http_callout_rejects_before_dispatch() {
-        use std::time::{Duration, Instant};
         let mut context = ManagedWebSocketContext::new(Uri::from_static("/"), None);
         let request = crate::SubRequest {
             method: http::Method::POST,
@@ -236,5 +325,16 @@ mod tests {
             unreachable!("closed session should reject the callout");
         };
         assert!(error.is::<SessionClosed>());
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    /// Limits with the given session and operation budgets in seconds.
+    #[expect(clippy::unwrap_used, reason = "fixture limits must be valid")]
+    fn limits(session: u64, operation: u64) -> ManagedWebSocketLimits {
+        let yaml = format!("{{session_timeout_secs: {session}, operation_timeout_secs: {operation}}}");
+        serde_yaml::from_str(&yaml).unwrap()
     }
 }

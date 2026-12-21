@@ -127,14 +127,25 @@ async fn filter_terminal_body(
 }
 
 /// Run response-header filters and persist their request-scoped state.
-#[expect(clippy::too_many_lines, reason = "writeback destructuring")]
-#[expect(clippy::expect_used, reason = "request_snapshot checked via let-else guard above")]
 pub(in crate::http) async fn prepare_terminal_response(
     pipeline: &FilterPipeline,
     ctx: &mut PingoraRequestCtx,
     status: u16,
     headers: http::HeaderMap,
+    source: Option<&mut dyn StreamingResponseBody>,
+) -> Result<praxis_filter::Response, Rejection> {
+    prepare_terminal_response_until(pipeline, ctx, (status, headers), source, None).await
+}
+
+/// Bound the response hooks without cancelling the listener context writeback.
+#[expect(clippy::too_many_lines, reason = "writeback destructuring")]
+#[expect(clippy::expect_used, reason = "request_snapshot checked via let-else guard above")]
+pub(super) async fn prepare_terminal_response_until(
+    pipeline: &FilterPipeline,
+    ctx: &mut PingoraRequestCtx,
+    (status, headers): (u16, http::HeaderMap),
     mut source: Option<&mut dyn StreamingResponseBody>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<praxis_filter::Response, Rejection> {
     let mut resp = praxis_filter::Response {
         status: http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR),
@@ -169,7 +180,15 @@ pub(in crate::http) async fn prepare_terminal_response(
             .filter_context_for(pipeline, Some(&mut resp))
             .expect("request snapshot checked above");
         let loan = TerminalExtensionLoan::new(&mut fctx, source);
-        let result = pipeline.execute_http_response(loan.context).await;
+        let hooks = pipeline.execute_http_response(loan.context);
+        let result = if let Some(expires) = deadline {
+            match tokio::time::timeout_at(expires, hooks).await {
+                Ok(action) if tokio::time::Instant::now() < expires => action,
+                Ok(_) | Err(_) => Ok(FilterAction::Reject(Rejection::status(503))),
+            }
+        } else {
+            hooks.await
+        };
         loan.keep_with_listener();
         (
             result,

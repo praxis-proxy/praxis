@@ -365,6 +365,14 @@ keep-alive on: `Connection: close` and HTTP/1.0 clients without
 `Connection: keep-alive` are still closed after their response. It does not affect HTTP/2
 connections or TCP listeners.
 
+### Upgrade Policy
+
+`upgrade_policy` on an HTTP listener controls which protocol upgrades it
+accepts; see [WebSocket Handling](websocket.md#listener-admission-policy). Its
+`managed_websocket` block limits managed sessions with `session_timeout_secs`
+(1 to 3600, default 3600) and `operation_timeout_secs` (1 to 300, default
+300); see [managed session limits](websocket.md#managed-session-limits).
+
 ### Max Connections
 
 `max_connections` caps concurrent requests on an HTTP listener and

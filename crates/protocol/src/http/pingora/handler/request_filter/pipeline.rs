@@ -1471,11 +1471,24 @@ mod tests {
                 match context.target().path() {
                     "/pass" => ManagedWebSocketDecision::Pass,
                     "/reject" => ManagedWebSocketDecision::Reject(Rejection::status(403)),
+                    "/stuck-claim" => std::future::pending().await,
+                    "/slow-pass" => {
+                        tokio::time::sleep_until(context.session_deadline().into()).await;
+                        ManagedWebSocketDecision::Pass
+                    },
+                    "/slow-claim" => {
+                        tokio::time::sleep_until(context.session_deadline().into()).await;
+                        ManagedWebSocketDecision::Claim(Box::new(Self))
+                    },
                     _ => ManagedWebSocketDecision::Claim(Box::new(Self)),
                 }
             }
 
             async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                if ctx.request.uri.path() == "/stuck-response" {
+                    ctx.extensions.insert(503_u16);
+                    return std::future::pending().await;
+                }
                 if ctx.request.uri.path() == "/response-reject" {
                     return Ok(FilterAction::Reject(Rejection::status(403)));
                 }
@@ -1500,7 +1513,8 @@ mod tests {
                 io: &mut dyn ManagedWebSocketIo,
             ) -> Result<(), FilterError> {
                 if context.target().path() == "/pending" {
-                    return std::future::pending().await;
+                    context.closed().await;
+                    return Ok(());
                 }
                 if context.target().path() == "/peer-close" {
                     assert!(io.receive().await?.is_none());
@@ -1695,6 +1709,32 @@ mod tests {
                 session.response_written().unwrap().status,
                 http::StatusCode::SERVICE_UNAVAILABLE
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn claim_that_outlasts_the_session_is_rejected() {
+            let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
+            for path in ["/slow-claim", "/stuck-claim", "/slow-pass", "/stuck-response"] {
+                let (mut client, server) = tokio::io::duplex(2048);
+                let head = format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                );
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut session = Session::new_h1(Box::new(server));
+                assert!(session.read_request().await.unwrap());
+                let started = tokio::time::Instant::now();
+                let mut ctx = make_ctx();
+                assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+                if path == "/stuck-response" {
+                    assert_eq!(ctx.extensions.get::<u16>(), Some(&503));
+                }
+                assert_eq!(started.elapsed().as_secs(), 3600, "{path}");
+                assert_eq!(
+                    session.response_written().unwrap().status,
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "{path}"
+                );
+            }
         }
 
         #[tokio::test]

@@ -17,7 +17,7 @@ use praxis_filter::{
 use tokio::sync::{mpsc, oneshot};
 use tungstenite::{Message, protocol::frame::coding::CloseCode};
 
-use super::terminal_responses::prepare_terminal_response;
+use super::terminal_responses::prepare_terminal_response_until;
 use crate::http::pingora::{
     context::PingoraRequestCtx,
     convert::send_rejection_for,
@@ -27,8 +27,6 @@ use crate::http::pingora::{
     websocket_session::{ReadEvent, WebSocketSession},
 };
 
-/// Maximum lifetime of an experimental managed session.
-const SESSION_LIMIT: Duration = Duration::from_secs(3600);
 /// Maximum interval without a complete inbound message or outbound work.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// Maximum time allotted to an application write or session teardown.
@@ -83,6 +81,15 @@ fn has_routable_path(request: &pingora_http::RequestHeader) -> bool {
         && (raw.starts_with(b"/") || matches!(raw_target_authority(raw), RawTargetAuthority::Absolute { .. }))
 }
 
+/// Start the session deadline when a filter is offered the handshake.
+fn offer_context(pipeline: &FilterPipeline, session: &Session, ctx: &PingoraRequestCtx) -> ManagedWebSocketContext {
+    ManagedWebSocketContext::with_limits(
+        session.req_header().uri.clone(),
+        ctx.extensions.get().cloned(),
+        pipeline.managed_websocket_limits(),
+    )
+}
+
 /// Offer the handshake to claim-capable filters that ran in the request phase.
 pub(super) async fn dispatch(
     pipeline: &FilterPipeline,
@@ -97,8 +104,13 @@ pub(super) async fn dispatch(
         if ctx.cached_executed_filter_indices.get(index) != Some(&true) {
             continue;
         }
-        let context = ManagedWebSocketContext::new(session.req_header().uri.clone(), ctx.extensions.get().cloned());
-        match filter.on_managed_websocket(&context).await {
+        let context = offer_context(pipeline, session, ctx);
+        let expires = context.session_deadline();
+        let decision = tokio::time::timeout_at(expires.into(), filter.on_managed_websocket(&context)).await;
+        let Some(decision) = decision.ok().filter(|_| !has_expired(expires)) else {
+            return Box::pin(reject(session, ctx, Rejection::status(503))).await;
+        };
+        match decision {
             ManagedWebSocketDecision::Pass => (),
             ManagedWebSocketDecision::Reject(rejection) => {
                 return Box::pin(reject(session, ctx, rejection)).await;
@@ -190,18 +202,12 @@ async fn run_claim(
     offer.validate(session)?;
     release_retry_state(ctx);
     let headers = offer.response_headers()?;
-    let mut response = match Box::pin(prepare_terminal_response(pipeline, ctx, 101, headers, None)).await {
+    let expires = claim.context.session_deadline();
+    let response = match Box::pin(prepare_claim_response(pipeline, ctx, headers, expires)).await {
         Ok(response) => response,
         Err(rejection) => return Box::pin(reject(session, ctx, rejection)).await,
     };
-    if FilterPipeline::required_body_processing_for_response(&ctx.extensions, &response).is_some() {
-        return Box::pin(reject(session, ctx, Rejection::status(403))).await;
-    }
-    if ctx.lifecycle.as_ref().is_some_and(|handle| is_stopping(handle.phase())) {
-        return Box::pin(reject(session, ctx, Rejection::status(503))).await;
-    }
-    crate::http::pingora::handler::hop_by_hop::strip_reserved_internal_header_map(&mut response.headers);
-    let transport = Box::pin(offer.commit_filtered(session, response)).await?;
+    let transport = Box::pin(commit_before_expiry(offer, session, response, expires)).await?;
     if Box::pin(drive(
         WebSocketSession::new(transport),
         claim.application,
@@ -214,6 +220,59 @@ async fn run_claim(
         ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
     }
     Ok(true)
+}
+
+/// An interrupted upgrade must end the connection before the application starts.
+async fn commit_before_expiry(
+    offer: PreparedLocalWebSocket,
+    session: &mut Session,
+    response: praxis_filter::Response,
+    expires: std::time::Instant,
+) -> pingora_core::Result<crate::http::pingora::local_upgrade::LocalWebSocket<'_>> {
+    let commit = Box::pin(offer.commit_filtered(session, response));
+    // A partial 101 cannot be replaced. The downstream write error prevents
+    // both a second response and the final flush on Pingora's success path.
+    tokio::time::timeout_at(expires.into(), commit)
+        .await
+        .map_err(|elapsed| {
+            pingora_core::Error::because(
+                pingora_core::ErrorType::WriteError,
+                "WebSocket upgrade expired",
+                elapsed,
+            )
+            .into_down()
+        })?
+}
+
+/// Run the bounded response hooks and reject a claim that cannot commit.
+async fn prepare_claim_response(
+    pipeline: &FilterPipeline,
+    ctx: &mut PingoraRequestCtx,
+    headers: http::HeaderMap,
+    expires: std::time::Instant,
+) -> Result<praxis_filter::Response, Rejection> {
+    let mut response = Box::pin(prepare_terminal_response_until(
+        pipeline,
+        ctx,
+        (101, headers),
+        None,
+        Some(expires.into()),
+    ))
+    .await?;
+    if FilterPipeline::required_body_processing_for_response(&ctx.extensions, &response).is_some() {
+        return Err(Rejection::status(403));
+    }
+    let stopping = ctx.lifecycle.as_ref().is_some_and(|handle| is_stopping(handle.phase()));
+    if stopping || has_expired(expires) {
+        return Err(Rejection::status(503));
+    }
+    crate::http::pingora::handler::hop_by_hop::strip_reserved_internal_header_map(&mut response.headers);
+    Ok(response)
+}
+
+/// Check whether a session deadline has passed on the runtime's clock.
+fn has_expired(deadline: std::time::Instant) -> bool {
+    tokio::time::Instant::now().into_std() >= deadline
 }
 
 /// Check whether the runtime has started shutting down.
@@ -231,6 +290,16 @@ async fn shutdown(lifecycle: Option<&LifecycleHandle>) {
     }
 }
 
+/// Why the driver stopped relaying messages.
+enum Ending {
+    /// The application returned. Its future must not be polled again.
+    Finished(CloseCode),
+    /// The driver closes the session while the application is still running.
+    Closing(CloseCode),
+    /// The peer completed the closing handshake.
+    PeerClosed,
+}
+
 /// Poll the socket independently of the application, with one buffered message per direction.
 async fn drive(
     mut wire: WebSocketSession<'_>,
@@ -242,24 +311,93 @@ async fn drive(
     let (inbound, incoming) = mpsc::channel(1);
     let (outgoing, mut outbound) = mpsc::channel(1);
     let mut io = ApplicationIo { incoming, outgoing };
+    let expires = context.session_deadline();
     let mut application = application.run(context, &mut io);
-    let result = tokio::select! {
-        () = shutdown(lifecycle) => Some(CloseCode::Away),
-        () = tokio::time::sleep(SESSION_LIMIT) => Some(CloseCode::Away),
-        result = &mut application => {
-            Some(if result.is_ok() { CloseCode::Normal } else { CloseCode::Error })
-        },
-        result = relay(&mut wire, &inbound, &mut outbound) => result,
+    let ending = tokio::select! {
+        () = shutdown(lifecycle) => Ending::Closing(CloseCode::Away),
+        () = tokio::time::sleep_until(expires.into()) => Ending::Closing(CloseCode::Away),
+        result = &mut application => Ending::Finished(finished_code(&result, expires)),
+        result = relay(&mut wire, &inbound, &mut outbound) => relay_ending(result, expires),
     };
     drop(closing);
     drop(inbound);
     drop(outbound);
-    let Some(result) = result else {
-        return finish_peer_close(wire.shutdown(), application).await;
-    };
-    drop(application);
-    let _close = tokio::time::timeout(WRITE_LIMIT, wire.close(result)).await;
-    result == CloseCode::Error
+    Box::pin(finish(&mut wire, ending, application)).await
+}
+
+/// Prefer expiry when a blocked relay operation and the session timer
+/// become ready together. A peer that already closed still needs cleanup.
+fn relay_ending(code: Option<CloseCode>, expires: std::time::Instant) -> Ending {
+    match code {
+        None => Ending::PeerClosed,
+        Some(_) if has_expired(expires) => Ending::Closing(CloseCode::Away),
+        Some(reason) => Ending::Closing(reason),
+    }
+}
+
+/// Choose the close code for an application that returned on its own.
+///
+/// Session expiry caps operation deadlines, so an application can observe the
+/// cutoff before the driver does, even when it handles the timeout successfully.
+fn finished_code(result: &Result<(), FilterError>, expires: std::time::Instant) -> CloseCode {
+    if has_expired(expires) {
+        return CloseCode::Away;
+    }
+    match result {
+        Ok(()) => CloseCode::Normal,
+        Err(_) => CloseCode::Error,
+    }
+}
+
+/// Tear the session down within a bounded interval. Returns whether it failed.
+async fn finish(
+    wire: &mut WebSocketSession<'_>,
+    ending: Ending,
+    application: impl Future<Output = Result<(), FilterError>>,
+) -> bool {
+    match ending {
+        Ending::PeerClosed => finish_peer_close(wire.shutdown(), application).await,
+        Ending::Closing(code) => {
+            let cleaned_up = finish_server_close(close_wire(wire, code), application).await;
+            code == CloseCode::Error || !cleaned_up
+        },
+        Ending::Finished(code) => {
+            drop(application);
+            let _close = tokio::time::timeout(WRITE_LIMIT, wire.close(code)).await;
+            code == CloseCode::Error
+        },
+    }
+}
+
+/// Complete the closing handshake, then release the peer.
+async fn close_wire(wire: &mut WebSocketSession<'_>, code: CloseCode) {
+    let _close = wire.close(code).await;
+    wire.shutdown().await;
+}
+
+/// Close the transport while the notified application cleans up, each within
+/// the same interval. Returns whether the application finished in time.
+///
+/// Application errors are not failures here: cancelled work commonly returns one.
+async fn finish_server_close(
+    close: impl Future<Output = ()>,
+    application: impl Future<Output = Result<(), FilterError>>,
+) -> bool {
+    let (_close, cleanup) = tokio::join!(
+        tokio::time::timeout(WRITE_LIMIT, close),
+        tokio::time::timeout(WRITE_LIMIT, application),
+    );
+    match cleanup {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "managed WebSocket application ended with an error during teardown");
+            true
+        },
+        Err(_elapsed) => {
+            tracing::warn!("managed WebSocket application cleanup exceeded deadline");
+            false
+        },
+    }
 }
 
 /// Shut down the transport before application cleanup, sharing one deadline.
@@ -292,12 +430,8 @@ async fn relay(
             return Some(CloseCode::Away);
         };
         match event {
-            Ok(ReadEvent::Outbound(Some((message, receipt)))) => {
-                let Ok(result) = tokio::time::timeout(WRITE_LIMIT, wire.send(message)).await else {
-                    return Some(CloseCode::Error);
-                };
-                let _sent = receipt.send(result);
-                if wire.is_terminal() {
+            Ok(ReadEvent::Outbound(Some(request))) => {
+                if !write_message(wire, request).await {
                     return Some(CloseCode::Error);
                 }
             },
@@ -335,7 +469,36 @@ fn is_session_closed(mut error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 /// Application write and its completion receipt.
-type WriteRequest = (Message, oneshot::Sender<tungstenite::Result<()>>);
+#[derive(Debug)]
+struct WriteRequest {
+    /// Complete message waiting for transport capacity.
+    message: Message,
+    /// Absolute operation cutoff, when the caller supplies one.
+    deadline: Option<tokio::time::Instant>,
+    /// Dropped by an application that cancels its send.
+    receipt: oneshot::Sender<tungstenite::Result<()>>,
+}
+
+/// Return whether the relay may continue. The codec marks an interrupted
+/// write terminal because the peer may already have received a partial frame.
+async fn write_message(wire: &mut WebSocketSession<'_>, request: WriteRequest) -> bool {
+    let WriteRequest {
+        message,
+        deadline,
+        mut receipt,
+    } = request;
+    let now = tokio::time::Instant::now();
+    let limit = now.checked_add(WRITE_LIMIT).unwrap_or(now);
+    let expires = deadline.map_or(limit, |deadline| deadline.min(limit));
+    let result = tokio::select! {
+        biased;
+        () = receipt.closed() => return !wire.is_terminal(),
+        () = tokio::time::sleep_until(expires) => Err(tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into())),
+        result = wire.send(message), if now < expires => result,
+    };
+    let _sent = receipt.send(result);
+    !wire.is_terminal()
+}
 
 /// Bounded application-side message I/O.
 struct ApplicationIo {
@@ -348,7 +511,12 @@ struct ApplicationIo {
 #[async_trait::async_trait]
 impl ManagedWebSocketIo for ApplicationIo {
     async fn receive(&mut self) -> Result<Option<ManagedWebSocketMessage>, FilterError> {
-        match self.incoming.recv().await {
+        // Dropping the relay closes the channel but leaves any queued message in it.
+        let message = self.incoming.recv().await;
+        if self.incoming.is_closed() {
+            return Ok(None);
+        }
+        match message {
             Some(Message::Text(text)) => Ok(Some(ManagedWebSocketMessage::Text(text.as_str().to_owned()))),
             Some(Message::Binary(bytes)) => Ok(Some(ManagedWebSocketMessage::Binary(bytes))),
             None => Ok(None),
@@ -359,13 +527,37 @@ impl ManagedWebSocketIo for ApplicationIo {
     }
 
     async fn send(&mut self, message: ManagedWebSocketMessage) -> Result<(), FilterError> {
+        self.enqueue(message, None).await
+    }
+
+    async fn send_until(
+        &mut self,
+        message: ManagedWebSocketMessage,
+        deadline: std::time::Instant,
+    ) -> Result<(), FilterError> {
+        let expires = deadline.into();
+        tokio::time::timeout_at(expires, self.enqueue(message, Some(expires))).await?
+    }
+}
+
+impl ApplicationIo {
+    /// Enqueue a frame with its operation deadline and await transport completion.
+    async fn enqueue(
+        &self,
+        message: ManagedWebSocketMessage,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), FilterError> {
         let message = match message {
             ManagedWebSocketMessage::Text(text) => Message::text(text),
             ManagedWebSocketMessage::Binary(bytes) => Message::Binary(bytes),
         };
         let (receipt, written) = oneshot::channel();
         self.outgoing
-            .send((message, receipt))
+            .send(WriteRequest {
+                message,
+                deadline,
+                receipt,
+            })
             .await
             .map_err(|_closed| SessionClosed)?;
         Ok(written.await.map_err(|_closed| SessionClosed)??)
@@ -374,7 +566,7 @@ impl ManagedWebSocketIo for ApplicationIo {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
     use crate::http::pingora::local_upgrade::LocalWebSocket;
@@ -413,6 +605,166 @@ mod tests {
         assert!(receiver.await.is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn session_expiry_closes_peer_and_awaits_cleanup() -> Result<(), FilterError> {
+        let (done, completed) = oneshot::channel();
+        let driven = drive_probe(Probe::Cleanup(Duration::from_secs(3), done), None).await?;
+        completed.await?;
+        assert!(!driven.failed);
+        assert_eq!(driven.peer_closed.as_secs(), 10);
+        assert_eq!(driven.finished.as_secs(), 13);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_peer_shares_the_cleanup_budget_with_the_application() -> Result<(), FilterError> {
+        let (done, completed) = oneshot::channel();
+        let probe = Probe::Cleanup(Duration::from_secs(3), done);
+        let started = tokio::time::Instant::now();
+        let (result, cleanup) = tokio::join!(Box::pin(drive_probe_with_peer(probe, None, false)), async {
+            completed.await.map(|()| started.elapsed())
+        },);
+        let driven = result?;
+        assert!(!driven.failed);
+        assert_eq!(driven.peer_closed.as_secs(), 10);
+        assert_eq!(cleanup?.as_secs(), 13);
+        assert!(driven.finished.as_secs() <= 15);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_closes_peer_and_awaits_cleanup() -> Result<(), FilterError> {
+        let lifecycle = LifecycleHandle::new();
+        let (done, completed) = oneshot::channel();
+        let drain = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(lifecycle.begin_drain());
+        };
+        let probe = Probe::Cleanup(Duration::from_secs(3), done);
+        let (driven, ()) = tokio::join!(Box::pin(drive_probe(probe, Some(&lifecycle))), drain);
+        let driven = driven?;
+        completed.await?;
+        assert!(!driven.failed);
+        assert_eq!(driven.peer_closed.as_secs(), 2);
+        assert_eq!(driven.finished.as_secs(), 5);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_application_is_dropped_after_cleanup_interval() -> Result<(), FilterError> {
+        let driven = drive_probe(Probe::Stuck, None).await?;
+        assert!(driven.failed);
+        assert_eq!(driven.peer_closed.as_secs(), 10);
+        assert_eq!(driven.finished.as_secs(), 15);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operation_deadline_at_session_expiry_is_not_a_failure() -> Result<(), FilterError> {
+        let driven = drive_probe(Probe::DeadlineError, None).await?;
+        assert!(!driven.failed);
+        assert_eq!(driven.finished.as_secs(), 10);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_return_at_expiry_still_sends_going_away() {
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(finished_code(&Ok(()), expires.into_std()), CloseCode::Normal);
+        tokio::time::sleep_until(expires).await;
+        assert_eq!(finished_code(&Ok(()), expires.into_std()), CloseCode::Away);
+    }
+
+    #[tokio::test]
+    async fn teardown_hides_queued_messages() -> Result<(), FilterError> {
+        let (inbound, incoming) = mpsc::channel(1);
+        let (outgoing, _outbound) = mpsc::channel(1);
+        let mut io = ApplicationIo { incoming, outgoing };
+        inbound.send(Message::text("queued")).await?;
+        drop(inbound);
+        assert!(io.receive().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn application_send_carries_its_cutoff_into_the_queue() -> Result<(), FilterError> {
+        let (_inbound, incoming) = mpsc::channel(1);
+        let (outgoing, mut outbound) = mpsc::channel(1);
+        let mut io = ApplicationIo { incoming, outgoing };
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        let message = ManagedWebSocketMessage::Text("queued".to_owned());
+        assert!(io.send_until(message, expires.into_std()).await.is_err());
+        let queued = outbound.try_recv()?;
+        assert_eq!(queued.deadline, Some(expires));
+        assert!(queued.receipt.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_failure_at_expiry_uses_the_session_close_reason() {
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        let failure = || relay_ending(Some(CloseCode::Error), expires.into_std());
+        assert!(matches!(failure(), Ending::Closing(CloseCode::Error)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(failure(), Ending::Closing(CloseCode::Away)));
+        assert!(matches!(relay_ending(None, expires.into_std()), Ending::PeerClosed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_upgrade_write_stops_at_the_session_deadline() -> Result<(), FilterError> {
+        let (mut client, server) = tokio::io::duplex(256);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let offer = PreparedLocalWebSocket::prepare(&session)?;
+        let mut headers = offer.response_headers()?;
+        headers.insert("x-large", http::HeaderValue::from_bytes(&[b'x'; 1024])?);
+        let response = praxis_filter::Response {
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            headers,
+        };
+        let expires = tokio::time::Instant::now() + Duration::from_secs(1);
+        let Err(error) = commit_before_expiry(offer, &mut session, response, expires.into_std()).await else {
+            return Err("stalled upgrade completed".into());
+        };
+        assert_eq!(tokio::time::Instant::now(), expires);
+        let mut ctx = PingoraRequestCtx::default();
+        let failure = crate::http::pingora::handler::fail_to_proxy::execute(&mut session, &error, &mut ctx);
+        let outcome = tokio::time::timeout(Duration::from_secs(1), Box::pin(failure)).await?;
+        drop(ctx);
+        assert!(!outcome.can_reuse_downstream);
+        assert_eq!(outcome.error_code, 0, "do not send a second head");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_writes_skip_queued_frames_and_end_partial_writes() -> Result<(), FilterError> {
+        let (mut client, server) = tokio::io::duplex(2048);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let mut wire = WebSocketSession::new(LocalWebSocket::commit(&mut session).await?);
+        let started = tokio::time::Instant::now();
+        let (receipt, written) = oneshot::channel();
+        let expired = WriteRequest {
+            message: Message::text("expired"),
+            deadline: Some(started),
+            receipt,
+        };
+        assert!(write_message(&mut wire, expired).await);
+        assert!(written.await?.is_err());
+        let (receipt, written) = oneshot::channel();
+        let blocked = WriteRequest {
+            message: Message::binary(vec![1; 8192]),
+            deadline: Some(started + Duration::from_secs(1)),
+            receipt,
+        };
+        assert!(!write_message(&mut wire, blocked).await);
+        assert!(written.await?.is_err());
+        assert_eq!(started.elapsed().as_secs(), 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_wire_write_ends_relay_with_error() -> Result<(), FilterError> {
         let (mut client, server) = tokio::io::duplex(2048);
@@ -424,9 +776,111 @@ mod tests {
         let (inbound, _incoming) = mpsc::channel(1);
         let (outgoing, mut outbound) = mpsc::channel(1);
         let (receipt, written) = oneshot::channel();
-        outgoing.send((Message::text("reply"), receipt)).await?;
+        outgoing
+            .send(WriteRequest {
+                message: Message::text("reply"),
+                deadline: None,
+                receipt,
+            })
+            .await?;
         assert_eq!(relay(&mut wire, &inbound, &mut outbound).await, Some(CloseCode::Error));
         assert!(written.await?.is_err());
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    /// How the probe application behaves around session teardown.
+    enum Probe {
+        /// Spend this long cleaning up after closure, then signal completion.
+        Cleanup(Duration, oneshot::Sender<()>),
+        /// Never return.
+        Stuck,
+        /// Fail when the operation deadline passes.
+        DeadlineError,
+    }
+
+    #[async_trait::async_trait]
+    impl ManagedWebSocketApplication for Probe {
+        async fn run(
+            self: Box<Self>,
+            context: ManagedWebSocketContext,
+            _: &mut dyn ManagedWebSocketIo,
+        ) -> Result<(), FilterError> {
+            match *self {
+                Self::Cleanup(duration, done) => {
+                    context.closed().await;
+                    tokio::time::sleep(duration).await;
+                    assert!(done.send(()).is_ok());
+                    Ok(())
+                },
+                Self::Stuck => pending().await,
+                Self::DeadlineError => {
+                    tokio::time::sleep_until(context.operation_deadline().into()).await;
+                    Err("operation deadline elapsed".into())
+                },
+            }
+        }
+    }
+
+    /// Outcome of driving a probe through the closing handshake.
+    struct Driven {
+        /// Whether the driver reported a failure.
+        failed: bool,
+        /// Time from upgrade until the peer received the server's Close.
+        peer_closed: Duration,
+        /// Time from upgrade until the driver returned.
+        finished: Duration,
+    }
+
+    /// Read the server's 1001 Close and optionally acknowledge it.
+    async fn read_close(
+        client: &mut tokio::io::DuplexStream,
+        reply: bool,
+    ) -> Result<tokio::time::Instant, FilterError> {
+        let mut received = Vec::new();
+        while !received.ends_with(b"\x88\x02\x03\xe9") {
+            received.push(client.read_u8().await?);
+        }
+        let arrived = tokio::time::Instant::now();
+        if reply {
+            client.write_all(b"\x88\x80abcd").await?;
+        }
+        Ok(arrived)
+    }
+
+    /// Run a probe with a ten second session and a cooperative peer.
+    async fn drive_probe(probe: Probe, lifecycle: Option<&LifecycleHandle>) -> Result<Driven, FilterError> {
+        drive_probe_with_peer(probe, lifecycle, true).await
+    }
+
+    /// Keep the client alive until the driver returns even when it never replies.
+    async fn drive_probe_with_peer(
+        probe: Probe,
+        lifecycle: Option<&LifecycleHandle>,
+        reply: bool,
+    ) -> Result<Driven, FilterError> {
+        let (mut client, server) = tokio::io::duplex(2048);
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await?;
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await?);
+        let wire = WebSocketSession::new(LocalWebSocket::commit(&mut session).await?);
+        let limits = serde_yaml::from_str("session_timeout_secs: 10")?;
+        let mut context = ManagedWebSocketContext::with_limits("/".parse()?, None, limits);
+        let (closing, closed) = tokio::sync::watch::channel(());
+        context.attach_close_receiver(closed);
+        let started = tokio::time::Instant::now();
+        let driver = async {
+            let failed = Box::pin(drive(wire, Box::new(probe), context, closing, lifecycle)).await;
+            (failed, started.elapsed())
+        };
+        let ((failed, finished), peer_closed) = tokio::join!(driver, read_close(&mut client, reply));
+        Ok(Driven {
+            failed,
+            peer_closed: peer_closed?.duration_since(started),
+            finished,
+        })
     }
 }
