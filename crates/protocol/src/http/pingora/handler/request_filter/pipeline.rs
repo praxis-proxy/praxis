@@ -111,6 +111,7 @@ pub(in crate::http) async fn execute(
     pipeline: &FilterPipeline,
     session: &mut Session,
     ctx: &mut PingoraRequestCtx,
+    downstream_read_timeout: Option<std::time::Duration>,
 ) -> pingora_core::Result<bool> {
     ctx.admitted_websocket = None;
     // Stale upstream-contact state from a prior keep-alive request is cleared in
@@ -173,9 +174,11 @@ pub(in crate::http) async fn execute(
     if matches!(ctx.request_body_mode, BodyMode::StreamBuffer { .. }) {
         tracing::debug!("pre-reading request body for StreamBuffer inspection");
         let span = ctx.request_span.clone();
-        match super::stream_buffer::pre_read_body(pipeline, session, ctx, &request)
-            .instrument(span)
-            .await
+        match Box::pin(
+            super::stream_buffer::pre_read_body(pipeline, session, ctx, &request, downstream_read_timeout)
+                .instrument(span),
+        )
+        .await
         {
             Ok(pre_read) => {
                 apply_pre_read_mutations(session, &mut request, &pre_read.mutations);
@@ -1620,7 +1623,11 @@ mod tests {
                 let mut session = Session::new_h1(Box::new(server));
                 assert!(session.read_request().await.unwrap());
                 let mut ctx = make_ctx();
-                assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+                assert!(
+                    Box::pin(execute(&pipeline, &mut session, &mut ctx, None))
+                        .await
+                        .unwrap()
+                );
                 assert_eq!(session.response_written().unwrap().status, http::StatusCode::FORBIDDEN);
                 assert_eq!(
                     ctx.error_type,
@@ -1645,7 +1652,7 @@ mod tests {
                 let mut session = Session::new_h1(Box::new(server));
                 assert!(session.read_request().await.unwrap());
                 assert_eq!(
-                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx(), None))
                         .await
                         .unwrap(),
                     status.is_some()
@@ -1670,7 +1677,7 @@ mod tests {
                 let mut session = Session::new_h1(Box::new(server));
                 assert!(session.read_request().await.unwrap());
                 assert_eq!(
-                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx()))
+                    Box::pin(execute(&pipeline, &mut session, &mut make_ctx(), None))
                         .await
                         .unwrap(),
                     status.is_some()
@@ -1690,7 +1697,11 @@ mod tests {
             let lifecycle = praxis_core::server::LifecycleHandle::new();
             assert!(lifecycle.begin_drain());
             ctx.lifecycle = Some(lifecycle);
-            assert!(Box::pin(execute(&pipeline, &mut session, &mut ctx)).await.unwrap());
+            assert!(
+                Box::pin(execute(&pipeline, &mut session, &mut ctx, None))
+                    .await
+                    .unwrap()
+            );
             assert_eq!(
                 session.response_written().unwrap().status,
                 http::StatusCode::SERVICE_UNAVAILABLE
@@ -1710,7 +1721,7 @@ mod tests {
                 client.read_exact(&mut status).await.unwrap();
                 assert_eq!(&status, b"HTTP/1.1 101");
             };
-            let server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let server = Box::pin(execute(&pipeline, &mut session, &mut context, None));
             let (handled, ()) =
                 tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, close_peer) })
                     .await
@@ -1726,7 +1737,7 @@ mod tests {
             assert!(session.read_request().await.unwrap());
             let pipeline = participant_pipeline("managed_claim", || Box::new(Claim));
             let mut context = make_ctx();
-            let mut server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let mut server = Box::pin(execute(&pipeline, &mut session, &mut context, None));
             tokio::time::timeout(Duration::from_secs(2), async {
                 let peer = async {
                     let mut wire = Vec::new();
@@ -1760,7 +1771,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let handled = tokio::time::timeout(
                 Duration::from_secs(6),
-                Box::pin(execute(&pipeline, &mut session, &mut make_ctx())),
+                Box::pin(execute(&pipeline, &mut session, &mut make_ctx(), None)),
             )
             .await
             .unwrap()
@@ -1787,7 +1798,7 @@ mod tests {
                 assert!(wire.ends_with(b"\x88\x00"));
                 CLIENT_SAW_EOF.notify_one();
             };
-            let server = Box::pin(execute(&pipeline, &mut session, &mut context));
+            let server = Box::pin(execute(&pipeline, &mut session, &mut context, None));
             let (handled, ()) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, peer) })
                 .await
                 .unwrap();
