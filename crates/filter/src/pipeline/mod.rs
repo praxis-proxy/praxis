@@ -1238,7 +1238,7 @@ fn emit_completion_entry(entry: &PipelineFilter, ctx: &mut crate::HttpFilterCont
         }
     }
     let mut invocation = entry.enter(ctx);
-    let _activity = crate::metrics::FilterActivity::new(entry.filter.name());
+    let _activity = entry.activity.start();
     entry.filter.on_request_complete(&mut invocation, status);
     drop(invocation);
 }

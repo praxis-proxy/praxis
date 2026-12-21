@@ -15,7 +15,7 @@ use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, Share
 use metrics_exporter_prometheus::{PrometheusHandle, PrometheusRecorder};
 use praxis_core::config::FailureMode;
 
-use super::make_pipeline;
+use super::{PendingFilter, make_pipeline};
 use crate::{
     BodyAccess, BodyRequirement, FilterAction, FilterError, HttpFilter, HttpFilterContext,
     any_filter::AnyFilter,
@@ -23,6 +23,49 @@ use crate::{
     tcp_filter::{TcpFilter, TcpFilterContext},
     test_utils::filter_activity_sample,
 };
+
+#[test]
+fn header_activity_follows_the_current_recorder_across_pipeline_reuse() {
+    let recorders = [recorder(), recorder()];
+    let label = "request_activity_probe";
+    let mut pipeline = make_pipeline(vec![Box::new(HookProbe {
+        filter: label,
+        handle: recorders[0].1.clone(),
+    })]);
+    pipeline.filters.first_mut().unwrap().name = Some("alias".into());
+    for (recorder, handle) in &recorders {
+        let request = crate::test_utils::make_request(Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        ctx.extensions.insert(handle.clone());
+        metrics::with_local_recorder(recorder, || {
+            drop(run_ready(pipeline.execute_http_request(&mut ctx)).unwrap());
+            assert!(filter_activity_sample(handle, label).abs() < f64::EPSILON);
+            drop(run_ready(pipeline.execute_http_response(&mut ctx)).unwrap());
+        });
+        assert_eq!(recorder.registrations.load(Ordering::Relaxed), 2);
+        assert!(filter_activity_sample(handle, label).abs() < f64::EPSILON);
+    }
+}
+
+#[test]
+fn cancelled_request_releases_activity_on_the_original_recorder() {
+    let (recorder, handle) = recorder();
+    let pipeline = make_pipeline(vec![Box::new(PendingFilter)]);
+    let request = crate::test_utils::make_request(Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let mut future = Box::pin(pipeline.execute_http_request(&mut ctx));
+    metrics::with_local_recorder(&recorder, || {
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!((filter_activity_sample(&handle, "pending") - 1.0).abs() < f64::EPSILON);
+    });
+    drop(future);
+    assert!(filter_activity_sample(&handle, "pending").abs() < f64::EPSILON);
+}
 
 #[test]
 fn response_body_activity_reuses_handles_within_each_request_and_recorder() {
@@ -132,6 +175,7 @@ fn completion_activity_is_visible_inside_the_hook_and_cleared_afterward() {
     pipeline.has_request_completion_observer = true;
     let request = crate::test_utils::make_request(Method::GET, "/");
     let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.extensions.insert(handle.clone());
     metrics::with_local_recorder(&recorder, || {
         drop(run_ready(pipeline.execute_http_request(&mut ctx)).unwrap());
         pipeline.emit_request_completion(&mut ctx, 200);
@@ -178,8 +222,8 @@ struct HookProbe {
 }
 
 impl HookProbe {
-    /// Body hooks inspect the recorder owned by the current request.
-    fn assert_body_active(&self, ctx: &HttpFilterContext<'_>) {
+    /// Inspect the recorder selected for this request.
+    fn assert_request_active(&self, ctx: &HttpFilterContext<'_>) {
         let handle = ctx.extensions.get::<PrometheusHandle>().unwrap();
         assert!((filter_activity_sample(handle, self.filter) - 1.0).abs() < f64::EPSILON);
     }
@@ -200,7 +244,13 @@ impl HttpFilter for HookProbe {
         self.filter
     }
 
-    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        self.assert_request_active(ctx);
+        Ok(FilterAction::Continue)
+    }
+
+    async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        self.assert_request_active(ctx);
         Ok(FilterAction::Continue)
     }
 
@@ -215,7 +265,7 @@ impl HttpFilter for HookProbe {
         _body: &mut Option<Bytes>,
         _end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        self.assert_body_active(ctx);
+        self.assert_request_active(ctx);
         Ok(FilterAction::Continue)
     }
 
@@ -225,7 +275,7 @@ impl HttpFilter for HookProbe {
         _body: &mut Option<Bytes>,
         _end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        self.assert_body_active(ctx);
+        self.assert_request_active(ctx);
         Ok(FilterAction::Continue)
     }
 

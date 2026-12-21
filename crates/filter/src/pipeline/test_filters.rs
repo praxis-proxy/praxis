@@ -4,7 +4,7 @@
 //! Test-only filters for pipeline capability validation.
 
 use async_trait::async_trait;
-use praxis_core::config::{Condition, FailureMode};
+use praxis_core::config::Condition;
 
 use super::filter::PipelineFilter;
 #[cfg(feature = "upstream-binding")]
@@ -202,18 +202,7 @@ pub(in crate::pipeline) fn noop_filter_with_conditions(
 }
 
 fn capability_filter(filter: CapabilityFilter) -> PipelineFilter {
-    PipelineFilter {
-        filter_id: 0,
-        is_security: false,
-        #[cfg(feature = "chain-binding")]
-        outbound_http: None,
-        branches: vec![],
-        conditions: vec![],
-        failure_mode: FailureMode::default(),
-        filter: AnyFilter::Http(Box::new(filter)),
-        name: None,
-        response_conditions: vec![],
-    }
+    PipelineFilter::new(0, AnyFilter::Http(Box::new(filter)), vec![], vec![])
 }
 
 #[derive(Default)]
@@ -332,18 +321,7 @@ impl HttpFilter for CapabilityFilter {
 }
 
 pub(in crate::pipeline) fn streaming_capable_filter() -> PipelineFilter {
-    PipelineFilter {
-        filter_id: 0,
-        is_security: false,
-        #[cfg(feature = "chain-binding")]
-        outbound_http: None,
-        branches: vec![],
-        conditions: vec![],
-        failure_mode: FailureMode::default(),
-        filter: AnyFilter::Http(Box::new(StreamingCapableFilter)),
-        name: None,
-        response_conditions: vec![],
-    }
+    PipelineFilter::new(0, AnyFilter::Http(Box::new(StreamingCapableFilter)), vec![], vec![])
 }
 
 struct StreamingCapableFilter;

@@ -213,9 +213,7 @@ async fn execute_branch_filters(
         if track_started && http_filter.observes_request_completion() {
             super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
         }
-        let mut invocation = pf.enter(ctx);
-        let result = run_branch_request_hook(http_filter.as_ref(), &mut invocation).await;
-        drop(invocation);
+        let result = run_branch_request_hook(pf, http_filter.as_ref(), ctx).await;
         let stop = branch_request_outcome(result, http_filter.name(), pf.failure_mode)?;
         record_executed_branch_filter(&mut ctx.executed_branch_filters, pf.filter_id);
         if let Some(action) = stop {
@@ -241,11 +239,13 @@ fn branch_filter_selected(pf: &PipelineFilter, ctx: &HttpFilterContext<'_>) -> b
 
 /// Track one branch hook through completion, suspension, or cancellation.
 async fn run_branch_request_hook(
+    pf: &PipelineFilter,
     filter: &dyn crate::HttpFilter,
     ctx: &mut HttpFilterContext<'_>,
 ) -> Result<FilterAction, FilterError> {
-    let _activity = crate::metrics::FilterActivity::new(filter.name());
-    filter.on_request(ctx).await
+    let mut invocation = pf.enter(ctx);
+    let _activity = pf.activity.start();
+    filter.on_request(&mut invocation).await
 }
 
 /// Initialize correlation only after a branch is selected and its trace filter matches.
@@ -896,16 +896,8 @@ mod tests {
     async fn nested_branch_terminal_propagates() {
         let inner_branch = make_branch("inner", None, RejoinTarget::Terminal, None, vec![]);
         let outer_filter = PipelineFilter {
-            filter_id: 100,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
             branches: vec![inner_branch],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NoopFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(100, AnyFilter::Http(Box::new(NoopFilter)), vec![], vec![])
         };
         let outer_branches = vec![make_branch("outer", None, RejoinTarget::Next, None, vec![outer_filter])];
         let req = crate::test_utils::make_request(Method::GET, "/");
@@ -1027,21 +1019,15 @@ mod tests {
     async fn branch_filter_can_insert_and_read_own_state() {
         let log: ObsLog = Arc::new(std::sync::Mutex::new(Vec::new()));
         let branch_pf_id = NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst);
-        let branch_pf = PipelineFilter {
-            filter_id: branch_pf_id,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(BranchStatefulFilter {
+        let branch_pf = PipelineFilter::new(
+            branch_pf_id,
+            AnyFilter::Http(Box::new(BranchStatefulFilter {
                 id: 42,
                 log: Arc::clone(&log),
             })),
-            name: None,
-            response_conditions: vec![],
-        };
+            vec![],
+            vec![],
+        );
         let branches = vec![make_branch(
             "state_branch",
             None,
@@ -1065,21 +1051,15 @@ mod tests {
         let log: ObsLog = Arc::new(std::sync::Mutex::new(Vec::new()));
         let parent_id = NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst);
         let branch_id = NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst);
-        let branch_pf = PipelineFilter {
-            filter_id: branch_id,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(BranchStatefulFilter {
+        let branch_pf = PipelineFilter::new(
+            branch_id,
+            AnyFilter::Http(Box::new(BranchStatefulFilter {
                 id: 99,
                 log: Arc::clone(&log),
             })),
-            name: None,
-            response_conditions: vec![],
-        };
+            vec![],
+            vec![],
+        );
         let branches = vec![make_branch(
             "state_branch",
             None,
@@ -1188,16 +1168,13 @@ mod tests {
     async fn nested_branch_skip_to_discarded() {
         let inner_branch = make_branch("inner_skip", None, RejoinTarget::SkipTo(42), None, vec![]);
         let outer_filter = PipelineFilter {
-            filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
             branches: vec![inner_branch],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NoopFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(
+                NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
+                AnyFilter::Http(Box::new(NoopFilter)),
+                vec![],
+                vec![],
+            )
         };
         let outer_branches = vec![make_branch("outer", None, RejoinTarget::Next, None, vec![outer_filter])];
         let req = crate::test_utils::make_request(Method::GET, "/");
@@ -1421,101 +1398,68 @@ mod tests {
 
     /// Build a counting [`PipelineFilter`].
     fn counting_pf(counter: Arc<AtomicUsize>) -> PipelineFilter {
-        PipelineFilter {
-            filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(CountFilter { counter })),
-            name: None,
-            response_conditions: vec![],
-        }
+        PipelineFilter::new(
+            NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
+            AnyFilter::Http(Box::new(CountFilter { counter })),
+            vec![],
+            vec![],
+        )
     }
 
     /// Build a named no-op [`PipelineFilter`] with request conditions.
     fn named_pf(name: &'static str, conditions: Vec<praxis_core::config::Condition>) -> PipelineFilter {
-        PipelineFilter {
-            filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
+        PipelineFilter::new(
+            NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
+            AnyFilter::Http(Box::new(NamedFilter(name))),
             conditions,
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NamedFilter(name))),
-            name: None,
-            response_conditions: vec![],
-        }
+            vec![],
+        )
     }
 
     /// Build a filter that observes early branch trace initialization.
     fn trace_probe_pf(saw_context: Arc<AtomicBool>) -> PipelineFilter {
-        PipelineFilter {
-            filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(TraceContextProbe { saw_context })),
-            name: None,
-            response_conditions: vec![],
-        }
+        PipelineFilter::new(
+            NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
+            AnyFilter::Http(Box::new(TraceContextProbe { saw_context })),
+            vec![],
+            vec![],
+        )
     }
 
     /// Build a rejecting [`PipelineFilter`].
     fn reject_pf(status: u16) -> PipelineFilter {
-        PipelineFilter {
-            filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(RejectFilter { status })),
-            name: None,
-            response_conditions: vec![],
-        }
+        PipelineFilter::new(
+            NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
+            AnyFilter::Http(Box::new(RejectFilter { status })),
+            vec![],
+            vec![],
+        )
     }
 
     /// Build an erroring [`PipelineFilter`].
     fn error_pf(failure_mode: FailureMode) -> PipelineFilter {
         PipelineFilter {
-            filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
             failure_mode,
-            filter: AnyFilter::Http(Box::new(ErrorFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(
+                NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
+                AnyFilter::Http(Box::new(ErrorFilter)),
+                vec![],
+                vec![],
+            )
         }
     }
 
     /// Build a stateful [`PipelineFilter`].
     fn stateful_pf(id: u64, log: &ObsLog) -> PipelineFilter {
-        PipelineFilter {
-            filter_id: NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(BranchStatefulFilter {
+        PipelineFilter::new(
+            NEXT_TEST_ID.fetch_add(1, Ordering::SeqCst),
+            AnyFilter::Http(Box::new(BranchStatefulFilter {
                 id,
                 log: Arc::clone(log),
             })),
-            name: None,
-            response_conditions: vec![],
-        }
+            vec![],
+            vec![],
+        )
     }
 
     #[tokio::test]
@@ -1552,18 +1496,7 @@ mod tests {
             }
         }
 
-        let streaming_pf = PipelineFilter {
-            filter_id: 99,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(StreamingTerminalFilter)),
-            name: None,
-            response_conditions: vec![],
-        };
+        let streaming_pf = PipelineFilter::new(99, AnyFilter::Http(Box::new(StreamingTerminalFilter)), vec![], vec![]);
         let branches = vec![make_branch(
             "stream_branch",
             None,

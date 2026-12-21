@@ -96,15 +96,20 @@ fn capture_pre_request_results(ctx: &mut HttpFilterContext<'_>, pf: &PipelineFil
 }
 
 /// Remove staged ownership and drop legacy type keys claimed by any owner.
+/// Without head or pre-read results there is nothing to restore during dispatch.
 fn take_pre_request_results(
     ctx: &mut HttpFilterContext<'_>,
-) -> (PreRequestResults, HashMap<&'static str, FilterResultSet>) {
-    let staged = ctx.extensions.remove::<PreRequestResults>().unwrap_or_default();
+) -> Option<(PreRequestResults, HashMap<&'static str, FilterResultSet>)> {
+    let staged = ctx.extensions.remove::<PreRequestResults>();
+    if staged.is_none() && ctx.filter_results.is_empty() {
+        return None;
+    }
+    let staged = staged.unwrap_or_default();
     let mut direct_results = std::mem::take(&mut ctx.filter_results);
     for name in &staged.owned_types {
         direct_results.remove(name);
     }
-    (staged, direct_results)
+    Some((staged, direct_results))
 }
 
 #[expect(
@@ -228,29 +233,10 @@ impl FilterPipeline {
     /// Returns [`FilterError`] if any filter fails.
     ///
     /// [`FilterError`]: crate::FilterError
-    pub async fn execute_http_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let mut held = ctx.extensions.remove::<HeldRejection>();
-        let action = self.run_request_filters(ctx, &mut held).await?;
-        // A branch that skipped past the holder must not admit the request.
-        Ok(match held {
-            Some(held) if matches!(action, FilterAction::Continue) => {
-                if let Some(executed) = ctx.executed_filter_indices.get_mut(held.index) {
-                    *executed = true;
-                }
-                FilterAction::Reject(held.rejection)
-            },
-            _ => action,
-        })
-    }
-
-    /// Run request filters in order, enforcing any deferred body denial.
     #[expect(clippy::indexing_slicing, reason = "while loop bounds idx")]
     #[expect(clippy::too_many_lines, reason = "filter identity tracking adds lines per branch")]
-    async fn run_request_filters(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-        held: &mut Option<HeldRejection>,
-    ) -> Result<FilterAction, FilterError> {
+    pub async fn execute_http_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        let held = ctx.extensions.remove::<HeldRejection>();
         if self.enables_trace_propagation(ctx.request) {
             ensure_trace_context(ctx);
         }
@@ -261,13 +247,12 @@ impl FilterPipeline {
         ctx.body_done_indices.resize(self.filters.len(), false);
         // Head and pre-read body results belong to their producer's filter ID.
         // Preserve type-keyed direct seeds only where no staged owner exists.
-        let (mut staged_results, mut pre_read_results) = take_pre_request_results(ctx);
+        let mut pre_read_results = take_pre_request_results(ctx);
         let track_started = self.has_request_completion_observer && super::CompletionResponseHooks::tracks_started(ctx);
         let mut idx = 0;
         while idx < self.filters.len() {
-            if let Some(held) = held.take_if(|held| held.index <= idx) {
-                ctx.executed_filter_indices[held.index] = true;
-                return Ok(FilterAction::Reject(held.rejection));
+            if held.as_ref().is_some_and(|denial| denial.index <= idx) {
+                break;
             }
             let pf = &self.filters[idx];
             let AnyFilter::Http(http_filter) = &pf.filter else {
@@ -289,13 +274,15 @@ impl FilterPipeline {
                 idx += 1;
                 continue;
             }
-            if let Some(results) = staged_results.by_id.remove(&pf.filter_id) {
-                ctx.filter_results.remove(http_filter.name());
-                if let Some(results) = results {
+            if let Some((staged, direct)) = &mut pre_read_results {
+                if let Some(results) = staged.by_id.remove(&pf.filter_id) {
+                    ctx.filter_results.remove(http_filter.name());
+                    if let Some(results) = results {
+                        ctx.filter_results.insert(http_filter.name(), results);
+                    }
+                } else if let Some(results) = direct.remove(http_filter.name()) {
                     ctx.filter_results.insert(http_filter.name(), results);
                 }
-            } else if let Some(results) = pre_read_results.remove(http_filter.name()) {
-                ctx.filter_results.insert(http_filter.name(), results);
             }
             if let Some(rejection) = super::upgrade::select_filter_requirements(ctx, pf) {
                 return Ok(FilterAction::Reject(rejection));
@@ -303,16 +290,18 @@ impl FilterPipeline {
             if track_started && http_filter.observes_request_completion() {
                 super::CompletionResponseHooks::record_started(ctx, pf.filter_id);
             }
-            let mut invocation = pf.enter(ctx);
-            let outcome = run_request_filter(
-                http_filter,
-                &mut invocation,
-                pf.failure_mode,
-                self.record_filter_duration_metrics,
-            )
-            .await;
-            drop(invocation);
-            match outcome? {
+            let outcome = {
+                let mut invocation = pf.enter(ctx);
+                let _activity = pf.activity.start();
+                run_request_filter(
+                    http_filter,
+                    &mut invocation,
+                    pf.failure_mode,
+                    self.record_filter_duration_metrics,
+                )
+                .await?
+            };
+            match outcome {
                 HeaderFilterOutcome::Rejected(r) => {
                     ctx.executed_filter_indices[idx] = true;
                     return Ok(FilterAction::Reject(r));
@@ -338,6 +327,11 @@ impl FilterPipeline {
                     return Ok(FilterAction::Reject(r));
                 }
             }
+            // Empty branches still retain and clear published filter results.
+            if pf.branches.is_empty() && ctx.filter_results.is_empty() {
+                idx += 1;
+                continue;
+            }
             let upstream_before = ctx.upstream.as_ref().map(|upstream| Arc::clone(&upstream.address));
             match super::evaluate::evaluate_branches(&pf.branches, ctx, track_started).await? {
                 BranchOutcome::Continue => idx += 1,
@@ -345,8 +339,8 @@ impl FilterPipeline {
                     if branch_selected_upstream(upstream_before.as_ref(), ctx) {
                         // The branch itself selected an upstream (e.g. via
                         // `load_balancer`), so upstream forwarding is intended.
-                        // Stop the pipeline and let the proxy forward to it.
-                        return Ok(FilterAction::Continue);
+                        // Stop the pipeline and honor any deferred denial before forwarding.
+                        break;
                     }
                     // A `terminal`/`client` rejoin whose sub-chain produced no
                     // response and selected no upstream of its own. A cluster
@@ -377,6 +371,14 @@ impl FilterPipeline {
                     return Ok(FilterAction::StreamingTerminalResponse(t));
                 },
             }
+        }
+        // Every path to upstream forwarding must honor a deferred denial,
+        // including a branch that skipped the rejecting filter.
+        if let Some(denial) = held {
+            if let Some(executed) = ctx.executed_filter_indices.get_mut(denial.index) {
+                *executed = true;
+            }
+            return Ok(FilterAction::Reject(denial.rejection));
         }
         Ok(FilterAction::Continue)
     }
@@ -516,16 +518,17 @@ impl FilterPipeline {
             }
             return Ok(None);
         }
-        let mut invocation = pf.enter(ctx);
-        let outcome = run_response_filter(
-            http_filter.as_ref(),
-            &mut invocation,
-            pf.failure_mode,
-            self.record_filter_duration_metrics,
-        )
-        .await;
-        drop(invocation);
-        let outcome = outcome?;
+        let outcome = {
+            let mut invocation = pf.enter(ctx);
+            let _activity = pf.activity.start();
+            run_response_filter(
+                http_filter.as_ref(),
+                &mut invocation,
+                pf.failure_mode,
+                self.record_filter_duration_metrics,
+            )
+            .await?
+        };
         if track_completion {
             ctx.extensions
                 .get_or_insert_with(super::CompletionResponseHooks::default)
@@ -1027,7 +1030,7 @@ impl FilterPipeline {
                 continue;
             };
             let mut invocation = pf.enter(ctx);
-            let _activity = crate::metrics::FilterActivity::new(http_filter.name());
+            let _activity = pf.activity.start();
             let produced = http_filter.on_response_trailers(&mut invocation, trailers);
             drop(invocation);
             if let Some(bytes) = produced? {

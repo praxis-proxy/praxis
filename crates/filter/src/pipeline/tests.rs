@@ -10940,6 +10940,28 @@ async fn a_held_rejection_skipped_by_a_branch_still_rejects() {
 }
 
 #[tokio::test]
+async fn a_terminal_branch_selecting_an_upstream_still_honors_a_held_rejection() {
+    let mut earlier = named_noop_pf(0, "cors");
+    let selector = PipelineFilter::new(
+        2,
+        AnyFilter::Http(Box::new(UpstreamSelectFilter("10.0.0.1:80"))),
+        vec![],
+        vec![],
+    );
+    earlier
+        .branches
+        .push(unwind_branch("select", RejoinTarget::Terminal, vec![selector]));
+    let pipeline = with_body_indices(held_pipeline(earlier));
+    let req = crate::test_utils::make_request(Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    assert!(matches!(pre_read(&pipeline, &mut ctx).await, FilterAction::Continue));
+    let action = pipeline.execute_http_request(&mut ctx).await.unwrap();
+    assert!(ctx.upstream.is_some(), "the earlier branch must select its upstream");
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 401));
+    assert_eq!(ctx.executed_filter_indices, vec![true, true]);
+}
+
+#[tokio::test]
 async fn a_held_rejection_past_the_end_of_the_walk_keeps_its_response_hook() {
     let mut earlier = named_noop_pf(0, "cors");
     earlier

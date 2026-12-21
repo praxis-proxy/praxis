@@ -545,7 +545,7 @@ fn resp_conditions_use_headers(conditions: &[ResponseCondition]) -> bool {
 mod tests {
     use std::collections::HashMap;
 
-    use praxis_core::config::{FailureMode, ResponseConditionMatch};
+    use praxis_core::config::ResponseConditionMatch;
 
     use super::*;
 
@@ -786,18 +786,7 @@ mod tests {
             }
         }
 
-        let branch_filter = PipelineFilter {
-            filter_id: 100,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
-            branches: vec![],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(BranchBodyFilter)),
-            name: None,
-            response_conditions: vec![],
-        };
+        let branch_filter = PipelineFilter::new(100, AnyFilter::Http(Box::new(BranchBodyFilter)), vec![], vec![]);
         let branch = ResolvedBranch {
             condition: None,
             filters: vec![branch_filter],
@@ -806,16 +795,8 @@ mod tests {
             rejoin: RejoinTarget::Next,
         };
         let parent = PipelineFilter {
-            filter_id: 0,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
             branches: vec![branch],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NoopHttpFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(0, AnyFilter::Http(Box::new(NoopHttpFilter)), vec![], vec![])
         };
         let caps = compute_body_capabilities(&[parent]);
         assert!(
@@ -873,16 +854,8 @@ mod tests {
             rejoin: RejoinTarget::Next,
         };
         let parent = PipelineFilter {
-            filter_id: 0,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
             branches: vec![branch],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NoopHttpFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(0, AnyFilter::Http(Box::new(NoopHttpFilter)), vec![], vec![])
         };
         let caps = compute_body_capabilities(&[parent]);
         assert!(
@@ -910,16 +883,8 @@ mod tests {
             rejoin: RejoinTarget::Next,
         };
         let parent = PipelineFilter {
-            filter_id: 0,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
             branches: vec![branch],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NoopHttpFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(0, AnyFilter::Http(Box::new(NoopHttpFilter)), vec![], vec![])
         };
         let caps = compute_body_capabilities(&[parent]);
         assert!(
@@ -1039,16 +1004,8 @@ mod tests {
             rejoin: RejoinTarget::Next,
         };
         let parent = PipelineFilter {
-            filter_id: 0,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
             branches: vec![branch],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NoopHttpFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(0, AnyFilter::Http(Box::new(NoopHttpFilter)), vec![], vec![])
         };
         let caps = compute_body_capabilities(&[parent]);
 
@@ -1166,16 +1123,8 @@ mod tests {
             rejoin: RejoinTarget::Next,
         };
         let parent = PipelineFilter {
-            filter_id: 0,
-            is_security: false,
-            #[cfg(feature = "chain-binding")]
-            outbound_http: None,
             branches: vec![branch],
-            conditions: vec![],
-            failure_mode: FailureMode::default(),
-            filter: AnyFilter::Http(Box::new(NoopHttpFilter)),
-            name: None,
-            response_conditions: vec![],
+            ..PipelineFilter::new(0, AnyFilter::Http(Box::new(NoopHttpFilter)), vec![], vec![])
         };
         let caps = compute_body_capabilities(&[parent]);
 
