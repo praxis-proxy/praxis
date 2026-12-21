@@ -1295,6 +1295,34 @@ async fn reject_invalid_target(session: &mut Session, ctx: &mut PingoraRequestCt
     Ok(true)
 }
 
+/// Whether a canonical listener refuses this absolute-form request now that
+/// the pipeline routed it to one of its own upstreams. The filters matched
+/// the path as received, so only an already canonical path may go on.
+#[cfg(feature = "path-normalization")]
+fn routed_path_is_refused(session: &Session, ctx: &PingoraRequestCtx) -> bool {
+    let Some(slashes) = ctx
+        .pinned_pipeline
+        .as_ref()
+        .and_then(|pipeline| pipeline.path_slashes())
+    else {
+        return false;
+    };
+    let header = session.req_header();
+    !header.raw_path_is_utf8() || !praxis_core::path::is_canonical_path(header.uri.path(), slashes)
+}
+
+/// Answer a routed absolute-form request whose path is not canonical with
+/// 400, as origin-form admission answers one.
+///
+/// Returns `Ok(true)`: the request was answered.
+#[cfg(feature = "path-normalization")]
+async fn reject_noncanonical_route(session: &mut Session, ctx: &mut PingoraRequestCtx) -> pingora_core::Result<bool> {
+    debug!("rejecting routed absolute-form request whose path is not canonical");
+    ctx.stamp_error_type(ERROR_TYPE_FILTER_REJECT);
+    send_rejection_for(session, Rejection::status(400), ctx).await;
+    Ok(true)
+}
+
 /// Answer a request that is not a forward request with 400 when the
 /// pipeline selected no upstream for it.
 ///
@@ -1357,6 +1385,10 @@ async fn gate_and_select(
     // A pipeline-selected upstream keeps control, and the destination is
     // then neither resolved nor dialed.
     if ctx.upstream.is_some() {
+        #[cfg(feature = "path-normalization")]
+        if routed_path_is_refused(session, ctx) {
+            return Box::pin(reject_noncanonical_route(session, ctx)).await.map(Some);
+        }
         return Ok(None);
     }
     match select_destination_upstream(forward_proxy, parsed).await {

@@ -26,7 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   request path to its canonical form before the filters run, keep the query
   as received, and answer a path the listener refuses with `400`. Forward-proxy
   requests (absolute-form and `CONNECT`) keep their path and query as
-  received. A `canonical` listener also refuses, at load and on reload, a
+  received; an absolute-form request the pipeline routes to its own cluster
+  is answered with `400` unless its path is already canonical. A `canonical` listener also refuses, at load and on reload, a
   router, `head_classifier`, `when`/`unless`, managed-WebSocket reservation or
   policy `http:` route path that is not already canonical, and the error gives
   the spelling to use. Listeners that leave `path_normalization` unset are

@@ -414,8 +414,10 @@ segment in any spelling, a `.` or `..` segment with `;` parameters such as
 `forward_proxy` listener, `CONNECT` and absolute-form requests keep their path
 and query as received, because the target belongs to the destination;
 origin-form requests on the same listener are rewritten. The router,
-conditions and filters also match an absolute-form request as received, even
-when the router sends it to a cluster.
+conditions and filters match an absolute-form request as received. If the
+pipeline then sends it to one of its clusters instead of the destination, a
+path that is not already canonical is answered with `400`, so a spelling
+such as `/%61dmin` cannot reach a cluster past an `/admin` rule.
 
 A listener left at `none` matches path rules against the raw spelling: router
 routes, `when`/`unless` conditions and the `policy` filter's `http:` routes.
