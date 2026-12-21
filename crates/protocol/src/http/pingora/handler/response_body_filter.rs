@@ -554,7 +554,20 @@ mod tests {
         let mut ctx = release_ctx(BodyMode::StreamBuffer { max_bytes: Some(64) });
 
         let mut body = Some(Bytes::from_static(b"body"));
-        let result = execute(&pipeline, &mut body, true, &mut ctx).await;
+        // `execute` takes the downstream session (main #1819); a duplex
+        // session the test keeps open lets the rejection hook finish
+        // normally instead of racing a downstream close.
+        let (mut client, server) = tokio::io::duplex(1024);
+        {
+            use tokio::io::AsyncWriteExt as _;
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        let mut session = Session::new_h1(Box::new(server));
+        session.read_request().await.unwrap();
+        let result = execute(&mut session, &pipeline, &mut body, true, &mut ctx).await;
 
         assert!(
             matches!(&result, Err(error) if error.to_string().contains("status 599")),
