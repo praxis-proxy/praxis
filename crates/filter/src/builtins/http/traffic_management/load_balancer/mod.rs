@@ -303,6 +303,9 @@ impl LoadBalancerFilter {
     /// publish, and it passes through untouched.
     fn preset_upstream(&self, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
         debug!("upstream already set, skipping LB selection");
+        if let Some(rejection) = keep_backup(ctx) {
+            return FilterAction::Reject(rejection);
+        }
         let Some((cluster, entry)) = ctx
             .cluster
             .as_deref()
@@ -396,6 +399,27 @@ fn cluster_overloaded() -> crate::Rejection {
     crate::Rejection::status(503)
         .with_header("Retry-After", "1")
         .with_body("cluster at max_connections")
+}
+
+/// Name the backup again when an earlier pass failed over, or answer with the
+/// 503 for a cluster it may not serve.
+///
+/// The built-in router checks this itself, but a custom filter can set
+/// [`HttpFilterContext::cluster`] directly. Later filters would then send that
+/// cluster's credential to the backup's address.
+fn keep_backup(ctx: &mut HttpFilterContext<'_>) -> Option<crate::Rejection> {
+    let origin = ctx.active_failover()?;
+    let serving = ctx.cluster.as_deref().and_then(|cluster| origin.serving(cluster));
+    if let Some(backup) = serving.map(Arc::clone) {
+        ctx.cluster = Some(backup);
+        return None;
+    }
+    tracing::warn!(
+        fallback = %origin.fallback,
+        attempted = ctx.cluster.as_deref(),
+        "request failed over and was then moved to another cluster; refusing it"
+    );
+    Some(crate::Rejection::status(503).with_body("cluster unavailable"))
 }
 
 /// Count a preset upstream against its cluster's `max_connections`

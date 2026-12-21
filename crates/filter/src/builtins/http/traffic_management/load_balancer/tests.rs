@@ -888,6 +888,33 @@ async fn failover_keeps_the_backup_and_refuses_other_routes_on_reentry() {
 }
 
 #[tokio::test]
+async fn failover_keeps_the_backup_when_a_filter_sets_the_cluster_directly() {
+    let mut lb = LoadBalancerFilter::new(&[
+        test_cluster("web", &["127.0.0.1:8080"]),
+        test_cluster("spare", &["127.0.0.1:9090"]),
+        test_cluster("other", &["127.0.0.1:7070"]),
+    ]);
+    lb.clusters.get_mut("web").unwrap().fallback_cluster = Some(Arc::from("spare"));
+    let registry = health_registry("web", &["127.0.0.1:8080"], &[0]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.health_registry = Some(&registry);
+    for cluster in ["web", "spare", "web"] {
+        ctx.cluster = Some(Arc::from(cluster));
+        assert!(matches!(lb.on_request(&mut ctx).await.unwrap(), FilterAction::Continue));
+        assert_eq!(ctx.cluster.as_deref(), Some("spare"), "cluster set to {cluster}");
+    }
+    for cluster in [Some("other"), Some("undeclared"), None] {
+        ctx.cluster = cluster.map(Arc::from);
+        let action = lb.on_request(&mut ctx).await.unwrap();
+        assert!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 503),
+            "the backup's address must not serve {cluster:?}: {action:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn failover_rechecks_health_on_each_request() {
     let mut lb = LoadBalancerFilter::new(&[
         test_cluster("web", &["127.0.0.1:8080"]),

@@ -273,8 +273,10 @@ before load balancing, so it bypasses health-based failover.
 Place `credential_injection` and any other filter that declares
 `injects_upstream_credential` or `binds_route_credential` after a
 `load_balancer` that can fail over. Pipeline validation rejects the
-reverse order. If a credential for the routed cluster is already queued,
-the load balancer refuses failover with 503.
+reverse order. If `credential_injection` or `policy` already queued a
+credential for the routed cluster, the load balancer refuses failover with
+503. It cannot see credentials that custom filters queue, so those filters
+must declare themselves and must not rely on `skip_pipeline_validation`.
 
 Do not configure failover on a route that requires a credential bound to its
 primary by `policy`. The route decision still names the primary after
@@ -296,7 +298,9 @@ When a request fails over:
 - A branch that runs the `router` again must match the primary's or the
   fallback's route. The endpoint is already chosen, so a route to any other
   cluster is refused with 503. A custom router that publishes a route decision
-  gets a `FailedOver` error instead and must reject the request.
+  gets a `FailedOver` error instead and must reject the request. A custom
+  filter that sets `ctx.cluster` directly is checked when the request passes
+  the `load_balancer` again, so re-enter ahead of it.
 - An endpoint pinned by `sticky_sessions` for the primary is ignored for that
   request, even with `failover: false`. If the fallback has its own sticky
   config, it records the endpoint that served in its own store, but that

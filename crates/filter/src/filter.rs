@@ -281,7 +281,10 @@ pub trait HttpFilter: Send + Sync {
     /// Whether this filter sets an upstream credential by its own means.
     ///
     /// Such a filter cannot share a pipeline with a credential binder, whose
-    /// credential it could replace or join.
+    /// credential it could replace or join. It must also run after any
+    /// `load_balancer` with a `fallback_cluster`, or a failover would send the
+    /// routed cluster's credential to the fallback. Only this declaration lets
+    /// pipeline validation catch that order.
     fn injects_upstream_credential(&self) -> bool {
         false
     }
