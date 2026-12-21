@@ -543,7 +543,7 @@ fn resolve_listener_pipeline(config: &Config, listener: &Listener, registry: &Fi
     #[cfg(feature = "path-normalization")]
     {
         check_filter_rule_paths(listener, &pipeline);
-        pipeline.set_path_slashes(listener.canonical_slashes());
+        pipeline.set_canonical_paths(listener.canonical_paths());
     }
     Arc::new(pipeline)
 }

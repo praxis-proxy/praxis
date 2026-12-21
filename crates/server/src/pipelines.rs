@@ -301,7 +301,7 @@ pub(crate) fn resolve_pipelines_with_composition(
         let listener_session_stores = Arc::new(session_stores.candidate());
         pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
         #[cfg(feature = "path-normalization")]
-        pipeline.set_path_slashes(listener.canonical_slashes());
+        pipeline.set_canonical_paths(listener.canonical_paths());
         let listener_job_handle = if listener.job_queue.is_some() { job_handle } else { None };
         configure_pipeline(
             &mut pipeline,

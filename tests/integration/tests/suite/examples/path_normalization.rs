@@ -47,6 +47,7 @@ fn refused_spellings_are_answered_with_400() {
         "/api/%zz",
         "/api/..;/admin",
         "/..;x/api",
+        "/admin;x/stats",
     ] {
         let (status, _body) = http_get(&example.api, path, None);
         assert_eq!(status, 400, "{path} is refused before any filter runs");

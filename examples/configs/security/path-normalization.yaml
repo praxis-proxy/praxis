@@ -13,6 +13,9 @@
 #   /api/a%2Fb               -> 400 (escaped slash)
 #   /api/%2e%2e/admin        -> 400 (dot-dot segment)
 #   /api/..;/admin           -> 400 (dot segment with parameters)
+#   /admin;x/stats           -> 400 (path parameter, which a servlet
+#                               upstream strips; path_parameters: keep
+#                               passes it)
 #
 # The `gitlab` listener keeps an escaped slash inside a segment, as GitLab
 # project IDs need, and uppercases its hex:

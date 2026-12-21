@@ -121,7 +121,7 @@ pub struct FilterPipeline {
 
     /// Path handling for HTTP requests pinned to this generation.
     #[cfg(feature = "path-normalization")]
-    path_slashes: Option<praxis_core::path::EscapedSlashes>,
+    canonical_paths: Option<praxis_core::path::CanonicalPaths>,
 
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
@@ -307,15 +307,15 @@ impl FilterPipeline {
 
     /// Set the listener's path handling before publishing this generation.
     #[cfg(feature = "path-normalization")]
-    pub fn set_path_slashes(&mut self, slashes: Option<praxis_core::path::EscapedSlashes>) {
-        self.path_slashes = slashes;
+    pub fn set_canonical_paths(&mut self, paths: Option<praxis_core::path::CanonicalPaths>) {
+        self.canonical_paths = paths;
     }
 
-    /// Return the escaped-slash policy, or `None` to keep the original path.
+    /// Return the path handling, or `None` to keep the original path.
     #[cfg(feature = "path-normalization")]
     #[must_use]
-    pub const fn path_slashes(&self) -> Option<praxis_core::path::EscapedSlashes> {
-        self.path_slashes
+    pub const fn canonical_paths(&self) -> Option<praxis_core::path::CanonicalPaths> {
+        self.canonical_paths
     }
 
     /// Attach the listener's upgrade policy to this immutable pipeline generation.

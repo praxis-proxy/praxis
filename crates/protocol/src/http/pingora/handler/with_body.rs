@@ -365,8 +365,8 @@ impl ProxyHttp for PingoraHttpHandler {
             // go upstream as received. One the pipeline routes to its own
             // upstream must already be canonical (`connect::forward_egress`).
             #[cfg(feature = "path-normalization")]
-            if ctx.path_slashes.is_some() && connect::is_absolute_form(session) {
-                ctx.path_slashes = None;
+            if ctx.canonical_paths.is_some() && connect::is_absolute_form(session) {
+                ctx.canonical_paths = None;
             }
         }
         if Box::pin(request_filter::execute(&pipeline, session, ctx)).await? {

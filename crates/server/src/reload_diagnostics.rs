@@ -7,7 +7,10 @@
 
 use praxis_core::config::Config;
 #[cfg(feature = "path-normalization")]
-use praxis_core::{config::PathNormalization, path::EscapedSlashes};
+use praxis_core::{
+    config::PathNormalization,
+    path::{EscapedSlashes, PathParameters},
+};
 use tracing::{info, warn};
 
 // -----------------------------------------------------------------------------
@@ -441,10 +444,10 @@ pub(crate) fn collect_escalated_pipeline_checks(
 }
 
 /// Log a warning naming each listener whose path settings a reload weakens:
-/// `path_normalization` from `canonical` to `none`, or `escaped_slashes`
-/// from `reject` to `keep` on a listener that is `canonical` before and
-/// after (`escaped_slashes` has no effect under `none`). The reload proceeds
-/// regardless.
+/// `path_normalization` from `canonical` to `none`, or `escaped_slashes` or
+/// `path_parameters` from `reject` to `keep` on a listener that is
+/// `canonical` before and after (neither has an effect under `none`). The
+/// reload proceeds regardless.
 #[cfg(feature = "path-normalization")]
 pub(crate) fn warn_weakened_path_handling(old: &Config, new: &Config) {
     let old_by_name = listeners_by_name(old);
@@ -456,10 +459,14 @@ pub(crate) fn warn_weakened_path_handling(old: &Config, new: &Config) {
         let is_canonical = new_l.path_normalization() == PathNormalization::Canonical;
         let slashes_kept =
             old_l.escaped_slashes() == EscapedSlashes::Reject && new_l.escaped_slashes() == EscapedSlashes::Keep;
+        let parameters_kept =
+            old_l.path_parameters() == PathParameters::Reject && new_l.path_parameters() == PathParameters::Keep;
         let weakened = if was_canonical && !is_canonical {
             "path_normalization: canonical -> none"
         } else if was_canonical && is_canonical && slashes_kept {
             "escaped_slashes: reject -> keep"
+        } else if was_canonical && is_canonical && parameters_kept {
+            "path_parameters: reject -> keep"
         } else {
             continue;
         };
@@ -780,6 +787,22 @@ mod tests {
                 warnings[0]
             );
         }
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn reload_keeping_path_parameters_warns_naming_the_listener() {
+        let old = config_with_listener_line("    path_normalization: canonical\n");
+        let new = config_with_listener_line("    path_normalization: canonical\n    path_parameters: keep\n");
+        let warnings = capture_warnings(|| warn_weakened_path_handling(&old, &new));
+        assert_eq!(warnings.len(), 1, "one weakened listener, one warning: {warnings:?}");
+        assert!(
+            warnings[0].contains("listener 'web'") && warnings[0].contains("path_parameters: reject -> keep"),
+            "the warning names the listener and the setting: {:?}",
+            warnings[0]
+        );
+        let restored = capture_warnings(|| warn_weakened_path_handling(&new, &old));
+        assert!(restored.is_empty(), "restoring reject does not warn: {restored:?}");
     }
 
     #[cfg(feature = "path-normalization")]

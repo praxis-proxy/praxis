@@ -204,7 +204,7 @@ impl FilterPipeline {
             #[cfg(feature = "managed-websocket")]
             websocket_routes: crate::pipeline::websocket::Routes::default(),
             #[cfg(feature = "path-normalization")]
-            path_slashes: None,
+            canonical_paths: None,
             upgrade_policy: None,
             body_capabilities,
             has_request_completion_observer,

@@ -42,10 +42,10 @@ use crate::startup_checks::insecure_warn;
 use crate::startup_checks::warn_admin_configured_without_feature;
 #[cfg(feature = "experimental")]
 use crate::startup_checks::warn_experimental_features;
-#[cfg(feature = "path-normalization")]
-use crate::startup_checks::warn_kept_escaped_slashes;
 #[cfg(not(feature = "policy-engine"))]
 use crate::startup_checks::warn_policy_filter_without_feature;
+#[cfg(feature = "path-normalization")]
+use crate::startup_checks::{warn_kept_escaped_slashes, warn_kept_path_parameters};
 use crate::{
     composition::{PipelineComposition, RegistryContext, ServerComposition},
     pipelines::resolve_pipeline_candidate,
@@ -172,6 +172,8 @@ fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
     warn_insecure_options(config);
     #[cfg(feature = "path-normalization")]
     warn_kept_escaped_slashes(config);
+    #[cfg(feature = "path-normalization")]
+    warn_kept_path_parameters(config);
     init_runtime_limits(&config.runtime);
     if let Some(limit) = crate::fd_limit::apply(config) {
         praxis_core::fd::init(limit, config.runtime.shed_on_fd_pressure);

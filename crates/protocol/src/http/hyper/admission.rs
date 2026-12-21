@@ -140,8 +140,8 @@ pub(super) fn validate(parts: &mut Parts) -> Option<Rejection> {
 /// origin form.
 #[cfg(feature = "path-normalization")]
 pub(super) fn canonicalize(parts: &mut Parts, ctx: &PingoraRequestCtx) -> Option<Rejection> {
-    let slashes = ctx.path_slashes?;
-    match crate::http::pingora::handler::canonical_target::canonical_target(&parts.uri, slashes) {
+    let paths = ctx.canonical_paths?;
+    match crate::http::pingora::handler::canonical_target::canonical_target(&parts.uri, paths) {
         Ok(Some(uri)) => parts.uri = uri,
         Ok(None) => {},
         Err(rejection) => return Some(rejection),
@@ -416,7 +416,7 @@ mod tests {
         let mut parts = head(Method::GET, &[("host", "a.example")]);
         parts.uri = "http://a.example/%61pi//v1?q=/./".parse().unwrap();
         let ctx = PingoraRequestCtx {
-            path_slashes: Some(praxis_core::path::EscapedSlashes::Reject),
+            canonical_paths: Some(praxis_core::path::CanonicalPaths::default()),
             ..PingoraRequestCtx::default()
         };
 
@@ -434,7 +434,7 @@ mod tests {
         let mut parts = head(Method::GET, &[("host", "a.example")]);
         parts.uri = "/a%2Fb".parse().unwrap();
         let canonical = PingoraRequestCtx {
-            path_slashes: Some(praxis_core::path::EscapedSlashes::Reject),
+            canonical_paths: Some(praxis_core::path::CanonicalPaths::default()),
             ..PingoraRequestCtx::default()
         };
 

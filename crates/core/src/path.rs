@@ -34,6 +34,54 @@ pub enum EscapedSlashes {
     Keep,
 }
 
+/// What canonicalization does with a literal `;` in the path.
+///
+/// ```
+/// use praxis_core::path::PathParameters;
+///
+/// let mode: PathParameters = serde_yaml::from_str("keep").unwrap();
+/// assert_eq!(mode, PathParameters::Keep);
+/// assert_eq!(PathParameters::default(), PathParameters::Reject);
+/// ```
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathParameters {
+    /// Refuse a path containing a literal `;` in any segment. An escaped
+    /// `%3B` is ordinary text and passes.
+    #[default]
+    Reject,
+
+    /// Keep `;` parameters as received. A servlet upstream (Tomcat, Spring)
+    /// strips them, so a rule on `/admin` does not cover `/admin;x/users`.
+    Keep,
+}
+
+/// How a `path_normalization: canonical` listener admits request paths.
+///
+/// ```
+/// use praxis_core::path::{CanonicalPaths, PathParameters};
+///
+/// let strict = CanonicalPaths::default();
+/// assert_eq!(strict.canonicalize("//a/b").unwrap(), "/a/b");
+/// assert!(strict.canonicalize("/admin;x/users").is_err());
+/// assert!(strict.is_canonical("/admin%3Bx/users"));
+///
+/// let kept = CanonicalPaths {
+///     path_parameters: PathParameters::Keep,
+///     ..CanonicalPaths::default()
+/// };
+/// assert!(kept.is_canonical("/admin;x/users"));
+/// assert!(kept.canonicalize("/public/..;/admin").is_err());
+/// ```
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CanonicalPaths {
+    /// What happens to `%2F` and `%5C`.
+    pub escaped_slashes: EscapedSlashes,
+
+    /// What happens to a literal `;`.
+    pub path_parameters: PathParameters,
+}
+
 /// Why a path has no safe canonical form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PathCanonError {
@@ -55,6 +103,38 @@ pub enum PathCanonError {
     /// segment.
     #[error("path contains a dot-dot segment or a dot segment with parameters")]
     DotDot,
+
+    /// A literal `;` under [`PathParameters::Reject`].
+    #[error("path contains a ';' path parameter")]
+    PathParameter,
+}
+
+impl CanonicalPaths {
+    /// Rewrite `path` into its canonical form, as [`canonicalize_path`]
+    /// does under `escaped_slashes`, refusing a literal `;` under
+    /// [`PathParameters::Reject`].
+    ///
+    /// `path` is the path alone, so a `;` in the query is never seen. A dot
+    /// segment with parameters (`..;`) is refused under either setting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`PathCanonError`] of [`canonicalize_path`], or
+    /// [`PathCanonError::PathParameter`] for a literal `;` under
+    /// [`PathParameters::Reject`].
+    pub fn canonicalize(self, path: &str) -> Result<Cow<'_, str>, PathCanonError> {
+        let canonical = canonicalize_path(path, self.escaped_slashes)?;
+        if self.path_parameters == PathParameters::Reject && path.contains(';') {
+            return Err(PathCanonError::PathParameter);
+        }
+        Ok(canonical)
+    }
+
+    /// Whether `path` is admitted unchanged: true exactly when
+    /// [`Self::canonicalize`] returns the input borrowed.
+    pub fn is_canonical(self, path: &str) -> bool {
+        matches!(self.canonicalize(path), Ok(Cow::Borrowed(_)))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -247,8 +327,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
+        CanonicalPaths,
         EscapedSlashes::{self, Keep, Reject},
-        PathCanonError, canonicalize_path, is_canonical_path,
+        PathCanonError, PathParameters, canonicalize_path, is_canonical_path,
     };
 
     #[test]
@@ -371,7 +452,82 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn path_parameters_are_refused_under_reject_and_kept_under_keep() -> Result<(), PathCanonError> {
+        for &input in PARAMETERS {
+            for slashes in [Reject, Keep] {
+                assert_eq!(
+                    paths(slashes, PathParameters::Reject).canonicalize(input),
+                    Err(PathCanonError::PathParameter),
+                    "{input:?} under {slashes:?} and reject"
+                );
+                let kept = paths(slashes, PathParameters::Keep);
+                assert!(
+                    matches!(kept.canonicalize(input)?, Cow::Borrowed(same) if same == input),
+                    "{input:?} under {slashes:?} and keep passes unchanged"
+                );
+                assert!(kept.is_canonical(input), "{input:?} is canonical under keep");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_semicolon_is_ordinary_text_under_reject() -> Result<(), PathCanonError> {
+        let strict = CanonicalPaths::default();
+        assert!(strict.is_canonical("/admin%3Bx/users"), "%3B is not a parameter");
+        assert_eq!(strict.canonicalize("/admin%3bx")?, "/admin%3Bx", "hex is uppercased");
+        assert_eq!(
+            strict.canonicalize("/a/..%3Bx/b")?,
+            "/a/..%3Bx/b",
+            "an escaped ; does not make a dot segment"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dot_segment_with_parameters_is_refused_under_either_setting() {
+        for input in ["/public/..;/admin", "/a/.;x/b", "/a/%2e%2e;x/b"] {
+            for parameters in [PathParameters::Reject, PathParameters::Keep] {
+                assert_eq!(
+                    paths(Reject, parameters).canonicalize(input),
+                    Err(PathCanonError::DotDot),
+                    "{input:?} under {parameters:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kept_parameters_are_canonicalized_with_their_segment() -> Result<(), PathCanonError> {
+        let kept = paths(Reject, PathParameters::Keep);
+        assert_eq!(kept.canonicalize("//%61dmin;x/./users")?, "/admin;x/users");
+        assert_eq!(
+            paths(Reject, PathParameters::Reject).canonicalize("//%61dmin;x/./users"),
+            Err(PathCanonError::PathParameter),
+            "a rewritten path is still refused for its ;"
+        );
+        Ok(())
+    }
+
     proptest! {
+        #[test]
+        fn parameters_setting_only_adds_the_semicolon_refusal(input in path(), slashes in mode()) {
+            let plain = canonicalize_path(&input, slashes);
+            prop_assert_eq!(
+                &paths(slashes, PathParameters::Keep).canonicalize(&input),
+                &plain,
+                "keep matches canonicalize_path for {:?}",
+                input
+            );
+            let strict = paths(slashes, PathParameters::Reject).canonicalize(&input);
+            if plain.is_ok() && input.contains(';') {
+                prop_assert_eq!(strict, Err(PathCanonError::PathParameter), "{:?} holds a ;", input);
+            } else {
+                prop_assert_eq!(strict, plain, "{:?} holds no ;", input);
+            }
+        }
+
         #[test]
         fn canonical_output_is_a_borrowed_fixed_point(input in path(), slashes in mode()) {
             if let Ok(out) = canonicalize_path(&input, slashes) {
@@ -453,6 +609,9 @@ mod tests {
         ),
     ];
 
+    /// Canonical paths holding a literal `;` that is not on a dot segment.
+    const PARAMETERS: &[&str] = &["/admin;x", "/admin;x/users", "/a;b=c/d", "/a/b;", "/;", "/a/...;x/b"];
+
     /// Paths with a dot piece between escaped separators.
     const KEEP_DOT_PIECES: &[&str] = &["/a/..%2Fb", "/a/.%2Fb", "/a/%2e%2e%5Cb", "/a/b%2F."];
 
@@ -479,13 +638,14 @@ mod tests {
     ];
 
     /// One path segment: ordinary text, a dot segment in any spelling,
-    /// an empty segment (a repeated `/`), an escape of any byte in
+    /// a `;` parameter, an empty segment (a repeated `/`), an escape of any byte in
     /// either hex case, an escaped separator, raw or escaped UTF-8, or a
     /// malformed escape.
     fn segment() -> impl Strategy<Value = String> {
         prop_oneof![
             "[a-zA-Z0-9_~-]{1,4}",
-            prop::sample::select(vec![".", "..", "%2e", "%2E", ".%2e", "%2e.", ".;p", "..;p"]).prop_map(str::to_owned),
+            prop::sample::select(vec![".", "..", "%2e", "%2E", ".%2e", "%2e.", ".;p", "..;p", "a;p", ";"])
+                .prop_map(str::to_owned),
             Just(String::new()),
             any::<u8>().prop_map(|byte| format!("%{byte:02x}")),
             any::<u8>().prop_map(|byte| format!("%{byte:02X}")),
@@ -503,6 +663,14 @@ mod tests {
     /// Either escaped-slash mode.
     fn mode() -> impl Strategy<Value = EscapedSlashes> {
         prop_oneof![Just(Reject), Just(Keep)]
+    }
+
+    /// The listener path handling for `slashes` and `parameters`.
+    fn paths(slashes: EscapedSlashes, parameters: PathParameters) -> CanonicalPaths {
+        CanonicalPaths {
+            escaped_slashes: slashes,
+            path_parameters: parameters,
+        }
     }
 
     /// Assert `out` is a fixed point with no merged-away or decodable spelling.

@@ -20,7 +20,7 @@ use serde::{
 
 use super::forward_proxy::ForwardProxyConfig;
 #[cfg(feature = "path-normalization")]
-use crate::path::EscapedSlashes;
+use crate::path::{CanonicalPaths, EscapedSlashes, PathParameters};
 
 // -----------------------------------------------------------------------------
 // Listener
@@ -205,6 +205,14 @@ pub struct Listener {
     #[serde(default)]
     pub path_normalization: Option<PathNormalization>,
 
+    /// What a `path_normalization: canonical` listener does with a literal
+    /// `;` in the request path: `reject` (the default) answers `400`, `keep`
+    /// passes it unchanged. No effect under `path_normalization: none`. HTTP
+    /// listeners only.
+    #[cfg(feature = "path-normalization")]
+    #[serde(default)]
+    pub path_parameters: Option<PathParameters>,
+
     /// Protocol this listener handles. Default: `http`.
     #[serde(default)]
     pub protocol: ProtocolKind,
@@ -265,13 +273,23 @@ impl Listener {
         self.escaped_slashes.unwrap_or_default()
     }
 
-    /// The escaped-slash handling request admission canonicalizes paths
-    /// under, `None` unless this is a `path_normalization: canonical` HTTP
+    /// The configured path-parameter handling, `reject` when unset.
+    #[cfg(feature = "path-normalization")]
+    pub fn path_parameters(&self) -> PathParameters {
+        self.path_parameters.unwrap_or_default()
+    }
+
+    /// The path handling request admission canonicalizes paths under,
+    /// `None` unless this is a `path_normalization: canonical` HTTP
     /// listener.
     #[cfg(feature = "path-normalization")]
-    pub fn canonical_slashes(&self) -> Option<EscapedSlashes> {
-        (self.protocol == ProtocolKind::Http && self.path_normalization() == PathNormalization::Canonical)
-            .then(|| self.escaped_slashes())
+    pub fn canonical_paths(&self) -> Option<CanonicalPaths> {
+        (self.protocol == ProtocolKind::Http && self.path_normalization() == PathNormalization::Canonical).then(|| {
+            CanonicalPaths {
+                escaped_slashes: self.escaped_slashes(),
+                path_parameters: self.path_parameters(),
+            }
+        })
     }
 
     /// Build an HTTP listener with the same settings as a YAML entry containing only its name and address.
@@ -296,6 +314,8 @@ impl Listener {
             max_connections: None,
             #[cfg(feature = "path-normalization")]
             path_normalization: None,
+            #[cfg(feature = "path-normalization")]
+            path_parameters: None,
             protocol: ProtocolKind::default(),
             tcp_max_duration_secs: None,
             tcp_session_timeout_ms: None,
@@ -795,32 +815,41 @@ cluster: db_pool
         let listener: Listener = serde_yaml::from_str("name: test\naddress: \"0.0.0.0:8080\"").unwrap();
         assert_eq!(listener.path_normalization(), PathNormalization::None);
         assert_eq!(listener.escaped_slashes(), EscapedSlashes::Reject);
+        assert_eq!(listener.path_parameters(), PathParameters::Reject);
     }
 
     #[cfg(feature = "path-normalization")]
     #[test]
     fn path_settings_parse_canonical_and_keep() {
-        let yaml = "name: test\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\nescaped_slashes: keep\n";
+        let yaml = "name: test\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\nescaped_slashes: keep\n\
+                    path_parameters: keep\n";
         let listener: Listener = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(listener.path_normalization(), PathNormalization::Canonical);
         assert_eq!(listener.escaped_slashes(), EscapedSlashes::Keep);
+        assert_eq!(listener.path_parameters(), PathParameters::Keep);
     }
 
     #[cfg(feature = "path-normalization")]
     #[test]
-    fn canonical_slashes_is_set_only_on_canonical_http_listeners() {
+    fn canonical_paths_is_set_only_on_canonical_http_listeners() {
         let canonical = "name: a\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\nescaped_slashes: keep\n";
         let listener: Listener = serde_yaml::from_str(canonical).unwrap();
-        assert_eq!(listener.canonical_slashes(), Some(EscapedSlashes::Keep));
+        assert_eq!(
+            listener.canonical_paths(),
+            Some(CanonicalPaths {
+                escaped_slashes: EscapedSlashes::Keep,
+                path_parameters: PathParameters::Reject,
+            })
+        );
 
         let mut tcp = listener.clone();
         tcp.protocol = ProtocolKind::Tcp;
         assert_eq!(
-            tcp.canonical_slashes(),
+            tcp.canonical_paths(),
             None,
             "only HTTP listeners canonicalize request paths"
         );
-        assert_eq!(Listener::new("b", "0.0.0.0:8081").canonical_slashes(), None);
+        assert_eq!(Listener::new("b", "0.0.0.0:8081").canonical_paths(), None);
     }
 
     #[cfg(feature = "path-normalization")]
@@ -829,6 +858,7 @@ cluster: db_pool
         for (field, accepted) in [
             ("path_normalization", ["`canonical`", "`none`"]),
             ("escaped_slashes", ["`reject`", "`keep`"]),
+            ("path_parameters", ["`reject`", "`keep`"]),
         ] {
             for value in ["Canonical", "strict", "true"] {
                 let yaml = format!("name: test\naddress: \"0.0.0.0:8080\"\n{field}: {value}\n");

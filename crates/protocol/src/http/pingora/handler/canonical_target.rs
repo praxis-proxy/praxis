@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use http::{Uri, uri::PathAndQuery};
 #[cfg(feature = "pingora")]
 use pingora_proxy::Session;
-use praxis_core::path::{EscapedSlashes, canonicalize_path};
+use praxis_core::path::CanonicalPaths;
 use praxis_filter::Rejection;
 use tracing::debug;
 
@@ -26,13 +26,13 @@ pub(in crate::http) fn canonicalize_session(
     session: &mut Session,
     ctx: &crate::http::pingora::context::PingoraRequestCtx,
 ) -> Option<Rejection> {
-    let slashes = ctx.path_slashes?;
+    let paths = ctx.canonical_paths?;
     let header = session.req_header();
     if !header.raw_path_is_utf8() {
         debug!("rejecting request target that is not valid UTF-8");
         return Some(Rejection::status(400));
     }
-    match canonical_target(&header.uri, slashes) {
+    match canonical_target(&header.uri, paths) {
         Ok(Some(uri)) => return set_canonical_uri(session.req_header_mut(), uri).err(),
         Ok(None) => {},
         Err(rejection) => return Some(rejection),
@@ -55,16 +55,16 @@ fn set_canonical_uri(header: &mut pingora_http::RequestHeader, uri: Uri) -> Resu
     Ok(())
 }
 
-/// The canonical form of `uri` under `slashes`: `Ok(None)` when its path is
+/// The canonical form of `uri` under `paths`: `Ok(None)` when its path is
 /// already canonical, or is not a path at all (the `*` of `OPTIONS *`, or a
 /// `CONNECT` authority), and a `400` rejection when the listener refuses the
 /// path.
-pub(in crate::http) fn canonical_target(uri: &Uri, slashes: EscapedSlashes) -> Result<Option<Uri>, Rejection> {
+pub(in crate::http) fn canonical_target(uri: &Uri, paths: CanonicalPaths) -> Result<Option<Uri>, Rejection> {
     let path = uri.path();
     if !path.starts_with('/') {
         return Ok(None);
     }
-    match canonicalize_path(path, slashes) {
+    match paths.canonicalize(path) {
         Ok(Cow::Borrowed(_)) => Ok(None),
         Ok(Cow::Owned(canonical)) => with_path(uri, &canonical).map(Some),
         Err(err) => {
@@ -92,6 +92,8 @@ fn with_path(uri: &Uri, path: &str) -> Result<Uri, Rejection> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use praxis_core::path::{EscapedSlashes, PathParameters};
+
     use super::*;
 
     #[test]
@@ -119,7 +121,7 @@ mod tests {
     fn refused_spellings_are_400() {
         for path in ["/a%2Fb", "/a/../b", "/a%zz", "/a%5Cb"] {
             let uri: Uri = path.parse().unwrap();
-            let status = canonical_target(&uri, EscapedSlashes::Reject).unwrap_err().status;
+            let status = canonical_target(&uri, CanonicalPaths::default()).unwrap_err().status;
             assert_eq!(status, 400, "{path} is refused");
         }
     }
@@ -131,6 +133,33 @@ mod tests {
             Some("/groups/team%2Fproject".to_owned())
         );
         assert_eq!(canonical(EscapedSlashes::Keep, "/groups/team%2Fproject"), None);
+    }
+
+    #[test]
+    fn path_parameter_is_400_under_reject_and_kept_under_keep() {
+        let kept = CanonicalPaths {
+            path_parameters: PathParameters::Keep,
+            ..CanonicalPaths::default()
+        };
+        for target in ["/admin;x/users", "http://example.com/admin;x/users"] {
+            let uri: Uri = target.parse().unwrap();
+            let status = canonical_target(&uri, CanonicalPaths::default()).unwrap_err().status;
+            assert_eq!(status, 400, "{target} is refused under reject");
+            assert_eq!(
+                canonical_target(&uri, kept).unwrap(),
+                None,
+                "{target} passes under keep"
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_or_query_semicolon_is_not_a_path_parameter() {
+        assert_eq!(canonical(EscapedSlashes::Reject, "/admin%3Bx/users?a=1;b=2"), None);
+        assert_eq!(
+            canonical(EscapedSlashes::Reject, "/admin%3bx//users?a=1;b=2"),
+            Some("/admin%3Bx/users?a=1;b=2".to_owned())
+        );
     }
 
     #[test]
@@ -194,7 +223,7 @@ mod tests {
     #[cfg(feature = "pingora")]
     fn ctx(slashes: Option<EscapedSlashes>) -> crate::http::pingora::context::PingoraRequestCtx {
         crate::http::pingora::context::PingoraRequestCtx {
-            path_slashes: slashes,
+            canonical_paths: slashes.map(paths),
             ..Default::default()
         }
     }
@@ -214,6 +243,16 @@ mod tests {
     /// The rewritten target of `target` under `slashes`, `None` when unchanged.
     fn canonical(slashes: EscapedSlashes, target: &str) -> Option<String> {
         let uri: Uri = target.parse().unwrap();
-        canonical_target(&uri, slashes).unwrap().map(|uri| uri.to_string())
+        canonical_target(&uri, paths(slashes))
+            .unwrap()
+            .map(|uri| uri.to_string())
+    }
+
+    /// Path handling under `slashes`, refusing `;` parameters.
+    fn paths(slashes: EscapedSlashes) -> CanonicalPaths {
+        CanonicalPaths {
+            escaped_slashes: slashes,
+            ..CanonicalPaths::default()
+        }
     }
 }

@@ -1300,15 +1300,15 @@ async fn reject_invalid_target(session: &mut Session, ctx: &mut PingoraRequestCt
 /// the path as received, so only an already canonical path may go on.
 #[cfg(feature = "path-normalization")]
 fn routed_path_is_refused(session: &Session, ctx: &PingoraRequestCtx) -> bool {
-    let Some(slashes) = ctx
+    let Some(paths) = ctx
         .pinned_pipeline
         .as_ref()
-        .and_then(|pipeline| pipeline.path_slashes())
+        .and_then(|pipeline| pipeline.canonical_paths())
     else {
         return false;
     };
     let header = session.req_header();
-    !header.raw_path_is_utf8() || !praxis_core::path::is_canonical_path(header.uri.path(), slashes)
+    !header.raw_path_is_utf8() || !paths.is_canonical(header.uri.path())
 }
 
 /// Answer a routed absolute-form request whose path is not canonical with

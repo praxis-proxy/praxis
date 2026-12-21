@@ -389,27 +389,40 @@ See [max-connections.yaml] for an example.
 ### Request Path Normalization
 
 Build with `--features path-normalization` (experimental). Without the
-feature, both keys below are unknown and the config fails to load.
+feature, the keys below are unknown and the config fails to load.
 
 | Key | Values | Default |
 | --- | --- | --- |
 | `path_normalization` | `none`, `canonical` | `none` |
 | `escaped_slashes` | `reject`, `keep` | `reject` |
+| `path_parameters` | `reject`, `keep` | `reject` |
 
-Both keys apply only to `protocol: http` listeners and are refused on TCP and
-UDP listeners. `escaped_slashes` has no effect under `path_normalization:
-none`. With `keep`, escaped separators retain the spelling `%2F` or `%5C`. Use
-this option only for upstreams that carry an escaped slash inside one segment,
-such as GitLab project IDs, npm scoped packages or the `RabbitMQ` `%2F` vhost.
+The keys apply only to `protocol: http` listeners and are refused on TCP and
+UDP listeners. `escaped_slashes` and `path_parameters` have no effect under
+`path_normalization: none`. With `escaped_slashes: keep`, escaped separators
+retain the spelling `%2F` or `%5C`. Use this option only for upstreams that
+carry an escaped slash inside one segment, such as GitLab project IDs, npm
+scoped packages or the `RabbitMQ` `%2F` vhost.
+
+With `path_parameters: reject`, a request path with a literal `;` in any
+segment, such as `/admin;x/users`, is answered with `400`. An escaped `%3B`
+is ordinary text and passes, and the query is never inspected, so
+`/search?a=1;b=2` passes. Servlet containers such as Tomcat and Spring strip
+`;` parameters before routing, so `/admin;x/users` reaches their
+`/admin/users` past a rule on `/admin`. Set `path_parameters: keep` only for
+upstreams that need `;` in the path, such as matrix parameters or
+`;jsessionid`; it passes the path unchanged.
 
 A `canonical` listener rewrites each request path to the canonical form of
 `praxis_core::path::canonicalize_path` before the first filter runs, on both
 network backends. The router, conditions, filters, access logs and the
 upstream all see the rewritten path; the query is kept as received. A path
-with no canonical form under the listener's `escaped_slashes` setting (an
-escaped slash under `reject`, a backslash, a malformed escape, a `..`
+with no canonical form under the listener's `escaped_slashes` and
+`path_parameters` settings (an escaped slash under `escaped_slashes: reject`,
+a `;` under `path_parameters: reject`, a backslash, a malformed escape, a `..`
 segment in any spelling, a `.` or `..` segment with `;` parameters such as
-`/public/..;/admin`, or a target that is not UTF-8) is answered with
+`/public/..;/admin` under either `path_parameters` setting, or a target that
+is not UTF-8) is answered with
 `400` before any filter runs. On a
 `forward_proxy` listener, `CONNECT` and absolute-form requests keep their path
 and query as received, because the target belongs to the destination;
@@ -433,7 +446,8 @@ the `path` and `path_prefix` of each policy `http:` route, and each
 `access_log` `conditions.paths` prefix. A rule
 path fails when it is not already in the canonical form of
 `praxis_core::path::canonicalize_path` under the listener's `escaped_slashes`
-setting, or when it contains `?`. The error names the listener, the chain
+setting, when it contains `;` under `path_parameters: reject`, since no
+request with it is ever delivered, or when it contains `?`. The error names the listener, the chain
 (or the filter, for a reservation, policy route or access-log path), the key
 and the path, and
 gives the spelling to use. A `path_prefix` whose canonical form
@@ -460,10 +474,11 @@ The full example is
 [`security/path-normalization.yaml`](../../examples/configs/security/path-normalization.yaml).
 
 At startup, Praxis logs a warning for each `canonical` listener set to
-`escaped_slashes: keep`. A config that fails the check fails to load. A reload
-that fails it is refused and the old config keeps serving. A reload that moves
-a listener from `canonical` to `none`, or from `reject` to `keep` while it
-stays `canonical`, logs a warning naming the listener and still applies.
+`escaped_slashes: keep` or `path_parameters: keep`. A config that fails the
+check fails to load. A reload that fails it is refused and the old config
+keeps serving. A reload that moves a listener from `canonical` to `none`, or
+either setting from `reject` to `keep` while it stays `canonical`, logs a
+warning naming the listener and still applies.
 
 ## Filter Chains
 
