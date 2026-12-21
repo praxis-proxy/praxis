@@ -239,7 +239,7 @@ fn load_example_open(proxy_port: u16, backend_port: u16) -> Config {
 }
 
 /// Mint an HS256 JWT the fixture's `jwt-user` plugin accepts.
-fn mint_fixture_jwt() -> String {
+pub(super) fn mint_fixture_jwt() -> String {
     let now = super::jwt::now();
     let claims = serde_json::json!({
         "iss": FIXTURE_ISSUER,
@@ -303,7 +303,7 @@ impl HttpFilter for McpTagger {
 }
 
 /// The builtins plus `mcp_tagger`.
-fn tagging_registry() -> FilterRegistry {
+pub(super) fn tagging_registry() -> FilterRegistry {
     let mut registry = FilterRegistry::with_builtins();
     registry
         .register("mcp_tagger", FilterFactory::Http(Arc::new(|_| Ok(Box::new(McpTagger)))))

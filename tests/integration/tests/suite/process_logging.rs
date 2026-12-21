@@ -156,3 +156,63 @@ filter_chains:
         "the startup line must name the {backend} backend this suite runs on:\n{logs}"
     );
 }
+
+#[cfg(feature = "policy-builtins")]
+#[test]
+fn policy_validation_warns_with_only_the_credential_header_name() {
+    let warning = credential_warning("global:\n  authentication: [jwt-user]");
+    assert!(warning.contains("global.assertions.request.strip"));
+    assert!(warning.contains("delegated token"));
+}
+
+#[cfg(feature = "policy-builtins")]
+#[test]
+fn hooks_validation_recommends_removal_after_policy() {
+    let warning = credential_warning("engine_settings: {dispatch: hooks}");
+    assert!(warning.contains("`request_remove` in a `headers` filter after `policy`"));
+    assert!(!warning.contains("global.assertions.request.strip"));
+}
+
+/// Validate the same resolver under each supported dispatch mode.
+#[cfg(feature = "policy-builtins")]
+fn credential_warning(settings: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let policy = dir.path().join("policy.yaml");
+    let config = dir.path().join("praxis.yaml");
+    let marker = "synthetic-fixture-value-for-redaction";
+    fs::write(
+        &policy,
+        format!(
+            "plugins:\n  - name: jwt-user\n    kind: identity/jwt\n    hooks: [identity.resolve]\n    config:\n      trusted_issuers:\n        - issuer: https://idp.example.com\n          audiences: [example]\n          algorithms: [HS256]\n          decoding_key: {{kind: secret, secret: {marker}}}\n{settings}\n"
+        ),
+    )
+    .expect("write policy fixture");
+    fs::write(
+        &config,
+        format!(
+            "listeners:\n  - name: web\n    address: 127.0.0.1:8080\n    filter_chains: [main]\nfilter_chains:\n  - name: main\n    filters:\n      - filter: policy\n        config_path: {}\n      - filter: static_response\n        status: 200\n        body: ok\n",
+            policy.display(),
+        ),
+    )
+    .expect("write proxy fixture");
+
+    let output = Command::new(praxis_bin())
+        .arg("--validate")
+        .arg("--config")
+        .arg(config)
+        .env("RUST_LOG", "warn")
+        .output()
+        .expect("run offline validation");
+    assert!(output.status.success(), "the policy fixture must validate");
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(!logs.contains(marker), "diagnostics must omit credential values");
+    let diagnostic = logs
+        .lines()
+        .find(|line| line.contains("may be forwarded upstream"))
+        .expect("JWT validation must warn about the inbound credential");
+    assert!(
+        diagnostic.contains("authorization"),
+        "the warning must name the credential header"
+    );
+    diagnostic.to_owned()
+}

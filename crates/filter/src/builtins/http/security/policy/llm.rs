@@ -233,7 +233,7 @@ impl ParsedLlmRequest {
         if let Some(messages) = self.0.get("messages").and_then(serde_json::Value::as_array) {
             for message in messages {
                 if let Some(content) = message.get("content") {
-                    push_text(&mut parts, content);
+                    push_text_at(&mut parts, content, 0, TextProjection::RequestMessage);
                 }
                 push_call_arguments(&mut parts, message);
             }
@@ -286,34 +286,46 @@ fn normalize_param(name: &str, value: &serde_json::Value) -> serde_json::Value {
     value.clone()
 }
 
+/// Selects the fields to read from multimodal content blocks.
+#[derive(Clone, Copy)]
+enum TextProjection {
+    /// Text and nested content fields shared by request and response bodies.
+    Plain,
+    /// Also include document and search result fields in request messages.
+    RequestMessage,
+}
+
 /// Append text from a string or multimodal content array.
 fn push_text(parts: &mut Vec<ContentPart>, value: &serde_json::Value) {
-    push_text_at(parts, value, 0);
+    push_text_at(parts, value, 0, TextProjection::Plain);
 }
 
 /// Append text from `value`, following nested content parts up to
 /// [`MAX_CONTENT_DEPTH`] levels deep.
-fn push_text_at(parts: &mut Vec<ContentPart>, value: &serde_json::Value, depth: u8) {
+fn push_text_at(parts: &mut Vec<ContentPart>, value: &serde_json::Value, depth: u8, projection: TextProjection) {
     if depth > MAX_CONTENT_DEPTH {
         return;
     }
     let next = depth.saturating_add(1);
     match value {
-        serde_json::Value::String(text) => {
-            if !text.is_empty() {
-                parts.push(ContentPart::Text { text: text.clone() });
-            }
-        },
+        serde_json::Value::String(text) => push_nonempty_text(parts, Some(text)),
         serde_json::Value::Array(items) => {
             for item in items {
                 match item {
-                    serde_json::Value::String(_) => push_text_at(parts, item, next),
-                    serde_json::Value::Object(_) => push_object_text(parts, item, next),
+                    serde_json::Value::String(_) => push_text_at(parts, item, next, projection),
+                    serde_json::Value::Object(_) => push_object_text(parts, item, next, projection),
                     _ => {},
                 }
             }
         },
         _ => {},
+    }
+}
+
+/// Append one nonempty string as a CMF text part.
+fn push_nonempty_text(parts: &mut Vec<ContentPart>, text: Option<&str>) {
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        parts.push(ContentPart::Text { text: text.to_owned() });
     }
 }
 
@@ -383,19 +395,59 @@ fn push_input_parts_text(parts: &mut Vec<ContentPart>, value: &serde_json::Value
         };
         if text_part {
             push_text(parts, part);
-            push_object_text(parts, part, 1);
+            push_object_text(parts, part, 1, TextProjection::Plain);
         }
     }
 }
 
-/// Append the `text` and nested `content` of one content-part object
-/// (e.g. an Anthropic `tool_result` block carrying its own parts).
-fn push_object_text(parts: &mut Vec<ContentPart>, item: &serde_json::Value, depth: u8) {
-    if let Some(text) = item.get("text") {
-        push_text_at(parts, text, depth);
+/// Append one content block, including nested parts in a `tool_result`.
+fn push_object_text(parts: &mut Vec<ContentPart>, item: &serde_json::Value, depth: u8, projection: TextProjection) {
+    if depth > MAX_CONTENT_DEPTH {
+        return;
     }
-    if let Some(content) = item.get("content") {
-        push_text_at(parts, content, depth);
+    if matches!(projection, TextProjection::RequestMessage) {
+        push_request_block_fields(parts, item);
+    }
+    for value in ["text", "content"].iter().filter_map(|field| item.get(field)) {
+        push_text_at(parts, value, depth, projection);
+    }
+}
+
+/// Append Anthropic request fields in the order used by the AI translator.
+/// Titles precede context and document text, or the search source and content.
+fn push_request_block_fields(parts: &mut Vec<ContentPart>, item: &serde_json::Value) {
+    match item.get("type").and_then(serde_json::Value::as_str) {
+        Some("document") => {
+            push_nonempty_text(parts, item.get("title").and_then(serde_json::Value::as_str));
+            push_nonempty_text(parts, item.get("context").and_then(serde_json::Value::as_str));
+            if let Some(source) = item.get("source") {
+                push_document_source_text(parts, source);
+            }
+        },
+        Some("search_result") => {
+            push_nonempty_text(parts, item.get("title").and_then(serde_json::Value::as_str));
+            push_nonempty_text(parts, item.get("source").and_then(serde_json::Value::as_str));
+        },
+        _ => {},
+    }
+}
+
+/// Append inline document text. Skip URL and file references and base64 data.
+fn push_document_source_text(parts: &mut Vec<ContentPart>, source: &serde_json::Value) {
+    match source.get("type").and_then(serde_json::Value::as_str) {
+        Some("text") => push_nonempty_text(parts, source.get("data").and_then(serde_json::Value::as_str)),
+        Some("content") => match source.get("content") {
+            Some(serde_json::Value::String(text)) => push_nonempty_text(parts, Some(text)),
+            Some(serde_json::Value::Array(blocks)) => {
+                for block in blocks {
+                    if block.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                        push_nonempty_text(parts, block.get("text").and_then(serde_json::Value::as_str));
+                    }
+                }
+            },
+            _ => {},
+        },
+        _ => {},
     }
 }
 
@@ -1274,6 +1326,102 @@ mod tests {
             vec!["tool says hi"],
             "nested tool_result text must reach the scanner",
         );
+    }
+
+    #[test]
+    fn projects_anthropic_document_fields_and_search_results_in_translator_order() {
+        let parsed = request(
+            r#"{"model":"claude","messages":[{"role":"user","content":[
+                {"type":"text","text":"before"},
+                {"type":"document","source":{"type":"text","data":"the document"},
+                 "context":"review this","title":"document title"},
+                {"type":"search_result","source":"catalog","content":[
+                    {"type":"text","text":"first hit"},{"type":"text","text":"second hit"}],
+                 "title":"search title"},
+                {"type":"text","text":"after"}]}]}"#,
+        );
+        assert_eq!(
+            texts(&parsed.content()),
+            [
+                "before",
+                "document title",
+                "review this",
+                "the document",
+                "search title",
+                "catalog",
+                "first hit",
+                "second hit",
+                "after"
+            ],
+        );
+    }
+
+    #[test]
+    fn projects_inline_documents_nested_in_tool_results() {
+        let parsed = request(
+            r#"{"model":"claude","messages":[{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":[
+                    {"type":"document","title":"guide","source":{"type":"content","content":[
+                        {"type":"text","text":"chapter one"},{"type":"image","text":"ignored"},
+                        {"type":"text","text":""},{"type":"text","text":"chapter two"}]}},
+                    {"type":"document","source":{"type":"content","content":"appendix"}},
+                    {"type":"search_result","title":"index","source":"catalog","content":[
+                        {"type":"text","text":"entries"}]}]}]}]}"#,
+        );
+        assert_eq!(
+            texts(&parsed.content()),
+            [
+                "guide",
+                "chapter one",
+                "chapter two",
+                "appendix",
+                "index",
+                "catalog",
+                "entries"
+            ]
+        );
+    }
+
+    #[test]
+    fn document_projection_skips_references_encoded_data_and_unrecognized_fields() {
+        let parsed = request(
+            r#"{"model":"claude","messages":[{"role":"user","content":[
+                {"type":"document","source":{"type":"url","url":"https://example.test/reference"}},
+                {"type":"document","source":{"type":"file","file_id":"file_reference"}},
+                {"type":"document","title":"caption",
+                 "source":{"type":"base64","media_type":"application/pdf","data":"RklYVFVSRQ=="}},
+                {"type":"document","title":42,"context":[{"text":"ignored"}],"source":{"type":"other","data":"ignored"}},
+                {"type":"document","title":"","source":{"type":"content","content":42}},
+                {"type":"document","source":{"type":"text","data":["ignored"]}},
+                {"type":"search_result","title":42,"source":{"text":"ignored"},"content":[{"text":"existing text"}]},
+                {"type":"text","title":"ignored","context":"ignored","text":"ordinary text"}]}]}"#,
+        );
+        assert_eq!(texts(&parsed.content()), ["caption", "existing text", "ordinary text"]);
+    }
+
+    #[test]
+    fn request_document_projection_keeps_the_content_depth_limit() {
+        let parsed = request(
+            r#"{"model":"claude","messages":[{"role":"user","content":[
+                {"content":[{"content":[{"content":[{"content":[
+                    {"type":"document","title":"too deep"},
+                    {"type":"search_result","source":"too deep"}]}]}]}]}]}]}"#,
+        );
+        assert!(
+            parsed.content().is_empty(),
+            "deep block metadata must respect the content depth limit"
+        );
+    }
+
+    #[test]
+    fn response_projection_keeps_only_its_existing_text_fields() {
+        let parsed = response(
+            r#"{"content":[{"type":"search_result","title":"index","source":"catalog",
+                "content":[{"type":"text","text":"existing text"}]},
+                {"type":"document","title":"guide","context":"metadata",
+                "source":{"type":"text","data":"document text"}}]}"#,
+        );
+        assert_eq!(texts(&parsed.content()), ["existing text"]);
     }
 
     #[test]

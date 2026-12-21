@@ -554,6 +554,8 @@ pub struct HttpFilterContext<'a> {
     /// The upstream response headers, available during `on_response`.
     /// `None` during the request phase.
     pub response_header: Option<&'a mut Response>,
+    /// The upstream ended the response stream on the final headers.
+    pub upstream_head_ended_stream: bool,
 
     /// Optional hint that a filter modified the response headers during
     /// `on_response`, used by the protocol layer to skip unnecessary work.
@@ -669,6 +671,14 @@ impl StreamDeadlineCap {
 }
 
 impl HttpFilterContext<'_> {
+    /// Preserve the nested response's original headers when the listener
+    /// resumes its stream. A later independent response captures a fresh head.
+    pub fn resume_nested_response(&mut self) {
+        if let Some(head) = self.extensions.get_mut::<crate::extensions::InferenceResponseHead>() {
+            head.handoff = true;
+        }
+    }
+
     /// Get an owned client for this invocation's configured outbound chain.
     /// An unconfigured invocation can continue using its direct transport.
     #[cfg(feature = "chain-binding")]
@@ -720,6 +730,18 @@ impl HttpFilterContext<'_> {
     /// Upstream peer address, if selected.
     pub fn upstream_addr(&self) -> Option<&str> {
         self.upstream.as_ref().map(|u| &*u.address)
+    }
+
+    /// Cluster to credit for this request, excluding a route the adapter bypasses.
+    pub(crate) fn attributed_cluster_name(&self) -> Option<&str> {
+        self.cluster_name()
+            .filter(|_| self.extensions.get::<crate::ClusterNotContacted>().is_none())
+    }
+
+    /// Endpoint to report, excluding a peer selected only for cleanup.
+    pub(crate) fn attributed_upstream_addr(&self) -> Option<&str> {
+        self.upstream_addr()
+            .filter(|_| self.extensions.get::<crate::ClusterNotContacted>().is_none())
     }
 
     /// Cap the live streaming body's next per-chunk read at `timeout`.

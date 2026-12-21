@@ -19,6 +19,8 @@ mod all_examples_validate;
 mod api_key_filter;
 mod authority_from_endpoint;
 mod authority_override;
+#[cfg(feature = "jobs-config")]
+mod background_job_outcomes;
 mod background_jobs;
 #[cfg(feature = "bandwidth")]
 mod bandwidth_limiting;
@@ -139,6 +141,8 @@ mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_token_rate_limit;
 #[cfg(feature = "policy-builtins")]
+mod policy_mcp_request;
+#[cfg(feature = "policy-builtins")]
 mod policy_mcp_response;
 #[cfg(feature = "policy-builtins")]
 mod policy_mcp_routed_credential;
@@ -159,6 +163,7 @@ mod protocols;
 mod random;
 mod rate_limit_shadow;
 mod redirect;
+mod retry_outcomes;
 mod retry_policy;
 mod ring_hash;
 mod round_robin;

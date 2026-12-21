@@ -266,6 +266,7 @@ pub(super) fn build_sub_filter_context<'a>(
         response_delivery_complete: None,
         response_body_mode: pipeline.body_capabilities().response_body_mode,
         response_header: None,
+        upstream_head_ended_stream: false,
         response_headers_modified: false,
         upstream_reached: false,
         rewritten_path: None,
