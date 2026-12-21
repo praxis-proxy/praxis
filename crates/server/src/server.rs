@@ -173,7 +173,7 @@ fn run_startup_security_checks(config: &Config) -> Result<(), StartupError> {
     #[cfg(feature = "path-normalization")]
     warn_kept_escaped_slashes(config);
     #[cfg(feature = "path-normalization")]
-    warn_unchecked_path_rules(config);
+    warn_unchecked_path_rules(config, "");
     init_runtime_limits(&config.runtime);
     if let Some(limit) = crate::fd_limit::apply(config) {
         praxis_core::fd::init(limit, config.runtime.shed_on_fd_pressure);

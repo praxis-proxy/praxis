@@ -60,31 +60,38 @@ pub(crate) fn warn_kept_escaped_slashes(config: &Config) {
             && listener.escaped_slashes() == EscapedSlashes::Keep
     });
     for listener in kept {
-        warn_kept_escaped_slash_listener(&listener.name);
+        warn_kept_escaped_slash_listener(&listener.name, "");
     }
 }
 
-/// Warn that the `canonical` listener `name` is set to `escaped_slashes: keep`.
+/// Text a reload appends to the path warnings, since the reloaded config
+/// applies only if publication succeeds.
 #[cfg(feature = "path-normalization")]
-pub(crate) fn warn_kept_escaped_slash_listener(name: &str) {
+pub(crate) const RELOAD_NOTE: &str = " (proposed reload; applies if publication succeeds)";
+
+/// Warn that the `canonical` listener `name` is set to `escaped_slashes: keep`,
+/// ending the message with `note`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_kept_escaped_slash_listener(name: &str, note: &str) {
     tracing::warn!(
         listener = %name,
         "listener '{name}' sets escaped_slashes: keep; an upstream that decodes %2F into / \
-         sees more path segments than the rules judged"
+         sees more path segments than the rules judged{note}"
     );
 }
 
 /// Warn about path rules the rule-path check leaves unchecked: router rules
 /// a `canonical` listener skips behind a rewrite, and every path rule on a
-/// listener left at `path_normalization: none`.
+/// listener left at `path_normalization: none`. Each message ends with
+/// `note`.
 #[cfg(feature = "path-normalization")]
-pub(crate) fn warn_unchecked_path_rules(config: &Config) {
+pub(crate) fn warn_unchecked_path_rules(config: &Config, note: &str) {
     for (listener, rules) in config.unchecked_router_paths() {
         tracing::warn!(
             listener = %listener,
             "listener '{listener}' reaches a path_rewrite or url_rewrite, so these router rule paths \
              are not checked against the canonical form: {}; write them in canonical form if the \
-             router can see the request path",
+             router can see the request path{note}",
             rules.join("; ")
         );
     }
@@ -93,7 +100,7 @@ pub(crate) fn warn_unchecked_path_rules(config: &Config) {
             listener = %listener,
             "listener '{listener}' runs path_normalization: none, so encoded and dot-segment \
              spellings such as //admin, /%61dmin or /./admin can bypass its path rules; see \
-             path_normalization: canonical"
+             path_normalization: canonical{note}"
         );
     }
 }
@@ -1535,7 +1542,7 @@ filter_chains:
              cluster: web\n  - name: static\n    filters:\n      - filter: static_response\n        status: 200\n",
         )
         .expect("config with path settings should parse");
-        let warnings = capture_warnings(|| super::warn_unchecked_path_rules(&config));
+        let warnings = capture_warnings(|| super::warn_unchecked_path_rules(&config, ""));
         assert_eq!(
             warnings.len(),
             2,

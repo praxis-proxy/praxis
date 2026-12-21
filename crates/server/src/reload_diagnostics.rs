@@ -10,6 +10,9 @@ use praxis_core::config::Config;
 use praxis_core::{config::PathNormalization, path::EscapedSlashes};
 use tracing::{info, warn};
 
+#[cfg(feature = "path-normalization")]
+use crate::startup_checks::RELOAD_NOTE;
+
 // -----------------------------------------------------------------------------
 // Restart-Required Detection
 // -----------------------------------------------------------------------------
@@ -483,9 +486,9 @@ pub(crate) fn warn_reload_path_rules(old: &Config, new: &Config) {
             && listener.escaped_slashes() == EscapedSlashes::Keep
     });
     for listener in added_kept {
-        crate::startup_checks::warn_kept_escaped_slash_listener(&listener.name);
+        crate::startup_checks::warn_kept_escaped_slash_listener(&listener.name, RELOAD_NOTE);
     }
-    crate::startup_checks::warn_unchecked_path_rules(new);
+    crate::startup_checks::warn_unchecked_path_rules(new, RELOAD_NOTE);
 }
 
 // -----------------------------------------------------------------------------
@@ -841,8 +844,9 @@ mod tests {
         let warnings = capture_warnings(|| warn_reload_path_rules(&old, &added));
         assert_eq!(warnings.len(), 1, "only the added listener warns: {warnings:?}");
         assert!(
-            warnings[0].contains("listener 'extra' sets escaped_slashes: keep"),
-            "the warning names the added listener: {warnings:?}"
+            warnings[0].contains("listener 'extra' sets escaped_slashes: keep")
+                && warnings[0].contains("proposed reload; applies if publication succeeds"),
+            "the warning names the added listener and says the reload may not apply: {warnings:?}"
         );
         let unchanged = capture_warnings(|| warn_reload_path_rules(&old, &old));
         assert!(
