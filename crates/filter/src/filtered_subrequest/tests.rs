@@ -32,6 +32,29 @@ fn nested_failover_origins_belong_to_their_own_exchange() {
     assert_eq!(extensions.get::<FailoverOrigin>().unwrap().routed.as_ref(), "parent");
 }
 
+#[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+#[test]
+fn queued_credential_clusters_belong_to_their_own_exchange() {
+    use crate::extensions::{QueuedCredentialClusters, RequestExtensions};
+
+    let queued = |cluster: &str| {
+        let mut clusters = QueuedCredentialClusters::default();
+        clusters.record(&cluster.into());
+        clusters
+    };
+    let mut extensions = RequestExtensions::default();
+    extensions.insert(queued("parent"));
+    super::enter_nested_upstream_scope(&mut extensions, false);
+    assert!(extensions.get::<QueuedCredentialClusters>().is_none());
+    extensions.insert(queued("child"));
+    super::restore_parent_upstream_scope(&mut extensions);
+    assert_eq!(
+        format!("{:?}", extensions.get::<QueuedCredentialClusters>().unwrap()),
+        format!("{:?}", queued("parent")),
+        "the parent keeps only the credentials queued on its own request"
+    );
+}
+
 /// Counts request-mode evaluation while remaining a non-buffering body reader.
 struct RequestModeProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 

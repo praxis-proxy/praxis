@@ -310,6 +310,32 @@ struct ParentTransportState {
     uncontacted: Option<crate::ClusterNotContacted>,
     /// Routed cluster before the parent failed over.
     origin: Option<FailoverOrigin>,
+    /// Clusters with a credential queued on the parent's request.
+    #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+    credentials: Option<crate::extensions::QueuedCredentialClusters>,
+}
+
+impl ParentTransportState {
+    /// Hand the saved state back to the containing exchange.
+    fn restore(self, extensions: &mut RequestExtensions) {
+        extensions.remove::<crate::ClusterNotContacted>();
+        if let Some(marker) = self.uncontacted {
+            extensions.insert(marker);
+        }
+        if let Some(parent) = self.outcome {
+            extensions.insert(parent);
+        }
+        if let Some(forwarded) = self.forwarded {
+            extensions.insert(forwarded);
+        }
+        if let Some(origin) = self.origin {
+            extensions.insert(origin);
+        }
+        #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+        if let Some(credentials) = self.credentials {
+            extensions.insert(credentials);
+        }
+    }
 }
 
 /// Keep child cancellation from changing its parent's circuit outcome.
@@ -322,6 +348,8 @@ fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
         forwarded: extensions.remove::<crate::UpstreamForwardedEndpoint>(),
         uncontacted: extensions.remove::<crate::ClusterNotContacted>(),
         origin: extensions.remove::<FailoverOrigin>(),
+        #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+        credentials: extensions.remove::<crate::extensions::QueuedCredentialClusters>(),
     });
     extensions.insert(stack);
 }
@@ -333,23 +361,13 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
     extensions.remove::<NestedTransportOutcome>();
     extensions.remove::<crate::UpstreamForwardedEndpoint>();
     extensions.remove::<FailoverOrigin>();
+    #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+    extensions.remove::<crate::extensions::QueuedCredentialClusters>();
     let Some(mut stack) = extensions.remove::<ParentTransportOutcomes>() else {
         return;
     };
     if let Some(state) = stack.0.pop() {
-        extensions.remove::<crate::ClusterNotContacted>();
-        if let Some(marker) = state.uncontacted {
-            extensions.insert(marker);
-        }
-        if let Some(parent) = state.outcome {
-            extensions.insert(parent);
-        }
-        if let Some(forwarded) = state.forwarded {
-            extensions.insert(forwarded);
-        }
-        if let Some(origin) = state.origin {
-            extensions.insert(origin);
-        }
+        state.restore(extensions);
     }
     if !stack.0.is_empty() {
         extensions.insert(stack);
