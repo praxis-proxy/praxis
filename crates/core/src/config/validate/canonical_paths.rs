@@ -241,6 +241,11 @@ fn condition_paths(chain: &str, at: &str, conditions: &[Condition], found: &mut 
 fn check_path(listener: &Listener, rule: &RulePath) -> Result<(), ProxyError> {
     let reason = if rule.path.contains('?') {
         "a path selector never sees the query string; remove it".to_owned()
+    } else if let Some(byte) = undeliverable_byte(&rule.path) {
+        format!(
+            "a request path never carries {:?}, so this rule can never match; write it as %{byte:02X}",
+            char::from(byte)
+        )
     } else {
         match canonicalize_path(&rule.path, listener.escaped_slashes()) {
             Ok(Cow::Borrowed(_)) => return Ok(()),
@@ -278,6 +283,14 @@ fn replacement(rule: &RulePath, canonical: &str) -> String {
         },
         Ok(_) | Err(_) => format!("use '{}' instead", canonical.replace('\'', "''")),
     }
+}
+
+/// The first byte of `path` that the request parser never delivers in a
+/// path: a control byte, space, `#`, `<`, `>` or `` ` ``. Other ASCII, such
+/// as `"`, `{` or `|`, can arrive unescaped.
+fn undeliverable_byte(path: &str) -> Option<u8> {
+    path.bytes()
+        .find(|byte| byte.is_ascii_control() || b" #<>`".contains(byte))
 }
 
 /// How to make `rule`, refused with `err`, deliverable.
@@ -473,6 +486,32 @@ mod tests {
             err.contains("rule path '/a?b=%2f'") && err.contains("never sees the query string"),
             "a query in a selector is refused before any suggestion: {err}"
         );
+    }
+
+    #[test]
+    fn rule_path_a_request_never_carries_is_refused() {
+        for (path, shown, escape) in [
+            ("/a#b", "'#'", "%23"),
+            ("/a b", "' '", "%20"),
+            ("/a\\tb", "'\\t'", "%09"),
+            ("/a<b", "'<'", "%3C"),
+            ("/a`b", "'`'", "%60"),
+        ] {
+            let err = load_err(&config(&[CANONICAL], &router(&format!("path: \"{path}\""))));
+            assert!(
+                err.contains(&format!("a request path never carries {shown}"))
+                    && err.contains(&format!("write it as {escape}")),
+                "{path:?} can never match a request: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unescaped_bytes_a_request_can_carry_load() {
+        for path in ["/a\"b", "/a{b}", "/a|b", "/a^b", "/a[b]"] {
+            Config::from_yaml(&config(&[CANONICAL], &router(&format!("path: '{path}'"))))
+                .expect("the request parser delivers these bytes unescaped");
+        }
     }
 
     #[test]

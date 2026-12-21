@@ -408,8 +408,9 @@ rule paths: router `path` and `path_prefix`, `head_classifier` rule
 listener reaches, including branch chains and iterative-router steps. A rule
 path fails when it is not already in the canonical form of
 `praxis_core::path::canonicalize_path` under the listener's `escaped_slashes`
-setting, or when it contains `?`. The error names the listener, chain, key and
-path, and gives the spelling to use. A `path_prefix` whose canonical form
+setting, when it contains `?`, or when it holds a byte no request path carries
+unescaped: a control byte, space, `#`, `<`, `>` or `` ` ``. The error names the
+listener, chain, key and path, and gives the spelling to use. A `path_prefix` whose canonical form
 would match more requests gets no single suggestion: `/assets//` matches only
 `/assets/` and `/assets//...`, so the error offers `path: '/assets/'` and
 `path_prefix: '/assets'` instead.
