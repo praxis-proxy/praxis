@@ -13,6 +13,8 @@ If all endpoints are unhealthy, the filter enters panic mode and routes to all e
 
 **Note:** `retry_policy` is an HTTP-only feature and is ignored for TCP listeners. The field appears in the cluster schema because the same `Cluster` type is shared across protocols.
 
+TCP forwarding opens a raw upstream socket, so `tls.hot_reload` cannot rotate a client identity for forwarded traffic. To reload TLS material for TLS or HTTPS health probes, set `tls.hot_reload: true` on the top-level cluster. Probes read the setting there, not from an inline `tcp_load_balancer` cluster.
+
 ## Configuration
 
 | Field | Type | Required | Description |
@@ -60,6 +62,7 @@ If all endpoints are unhealthy, the filter enters panic mode and routes to all e
 | `clusters[].tls.client_cert.server_names` | string[] | no | SNI hostnames this certificate serves (listener only). |
 | `clusters[].tls.sni` | string | no | SNI hostname. |
 | `clusters[].tls.verify` | bool | no | Verify upstream certificate. |
+| `clusters[].tls.hot_reload` | bool | no | Reload certificate files on change. |
 | `clusters[].total_connection_timeout_ms` | integer | no | Total connection timeout in milliseconds (TCP + TLS). Bounds the combined TCP handshake and TLS negotiation. When exceeded, the connection attempt fails; for HTTP, the client gets a 504 once any retries are used up. Prefer this over [`connection_timeout_ms`] for TLS-enabled clusters where the handshake dominates latency. For HTTP it is also the attempt's connect budget, which bounds the TCP and TLS handshakes even when unset: then it is [`connection_timeout_ms`] or 10 s, whichever is longer. On the Pingora backend, an address of the endpoint's name that refuses or stalls falls back to the next while the budget lasts, so a shorter [`connection_timeout_ms`] lets a stalled address fall through. |
 | `clusters[].trusted_private_endpoints` | string[] | no | Endpoint hostnames allowed to resolve to RFC 1918 or IPv6 unique-local addresses. Loopback, link-local, and cloud metadata stay refused. Hostnames only, HTTP clusters only. |
 | `clusters[].write_timeout_ms` | integer | no | Per-write timeout in milliseconds. Applies to each individual write operation on an established upstream connection. For HTTP, a timed-out request body write stops the upload; the proxy then waits for whatever response the upstream sends and answers 504 if none arrives. Pair it with [`read_timeout_ms`] so that wait is bounded. |

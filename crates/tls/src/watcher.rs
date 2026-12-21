@@ -24,7 +24,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rustls::sign::CertifiedKey;
 use tokio::sync::mpsc;
 
-use crate::{CertKeyPair, ClientCertMode, setup::loader};
+use crate::{CachedCaCerts, CachedClientCert, CertKeyPair, ClientCertMode, TlsError, setup::loader};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -66,10 +66,11 @@ thread_local! {
 ///
 /// When provided to [`CertWatcher::spawn`], the watcher monitors
 /// the CA and CRL file directories alongside the cert/key
-/// directories. On any relevant filesystem change, the verifier
+/// directories. When watched file contents change, the verifier
 /// is atomically rebuilt from the current files on disk.
 ///
 /// [`CertWatcher::spawn`]: CertWatcher::spawn
+#[derive(Clone)]
 pub struct ClientVerifierReload {
     /// Path to the CA certificate PEM file.
     pub ca_path: String,
@@ -86,6 +87,102 @@ pub struct ClientVerifierReload {
 
     /// Handle to atomically swap the inner verifier state.
     pub swap_handle: Arc<ArcSwap<crate::reload::VerifierState>>,
+}
+
+// -----------------------------------------------------------------------------
+// ReloadSet
+// -----------------------------------------------------------------------------
+
+/// The material one watch loop keeps current.
+enum ReloadSet {
+    /// A listener's server certificate and optional client verifier.
+    Server(ServerReload),
+
+    /// An upstream cluster's client identity and CA bundle.
+    Upstream(UpstreamReload),
+}
+
+/// Listener-side reload inputs: the serving certificate and, for mTLS
+/// listeners, the client verifier.
+struct ServerReload {
+    /// The serving certificate slot.
+    current: Arc<ArcSwap<CertifiedKey>>,
+
+    /// The certificate and key files the slot reloads from.
+    pair: CertKeyPair,
+
+    /// The client verifier to rebuild alongside the certificate.
+    verifier: Option<ClientVerifierReload>,
+}
+
+/// Upstream-side reload inputs: a cluster's live material slots and the
+/// configured paths they reload from.
+pub(crate) struct UpstreamReload {
+    /// Live client identity slot, when the cluster has one.
+    pub(crate) client_cert: Option<Arc<ArcSwap<CachedClientCert>>>,
+
+    /// Live CA bundle slot, when the cluster has one.
+    pub(crate) ca: Option<Arc<ArcSwap<CachedCaCerts>>>,
+
+    /// The configured paths the slots reload from.
+    pub(crate) paths: crate::upstream_reload::UpstreamPaths,
+}
+
+impl ReloadSet {
+    /// The watched files in digest-baseline order.
+    fn watched_paths(&self) -> Vec<String> {
+        match self {
+            Self::Server(server) => {
+                let (ca_path, crl_paths) = verifier_paths(server.verifier.as_ref());
+                watched_paths(&server.pair, ca_path, crl_paths)
+            },
+            Self::Upstream(upstream) => upstream.paths.watched(),
+        }
+    }
+
+    /// The directories to register with the filesystem watcher.
+    fn watch_dirs(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Server(server) => {
+                let mut dirs = vec![parent_dir(&server.pair.cert_path), parent_dir(&server.pair.key_path)];
+                dirs.extend(verifier_extra_dirs(server.verifier.as_ref()));
+                dirs
+            },
+            Self::Upstream(upstream) => upstream.paths.watched().iter().map(|path| parent_dir(path)).collect(),
+        }
+    }
+
+    /// Keep parsed upstream material private until the files have been rechecked.
+    fn reload(&self, inputs: &mut Vec<Option<[u8; 32]>>) -> Option<PendingReload<'_>> {
+        match self {
+            Self::Server(server) => {
+                let cert_ok = reload_cert(&server.current, &server.pair);
+                let verifier_ok = reload_client_verifier(server.verifier.as_ref());
+                (cert_ok && verifier_ok).then_some(PendingReload::Server)
+            },
+            Self::Upstream(upstream) => reload_upstream(upstream, inputs),
+        }
+    }
+
+    /// Log which material this watcher keeps current.
+    fn log_started(&self) {
+        match self {
+            Self::Server(server) if server.verifier.is_some() => tracing::info!(
+                cert_path = %server.pair.cert_path,
+                key_path = %server.pair.key_path,
+                "certificate and client verifier file watcher started"
+            ),
+            Self::Server(server) => tracing::info!(
+                cert_path = %server.pair.cert_path,
+                key_path = %server.pair.key_path,
+                "certificate file watcher started"
+            ),
+            Self::Upstream(upstream) => tracing::info!(
+                paths = ?upstream.paths,
+                "upstream TLS material file watcher started"
+            ),
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -141,7 +238,12 @@ impl CertWatcher {
         shutdown: tokio::sync::watch::Receiver<bool>,
         file_hashes: Vec<Option<[u8; 32]>>,
     ) -> std::thread::JoinHandle<()> {
-        spawn_watcher(move || watch_loop(current, pair, verifier_reload, file_hashes, shutdown))
+        let set = ReloadSet::Server(ServerReload {
+            current,
+            pair,
+            verifier: verifier_reload,
+        });
+        spawn_watcher(move || watch_loop(set, file_hashes, shutdown))
     }
 
     /// Spawn the watcher in polling-only mode.
@@ -160,11 +262,59 @@ impl CertWatcher {
         shutdown: tokio::sync::watch::Receiver<bool>,
         file_hashes: Vec<Option<[u8; 32]>>,
     ) -> std::thread::JoinHandle<()> {
+        let set = ReloadSet::Server(ServerReload {
+            current,
+            pair,
+            verifier: verifier_reload,
+        });
         spawn_watcher(move || {
             let (_notifications, events) = mpsc::channel(1);
-            watch_events(current, pair, verifier_reload, file_hashes, shutdown, events)
+            watch_events(set, file_hashes, shutdown, events)
         })
     }
+}
+
+/// Spawn a watcher for upstream cluster material.
+///
+/// The watcher refreshes the cluster's client identity and CA slots when
+/// their files change, and runs until the shutdown channel fires or its
+/// registry entry is torn down.
+pub(crate) fn spawn_upstream(
+    reload: UpstreamReload,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), TlsError> {
+    let set = ReloadSet::Upstream(reload);
+    start_upstream_watcher(
+        || tokio::runtime::Builder::new_current_thread().enable_all().build(),
+        // A file can rotate and roll back while the initial material loads.
+        // Force the first poll to reload even if both snapshots would match.
+        move || watch_loop(set, Vec::new(), shutdown),
+    )
+}
+
+/// Report thread and runtime startup errors before publishing a registry entry.
+fn start_upstream_watcher<F: Future<Output = ()> + 'static>(
+    build: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime> + Send + 'static,
+    watch: impl FnOnce() -> F + Send + 'static,
+) -> Result<(), TlsError> {
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("praxis-upstream-tls".to_owned())
+        .spawn(move || match build() {
+            Ok(runtime) => {
+                if ready.send(Ok(())).is_ok() {
+                    runtime.block_on(watch());
+                }
+            },
+            Err(error) => {
+                let _sent = ready.send(Err(error));
+            },
+        })
+        .map_err(TlsError::UpstreamWatcher)?;
+    started
+        .recv()
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .map_err(TlsError::UpstreamWatcher)
 }
 
 /// Run a watcher future on a dedicated current-thread runtime.
@@ -212,21 +362,12 @@ fn on_shutdown_change(changed_ok: bool, requested: bool) -> ShutdownAction {
 }
 
 /// Core watch loop: sets up the notify watcher, debounces events,
-/// and reloads certificates (and optionally the client verifier).
-async fn watch_loop(
-    current: Arc<ArcSwap<CertifiedKey>>,
-    pair: CertKeyPair,
-    verifier_reload: Option<ClientVerifierReload>,
-    file_hashes: Vec<Option<[u8; 32]>>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) {
+/// and reloads the watched material.
+async fn watch_loop(set: ReloadSet, file_hashes: Vec<Option<[u8; 32]>>, shutdown: tokio::sync::watch::Receiver<bool>) {
     let (tx, rx) = mpsc::channel::<()>(16);
 
-    let cert_dir = parent_dir(&pair.cert_path);
-    let key_dir = parent_dir(&pair.key_path);
-
-    let extra_dirs = verifier_extra_dirs(verifier_reload.as_ref());
-    let _watcher = match setup_watcher(tx, &cert_dir, &key_dir, &extra_dirs) {
+    let dirs = set.watch_dirs();
+    let _watcher = match setup_watcher(tx, &dirs) {
         Ok(watcher) => Some(watcher),
         Err(err) => {
             tracing::warn!(error = %err, "failed to start certificate file watcher; using polling");
@@ -234,36 +375,18 @@ async fn watch_loop(
         },
     };
 
-    watch_events(current, pair, verifier_reload, file_hashes, shutdown, rx).await;
+    watch_events(set, file_hashes, shutdown, rx).await;
 }
 
 /// Watches a notification stream and polls watched files for missed changes.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the event loop borrows every watcher input for the process lifetime"
-)]
 #[expect(clippy::too_many_lines, reason = "event loop with tokio::select")]
 async fn watch_events(
-    current: Arc<ArcSwap<CertifiedKey>>,
-    pair: CertKeyPair,
-    verifier_reload: Option<ClientVerifierReload>,
+    set: ReloadSet,
     mut file_hashes: Vec<Option<[u8; 32]>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut rx: mpsc::Receiver<()>,
 ) {
-    if verifier_reload.is_some() {
-        tracing::info!(
-            cert_path = %pair.cert_path,
-            key_path = %pair.key_path,
-            "certificate and client verifier file watcher started"
-        );
-    } else {
-        tracing::info!(
-            cert_path = %pair.cert_path,
-            key_path = %pair.key_path,
-            "certificate file watcher started"
-        );
-    }
+    set.log_started();
 
     let mut backoff_ms = DEBOUNCE_MS;
     let mut watch_shutdown = true;
@@ -280,21 +403,22 @@ async fn watch_events(
                     return;
                 }
 
-                backoff_ms = DEBOUNCE_MS;
-                retry_pending = !reload_tracked(&current, &pair, verifier_reload.as_ref(), &mut backoff_ms, &mut file_hashes).await;
+                if retry_pending || watched_files_changed(&set, &file_hashes).await {
+                    backoff_ms = DEBOUNCE_MS;
+                    retry_pending = !reload_tracked(&set, &mut backoff_ms, &mut file_hashes).await;
+                }
             }
             _ = certificate_poll.tick(), if !retry_pending => {
-                let observed = watched_file_hashes(&pair, verifier_reload.as_ref()).await;
-                if observed != file_hashes || observed.iter().any(Option::is_none) {
+                if watched_files_changed(&set, &file_hashes).await {
                     backoff_ms = DEBOUNCE_MS;
-                    retry_pending = !reload_tracked(&current, &pair, verifier_reload.as_ref(), &mut backoff_ms, &mut file_hashes).await;
+                    retry_pending = !reload_tracked(&set, &mut backoff_ms, &mut file_hashes).await;
                 }
                 #[cfg(test)]
                 POLLS_COMPLETED.with(|completed| completed.set(completed.get().saturating_add(1)));
             }
             () = tokio::time::sleep(Duration::from_millis(backoff_ms)), if retry_pending => {
                 tracing::info!("retrying the failed certificate reload");
-                retry_pending = !reload_tracked(&current, &pair, verifier_reload.as_ref(), &mut backoff_ms, &mut file_hashes).await;
+                retry_pending = !reload_tracked(&set, &mut backoff_ms, &mut file_hashes).await;
             }
             result = shutdown.changed(), if watch_shutdown => {
                 // Copy the flag out of the borrow guard before the match so the
@@ -323,24 +447,17 @@ async fn watch_events(
 /// Set up a [`RecommendedWatcher`] that sends to the given channel
 /// on relevant filesystem events.
 ///
-/// Watches `cert_dir` and `key_dir` (plus any `extra_dirs` for
-/// CRL/CA files), deduplicating directories that overlap.
+/// Watches every directory in `dirs`, deduplicating overlaps.
 ///
 /// [`RecommendedWatcher`]: notify::RecommendedWatcher
-fn setup_watcher(
-    tx: mpsc::Sender<()>,
-    cert_dir: &Path,
-    key_dir: &Path,
-    extra_dirs: &[PathBuf],
-) -> Result<RecommendedWatcher, notify::Error> {
+fn setup_watcher(tx: mpsc::Sender<()>, dirs: &[PathBuf]) -> Result<RecommendedWatcher, notify::Error> {
     let mut watcher = notify::recommended_watcher(move |res| handle_watch_event(res, &tx))?;
 
-    let mut dirs = vec![cert_dir.to_path_buf(), key_dir.to_path_buf()];
-    dirs.extend_from_slice(extra_dirs);
-    dirs.sort();
-    dirs.dedup();
+    let mut unique = dirs.to_vec();
+    unique.sort();
+    unique.dedup();
 
-    for dir in &dirs {
+    for dir in &unique {
         watcher.watch(dir, RecursiveMode::NonRecursive)?;
     }
 
@@ -390,45 +507,39 @@ async fn drain_and_debounce(
 
 /// Reloads and records a digest baseline that matches what the load installed.
 ///
-/// Digests are taken before and after the load. When they differ, a file
+/// Upstream loads hash the exact buffers passed to the PEM parsers. This
+/// catches a transient rotation even if the files roll back during parsing.
+/// Server loads use the pre-load hashes. If either differs from disk, a file
 /// changed while it was being read, so no baseline is recorded and the caller
 /// schedules another reload. Recording the pre-load digests would leave a
 /// baseline for bytes that were never installed, and the next poll would skip
 /// the change.
-async fn reload_tracked(
-    current: &Arc<ArcSwap<CertifiedKey>>,
-    pair: &CertKeyPair,
-    verifier: Option<&ClientVerifierReload>,
-    backoff_ms: &mut u64,
-    file_hashes: &mut Vec<Option<[u8; 32]>>,
-) -> bool {
-    reload_tracked_with(current, pair, verifier, backoff_ms, file_hashes, || {}).await
+async fn reload_tracked(set: &ReloadSet, backoff_ms: &mut u64, file_hashes: &mut Vec<Option<[u8; 32]>>) -> bool {
+    reload_tracked_with(set, backoff_ms, file_hashes, || {}).await
 }
 
 /// [`reload_tracked`] with a hook between the load and the post-load digest.
 ///
 /// The hook lets a test change a watched file in that window, proving a
 /// digest taken after the load cannot record bytes the load never installed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards the tracked reload inputs plus the test-only hook"
-)]
 async fn reload_tracked_with<AfterLoad: FnOnce()>(
-    current: &Arc<ArcSwap<CertifiedKey>>,
-    pair: &CertKeyPair,
-    verifier: Option<&ClientVerifierReload>,
+    set: &ReloadSet,
     backoff_ms: &mut u64,
     file_hashes: &mut Vec<Option<[u8; 32]>>,
     after_load: AfterLoad,
 ) -> bool {
-    let before = watched_file_hashes(pair, verifier).await;
-    if !reload_with_backoff(current, pair, verifier, backoff_ms) {
+    let mut loaded = match set {
+        ReloadSet::Server(_) => watched_file_hashes(set).await,
+        ReloadSet::Upstream(_) => Vec::new(),
+    };
+    let Some(candidate) = reload_with_backoff(set, backoff_ms, &mut loaded) else {
         return false;
-    }
+    };
     after_load();
-    let after = watched_file_hashes(pair, verifier).await;
-    if before == after {
-        *file_hashes = after;
+    let after = watched_file_hashes(set).await;
+    if loaded == after {
+        candidate.publish();
+        *file_hashes = loaded;
         true
     } else {
         tracing::debug!("watched files changed during the reload; scheduling another");
@@ -436,25 +547,20 @@ async fn reload_tracked_with<AfterLoad: FnOnce()>(
     }
 }
 
-/// Reload the certificate and client verifier and update `backoff_ms`,
-/// returning whether both loaded. A failure is retried on the backoff timer,
-/// so a file caught mid-write heals without waiting for the next change.
-fn reload_with_backoff(
-    current: &Arc<ArcSwap<CertifiedKey>>,
-    pair: &CertKeyPair,
-    verifier_reload: Option<&ClientVerifierReload>,
+/// Reload the watched material and update `backoff_ms`, returning whether it
+/// loaded. A failure is retried on the backoff timer, so a file caught
+/// mid-write heals without waiting for the next change.
+fn reload_with_backoff<'slots>(
+    set: &'slots ReloadSet,
     backoff_ms: &mut u64,
-) -> bool {
-    let cert_ok = reload_cert(current, pair);
-    let verifier_ok = reload_client_verifier(verifier_reload);
-    let reloaded = cert_ok && verifier_ok;
-    *backoff_ms = next_backoff(reloaded, *backoff_ms);
-    if !reloaded {
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Option<PendingReload<'slots>> {
+    let reloaded = set.reload(loaded);
+    *backoff_ms = next_backoff(reloaded.is_some(), *backoff_ms);
+    if reloaded.is_none() {
         tracing::warn!(
-            cert_ok,
-            verifier_ok,
             retry_in_ms = *backoff_ms,
-            "certificate or client verifier reload failed; retrying after backoff"
+            "TLS material reload failed; retrying after backoff"
         );
     }
     reloaded
@@ -470,13 +576,18 @@ fn next_backoff(reloaded: bool, backoff_ms: u64) -> u64 {
     }
 }
 
-/// Fingerprints every certificate, key, CA and CRL monitored by the watcher.
+/// Returns whether any watched file differs from the baseline or cannot be fingerprinted.
+async fn watched_files_changed(set: &ReloadSet, file_hashes: &[Option<[u8; 32]>]) -> bool {
+    let observed = watched_file_hashes(set).await;
+    observed != file_hashes || observed.iter().any(Option::is_none)
+}
+
+/// Fingerprints every file the watcher monitors for `set`.
 ///
 /// The reads and hashing run on the blocking pool so a slow filesystem or a
 /// large CRL cannot stall the watcher's runtime while a poll is in flight.
-async fn watched_file_hashes(pair: &CertKeyPair, verifier: Option<&ClientVerifierReload>) -> Vec<Option<[u8; 32]>> {
-    let (ca_path, crl_paths) = verifier_paths(verifier);
-    let paths = watched_paths(pair, ca_path, crl_paths);
+async fn watched_file_hashes(set: &ReloadSet) -> Vec<Option<[u8; 32]>> {
+    let paths = set.watched_paths();
     let count = paths.len();
     tokio::task::spawn_blocking(move || paths.iter().map(|path| file_digest(path)).collect())
         .await
@@ -609,6 +720,124 @@ fn verifier_extra_dirs(reload: Option<&ClientVerifierReload>) -> Vec<PathBuf> {
 }
 
 // -----------------------------------------------------------------------------
+// Upstream Reload
+// -----------------------------------------------------------------------------
+
+/// Upstream slots are updated only after a second read confirms the parsed inputs.
+enum PendingReload<'slots> {
+    /// Server certificates and verifiers use their existing independent reloads.
+    Server,
+    /// Validated material from the cluster's configured paths.
+    Upstream {
+        /// Live cluster slots.
+        upstream: &'slots UpstreamReload,
+        /// A replacement client identity when it changed.
+        identity: Option<Arc<CachedClientCert>>,
+        /// A parsed CA bundle when configured.
+        ca: Option<Arc<CachedCaCerts>>,
+    },
+}
+
+impl PendingReload<'_> {
+    /// Install only the changed material after confirming the disk snapshot.
+    fn publish(self) {
+        let Self::Upstream { upstream, identity, ca } = self else {
+            return;
+        };
+        if let (Some(slot), Some(material)) = (&upstream.client_cert, identity) {
+            slot.store(material);
+            tracing::info!("upstream client certificate hot-reloaded successfully");
+        }
+        if let (Some(slot), Some(material)) = (&upstream.ca, ca)
+            && slot.load().der_certs() != material.der_certs()
+        {
+            slot.store(material);
+            tracing::info!("upstream CA bundle hot-reloaded successfully");
+        }
+    }
+}
+
+/// Parse both upstream inputs before scheduling either slot for publication.
+fn reload_upstream<'slots>(
+    upstream: &'slots UpstreamReload,
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Option<PendingReload<'slots>> {
+    let identity = match load_identity(upstream, loaded) {
+        Ok(identity) => identity.filter(|next| {
+            upstream
+                .client_cert
+                .as_ref()
+                .is_some_and(|slot| !same_identity(&slot.load(), next))
+        }),
+        Err(error) => {
+            tracing::warn!(error = %error, "upstream client certificate reload failed, keeping previous material");
+            return None;
+        },
+    };
+    let ca = match load_ca(upstream, loaded) {
+        Ok(ca) => ca,
+        Err(error) => {
+            tracing::warn!(error = %error, identity_changed = identity.is_some(), "upstream CA bundle reload failed, keeping previous material");
+            return None;
+        },
+    };
+    (!loaded.contains(&None)).then_some(PendingReload::Upstream { upstream, identity, ca })
+}
+
+/// Use the same digest as the polling path on a loader's in-memory input.
+fn input_digest(input: &[u8]) -> Option<[u8; 32]> {
+    let digest = openssl::hash::hash(openssl::hash::MessageDigest::sha256(), input).ok()?;
+    digest.as_ref().try_into().ok()
+}
+
+/// Keep the existing allocation and converted material across unchanged polls.
+fn same_identity(current: &CachedClientCert, next: &CachedClientCert) -> bool {
+    current.cert_der() == next.cert_der()
+        && current.key_der().len() == next.key_der().len()
+        && openssl::memcmp::eq(current.key_der(), next.key_der())
+}
+
+/// Load the rotated client identity; `Ok(None)` when none is watched.
+///
+/// # Errors
+///
+/// Returns [`TlsError`] when the certificate or key files cannot be read
+/// or parsed.
+///
+/// [`TlsError`]: crate::TlsError
+fn load_identity(
+    upstream: &UpstreamReload,
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Result<Option<Arc<CachedClientCert>>, TlsError> {
+    let Some((cert_path, key_path)) = upstream.paths.client_identity() else {
+        return Ok(None);
+    };
+    CachedClientCert::from_pem_files_observed(cert_path, key_path, |cert, key| {
+        loaded.push(input_digest(cert));
+        loaded.push(input_digest(key));
+    })
+    .map(|material| Some(Arc::new(material)))
+}
+
+/// Load the rotated CA bundle; `Ok(None)` when none is watched.
+///
+/// # Errors
+///
+/// Returns [`TlsError`] when the CA file cannot be read or parsed.
+///
+/// [`TlsError`]: crate::TlsError
+fn load_ca(
+    upstream: &UpstreamReload,
+    loaded: &mut Vec<Option<[u8; 32]>>,
+) -> Result<Option<Arc<CachedCaCerts>>, TlsError> {
+    let Some(ca_path) = upstream.paths.ca_path() else {
+        return Ok(None);
+    };
+    CachedCaCerts::from_pem_file_observed(ca_path, |ca| loaded.push(input_digest(ca)))
+        .map(|material| Some(Arc::new(material)))
+}
+
+// -----------------------------------------------------------------------------
 // Utility Functions
 // -----------------------------------------------------------------------------
 
@@ -644,6 +873,20 @@ fn parent_dir(path: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::test_utils::{gen_test_certs, gen_test_certs_in};
+
+    /// Wrap listener reload inputs the way `CertWatcher::spawn` does, for
+    /// tests that drive the loop functions directly.
+    fn server_set(
+        current: &Arc<ArcSwap<CertifiedKey>>,
+        pair: &CertKeyPair,
+        verifier: Option<&ClientVerifierReload>,
+    ) -> ReloadSet {
+        ReloadSet::Server(ServerReload {
+            current: Arc::clone(current),
+            pair: pair.clone(),
+            verifier: verifier.cloned(),
+        })
+    }
 
     #[test]
     fn shutdown_change_decisions() {
@@ -732,6 +975,188 @@ mod tests {
 
         let result = handle.join();
         assert!(result.is_ok(), "watcher thread should shut down cleanly");
+    }
+
+    #[test]
+    fn upstream_runtime_failure_reaches_the_caller() {
+        let result = start_upstream_watcher(|| Err(std::io::Error::other("runtime unavailable")), || async {});
+        assert!(
+            matches!(result, Err(TlsError::UpstreamWatcher(error)) if error.to_string() == "runtime unavailable"),
+            "registration must fail when the runtime cannot start"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture drives the partial failure and the repair through both slots"
+    )]
+    async fn reload_upstream_publishes_neither_material_on_a_partial_failure() {
+        crate::test_utils::ensure_crypto_provider();
+        let certs = gen_test_certs();
+        let ca = crate::test_utils::gen_ca_file();
+        let cert_path = certs.cert_path.to_str().expect("cert path").to_owned();
+        let key_path = certs.key_path.to_str().expect("key path").to_owned();
+        let ca_path = ca.ca_path.to_str().expect("CA path").to_owned();
+        let paths = crate::upstream_reload::UpstreamPaths::from_config(&crate::ClusterTls {
+            ca: Some(crate::CaConfig {
+                ca_path: ca_path.clone(),
+                crl_paths: Vec::new(),
+            }),
+            client_cert: Some(CertKeyPair {
+                cert_path: cert_path.clone(),
+                default: false,
+                key_path: key_path.clone(),
+                server_names: Vec::new(),
+            }),
+            sni: None,
+            verify: true,
+            hot_reload: true,
+        });
+        let identity_slot = Arc::new(ArcSwap::from_pointee(
+            CachedClientCert::from_pem_files(&cert_path, &key_path).expect("initial identity"),
+        ));
+        let ca_slot = Arc::new(ArcSwap::from_pointee(
+            CachedCaCerts::from_pem_file(&ca_path).expect("initial CA"),
+        ));
+        let upstream = UpstreamReload {
+            client_cert: Some(Arc::clone(&identity_slot)),
+            ca: Some(Arc::clone(&ca_slot)),
+            paths,
+        };
+        let before_identity = identity_slot.load_full();
+        let before_ca = ca_slot.load_full();
+
+        let set = ReloadSet::Upstream(upstream);
+        let mut backoff = 0;
+        let mut loaded = Vec::new();
+        assert!(
+            reload_tracked(&set, &mut backoff, &mut loaded).await,
+            "an unchanged first poll succeeds"
+        );
+        let files = || {
+            set.watched_paths()
+                .iter()
+                .map(|path| file_digest(path))
+                .collect::<Vec<_>>()
+        };
+        let initial = files();
+        assert_eq!(loaded, initial);
+        assert!(Arc::ptr_eq(&before_identity, &identity_slot.load_full()));
+        assert!(Arc::ptr_eq(&before_ca, &ca_slot.load_full()));
+
+        // A rotation whose identity files are valid but whose CA file is
+        // broken must publish nothing at all.
+        let rotated = gen_test_certs();
+        std::fs::copy(&rotated.cert_path, &cert_path).expect("rotate the certificate");
+        std::fs::copy(&rotated.key_path, &key_path).expect("rotate the key");
+        std::fs::write(&ca_path, "not a CA").expect("break the CA");
+        assert!(
+            !reload_tracked(&set, &mut backoff, &mut loaded).await,
+            "a half-readable rotation must fail the reload"
+        );
+        assert!(
+            Arc::ptr_eq(&before_identity, &identity_slot.load_full()),
+            "the identity must not publish while the CA file is unreadable"
+        );
+        assert!(
+            Arc::ptr_eq(&before_ca, &ca_slot.load_full()),
+            "the CA must keep the previous bundle while its file is unreadable"
+        );
+
+        // Repairing the CA publishes both materials together.
+        let replacement = crate::test_utils::gen_ca_file();
+        std::fs::copy(&replacement.ca_path, &ca_path).expect("repair the CA");
+        loaded.clear();
+        assert!(
+            reload_tracked(&set, &mut backoff, &mut loaded).await,
+            "a fully readable rotation must succeed"
+        );
+        assert_ne!(loaded, initial, "a transient load cannot claim the old baseline");
+        assert_eq!(loaded, files(), "use only the bytes installed by this load");
+        assert!(
+            !Arc::ptr_eq(&before_identity, &identity_slot.load_full()),
+            "the repaired rotation must publish the identity"
+        );
+        assert!(
+            !Arc::ptr_eq(&before_ca, &ca_slot.load_full()),
+            "the repaired rotation must publish the CA"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one watcher proves both unchanged and rotated CA notifications"
+    )]
+    async fn upstream_notifications_reload_only_when_files_change() {
+        let original = crate::test_utils::gen_ca_file();
+        let replacement = crate::test_utils::gen_ca_file();
+        let ca_path = original.ca_path.to_str().unwrap();
+        let expected = CachedCaCerts::from_pem_file(replacement.ca_path.to_str().unwrap()).unwrap();
+        let before = Arc::new(CachedCaCerts::from_pem_file(ca_path).unwrap());
+        let ca_slot = Arc::new(ArcSwap::from(Arc::clone(&before)));
+        let set = ReloadSet::Upstream(UpstreamReload {
+            client_cert: None,
+            ca: Some(Arc::clone(&ca_slot)),
+            paths: crate::upstream_reload::UpstreamPaths::from_config(&crate::ClusterTls {
+                ca: Some(crate::CaConfig {
+                    ca_path: ca_path.to_owned(),
+                    crl_paths: Vec::new(),
+                }),
+                client_cert: None,
+                sni: None,
+                verify: true,
+                hot_reload: true,
+            }),
+        });
+        assert_ne!(
+            before.der_certs(),
+            expected.der_certs(),
+            "the fixture must rotate the CA"
+        );
+        // A candidate contradicted by the post-load read must never reach the slot.
+        let original_bytes = std::fs::read(ca_path).unwrap();
+        let initial = vec![file_digest(ca_path)];
+        let mut baseline = initial.clone();
+        let mut backoff = 0;
+        std::fs::copy(&replacement.ca_path, ca_path).unwrap();
+        let accepted = reload_tracked_with(&set, &mut backoff, &mut baseline, || {
+            std::fs::write(ca_path, original_bytes).unwrap();
+        })
+        .await;
+        assert!(!accepted);
+        assert_eq!(baseline, initial);
+        assert!(Arc::ptr_eq(&before, &ca_slot.load_full()));
+
+        let (notifications, events) = mpsc::channel(1);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(watch_events(set, vec![file_digest(ca_path)], shutdown, events));
+        wait_for(|| polls_completed() > 0).await;
+
+        notifications.send(()).await.unwrap();
+        wait_for(|| notifications.capacity() == 1).await;
+        // The loop must finish handling the notification before it can poll again.
+        advance_one_poll().await;
+        assert!(
+            Arc::ptr_eq(&before, &ca_slot.load_full()),
+            "a notification for unchanged files must preserve the CA allocation"
+        );
+
+        let polls_before_rotation = polls_completed();
+        std::fs::copy(&replacement.ca_path, ca_path).unwrap();
+        notifications.send(()).await.unwrap();
+        wait_for(|| notifications.capacity() == 1).await;
+        tokio::time::advance(Duration::from_millis(DEBOUNCE_MS)).await;
+        wait_for(|| ca_slot.load().der_certs() == expected.der_certs()).await;
+        assert_eq!(
+            polls_completed(),
+            polls_before_rotation,
+            "the rotation must come from the notification"
+        );
+
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[test]
@@ -904,9 +1329,7 @@ mod tests {
         let changed_path = crl_path.clone();
 
         let changed = reload_tracked_with(
-            &current,
-            &pair,
-            Some(&reload),
+            &server_set(&current, &pair, Some(&reload)),
             &mut backoff_ms,
             &mut file_hashes,
             || {
@@ -919,8 +1342,13 @@ mod tests {
             "a change between the load and the post-load digest must schedule a retry"
         );
 
-        let retried =
-            reload_tracked_with(&current, &pair, Some(&reload), &mut backoff_ms, &mut file_hashes, || {}).await;
+        let retried = reload_tracked_with(
+            &server_set(&current, &pair, Some(&reload)),
+            &mut backoff_ms,
+            &mut file_hashes,
+            || {},
+        )
+        .await;
         assert!(retried, "the retry must install the changed CRL");
         let now = rustls::pki_types::UnixTime::now();
         assert!(
@@ -980,9 +1408,7 @@ mod tests {
         let before = swap.load_full();
 
         let polled = reload_tracked(
-            &server.cert_handle,
-            &pair,
-            Some(&reload),
+            &server_set(&server.cert_handle, &pair, Some(&reload)),
             &mut backoff_ms,
             &mut file_hashes,
         )
@@ -1001,9 +1427,7 @@ mod tests {
         std::fs::write(&crl_path, &trust.revoked_crl).expect("repair the CRL");
 
         let retried = reload_tracked(
-            &server.cert_handle,
-            &pair,
-            Some(&reload),
+            &server_set(&server.cert_handle, &pair, Some(&reload)),
             &mut backoff_ms,
             &mut file_hashes,
         )
@@ -1078,9 +1502,7 @@ mod tests {
         };
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(watch_loop(
-            Arc::clone(&current),
-            missing_pair.clone(),
-            None,
+            server_set(&current, &missing_pair, None),
             vec![None, None],
             shutdown_rx,
         ));
@@ -1148,9 +1570,7 @@ mod tests {
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let baseline = file_hashes_now(&pair, None);
         let task = tokio::spawn(watch_events(
-            Arc::clone(&current),
-            pair,
-            None,
+            server_set(&current, &pair, None),
             baseline,
             shutdown,
             events,
@@ -1202,9 +1622,7 @@ mod tests {
         let (_notifications, events) = mpsc::channel(1);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(watch_events(
-            Arc::clone(&current),
-            pair,
-            None,
+            server_set(&current, &pair, None),
             startup_baseline,
             shutdown_rx,
             events,
@@ -1266,9 +1684,7 @@ mod tests {
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let baseline = file_hashes_now(&pair, Some(&reload));
         let task = tokio::spawn(watch_events(
-            Arc::clone(&current),
-            pair,
-            Some(reload),
+            server_set(&current, &pair, Some(&reload)),
             baseline,
             shutdown,
             events,
@@ -1277,6 +1693,15 @@ mod tests {
         // counter increment can only come from the poll this test schedules.
         wait_for(|| polls_completed() > 0).await;
         let before = swap.load_full();
+        let before_cert = current.load_full();
+        notifications.send(()).await.unwrap();
+        wait_for(|| notifications.capacity() == 1).await;
+        // The next poll runs only after the notification has been handled.
+        advance_one_poll().await;
+        assert!(
+            Arc::ptr_eq(&before_cert, &current.load_full()) && Arc::ptr_eq(&before, &swap.load_full()),
+            "a notification for unchanged files must preserve the server certificate and client verifier"
+        );
         let now = rustls::pki_types::UnixTime::now();
         assert!(
             before

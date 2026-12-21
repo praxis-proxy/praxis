@@ -347,12 +347,14 @@ impl FilteredStreamingBody {
         let step_deadline = self.continuation.step_deadline;
         let pass = {
             let marked = HookPassMark::start(self);
-            let pass = marked.body.run_step_body_hooks(body, end_of_stream);
-            let pass = if bounded {
-                let timed = tokio::time::timeout_at(std_instant_to_tokio(step_deadline), pass).await;
-                super::on_time(timed, step_deadline)
-            } else {
-                Some(pass.await)
+            let pass = {
+                let pass = std::pin::pin!(marked.body.run_step_body_hooks(body, end_of_stream));
+                if bounded {
+                    let timed = tokio::time::timeout_at(std_instant_to_tokio(step_deadline), pass).await;
+                    super::on_time(timed, step_deadline)
+                } else {
+                    Some(pass.await)
+                }
             };
             marked.finish();
             pass

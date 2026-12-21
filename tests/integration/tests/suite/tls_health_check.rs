@@ -425,6 +425,7 @@ async fn repeated_probes_do_not_resume_an_old_server_identity() {
     let replacement = TestCertificates::generate();
     let backend = Backend::new(&certs, false);
     let mut config = cluster(&certs, &backend.address, HealthCheckType::Http);
+    config.tls.as_mut().unwrap().hot_reload = true;
     config.health_check.as_mut().unwrap().interval_ms = 300;
     config.health_check.as_mut().unwrap().timeout_ms = 250;
     let registry = build_health_registry(std::slice::from_ref(&config));
@@ -440,6 +441,14 @@ async fn repeated_probes_do_not_resume_an_old_server_identity() {
     next.ticketer = Arc::clone(&old.ticketer);
     backend.config.store(Arc::new(next));
     wait_until(|| !state.endpoints()[0].is_healthy()).await;
+    std::fs::copy(&replacement.ca_cert_path, &certs.ca_cert_path).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !state.endpoints()[0].is_healthy() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the running probe must recover after the watched CA rotates");
     shutdown.cancel();
     assert_eq!(
         backend.resumed.load(Ordering::Relaxed),

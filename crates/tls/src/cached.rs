@@ -66,6 +66,55 @@ impl fmt::Debug for ConvertedSlot {
 }
 
 // -----------------------------------------------------------------------------
+// Material
+// -----------------------------------------------------------------------------
+
+/// Upstream TLS material storage: a fixed snapshot or a live slot.
+///
+/// Static: material loaded once at pipeline build.
+/// Reloadable reads always return what is current; the watcher swaps new
+/// material in when the files change.
+enum Material<T> {
+    /// Material loaded once at config time.
+    Static(Arc<T>),
+
+    /// A watcher-refreshed slot.
+    #[cfg(feature = "config-reload")]
+    Reloadable(crate::upstream_reload::Reloadable<T>),
+}
+
+impl<T> Material<T> {
+    /// Return the material that is current right now.
+    fn load(&self) -> Arc<T> {
+        match self {
+            Self::Static(material) => Arc::clone(material),
+            #[cfg(feature = "config-reload")]
+            Self::Reloadable(live) => live.load(),
+        }
+    }
+}
+
+impl<T> Clone for Material<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(material) => Self::Static(Arc::clone(material)),
+            #[cfg(feature = "config-reload")]
+            Self::Reloadable(live) => Self::Reloadable(live.clone()),
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Material<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Static(material) => fmt::Debug::fmt(material, f),
+            #[cfg(feature = "config-reload")]
+            Self::Reloadable(_) => f.write_str("Reloadable"),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // CachedCaCerts
 // -----------------------------------------------------------------------------
 
@@ -129,8 +178,15 @@ impl CachedCaCerts {
     ///
     /// [`TlsError`]: crate::TlsError
     pub fn from_pem_file(ca_path: &str) -> Result<Self, TlsError> {
+        Self::from_pem_file_observed(ca_path, |_| {})
+    }
+
+    /// Expose the CA input to the watcher before parsing it.
+    pub(crate) fn from_pem_file_observed(ca_path: &str, observe: impl FnOnce(&[u8])) -> Result<Self, TlsError> {
+        let pem = read_pem_file(ca_path)?;
+        observe(&pem);
         let mut roots = rustls::RootCertStore::empty();
-        let certs = load_and_validate_certs(ca_path, "CA")?
+        let certs = parse_and_validate_certs(ca_path, &pem, "CA")?
             .into_iter()
             .enumerate()
             .filter_map(|(index, der)| {
@@ -272,6 +328,15 @@ impl CachedClientCert {
     ///
     /// [`TlsError`]: crate::TlsError
     pub fn from_pem_files(cert_path: &str, key_path: &str) -> Result<Self, TlsError> {
+        Self::from_pem_files_observed(cert_path, key_path, |_, _| {})
+    }
+
+    /// Expose the identity input to the watcher before parsing it.
+    pub(crate) fn from_pem_files_observed(
+        cert_path: &str,
+        key_path: &str,
+        observe: impl FnOnce(&[u8], &[u8]),
+    ) -> Result<Self, TlsError> {
         // Same parsing and key-match checks the listener path runs, so a
         // pair that could never complete an upstream handshake fails at
         // config time rather than on the first connection.
@@ -281,7 +346,7 @@ impl CachedClientCert {
             key_path: key_path.to_owned(),
             server_names: Vec::new(),
         };
-        let (certs, key) = crate::setup::loader::load_cert_and_key(&pair)?;
+        let (certs, key) = crate::setup::loader::load_cert_and_key_observed(&pair, observe)?;
         let cert_der: Vec<Vec<u8>> = certs.iter().map(|cert| cert.to_vec()).collect();
         let key_der = Zeroizing::new(key.secret_der().to_vec());
         crate::setup::loader::certify(certs, key, &pair)?;
@@ -319,10 +384,10 @@ impl CachedClientCert {
 #[derive(Clone, Debug)]
 pub struct CachedClusterTls {
     /// Cached CA certificates.
-    ca: Option<Arc<CachedCaCerts>>,
+    ca: Option<Material<CachedCaCerts>>,
 
     /// Cached client certificate and key.
-    client_cert: Option<Arc<CachedClientCert>>,
+    client_cert: Option<Material<CachedClientCert>>,
 
     /// SNI hostname for outbound connections.
     sni: Option<Arc<str>>,
@@ -334,7 +399,10 @@ pub struct CachedClusterTls {
 impl CachedClusterTls {
     /// Build cached TLS material from a [`ClusterTls`] config.
     ///
-    /// Reads and parses any referenced cert/key/CA files eagerly.
+    /// Reads and parses any referenced cert/key/CA files eagerly. With
+    /// `hot_reload: true` (and the `config-reload` feature) the material is
+    /// instead served from a live slot that a watcher refreshes on file
+    /// change.
     ///
     /// # Errors
     ///
@@ -344,6 +412,21 @@ impl CachedClusterTls {
     /// [`ClusterTls`]: crate::ClusterTls
     /// [`TlsError`]: crate::TlsError
     pub fn try_from_config(tls: &crate::ClusterTls) -> Result<Self, TlsError> {
+        #[cfg(feature = "config-reload")]
+        if tls.hot_reload {
+            // Configs parsed from YAML already validated at deserialization;
+            // programmatically constructed ones did not. The registry is
+            // process-global, so an unvalidated struct must not reach it.
+            tls.validate()?;
+            let material = crate::upstream_reload::acquire(tls)?;
+            return Ok(Self {
+                ca: material.ca.map(Material::Reloadable),
+                client_cert: material.client_cert.map(Material::Reloadable),
+                sni: tls.sni.as_deref().map(Arc::from),
+                verify: tls.verify,
+            });
+        }
+
         let ca = tls
             .ca
             .as_ref()
@@ -357,21 +440,27 @@ impl CachedClusterTls {
             .transpose()?;
 
         Ok(Self {
-            ca,
-            client_cert,
+            ca: ca.map(Material::Static),
+            client_cert: client_cert.map(Material::Static),
             sni: tls.sni.as_deref().map(Arc::from),
             verify: tls.verify,
         })
     }
 
     /// Cached CA certificates, if configured.
-    pub fn ca(&self) -> Option<&Arc<CachedCaCerts>> {
-        self.ca.as_ref()
+    ///
+    /// With hot-reload enabled this is the bundle that is current at the
+    /// call, not the one loaded at startup.
+    pub fn ca(&self) -> Option<Arc<CachedCaCerts>> {
+        self.ca.as_ref().map(Material::load)
     }
 
     /// Cached client certificate and key, if configured.
-    pub fn client_cert(&self) -> Option<&Arc<CachedClientCert>> {
-        self.client_cert.as_ref()
+    ///
+    /// With hot-reload enabled this is the identity that is current at the
+    /// call, not the one loaded at startup.
+    pub fn client_cert(&self) -> Option<Arc<CachedClientCert>> {
+        self.client_cert.as_ref().map(Material::load)
     }
 
     /// SNI hostname for outbound connections.
@@ -409,11 +498,11 @@ fn validate_ca_der(der: &[u8], roots: &mut rustls::RootCertStore) -> Result<(), 
         .map_err(|error| error.to_string())
 }
 
-/// Read a PEM certificate file, parse its certificates, and validate
+/// Parse a PEM certificate bundle and validate
 /// that at least one is present.
-fn load_and_validate_certs(path: &str, context: &str) -> Result<Vec<Vec<u8>>, TlsError> {
+fn parse_and_validate_certs(path: &str, pem: &[u8], context: &str) -> Result<Vec<Vec<u8>>, TlsError> {
     tracing::debug!(path, context, "loading certificates");
-    let certs = parse_cert_pem(path)?;
+    let certs = parse_cert_pem(path, pem)?;
     if certs.is_empty() {
         return Err(TlsError::FileLoadError {
             path: path.to_owned(),
@@ -423,12 +512,11 @@ fn load_and_validate_certs(path: &str, context: &str) -> Result<Vec<Vec<u8>>, Tl
     Ok(certs)
 }
 
-/// Read a PEM certificate file and return DER-encoded certificate bytes.
-fn parse_cert_pem(cert_path: &str) -> Result<Vec<Vec<u8>>, TlsError> {
+/// Return the DER-encoded certificate bytes in a PEM bundle.
+fn parse_cert_pem(cert_path: &str, pem: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
     use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
-    let pem = read_pem_file(cert_path)?;
-    CertificateDer::pem_slice_iter(&pem)
+    CertificateDer::pem_slice_iter(pem)
         .map(|item| item.map(|cert| cert.to_vec()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| TlsError::FileLoadError {
@@ -784,6 +872,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "config-reload")]
+    fn hot_reload_branch_rejects_an_unvalidated_config_before_the_registry() {
+        let pair = gen_test_certs();
+        let tls = crate::ClusterTls {
+            client_cert: Some(crate::CertKeyPair {
+                cert_path: pair.cert_path.to_str().unwrap().to_owned(),
+                default: false,
+                key_path: pair.key_path.to_str().unwrap().to_owned(),
+                // `server_names` is a listener-only selector; a cluster
+                // client cert carrying it never passes validation.
+                server_names: vec!["api.example.com".to_owned()],
+            }),
+            hot_reload: true,
+            ..crate::ClusterTls::default()
+        };
+        assert!(
+            matches!(
+                CachedClusterTls::try_from_config(&tls),
+                Err(TlsError::ClusterClientCertSelectors)
+            ),
+            "a programmatically built hot-reload config must fail closed before acquire"
+        );
+    }
+
+    #[test]
     fn cached_cluster_tls_no_certs() {
         let tls = crate::ClusterTls::default();
         let cached = CachedClusterTls::try_from_config(&tls).expect("default tls should succeed");
@@ -954,7 +1067,7 @@ mod tests {
         let client_cert = CachedClientCert::new(vec![vec![10]], Zeroizing::new(key_der.to_vec()));
         let cached = CachedClusterTls {
             ca: None,
-            client_cert: Some(Arc::new(client_cert)),
+            client_cert: Some(Material::Static(Arc::new(client_cert))),
             sni: Some(Arc::from("api.example.com")),
             verify: true,
         };
@@ -987,7 +1100,7 @@ mod tests {
         let cached = CachedClusterTls::try_from_config(&tls).unwrap();
         let cloned = cached.clone();
         assert!(
-            Arc::ptr_eq(cached.ca().unwrap(), cloned.ca().unwrap()),
+            Arc::ptr_eq(cached.ca().as_ref().unwrap(), cloned.ca().as_ref().unwrap()),
             "cloned CachedClusterTls should share CA Arc"
         );
     }
