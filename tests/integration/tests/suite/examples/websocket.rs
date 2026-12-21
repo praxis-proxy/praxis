@@ -172,6 +172,8 @@ mod managed {
             }
         }
 
+        // The subrequest client needs a rustls provider; a lone test process has none.
+        praxis_test_utils::ensure_crypto_provider();
         let mut config = super::super::load_example_config("protocols/websocket.yaml", free_port(), HashMap::new());
         config.listeners[0].path_normalization = Some(praxis_core::config::PathNormalization::Canonical);
         config.filter_chains[0]
