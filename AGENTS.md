@@ -1,439 +1,182 @@
 # Agent Guidance
 
-This file provides guidance to coding agents when working with code in this
-repository.
+Read the [architecture overview], [contributing guide] and [development
+conventions] before making changes. Follow the [shared conventions] too.
+Where Praxis sets its own limits or build targets, use the ones in this
+repository. For example, Praxis caps PRs at 500 added lines of production
+code and requires 97% line coverage.
 
-Tools may assist with implementation, but **do not add any tool as a commit
-collaborator, co-author, or signatory**. Commit sign-off belongs to the human
-contributor responsible for the change.
+[architecture overview]: docs/architecture/overview.md
+[contributing guide]: CONTRIBUTING.md
+[development conventions]: docs/developing/conventions.md
+[shared conventions]:
+https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md
 
-## Requirements
+## Build and test
 
-- Rust stable, the version pinned in `rust-toolchain.toml` (the MSRV is
-  `rust-version` in `Cargo.toml`)
-- Rust nightly for `rustfmt`, the dated toolchain `make fmt` names
-  (`NIGHTLY_VERSION` in the Makefile)
-- CMake 3.31+
-- Docker 29.3.0+ or Podman (for container builds)
+See [Getting Started](docs/developing/getting-started.md) for prerequisites
+and `make help` for targets. Use the stable toolchain in `rust-toolchain.toml`
+and `make fmt` for the project's pinned nightly rustfmt.
 
-## Quick Reference
-
-### Dev Utilities
-
-```console
-cargo xtask echo              # quick HTTP test server (static responses)
-cargo xtask debug             # run with dev settings (debug logs, single-threaded)
-cargo xtask debug config.yaml # run example with dev settings
-```
-
-### Build & Test
+Run focused tests while editing. These commands check reserved headers in
+the core crate and through the proxy.
 
 ```console
-make setup-hooks    # install git pre-commit hook (fmt + lint)
-make build          # workspace build (includes benches)
-make test           # tests outside tests/ (single pass, all features)
-make fmt            # format with nightly rustfmt
-make lint           # clippy (several feature sets) + nightly fmt check +
-                    # machete + xtask lints + FIPS dependency check
-make check-features # every optional feature compiles on its own (CI runs it)
-make doc            # rustdoc with -D warnings, including private items
-make audit          # cargo audit + cargo deny check
-make coverage-check # fail if line coverage < 97%
-make container      # container image build
-make lint-fips      # clippy + fmt for the FIPS feature set
-make test-fips      # unit tests for the FIPS feature set
-make help           # every target
-cargo run -p praxis-proxy # run the proxy
+cargo test -p praxis-proxy-core --lib reserved_headers
+cargo test -p praxis-tests-integration --test suite -- security::reserved_ security::filter_
 ```
 
-### Targeted Testing
-
-**Prefer targeted test runs over full test suites.** Run only the tests relevant
-to your changes unless doing a final verification before commit.
-
-Run a single test:
-
-```console
-cargo test -p praxis-tests-integration --test suite -- test_name
-make test-integration V=1   # with --nocapture
-```
-
-Skip tests entirely for documentation-only changes (README, docs/*.md).
-
-Individual test suites:
-
-```console
-make test-unit          # alias for make test (everything outside tests/)
-make test-schema        # config parsing + example validation
-make test-integration   # all tests/ suites: schema, security, resilience, integration
-make test-conformance   # RFC conformance (h2spec, HTTP semantics)
-make test-security      # request smuggling, header injection
-make test-resilience    # load, failure recovery, throughput
-```
-
-See `docs/developing/getting-started.md` for the full
-command reference and dev tool usage.
-
-## Architecture
-
-The `docs/architecture/overview.md` document must be read so that the agent
-has the full design in context.
-
-**Crate dependency flow:**
-
-```text
-server -> protocol -> filter -> core -> tls
-```
-
-- **server** (`praxis`): binary entry point, config
-  loading, pipeline resolution, hot-reload watcher
-- **core** (`praxis-core`): YAML config (serde),
-  validation, error types, health state, KV store
-  registry, `PingoraServerRuntime`
-- **filter** (`praxis-filter`): `HttpFilter` and
-  `TcpFilter` traits, pipeline engine, condition
-  evaluation, body access/buffering, all built-in
-  filter implementations, `FilterRegistry`
-- **protocol** (`praxis-protocol`): `Protocol` trait,
-  Pingora HTTP/TCP adapters, health check probes,
-  admin endpoints
-- **tls** (`praxis-tls`): TLS config types, SNI
-  resolution (including wildcards), cert loading
-
-**Test crates** (under `tests/`):
-
-- `tests/utils`: shared test harness (`free_port`,
-  `start_backend`, `start_proxy_with_registry`)
-- `tests/schema`: config parsing and example validation
-- `tests/integration`: end-to-end filter and proxy tests
-- `tests/conformance`: RFC conformance (h2spec)
-- `tests/security`: request smuggling, header injection
-- `tests/resilience`: load, failure recovery
-- `tests/benches`: Criterion microbenchmarks (`make bench`)
-
-## Commits and Pull Requests
-
-CI rejects PRs that break these; the full rules are under "Pull Request
-Conventions" in `docs/developing/conventions.md`.
-
-- Conventional commit subjects: `type(scope): summary`, with type one of
-  `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`, `test`,
-  and the summary at most 72 characters.
-- Every commit is signed off (`git commit -s`) and cryptographically signed
-  (GPG or SSH), by the human responsible for it. No AI tool as author,
-  co-author, or signatory.
-- At most 500 added lines of production code per PR. Tests, docs,
-  examples, benchmarks, and `Cargo.toml`/`Cargo.lock` don't count. Split
-  bigger changes into a stack.
-
-One rule CI doesn't check: a PR with a user-visible change also adds its entry
-under `[Unreleased]` in `CHANGELOG.md`.
-
-## Conventions
-
-See `docs/developing/conventions.md` for the full
-coding style guide, and
-`docs/developing/review-criteria.md` for the criteria
-used in deep analysis and audit passes over the
-codebase. Praxis-specific coding conventions:
-
-- Prefer `Option`/`Result` combinator chains
-  (`strip_prefix()`, `filter()`, `map()`) over
-  `if/else` blocks when the logic is a linear
-  transform
-- Pre-computed numeric literals with trailing
-  comments for human-readable meaning
-  (e.g. `10_485_760; // 10 MiB`)
-- Use enums, not strings, for fixed value sets
-  in config; `#[serde(deny_unknown_fields)]` on
-  config structs; `#[serde(try_from)]` for
-  constrained numerics; `#[serde(default)]`
-  instead of `Option<T>` with `unwrap_or`.
-  See `docs/developing/type-design.md`.
-
-### Lints
-
-The workspace lint set (`[workspace.lints]` in `Cargo.toml`, thresholds in
-`clippy.toml`) is strict, and `make lint` denies every warning. The ones that
-come up most:
-
-- No `as` casts (`as_conversions`): use `From`/`TryFrom`.
-- No indexing or string slicing: use `get()` and friends.
-- No `unwrap`, `expect`, or `panic!` in production code.
-- No unchecked arithmetic (`arithmetic_side_effects`): use `checked_*`,
-  `saturating_*`, or `wrapping_*`.
-- Functions stay under 30 lines (`too_many_lines`).
-- No single-character names, no `_` arms when matching an enum, and modules
-  as `foo.rs`, never `foo/mod.rs`.
-- Every item, private ones included, has a doc comment.
-
-When a lint really doesn't fit, use `#[expect(lint, reason = "...")]`;
-`#[allow]` and reasonless expects are themselves denied. Test suites relax
-the restriction lints once at their crate root.
-
-## Writing Documentation
-
-Write concise, plain docs that a reader finishes. This applies to Markdown
-under `docs/` and to the Rust doc comments that
-`cargo xtask generate-filter-docs` turns into `docs/filters/` pages.
-
-- Write for one reader and one task: an operator configuring, a filter author
-  extending, or a contributor running CI. Each sentence gives that reader a fact
-  they act on (a key, default, limit, command, or behavior).
-- Explain each concept once, on the page that owns it (the filter's page, the
-  `docs/architecture/` page for a mechanism, `docs/operating/configuration.md`
-  for a config field). Other pages give one sentence and a link.
-- Lead with the fact. State it directly in neutral prose, with one example the
-  reader would copy.
-- Keep upgrade and migration notes in `CHANGELOG.md`.
-
-## Test Requirements
-
-New capabilities require:
-
-1. Unit tests
-2. Integration tests
-3. Example config in `examples/configs/`
-4. Functional integration test for the example config
-   in `tests/integration/tests/suite/examples/`
-5. Run `cargo xtask sync-example-readme --fix` to
-   regenerate `examples/README.md`
-
-Example configs must use this header comment format
-so the README generator can extract descriptions:
-
-```yaml
-# Title
-#
-# One-line or multi-line description used in the
-# README table (first sentence is taken).
-#
-# Usage:
-#   cargo run -p praxis-proxy -- -c examples/configs/...
-```
-
-Example config tests must exercise the actual
-functionality end-to-end (e.g. a WebSocket config
-must perform a real WebSocket handshake and message
-exchange). Parse-only validation is not sufficient;
-every example must prove its feature works with all
-configured variants.
-
-## Adding a Filter
-
-See `docs/developing/extensions.md` for the full guide.
-
-**Choosing a category**: HTTP filters go under `observability`,
-`payload_processing`, `security`, `traffic_management`, or `transformation`.
-TCP filters use `observability` or `traffic_management`. Review the category
-README files in `examples/configs/<category>/` to understand each category's
-scope and choose the best fit.
-
-1. Create module under
-   `crates/filter/src/builtins/<protocol>/<category>/`
-2. Implement `HttpFilter` or `TcpFilter` with a
-   `from_config` factory (`fn(&serde_yaml::Value)
-   -> Result<Box<dyn HttpFilter>, FilterError>`)
-3. Register in `crates/filter/src/registry.rs`
-4. Add unit tests and doctests
-5. Add example config in `examples/configs/<category>/`
-   (follow the header comment format above)
-6. Add functional integration test in
-   `tests/integration/tests/suite/examples/`
-   (must exercise actual functionality end-to-end)
-7. Run `cargo xtask sync-example-readme --fix`
-
-## Adding a Crate
-
-1. Add it to `members` in the root `Cargo.toml`.
-2. Inherit the package fields (`version.workspace = true`, ...) and the lints
-   (`[lints] workspace = true`). Test-only crates set `publish = false`.
-3. Put `#![forbid(unsafe_code)]` at the crate root. The workspace default is
-   only `deny` so one module in the filter crate can opt in; a new crate
-   shouldn't need to.
-
-## Feature Flags
-
-New or nascent capabilities go behind a cargo feature that is off by
-default. In `crates/server/Cargo.toml`, an experimental feature also turns on
-the `experimental` marker feature (which drives the startup warning). Add
-every optional feature to the `check-features` list in the Makefile, so CI
-proves it compiles on its own.
-
-## FIPS Build
-
-Praxis ships a FIPS 140-3 build (`make build-fips`, `make container-fips`)
-that leaves out the policy engine and does all cryptography through the
-system OpenSSL. When adding or changing dependencies:
-
-- Don't bring a crate with its own cryptography (`ring`, `aws-lc-rs`,
-  `sha2`, `hmac`, and the like) into the proxy's graph. TLS goes through
-  rustls with the OpenSSL provider; anything else uses the `openssl` crate.
-- Keep crates like `rustls` on `default-features = false`, since their
-  defaults pull in `aws-lc-rs` or `ring`.
-- `make lint` runs `make fips-deps`, which fails when a denied crate reaches
-  the FIPS build's graph.
-
-See `docs/developing/fips.md` and `docs/operating/fips.md`.
-
-## Adding a Protocol
-
-1. Implement `Protocol` trait under `crates/protocol/src/`
-2. Add variant to `ProtocolKind` in
-   `crates/core/src/config/listener.rs`
-3. Wire in `crates/server/src/server.rs`
-
-## Branch Chains
-
-Conditional branching in filter pipelines based on
-filter results. Key files:
-
-- `crates/core/src/config/branch_chain.rs`: config types
-- `crates/core/src/config/chain_ref.rs`: `ChainRef` enum
-- `crates/core/src/config/validate/branch_chain.rs`: validation
-- `crates/filter/src/results.rs`: `FilterResultSet` type
-- `crates/filter/src/pipeline/filter.rs`: `PipelineFilter`
-- `crates/filter/src/pipeline/branch.rs`: runtime types
-- `crates/filter/src/pipeline/build_branch.rs`: resolution
-- `crates/filter/src/pipeline/evaluate.rs`: execution
-
-Filters write results to `FilterResultSet` without
-knowing about branches. The pipeline executor reads
-results to evaluate branch conditions and dispatch.
-Branches rejoin at configurable points (next,
-terminal, named filter, re-entrance with iteration
-limits).
-
-## Terminology: Routing vs Pipelining
-
-These two concepts are distinct, take care to not conflate them.
-
-- **Routing** (runtime): the `router` filter selects
-  an upstream cluster at request time based on path,
-  host, and headers. This decides *where* a request
-  goes.
-- **Pipelining** (config-time): the operator composes
-  named filter chains per listener; chains are
-  resolved and concatenated into a single
-  `FilterPipeline` at startup. This decides *what
-  processing* a request receives. Branch chains add
-  conditional paths within a pipeline.
-
-## Reserved Headers
-
-**Client-unspoofable headers**: Headers with the reserved prefixes
-`x-praxis-*`, `x-ext-protocol-*`, and `x-ext-agent-*`
-(`RESERVED_HEADER_PREFIXES` in `crates/core/src/reserved_headers.rs`) cannot
-come from clients: a client request carrying one is rejected with 400, they are
-stripped before forwarding to backends, and stripped from backend responses.
-Other `x-ext-*` names are NOT reserved. Use reserved prefixes for metadata
-promoted from request bodies or set by trusted filters (like
-`json_body_field`), making them safe for security-sensitive routing and
-filtering decisions.
-
-Example: `json_body_field` promotes a body field to `x-praxis-guard-model`,
-which `guardrails` then uses in a condition. The client cannot bypass guardrails
-by sending an `x-praxis-guard-model` header directly (the request is rejected).
-
-## Key Patterns
-
-- **Classify → route → branch**: classifier filters
-  promote facts to internal headers (`x-praxis-*`)
-  and the router matches those headers to select
-  clusters (routing). Branch chains split pipelines
-  (pipelining).
-- **The inference path is proxy-parsed, not
-  classified** (AI-specific): the `policy` filter attributes an
-  OpenAI-style call to a model by reading the
-  top-level `model` out of the buffered body itself
-  (no classifier, no header), then dispatches PPE's
-  `cmf.llm_input`. Classifier metadata still wins
-  where it exists. This pattern is specific to AI workloads;
-  most filters should use `json_body_field` to promote
-  body fields to headers.
-- **Branch on filter results**: branch chains split
-  or rejoin request-phase pipelines based on filter
-  results (`on_result`). See
-  `examples/configs/pipeline/branch-chains.yaml`.
-  Branch sub-chains run `on_request` and `on_response`;
-  `on_request_body` and `on_response_body` are not
-  executed for filters inside branch chains.
-  Body-transforming filters must be in the main
-  pipeline path or gated with normal filter
-  conditions.
-- **Prefer existing routing mechanisms**: use
-  classifier-promoted headers, router matches,
-  filter conditions, and branch chains before
-  adding new routing or capability mechanisms.
-- **Do not buffer full streaming responses**:
-  streaming and SSE filters should use
-  `BodyMode::Stream` and process chunks
-  incrementally unless the feature explicitly
-  requires buffering.
-- **Validate only proxy-needed fields**: let the
-  backend handle parameter ranges, model
-  availability, and role ordering.
-- **Use dedicated rewrite filters for URL/path
-  translation**: use `path_rewrite` or `url_rewrite`;
-  provider and protocol filters should not set
-  `ctx.rewritten_path` directly.
-
-## Filter Organization
-
-Filters live under
-`crates/filter/src/builtins/<protocol>/<category>/`.
-See `docs/filters/README.md` for the filter system
-documentation and `docs/filters/reference.md`
-for built-in filter configurations.
-
-Categories: `observability`, `payload_processing`,
-`security`, `traffic_management`,
-`transformation` (HTTP); `observability`,
-`traffic_management` (TCP).
-
-Example configs: `examples/configs/<category>/`.
-
-## Dynamic Config Reload
-
-Praxis swaps filter pipelines at runtime without
-restarting. Each handler holds
-`Arc<ArcSwap<FilterPipeline>>`; a file watcher
-(500ms debounce, hardcoded) monitors the config file, validates,
-rebuilds pipelines, and swaps atomically. Listener
-topology and TLS toggle changes cannot be applied
-dynamically (logged as warnings); a protocol change
-on a bound listener rejects the whole reload.
-
-**What reloads**: Filter pipelines, filter configurations, routing rules.
-**What does not reload**: Listener addresses/ports, protocol types (HTTP/TCP),
-TLS on/off state, runtime worker count.
-
-## CI Workflows
-
-CI workflows that post PR comments must use the
-`praxis-bot-app` GitHub App token (via
-`actions/create-github-app-token`), not the default
-`github.token`.
-
-## Pingora Boundary
-
-See `docs/operating/security-hardening.md` for details.
-
-**Pingora handles** (upstream library, do not modify):
-- Request smuggling prevention
-- H2 backpressure
-- Connection pool safety
-- HTTP/1.1 upgrade detection and bidirectional forwarding (WebSocket, etc.)
-
-**Praxis handles** (our code):
-- Hop-by-hop header stripping (with conditional preservation for upgrade requests)
-- Host validation
-- X-Forwarded-* injection
-- Retry logic
-- Filter pipeline execution
-- Routing and load balancing decisions
-
-**When adding features**: If it's HTTP protocol compliance, connection management,
-or core request/response handling, check if Pingora already provides it before
-implementing in Praxis. If it's business logic, routing, filtering, or
-observability, implement in Praxis.
+Enable the feature under test and check that the intended tests ran.
+For documentation-only changes, skip Rust tests and check the affected
+links and commands. `cargo xtask lint-doc-links` scans `docs/` and `examples/`.
+
+Before submitting, run the relevant checks locally. `make all` only builds
+the workspace. Use the Makefile's feature sets. Workspace `--all-features`
+fails because Pingora and Hyper are mutually exclusive, as are the Policy
+crypto backends.
+
+- `make lint` checks Clippy, formatting, dependencies, generated docs,
+  examples and container versions. `make lint-extra` checks spelling, TOML,
+  shell scripts and workflows. `make doc` checks rustdoc, including private
+  items.
+- `make test` runs unit tests on Pingora and repeats the filter and core
+  suites without default features.
+- `make test-integration` includes schema, security and resilience tests.
+  Run those suites individually with `make test-schema`, `make test-security`
+  or `make test-resilience`. Run `make test-conformance` for RFC behavior.
+- For shared backend changes, check experimental Hyper too. Use
+  `make lint-hyper`, `make test-hyper`, `make test-integration-hyper` and
+  `make test-conformance-hyper` as applicable.
+- Benchmark significant changes. Compare the same workload before and after
+  a hot-path change. See [Benchmarks](docs/benchmarks.md).
+
+## Rust and tests
+
+Follow `[workspace.lints]` in `Cargo.toml` and the thresholds in `clippy.toml`.
+Use the [coding conventions] for file layout, separator comments and ordering
+of fields, methods, derives and serde attributes.
+
+- Keep functions small (30-line Clippy threshold). Use descriptive names,
+  exhaustive enum matches and `foo.rs` for new modules. Prefer combinators
+  for linear `Option` and `Result` transformations.
+- Use `get` for fallible indexing and `From` or `TryFrom` for conversions.
+  Choose checked, saturating or wrapping arithmetic explicitly. Drop lock
+  guards before `.await`. Don't use `as` casts, unchecked indexing or `panic!`.
+- Fix warnings. If a lint genuinely doesn't apply, use a narrow
+  `#[expect(lint, reason = "...")]`. Don't add `#[allow]`.
+- Document public and private items. Use reference-style rustdoc links and
+  doctests. Explain non-obvious constraints in comments. Use `tracing` for
+  runtime events and `thiserror` for errors.
+- Name tests for the behavior they prove, without a `test_` prefix. Put
+  explanations in assertion messages. Omit comments on and inside tests.
+  For RFC behavior, add conformance tests with a doc comment and separator
+  citing the RFC number and section.
+- Return `Result` and propagate errors with `?` in fallible tests. Match
+  expected error variants. Don't use `unwrap` or `expect`, even in tests.
+  Use `proptest` for invariants and commit regression cases.
+
+[coding conventions]:
+docs/developing/conventions.md#additional-coding-conventions
+
+## New capabilities
+
+1. Gate new capabilities behind an off-by-default Cargo feature. Experimental
+   features in `crates/server/Cargo.toml` also enable `experimental` so the
+   startup warning fires. Add an isolation check under `make check-features`
+   and update [Build Features](docs/operating/build-features.md).
+2. Add unit and integration tests. Add a YAML example in `examples/configs/`.
+   Follow the category README and the title, description and usage header of
+   a nearby example.
+3. Load the real example using `tests/utils/` and exercise every configured
+   variant end to end in `tests/integration/tests/suite/examples/`. A parse
+   check alone is insufficient. Run `cargo xtask sync-example-readme --fix`.
+
+For a [built-in filter](docs/developing/adding-filters.md), implement
+`HttpFilter`, `TcpFilter` or the experimental `UdpFilter`. Register its
+factory and security class in `crates/filter/src/registry.rs`. Add doctests.
+Edit filter docs in the Rust sources and run
+`cargo xtask generate-filter-docs` to update the pages and reference table.
+
+For a new crate, add it to the workspace, inherit package fields and lints,
+and put `#![forbid(unsafe_code)]` at the crate root. Test-only crates use
+`publish = false`.
+
+## Configuration and reload
+
+- Follow [Type Design](docs/developing/type-design.md). Use enums for fixed
+  choices, `#[serde(deny_unknown_fields)]` for known keys, `#[serde(default)]`
+  for defaults and `#[serde(try_from)]` for constrained numbers.
+- Put cross-field checks for core configuration in
+  `crates/core/src/config/validate/`. Validate relationships among a filter’s
+  settings when constructing it. Name the invalid key and explain what would
+  be valid. Test core defaults and rejections in `tests/schema/`.
+- Document new fields and their [reload behavior]. Check whether a change
+  applies live, needs a restart warning or rejects the reload. See
+  `crates/server/src/reload_diagnostics.rs`. Preserve live state on failure.
+  Pipelines swap per listener. Each request keeps one snapshot throughout.
+- Select external storage or a local alternative through explicit runtime
+  configuration. Report failures of the configured service. Never fall back
+  to local state automatically.
+
+[reload behavior]: docs/operating/configuration.md#dynamic-configuration-reload
+
+## Request handling
+
+- **Pipelining** composes filter chains per listener at config time.
+  **Routing** selects an upstream cluster at request time. Reuse router
+  matches, filter conditions and [branch chains](docs/filters/branch-chains.md).
+  Filters write to `FilterResultSet` and the pipeline evaluates branches.
+  Branch filters run `on_request` and `on_response`. Body hooks only run on
+  the main path.
+- Use `path_rewrite` or `url_rewrite` for translation. Use `json_body_field`
+  to promote body fields to reserved headers for routing. For inference,
+  `policy` reads the top-level `model` from the body for `cmf.llm_input`.
+  Classifier metadata takes precedence when present. Validate only fields
+  the proxy needs.
+- Check what the pinned backend already handles. Keep shared validation,
+  retry decisions and hop-by-hop header handling independent of the backend.
+  See [HTTP Correctness](docs/architecture/http-correctness.md) and the
+  [Hyper backend](docs/architecture/hyper-backend.md). Separate guides cover
+  [protocols](docs/developing/adding-protocols.md) and
+  [network backends](docs/developing/adding-backends.md).
+- Preserve the [security defaults](docs/operating/security-hardening.md).
+  Reject client requests carrying `x-praxis-*`, `x-ext-protocol-*` or
+  `x-ext-agent-*` headers with 400. Strip these headers before forwarding to
+  backends and from backend responses. Other `x-ext-*` names are unreserved.
+  See `RESERVED_HEADER_PREFIXES` in `crates/core/src/reserved_headers.rs`.
+  Test both rejection and stripping when changing these rules.
+- Compile matchers when building the pipeline. Avoid per-request copies and
+  shared locks. Bound queues and enforce body limits as chunks arrive. Use
+  `BodyMode::Stream` for streaming responses and SSE. Test split chunks and
+  over-limit inputs. See [Review Criteria](docs/developing/review-criteria.md).
+
+## Dependencies and FIPS
+
+Follow the [dependency policy](docs/developing/dependencies.md). Reuse
+existing crates where possible. Record new dependencies in that guide and
+declare full versions including the patch in `[workspace.dependencies]`.
+Check default features and run `make audit` and `make fips-deps`.
+
+Keep FIPS cryptography on system OpenSSL, including the rustls provider.
+The default FIPS build excludes Policy. For opt-in Policy builds, select
+`FIPS_POLICY_PROFILE` as described in [FIPS Tooling](docs/developing/fips.md).
+Use `make lint-fips` and `make test-fips` for the default FIPS build.
+`make test-fips-provider` runs the profile tests with the provider enabled.
+
+## Documentation and pull requests
+
+- Write for one reader and one task. Explain each behavior once, with a
+  usable example. Link to it elsewhere. Wrap Markdown prose at 80 columns
+  and code at 120. Label fenced blocks with their language.
+- Include user-visible changes and migration notes under `[Unreleased]` in
+  `CHANGELOG.md` in the same PR.
+- Use conventional commit subjects of at most 72 characters including the
+  optional kebab-case scope. Each commit needs a human author, a GPG or SSH
+  signature and DCO sign-off (`git commit -s`). Never credit a tool as author,
+  co-author, collaborator or signatory. Human review applies to drafts too.
+- Follow the [PR template](.github/PULL_REQUEST_TEMPLATE.md). Fill in What,
+  Why and How. Link the issue or, for a CI fix, the failing Actions job.
+  Explain what each new filter parameter controls and why existing
+  configuration is insufficient. Describe validation and breaking changes.
+- Workflows posting PR comments must use the `praxis-bot-app` token from
+  `actions/create-github-app-token`.
