@@ -258,7 +258,8 @@ impl RouterFilter {
     ///
     /// Returns [`FilterError`] if route YAML is invalid or routes fail
     /// validation, including header keys that are not valid HTTP field
-    /// names and hosts with a port or a non-leading `*`.
+    /// names, hosts with a port or a non-leading `*`, and a `hedge_policy`
+    /// without the `hedged-requests` build feature.
     ///
     /// [`FilterError`]: crate::FilterError
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
@@ -268,6 +269,10 @@ impl RouterFilter {
         }
         for r in &cfg.routes {
             validate_route_match(&r.route)?;
+            #[cfg(not(feature = "hedged-requests"))]
+            if r.route.hedge_policy.is_some() {
+                return Err("router: hedge_policy needs the hedged-requests build feature".into());
+            }
         }
         #[cfg(feature = "router-json-aliases")]
         let router = Self::with_alias_options(cfg.routes, &cfg.json_alias_header, cfg.json_alias_max_body_bytes)?

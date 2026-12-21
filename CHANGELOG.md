@@ -248,6 +248,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no limit on the TLS handshake. The hyper backend already applied this
   budget. (#1599)
 
+- **Breaking:** a `router` route that sets `hedge_policy` fails to load in a
+  build without the `hedged-requests` feature. Before, the policy was accepted
+  and every request kept one upstream attempt. Build with `hedged-requests` or
+  remove the policy. Library builds enable `praxis-proxy-filter/hedged-requests`
+  (the protocol crate's `hedged-requests` turns it on).
+
 ### Fixed
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
@@ -324,6 +330,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DeadlineExceeded`. Output and download charges held by a timed-out pass are
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
+
+- When an upstream name lookup fails, Praxis serves the last good answer for
+  up to 5 min, retrying every 5 s, and logs a warning. Before, only a
+  descriptor or memory shortage did this (retrying every 1 s); other failures
+  were negatively cached for 5 s, failing every request to that upstream.
+
+- A failed DNS resolver task is logged and returned as a resolution error, and
+  is not cached. Before, it stopped the process.
 
 ## [0.9.0-beta] - 2026-12-14
 

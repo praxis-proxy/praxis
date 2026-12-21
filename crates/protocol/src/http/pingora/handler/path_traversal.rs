@@ -25,10 +25,10 @@ fn is_traversal_segment(seg: &str) -> bool {
             && b.get(i + 1).is_some_and(|d| d.eq_ignore_ascii_case(&b'2'))
             && b.get(i + 2).is_some_and(|e| e.eq_ignore_ascii_case(&b'e'))
         {
-            dots += 1;
+            dots = dots.saturating_add(1);
             i += 3;
         } else if c == b'.' {
-            dots += 1;
+            dots = dots.saturating_add(1);
             i += 1;
         } else {
             return false;
@@ -67,6 +67,14 @@ mod tests {
         assert!(
             !has_dot_dot_traversal(&format!("/a/{}", "%2e".repeat(258))),
             "long encoded dot segment is not traversal"
+        );
+    }
+
+    #[test]
+    fn traversal_detector_allows_dot_segments_past_the_counter_limit() {
+        assert!(
+            !has_dot_dot_traversal(&format!("/a/{}", ".".repeat(70_000))),
+            "a dot segment longer than u16::MAX is not traversal"
         );
     }
 }

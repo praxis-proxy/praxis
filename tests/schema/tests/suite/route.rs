@@ -188,6 +188,7 @@ routes:
 /// Accept `policy_fields` as a route policy and as a standalone document.
 fn accept_policy(policy_fields: &str) {
     Config::from_yaml(&proxy_yaml(&hedge_block(12, policy_fields))).unwrap();
+    #[cfg(feature = "hedged-requests")]
     assert!(
         RouterFilter::from_config(&router_value(&hedge_block(4, policy_fields))).is_ok(),
         "router should accept the hedge policy"

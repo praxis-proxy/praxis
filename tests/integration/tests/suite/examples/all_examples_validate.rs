@@ -86,6 +86,10 @@ fn every_example_resolves_its_pipelines() {
         if path.file_name().is_some_and(|name| name == "slow-start.yaml") {
             continue;
         }
+        #[cfg(not(feature = "hedged-requests"))]
+        if path.file_name().is_some_and(|name| name == "hedged-requests.yaml") {
+            continue;
+        }
         #[cfg(not(feature = "forward-proxy"))]
         if path.file_name().is_some_and(|name| {
             name == "forward-proxy.yaml"
