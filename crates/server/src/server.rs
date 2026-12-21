@@ -50,6 +50,7 @@ use crate::{
     startup_checks::{
         enforce_root_check, fips_blocker, warn_insecure_key_permissions, warn_insecure_log_file_permissions,
         warn_insecure_options, warn_insecure_sink_file_permissions, warn_overload_gauges_without_exporter,
+        warn_writable_config_file,
     },
 };
 
@@ -323,6 +324,9 @@ fn try_run_server_with_composition_and_shutdown(
     shutdown: Option<ShutdownFuture>,
 ) -> Result<(), StartupError> {
     run_startup_checks(&config)?;
+    if let Some(file) = &config_file {
+        warn_writable_config_file(&file.path);
+    }
 
     #[cfg(feature = "admin-api")]
     let stats_started_at = Instant::now();
