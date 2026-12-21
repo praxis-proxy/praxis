@@ -6,10 +6,7 @@
 //! credentials, run the host plugins a policy names, emit audit records,
 //! and optionally rewrite request/response bodies.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -68,6 +65,7 @@ use super::{
         reserialize_json_rpc_response_body, uninspectable_reason,
     },
     llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message},
+    llm_rewrite::{refuse_inference_rewrites, unsupported_inference_rewrite},
     request_facts::{RequestFacts, RequestView},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
@@ -738,8 +736,11 @@ pub(super) enum ResponseCustomState {
 /// `body_access: read_write` enables the JSON-RPC re-serialization
 /// round-trip so policy field mutators (`redact()`, `assign()`) rewrite
 /// the upstream request body and the downstream response. It also enables
-/// `cmf.llm_output` for non-streaming inference responses. Policy field
-/// mutators do not rewrite inference bodies.
+/// `cmf.llm_output` for non-streaming inference responses. Inference routes with
+/// payload transforms fail configuration validation. A plugin that changes an
+/// inference payload causes the proxy to deny the request or replace the
+/// buffered response body with an error envelope. If the committed coding,
+/// media type or fixed length prevents a JSON denial, the proxy aborts the response.
 ///
 /// Host filters can provide trusted response metadata through
 /// `PolicyResponseContext`. The `cmf.llm_output` hook evaluates `custom.*`
@@ -916,10 +917,6 @@ pub struct PolicyFilter {
     response_hook: Option<&'static str>,
     /// Route table used to match inference models.
     llm_route_table: Option<Arc<PolicyConfig>>,
-    /// Whether the inference request-mutator warning was emitted.
-    llm_request_mutator_warned: AtomicBool,
-    /// Whether the inference response-mutator warning was emitted.
-    llm_response_mutator_warned: AtomicBool,
     /// Bound on one response-phase hook dispatch, derived from the engine's
     /// per-plugin timeout.
     response_dispatch_timeout: std::time::Duration,
@@ -1117,6 +1114,7 @@ impl PolicyFilter {
         if let Ok(document) = &parsed {
             require_dpop_external_base_url(document)?;
             refuse_forwarded_query_credentials(document)?;
+            refuse_inference_rewrites(&yaml, document, &cfg.config_path)?;
             let host_file = host.secret_providers.iter().any(|(kind, _)| kind == FILE_SECRET_KIND);
             require_file_secret_base_dir(document, host_file)?;
             if validation_only {
@@ -1289,8 +1287,6 @@ impl PolicyFilter {
             response_assertions,
             response_hook,
             llm_route_table,
-            llm_request_mutator_warned: AtomicBool::new(false),
-            llm_response_mutator_warned: AtomicBool::new(false),
             response_dispatch_timeout: dispatch_timeout,
             trusted_proxies,
             #[cfg(all(test, feature = "policy-builtins"))]
@@ -1489,15 +1485,6 @@ impl PolicyFilter {
     #[cfg(all(test, feature = "policy-builtins"))]
     pub(super) fn derived_llm_shape(&self) -> (bool, bool) {
         (self.llm_routes, self.llm_post)
-    }
-
-    /// Return the emitted request and response mutation-warning flags for tests.
-    #[cfg(all(test, feature = "policy-builtins"))]
-    pub(super) fn mutation_warning_flags(&self) -> (bool, bool) {
-        (
-            self.llm_request_mutator_warned.load(Ordering::Relaxed),
-            self.llm_response_mutator_warned.load(Ordering::Relaxed),
-        )
     }
 
     /// Warn about inference configurations that can skip policy evaluation.
@@ -2421,6 +2408,12 @@ impl PolicyFilter {
             return Ok(FilterAction::Reject(llm_deny_rejection(cmf_result.violation.as_ref())));
         }
 
+        if cmf_result.payload_modified {
+            return Ok(FilterAction::Reject(llm_deny_rejection(Some(
+                &unsupported_inference_rewrite(),
+            ))));
+        }
+
         if let Some((payload, extensions)) = llm_input
             && let Some(denied) = self.llm_input_limit(ctx, payload, &extensions).await?
         {
@@ -2450,21 +2443,6 @@ impl PolicyFilter {
                 target: "policy.filter",
                 set, removed,
                 "applied request assertions to upstream request (inference)",
-            );
-        }
-
-        // CMF cannot losslessly rebuild multi-part inference bodies, so keep
-        // the original instead of applying a partial mutation.
-        if matches!(self.cfg.body_access, BodyAccessMode::ReadWrite)
-            && cmf_result.payload_modified
-            && !self.llm_request_mutator_warned.swap(true, Ordering::Relaxed)
-        {
-            tracing::warn!(
-                target: "policy.filter",
-                model = %model,
-                "policy mutated the inference request payload, but request-body rewriting is not \
-                 supported on the inference path; the upstream receives the original body. \
-                 Reported once per filter instance.",
             );
         }
 
@@ -2550,7 +2528,7 @@ impl PolicyFilter {
         let parsed = parsed.unwrap_or_else(|| ParsedLlmResponse::parse(&body_bytes));
         if !parsed.is_object() {
             if ctx.extensions.get::<PolicyResponseContext>().is_some() {
-                return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+                return Box::pin(self.dispatch_llm_response_context(ctx, body.as_mut())).await;
             }
             if !body_bytes.is_empty()
                 && state(ctx).is_some_and(|state| state.inference_response_kind == InferenceResponseKind::DeclaredJson)
@@ -2628,6 +2606,9 @@ impl PolicyFilter {
             },
             Err(error) => return Err(error),
         };
+        let rewrite_violation =
+            (cmf_result.continue_processing && cmf_result.payload_modified).then(unsupported_inference_rewrite);
+        let violation = rewrite_violation.as_ref().or(cmf_result.violation.as_ref());
         if let Some(host_custom) = response_context {
             let custom_state =
                 cmf_result
@@ -2639,33 +2620,25 @@ impl PolicyFilter {
                             .clone()
                             .map_or(ResponseCustomState::Removed, ResponseCustomState::Replaced)
                     });
-            Self::publish_response_output(ctx, host_custom.as_ref(), custom_state, cmf_result.violation.clone());
+            Self::publish_response_output(ctx, host_custom.as_ref(), custom_state, violation.cloned());
         }
 
-        if !cmf_result.continue_processing {
+        if !cmf_result.continue_processing || rewrite_violation.is_some() {
+            let denial = if let Some(rewrite) = rewrite_violation.as_ref() {
+                let Some(denial) = rewrite_denial(ctx, rewrite, body_bytes.len()) else {
+                    return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
+                };
+                denial
+            } else {
+                llm_deny_body(violation, body_bytes.len(), "inference post-phase deny")
+            };
             tracing::warn!(
                 target: "policy.filter",
                 model = %model,
-                violation = ?cmf_result.violation,
+                ?violation,
                 "inference post-phase deny — replacing response body with the provider error envelope",
             );
-            *body = Some(llm_deny_body(
-                cmf_result.violation.as_ref(),
-                body_bytes.len(),
-                "inference post-phase deny",
-            ));
-            return Ok(FilterAction::Continue);
-        }
-
-        // Keep the original because CMF cannot rebuild multi-choice responses.
-        if cmf_result.payload_modified && !self.llm_response_mutator_warned.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                target: "policy.filter",
-                model = %model,
-                "policy mutated the inference response payload, but response-body rewriting is not \
-                 supported on the inference path; the client receives the upstream body. \
-                 Reported once per filter instance.",
-            );
+            *body = Some(denial);
         }
         Ok(FilterAction::Continue)
     }
@@ -2678,6 +2651,7 @@ impl PolicyFilter {
     async fn dispatch_llm_response_context(
         &self,
         ctx: &mut HttpFilterContext<'_>,
+        buffered_body: Option<&mut Bytes>,
     ) -> Result<FilterAction, FilterError> {
         let Some(host_custom) = ctx
             .extensions
@@ -2748,19 +2722,30 @@ impl PolicyFilter {
                     .clone()
                     .map_or(ResponseCustomState::Removed, ResponseCustomState::Replaced)
             });
+        let rewrite_violation = result.payload_modified.then(unsupported_inference_rewrite);
         let violation = ctx
             .extensions
             .get::<PolicyResponseOutput>()
-            .and_then(|output| output.violation().cloned())
-            .or_else(|| result.violation.clone());
+            .and_then(PolicyResponseOutput::violation)
+            .or(result.violation.as_ref())
+            .or(rewrite_violation.as_ref())
+            .cloned();
         Self::publish_response_output(ctx, host_custom.as_ref(), custom_state, violation.clone());
-        if !result.continue_processing {
+        if let Some(rewrite) = rewrite_violation.as_ref()
+            && let Some(body) = buffered_body
+        {
+            let Some(denial) = rewrite_denial(ctx, rewrite, body.len()) else {
+                // The head may already be on the wire. Rejecting here aborts the stream.
+                return Ok(FilterAction::Reject(llm_deny_rejection(Some(rewrite))));
+            };
+            *body = denial;
+        }
+        if !result.continue_processing || result.payload_modified {
             tracing::warn!(
                 target: "policy.filter",
-                violation = ?violation,
-                "metadata-only inference response policy denied after response content was released; host receives the denial in PolicyResponseOutput",
+                ?violation,
+                "metadata-only inference response policy denied; host receives the denial in PolicyResponseOutput",
             );
-            return Ok(FilterAction::Continue);
         }
         Ok(FilterAction::Continue)
     }
@@ -2981,23 +2966,6 @@ impl PolicyFilter {
     fn response_is_event_stream(ctx: &HttpFilterContext<'_>) -> bool {
         Self::response_header_value(ctx, &http::header::CONTENT_TYPE)
             .is_some_and(|value| media_type_is(value, "text/event-stream"))
-    }
-
-    /// Whether every Content-Encoding field names only identity codings.
-    fn response_encoding_is_readable(ctx: &HttpFilterContext<'_>) -> bool {
-        ctx.response_header.as_ref().is_none_or(|response| {
-            response
-                .headers
-                .get_all(http::header::CONTENT_ENCODING)
-                .iter()
-                .all(|value| {
-                    value.to_str().ok().is_some_and(|value| {
-                        value
-                            .split(',')
-                            .all(|token| token.trim().eq_ignore_ascii_case("identity"))
-                    })
-                })
-        })
     }
 
     /// Reject an inference request over its configured body limit.
@@ -3593,7 +3561,8 @@ impl PolicyFilter {
         }
         let kind = self.classify_inference_response(ctx);
         state_mut(ctx).inference_response_kind = kind;
-        if kind == InferenceResponseKind::DeclaredJson && !Self::response_encoding_is_readable(ctx) {
+        let encoded = crate::context::ResponseEncoding::capture(ctx);
+        if kind == InferenceResponseKind::DeclaredJson && encoded {
             let violation = PluginViolation::new(
                 "llm.response_unreadable",
                 "declared JSON inference response is content-encoded and cannot be evaluated",
@@ -3627,14 +3596,8 @@ impl PolicyFilter {
 
     /// Whether the final response advertises a JSON representation.
     fn response_is_json(ctx: &HttpFilterContext<'_>) -> bool {
-        Self::response_header_value(ctx, &http::header::CONTENT_TYPE).is_some_and(|value| {
-            value.split(';').next().map(str::trim).is_some_and(|media_type| {
-                media_type.eq_ignore_ascii_case("application/json")
-                    || media_type.split_once('/').is_some_and(|(type_name, subtype)| {
-                        type_name.eq_ignore_ascii_case("application") && subtype.to_ascii_lowercase().ends_with("+json")
-                    })
-            })
-        })
+        Self::response_header_value(ctx, &http::header::CONTENT_TYPE)
+            .is_some_and(crate::context::ResponseEncoding::json_media_type)
     }
 
     /// Put the rendered response contract on the response the client receives.
@@ -3764,6 +3727,24 @@ fn flatten_claim(value: &serde_json::Value) -> String {
 /// Without them, plugins and PDPs on those phases receive the credential
 /// instead of its redaction marker.
 pub(super) struct AssertedSecretHeaders(pub(super) SecretHeaderProvenance);
+
+/// Emit the full envelope unless a committed length requires a fitted one.
+fn rewrite_denial(ctx: &HttpFilterContext<'_>, rewrite: &PluginViolation, len: usize) -> Option<Bytes> {
+    if let Some(head) = crate::context::ResponseEncoding::committed(ctx) {
+        if head.encoded || !head.accepts_json {
+            return None;
+        }
+        let Some(fixed) = head.fixed_length else {
+            return Some(super::error::llm_error_envelope_bytes(Some(rewrite)));
+        };
+        // Never allocate from an unverified length supplied by a header hook.
+        if fixed != len {
+            return None;
+        }
+    }
+    (len >= br#"{"error":{"code":""}}"#.len().saturating_add(rewrite.code.len()))
+        .then(|| llm_deny_body(Some(rewrite), len, "inference payload rewrite"))
+}
 
 /// Build an inference denial body that fits the committed response size.
 fn llm_deny_body(violation: Option<&PluginViolation>, original_len: usize, reason: &str) -> Bytes {
@@ -4336,7 +4317,7 @@ impl HttpFilter for PolicyFilter {
         if Self::response_ends_at_headers(ctx) {
             self.report_llm_output(ctx, None).await;
             if self.entity_routes && self.llm_post {
-                return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+                return Box::pin(self.dispatch_llm_response_context(ctx, None)).await;
             }
         }
         Ok(FilterAction::Continue)
@@ -4376,7 +4357,7 @@ impl HttpFilter for PolicyFilter {
             && ctx.extensions.get::<PolicyResponseContext>().is_some()
             && (matches!(self.cfg.body_access, BodyAccessMode::ReadOnly) || self.inference_response_is_streamed(ctx))
         {
-            return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+            return Box::pin(self.dispatch_llm_response_context(ctx, None)).await;
         }
         // Response hooks require the buffering enabled by `read_write`.
         if !matches!(self.cfg.body_access, BodyAccessMode::ReadWrite) {

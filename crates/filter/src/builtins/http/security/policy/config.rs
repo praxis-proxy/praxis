@@ -47,8 +47,8 @@ const MAX_REFRESH_SECS: u64 = 86_400; // 1 day
 #[serde(deny_unknown_fields)]
 pub(crate) struct PolicyFilterConfig {
     /// Body-access tier. `ReadOnly` (default) lets policy inspect request
-    /// bodies for routing and policy decisions but discards mutations.
-    /// Ordinary response-content hooks require `ReadWrite`; a trusted host
+    /// bodies for routing and policy decisions but discards MCP payload mutations.
+    /// Ordinary response-content hooks require `ReadWrite`. A trusted host
     /// may still supply metadata-only inference response context.
     /// `ReadWrite` enables the CMF → JSON-RPC re-serialization round-trip
     /// so policy field mutators
@@ -443,8 +443,8 @@ fn default_max_buffer_bytes() -> usize {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BodyAccessMode {
-    /// Body is buffered for inspection / routing; mutations are
-    /// discarded. Policy `require()` predicates over body content
+    /// Buffer the body for inspection and routing. Ignore MCP payload
+    /// mutations. Policy `require()` predicates over body content
     /// (`args.amount > 1000`) work; `redact()` / `assign()` are
     /// silently dropped at the executor's write boundary.
     #[default]

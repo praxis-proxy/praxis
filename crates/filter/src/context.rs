@@ -1978,6 +1978,96 @@ pub struct Response {
     pub status: StatusCode,
 }
 
+#[cfg(feature = "policy-engine")]
+/// Opt-in snapshot for body filters that cannot access the committed head.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResponseEncoding {
+    /// The head permits a JSON replacement.
+    pub(crate) accepts_json: bool,
+    /// A plaintext replacement cannot carry the original coding.
+    pub(crate) encoded: bool,
+    /// A fixed response must keep its declared length.
+    pub(crate) fixed_length: Option<usize>,
+}
+
+#[cfg(feature = "policy-engine")]
+impl ResponseEncoding {
+    /// Record whether a plain replacement would conflict with the response coding.
+    pub(crate) fn capture(ctx: &mut HttpFilterContext<'_>) -> bool {
+        let Some(snapshot) = Self::snapshot(ctx) else {
+            return false;
+        };
+        ctx.extensions.insert(snapshot);
+        snapshot.encoded
+    }
+
+    /// Refresh after later response hooks have finished editing the final head.
+    pub(crate) fn finalize(ctx: &mut HttpFilterContext<'_>) {
+        if ctx.extensions.get::<Self>().is_some()
+            && ctx
+                .response_header
+                .as_ref()
+                .is_some_and(|head| !head.status.is_informational())
+        {
+            Self::capture(ctx);
+        }
+    }
+
+    /// Prefer a live head when the caller supplies one.
+    pub(crate) fn committed(ctx: &HttpFilterContext<'_>) -> Option<Self> {
+        Self::snapshot(ctx).or_else(|| ctx.extensions.get::<Self>().copied())
+    }
+
+    /// No length field allows a complete replacement. Treat an invalid field as no available space.
+    fn snapshot(ctx: &HttpFilterContext<'_>) -> Option<Self> {
+        let head = ctx.response_header.as_ref()?;
+        let fixed_length = head.headers.get(http::header::CONTENT_LENGTH).map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or_default()
+        });
+        Some(Self {
+            accepts_json: head
+                .headers
+                .get_all(http::header::CONTENT_TYPE)
+                .iter()
+                .all(|value| value.to_str().ok().is_some_and(Self::json_media_type)),
+            encoded: !Self::response_encoding_is_readable(ctx),
+            fixed_length,
+        })
+    }
+
+    /// Whether this field advertises a JSON representation.
+    pub(crate) fn json_media_type(value: &str) -> bool {
+        value.split(';').next().map(str::trim).is_some_and(|media_type| {
+            media_type.eq_ignore_ascii_case("application/json")
+                || media_type.split_once('/').is_some_and(|(type_name, subtype)| {
+                    type_name.eq_ignore_ascii_case("application") && subtype.to_ascii_lowercase().ends_with("+json")
+                })
+        })
+    }
+
+    /// Whether every Content-Encoding field names only identity codings.
+    fn response_encoding_is_readable(ctx: &HttpFilterContext<'_>) -> bool {
+        ctx.response_header.as_ref().is_none_or(|response| {
+            response
+                .headers
+                .get_all(http::header::CONTENT_ENCODING)
+                .iter()
+                .all(|value| {
+                    value.to_str().ok().is_some_and(|value| {
+                        value
+                            .split(',')
+                            .all(|token| token.trim().eq_ignore_ascii_case("identity"))
+                    })
+                })
+        })
+    }
+}
+
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------

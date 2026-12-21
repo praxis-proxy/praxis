@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Wire regressions for inference output policy at the response boundary.
+//! Wire regressions for inference policy at the upstream and client boundaries.
 
 use std::{
     io::{BufReader, Write as _},
     net::TcpStream,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use pingora_core::protocols::http::compression::Algorithm;
+use ppe::{
+    praxis_policy_core::cmf::ContentPart,
+    prelude::{
+        AnyHookHandler, CmfHook, Extensions, HookHandler, MessagePayload, Plugin, PluginConfig, PluginContext,
+        PluginError, PluginFactory, PluginInstance, PluginResult, TypedHandlerAdapter,
+    },
+};
 use praxis_core::config::Config;
 use praxis_test_utils::{H1Completion, bind_unique_port, free_port, read_h1_response, start_proxy};
 
@@ -68,12 +75,17 @@ fn proxy_config(proxy_port: u16, backend_port: u16, policy: &str) -> Config {
 
 /// Send one admitted HTTP/1 request and collect the complete response.
 fn request_response(addr: &str) -> (praxis_test_utils::H1Response, Vec<u8>) {
+    inference_http(addr, "application/json", REQUEST_BODY)
+}
+
+/// Send an inference request with a chosen body and read the complete response.
+fn inference_http(addr: &str, content_type: &str, request_body: &str) -> (praxis_test_utils::H1Response, Vec<u8>) {
     let token = bearer_token();
     let mut stream = TcpStream::connect(addr).expect("proxy connection");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("read timeout");
-    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REQUEST_BODY}", REQUEST_BODY.len()).expect("send request");
+    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request_body}", request_body.len()).expect("send request");
     let mut body = Vec::new();
     let response = read_h1_response(&mut BufReader::new(stream), false, 1_048_576, |part| {
         body.extend_from_slice(part);
@@ -88,6 +100,191 @@ fn has_header(response: &praxis_test_utils::H1Response, name: &str, value: &str)
         .headers
         .iter()
         .any(|(header, field)| header == name && field == value)
+}
+
+/// Register a host plugin that replaces its CMF content and records its input.
+struct PayloadRedactor {
+    config: PluginConfig,
+    observed: mpsc::Sender<Vec<String>>,
+}
+
+impl Plugin for PayloadRedactor {
+    fn config(&self) -> &PluginConfig {
+        &self.config
+    }
+}
+
+impl HookHandler<CmfHook> for PayloadRedactor {
+    async fn handle(
+        &self,
+        payload: &MessagePayload,
+        _extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<MessagePayload> {
+        let mut updated = payload.clone();
+        updated.message.content = vec![ContentPart::Text {
+            text: "[redacted]".to_owned(),
+        }];
+        let original = payload.message.content.iter().filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        self.observed
+            .send(original.collect())
+            .expect("observe accepted payload replacement");
+        PluginResult::modify_payload(updated)
+    }
+}
+
+/// Serve the redactor on the selected inference hook.
+struct RedactorFactory {
+    hook: &'static str,
+    observed: mpsc::Sender<Vec<String>>,
+}
+
+impl PluginFactory for RedactorFactory {
+    fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+        let plugin = Arc::new(PayloadRedactor {
+            config: config.clone(),
+            observed: self.observed.clone(),
+        });
+        let adapter: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+        Ok(PluginInstance {
+            plugin,
+            handlers: vec![(self.hook, adapter)],
+        })
+    }
+}
+
+/// Install a policy that calls the mutator only on the chosen hook.
+fn redactor_policy(hook: &'static str, case: &str) -> (tempfile::TempDir, String, mpsc::Receiver<Vec<String>>) {
+    let kind = format!("test/wire-redactor-{case}");
+    let (observed, calls) = mpsc::channel();
+    praxis_filter::register_policy_plugin_factory(
+        &kind,
+        Arc::new(move || {
+            Box::new(RedactorFactory {
+                hook,
+                observed: observed.clone(),
+            })
+        }),
+    );
+    let input = hook == "cmf.llm_input";
+    let (dir, policy) = policy_file(if input {
+        "require(authenticated)"
+    } else {
+        "run(wire-redactor)"
+    });
+    let original = std::fs::read_to_string(&policy).expect("policy fixture");
+    let plugin = format!("  - name: wire-redactor\n    kind: {kind}\n    hooks: [{hook}]\n");
+    let mut yaml = original.replace("global:\n", &format!("{plugin}global:\n"));
+    if input {
+        yaml = yaml.replacen("require(authenticated)", "run(wire-redactor)", 1);
+    }
+    std::fs::write(&policy, yaml).expect("write redactor policy");
+    (dir, policy, calls)
+}
+
+#[test]
+fn modified_inference_request_never_reaches_upstream() {
+    let (_dir, policy, calls) = redactor_policy("cmf.llm_input", "json");
+    let (listener, backend_port) = bind_unique_port();
+    listener.set_nonblocking(true).expect("nonblocking acceptance check");
+    let proxy = start_proxy(&proxy_config(free_port(), backend_port, &policy));
+    let original = r#"{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"text","text":"private-first"},{"type":"text","text":"private-second"}]}]}"#;
+    let (response, body) = inference_http(proxy.addr(), "application/json", original);
+    assert_eq!(response.status, Some(403));
+    let denial: serde_json::Value = serde_json::from_slice(&body).expect("provider denial");
+    assert_eq!(denial["error"]["code"], "llm.payload_rewrite_unsupported");
+    assert_eq!(
+        calls.try_recv().expect("redactor ran"),
+        ["private-first", "private-second"]
+    );
+    assert_eq!(
+        listener.accept().expect_err("upstream must receive no request").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn multipart_inference_form_without_a_parseable_model_never_reaches_upstream() {
+    let (_dir, policy, calls) = redactor_policy("cmf.llm_input", "form");
+    let (listener, backend_port) = bind_unique_port();
+    listener.set_nonblocking(true).expect("nonblocking acceptance check");
+    let proxy = start_proxy(&proxy_config(free_port(), backend_port, &policy));
+    let original = "--fixture\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o\r\n--fixture\r\nContent-Disposition: form-data; name=\"input\"\r\n\r\nprivate-form-field\r\n--fixture--\r\n";
+    let (response, body) = inference_http(proxy.addr(), "multipart/form-data; boundary=fixture", original);
+    assert_eq!(response.status, Some(403));
+    let denial: serde_json::Value = serde_json::from_slice(&body).expect("provider denial");
+    assert_eq!(denial["error"]["code"], "llm.model_missing");
+    assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        listener.accept().expect_err("upstream must receive no request").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn modified_inference_response_delivers_no_original_choices() {
+    let (_dir, policy, calls) = redactor_policy("cmf.llm_output", "output");
+    let original = br#"{"choices":[{"message":{"content":"private-first with enough bytes for a fitted denial"}},{"message":{"content":"private-second with enough bytes to fill another choice"}}]}"#;
+    let (backend_port, backend) = praxis_test_utils::spawn_raw_http_backend(move |mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("backend timeout");
+        praxis_test_utils::read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            original.len()
+        )
+        .expect("upstream response head");
+        stream.write_all(original).expect("upstream response body");
+    });
+    let proxy = start_proxy(&proxy_config(free_port(), backend_port, &policy));
+    let (response, body) = request_response(proxy.addr());
+    assert_eq!(response.completion, Some(H1Completion::ContentLength));
+    assert_eq!(response.abort, None);
+    assert_eq!(body.len(), original.len());
+    assert!(!String::from_utf8_lossy(&body).contains("private-"));
+    let denied: serde_json::Value = serde_json::from_slice(&body).expect("fitted policy denial");
+    assert_eq!(denied["error"]["code"], "llm.payload_rewrite_unsupported");
+    assert!(denied.get("choices").is_none());
+    assert_eq!(
+        calls.try_recv().expect("redactor ran"),
+        [
+            "private-first with enough bytes for a fitted denial",
+            "private-second with enough bytes to fill another choice",
+        ]
+    );
+    backend.join().expect("backend thread");
+}
+
+#[test]
+fn short_chunked_inference_mutation_returns_a_complete_denial() {
+    let (_dir, policy, calls) = redactor_policy("cmf.llm_output", "short-chunked");
+    let original = r#"{"choices":[{"message":{"content":"x"}}]}"#;
+    let (backend_port, backend) = praxis_test_utils::spawn_raw_http_backend(move |mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("backend timeout");
+        praxis_test_utils::read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{original}\r\n0\r\n\r\n",
+            original.len()
+        ).expect("send chunked completion");
+    });
+    let proxy = start_proxy(&proxy_config(free_port(), backend_port, &policy));
+    let (response, body) = request_response(proxy.addr());
+    assert_eq!(calls.try_recv().expect("redactor ran"), ["x"]);
+    assert_eq!(response.abort, None);
+    assert!(response.completion.is_some());
+    assert!(body.len() > original.len());
+    let denied: serde_json::Value = serde_json::from_slice(&body).expect("complete denial JSON");
+    assert_eq!(denied["error"]["code"], "llm.payload_rewrite_unsupported");
+    assert!(denied["error"]["message"].is_string());
+    backend.join().expect("backend thread");
 }
 
 /// Release a gated SSE backend even if an assertion exits the test early.

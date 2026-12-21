@@ -6437,50 +6437,6 @@ routes:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
-/// Write an inference policy with request and response field mutators.
-#[expect(
-    clippy::too_many_lines,
-    reason = "test fixture — the YAML literal is the bulk; splitting utilities would obscure the shape under test"
-)]
-fn write_llm_mutator_config() -> (TempDir, String) {
-    let dir = TempDir::new().expect("create tempdir");
-    let cfg_path = dir.path().join("cpex.yaml");
-    let yaml = format!(
-        r#"plugins:
-  - name: jwt-user
-    kind: identity/jwt
-    hooks:
-      - identity.resolve
-    on_error: fail
-    config:
-      header: Authorization
-      trusted_issuers:
-        - issuer: "{TEST_ISSUER}"
-          audiences: ["{TEST_AUDIENCE}"]
-          algorithms: ["HS256"]
-          decoding_key:
-            kind: secret
-            secret: "{TEST_SECRET}"
-          leeway_seconds: 60
-      claim_mapper: standard
-global:
-  authentication:
-    - jwt-user
-routes:
-  - llm: "*"
-    authorization:
-      pre_invocation:
-        - "require(authenticated)"
-    args:
-      messages: "redact(authenticated)"
-    result:
-      content: "redact(authenticated)"
-"#
-    );
-    std::fs::write(&cfg_path, yaml).expect("write cpex.yaml");
-    (dir, cfg_path.to_str().expect("utf8 path").to_owned())
-}
-
 /// Write a policy that denies a configured inference provider.
 #[expect(
     clippy::too_many_lines,
@@ -7409,9 +7365,6 @@ async fn admit_inference(filter: &PolicyFilter, ctx: &mut crate::HttpFilterConte
     );
 }
 
-/// Return a chat request containing redactable text.
-const MUTATED_REQUEST: &[u8] = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"secret"}]}"#;
-
 /// Return a minimal admitted chat request.
 const INFERENCE_REQUEST: &[u8] = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
 
@@ -7510,6 +7463,9 @@ async fn inference_round_trip(
     admit_inference_payload(filter, &mut ctx, request_body).await;
 
     let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("content-length", HeaderValue::from(response_body.len()));
     response
         .headers
         .insert("content-type", HeaderValue::from_static(content_type));
@@ -7817,91 +7773,216 @@ async fn a_deny_too_large_for_the_committed_length_stays_valid_json() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_field_mutator_leaves_an_inference_request_untouched() {
-    let (_dir, path) = write_llm_mutator_config();
-    let filter = build_read_write_filter(path);
+#[test]
+fn inference_field_mutations_are_refused_at_load() {
+    for (block, field) in [("args", "messages"), ("result", "content")] {
+        let routes = format!("routes:\n  - llm: '*'\n    {block}:\n      {field}: 'redact(authenticated)'\n");
+        let (_dir, path) = write_entity_config_with_routes(&routes);
+        for body_access in [BodyAccessMode::ReadOnly, BodyAccessMode::ReadWrite] {
+            let cfg = PolicyFilterConfig {
+                body_access,
+                ..filter_config(path.clone())
+            };
+            let error = PolicyFilter::new(cfg, None)
+                .err()
+                .expect("inference transform must be refused at load");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("requires an inference payload rewrite for `{field}`")),
+                "expected the rejection to identify the rewrite of `{field}`"
+            );
+        }
+    }
+}
 
+#[test]
+fn inference_rewrite_check_follows_layering_and_conditional_effects() {
+    use super::llm_rewrite::refuse_inference_rewrites;
+
+    let default_rewrite = "global:\n  defaults:\n    llm:\n      result:\n        content: omit\n";
+    let group_rewrite = "groups:\n  scrub:\n    authorization:\n      pre_invocation:\n        - when: authenticated\n          do: 'args.messages | redact'\n";
+    let post_rewrite = "routes:\n  - llm: '*'\n    authorization:\n      post_invocation:\n        - when: authenticated\n          do: 'result.content | redact'\n";
+    for (layers, routes, field) in [
+        ("", post_rewrite, "result.content"),
+        (default_rewrite, "routes:\n  - llm: '*'\n", "content"),
+        (
+            group_rewrite,
+            "routes:\n  - llm: '*'\n    groups: [scrub]\n",
+            "args.messages",
+        ),
+    ] {
+        let yaml = format!("{layers}{routes}");
+        let policy = ppe::praxis_policy_core::config::parse_config(&yaml).expect("parse policy");
+        let error =
+            refuse_inference_rewrites(&yaml, &policy, "test.yaml").expect_err("effective rewrite is unsupported");
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("`{field}`, which praxis cannot apply")),
+            "expected the rejection to identify the effective rewrite of `{field}`"
+        );
+    }
+    let read_only_stage = "routes:\n  - llm: '*'\n    result:\n      content: str\n";
+    let yaml = format!("{default_rewrite}{group_rewrite}{read_only_stage}");
+    let policy = ppe::praxis_policy_core::config::parse_config(&yaml).expect("parse policy");
+    refuse_inference_rewrites(&yaml, &policy, "test.yaml").expect("no effective inference write");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mutated_inference_request_is_rejected_with_either_body_access_mode() {
+    let (_dir, path) = write_inference_payload_mutator_config("cmf.llm_input", "pre_invocation");
+    for body_access in [BodyAccessMode::ReadOnly, BodyAccessMode::ReadWrite] {
+        let cfg = PolicyFilterConfig {
+            body_access,
+            ..filter_config(path.clone())
+        };
+        let filter = PolicyFilter::new(cfg, None).expect("dynamic mutator config");
+        let req = request_for_alice();
+        let mut ctx = make_filter_context(&req);
+        let mut body = Some(bytes::Bytes::from_static(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"text","text":"private"},{"type":"text","text":"second"}]}]}"#,
+        ));
+        let action = filter
+            .on_request_body(&mut ctx, &mut body, true)
+            .await
+            .expect("request phase");
+        let FilterAction::Reject(rejection) = action else {
+            panic!("inference mutation must stop upstream delivery: {action:?}");
+        };
+        assert_eq!(rejection.status, 403);
+        let error_body = rejection.body.expect("provider denial");
+        let denied: serde_json::Value = serde_json::from_slice(&error_body).expect("provider denial JSON");
+        assert_eq!(denied["error"]["code"], "llm.payload_rewrite_unsupported");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mutated_inference_response_replaces_all_choices() {
+    let (_dir, path) = write_inference_payload_mutator_config("cmf.llm_output", "post_invocation");
+    let filter = build_read_write_filter(path);
+    let original = r#"{"choices":[{"message":{"content":"PRIVATE-FIRST with enough bytes for the fitted denial"}},{"message":{"content":"PRIVATE-SECOND also must not reach the downstream client"}}]}"#;
+    let body = inference_round_trip(
+        &filter,
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        original,
+        "application/json",
+    )
+    .await;
+    assert_eq!(body.len(), original.len());
+    let denied: serde_json::Value = serde_json::from_slice(&body).expect("fitted policy denial");
+    assert_eq!(denied["error"]["code"], "llm.payload_rewrite_unsupported");
+    assert!(denied.get("choices").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_inference_mutation_aborts_when_the_denial_code_cannot_fit() {
+    let (_dir, path) = write_inference_payload_mutator_config("cmf.llm_output", "post_invocation");
+    let filter = build_read_write_filter(path);
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
-    let mut request = Some(bytes::Bytes::from_static(MUTATED_REQUEST));
-    drop(
-        filter
-            .on_request_body(&mut ctx, &mut request, true)
-            .await
-            .expect("request phase ran"),
-    );
-    assert_eq!(
-        request.expect("request body"),
-        bytes::Bytes::from_static(MUTATED_REQUEST),
-        "the upstream must receive the original body, not a partial redaction",
-    );
+    admit_inference(&filter, &mut ctx).await;
+    let original = br#"{"choices":[{"message":{"content":"x"}}]}"#;
+    let mut response = json_response();
+    response
+        .headers
+        .insert("content-length", HeaderValue::from(original.len()));
+    ctx.response_header = Some(&mut response);
+    assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
+    ctx.response_header = None;
+    let mut body = Some(bytes::Bytes::from_static(original));
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await;
+    assert!(matches!(action, Ok(FilterAction::Reject(_))));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_field_mutator_leaves_an_inference_response_untouched() {
-    let (_dir, path) = write_llm_mutator_config();
-    let filter = build_read_write_filter(path);
-
-    let body = inference_round_trip(
-        &filter,
-        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"secret"}]}"#,
-        WITHIN_BUDGET_RESPONSE,
-        "application/json",
-    )
-    .await;
-
-    assert_eq!(
-        body,
-        bytes::Bytes::from_static(WITHIN_BUDGET_RESPONSE.as_bytes()),
-        "the client must receive the upstream body, not a partial redaction",
+async fn metadata_mutation_withholds_a_still_buffered_inference_response() {
+    let (_dir, path) = write_inference_payload_mutator_config("cmf.llm_output", "post_invocation");
+    let yaml = std::fs::read_to_string(&path).expect("read mutator policy").replace(
+        "    hooks: [cmf.llm_output]",
+        "    hooks: [cmf.llm_output]\n    capabilities: [metadata_only_response]",
     );
+    std::fs::write(&path, yaml).expect("enable the metadata-only hook");
+    let filter = build_read_write_filter(path);
+    for late in [false, true] {
+        assert_incompatible_mutation_aborts(&filter, "content-encoding", "gzip", late).await;
+        assert_incompatible_mutation_aborts(&filter, "content-type", "audio/mpeg", late).await;
+    }
+    assert_plain_metadata_mutation_denied(&filter).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn allowed_inference_without_mutation_does_not_warn() {
-    let (_dir, path) = write_llm_post_only_config();
-    let filter = build_read_write_filter(path);
-    let body = inference_round_trip(
-        &filter,
-        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
-        WITHIN_BUDGET_RESPONSE,
-        "application/json",
-    )
-    .await;
-    assert_eq!(
-        body,
-        bytes::Bytes::from_static(WITHIN_BUDGET_RESPONSE.as_bytes()),
-        "clean response is unchanged"
-    );
-    assert_eq!(
-        filter.mutation_warning_flags(),
-        (false, false),
-        "no CMF payload changed"
-    );
+/// A fixed-length response with no declared format can carry a fitted JSON denial.
+async fn assert_plain_metadata_mutation_denied(filter: &PolicyFilter) {
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    admit_inference(filter, &mut ctx).await;
+    ctx.extensions.insert(PolicyResponseContext::default());
+    let original = b"a non-JSON inference response with private content and enough bytes to fit an error envelope";
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("content-length", HeaderValue::from(original.len()));
+    ctx.response_header = Some(&mut response);
+    assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
+    ctx.response_header = None;
+    let mut body = Some(bytes::Bytes::from_static(original));
+    let action = filter
+        .on_response_body(&mut ctx, &mut body, true)
+        .await
+        .expect("metadata hook");
+    assert!(matches!(action, FilterAction::Continue));
+    let body = body.expect("provider denial");
+    assert_eq!(body.len(), original.len());
+    let denied: serde_json::Value = serde_json::from_slice(&body).expect("fitted policy denial");
+    assert_eq!(denied["error"]["code"], "llm.payload_rewrite_unsupported");
+    let output = ctx
+        .extensions
+        .get::<PolicyResponseOutput>()
+        .expect("host policy output");
+    let violation = output.violation().expect("host violation");
+    assert_eq!(violation.code, "llm.payload_rewrite_unsupported");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn accepted_inference_payload_mutation_sets_both_warning_flags() {
-    let (_dir, path) = write_inference_payload_mutator_config();
-    let filter = build_read_write_filter(path);
-    let body = inference_round_trip(
-        &filter,
-        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
-        WITHIN_BUDGET_RESPONSE,
-        "application/json",
-    )
-    .await;
-    assert_eq!(
-        body,
-        bytes::Bytes::from_static(WITHIN_BUDGET_RESPONSE.as_bytes()),
-        "unsupported rewrite keeps wire bytes"
-    );
-    assert_eq!(
-        filter.mutation_warning_flags(),
-        (true, true),
-        "both CMF mutations were accepted"
-    );
+/// Apply a later response hook so the pipeline refreshes the captured final head.
+async fn set_final_response_header(ctx: &mut crate::HttpFilterContext<'_>, name: &str, value: &str) {
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&format!(
+        "- filter: headers\n  response_set:\n    - name: {name}\n      value: {value}\n",
+    ))
+    .expect("response header config");
+    let pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).expect("header pipeline");
+    assert!(matches!(
+        pipeline.execute_http_response(ctx).await,
+        Ok(FilterAction::Continue)
+    ));
+}
+
+/// The body hook only has the final header snapshot.
+async fn assert_incompatible_mutation_aborts(
+    filter: &PolicyFilter,
+    name: &'static str,
+    value: &'static str,
+    late: bool,
+) {
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    admit_inference(filter, &mut ctx).await;
+    ctx.extensions.insert(PolicyResponseContext::default());
+    let mut response = crate::test_utils::make_response();
+    if !late {
+        response.headers.insert(name, HeaderValue::from_static(value));
+    }
+    ctx.response_header = Some(&mut response);
+    assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
+    if late {
+        set_final_response_header(&mut ctx, name, value).await;
+    }
+    ctx.response_header = None;
+    let original =
+        bytes::Bytes::from_static(b"an opaque inference response with enough bytes to fit the policy denial envelope");
+    let mut body = Some(original.clone());
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await;
+    assert!(matches!(action, Ok(FilterAction::Reject(_))));
+    assert_eq!(body, Some(original));
 }
 
 #[test]
@@ -8383,15 +8464,23 @@ async fn assert_encoding_case(filter: &PolicyFilter, values: Vec<HeaderValue>, r
     }
 }
 
-/// Encoded binary output remains outside the declared JSON contract.
-async fn assert_encoded_binary_response_allowed(filter: &PolicyFilter) {
+/// Audio fixture with an optional gzip coding on the upstream head.
+fn audio_response(encoded: bool) -> crate::context::Response {
     let mut response = crate::test_utils::make_response();
     response
         .headers
         .insert("content-type", HeaderValue::from_static("audio/mpeg"));
+    if encoded {
+        response
+            .headers
+            .insert("content-encoding", HeaderValue::from_static("gzip"));
+    }
     response
-        .headers
-        .insert("content-encoding", HeaderValue::from_static("gzip"));
+}
+
+/// Encoded binary output remains outside the declared JSON contract.
+async fn assert_encoded_binary_response_allowed(filter: &PolicyFilter) {
+    let response = audio_response(true);
     let result = evaluate_inference_response(filter, response, b"opaque", None).await;
     assert!(
         matches!(result.head, FilterAction::Continue),
@@ -9609,17 +9698,19 @@ fn write_tool_scanner_config() -> (TempDir, String, Arc<Mutex<Vec<String>>>) {
     (dir, path, observed)
 }
 
-/// Write an LLM route whose hook plugin modifies the CMF payload twice.
-fn write_inference_payload_mutator_config() -> (TempDir, String) {
+/// Write a policy that runs the payload mutator in one inference phase.
+fn write_inference_payload_mutator_config(hook: &str, phase: &str) -> (TempDir, String) {
     register_policy_plugin_factory(
         "test/inference-payload-mutator",
         Arc::new(|| Box::new(InferencePayloadMutatorFactory)),
     );
-    let (dir, path) = write_entity_config_with_routes(
-        "routes:\n  - llm: \"*\"\n    authorization:\n      pre_invocation:\n        - \"run(inference-payload-mutator)\"\n      post_invocation:\n        - \"run(inference-payload-mutator)\"\n",
-    );
+    let (dir, path) = write_entity_config_with_routes(&format!(
+        "routes:\n  - llm: \"*\"\n    authorization:\n      {phase}:\n        - \"run(inference-payload-mutator)\"\n",
+    ));
     let original = std::fs::read_to_string(&path).expect("read LLM policy");
-    let declaration = "  - name: inference-payload-mutator\n    kind: test/inference-payload-mutator\n    hooks:\n      - cmf.llm_input\n      - cmf.llm_output\n    mode: sequential\n    on_error: fail\n";
+    let declaration = format!(
+        "  - name: inference-payload-mutator\n    kind: test/inference-payload-mutator\n    hooks: [{hook}]\n    mode: sequential\n    on_error: fail\n",
+    );
     std::fs::write(&path, original.replace("global:\n", &format!("{declaration}global:\n")))
         .expect("write LLM mutator policy");
     (dir, path)
