@@ -380,6 +380,28 @@ but let through, the number to watch when tuning a limit before enforcing it.
 
 ### Policy Secret Metrics
 
+#### Routed credential binds
+
+`praxis_policy_credential_binds_total` counts each routed credential
+binding decision once. The `secret` label is the declared policy secret
+name, or `<none>` when no secret was selected. The `cluster` label is the
+configured cluster chosen by the router, or `<unknown>` when there is no
+decision or the router did not declare that cluster in its configuration.
+
+The `outcome` label is `bound`, `not_required`, a standard `credential.*`
+denial code, or `credential.bind_denied` for any other code from a bind
+plugin. The counter excludes requests the policy refused before trying to
+bind, and uses only configured names and fixed values. Filters can read the
+applied alias for the current exchange through
+`HttpFilterContext::bound_credential_name()`.
+
+Anyone who can scrape the metrics listener can see configured secret
+aliases, cluster names and outcome counts for recorded binds. Review
+scrape access before upgrading and restrict it to readers authorized
+to see this metadata. The counter never includes credential values.
+
+#### Background refresh
+
 The `policy` filter publishes these after each background refresh of the
 secret values its policy declares, one series per provider that backs a
 declared value, labeled by that `provider` name and by the filter's

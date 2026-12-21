@@ -14,7 +14,7 @@ use std::sync::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use ppe::{
-    CredentialPlan,
+    CredentialPlan, CredentialSelector,
     praxis_policy_core::{
         assertions::Direction,
         cmf::{
@@ -3276,32 +3276,40 @@ impl PolicyFilter {
             },
             None if routed_credential::requires_credential(ctx.route_decision()) => {
                 contract.strip(ctx);
-                Err(routed_credential::route_not_enabled())
+                let refusal = routed_credential::route_not_enabled();
+                routed_credential::record_refusal(ctx, &refusal);
+                Err(refusal)
             },
-            None => Ok(()),
+            None => {
+                if ctx.route_decision().is_some() {
+                    routed_credential::record(ctx, None, routed_credential::NOT_REQUIRED);
+                }
+                Ok(())
+            },
         };
         bound.err().map(|violation| reply.reject(&violation))
     }
 
     /// Bind `plan` to the router's choice and write the result to the request.
     async fn bind_plan(&self, ctx: &mut HttpFilterContext<'_>, plan: CredentialPlan) -> Result<(), Refusal> {
+        let (selector, table) = Self::prepare_bind(ctx).inspect_err(|refusal| {
+            routed_credential::record_refusal(ctx, refusal);
+        })?;
+        let result = Box::pin(self.mgr.bind_credential(plan, selector, table)).await;
+        routed_credential::finish(ctx, result)
+    }
+
+    /// Validate the router's selection and remove the caller's own credentials.
+    fn prepare_bind(
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<(CredentialSelector, Option<PluginContextTable>), Refusal> {
         routed_credential::check_cluster(ctx)?;
         let selector = routed_credential::selector(ctx.route_decision())?;
         Self::strip_caller_tokens(ctx)?;
         let table = state_mut(ctx)
             .take_table()
-            .map_err(|error| routed_credential::bind_unavailable(&error.to_string()))?;
-        let result = Box::pin(self.mgr.bind_credential(plan, selector, table)).await;
-        state_mut(ctx).restore_table(result.context_table);
-        routed_credential::log_audit(ctx.route_decision(), &result.audit);
-        match result.outcome {
-            Ok(binding) => {
-                let header = routed_credential::apply(ctx, &binding)?;
-                state_mut(ctx).credential.header = header;
-                Ok(())
-            },
-            Err(violation) => Err(Box::new(violation)),
-        }
+            .map_err(|_error| routed_credential::bind_unavailable())?;
+        Ok((selector, table))
     }
 
     /// Remove the header or cookie each recorded caller token arrived in,
@@ -3314,9 +3322,7 @@ impl PolicyFilter {
             .map(|inbound| inbound_source_header(&inbound.source)?.parse().ok())
             .collect();
         let Some(names) = names else {
-            return Err(routed_credential::bind_unavailable(
-                "a caller credential cannot be removed from the upstream request",
-            ));
+            return Err(routed_credential::bind_unavailable());
         };
         for name in names {
             request_headers::remove(ctx, name);

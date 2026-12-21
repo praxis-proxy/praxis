@@ -112,6 +112,36 @@ async fn each_chosen_provider_gets_only_its_own_credential() {
     }
 }
 
+#[test]
+fn each_bind_counts_once_with_only_declared_labels() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    metrics::with_local_recorder(&recorder, || runtime.block_on(record_bind_outcomes()));
+
+    let output = recorder.handle().render();
+    let mut samples: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("praxis_policy_credential_binds_total{"))
+        .collect();
+    samples.sort_unstable();
+    let expected = [
+        bind_sample("<unknown>", "<none>", "not_required"),
+        bind_sample("anthropic", "<none>", "credential.reference_not_allowed"),
+        bind_sample("openai", "<none>", "credential.cluster_mismatch"),
+        bind_sample("openai", "<none>", "credential.route_not_enabled"),
+        bind_sample("openai", "<none>", "not_required"),
+        bind_sample("openai", "openai_secret", "bound"),
+        bind_sample("openai", "openai_secret", "credential.bind_denied"),
+    ];
+    assert!(
+        samples.iter().copied().eq(expected.iter().map(String::as_str)),
+        "metric samples must match the expected label sets and counts exactly"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn evaluating_a_body_leaves_the_callers_credentials_for_earlier_filters() {
     for (route, body) in [
@@ -917,6 +947,59 @@ fn context(req: &crate::Request) -> HttpFilterContext<'_> {
     let mut ctx = make_filter_context(req);
     ctx.current_filter_id = Some(0);
     ctx
+}
+
+/// A route without a credential plan counts only published decisions.
+async fn record_no_plan_outcomes() {
+    let no_plan = policy(&format!("{LLM_ROUTE}  - llm: \"gpt-*\"\n"));
+    for decision in [Some(openai("openai")), Some(keyless("openai")), None] {
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&no_plan, &mut ctx, COMPLETION).await;
+        if let Some(decision) = decision {
+            let publisher = RouteDecisionPublisher::new();
+            publisher.configure_credential_metric_clusters(vec!["openai".to_owned()]);
+            publisher.publish(&mut ctx, decision).expect("one route decision");
+        }
+        let _action = no_plan.filter.on_request(&mut ctx).await.expect("bind must not error");
+        assert_eq!(ctx.bound_credential_name(), None);
+    }
+}
+
+/// Exercise completed binds, a plugin denial and a host refusal.
+async fn record_bind_outcomes() {
+    record_no_plan_outcomes().await;
+    let _seen = register_bind_step("test/bind-deny-metric", true);
+    let custom_deny = format!(
+        "{}{LLM_ROUTE}    credential_bind: [quota]\n",
+        bind_step("test/bind-deny-metric")
+    );
+    let optional = "routes:\n  - llm: \"*\"\n    assertions: { request: { credential: { allow: [openai_secret], allow_uncredentialed: true } } }\n";
+    for (route, decision, selected, alias) in [
+        (LLM_ROUTE, openai("openai"), None, Some("openai_secret")),
+        (LLM_ROUTE, openai("openai"), Some("synthetic-caller-text"), None),
+        (LLM_ROUTE, anthropic("anthropic"), None, None),
+        (custom_deny.as_str(), openai("openai"), None, None),
+        (optional, keyless("synthetic-caller-text"), None, None),
+    ] {
+        let policy = policy(route);
+        let req = caller_request(Method::POST);
+        let mut ctx = context(&req);
+        evaluate(&policy, &mut ctx, COMPLETION).await;
+        let publisher = RouteDecisionPublisher::new();
+        publisher.configure_credential_metric_clusters(vec!["openai".to_owned(), "anthropic".to_owned()]);
+        publisher.publish(&mut ctx, decision).expect("one route decision");
+        if let Some(selected) = selected {
+            ctx.cluster = Some(Arc::from(selected));
+        }
+        let _action = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+        assert_eq!(ctx.bound_credential_name(), alias);
+    }
+}
+
+/// One complete counter sample with a fixed count.
+fn bind_sample(cluster: &str, secret: &str, outcome: &str) -> String {
+    format!(r#"praxis_policy_credential_binds_total{{cluster="{cluster}",secret="{secret}",outcome="{outcome}"}} 1"#)
 }
 
 /// Evaluate the policy on a buffered body, as the pre-read does.
