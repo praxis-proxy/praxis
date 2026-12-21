@@ -88,7 +88,9 @@ A policy can block external email after a session reads compensation data.
 The read adds a session taint label, and the email route denies the call when
 the label is present, even if the email has no recognizable sensitive
 pattern. A persistent session store keeps the label across requests and
-proxy restarts. See the [data-flow example][data-flow] and
+proxy restarts. The session follows the signed `session_id` token claim, else
+the caller's identity; no request header selects it. See the
+[data-flow example][data-flow] and
 [session taint][taint].
 
 ### Sensitive data in tool arguments
