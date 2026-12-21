@@ -489,7 +489,9 @@ pub(super) enum ResponseCustomState {
 /// element matches even if another errors.
 ///
 /// Every hook sees the downstream request as this filter first received
-/// it: method, path, raw query, the validated host lowercased without a port,
+/// it: method, path (canonical on a `path_normalization: canonical` listener,
+/// otherwise as sent, so `//admin` or `/%61dmin` can miss an `http:` route for
+/// `/admin`), raw query, the validated host lowercased without a port,
 /// the effective client address, and headers. Trusted reserved-prefix and
 /// `context_headers` updates remain visible to later hooks. The scheme is
 /// `https` only when the downstream connection is TLS; `X-Forwarded-Proto`

@@ -412,7 +412,15 @@ segment in any spelling, or a target that is not UTF-8) is answered with
 `400` before any filter runs. On a
 `forward_proxy` listener, `CONNECT` and absolute-form requests keep their path
 and query as received, because the target belongs to the destination;
-origin-form requests on the same listener are rewritten.
+origin-form requests on the same listener are rewritten. The router,
+conditions and filters also match an absolute-form request as received, even
+when the router sends it to a cluster.
+
+A listener left at `none` matches path rules against the raw spelling: router
+routes, `when`/`unless` conditions and the `policy` filter's `http:` routes.
+`//admin`, `/./admin` or `/%61dmin` can then miss a rule for `/admin` that an
+upstream applies to the same resource. If path rules enforce access control,
+set `path_normalization: canonical` on the listener.
 
 A `canonical` listener also checks its rule paths: router `path` and
 `path_prefix`, `head_classifier` rule `path_prefix`, and `when`/`unless`

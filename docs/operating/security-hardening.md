@@ -160,8 +160,16 @@ plaintext, and is for development and testing only.
   connections. HTTP listeners reject the excess with 503 and `Retry-After`;
   TCP listeners close immediately.
 - **Path-based gating is not a boundary against normalizing upstreams.**
-  Filter conditions (`when: { path_prefix: … }`) and `router` route matches
-  compare the raw request path. Praxis does not resolve dot-segments (`/./`,
+  On a listener left at `path_normalization: none` (the default), filter
+  conditions (`when: { path_prefix: … }`), `router` route matches and the
+  `policy` filter's `http:` routes compare the raw request path, so `//admin`
+  or `/%61dmin` can miss an `/admin` rule. Deployments that rely on path
+  rules for security should build with the experimental `path-normalization`
+  feature and set `path_normalization: canonical` on the listener; see
+  [Request Path Normalization](configuration.md#request-path-normalization).
+  A canonical path keeps its case and any `;` parameters, so an upstream
+  that folds case or strips them can still disagree. On a `none` listener,
+  Praxis does not resolve dot-segments (`/./`,
   `/../`), collapse duplicate slashes (`//`), or percent-decode before
   matching, and forwards the path verbatim (deliberately, so `%2f` and `//`
   pass through). The one exception: a path with a
