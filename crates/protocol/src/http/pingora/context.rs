@@ -403,8 +403,12 @@ pub struct PingoraRequestCtx {
     /// Number of upstream connection retries attempted.
     pub retries: u32,
 
-    /// Attempts started after the first, whatever retried them: the policy,
-    /// a stale pooled connection, or Pingora. Address fallbacks don't count.
+    /// Upstream attempts that reached a peer, including the first. Address
+    /// fallback stays within the current attempt.
+    pub(in crate::http) started_attempts: u32,
+
+    /// Retries approved by the policy, a stale pooled connection, or Pingora.
+    /// A retry may still stop before it has a peer to dial.
     #[cfg(feature = "pingora")]
     pub(in crate::http) retried_attempts: u32,
 
@@ -899,6 +903,7 @@ impl Default for PingoraRequestCtx {
             rejection_cleanup_pending: false,
             upstream_head_ended_stream: false,
             retries: 0,
+            started_attempts: 0,
             #[cfg(feature = "pingora")]
             retried_attempts: 0,
             rewritten_path: None,

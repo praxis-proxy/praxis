@@ -398,6 +398,23 @@ pub(super) enum ResponseCustomState {
 /// merge role and permission collections, and can deny when required claims
 /// are missing. See [OIDC claim mapping].
 ///
+/// The identity provider can establish a policy session by issuing a verified
+/// JWT with a mapped, nonempty `session_id` claim. PPE binds that claim to the
+/// authenticated subject.
+/// Without the claim, PPE derives the session from the authenticated subject
+/// and any available caller and gateway workload `client_id` values. If both
+/// client IDs are absent, requests from the same subject share session labels
+/// even when their caller workloads differ.
+/// A request without a resolved subject has no policy session.
+/// The filter ignores `X-Session-Id` for session selection.
+///
+/// A mapped claim selects the session for label storage. It leaves
+/// `agent.session_id` unset. For a Limitador binding that used that attribute,
+/// issue a nonempty string `session_id` claim on every applicable request,
+/// grant the plugin `read_claims` and bind `claim.session_id` after identity
+/// resolution. Include `subject.id` in the counter key to separate users who
+/// share a claim value. A missing or unreadable binding returns HTTP 400.
+///
 /// Header assertions project verified identity and mapped claims onto the wire.
 /// `assertions.request` sets upstream headers; `assertions.response` controls
 /// headers sent to the client. Incoming values for asserted names are removed
@@ -407,6 +424,15 @@ pub(super) enum ResponseCustomState {
 /// removes additional header names or prefix patterns. Response contracts must be declared at `global`,
 /// `global.defaults.http` or an `http:` route; other placements fail to load.
 /// See [Header assertions].
+///
+/// At load, `policy` warns when an authentication resolver reads a credential
+/// from a header outside `global.assertions.request`. The check includes
+/// conditional authentication branches. A delegator removes caller credentials
+/// only when it attaches a token. Before stripping a header, check whether
+/// delegation writes to it. Request assertions and later filters can also
+/// remove the delegated token. If delegation does not use that header, add it
+/// to `global.assertions.request.strip`. With `dispatch: hooks`, use
+/// `request_remove` in a `headers` filter after `policy`.
 ///
 /// Request correlation is captured at this filter's first head, request, or body
 /// callback and reused in response hooks. `request.trace_id` prefers the
@@ -724,6 +750,11 @@ pub(super) enum ResponseCustomState {
 /// `llm.request` keeps the wire spelling, so a rule checking only `tools`
 /// will not see `Tools`. If an upstream accepts such aliases, cover them
 /// explicitly in policy or require canonical field spelling at its boundary.
+///
+/// The `cmf.llm_input` message includes Anthropic document titles, context,
+/// and inline text, in that order. Search results contribute title, source,
+/// and content. This includes blocks inside tool results. Document URL and
+/// file references and base64 data are skipped.
 ///
 /// The CMF prompt text that policy steps and scanners read is projected from
 /// `system`, Responses `instructions`, `messages[].content`, legacy
@@ -1231,6 +1262,7 @@ impl PolicyFilter {
             Self::warn_on_inference_gaps(&policy_config, &cfg, llm_post);
         }
         Self::warn_on_inert_inference_defaults(&policy_config, llm_routes);
+        super::credential_warning::warn_on_forwarded_credentials(&policy_config);
         warn_on_rate_limits(&policy_config, &cfg.config_path);
         Self::warn_on_entity_response_gaps(&cfg, mcp_post_tool, mcp_post_prompt_resource);
 
@@ -1957,8 +1989,7 @@ impl PolicyFilter {
 
     /// Build the CMF `Extensions` from an already-resolved identity,
     /// stamping `MetaExtension.entity_type` / `entity_name` for route
-    /// resolution and threading the `X-Session-Id` header into
-    /// `agent.session_id`.
+    /// resolution.
     ///
     /// Pure field-mapping — no token validation, no network — so it is
     /// safe to call in the response phase against the identity resolved
@@ -1987,8 +2018,7 @@ impl PolicyFilter {
     }
 
     /// Stamp operator-supplied context onto extensions: `context_meta`
-    /// (scope, tags, properties), the dedicated `agent.session_id`
-    /// binding, and `context_headers` (header → extension field
+    /// (scope, tags, properties) and `context_headers` (header → extension field
     /// mapping). When `entity` is `Some`, the entity coordinates are
     /// assigned in the same metadata clone. Called from both
     /// `extensions_from_identity` (normal path, with entity) and the
@@ -2018,13 +2048,6 @@ impl PolicyFilter {
                 .extend(cfg.context_meta.properties.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         ext.meta = Some(Arc::new(meta));
-
-        // -- agent.session_id: dedicated handling (bound to subject) --
-        if let Some(session_id) = headers.get("x-session-id").filter(|value| !value.is_empty()).cloned() {
-            let mut agent = ext.agent.as_ref().map(|arc| (**arc).clone()).unwrap_or_default();
-            agent.session_id = Some(session_id);
-            ext.agent = Some(Arc::new(agent));
-        }
 
         // -- context_headers: map reserved-prefix headers → extension fields --
         if !cfg.context_headers.is_empty() {

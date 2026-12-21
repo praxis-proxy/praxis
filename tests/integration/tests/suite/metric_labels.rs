@@ -41,7 +41,15 @@ fn disabled_cluster_drops_from_the_failure_path_metrics() {
     let (status, _) = http_get(&addr(port), "/anything", None);
     assert_ne!(status, 200, "a dead upstream must not return 200");
 
-    let scraped = scrape_until(&admin_addr, "praxis_upstream_connect_failures_total");
+    let scraped = scrape_until(&admin_addr, "praxis_http_requests_total");
+    assert!(scraped.contains(r#"praxis_upstream_attempts_total{attempt="initial"} 1"#));
+    assert!(scraped.contains(r#"praxis_upstream_attempts_total{attempt="retry"}"#));
+    assert!(
+        scraped
+            .lines()
+            .any(|line| line == "praxis_http_retried_requests_total 1"),
+        "the outcome counter must survive with both dimensions disabled"
+    );
     assert!(
         scraped.contains("praxis_upstream_connect_failures_total"),
         "the connect-failure counter must be emitted for a dead upstream:\n{scraped}\n{}",
@@ -71,6 +79,7 @@ metrics:
     route: false
     endpoint: false
     cluster: false
+    status_class: false
 listeners:
   - name: web
     address: "127.0.0.1:{port}"

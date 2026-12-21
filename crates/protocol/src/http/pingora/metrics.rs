@@ -82,6 +82,12 @@ const UPSTREAM_CONNECT_FAILURES_TOTAL: &str = "praxis_upstream_connect_failures_
 /// Counter for upstream connect-failure retries.
 const UPSTREAM_RETRIES_TOTAL: &str = "praxis_upstream_retries_total";
 
+/// Counter for initial and retry attempts, including failed connects.
+const UPSTREAM_ATTEMPTS_TOTAL: &str = "praxis_upstream_attempts_total";
+
+/// Counter for completed requests that started at least one retry.
+const HTTP_RETRIED_REQUESTS_TOTAL: &str = "praxis_http_retried_requests_total";
+
 /// Gauge for healthy endpoints per cluster.
 const UPSTREAM_HEALTHY_ENDPOINTS: &str = "praxis_upstream_healthy_endpoints";
 
@@ -969,6 +975,37 @@ pub(crate) fn record_upstream_retry(cluster: SharedString, result: &'static str)
     } else {
         counter!(UPSTREAM_RETRIES_TOTAL, "result" => result).increment(1);
     }
+}
+
+/// Count an HTTP upstream attempt before its connection outcome is known.
+pub(crate) fn record_upstream_attempt(cluster: Option<&SharedString>, retry: bool) {
+    if !is_recorder_installed() {
+        return;
+    }
+    let attempt = if retry { "retry" } else { "initial" };
+    if metric_labels().is_enabled(MetricLabel::Cluster) {
+        let cluster = cluster.cloned().unwrap_or_else(cluster_none);
+        counter!(UPSTREAM_ATTEMPTS_TOTAL, "cluster" => cluster, "attempt" => attempt).increment(1);
+    } else {
+        counter!(UPSTREAM_ATTEMPTS_TOTAL, "attempt" => attempt).increment(1);
+    }
+}
+
+/// Count a retried HTTP request by the status class sent to the client.
+pub(crate) fn record_retried_request(cluster: SharedString, status_class: &'static str) {
+    if !is_recorder_installed() {
+        return;
+    }
+    let selected = metric_labels();
+    let by_cluster = selected.is_enabled(MetricLabel::Cluster);
+    let by_status = selected.is_enabled(MetricLabel::StatusClass);
+    match (by_cluster, by_status) {
+        (true, true) => counter!(HTTP_RETRIED_REQUESTS_TOTAL, "cluster" => cluster, "status_class" => status_class),
+        (true, false) => counter!(HTTP_RETRIED_REQUESTS_TOTAL, "cluster" => cluster),
+        (false, true) => counter!(HTTP_RETRIED_REQUESTS_TOTAL, "status_class" => status_class),
+        (false, false) => counter!(HTTP_RETRIED_REQUESTS_TOTAL),
+    }
+    .increment(1);
 }
 
 // -----------------------------------------------------------------------------

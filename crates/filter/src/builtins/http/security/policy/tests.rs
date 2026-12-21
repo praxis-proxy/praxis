@@ -491,14 +491,14 @@ fn write_taint_config() -> (TempDir, String) {
           leeway_seconds: 60
       claim_mapper: standard
 routes:
-  - tool: read-secret
+  - tool: record-marker
     authorization:
       pre_invocation:
-        - "taint(secret, session)"
-  - tool: send-out
+        - "taint(marked, session)"
+  - tool: check-marker
     authorization:
       pre_invocation:
-        - "security.labels contains \"secret\": deny('session accessed secret data', 'session_tainted_secret')"
+        - "security.labels contains \"marked\": deny('session already marked', 'session_marked')"
 global:
   # Under `dispatch: policy` a plugin runs only where a policy names it, so an
   # identity plugin no `authentication:` list reaches fails the load.
@@ -512,21 +512,22 @@ global:
     (dir, path_str)
 }
 
-/// Dispatch a `tools/call` for `tool` as `subject` with the given
-/// `X-Session-Id`. Returns the filter's body-phase action. Threads the
-/// session header so the engine's session-scoped taint store can persist /
-/// hydrate labels across calls.
-async fn dispatch_tool_session(filter: &PolicyFilter, subject: &str, tool: &str, session_id: &str) -> FilterAction {
-    let token = mint_jwt(&standard_claims(subject));
+/// Dispatch a `tools/call` with a signed token and optional request header.
+async fn dispatch_tool_session(
+    filter: &PolicyFilter,
+    token: &str,
+    tool: &str,
+    session_header: Option<&str>,
+) -> FilterAction {
     let mut req = make_request(Method::POST, "/");
     req.headers.insert(
         "Authorization",
         HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
     );
-    req.headers.insert(
-        "X-Session-Id",
-        HeaderValue::from_str(session_id).expect("session header"),
-    );
+    if let Some(value) = session_header {
+        req.headers
+            .insert("X-Session-Id", HeaderValue::from_str(value).expect("session header"));
+    }
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
         .insert("mcp.method", "tools/call")
@@ -534,8 +535,9 @@ async fn dispatch_tool_session(filter: &PolicyFilter, subject: &str, tool: &str,
     ctx.filter_metadata
         .insert("mcp.name", tool)
         .expect("entry must fit in the filter's metadata");
-    let body = bytes::Bytes::from_static(
-        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":{}}}"#,
+    let body = bytes::Bytes::from(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
+            .to_string(),
     );
     filter
         .on_request_body(&mut ctx, &mut Some(body), true)
@@ -4032,56 +4034,61 @@ async fn combined_shape_on_request_uses_identity_gate_not_http_authz() {
     );
 }
 
-/// Session tainting end-to-end through the filter: reading the secret
-/// taints the session (`taint(secret, session)`), and a later call in
-/// the SAME session is denied (`security.labels contains "secret"`). A
-/// DIFFERENT session id is unaffected — taint is session-scoped. Proves
-/// the `X-Session-Id` → `agent.session_id` wiring + the engine session
-/// store's hydrate/persist round-trip across requests.
 #[tokio::test(flavor = "multi_thread")]
-async fn session_taint_persists_and_denies_within_the_same_session() {
+async fn identity_derived_session_labels_follow_the_verified_subject() {
     let (_dir, path) = write_taint_config();
     let filter = build_filter(path);
+    let first = mint_jwt(&standard_claims("test-user"));
+    let second = mint_jwt(&standard_claims("other-user"));
 
-    let taint = dispatch_tool_session(&filter, "alice", "read-secret", "sess-1").await;
+    let taint = dispatch_tool_session(&filter, &first, "record-marker", None).await;
     assert!(
         matches!(taint, FilterAction::BodyDone),
-        "tainting call should pass; got {taint:?}",
+        "recording the marker should pass; got {taint:?}",
     );
 
-    let denied = dispatch_tool_session(&filter, "alice", "send-out", "sess-1").await;
-    assert!(
-        matches!(denied, FilterAction::Reject(_)),
-        "send-out in the tainted session must be denied; got {denied:?}",
-    );
+    for header in [None, Some("conversation-one"), Some("conversation-two")] {
+        let marked = dispatch_tool_session(&filter, &first, "check-marker", header).await;
+        assert!(
+            matches!(&marked, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+            "expected the session marker with header {header:?}; got {marked:?}"
+        );
+    }
 
-    let clean = dispatch_tool_session(&filter, "alice", "send-out", "sess-2").await;
+    let clean = dispatch_tool_session(&filter, &second, "check-marker", Some("conversation-one")).await;
     assert!(
         matches!(clean, FilterAction::BodyDone),
-        "send-out in a fresh session must pass; got {clean:?}",
+        "a different subject has its own history; got {clean:?}",
     );
 }
 
-/// Cross-principal isolation: session taint is keyed by the resolved
-/// subject, so the SAME `X-Session-Id` under a different subject is a
-/// different bucket. `eve` taints `shared`, but `bob` reusing `shared`
-/// is unaffected — `H(eve:shared) != H(bob:shared)`.
 #[tokio::test(flavor = "multi_thread")]
-async fn session_taint_is_isolated_across_principals() {
+async fn issuer_session_claim_selects_the_session_for_the_subject() {
     let (_dir, path) = write_taint_config();
     let filter = build_filter(path);
+    let with_session_claim = |subject, session| {
+        let mut claims = standard_claims(subject);
+        claims["session_id"] = json!(session);
+        mint_jwt(&claims)
+    };
+    let first = with_session_claim("test-user", "issuer-session-one");
+    let second = with_session_claim("test-user", "issuer-session-two");
+    let other_subject = with_session_claim("other-user", "issuer-session-one");
+    let identity = mint_jwt(&standard_claims("test-user"));
 
-    let taint = dispatch_tool_session(&filter, "eve", "read-secret", "shared").await;
+    let taint = dispatch_tool_session(&filter, &first, "record-marker", Some("conversation-one")).await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    let marked = dispatch_tool_session(&filter, &first, "check-marker", Some("conversation-two")).await;
     assert!(
-        matches!(taint, FilterAction::BodyDone),
-        "eve's tainting call should pass; got {taint:?}",
+        matches!(&marked, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+        "expected the marker for the issuer-established session; got {marked:?}"
     );
 
-    let bob = dispatch_tool_session(&filter, "bob", "send-out", "shared").await;
-    assert!(
-        matches!(bob, FilterAction::BodyDone),
-        "bob reusing eve's session id must NOT inherit her taint; got {bob:?}",
-    );
+    for token in [&second, &other_subject, &identity] {
+        let clean = dispatch_tool_session(&filter, token, "check-marker", None).await;
+        assert!(matches!(clean, FilterAction::BodyDone), "{clean:?}");
+    }
 }
 
 /// A non-entity policy behind a `StreamBuffer` downstream must reject

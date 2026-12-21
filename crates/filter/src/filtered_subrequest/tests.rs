@@ -219,6 +219,8 @@ impl crate::HttpFilter for CalloutCompletionObserver {
         if ctx.request.headers.contains_key("x-check-completion-upstream") {
             assert!(ctx.upstream_reached);
             assert!(ctx.upstream_addr().is_some());
+            assert_eq!(ctx.attributed_cluster_name(), Some("backend"));
+            assert_eq!(ctx.attributed_upstream_addr(), ctx.upstream_addr());
             assert_eq!(ctx.request_body_bytes, 7);
         }
         let _runtime = tokio::runtime::Handle::try_current().expect("completion can schedule detached work");
@@ -453,6 +455,7 @@ async fn buffered_callouts_complete_with_the_returned_status() {
 
     for (wire, expected) in [
         ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 200),
+        ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", 403),
         ("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", 503),
         ("", 502),
     ] {
@@ -472,13 +475,10 @@ async fn buffered_callouts_complete_with_the_returned_status() {
             )]),
             body: bytes::Bytes::from_static(b"request"),
         };
+        let mut extensions = crate::RequestExtensions::default();
+        extensions.insert(crate::ClusterNotContacted);
         let result = buffered_executor(1024)
-            .run(
-                &pipeline,
-                &request,
-                crate::RequestExtensions::default(),
-                Instant::now() + Duration::from_secs(5),
-            )
+            .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
             .await
             .unwrap();
         assert!(matches!(result, crate::CalloutResponse::Buffered(response) if response.status == expected));
@@ -8037,4 +8037,27 @@ fn response_continuation_restores_retained_state_when_a_hook_is_cancelled() {
         continuation.extensions.outbound.depth, 3,
         "the caller's outbound scope returns when the suspended hook is dropped"
     );
+}
+
+#[test]
+fn connect_suppresses_only_parent_peer_attribution() {
+    use std::sync::Arc;
+
+    let request = crate::test_utils::make_request(http::Method::CONNECT, "localhost:443");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.cluster = Some(Arc::from("backend"));
+    ctx.upstream = Some(praxis_core::connectivity::Upstream {
+        address: Arc::from("127.0.0.1:8081"),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    ctx.extensions.insert(crate::ClusterNotContacted);
+    super::enter_nested_upstream_scope(&mut ctx.extensions, false);
+    assert_eq!(ctx.attributed_cluster_name(), Some("backend"));
+    assert_eq!(ctx.attributed_upstream_addr(), Some("127.0.0.1:8081"));
+    super::restore_parent_upstream_scope(&mut ctx.extensions);
+    assert_eq!(ctx.attributed_cluster_name(), None);
+    assert_eq!(ctx.attributed_upstream_addr(), None);
 }
