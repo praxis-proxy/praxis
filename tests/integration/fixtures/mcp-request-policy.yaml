@@ -1,0 +1,42 @@
+# Policy fixture for the MCP entity request example. Use an operator-supplied
+# JWT verifier in deployed policies.
+plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      header: Authorization
+      trusted_issuers:
+        - issuer: "https://idp.example.com"
+          audiences: ["praxis-policy-example"]
+          algorithms: ["HS256"]
+          decoding_key:
+            kind: secret
+            secret: "REPLACE-WITH-A-PROPERLY-RANDOM-SHARED-SECRET-DO-NOT-COMMIT"
+          leeway_seconds: 60
+      claim_mapper: standard
+
+global:
+  authentication:
+    - jwt-user
+
+routes:
+  - tool: echo
+    authorization:
+      pre_invocation:
+        - "require(mcp.tool.name == 'echo', meta.entity_type == 'tool', meta.entity_name == 'echo')"
+        - "provenance.message_id == 'blocked': deny('Test request ID denied', 'blocked_request_id')"
+        - "exists(provenance.source) | exists(provenance.parent_id): deny"
+        - "args.no_message_id == true & exists(provenance.message_id): deny"
+  - prompt: summarize
+    authorization:
+      pre_invocation:
+        - "require(mcp.prompt.name == 'summarize', meta.entity_type == 'prompt', meta.entity_name == 'summarize')"
+        - "require(provenance.message_id == 'prompt-request')"
+  - resource: "file:///report.csv"
+    authorization:
+      pre_invocation:
+        - "require(mcp.resource.uri == 'file:///report.csv', meta.entity_type == 'resource', meta.entity_name == 'file:///report.csv')"
+        - "require(provenance.message_id == '42')"

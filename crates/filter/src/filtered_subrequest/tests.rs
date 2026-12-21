@@ -219,6 +219,8 @@ impl crate::HttpFilter for CalloutCompletionObserver {
         if ctx.request.headers.contains_key("x-check-completion-upstream") {
             assert!(ctx.upstream_reached);
             assert!(ctx.upstream_addr().is_some());
+            assert_eq!(ctx.attributed_cluster_name(), Some("backend"));
+            assert_eq!(ctx.attributed_upstream_addr(), ctx.upstream_addr());
             assert_eq!(ctx.request_body_bytes, 7);
         }
         let _runtime = tokio::runtime::Handle::try_current().expect("completion can schedule detached work");
@@ -453,6 +455,7 @@ async fn buffered_callouts_complete_with_the_returned_status() {
 
     for (wire, expected) in [
         ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 200),
+        ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", 403),
         ("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", 503),
         ("", 502),
     ] {
@@ -472,13 +475,10 @@ async fn buffered_callouts_complete_with_the_returned_status() {
             )]),
             body: bytes::Bytes::from_static(b"request"),
         };
+        let mut extensions = crate::RequestExtensions::default();
+        extensions.insert(crate::ClusterNotContacted);
         let result = buffered_executor(1024)
-            .run(
-                &pipeline,
-                &request,
-                crate::RequestExtensions::default(),
-                Instant::now() + Duration::from_secs(5),
-            )
+            .run(&pipeline, &request, extensions, Instant::now() + Duration::from_secs(5))
             .await
             .unwrap();
         assert!(matches!(result, crate::CalloutResponse::Buffered(response) if response.status == expected));
@@ -5164,6 +5164,7 @@ async fn streaming_response_body_context_inherits_parent_session_stores() {
 // can be asserted even on a transport-overflow path where an empty response is
 // synthesized.
 struct ResponseHeaderRecorderFilter {
+    expected_eof: bool,
     saw_on_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -5182,11 +5183,56 @@ impl crate::HttpFilter for ResponseHeaderRecorderFilter {
 
     async fn on_response(
         &self,
-        _ctx: &mut crate::HttpFilterContext<'_>,
+        ctx: &mut crate::HttpFilterContext<'_>,
     ) -> Result<crate::FilterAction, crate::FilterError> {
+        assert_eq!(ctx.upstream_head_ended_stream, self.expected_eof);
         self.saw_on_response.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(crate::FilterAction::Continue)
     }
+}
+
+#[tokio::test]
+async fn streaming_callout_reports_header_eof_before_response_filters() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 204 No Content\r\n\r\n").await;
+    let seen = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&seen);
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_response_header_recorder",
+            crate::FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(ResponseHeaderRecorderFilter {
+                    expected_eof: true,
+                    saw_on_response: Arc::clone(&observed),
+                }))
+            })),
+        )
+        .unwrap();
+    let mut entries: Vec<crate::FilterEntry> =
+        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_response_header_recorder\n")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let executor = streaming_executor(1024);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = Box::pin(executor.run(&pipeline, &request, crate::RequestExtensions::default(), deadline))
+        .await
+        .unwrap();
+    assert!(matches!(result, crate::CalloutResponse::Streaming { .. }));
+    assert!(seen.load(Ordering::SeqCst));
+    backend.abort();
 }
 
 // Grows the buffered response body to `target` bytes at end-of-stream, so the
@@ -5732,6 +5778,7 @@ async fn run_classified_runs_response_filters_on_transport_overflow() {
                 "test_response_header_recorder",
                 crate::FilterFactory::Http(Arc::new(move |_| {
                     Ok(Box::new(ResponseHeaderRecorderFilter {
+                        expected_eof: false,
                         saw_on_response: Arc::clone(&saw_on_response),
                     }))
                 })),
@@ -7990,4 +8037,27 @@ fn response_continuation_restores_retained_state_when_a_hook_is_cancelled() {
         continuation.extensions.outbound.depth, 3,
         "the caller's outbound scope returns when the suspended hook is dropped"
     );
+}
+
+#[test]
+fn connect_suppresses_only_parent_peer_attribution() {
+    use std::sync::Arc;
+
+    let request = crate::test_utils::make_request(http::Method::CONNECT, "localhost:443");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.cluster = Some(Arc::from("backend"));
+    ctx.upstream = Some(praxis_core::connectivity::Upstream {
+        address: Arc::from("127.0.0.1:8081"),
+        authority: None,
+        base_path: None,
+        connection: Arc::new(praxis_core::connectivity::ConnectionOptions::default()),
+        tls: None,
+    });
+    ctx.extensions.insert(crate::ClusterNotContacted);
+    super::enter_nested_upstream_scope(&mut ctx.extensions, false);
+    assert_eq!(ctx.attributed_cluster_name(), Some("backend"));
+    assert_eq!(ctx.attributed_upstream_addr(), Some("127.0.0.1:8081"));
+    super::restore_parent_upstream_scope(&mut ctx.extensions);
+    assert_eq!(ctx.attributed_cluster_name(), None);
+    assert_eq!(ctx.attributed_upstream_addr(), None);
 }

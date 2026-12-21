@@ -238,6 +238,7 @@ impl FilteredSubrequestContinuation {
             response_delivery_complete: None,
             response_body_mode: self.response_body_mode,
             response_header: None,
+            upstream_head_ended_stream: false,
             response_headers_modified: false,
             upstream_reached: completion.is_some_and(|snapshot| snapshot.upstream_reached),
             rewritten_path: None,

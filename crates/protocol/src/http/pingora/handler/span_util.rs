@@ -12,6 +12,16 @@ use pingora_proxy::Session;
 
 use crate::http::pingora::context::PingoraRequestCtx;
 
+/// Maximum bytes of a client-supplied value recorded as a request span field.
+pub(super) const MAX_SPAN_FIELD_LEN: usize = 2_048; // 2 KiB
+
+/// Longest prefix of `value` within [`MAX_SPAN_FIELD_LEN`] bytes that does not split a character.
+pub(super) fn bounded_span_field(value: &str) -> &str {
+    value
+        .get(..value.floor_char_boundary(MAX_SPAN_FIELD_LEN))
+        .unwrap_or_default()
+}
+
 /// Map an [`http::Version`] to the [OTel `network.protocol.version`] value.
 ///
 /// [OTel `network.protocol.version`]: https://opentelemetry.io/docs/specs/semconv/attributes-registry/network/
@@ -83,6 +93,7 @@ pub(in crate::http) fn record_response_span_status(
     }
 
     if let Some(route) = &ctx.metrics_route {
+        let method = bounded_span_field(method);
         ctx.request_span.record("http.route", route.as_ref());
         ctx.request_span
             .record("otel.name", format!("{method} {route}").as_str());

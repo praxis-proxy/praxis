@@ -1,0 +1,43 @@
+# Retry Outcomes
+#
+# Count upstream attempts and group retried requests by the HTTP status
+# class sent to the client.
+#
+# Usage:
+#   cargo run -p praxis-proxy -- -c examples/configs/observability/retry-outcomes.yaml
+#
+# Start each backend in its own terminal. The first GET retries a 503 and
+# returns 200. Run the second backend with --status 503 to exhaust retries.
+#   cargo xtask echo --address 127.0.0.1:3001 --status 503
+#   cargo xtask echo --address 127.0.0.1:3002
+#   curl -i http://127.0.0.1:8080/
+#   curl -s http://127.0.0.1:9902/metrics | grep -E 'upstream_attempts|retried_requests'
+
+admin:
+  metrics_address: "127.0.0.1:9902"
+
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: retry_backend
+      - filter: load_balancer
+        clusters:
+          - name: retry_backend
+            load_balancer_strategy: round_robin
+            endpoints:
+              - "127.0.0.1:3001"
+              - "127.0.0.1:3002"
+            retry_policy:
+              max_retries: 2
+              retriable_conditions: [connect_failure, status_5xx]
+
+insecure_options:
+  allow_private_endpoints: true # Both backends listen on loopback.
