@@ -436,7 +436,7 @@ listeners:
     address: "0.0.0.0:8080"
     filter_chains: [main]
     path_normalization: canonical
-    escaped_slashes: keep   # accept /api/v4/projects/group%2Fproject
+    escaped_slashes: keep   # rule paths may hold %2F: /api/v4/projects/group%2Fproject
 ```
 
 At startup, Praxis logs a warning for each `canonical` listener set to

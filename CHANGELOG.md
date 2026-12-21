@@ -28,8 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   rewritten yet, and listeners that leave `path_normalization` unset are not
   checked, so existing configs load unchanged. Startup and reload warn for
   each `none` listener with path rules, since encoded and dot-segment
-  spellings can bypass them, and list the router rules a `canonical`
-  listener skips behind a rewrite.
+  spellings can bypass them, and list the noncanonical router rules a
+  `canonical` listener skips behind a rewrite.
 
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,
