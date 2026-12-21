@@ -98,6 +98,7 @@ fn incompatible_field(listener: &Listener) -> Option<&'static str> {
             "downstream_keepalive_timeout_ms",
             listener.downstream_keepalive_timeout_ms.is_some(),
         ),
+        ("tcp_idle_timeout_ms", listener.tcp_idle_timeout_ms.is_some()),
         ("tcp_session_timeout_ms", listener.tcp_session_timeout_ms.is_some()),
         ("tcp_max_duration_secs", listener.tcp_max_duration_secs.is_some()),
         ("max_connections", listener.max_connections.is_some()),
@@ -243,6 +244,7 @@ filter_chains:
     #[test]
     fn udp_settings_reject_incompatible_targets_and_unbounded_limits() -> Result<(), Box<dyn std::error::Error>> {
         for (extra, expected) in [
+            ("tcp_idle_timeout_ms: 100", "has no UDP semantics"),
             ("tcp_session_timeout_ms: 100", "has no UDP semantics"),
             ("http1_only: true", "has no UDP semantics"),
             ("udp: {idle_timeout_ms: 0}", "nonzero"),
