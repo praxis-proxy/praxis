@@ -26,13 +26,13 @@ use super::{PipelineFilter, RejoinTarget, ResolvedBranch, control_flow::always_a
 /// failover at runtime; this rejects the configuration up front.
 pub(in crate::pipeline) fn check_credentials_before_failover(filters: &[PipelineFilter], errors: &mut Vec<String>) {
     let binds = |pf: &PipelineFilter| {
-        pf.filter.name() == "credential_injection"
-            || matches!(&pf.filter, crate::any_filter::AnyFilter::Http(filter) if filter.binds_route_credential())
+        matches!(&pf.filter, crate::any_filter::AnyFilter::Http(filter)
+            if filter.binds_route_credential() || filter.injects_upstream_credential())
     };
     let hit = source_may_precede_sink(filters, &binds, &|pf| !pf.filter.fallback_clusters().is_empty());
     if hit {
         errors.push(
-            "a route credential binder or credential_injection runs before a load_balancer with a fallback_cluster; \
+            "a credential injector, route credential binder or credential_injection runs before a load_balancer with a fallback_cluster; \
              the credential is chosen for the routed cluster and a failover would send it \
              to the fallback. Place the credential filter after the load_balancer"
                 .to_owned(),
@@ -392,7 +392,29 @@ mod tests {
         super::tests::{conditional_branch, make_branch_with_filters, make_condition, make_terminal_branch},
         *,
     };
-    use crate::pipeline::test_filters::{credential_binder, fallback_lb, noop_filter};
+    use crate::pipeline::test_filters::{credential_binder, credential_injector, fallback_lb, noop_filter};
+
+    #[test]
+    fn failover_must_precede_a_custom_credential_injector() {
+        let mut filters = [
+            credential_injector("vault_key"),
+            fallback_lb("load_balancer", &["primary", "backup"], &["backup"]),
+        ];
+        let mut errors = Vec::new();
+        check_credentials_before_failover(&filters, &mut errors);
+        assert_eq!(
+            errors.len(),
+            1,
+            "any declared injector binds the routed cluster's secret"
+        );
+        filters.reverse();
+        errors.clear();
+        check_credentials_before_failover(&filters, &mut errors);
+        assert!(
+            errors.is_empty(),
+            "after the failover it reads the serving cluster: {errors:?}"
+        );
+    }
 
     #[test]
     fn failover_must_precede_a_route_credential_binder() {
