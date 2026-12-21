@@ -43,6 +43,11 @@ impl ParsedEnvelope {
         self.0.get("id").cloned().unwrap_or(serde_json::Value::Null)
     }
 
+    /// Whether this envelope supplies a string or numeric message ID.
+    pub(super) fn has_message_id(&self) -> bool {
+        self.field("id").is_some_and(|id| id.is_string() || id.is_number())
+    }
+
     /// The `id` rendered for correlation strings.
     pub(super) fn id_string(&self) -> String {
         match self.id_value() {

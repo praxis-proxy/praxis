@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   canonical form. Nothing calls them yet, so request handling and config
   loading are unchanged.
 
+- MCP entity request policies can match the classified tool name, prompt name,
+  or resource URI and the JSON-RPC request ID (#1273).
 - `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
   build, so a policy can `fetch` metadata without the whole `policy-builtins`
   bundle.

@@ -32,7 +32,7 @@ use ppe::{
         error::{PluginError, PluginViolation},
         executor::PipelineResult,
         extensions::{
-            CompletionExtension, Credential, LLMExtension, LlmRequestDocument, MetaExtension,
+            CompletionExtension, Credential, LLMExtension, LlmRequestDocument, MetaExtension, ProvenanceExtension,
             http::SecretHeaderProvenance,
         },
         hooks::{Extensions, HookTypeDef},
@@ -51,7 +51,7 @@ use super::{
         GovernedNames, apply_request_assertions, apply_response_assertions, snapshot_response_headers,
         unreachable_response_levels,
     },
-    common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post},
+    common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post, mcp_entity_extension},
     config::{BodyAccessMode, PolicyFilterConfig},
     construction::{
         FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
@@ -687,6 +687,18 @@ pub(super) enum ResponseCustomState {
 /// secret's name and the outcome under the `policy.filter` target, never the value. A response
 /// header that echoes the credential is removed.
 ///
+/// Request-phase MCP entity rules can read the classifier-selected name or URI
+/// as `mcp.tool.name` for `tools/call`, `mcp.prompt.name` for `prompts/get`, or
+/// `mcp.resource.uri` for `resources/read`. The same coordinates remain
+/// available in `meta.entity_type` and `meta.entity_name`. A string or numeric
+/// JSON-RPC request ID is available as the string `provenance.message_id`.
+/// Large numeric IDs can lose precision during parsing. Use a string ID
+/// when you need exact request correlation.
+/// Session and discovery calls omit the MCP and provenance extensions.
+/// Descriptions, schemas, server IDs, namespaces, and annotations would
+/// require an upstream MCP discovery catalog tied to the selected server.
+/// See the [MCP request policy example] for APL predicates.
+///
 /// An MCP method that names no tool, prompt or resource, such as `initialize`,
 /// `tools/list` or a notification, uses the policy's `http:` routes. So do a
 /// bodyless `GET` that opens the server's stream, a bodyless `DELETE` that
@@ -889,6 +901,7 @@ pub(super) enum ResponseCustomState {
 /// [Vault delegation recipes]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/identity-delegation.md#recipe-8-a-users-vault-stored-credential
 /// [Structured request input]: https://github.com/praxis-proxy/policy/blob/main/docs/content/apl/pdp.md#structured-request-input
 /// [normalized LLM input example]: https://github.com/praxis-proxy/praxis/blob/main/examples/configs/security/policy-llm-input.yaml
+/// [MCP request policy example]: https://github.com/praxis-proxy/praxis/blob/main/examples/configs/security/policy-mcp-request.yaml
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent facts derived from the policy document; they combine rather than \
@@ -4246,7 +4259,8 @@ impl HttpFilter for PolicyFilter {
         self.publish_authenticated_identity(ctx, &identity);
         // The engine grants entity route handlers `read_headers` and
         // `read_query`, so one policy can combine `args.*` with `http.*`.
-        let extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
+        let mut extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
+        // Parse the body for the typed CMF content, message ID and denial reply.
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
         let parsed = ParsedEnvelope::parse(&body_bytes);
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
@@ -4254,14 +4268,16 @@ impl HttpFilter for PolicyFilter {
         }
         Self::store_identity(ctx, identity);
 
-        // Parse the JSON-RPC body to build the typed CMF content part.
-        // The protocol classifier filter already parsed once but only stashed
-        // method/name in `filter_metadata`, not the `params.arguments`
-        // that APL `args.*` predicates need. We re-parse here. The
-        // body is already in memory; the duplicate parse is
-        // microseconds.
         let id = parsed.id_string();
         let content = build_content_for_method(&method, &entity_name, &id, &parsed);
+        extensions.mcp = mcp_entity_extension(entity_type, &entity_name);
+        // JSON-RPC defines neither a parent message nor a trusted source.
+        if parsed.has_message_id() {
+            extensions.provenance = Some(Arc::new(ProvenanceExtension {
+                message_id: Some(id),
+                ..Default::default()
+            }));
+        }
 
         // Dispatch the CMF hook. The route annotation (installed by
         // the APL visitor at config-load time) drives policy
