@@ -300,7 +300,11 @@ fn top_level_edges(
 /// State at the end of a branch sub-chain entered with `seen_in`, or `None`
 /// when every path through it ends the request.
 fn chain_exit(branch: &ResolvedBranch, seen_in: bool, precedence: &Precedence<'_>, visits: u32) -> Option<bool> {
-    let visits = branch.max_iterations.map_or(visits, |limit| visits.min(limit));
+    // The executor enforces the limit only on branches that re-enter.
+    let visits = match (&branch.rejoin, branch.max_iterations) {
+        (RejoinTarget::ReEnter(_), Some(limit)) => visits.min(limit),
+        _ => visits,
+    };
     let mut carry = seen_in;
     for pf in &branch.filters {
         flag_sink(pf, carry, precedence);
@@ -468,6 +472,35 @@ mod tests {
                 &|pf| pf.filter.name() == "load_balancer",
             );
             assert_eq!(hit, reaches);
+        }
+    }
+
+    #[test]
+    fn a_limit_on_a_forward_branch_does_not_bound_nested_reentry() {
+        for rejoin in [RejoinTarget::Next, RejoinTarget::SkipTo(1)] {
+            let mut reenter = make_branch_with_filters("retry", vec![]);
+            reenter.rejoin = RejoinTarget::ReEnter(0);
+            reenter.max_iterations = Some(1);
+            let mut nested = noop_filter("request_id");
+            nested.branches.push(reenter);
+            nested
+                .branches
+                .push(make_branch_with_filters("later", vec![noop_filter("circuit_breaker")]));
+            let mut forward = make_branch_with_filters("forward", vec![nested]);
+            forward.rejoin = rejoin;
+            forward.max_iterations = Some(1);
+            let mut host = noop_filter("wrapper");
+            host.branches.push(forward);
+            let mut looper = noop_filter("looper");
+            let mut again = conditional_branch("again", vec![], RejoinTarget::ReEnter(0));
+            again.max_iterations = Some(1);
+            looper.branches.push(again);
+            let hit = source_may_precede_sink(
+                &[host, looper, noop_filter("load_balancer")],
+                &|pf| pf.filter.name() == "circuit_breaker",
+                &|pf| pf.filter.name() == "load_balancer",
+            );
+            assert!(hit, "the second visit spends the nested limit and runs the breaker");
         }
     }
 
