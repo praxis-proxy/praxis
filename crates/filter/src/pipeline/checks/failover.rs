@@ -43,6 +43,28 @@ pub(in crate::pipeline) fn check_credentials_before_failover(filters: &[Pipeline
     }
 }
 
+/// A filter that can replace the endpoint behind a load balancer that can
+/// fail over.
+///
+/// After a failover the request belongs to the backup cluster, so
+/// `credential_injection` would send the backup's credential to whatever
+/// address the later filter sets. Ahead of the load balancer the filter's
+/// address stands and the request never fails over. A later `load_balancer`
+/// keeps an endpoint that is already set.
+pub(in crate::pipeline) fn check_endpoint_after_failover(filters: &[PipelineFilter], errors: &mut Vec<String>) {
+    let sets_endpoint =
+        |pf: &PipelineFilter| pf.filter.selects_upstream_endpoint() && pf.filter.name() != "load_balancer";
+    let hit = source_may_precede_sink(filters, &|pf| !pf.filter.fallback_clusters().is_empty(), &sets_endpoint);
+    if hit {
+        errors.push(
+            "a filter that sets the upstream endpoint, such as endpoint_selector, runs after a \
+             load_balancer with a fallback_cluster; after a failover the endpoint it sets would \
+             receive the fallback's credential. Place that filter before the load_balancer"
+                .to_owned(),
+        );
+    }
+}
+
 /// `circuit_breaker` for a routed cluster ahead of a load balancer that can
 /// fail that cluster over.
 ///
@@ -429,8 +451,25 @@ mod tests {
         *,
     };
     use crate::pipeline::test_filters::{
-        credential_binder, credential_injector, fallback_lb, noop_filter,
+        credential_binder, credential_injector, endpoint_setter, fallback_lb, noop_filter,
     };
+
+    #[test]
+    fn a_filter_must_not_replace_the_endpoint_after_failover() {
+        for (name, rejected) in [("endpoint_selector", true), ("custom", true), ("load_balancer", false)] {
+            let mut filters = [
+                fallback_lb("load_balancer", &["primary", "backup"], &["backup"]),
+                endpoint_setter(name),
+            ];
+            let mut errors = Vec::new();
+            check_endpoint_after_failover(&filters, &mut errors);
+            assert_eq!(!errors.is_empty(), rejected, "{name}: {errors:?}");
+            filters.reverse();
+            errors.clear();
+            check_endpoint_after_failover(&filters, &mut errors);
+            assert!(errors.is_empty(), "a preset endpoint never fails over: {errors:?}");
+        }
+    }
 
     #[test]
     fn branches_after_an_answering_sibling_do_not_spend_a_shared_reentry_limit() {

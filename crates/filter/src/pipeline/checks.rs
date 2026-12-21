@@ -65,6 +65,7 @@ pub(super) use binding::{
 #[cfg(feature = "fallback-cluster")]
 pub(super) use failover::{
     check_breaker_before_failover, check_breaker_before_failover_target, check_credentials_before_failover,
+    check_endpoint_after_failover,
 };
 use praxis_core::config::{Condition, FailureMode, FilterEntry};
 pub(super) use route_decision::check_credential_binding;

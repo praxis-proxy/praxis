@@ -52,6 +52,16 @@ pub(in crate::pipeline) fn noop_filter(name: &'static str) -> PipelineFilter {
     })
 }
 
+/// A filter named `name` that can replace the request's upstream address.
+#[cfg(feature = "fallback-cluster")]
+pub(in crate::pipeline) fn endpoint_setter(name: &'static str) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name,
+        selects_upstream_endpoint: true,
+        ..CapabilityFilter::default()
+    })
+}
+
 /// A router that publishes its choice as a route decision.
 pub(in crate::pipeline) fn publisher_filter(name: &'static str) -> PipelineFilter {
     capability_filter(CapabilityFilter {
@@ -238,6 +248,7 @@ struct CapabilityFilter {
     injects_upstream_credential: bool,
     route_decision_publisher: Option<RouteDecisionPublisher>,
     selects_cluster: bool,
+    selects_upstream_endpoint: bool,
     selected_clusters: Vec<String>,
     load_balancer_clusters: Vec<String>,
     fallback_clusters: Vec<String>,
@@ -275,6 +286,10 @@ impl HttpFilter for CapabilityFilter {
 
     fn route_decision_publisher(&self) -> Option<&RouteDecisionPublisher> {
         self.route_decision_publisher.as_ref()
+    }
+
+    fn selects_upstream_endpoint(&self) -> bool {
+        self.selects_upstream_endpoint
     }
 
     fn selects_cluster(&self) -> bool {

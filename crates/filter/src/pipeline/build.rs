@@ -386,6 +386,7 @@ impl FilterPipeline {
         {
             super::checks::check_credentials_before_failover(&self.filters, &mut errors);
             super::checks::check_breaker_before_failover(&self.filters, &mut errors);
+            super::checks::check_endpoint_after_failover(&self.filters, &mut errors);
         }
         #[cfg(feature = "upstream-binding")]
         self.binding_errors(in_irr_step, &names, &mut errors);
