@@ -510,8 +510,10 @@ async fn invalid_kept_or_removed_subtrees_prevent_redaction_and_capture() -> Res
             let mut body = Some(input.clone());
             let mut ctx = crate::test_utils::make_filter_context(&req);
             let action = filter.on_response_body(&mut ctx, &mut body, true).await?;
-            let bad_request = matches!(action, FilterAction::Reject(reply) if reply.status == 400);
-            assert!(bad_request, "expected rejection for {input:?}");
+            // A malformed upstream response blames the upstream (500), not
+            // the client (400): the json_body blame split.
+            let rejected = matches!(action, FilterAction::Reject(reply) if reply.status == 500);
+            assert!(rejected, "expected rejection for {input:?}");
             assert_eq!(body, Some(input));
             assert_eq!(ctx.filter_metadata.get("captured"), None);
         }
