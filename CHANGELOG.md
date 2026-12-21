@@ -192,6 +192,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and blocks its worker thread otherwise. See
   `docs/architecture/payload-processing.md` (#1782).
 
+- On the Pingora backend, rejected HTTP/1 uploads release capacity sooner.
+  After sending the response, the proxy checks for a full listener or runtime
+  `max_connections` limit every 250 ms during cleanup and closes the
+  connection if either limit is full. (#1495)
+
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
   `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
