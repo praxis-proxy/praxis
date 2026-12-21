@@ -90,8 +90,8 @@ pub(super) struct Relaying {
 /// response; reading the first chunk before the commit keeps that.
 #[derive(Debug)]
 pub(super) enum Start {
-    /// The first chunk, already through the body filters; `ends` when it
-    /// was the whole body and the end-of-stream filters ran on it.
+    /// The filtered prefix. When `ends` is true it is the whole body
+    /// and the end-of-stream filters already ran.
     Chunk {
         /// The filtered chunk, if the filters left one.
         body: Option<Bytes>,
@@ -100,7 +100,7 @@ pub(super) enum Start {
         ends: bool,
     },
 
-    /// The body ended before any chunk; the trailer and end-of-stream
+    /// The body ended on an EOF read. The trailer and end-of-stream
     /// filters already ran, before the head was committed, and these are
     /// the frames that finish the client's body.
     Ended(FinalFrames),
@@ -110,6 +110,61 @@ pub(super) enum Start {
 }
 
 impl Relaying {
+    /// Whether the filters are still withholding a bounded response. The
+    /// first read may already have released the prefix or reached EOF.
+    pub(super) fn holding(&self) -> bool {
+        matches!(
+            self.flight.ctx.response_body_mode,
+            praxis_filter::BodyMode::StreamBuffer { max_bytes: Some(_) }
+        ) && self.flight.pipeline.body_capabilities().needs_response_body
+            && !self.flight.ctx.response_body_released
+            && matches!(
+                self.start,
+                Start::Fresh
+                    | Start::Chunk {
+                        body: None,
+                        ends: false
+                    }
+            )
+    }
+
+    /// Keep the response head replaceable while the body hooks withhold bytes.
+    /// Use the relay's upload and read budgets and retain only the first
+    /// deliverable output. The shared filter already owns the bounded buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the exchange ended before the head could be sent.
+    pub(super) async fn hold(&mut self) -> Result<(), Ended> {
+        let mut due = self.read_timeout.and_then(Due::within);
+        while self.holding() {
+            let progressed = self.advance_upload().await;
+            match Box::pin(self.next_step(&mut due, progressed)).await {
+                Step::Upstream(Ok(Some(chunk))) => {
+                    let ends = self.session.response_done();
+                    let mut body = Some(chunk);
+                    Box::pin(self.filter(&mut body, ends)).await?;
+                    self.start = Start::Chunk { body, ends };
+                },
+                Step::Upstream(Ok(None)) => {
+                    let frames = Box::pin(final_frames(&mut self.flight, &mut self.session)).await;
+                    self.start = Start::Ended(frames.map_err(Ended::Filter)?);
+                },
+                Step::Upstream(Err(failure)) => return Err(Ended::Upstream(failure)),
+                // The upstream may need request EOF before sending another byte.
+                // While the response is replaceable, stop both directions.
+                Step::Upload(UploadStep::Client(Err(failure))) => return Err(Ended::Downstream(failure)),
+                Step::Upload(step) => {
+                    if let Some(ended) = self.take_upload_step(step).await {
+                        return Err(ended);
+                    }
+                },
+                Step::ClientGone => return Err(self.client_gone()),
+            }
+        }
+        Ok(())
+    }
+
     /// Filter one upstream chunk and hand it to the client.
     async fn deliver(&mut self, chunk: Bytes) -> Result<(), Ended> {
         let mut body = Some(chunk);
@@ -469,7 +524,8 @@ enum UploadStep {
 }
 
 /// How the relay ended.
-enum Ended {
+#[derive(Debug)]
+pub(super) enum Ended {
     /// The client stopped reading.
     ClientGone,
 
@@ -924,6 +980,60 @@ mod tests {
                 .any(|(body, end)| *end && body.as_deref() == Some(b"abcd".as_slice())),
             "the filter inspects the whole body at its end: {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn held_prefix_releases_without_waiting_for_the_next_event() {
+        let (_upstream, connector, session) = answered(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\na\r\ndata: hi\n\n\r\n",
+        ).await;
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(16) };
+        let pipeline = scripted_pipeline(Script {
+            response_body: Some((mode, Arc::new(|_, _| Ok(FilterAction::Release)))),
+            ..Script::default()
+        });
+        let (mut relaying, _body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
+        relaying.flight.ctx.response_body_mode = mode;
+
+        tokio::time::timeout(Duration::from_secs(2), relaying.hold())
+            .await
+            .expect("a released stream does not wait for EOF")
+            .unwrap();
+        assert!(!relaying.holding());
+        assert!(matches!(&relaying.start, Start::Chunk { body: Some(chunk), ends: false } if chunk == "data: hi\n\n"));
+        assert!(relaying.flight.ctx.response_body_buffer.is_none());
+    }
+
+    #[tokio::test]
+    async fn held_trailers_preserve_the_body_and_dispatch_eof_once() {
+        let (_upstream, connector, session) = answered_with_trailers().await;
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(2) };
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&ends);
+        let pipeline = scripted_pipeline(Script {
+            response_body: Some((
+                mode,
+                Arc::new(move |body, end| {
+                    if end {
+                        observed.lock().unwrap().push(body.clone());
+                    }
+                    Ok(FilterAction::Continue)
+                }),
+            )),
+            response_trailers: Some(Arc::new(|_| Ok(None))),
+            ..Script::default()
+        });
+        let (mut relaying, body) = relaying(connector, pipeline, session, Start::Fresh, true).await;
+        relaying.flight.ctx.response_body_mode = mode;
+
+        relaying.hold().await.unwrap();
+        assert!(matches!(relaying.start, Start::Ended(_)));
+        let driver = tokio::spawn(relaying.run());
+        let received = body.collect().await.unwrap();
+        driver.await.unwrap();
+        assert_eq!(received.trailers().unwrap().get("x-checksum").unwrap(), "9");
+        assert_eq!(received.to_bytes(), "ok");
+        assert_eq!(*ends.lock().unwrap(), vec![Some(Bytes::from_static(b"ok"))]);
     }
 
     #[tokio::test]

@@ -26,8 +26,8 @@ use super::{
     failure::Failure,
     listener::ListenerShared,
     reply,
-    service::Flight,
-    stream::{Relaying, Start, final_frames},
+    service::{Flight, ResponseAbort},
+    stream::{Ended, Relaying, Start, final_frames},
     upload::Upload,
     upstream::{Outcome, after_failure, record_attempt_failure, release},
 };
@@ -419,48 +419,90 @@ fn answer(flight: &mut Flight, session: HyperSession, mut head: Head) -> Answer 
 /// Hand the response to the client: a bodyless one completes here, any
 /// other is relayed by its own task, which completes the request when the
 /// body ends.
+///
+/// # Errors
+///
+/// Returns [`ResponseAbort`] when a held response must be closed silently.
 pub(super) async fn commit(
     listener: &ListenerShared,
     mut flight: Flight,
     upload: Upload,
     answer: Answer,
-) -> Response<ProxyBody> {
-    let Answer {
-        bodyless,
-        read_timeout,
-        mut response,
-        mut session,
-        start,
-    } = answer;
-    // The head was checked when the response phase settled, but the drain can
-    // start while the first body chunk is read; recheck at the commit point.
-    close_connection_on_drain(&flight, &mut response);
-    flight.written_status = response.status.as_u16();
-    if bodyless {
-        let keepalive = session.response_done() && upload.is_settled();
-        release(&listener.connector, session, keepalive);
-        let body = bodyless_body(&mut response, flight.version, flight.is_head());
+) -> Result<Response<ProxyBody>, ResponseAbort> {
+    if answer.bodyless {
+        let response = commit_bodyless(listener, &mut flight, &upload, answer);
         flight.complete().await;
-        return client_response(response.status, response.headers, body);
+        return Ok(response);
     }
 
     let (relay, body) = Relay::new();
-    spawn_relay(Relaying {
+    let mut relaying = Relaying {
         connector: listener.connector.clone(),
         flight,
-        read_timeout,
+        read_timeout: answer.read_timeout,
         relay,
-        session,
-        start,
+        session: answer.session,
+        start: answer.start,
         upload,
-    });
-    client_response(response.status, response.headers, body)
+    };
+    if relaying.holding()
+        && let Err(ended) = Box::pin(relaying.hold()).await
+    {
+        return Box::pin(failed_hold(relaying, ended)).await;
+    }
+    Ok(spawn_relay(relaying, answer.response, body))
+}
+
+/// A bodyless response commits immediately without starting a relay.
+fn commit_bodyless(
+    listener: &ListenerShared,
+    flight: &mut Flight,
+    upload: &Upload,
+    mut answer: Answer,
+) -> Response<ProxyBody> {
+    close_connection_on_drain(flight, &mut answer.response);
+    flight.written_status = answer.response.status.as_u16();
+    let keepalive = answer.session.response_done() && upload.is_settled();
+    release(&listener.connector, answer.session, keepalive);
+    let body = bodyless_body(&mut answer.response, flight.version, flight.is_head());
+    client_response(answer.response.status, answer.response.headers, body)
+}
+
+/// Discard the uncommitted body and reuse the pre-commit error path.
+/// The response phase ran already, so there is no retry.
+async fn failed_hold(relaying: Relaying, ended: Ended) -> Result<Response<ProxyBody>, ResponseAbort> {
+    let Relaying {
+        connector,
+        mut flight,
+        session,
+        ..
+    } = relaying;
+    release(&connector, session, false);
+    flight.ctx.response_body_buffer = None;
+    praxis_filter::cancel_bandwidth(&mut flight.ctx.extensions);
+    let outcome = match ended {
+        Ended::Filter(reason) => first_body_filter_failure(&flight, reason),
+        Ended::Upstream(failure) | Ended::Downstream(failure) => {
+            record_attempt_failure(&failure, &mut flight.ctx);
+            Outcome::Failed(failure)
+        },
+        Ended::ClientGone | Ended::Finished => Outcome::Close,
+    };
+    if let Outcome::Failed(failure) = outcome {
+        return super::upstream::fail(flight, &failure).await;
+    }
+    flight.complete().await;
+    Err(ResponseAbort)
 }
 
 /// Start the task relaying the body, inside the request span.
-fn spawn_relay(relaying: Relaying) {
+fn spawn_relay(mut relaying: Relaying, mut response: praxis_filter::Response, body: ProxyBody) -> Response<ProxyBody> {
+    // A drain can begin while the first chunk or the held body is read.
+    close_connection_on_drain(&relaying.flight, &mut response);
+    relaying.flight.written_status = response.status.as_u16();
     let span = relaying.flight.ctx.request_span.clone();
     drop(tokio::spawn(relaying.run().instrument(span)));
+    client_response(response.status, response.headers, body)
 }
 
 // -----------------------------------------------------------------------------
@@ -562,8 +604,8 @@ mod tests {
         downstream::DownstreamBody,
         failure::FailureKind,
         test_utils::{
-            Client, Script, Upstream, answered, client_request, conditional_pipeline, empty_pipeline, listener_shared,
-            scripted_pipeline, session_to, streaming_upload, truncated_upload,
+            BodyHook, Client, Script, Upstream, answered, client_request, conditional_pipeline, empty_pipeline,
+            listener_shared, scripted_pipeline, session_to, streaming_upload, truncated_upload,
         },
     };
 
@@ -1010,7 +1052,7 @@ mod tests {
         let answer =
             answer_of(head(&listener, &mut flight, session, &upload, None).await).expect("a plain 200 is answered");
 
-        let response = commit(&listener, flight, upload, *answer).await;
+        let response = Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK, "the upstream's status is committed");
         let body = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
@@ -1019,6 +1061,66 @@ mod tests {
             .unwrap()
             .to_bytes();
         assert_eq!(body, "hello", "the body reaches the client");
+    }
+
+    #[tokio::test]
+    async fn concurrent_overflows_account_only_for_retained_prefixes_until_discard() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let retained = || {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| line.strip_prefix("praxis_body_buffer_bytes "))
+                .expect("the retained payload gauge")
+                .parse::<u64>()
+                .unwrap()
+        };
+
+        let (first, second) = tokio::join!(Box::pin(overfull_hold()), Box::pin(overfull_hold()));
+
+        assert_eq!(retained(), 4, "two full buffers, neither crossing chunk");
+        let held = [(first, 2), (second, 0)];
+        for ((relaying, _body, ended), remaining) in held {
+            assert!(matches!(ended, Ended::Filter(_)));
+            let response = Box::pin(failed_hold(relaying, ended)).await.unwrap();
+            assert!(response.status().is_server_error());
+            assert_eq!(retained(), remaining, "a discarded prefix releases its bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_buffer_returns_a_complete_gateway_timeout_before_commit() {
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(16) };
+        let mut flight = get_flight(scripted_pipeline(Script {
+            response_body: Some((mode, Arc::new(|_, _| Ok(FilterAction::Continue)))),
+            ..Script::default()
+        }));
+        flight.ctx.response_body_mode = mode;
+        let listener = listener_shared();
+        let (upload, _client) = streaming_upload(&flight.ctx).await;
+        let (_upstream, _connector, session) =
+            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n7\r\npartial\r\n").await;
+        let outcome = head(
+            &listener,
+            &mut flight,
+            session,
+            &upload,
+            Some(Duration::from_millis(100)),
+        )
+        .await;
+        let answer = answer_of(outcome).expect("the head passed the response phase");
+
+        let response = tokio::time::timeout(Duration::from_secs(3), commit(&listener, flight, upload, *answer))
+            .await
+            .expect("the hold respects the upstream read deadline")
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(!body.is_empty());
+        assert!(!body.windows(7).any(|part| part == b"partial"));
     }
 
     #[tokio::test]
@@ -1035,7 +1137,7 @@ mod tests {
             flight.lifecycle.begin_drain(),
             "the drain starts after the head settled"
         );
-        let response = commit(&listener, flight, upload, *answer).await;
+        let response = Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap();
 
         assert_eq!(
             response
@@ -1055,7 +1157,7 @@ mod tests {
         let (_upstream, _connector, session) = answered(b"HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\n\r\n").await;
         let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await).expect("a 304 is answered");
 
-        let response = commit(&listener, flight, upload, *answer).await;
+        let response = Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "the status is committed");
         assert_eq!(response.headers().get("etag").unwrap(), "\"v1\"", "with its headers");
@@ -1124,7 +1226,7 @@ mod tests {
             flight.ctx.response_delivery_complete,
             "final bodyless status completes delivery"
         );
-        let response = commit(&listener, flight, upload, *answer).await;
+        let response = Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap();
         (response, calls, connector, upstream, client)
     }
 
@@ -1162,7 +1264,7 @@ mod tests {
         let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await)
             .expect("rewritten 204 must be accepted");
         assert!(!answer.bodyless, "204 to 200 must enter the body phase");
-        let response = commit(&listener, flight, upload, *answer).await;
+        let response = Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap();
         let raw = dispatch_http11(response).await;
         assert!(raw.starts_with(b"HTTP/1.1 200"), "rewritten status must reach HTTP/1");
         assert!(
@@ -1215,7 +1317,7 @@ mod tests {
         let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await)
             .expect("a rewritten 304 must be accepted");
         assert!(!answer.bodyless, "the final 200 enters the body phase");
-        let response = commit(&listener, flight, upload, *answer).await;
+        let response = Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap();
         assert_eq!(
             response.headers().get(http::header::CONTENT_LENGTH),
             length.as_ref(),
@@ -1259,7 +1361,7 @@ mod tests {
         let mut listener = listener_shared();
         listener.connector = connector;
         let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await).unwrap();
-        let raw = dispatch_http11(commit(&listener, flight, upload, *answer).await).await;
+        let raw = dispatch_http11(Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap()).await;
         assert!(raw.starts_with(b"HTTP/1.1 304"));
         assert!(String::from_utf8_lossy(&raw).contains("content-length: 10\r\n"));
         assert!(
@@ -1271,8 +1373,8 @@ mod tests {
 
     #[tokio::test]
     async fn response_status_rewrite_keeps_http2_connection_usable() {
-        let (peer, connector, server) = start_open_h2_stream_fixture().await;
-        let session = opened_h2_session(&connector, &peer).await;
+        let (peer, connector, server) = start_open_h2_stream_fixture(None).await;
+        let session = opened_h2_session(&connector, &peer, Method::GET).await;
         let pipeline = rewrite_pipeline(StatusCode::NO_CONTENT, None, Arc::new(Mutex::new(Vec::new())));
         let mut flight = get_flight(pipeline);
         let (request, _client) = client_request(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n").await;
@@ -1281,23 +1383,72 @@ mod tests {
         listener.connector = connector.clone();
         let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await)
             .expect("HTTP/2 response rewrite must be accepted");
-        let response = commit(&listener, flight, upload, *answer).await;
+        let response = Box::pin(commit(&listener, flight, upload, *answer)).await.unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_reusable_h2_stream(&connector, &peer).await;
         server.abort();
     }
 
-    /// Keep two upstream response-body streams open until the connection test ends.
-    async fn start_open_h2_stream_fixture() -> (PeerSpec, HyperConnector, tokio::task::JoinHandle<()>) {
+    #[tokio::test]
+    async fn stalled_post_replaces_a_held_h2_prefix_with_a_client_error() {
+        let prefix = Some(Bytes::from_static(b"partial"));
+        let (peer, connector, server) = start_open_h2_stream_fixture(prefix.clone()).await;
+        let session = opened_h2_session(&connector, &peer, Method::POST).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let (mut flight, upload, _client) = stalled_post(Arc::new(move |body, end| {
+            observed.lock().unwrap().push((body.clone(), end));
+            Ok(FilterAction::Continue)
+        }))
+        .await;
+        let mut listener = listener_shared();
+        listener.connector = connector;
+        let answer = answer_of(head(&listener, &mut flight, session, &upload, None).await).unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(3), commit(&listener, flight, upload, *answer))
+            .await
+            .expect("a stalled POST must end the hold without an upstream read timeout")
+            .unwrap();
+        server.abort();
+        assert_eq!(*calls.lock().unwrap(), [(prefix, false)]);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(!body.is_empty());
+        assert!(!body.windows(7).any(|part| part == b"partial"));
+    }
+
+    /// A client sends only the first byte of a POST and keeps the socket open.
+    async fn stalled_post(hook: BodyHook) -> (Flight, Upload, Client) {
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(16) };
+        let mut flight = Flight::for_tests(scripted_pipeline(Script {
+            response_body: Some((mode, hook)),
+            ..Script::default()
+        }));
+        *flight.ctx = http11_ctx(Method::POST);
+        flight.ctx.response_body_mode = mode;
+        let (request, client) = client_request(b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\nx").await;
+        let body = DownstreamBody::new(request.into_body(), Some(Duration::from_millis(250)));
+        let upload = Upload::new(body, &flight.ctx);
+        (flight, upload, client)
+    }
+
+    /// Keep up to two HTTP/2 streams open after sending an optional response prefix.
+    async fn start_open_h2_stream_fixture(
+        prefix: Option<Bytes>,
+    ) -> (PeerSpec, HyperConnector, tokio::task::JoinHandle<()>) {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = socket.accept().await.unwrap();
             let mut connection = h2::server::handshake(stream).await.unwrap();
             let mut pending = Vec::new();
-            while let Some(Ok((_request, mut respond))) = connection.accept().await {
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
                 let response = Response::builder().status(200).body(()).unwrap();
-                pending.push(respond.send_response(response, false).unwrap());
+                let mut body = respond.send_response(response, false).unwrap();
+                if let Some(chunk) = prefix.clone() {
+                    body.send_data(chunk, false).unwrap();
+                }
+                pending.push((request, body));
                 assert!(
                     pending.len() <= 2,
                     "the fixture holds the two expected body streams open"
@@ -1311,19 +1462,22 @@ mod tests {
     }
 
     /// Open a first upstream stream whose response body has no end marker.
-    async fn opened_h2_session(connector: &HyperConnector, peer: &PeerSpec) -> HyperSession {
+    async fn opened_h2_session(connector: &HyperConnector, peer: &PeerSpec, method: Method) -> HyperSession {
         let mut session = connector.connect(peer, Duration::from_secs(5)).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(http::header::HOST, HeaderValue::from_static("upstream.test"));
+        let finish = method == Method::GET;
         session
             .send_request_head(RequestHead {
-                headers: headers.clone(),
-                method: Method::GET,
+                headers,
+                method,
                 target: "/".to_owned(),
             })
             .await
             .unwrap();
-        session.finish_request().await.unwrap();
+        if finish {
+            session.finish_request().await.unwrap();
+        }
         session.read_response_head().await.unwrap();
         session
     }
@@ -1377,6 +1531,32 @@ mod tests {
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    /// Run a bounded response up to its failing chunk while keeping the
+    /// downstream body alive until the error path disposes of the prefix.
+    async fn overfull_hold() -> (Relaying, ProxyBody, Ended) {
+        let mode = BodyMode::StreamBuffer { max_bytes: Some(2) };
+        let mut flight = get_flight(scripted_pipeline(Script {
+            response_body: Some((mode, Arc::new(|_, _| Ok(FilterAction::Continue)))),
+            ..Script::default()
+        }));
+        flight.ctx.response_body_mode = mode;
+        let (upload, _client) = streaming_upload(&flight.ctx).await;
+        let (_upstream, connector, session) =
+            answered(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n").await;
+        let (relay, body) = Relay::new();
+        let mut relaying = Relaying {
+            connector,
+            flight,
+            read_timeout: Some(Duration::from_secs(3)),
+            relay,
+            session,
+            start: Start::Fresh,
+            upload,
+        };
+        let ended = Box::pin(relaying.hold()).await.unwrap_err();
+        (relaying, body, ended)
+    }
 
     /// The answer `outcome` carries, if it carries one.
     fn answer_of(outcome: Outcome) -> Option<Box<Answer>> {
