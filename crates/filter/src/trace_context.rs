@@ -15,6 +15,8 @@ use praxis_core::{
     trace_state::parse_tracestate,
 };
 
+use crate::builtins::http::is_valid_inbound_id;
+
 /// Header carrying the request correlation ID.
 pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
@@ -98,7 +100,7 @@ impl TraceContext {
     /// Build from inbound headers using default `x-request-id` semantics.
     ///
     /// Matches the default `request_id` filter: reuse inbound `x-request-id`
-    /// when present, otherwise generate. Pending extras are ignored so a
+    /// when it is valid, otherwise generate. Pending extras are ignored so a
     /// planted value cannot diverge from the ID that filter will accept.
     #[must_use]
     pub(crate) fn from_request_headers(
@@ -110,6 +112,7 @@ impl TraceContext {
         let request_id = headers
             .get(&REQUEST_ID)
             .and_then(|value| value.to_str().ok())
+            .filter(|id| is_valid_inbound_id(id))
             .map_or_else(|| id_generator.generate(time_source), str::to_owned);
         if let Some(trace) = inbound {
             tracing::debug!(
@@ -534,6 +537,16 @@ mod tests {
         let ts = FixedTimeSource::new(Duration::from_micros(42));
         let ctx = TraceContext::from_request_headers(&headers, &generator, &ts);
         assert_eq!(ctx.request_id(), "client-supplied");
+    }
+
+    #[test]
+    fn from_request_headers_replaces_invalid_request_id() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-request-id", "has space".parse().unwrap());
+        let generator = IdGenerator::with_seed(1);
+        let ts = FixedTimeSource::new(Duration::from_micros(42));
+        let ctx = TraceContext::from_request_headers(&headers, &generator, &ts);
+        assert_ne!(ctx.request_id(), "has space", "invalid inbound id must not be reused");
     }
 
     #[test]
