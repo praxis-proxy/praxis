@@ -241,10 +241,11 @@ fn continuing_branches(pf: &PipelineFilter) -> Option<impl Iterator<Item = &Reso
 
 /// Only a top-level backward jump can revisit a nested host. Each such
 /// branch has one shared budget across all visits to its enclosing filter.
-fn visit_limits(filters: &[PipelineFilter]) -> Vec<u32> {
+/// Loops on hosts whose `reachable` state is `None` never run.
+fn visit_limits(filters: &[PipelineFilter], reachable: &[Option<bool>]) -> Vec<u32> {
     let mut visits = vec![1_u32; filters.len()];
-    for (index, host) in filters.iter().enumerate() {
-        let Some(branches) = continuing_branches(host) else {
+    for ((index, host), state) in filters.iter().enumerate().zip(reachable) {
+        let Some(branches) = state.and_then(|_| continuing_branches(host)) else {
             continue;
         };
         for branch in branches {
@@ -269,7 +270,7 @@ fn visit_limits(filters: &[PipelineFilter]) -> Vec<u32> {
 /// Hosts whose `reachable` state is `None` never run and are left out.
 fn reentry_attempts<'a>(filters: &'a [PipelineFilter], reachable: &[Option<bool>]) -> HashMap<&'a str, u32> {
     let mut attempts = HashMap::new();
-    for ((host, visits), state) in filters.iter().zip(visit_limits(filters)).zip(reachable) {
+    for ((host, visits), state) in filters.iter().zip(visit_limits(filters, reachable)).zip(reachable) {
         if state.is_some() {
             count_attempts(host, visits, &mut attempts);
         }
@@ -289,6 +290,9 @@ fn count_attempts<'a>(host: &'a PipelineFilter, visits: u32, attempts: &mut Hash
         }
         for pf in &branch.filters {
             count_attempts(pf, runs, attempts);
+            if pf.conditions.is_empty() && continuing_branches(pf).is_none() {
+                break;
+            }
         }
         if branch.condition.is_none() && matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal) {
             break;
@@ -571,6 +575,58 @@ mod tests {
                 });
                 assert_eq!(hit, reaches, "only a copy that can run spends the limit");
             }
+        }
+    }
+
+    #[test]
+    fn unreachable_loops_do_not_add_visits() {
+        for (rejoin, reaches) in [(RejoinTarget::SkipTo(3), false), (RejoinTarget::Next, true)] {
+            let branch = |name: &'static str, branch_name: &str, target, limit| {
+                let mut branch = make_branch_with_filters(branch_name, vec![]);
+                branch.rejoin = target;
+                branch.max_iterations = limit;
+                let mut host = noop_filter(name);
+                host.branches.push(branch);
+                host
+            };
+            let mut wrapper = noop_filter("wrapper");
+            wrapper
+                .branches
+                .push(make_branch_with_filters("outer", vec![breaker_behind_reentry("retry")]));
+            let path = [
+                wrapper,
+                branch("jump", "over", rejoin, None),
+                branch("looper", "again", RejoinTarget::ReEnter(0), Some(1)),
+                noop_filter("load_balancer"),
+            ];
+            let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                pf.filter.name() == "load_balancer"
+            });
+            assert_eq!(hit, reaches, "only a loop that can run revisits the wrapper");
+        }
+    }
+
+    #[test]
+    fn filters_after_an_answer_do_not_spend_a_shared_reentry_limit() {
+        for conditional in [false, true] {
+            let mut answer = noop_filter("static_response");
+            if conditional {
+                answer.conditions.push(make_condition());
+            }
+            let mut first = noop_filter("wrapper");
+            let dead_copy = vec![answer, breaker_behind_reentry("retry")];
+            first
+                .branches
+                .push(conditional_branch("local", dead_copy, RejoinTarget::Next));
+            let mut second = noop_filter("wrapper");
+            second
+                .branches
+                .push(make_branch_with_filters("outer", vec![breaker_behind_reentry("retry")]));
+            let path = [first, second, noop_filter("load_balancer")];
+            let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                pf.filter.name() == "load_balancer"
+            });
+            assert_eq!(hit, conditional, "a copy after an unconditional answer never runs");
         }
     }
 
