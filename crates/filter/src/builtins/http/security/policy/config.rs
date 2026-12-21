@@ -186,9 +186,10 @@ pub(crate) struct PolicyFilterConfig {
     /// `agent.parent_agent_id`, `agent.input`, `framework.framework`,
     /// `framework.framework_version`, `framework.node_id`, and `framework.graph_id`.
     ///
-    /// Use `x-praxis-*`, `x-ext-agent-*`, or `x-ext-protocol-*` headers set
-    /// by a trusted gateway filter. Praxis rejects incoming client
-    /// requests carrying these reserved headers with HTTP 400.
+    /// Header names must use a reserved prefix (`x-praxis-*`, `x-ext-agent-*`,
+    /// or `x-ext-protocol-*`), or the filter fails to load. Set them in a
+    /// trusted gateway filter. Praxis rejects incoming client requests
+    /// carrying these reserved headers with HTTP 400.
     ///
     /// An absent or empty header leaves the extension field unset.
     /// A slot with no populated fields is left `None` on `Extensions`.
