@@ -120,6 +120,7 @@ fn every_example_resolves_its_pipelines() {
 fn requires_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
     [
         "protocols/managed-websocket-callout.yaml",
+        "protocols/cluster-grpc-callout.yaml",
         "security/policy-mcp-routed-credential.yaml",
         "security/policy-routed-credential.yaml",
     ]

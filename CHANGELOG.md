@@ -37,6 +37,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   must use `BoundUpstreamMatch` in place of `ApplicationMatch`. Set `cluster: None`
   to keep matching only the application protocol or provider. Implementations of
   `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
+- Experimental `cluster-grpc` library support lets external filters construct
+  a single-RPC Tower service from a named cluster for tonic clients. It reuses
+  cluster admission, endpoint selection, checked DNS, TLS/mTLS and the existing
+  HTTP/2 pool, with incremental bidirectional bodies and no RPC replay.
+  HTTP callouts and RPCs share runtime admission and peer circuits. Only a
+  request that carries `END_STREAM` in its initial headers can reuse its
+  exclusive connection; every initially open upload closes because Hyper cannot
+  prove the final socket write has drained. HTTP/2 reset reasons remain visible
+  to tonic for its standard gRPC status mapping. See
+  [the supported policies and limitations](docs/developing/cluster-grpc.md).
 - `praxis_upstream_attempts_total` counts initial and retry attempts.
   `praxis_http_retried_requests_total` counts each retried HTTP request once
   by the status class sent to the client, or `unknown` if no status was sent

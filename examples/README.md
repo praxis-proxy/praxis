@@ -134,6 +134,7 @@ Options are in
 
 | File | Description |
 | ------ | ------------- |
+| [cluster-grpc-callout.yaml](configs/protocols/cluster-grpc-callout.yaml) | An embedded filter calls a named gRPC service with bidirectional streaming |
 | [grpc-http2-upstream.yaml](configs/protocols/grpc-http2-upstream.yaml) | Praxis proxies to upstreams over HTTP/1.1 by default. gRPC backends speak HTTP/2 only, and a call's outcome (`grpc-status`) arrives in response trailers, which no HTTP/1.1 leg can carry |
 | [managed-websocket-callout.yaml](configs/protocols/managed-websocket-callout.yaml) | An embedded application accepts a WebSocket and streams an HTTP callout response |
 | [mixed-protocol.yaml](configs/protocols/mixed-protocol.yaml) | HTTP and TCP listeners run on a single server instance |

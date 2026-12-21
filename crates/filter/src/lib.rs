@@ -52,6 +52,9 @@ pub mod body;
 pub mod builtins;
 #[cfg(feature = "policy-engine")]
 mod client_address;
+/// Named-cluster streaming gRPC transports for external filters.
+#[cfg(feature = "cluster-grpc")]
+pub mod cluster_grpc;
 #[cfg(feature = "chain-binding")]
 mod cluster_ref;
 mod condition;

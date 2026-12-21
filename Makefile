@@ -184,6 +184,9 @@ check-features: check-features-pingora check-features-policy ## check each optio
 check-features-pingora: ## check components and individual Pingora features
 	cargo check -p xtask --no-default-features --features filter-docs --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
+	cargo check -p praxis-proxy-core --no-default-features --features duplex-egress --all-targets
+	cargo check -p praxis-proxy-filter --no-default-features --features cluster-grpc --all-targets
+	cargo check -p praxis-tests-integration --no-default-features --features pingora,cluster-grpc --test suite
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
