@@ -35,6 +35,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   must use `BoundUpstreamMatch` in place of `ApplicationMatch`. Set `cluster: None`
   to keep matching only the application protocol or provider. Implementations of
   `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
+- `praxis_upstream_attempts_total` counts initial and retry attempts.
+  `praxis_http_retried_requests_total` counts each retried HTTP request once
+  by the status class sent to the client, or `unknown` if no status was sent
+  (#1765).
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication
