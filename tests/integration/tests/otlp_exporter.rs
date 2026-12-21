@@ -70,14 +70,14 @@ use opentelemetry_proto::tonic::{
         trace_service_client::TraceServiceClient,
         trace_service_server::{TraceService, TraceServiceServer},
     },
-    common::v1::any_value::Value,
+    common::v1::{KeyValue, any_value::Value},
     trace::v1::{Span, span::SpanKind},
 };
 use praxis_core::config::Config;
 use praxis_test_utils::{
     example_config_path, free_port, http_get, http_send,
     net::tls::{TestCertificates, ensure_crypto_provider},
-    parse_status, patch_yaml, start_proxy, wait_for_tcp,
+    parse_status, patch_yaml, start_proxy, start_recording_backend, wait_for_tcp,
 };
 use tonic::transport::{Identity, ServerTlsConfig};
 
@@ -198,6 +198,12 @@ fn run_child(scenario: &ChildScenario<'_>) -> String {
         .env_remove(CHILD_ENDPOINT_ENV)
         .env_remove(CHILD_TLS_ERROR_ENV);
 
+    if scenario.mode == "http-protobuf" {
+        command
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+            .env("OTEL_SERVICE_NAME", "http-protobuf-test")
+            .env("NO_PROXY", "127.0.0.1");
+    }
     if let Some(endpoint) = scenario.endpoint {
         command.env(CHILD_ENDPOINT_ENV, endpoint);
     }
@@ -409,6 +415,59 @@ fn otlp_exporter_tls_and_plaintext_contract() {
     assert!(!disabled_output.contains(TEST_AUTHORIZATION));
 }
 
+#[test]
+fn http_protobuf_exports_server_spans_on_shutdown() {
+    use tonic_prost::prost::Message as _;
+
+    let (collector, requests) = start_recording_backend(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    });
+    let output = run_child(&ChildScenario {
+        mode: "http-protobuf",
+        endpoint: Some(&format!("http://127.0.0.1:{}", collector.port())),
+        trust_source: TrustSource::None,
+        generic_insecure: None,
+        traces_insecure: None,
+        expected_tls_error: None,
+    });
+
+    assert!(!output.contains("panicked"), "export thread failed: {output}");
+    let request = requests
+        .lock()
+        .expect("recorded collector requests")
+        .first()
+        .cloned()
+        .expect("HTTP collector received no spans");
+    assert_eq!(request.request_line, "POST /v1/traces HTTP/1.1");
+    assert!(
+        request
+            .headers
+            .iter()
+            .any(|(name, value)| name == "content-type" && value == "application/x-protobuf"),
+        "expected protobuf content type"
+    );
+    let export = ExportTraceServiceRequest::decode(request.body.as_slice()).expect("decode OTLP protobuf");
+    let resource = export
+        .resource_spans
+        .iter()
+        .find(|resource| {
+            resource
+                .resource
+                .as_ref()
+                .is_some_and(|attrs| string_attribute(&attrs.attributes, "service.name") == Some("http-protobuf-test"))
+        })
+        .expect("exported spans retain the configured service name");
+    assert!(
+        resource
+            .scope_spans
+            .iter()
+            .flat_map(|scope| &scope.spans)
+            .any(|span| span.kind == SpanKind::Server as i32),
+        "HTTP collector should receive the proxy SERVER span"
+    );
+}
+
 fn run_exporter_child(mode: &str) {
     ensure_crypto_provider();
     let endpoint = std::env::var(CHILD_ENDPOINT_ENV).ok();
@@ -543,7 +602,7 @@ fn example_config_delivers_spans() {
     assert_eq!(matching.len(), 1, "one matching sampled request SERVER span expected");
     let span = &matching[0];
     assert_eq!(
-        string_attribute(span, "url.path"),
+        string_attribute(&span.attributes, "url.path"),
         Some(EXAMPLE_PATH),
         "SERVER span must describe the actual example request: {span:?}"
     );
@@ -583,8 +642,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn string_attribute<'span>(span: &'span Span, key: &str) -> Option<&'span str> {
-    span.attributes
+fn string_attribute<'attrs>(attributes: &'attrs [KeyValue], key: &str) -> Option<&'attrs str> {
+    attributes
         .iter()
         .find(|attribute| attribute.key == key)
         .and_then(|attribute| attribute.value.as_ref())

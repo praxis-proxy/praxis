@@ -205,6 +205,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   beside delegation or routed credentials, and a header credential there is
   removed before a routed credential is bound.
 
+- OTLP trace export with `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` now
+  delivers spans without panicking on the batch processor thread (#1835).
+
 - The metadata-only response view leaves out a rule that reads response
   content through a quoted subscript, such as `llm['output'].tokens.total`,
   as it already did for the dotted form.

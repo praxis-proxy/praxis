@@ -12,6 +12,8 @@
 //! Per-module overrides come from `runtime.log_overrides` in the config YAML.
 
 mod log_level;
+#[cfg(feature = "otel")]
+mod runtime_exporter;
 
 use std::sync::Arc;
 
@@ -43,7 +45,7 @@ pub struct TracingGuard {
     provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
     /// Optional non-blocking appender worker guard.
     worker_guard: Option<WorkerGuard>,
-    /// Tokio runtime kept alive for the tonic gRPC exporter.
+    /// Tokio runtime kept alive through the final OTLP export.
     #[cfg(feature = "otel")]
     _otel_runtime: Option<::tokio::runtime::Runtime>,
     /// Runtime log-level overlay state for the admin API.
@@ -492,7 +494,7 @@ fn build_otel_provider(
         let protocol = resolve_otlp_protocol();
         build_span_exporter(endpoint, config.otlp_headers.as_ref(), &protocol)?
     };
-    let batch_processor = build_batch_processor(exporter, config);
+    let batch_processor = build_batch_processor(exporter, runtime.handle(), config);
     let resource = build_otel_resource(config);
 
     let mut provider_builder = opentelemetry_sdk::trace::SdkTracerProvider::builder()
@@ -676,6 +678,7 @@ fn append_signal_path_if_needed(endpoint: &str) -> String {
 #[cfg(feature = "otel")]
 fn build_batch_processor(
     exporter: opentelemetry_otlp::SpanExporter,
+    runtime: &::tokio::runtime::Handle,
     config: &crate::config::TelemetryConfig,
 ) -> opentelemetry_sdk::trace::BatchSpanProcessor {
     let batch_size = config
@@ -693,6 +696,10 @@ fn build_batch_processor(
         .with_scheduled_delay(std::time::Duration::from_secs(batch_interval))
         .build();
 
+    let exporter = runtime_exporter::RuntimeExporter {
+        inner: Arc::new(exporter),
+        runtime: runtime.clone(),
+    };
     opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
         .with_batch_config(batch_config)
         .build()
