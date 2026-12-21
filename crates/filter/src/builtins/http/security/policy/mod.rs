@@ -115,10 +115,14 @@
 //! JSON-object responses. For final successful body-bearing responses declaring
 //! an application JSON media type, nonempty malformed or non-object content
 //! is withheld; unsupported encodings are rejected before the final headers
-//! are committed. A provider can omit or relabel the media type, so this is
-//! a declared-format contract rather than proof of every output format.
-//! Empty/bodyless, non-JSON, provider-error and SSE responses keep their
-//! existing behavior. Output text projection covers Chat and legacy choices,
+//! are committed. When the model has an output check that needs a complete
+//! response, the same applies to every other media type except binary audio,
+//! image and video, which pass through uninspected. The filter also rejects a
+//! body-bearing upstream SSE response for such a model before sending any
+//! event. A provider can still relabel output as binary media, and a JSON
+//! object of an unrecognized shape is judged only on the text the projection
+//! below extracts, so this remains a declared-format contract.
+//! Output text projection covers Chat and legacy choices,
 //! Chat function arguments, Responses message text and function arguments,
 //! and Anthropic top-level content; it does not inspect arbitrary JSON fields.
 //! A host filter may also provide [`PolicyResponseContext`] after observing a
@@ -200,14 +204,10 @@
 //!
 //! # Sessions and taint
 //!
-//! `taint(label, session)` records a label that persists across requests
-//! in the same session; a later route reads it with
-//! `security.labels contains "label"` and acts on it — a cross-tool,
-//! cross-request data-flow control. The session is identified by the
-//! `X-Session-Id` header, which the filter maps to `agent.session_id`;
-//! the engine binds it to the resolved subject as `H(subject : session_id)`, so
-//! the same id under a different subject is a different bucket and taint
-//! never crosses principals.
+//! `taint(label, session)` records a label that persists across requests in
+//! the same session. A later route can read it with
+//! `security.labels contains "label"`. See [`PolicyFilter`] for how PPE
+//! selects a session.
 //!
 //! # Admission at the request head
 //!
@@ -306,6 +306,7 @@ mod common_message_format;
 mod config;
 mod construction;
 mod context;
+mod credential_warning;
 mod error;
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]

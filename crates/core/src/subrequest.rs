@@ -25,6 +25,8 @@
 mod body;
 /// Hardened sub-request client and executor.
 mod client;
+#[cfg(feature = "duplex-egress")]
+mod duplex;
 /// Connector, circuit guard, header sanitization, and shared utilities.
 pub(crate) mod internals;
 /// Data types for sub-request exchanges.
@@ -44,6 +46,8 @@ mod completion_tests;
 mod tests;
 
 pub use client::{SubRequestClient, record_http_client_status};
+#[cfg(feature = "duplex-egress")]
+pub use duplex::DuplexAdmission;
 pub use internals::{SubRequestConnector, SubRequestConnectorOptions};
 pub use types::{
     DEPTH_HEADER, ExchangeFailure, FrameworkHeaders, RequestProgress, StreamLimits, StreamingSubResponse, SubRequest,

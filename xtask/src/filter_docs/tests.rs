@@ -6,6 +6,22 @@
 use super::*;
 
 #[test]
+fn filter_docs_feature_exposes_both_commands() -> Result<(), clap::Error> {
+    let lint = crate::Cli::try_parse_from(["xtask", "lint-filter-docs"])?;
+    let generate = crate::Cli::try_parse_from(["xtask", "generate-filter-docs"])?;
+
+    assert!(
+        matches!(lint.command, crate::Command::LintFilterDocs(_)),
+        "check generated pages"
+    );
+    assert!(
+        matches!(generate.command, crate::Command::GenerateFilterDocs(_)),
+        "regenerate pages"
+    );
+    Ok(())
+}
+
+#[test]
 fn to_snake_case_basic() {
     assert_eq!(to_snake_case("Global"), "global", "single word");
     assert_eq!(to_snake_case("PerIp"), "per_ip", "two words");

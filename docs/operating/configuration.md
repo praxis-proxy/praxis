@@ -92,8 +92,10 @@ watch exists) is applied on the watcher's first pass.
 - Health check configuration
 - Log level overrides (`runtime.log_overrides`)
 
-**Requires restart (logged as warning):**
+**Requires restart (logged as a warning except for `telemetry`):**
 
+- Top-level [`telemetry` settings](tracing.md#configure-otlp-export),
+  including values from environment variables
 - `runtime.logging` destination or buffering
 - Listener add, remove, or address rebind
 - Listener `max_connections`, `downstream_read_timeout_ms`, and
@@ -586,10 +588,11 @@ the last chunk can cross it; downstream read timeouts still apply. HTTP/2 uses
 its native stream cleanup, and overload admission failures still close
 promptly. Clients should stop uploading after a rejection.
 
-Rejected uploads keep their listener and runtime connection permits until
-cleanup finishes, so stalled rejected uploads can hold `max_connections`
-slots for up to 30 seconds; size for that. A configured
-`downstream_read_timeout_ms` can end a stalled read sooner.
+During cleanup, the proxy checks the listener and runtime `max_connections`
+limits every 250 ms. If either has no free slots, the proxy stops discarding
+the upload and closes the connection. The request holds its slots until the
+connection closes. A configured `downstream_read_timeout_ms` can also end a
+stalled read sooner.
 
 ## Metrics
 

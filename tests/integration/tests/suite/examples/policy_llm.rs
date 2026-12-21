@@ -3,6 +3,7 @@
 
 //! Functional tests for the inference authorization example.
 
+mod documents;
 mod fallback;
 
 use std::{
