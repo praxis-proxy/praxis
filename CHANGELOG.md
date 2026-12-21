@@ -215,6 +215,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   They pass identity and the policy's HTTP rules. A message with a body and no
   method is still refused, so a tool call cannot skip its route.
 
+- Each request body pre-read hook sees the header changes made by earlier
+  hooks. A filter or outbound callout copying the request headers sees
+  credential removals and each appended value once. (#1794)
+
 - Filtered sub-requests now discard late hook results when a buffered step
   or recovery from an early transport failure exceeds its deadline (#1807).
 

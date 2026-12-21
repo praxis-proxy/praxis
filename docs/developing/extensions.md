@@ -456,12 +456,12 @@ then read it without depending on your filter.
 
 ### Read request headers with earlier filters' changes
 
-`ctx.request.headers` is the request as it arrived. A header an earlier filter
-set, replaced or removed is a pending change until the request is forwarded,
-so it is not there. When your filter copies a request header somewhere, such
-as onto its own outbound call, read it through `ctx.request_header_change`,
-which applies those changes in order, including ones made during the body
-pre-read:
+During a `StreamBuffer` body pre-read, `ctx.request.headers` includes the
+header changes made by earlier body hooks. Copy this map for a bulk callout.
+The pending queues only hold changes the current hook has made since it began.
+
+Use `ctx.request_header_change` for a single header when you also need to
+account for pending changes or distinguish a removal from an untouched value:
 
 ```rust
 let value = match ctx.request_header_change(&name)? {
