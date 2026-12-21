@@ -27,7 +27,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `tcp_session_timeout_ms` default keeps that cap as extra protection; a
   window of five minutes or longer suppresses it so the idle timer can
   govern the session. An explicit session timeout always applies, and the
-  earliest deadline wins.
+  earliest deadline wins. **Rust API:** `Listener` gains the public
+  `tcp_idle_timeout_ms` field, so callers using exhaustive `Listener` struct
+  literals must set `tcp_idle_timeout_ms: None` or use `Listener::new` with
+  struct update syntax.
 
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,

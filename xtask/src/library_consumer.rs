@@ -25,6 +25,7 @@ fn main() {
         job_queue: None,
         max_connections: None,
         protocol: ProtocolKind::Http,
+        tcp_idle_timeout_ms: None,
         tcp_max_duration_secs: None,
         tcp_session_timeout_ms: None,
         tls: None,
