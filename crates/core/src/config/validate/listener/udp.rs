@@ -293,7 +293,7 @@ filter_chains:
             };
             assert!(
                 reason.contains(&format!("'{field}' has no UDP semantics")),
-                "expected a UDP refusal for {field}: {reason}"
+                "expected a UDP refusal for {field}"
             );
         }
         Ok(())
