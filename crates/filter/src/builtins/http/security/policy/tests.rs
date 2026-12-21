@@ -6651,6 +6651,17 @@ routes:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
+/// Write the inference output policy plus an `unprotected` model without output checks.
+fn write_llm_post_config_with_unprotected_model() -> (TempDir, String) {
+    let (dir, path) = write_llm_post_config();
+    let mut yaml = std::fs::read_to_string(&path).expect("read inference policy");
+    yaml.push_str(
+        "  - llm: unprotected\n    authorization:\n      pre_invocation:\n        - \"require(authenticated)\"\n",
+    );
+    std::fs::write(&path, yaml).expect("write inference policy");
+    (dir, path)
+}
+
 /// Write an inference policy with the requested output rule.
 fn write_llm_output_rule(rule: &str) -> (TempDir, String) {
     let (dir, path) = write_llm_post_config();
@@ -7489,6 +7500,9 @@ const TINY_OVER_BUDGET_RESPONSE: &str = r#"{"usage":{"total_tokens":9999}}"#;
 /// Return a non-JSON response body.
 const NON_JSON_RESPONSE: &str = "upstream failure, not JSON";
 
+/// Return a newline-delimited JSON stream, as native Ollama chat sends by default.
+const UNDECLARED_NDJSON_RESPONSE: &str = "{\"message\":{\"role\":\"assistant\",\"content\":\"SENTINEL with enough room\"},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\" for a fitted denial envelope\"},\"done\":true}\n";
+
 /// Return a JSON-RPC tool result.
 const MCP_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok, with enough room for the round-trip"}]}}"#;
 
@@ -8282,28 +8296,28 @@ async fn declared_json_media_types_fail_closed_for_unreadable_completions() {
     let (_dir, path) = write_llm_output_rule("authenticated: deny('withheld', 'output_withheld')");
     let filter = build_read_write_filter(path);
     let malformed = b"{\"choices\":[{\"message\":{\"content\":\"SENTINEL with enough room for a fitted denial envelope\"}}],\"broken\":";
-    for (content_type, declared_json) in [
+    for (content_type, withheld) in [
         ("application/json", true),
         ("APPLICATION/JSON; charset=utf-8", true),
         ("application/problem+json", true),
         ("Application/Vnd.Example+Json; version=1", true),
-        ("application/json-seq", false),
-        ("application/vnd.example+json-suffix", false),
-        ("text/json", false),
+        ("application/json-seq", true),
+        ("application/vnd.example+json-suffix", true),
+        ("text/json", true),
         ("audio/mpeg", false),
     ] {
         let response = response_with_content_type(content_type);
         let result = evaluate_inference_response(&filter, response, malformed, None).await;
         assert!(matches!(result.head, FilterAction::Continue), "{content_type}");
         let served = result.body.expect("body hook ran");
-        if declared_json {
+        if withheld {
             assert_ne!(served.as_ref(), malformed.as_slice(), "{content_type} must fail closed");
             assert!(!served.windows(8).any(|part| part == b"SENTINEL"), "{content_type}");
         } else {
             assert_eq!(
                 served.as_ref(),
                 malformed.as_slice(),
-                "{content_type} is outside declared JSON"
+                "{content_type} is opaque media outside completion checks"
             );
         }
     }
@@ -9186,7 +9200,7 @@ async fn requesting_a_stream_preserves_buffered_response_policy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_non_json_response_body_passes_through() {
+async fn a_non_json_response_body_is_withheld_when_output_checks_need_a_completion() {
     let (_dir, path) = write_llm_post_config();
     let filter = build_read_write_filter(path);
 
@@ -9197,7 +9211,188 @@ async fn a_non_json_response_body_passes_through() {
         "text/plain; charset=utf-8",
     )
     .await;
-    assert_eq!(body, bytes::Bytes::from_static(NON_JSON_RESPONSE.as_bytes()));
+    assert_eq!(body.len(), NON_JSON_RESPONSE.len(), "committed length remains valid");
+    assert!(
+        !body.windows(8).any(|part| part == b"upstream"),
+        "an unreadable body must not reach a model with output checks; got {body:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_json_response_body_passes_through_without_output_checks() {
+    let (_dir, path) = write_llm_post_config_with_unprotected_model();
+    let filter = build_read_write_filter(path);
+
+    for (content_type, upstream) in [
+        ("text/plain; charset=utf-8", NON_JSON_RESPONSE),
+        ("application/x-ndjson", UNDECLARED_NDJSON_RESPONSE),
+    ] {
+        let body = inference_round_trip(
+            &filter,
+            r#"{"model":"unprotected","messages":[{"role":"user","content":"hi"}]}"#,
+            upstream,
+            content_type,
+        )
+        .await;
+        assert_eq!(
+            body,
+            bytes::Bytes::from_static(upstream.as_bytes()),
+            "{content_type} passes through for a model without output checks"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undeclared_completion_bodies_fail_closed_when_output_checks_need_them() {
+    let (_dir, path) = write_llm_output_rule("authenticated: deny('withheld', 'output_withheld')");
+    let filter = build_read_write_filter(path);
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"SENTINEL with enough room for a fitted denial envelope\"}}]}\n\ndata: [DONE]\n\n";
+    let eventstream = b"\x00\x00\x00\x9b\x00\x00\x00\x4b\x8c\x1d\x2a\x7f:event-type\x07\x00\x05chunk{\"bytes\":\"SENTINEL with enough room for a fitted denial envelope in the frame\"}";
+    for (content_type, upstream) in [
+        (Some("application/x-ndjson"), UNDECLARED_NDJSON_RESPONSE.as_bytes()),
+        (Some("text/plain; charset=utf-8"), sse.as_bytes()),
+        (Some("application/vnd.amazon.eventstream"), &eventstream[..]),
+        (Some("application/octet-stream"), UNDECLARED_NDJSON_RESPONSE.as_bytes()),
+        (None, UNDECLARED_NDJSON_RESPONSE.as_bytes()),
+    ] {
+        let response = content_type.map_or_else(crate::test_utils::make_response, response_with_content_type);
+        let result = evaluate_inference_response(&filter, response, upstream, None).await;
+        assert!(matches!(result.head, FilterAction::Continue), "{content_type:?}");
+        let served = result.body.expect("body hook ran");
+        assert_eq!(
+            served.len(),
+            upstream.len(),
+            "{content_type:?}: committed length remains valid"
+        );
+        assert!(
+            !served.windows(8).any(|part| part == b"SENTINEL"),
+            "{content_type:?}: uninspected output escaped"
+        );
+        let denial: serde_json::Value = serde_json::from_slice(&served).expect("fitted denial JSON");
+        assert_eq!(denial["error"]["code"], "llm.response_unreadable", "{content_type:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encoded_undeclared_completion_is_rejected_at_the_head() {
+    let (_dir, path) = write_llm_output_rule("authenticated: deny('withheld', 'output_withheld')");
+    let filter = build_read_write_filter(path);
+    let mut response = response_with_content_type("application/x-ndjson");
+    response
+        .headers
+        .insert("content-encoding", HeaderValue::from_static("gzip"));
+    let result = evaluate_inference_response(&filter, response, b"compressed", None).await;
+    let FilterAction::Reject(rejection) = result.head else {
+        panic!(
+            "encoded NDJSON must be rejected before head commit; got {:?}",
+            result.head
+        );
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_slice(rejection.body.as_deref().expect("deny body")).expect("deny body is JSON");
+    assert_eq!(parsed["error"]["code"], "llm.response_unreadable");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_binary_media_labels_skip_completion_checks() {
+    let (_dir, path) = write_llm_output_rule("authenticated: deny('withheld', 'output_withheld')");
+    let filter = build_read_write_filter(path);
+    let upstream = UNDECLARED_NDJSON_RESPONSE.as_bytes();
+    for (labels, withheld) in [
+        (&["audio/mpeg", "application/x-ndjson"][..], true),
+        (&["application/x-ndjson", "audio/mpeg"][..], true),
+        (&["image/svg+xml"][..], true),
+        (&["Image/Vnd.Example+JSON"][..], true),
+        (&["audio"][..], true),
+        (&[" image /png"][..], true),
+        (&["image/png", "video/mp4; codecs=avc1"][..], false),
+        (&["Audio/MPEG"][..], false),
+    ] {
+        let mut response = crate::test_utils::make_response();
+        for label in labels {
+            response.headers.append("content-type", HeaderValue::from_static(label));
+        }
+        let result = evaluate_inference_response(&filter, response, upstream, None).await;
+        assert!(matches!(result.head, FilterAction::Continue), "{labels:?}");
+        let served = result.body.expect("body hook ran");
+        assert_eq!(
+            !served.windows(8).any(|part| part == b"SENTINEL"),
+            withheld,
+            "{labels:?}: withheld must be {withheld}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_response_context_does_not_release_unreadable_completions() {
+    let (_dir, path) = write_llm_output_rule("authenticated: deny('withheld', 'output_withheld')");
+    let filter = build_read_write_filter(path);
+    let malformed = b"{\"choices\":[{\"message\":{\"content\":\"SENTINEL with enough room for a fitted denial envelope\"}}],\"broken\":";
+    for (content_type, upstream) in [
+        ("application/x-ndjson", UNDECLARED_NDJSON_RESPONSE.as_bytes()),
+        ("application/json", malformed.as_slice()),
+    ] {
+        let response = response_with_content_type(content_type);
+        let result =
+            evaluate_inference_response(&filter, response, upstream, Some(PolicyResponseContext::default())).await;
+        let served = result.body.expect("body hook ran");
+        assert!(
+            !served.windows(8).any(|part| part == b"SENTINEL"),
+            "{content_type}: host metadata must not release an unreadable completion"
+        );
+        let denial: serde_json::Value = serde_json::from_slice(&served).expect("fitted denial JSON");
+        assert_eq!(denial["error"]["code"], "llm.response_unreadable", "{content_type}");
+        assert!(
+            result.output.is_some(),
+            "{content_type}: host output is still published"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undeclared_completion_checks_keep_sse_refusal_and_binary_media() {
+    let (_dir, path) = write_llm_output_rule("authenticated: deny('withheld', 'output_withheld')");
+    let filter = build_read_write_filter(path);
+    let result = evaluate_inference_response(&filter, sse_response(http::StatusCode::OK), b"data: x\n\n", None).await;
+    let FilterAction::Reject(rejection) = result.head else {
+        panic!("SSE must still be refused at the head; got {:?}", result.head);
+    };
+    assert_eq!(rejection.status, 403);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(rejection.body.as_deref().expect("deny body")).expect("deny body is JSON");
+    assert_eq!(parsed["error"]["code"], "llm.streaming_response_unsupported");
+
+    let mut response = response_with_content_type("audio/mpeg");
+    response
+        .headers
+        .insert("content-encoding", HeaderValue::from_static("gzip"));
+    let result = evaluate_inference_response(&filter, response, b"binary\0SENTINEL", None).await;
+    assert!(
+        matches!(result.head, FilterAction::Continue),
+        "encoded audio passes the head"
+    );
+    assert_eq!(
+        result.body.as_deref(),
+        Some(&b"binary\0SENTINEL"[..]),
+        "encoded audio stays opaque"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_only_output_policy_does_not_withhold_ndjson() {
+    let (_dir, path) = write_llm_metadata_only_config(false);
+    let filter = build_read_write_filter(path);
+    let upstream = UNDECLARED_NDJSON_RESPONSE.as_bytes();
+    for host in [None, Some(PolicyResponseContext::default())] {
+        let hosted = host.is_some();
+        let response = response_with_content_type("application/x-ndjson");
+        let result = evaluate_inference_response(&filter, response, upstream, host).await;
+        assert_eq!(
+            result.body.as_deref(),
+            Some(upstream),
+            "metadata-only checks never read the completion (host context: {hosted})"
+        );
+    }
 }
 
 #[test]

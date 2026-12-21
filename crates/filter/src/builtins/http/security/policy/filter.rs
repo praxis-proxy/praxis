@@ -793,6 +793,14 @@ pub(super) enum ResponseCustomState {
 /// restriction covers the entire matched model route, even when a
 /// request condition would skip the completion check.
 ///
+/// Under `read_write`, such a model also withholds any other nonempty
+/// successful body that is not a JSON object, such as multi-line NDJSON or a
+/// mislabeled event stream, with `llm.response_unreadable`. The withheld body
+/// keeps status 200 and the upstream `Content-Type`. A content-encoded body of
+/// this kind gets HTTP 403 at the headers instead. Binary audio, image and
+/// video media types pass through; `image/svg+xml` and other `+xml` or
+/// `+json` types do not count as binary.
+///
 /// Host filters can provide trusted response metadata through
 /// `PolicyResponseContext`. The `cmf.llm_output` hook evaluates `custom.*`
 /// values at end of stream, including under `read_only`, and returns
@@ -2578,6 +2586,21 @@ impl PolicyFilter {
         ext.custom = Some(Arc::new(custom));
     }
 
+    /// Publish host metadata output, then withhold the body when asked.
+    async fn dispatch_host_context_then_withhold(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        withhold: bool,
+    ) -> Result<FilterAction, FilterError> {
+        let action = Box::pin(self.dispatch_llm_response_context(ctx)).await?;
+        if !withhold {
+            return Ok(action);
+        }
+        withhold_unreadable_completion(body);
+        Ok(FilterAction::Continue)
+    }
+
     /// Evaluate `cmf.llm_output` over a buffered inference response.
     /// A denial can replace only the response body at this phase.
     #[expect(
@@ -2598,21 +2621,15 @@ impl PolicyFilter {
 
         let parsed = parsed.unwrap_or_else(|| ParsedLlmResponse::parse(&body_bytes));
         if !parsed.is_object() {
+            let unreadable = !body_bytes.is_empty()
+                && state(ctx).is_some_and(|state| state.inference_response_kind.needs_completion());
             if ctx.extensions.get::<PolicyResponseContext>().is_some() {
-                return Box::pin(self.dispatch_llm_response_context(ctx)).await;
+                // Host metadata policy cannot stand in for checks that read the completion.
+                let withhold = unreadable && self.stream_requires_completion(ctx);
+                return Box::pin(self.dispatch_host_context_then_withhold(ctx, body, withhold)).await;
             }
-            if !body_bytes.is_empty()
-                && state(ctx).is_some_and(|state| state.inference_response_kind == InferenceResponseKind::DeclaredJson)
-            {
-                let violation = PluginViolation::new(
-                    "llm.response_unreadable",
-                    "declared JSON inference response cannot be evaluated",
-                );
-                *body = Some(llm_deny_body(
-                    Some(&violation),
-                    body_bytes.len(),
-                    "invalid JSON inference response",
-                ));
+            if unreadable {
+                withhold_unreadable_completion(body);
                 return Ok(FilterAction::Continue);
             }
             tracing::debug!(
@@ -3636,10 +3653,10 @@ impl PolicyFilter {
             );
             return Some(llm_deny_rejection(Some(&violation)));
         }
-        if kind == InferenceResponseKind::DeclaredJson && !Self::response_encoding_is_readable(ctx) {
+        if kind.needs_completion() && !Self::response_encoding_is_readable(ctx) {
             let violation = PluginViolation::new(
                 "llm.response_unreadable",
-                "declared JSON inference response is content-encoded and cannot be evaluated",
+                "inference response is content-encoded and cannot be evaluated",
             );
             return Some(llm_deny_rejection(Some(&violation)));
         }
@@ -3682,17 +3699,20 @@ impl PolicyFilter {
         if model && self.reads_inference_response() && event_stream {
             return InferenceResponseKind::Streamed;
         }
-        let json = model
+        let inspected = model
             && self.llm_post
             && matches!(self.cfg.body_access, BodyAccessMode::ReadWrite)
             && ctx
                 .response_header
                 .as_ref()
                 .is_some_and(|response| response.status.is_success())
-            && !InferenceResponseHead::ends_at_headers(ctx)
-            && Self::response_is_json(ctx);
-        if json {
+            && !InferenceResponseHead::ends_at_headers(ctx);
+        if !inspected {
+            InferenceResponseKind::Other
+        } else if Self::response_is_json(ctx) {
             InferenceResponseKind::DeclaredJson
+        } else if !InferenceResponseHead::is_opaque_media(ctx) && self.stream_requires_completion(ctx) {
+            InferenceResponseKind::UndeclaredCompletion
         } else {
             InferenceResponseKind::Other
         }
@@ -3837,6 +3857,20 @@ fn flatten_claim(value: &serde_json::Value) -> String {
 /// Without them, plugins and PDPs on those phases receive the credential
 /// instead of its redaction marker.
 pub(super) struct AssertedSecretHeaders(pub(super) SecretHeaderProvenance);
+
+/// Replace a nonempty body that output checks cannot read as a completion.
+fn withhold_unreadable_completion(body: &mut Option<Bytes>) {
+    let original_len = body.as_ref().map_or(0, Bytes::len);
+    let violation = PluginViolation::new(
+        "llm.response_unreadable",
+        "inference response is not a JSON completion and cannot be evaluated",
+    );
+    *body = Some(llm_deny_body(
+        Some(&violation),
+        original_len,
+        "invalid JSON inference response",
+    ));
+}
 
 /// Build an inference denial body that fits the committed response size.
 fn llm_deny_body(violation: Option<&PluginViolation>, original_len: usize, reason: &str) -> Bytes {

@@ -194,7 +194,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The `policy` filter rejects an upstream server-sent event response before
   sending any event when inference output checks require a complete response.
   Responses that end at the headers are exempt. Models without those
-  checks can still stream (#1528).
+  checks can still stream (#1528). Under `read_write`, such a model also
+  withholds any other nonempty successful body that is not a JSON object,
+  such as multi-line NDJSON, a Bedrock event stream or SSE labeled
+  `text/plain`, with `llm.response_unreadable`. Binary audio, image and video
+  media types pass through. Text formats such as transcriptions returned as
+  `text/plain` or `text/vtt` are withheld too, so scope output checks away
+  from those models.
 
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`
