@@ -267,3 +267,20 @@ insecure_options:
     );
     Ok(())
 }
+
+#[cfg(all(feature = "path-normalization", feature = "policy-engine"))]
+#[test]
+#[should_panic(expected = "filter 'policy', routes[0].http.path_prefix: rule path '/%61dmin' is not canonical")]
+fn harness_refuses_a_policy_route_a_canonical_listener_never_delivers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, "routes:\n  - http: { path_prefix: /%61dmin }\n").unwrap();
+    let yaml = format!(
+        "listeners:\n  - name: default\n    address: \"127.0.0.1:{}\"\n    filter_chains: [main]\n    \
+         path_normalization: canonical\nfilter_chains:\n  - name: main\n    filters:\n      - filter: policy\n        \
+         config_path: \"{}\"\n      - filter: static_response\n        status: 200\n",
+        free_port(),
+        policy.display()
+    );
+    drop(start_proxy(&Config::from_yaml(&yaml).unwrap()));
+}

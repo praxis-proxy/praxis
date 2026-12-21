@@ -541,8 +541,27 @@ fn resolve_listener_pipeline(config: &Config, listener: &Listener, registry: &Fi
     configure_test_pipeline(&mut pipeline, config);
     pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
     #[cfg(feature = "path-normalization")]
-    pipeline.set_path_slashes(listener.canonical_slashes());
+    {
+        check_filter_rule_paths(listener, &pipeline);
+        pipeline.set_path_slashes(listener.canonical_slashes());
+    }
     Arc::new(pipeline)
+}
+
+/// Refuse a path a built filter matches, such as a policy route, that
+/// `listener` never delivers, as the server does at load.
+#[cfg(feature = "path-normalization")]
+fn check_filter_rule_paths(listener: &Listener, pipeline: &FilterPipeline) {
+    for (filter, selector) in pipeline.request_path_selectors() {
+        praxis_core::config::validate_filter_rule_path(
+            listener,
+            filter,
+            &selector.key,
+            &selector.path,
+            selector.prefix,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    }
 }
 
 /// Apply the config's runtime settings to a freshly built pipeline, mirroring
