@@ -341,7 +341,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   buffer, so with no classifier on the request (such as
   `require_protocol_metadata: false`, or a classifier scoped by `conditions`)
   part of a denied request had already been sent. The hold is bounded by
-  `max_buffer_bytes`; a larger body gets HTTP 413. The policy now decides in
+  `max_buffer_bytes`, or `llm.max_request_bytes` when the policy has `llm:`
+  routes; a larger body gets HTTP 413. The policy now decides in
   the body pre-read, before any request-phase hook, so a custom classifier
   must tag the request in its body phase, ahead of `policy`, as the bundled
   ones do. Policies with only `global:` and `http:` rules still stream.
