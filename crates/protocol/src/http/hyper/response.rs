@@ -109,8 +109,7 @@ pub(super) async fn head(
         return status_retry(flight, upload, head.response.status);
     }
 
-    flight.ctx.response_phase_done = true;
-    let ran = Box::pin(run_filters(flight, &mut head.response)).await;
+    let ran = Box::pin(run_filters(flight, &mut head.response, session.response_body_ended())).await;
     match settle(listener, flight, session, head, ran) {
         Outcome::Answered(answer) if !answer.bodyless => Box::pin(read_first(listener, flight, *answer)).await,
         other
@@ -241,7 +240,10 @@ fn status_retry(flight: &mut Flight, upload: &Upload, status: StatusCode) -> Out
 async fn run_filters(
     flight: &mut Flight,
     response: &mut praxis_filter::Response,
+    ended_at_head: bool,
 ) -> Option<Result<FilterAction, FilterError>> {
+    flight.ctx.response_phase_done = true;
+    flight.ctx.upstream_head_ended_stream = ended_at_head;
     let span = flight.ctx.request_span.clone();
     let client = flight.ctx.upstream_client_span.clone();
     let exchange = flight.ctx.upstream_exchange_span.clone();
@@ -249,8 +251,9 @@ async fn run_filters(
         .instrument(exchange)
         .instrument(client)
         .instrument(span)
-        .await?;
-    Some(ran.0)
+        .await;
+    flight.ctx.upstream_head_ended_stream = false;
+    ran.map(|(action, _modified)| action)
 }
 
 /// Turn a response-phase rejection into a local reply or a connection close.

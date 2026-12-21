@@ -137,6 +137,23 @@ impl ClusterEntry {
     ///
     /// [RFC 6066]: https://datatracker.ietf.org/doc/html/rfc6066#section-3
     pub(crate) fn build_upstream(&self, addr: Arc<str>, ctx: &HttpFilterContext<'_>) -> Upstream {
+        let request_authority = ctx
+            .request
+            .headers
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .or_else(|| ctx.request.uri.authority().map(http::uri::Authority::as_str));
+        self.upstream(addr, request_authority)
+    }
+
+    /// Build an operator-targeted callout without borrowing the caller's TLS identity.
+    #[cfg(feature = "cluster-grpc")]
+    pub(crate) fn callout_upstream(&self, addr: Arc<str>) -> Upstream {
+        self.upstream(addr, None)
+    }
+
+    /// Apply cluster policy, with a downstream authority fallback only on proxy requests.
+    fn upstream(&self, addr: Arc<str>, request_authority: Option<&str>) -> Upstream {
         let authority = self.authority.for_address(&addr);
         let tls = self.tls.clone().map(|mut t| {
             if t.sni().is_none()
@@ -144,13 +161,7 @@ impl ClusterEntry {
                 && let Some(sni) = authority
                     .as_ref()
                     .and_then(|v| v.to_str().ok())
-                    .or_else(|| {
-                        ctx.request
-                            .headers
-                            .get(http::header::HOST)
-                            .and_then(|v| v.to_str().ok())
-                    })
-                    .or_else(|| ctx.request.uri.authority().map(http::uri::Authority::as_str))
+                    .or(request_authority)
                     .and_then(sni_candidate)
             {
                 t.set_sni(sni);
@@ -164,6 +175,29 @@ impl ClusterEntry {
             connection: Arc::clone(&self.opts),
             tls,
         }
+    }
+
+    /// Reject policies whose semantics this first streaming gRPC API cannot honor.
+    #[cfg(feature = "cluster-grpc")]
+    pub(crate) fn validate_grpc(&self) -> Result<(), FilterError> {
+        if self.opts.http_version != praxis_core::config::UpstreamHttpVersion::H2 {
+            return Err("cluster gRPC requires http.version: h2".into());
+        }
+        if self.base_path.is_some() || self.opts.read_timeout.is_some() || self.opts.write_timeout.is_some() {
+            return Err(
+                "cluster gRPC does not support http.base_path or read/write timeouts; use an RPC deadline".into(),
+            );
+        }
+        if self.tls.as_ref().is_some_and(|tls| !tls.verify()) {
+            return Err("cluster gRPC requires TLS certificate verification".into());
+        }
+        if self.retry_policy.configured {
+            let disabled: RetryPolicy = serde_yaml::from_str("max_retries: 0")?;
+            if *self.retry_policy != disabled {
+                return Err("cluster gRPC does not replay RPCs; omit retry_policy or set only max_retries: 0".into());
+            }
+        }
+        Ok(())
     }
 
     /// Release the in-flight count a pick of `addr` took, for strategies that

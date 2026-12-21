@@ -1162,7 +1162,7 @@ fn mapping_provenance(mapping: &CloudEventsMapping) -> &'static str {
 /// Resolve the small, stable set of context fields exposed by V1.
 fn resolve_context(ctx: &HttpFilterContext<'_>, name: &str) -> Option<String> {
     match name {
-        "cluster" => ctx.cluster_name().map(str::to_owned),
+        "cluster" => ctx.attributed_cluster_name().map(str::to_owned),
         "identity.subject_id" => ctx
             .extensions
             .get::<crate::AuthenticatedIdentity>()

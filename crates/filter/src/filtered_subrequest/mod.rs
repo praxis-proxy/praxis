@@ -298,7 +298,17 @@ pub(super) struct PeerPreparationGate {
 
 /// Parent transport signals suspended while a child sub-request executes.
 #[derive(Default)]
-struct ParentTransportOutcomes(Vec<(Option<NestedTransportOutcome>, Option<crate::UpstreamForwardedEndpoint>)>);
+struct ParentTransportOutcomes(Vec<ParentTransportState>);
+
+/// Transport metadata that belongs only to the containing exchange.
+struct ParentTransportState {
+    /// Parent cancellation and circuit state.
+    outcome: Option<NestedTransportOutcome>,
+    /// Endpoint reached by the parent.
+    forwarded: Option<crate::UpstreamForwardedEndpoint>,
+    /// The parent bypassed its selected cluster.
+    uncontacted: Option<crate::ClusterNotContacted>,
+}
 
 /// Keep child cancellation from changing its parent's circuit outcome.
 fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
@@ -307,7 +317,11 @@ fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
     let parent = extensions.remove::<NestedTransportOutcome>();
     let mut stack = extensions.remove::<ParentTransportOutcomes>().unwrap_or_default();
     let forwarded = extensions.remove::<crate::UpstreamForwardedEndpoint>();
-    stack.0.push((parent, forwarded));
+    stack.0.push(ParentTransportState {
+        outcome: parent,
+        forwarded,
+        uncontacted: extensions.remove::<crate::ClusterNotContacted>(),
+    });
     extensions.insert(stack);
 }
 
@@ -320,11 +334,15 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
     let Some(mut stack) = extensions.remove::<ParentTransportOutcomes>() else {
         return;
     };
-    if let Some((parent, forwarded)) = stack.0.pop() {
-        if let Some(parent) = parent {
+    if let Some(state) = stack.0.pop() {
+        extensions.remove::<crate::ClusterNotContacted>();
+        if let Some(marker) = state.uncontacted {
+            extensions.insert(marker);
+        }
+        if let Some(parent) = state.outcome {
             extensions.insert(parent);
         }
-        if let Some(forwarded) = forwarded {
+        if let Some(forwarded) = state.forwarded {
             extensions.insert(forwarded);
         }
     }
@@ -1710,7 +1728,9 @@ impl FilteredSubrequestExecutor {
                                 .map_err(|error| -> FilterError { format!("invalid upstream status: {error}").into() })?;
                             response_header.headers.clone_from(&headers);
                             filter_ctx.response_header = Some(&mut response_header);
+                            filter_ctx.upstream_head_ended_stream = response.body.is_done();
                             let response_action = pipeline.execute_http_response(&mut filter_ctx).await?;
+                            filter_ctx.upstream_head_ended_stream = false;
                             if let FilterAction::Reject(rejection) = response_action {
                                 response.body.cancel().await;
                                 return Ok(RawResponse::Rejected(rejection));

@@ -88,7 +88,9 @@ A policy can block external email after a session reads compensation data.
 The read adds a session taint label, and the email route denies the call when
 the label is present, even if the email has no recognizable sensitive
 pattern. A persistent session store keeps the label across requests and
-proxy restarts. See the [data-flow example][data-flow] and
+proxy restarts. The session follows the signed `session_id` token claim, else
+the caller's identity; no request header selects it. See the
+[data-flow example][data-flow] and
 [session taint][taint].
 
 ### Sensitive data in tool arguments
@@ -149,8 +151,15 @@ The proxy and the engine have separate configuration documents:
 
 The default `body_access: read_only` keeps responses streaming. `read_write`
 enables rewriting and response inspection within the configured buffer
-limit. For streaming inference with response rules, chunks are released
-before EOF; the full response is not buffered.
+limit. When the upstream returns `text/event-stream` for a model with an
+output check that needs a complete response, `policy` returns HTTP 403
+with `llm.streaming_response_unsupported` before sending any event. This
+also applies under `read_only` and when the request omits `stream`.
+For models without such checks, events are forwarded as they arrive.
+
+To observe a stream at EOF, use native predicates on trusted response metadata
+or an output plugin that declares `metadata_only_response`. Calls to a policy
+decision point require a complete response.
 
 For a complete configuration, use the [Core policy example][core-example] or
 the [gateway demo][demo], which provides both files, an identity provider, a

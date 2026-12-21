@@ -491,14 +491,14 @@ fn write_taint_config() -> (TempDir, String) {
           leeway_seconds: 60
       claim_mapper: standard
 routes:
-  - tool: read-secret
+  - tool: record-marker
     authorization:
       pre_invocation:
-        - "taint(secret, session)"
-  - tool: send-out
+        - "taint(marked, session)"
+  - tool: check-marker
     authorization:
       pre_invocation:
-        - "security.labels contains \"secret\": deny('session accessed secret data', 'session_tainted_secret')"
+        - "security.labels contains \"marked\": deny('session already marked', 'session_marked')"
 global:
   # Under `dispatch: policy` a plugin runs only where a policy names it, so an
   # identity plugin no `authentication:` list reaches fails the load.
@@ -512,21 +512,22 @@ global:
     (dir, path_str)
 }
 
-/// Dispatch a `tools/call` for `tool` as `subject` with the given
-/// `X-Session-Id`. Returns the filter's body-phase action. Threads the
-/// session header so the engine's session-scoped taint store can persist /
-/// hydrate labels across calls.
-async fn dispatch_tool_session(filter: &PolicyFilter, subject: &str, tool: &str, session_id: &str) -> FilterAction {
-    let token = mint_jwt(&standard_claims(subject));
+/// Dispatch a `tools/call` with a signed token and optional request header.
+async fn dispatch_tool_session(
+    filter: &PolicyFilter,
+    token: &str,
+    tool: &str,
+    session_header: Option<&str>,
+) -> FilterAction {
     let mut req = make_request(Method::POST, "/");
     req.headers.insert(
         "Authorization",
         HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
     );
-    req.headers.insert(
-        "X-Session-Id",
-        HeaderValue::from_str(session_id).expect("session header"),
-    );
+    if let Some(value) = session_header {
+        req.headers
+            .insert("X-Session-Id", HeaderValue::from_str(value).expect("session header"));
+    }
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
         .insert("mcp.method", "tools/call")
@@ -534,8 +535,9 @@ async fn dispatch_tool_session(filter: &PolicyFilter, subject: &str, tool: &str,
     ctx.filter_metadata
         .insert("mcp.name", tool)
         .expect("entry must fit in the filter's metadata");
-    let body = bytes::Bytes::from_static(
-        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":{}}}"#,
+    let body = bytes::Bytes::from(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
+            .to_string(),
     );
     filter
         .on_request_body(&mut ctx, &mut Some(body), true)
@@ -3091,7 +3093,26 @@ fn entity_for_protocol_method_covers_known_methods() {
     assert!(entity_for_protocol_method("resources/read").is_some());
     assert!(entity_for_protocol_method("service/list").is_none());
     assert!(entity_for_protocol_method("initialize").is_none());
+    assert!(entity_for_protocol_method("tools/list").is_none());
     assert!(entity_for_protocol_method("unknown/method").is_none());
+}
+
+#[test]
+fn mcp_extension_uses_the_selected_entity_coordinates() {
+    use super::common_message_format::{entity_for_protocol_method, mcp_entity_extension};
+
+    for (method, name, field) in [
+        ("tools/call", "echo", "/tool/name"),
+        ("prompts/get", "summarize", "/prompt/name"),
+        ("resources/read", "file:///report.csv", "/resource/uri"),
+    ] {
+        let (entity, _) = entity_for_protocol_method(method).expect("entity method");
+        let extension = mcp_entity_extension(entity, name).expect("MCP extension");
+        let value = serde_json::to_value(extension.as_ref()).expect("serializable MCP extension");
+        assert_eq!(value.pointer(field).and_then(serde_json::Value::as_str), Some(name));
+        assert_eq!(value.as_object().expect("MCP object").len(), 1);
+    }
+    assert!(mcp_entity_extension("http", "global").is_none());
 }
 
 #[test]
@@ -3119,6 +3140,28 @@ fn json_rpc_id_handles_string_numeric_and_malformed() {
     assert_eq!(ParsedEnvelope::parse(&num_id).id_string(), "42");
     assert_eq!(ParsedEnvelope::parse(&no_id).id_string(), "");
     assert_eq!(ParsedEnvelope::parse(&bad).id_string(), "");
+}
+
+#[test]
+fn json_rpc_message_id_requires_a_string_or_number() {
+    use super::json_rpc::ParsedEnvelope;
+
+    for (body, expected) in [
+        (r#"{"id":"request-1"}"#, true),
+        (r#"{"id":42}"#, true),
+        (r#"{"id":""}"#, true),
+        (r#"{"id":null}"#, false),
+        (r#"{"id":true}"#, false),
+        (r#"{"id":{}}"#, false),
+        (r#"{"id":[]}"#, false),
+        ("{}", false),
+        ("{", false),
+    ] {
+        assert_eq!(
+            ParsedEnvelope::parse(&bytes::Bytes::from_static(body.as_bytes())).has_message_id(),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -4032,56 +4075,61 @@ async fn combined_shape_on_request_uses_identity_gate_not_http_authz() {
     );
 }
 
-/// Session tainting end-to-end through the filter: reading the secret
-/// taints the session (`taint(secret, session)`), and a later call in
-/// the SAME session is denied (`security.labels contains "secret"`). A
-/// DIFFERENT session id is unaffected — taint is session-scoped. Proves
-/// the `X-Session-Id` → `agent.session_id` wiring + the engine session
-/// store's hydrate/persist round-trip across requests.
 #[tokio::test(flavor = "multi_thread")]
-async fn session_taint_persists_and_denies_within_the_same_session() {
+async fn identity_derived_session_labels_follow_the_verified_subject() {
     let (_dir, path) = write_taint_config();
     let filter = build_filter(path);
+    let first = mint_jwt(&standard_claims("test-user"));
+    let second = mint_jwt(&standard_claims("other-user"));
 
-    let taint = dispatch_tool_session(&filter, "alice", "read-secret", "sess-1").await;
+    let taint = dispatch_tool_session(&filter, &first, "record-marker", None).await;
     assert!(
         matches!(taint, FilterAction::BodyDone),
-        "tainting call should pass; got {taint:?}",
+        "recording the marker should pass; got {taint:?}",
     );
 
-    let denied = dispatch_tool_session(&filter, "alice", "send-out", "sess-1").await;
-    assert!(
-        matches!(denied, FilterAction::Reject(_)),
-        "send-out in the tainted session must be denied; got {denied:?}",
-    );
+    for header in [None, Some("conversation-one"), Some("conversation-two")] {
+        let marked = dispatch_tool_session(&filter, &first, "check-marker", header).await;
+        assert!(
+            matches!(&marked, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+            "expected the session marker with header {header:?}; got {marked:?}"
+        );
+    }
 
-    let clean = dispatch_tool_session(&filter, "alice", "send-out", "sess-2").await;
+    let clean = dispatch_tool_session(&filter, &second, "check-marker", Some("conversation-one")).await;
     assert!(
         matches!(clean, FilterAction::BodyDone),
-        "send-out in a fresh session must pass; got {clean:?}",
+        "a different subject has its own history; got {clean:?}",
     );
 }
 
-/// Cross-principal isolation: session taint is keyed by the resolved
-/// subject, so the SAME `X-Session-Id` under a different subject is a
-/// different bucket. `eve` taints `shared`, but `bob` reusing `shared`
-/// is unaffected — `H(eve:shared) != H(bob:shared)`.
 #[tokio::test(flavor = "multi_thread")]
-async fn session_taint_is_isolated_across_principals() {
+async fn issuer_session_claim_selects_the_session_for_the_subject() {
     let (_dir, path) = write_taint_config();
     let filter = build_filter(path);
+    let with_session_claim = |subject, session| {
+        let mut claims = standard_claims(subject);
+        claims["session_id"] = json!(session);
+        mint_jwt(&claims)
+    };
+    let first = with_session_claim("test-user", "issuer-session-one");
+    let second = with_session_claim("test-user", "issuer-session-two");
+    let other_subject = with_session_claim("other-user", "issuer-session-one");
+    let identity = mint_jwt(&standard_claims("test-user"));
 
-    let taint = dispatch_tool_session(&filter, "eve", "read-secret", "shared").await;
+    let taint = dispatch_tool_session(&filter, &first, "record-marker", Some("conversation-one")).await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    let marked = dispatch_tool_session(&filter, &first, "check-marker", Some("conversation-two")).await;
     assert!(
-        matches!(taint, FilterAction::BodyDone),
-        "eve's tainting call should pass; got {taint:?}",
+        matches!(&marked, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+        "expected the marker for the issuer-established session; got {marked:?}"
     );
 
-    let bob = dispatch_tool_session(&filter, "bob", "send-out", "shared").await;
-    assert!(
-        matches!(bob, FilterAction::BodyDone),
-        "bob reusing eve's session id must NOT inherit her taint; got {bob:?}",
-    );
+    for token in [&second, &other_subject, &identity] {
+        let clean = dispatch_tool_session(&filter, token, "check-marker", None).await;
+        assert!(matches!(clean, FilterAction::BodyDone), "{clean:?}");
+    }
 }
 
 /// A non-entity policy behind a `StreamBuffer` downstream must reject
@@ -6774,6 +6822,20 @@ routes:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
+/// Write a policy that observes trusted metadata without also checking content.
+fn write_llm_metadata_only_config(deny: bool) -> (TempDir, String) {
+    let (dir, path) = write_llm_response_context_config(deny);
+    let yaml = std::fs::read_to_string(&path)
+        .expect("read response-context policy")
+        .replace("        - \"require(completion.tokens.total > 100)\"\n", "")
+        .replace(
+            "deny('metadata denied', 'metadata_denied')",
+            "!exists(custom.allowed): deny('metadata denied', 'metadata_denied')",
+        );
+    std::fs::write(&path, yaml).expect("write metadata-only policy");
+    (dir, path)
+}
+
 /// Write a hook-dispatch policy whose plugin-local state crosses LLM phases.
 fn write_llm_hook_response_context_config() -> (TempDir, String) {
     let (dir, path) = write_llm_response_context_config(false);
@@ -6803,7 +6865,7 @@ fn write_llm_response_fact_config() -> (TempDir, String) {
         .expect("read response-context policy")
         .replace(
             "        - \"require(completion.tokens.total > 100)\"",
-            "        - \"require(http.status == 429)\"\n        - \"require(http.response_headers.server == 'quota')\"",
+            "        - \"require(authenticated, http.status == 429)\"\n        - \"require(http.response_headers.server == 'quota')\"",
         );
     std::fs::write(&path, yaml).expect("write response-fact policy");
     (dir, path)
@@ -7325,7 +7387,7 @@ async fn the_parsed_model_reaches_filter_metadata() {
     assert_eq!(
         ctx.filter_metadata.get("llm.stream"),
         Some("true"),
-        "the streaming flag is recorded so the response half can skip an SSE body",
+        "the request streaming flag is available to subsequent filters",
     );
 }
 
@@ -8018,31 +8080,147 @@ async fn a_type_sharing_the_sse_prefix_is_not_treated_as_sse() {
     let parsed: serde_json::Value = serde_json::from_slice(&body).expect("deny body is JSON");
     assert_eq!(
         parsed["error"]["code"], "completion_too_long",
-        "only the real SSE type may skip the response half; got {body:?}",
+        "a different media type must follow buffered policy",
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_sse_type_skips_the_response_half_with_parameters() {
+async fn sse_completion_policy_preserves_nested_stream_during_listener_handoff() {
+    use crate::extensions::InferenceResponseHead;
+
+    let (_dir, path) = write_llm_post_config();
+    let filter = build_filter(path);
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    admit_inference(&filter, &mut ctx).await;
+    let mut response = sse_response(http::StatusCode::OK);
+    ctx.response_header = Some(&mut response);
+    InferenceResponseHead::capture(&mut ctx);
+    let headers = &mut ctx.response_header.as_mut().expect("response").headers;
+    headers.remove("content-type");
+    headers.insert("content-length", HeaderValue::from_static("0"));
+    ctx.resume_nested_response();
+    InferenceResponseHead::capture(&mut ctx);
+    let action = filter.on_response(&mut ctx).await.expect("response head");
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 403));
+
+    // The handoff applies only once. A new response must refresh both facts.
+    InferenceResponseHead::capture(&mut ctx);
+    assert!(!InferenceResponseHead::is_event_stream(&ctx));
+    assert!(InferenceResponseHead::ends_at_headers(&ctx));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_completion_policy_uses_original_framing_after_header_edits() {
     let (_dir, path) = write_llm_post_config();
     let filter = build_read_write_filter(path);
+    for empty in [false, true] {
+        let req = request_for_alice();
+        let mut ctx = make_filter_context(&req);
+        admit_inference(&filter, &mut ctx).await;
+        let mut response = sse_response(http::StatusCode::OK);
+        if empty {
+            response.headers.insert("content-length", HeaderValue::from_static("0"));
+        }
+        ctx.response_header = Some(&mut response);
+        crate::extensions::InferenceResponseHead::capture(&mut ctx);
+        let headers = &mut ctx.response_header.as_mut().expect("response").headers;
+        if empty {
+            headers.remove("content-length");
+        } else {
+            headers.insert("content-length", HeaderValue::from_static("0"));
+        }
+        let action = filter.on_response(&mut ctx).await.expect("response head");
+        if empty {
+            assert!(matches!(action, FilterAction::Continue));
+        } else {
+            assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 403));
+        }
+    }
+}
 
-    for content_type in [
-        "text/event-stream",
-        "text/event-stream; charset=utf-8",
-        "TEXT/EVENT-STREAM",
-    ] {
-        let body = inference_round_trip(
-            &filter,
-            r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
-            OVER_BUDGET_RESPONSE,
-            content_type,
-        )
-        .await;
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_completion_policy_respects_http2_end_stream_on_headers() {
+    let (_dir, path) = write_llm_post_config();
+    let filter = build_read_write_filter(path);
+    for (ended, zero_length) in [(true, false), (true, true), (false, false)] {
+        let req = request_for_alice();
+        let mut ctx = make_filter_context(&req);
+        admit_inference(&filter, &mut ctx).await;
+        let mut response = sse_response(http::StatusCode::OK);
+        if zero_length {
+            response.headers.insert("content-length", HeaderValue::from_static("0"));
+        }
+        ctx.upstream_head_ended_stream = ended;
+        ctx.response_header = Some(&mut response);
+        let action = filter.on_response(&mut ctx).await.expect("response head");
+        if ended {
+            assert!(matches!(action, FilterAction::Continue));
+        } else {
+            assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 403));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_with_parameters_or_mixed_case_is_rejected_at_headers() {
+    let (_dir, path) = write_llm_post_config();
+    for filter in [build_read_write_filter(path.clone()), build_filter(path)] {
+        for content_type in [
+            "text/event-stream",
+            "text/event-stream; charset=utf-8",
+            "TEXT/EVENT-STREAM",
+        ] {
+            let req = request_for_alice();
+            let mut ctx = make_filter_context(&req);
+            admit_inference(&filter, &mut ctx).await;
+            let mut response = crate::test_utils::make_response();
+            response
+                .headers
+                .insert("content-type", HeaderValue::from_static(content_type));
+            ctx.response_header = Some(&mut response);
+            let action = filter.on_response(&mut ctx).await.expect("response head");
+            let FilterAction::Reject(rejection) = action else {
+                panic!("expected streaming rejection for {content_type}");
+            };
+            assert_eq!(rejection.status, 403);
+            assert!(has_header(
+                &rejection,
+                "x-policy-violation",
+                "llm.streaming_response_unsupported"
+            ));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_content_hook_only_blocks_streaming_when_its_conditions_match() {
+    let (_dir, path) = write_llm_hook_response_context_config();
+    let yaml = std::fs::read_to_string(&path)
+        .expect("read hook policy")
+        .replace("- metadata_only_response", "- read_subject")
+        .replace(
+            "kind: test/response-context",
+            "kind: test/response-context\n  conditions:\n  - user_patterns: [alice]",
+        );
+    std::fs::write(&path, yaml).expect("write conditioned hook policy");
+    let filter = build_hook_read_write_filter(path);
+    for (user, rejected) in [("alice", true), ("bob", false)] {
+        let mut req = request_for_alice();
+        let token = mint_jwt(&standard_claims(user));
+        req.headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
+        );
+        let mut ctx = make_filter_context(&req);
+        admit_inference(&filter, &mut ctx).await;
+        let mut response = sse_response(http::StatusCode::OK);
+        ctx.response_header = Some(&mut response);
+        let action = filter.on_response(&mut ctx).await.expect("stream response head");
         assert_eq!(
-            body,
-            bytes::Bytes::from_static(OVER_BUDGET_RESPONSE.as_bytes()),
-            "content type {content_type} names SSE, so the response half must stand aside",
+            matches!(action, FilterAction::Reject(_)),
+            rejected,
+            "the response decision must follow the configured hook condition for {user}"
         );
     }
 }
@@ -8483,7 +8661,7 @@ fn sse_response(status: http::StatusCode) -> crate::context::Response {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn final_sse_policy_classification_ignores_early_hints() {
-    let (_dir, path) = write_llm_response_context_config(false);
+    let (_dir, path) = write_llm_metadata_only_config(false);
     let filter = build_read_write_filter(path);
     assert_final_sse_after_hints(&filter).await;
     assert_upgrade_keeps_existing_hook_behavior(&filter).await;
@@ -8591,34 +8769,6 @@ async fn accept_encoding_survives_a_request_only_inference_policy() {
             .iter()
             .any(|(name, _)| name == http::header::ACCEPT_ENCODING),
         "a pre-invocation-only policy reads no completion, so compression should survive",
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_streamed_response_releases_the_buffer_on_the_first_chunk() {
-    let (_dir, path) = write_llm_post_config();
-    let filter = build_read_write_filter(path);
-
-    let req = request_for_alice();
-    let mut ctx = make_filter_context(&req);
-    admit_inference(&filter, &mut ctx).await;
-
-    let mut response = crate::test_utils::make_response();
-    response
-        .headers
-        .insert("content-type", HeaderValue::from_static("text/event-stream"));
-    ctx.response_header = Some(&mut response);
-    assert!(matches!(filter.on_response(&mut ctx).await, Ok(FilterAction::Continue)));
-    ctx.response_header = None;
-
-    let mut first = Some(bytes::Bytes::from_static(b"data: {\"delta\":\"hi\"}\n\n"));
-    let action = filter
-        .on_response_body(&mut ctx, &mut first, false)
-        .await
-        .expect("response phase ran");
-    assert!(
-        matches!(action, FilterAction::Release),
-        "a mid-stream SSE chunk must release the buffer, not be held to EOS; got {action:?}",
     );
 }
 
@@ -8760,6 +8910,8 @@ async fn hyper_no_content_response_dispatches_metadata_policy_on_headers() {
 async fn metadata_only_rules_read_response_status_and_headers() {
     for (status, server, allowed) in [
         (http::StatusCode::TOO_MANY_REQUESTS, "quota", true),
+        (http::StatusCode::TOO_MANY_REQUESTS, "origin", false),
+        (http::StatusCode::OK, "quota", false),
         (http::StatusCode::OK, "origin", false),
     ] {
         let (_dir, path) = write_llm_response_fact_config();
@@ -8852,7 +9004,7 @@ async fn buffered_response_policy_reads_http_request_attributes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn metadata_only_response_denial_is_published_without_rewriting_the_body() {
-    let (_dir, path) = write_llm_response_context_config(true);
+    let (_dir, path) = write_llm_metadata_only_config(true);
     let filter = build_read_write_filter(path);
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
@@ -9014,7 +9166,7 @@ async fn a_completion_within_budget_reaches_the_client_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_streamed_response_skips_the_response_half() {
+async fn requesting_a_stream_preserves_buffered_response_policy() {
     let (_dir, path) = write_llm_post_config();
     let filter = build_read_write_filter(path);
 
@@ -9029,20 +9181,7 @@ async fn a_streamed_response_skips_the_response_half() {
     assert_eq!(
         parsed["error"]["code"], "completion_too_long",
         "asking to stream must not skip post-invocation policy when the upstream answered with \
-         one JSON completion; otherwise `stream: true` is a one-word bypass. Got {requested:?}",
-    );
-
-    let sse = inference_round_trip(
-        &filter,
-        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
-        OVER_BUDGET_RESPONSE,
-        "text/event-stream",
-    )
-    .await;
-    assert_eq!(
-        sse,
-        bytes::Bytes::from_static(OVER_BUDGET_RESPONSE.as_bytes()),
-        "nor must a response the upstream chose to stream, whatever the request asked for",
+         one JSON completion",
     );
 }
 

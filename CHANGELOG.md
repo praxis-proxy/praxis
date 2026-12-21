@@ -32,6 +32,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   canonical form. Nothing calls them yet, so request handling and config
   loading are unchanged.
 
+- MCP entity request policies can match the classified tool name, prompt name,
+  or resource URI and the JSON-RPC request ID (#1273).
 - `policy-metadata-http` selects Policy's `metadata/http` builtin in a granular
   build, so a policy can `fetch` metadata without the whole `policy-builtins`
   bundle.
@@ -41,6 +43,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   to keep matching only the application protocol or provider. Implementations of
   `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
 
+- Experimental `cluster-grpc` library support lets external filters construct
+  a single-RPC Tower service from a named cluster for tonic clients. It reuses
+  cluster admission, endpoint selection, checked DNS, TLS/mTLS and the existing
+  HTTP/2 pool, with incremental bidirectional bodies and no RPC replay.
+  HTTP callouts and RPCs share runtime admission and peer circuits. Only a
+  request that carries `END_STREAM` in its initial headers can reuse its
+  exclusive connection; every initially open upload closes because Hyper cannot
+  prove the final socket write has drained. HTTP/2 reset reasons remain visible
+  to tonic for its standard gRPC status mapping. See
+  [the supported policies and limitations](docs/developing/cluster-grpc.md).
+- `praxis_upstream_attempts_total` counts initial and retry attempts.
+  `praxis_http_retried_requests_total` counts each retried HTTP request once
+  by the status class sent to the client, or `unknown` if no status was sent
+  (#1765).
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication
@@ -93,19 +109,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   to load. Uncharged, for now: event streams, a request that ends before its
   response body does (such as a client disconnect), a response over
   `max_buffer_bytes`, and extra hedge or retry attempts.
-- Background job runtime: filters can submit fire-and-forget async work
-  through a `JobHandle` available on `HttpFilterContext`. The runtime uses a
-  bounded channel and fixed worker pool with per-job timeouts, runs on a
-  dedicated thread, and discards queued jobs at shutdown. Running async jobs
-  get until the cleanup deadline. Submission is opt-in per listener via
-  `job_queue`. Changes to `jobs:` require a restart. The queued-byte limit
-  and job outcome reporting are tracked in #1816 and #1815 (#807).
+- Filters can submit background work through `HttpFilterContext.job_handle`
+  on listeners with `job_queue` (#807). Use `submit` for fire-and-forget work
+  or `submit_tracked` for a receipt with the job ID and a single result.
+  It reports success, failure, timeout, cancellation or a worker panic in
+  builds that unwind (#1815). The fixed worker pool discards queued jobs at
+  shutdown and gives running jobs until the cleanup deadline. Changes to
+  `jobs:` require a restart. See #1816 for the queued-byte limit.
 - A `policy` filter rate-limit 429 forwards the engine's draft-03
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`
   headers, with Reset in seconds and only when the engine supplies it
   (#1758). Header names outside these three and invalid values are dropped.
-  The headers appear once Praxis uses a `praxis-policy` release with
-  praxis-proxy/policy#424; with 0.8.0 the limiter supplies none.
+
+- The `policy` filter warns at load when an authentication resolver reads
+  a credential from a header outside `global.assertions.request` (#1384).
+
+- A `policy` filter's `authentication:` list can choose its resolvers per
+  request (praxis-proxy/policy#379). A `when:`/`do:` step runs its resolvers
+  only when an APL or CEL condition on the request holds, and a
+  `first_applicable:` group runs the first branch whose condition holds;
+  with `exclusive: true` a request matching more than one branch's condition
+  is refused. Conditions read only request headers, the `Authorization`
+  scheme and credentials, the path, the method and the host. The filter's
+  checks of resolver `config:` overrides, such as the `DPoP` base URL, the
+  JWKS sources, the forwarded query credential refusal and the caller
+  credential headers removed before a routed credential is bound, cover
+  resolvers inside these steps and branches. See
+  `examples/configs/security/policy-conditional-auth.yaml`.
+
+- Praxis builds with `otel` report failed OTLP span batches in the process
+  log at runtime, with a rate limit and without collector error details.
 
 - Experimental `udp-proxy` builds support unicast UDP listeners, bounded
   per-session or per-packet load balancing, and UDP access logs. Existing Rust
@@ -122,11 +155,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.
 
+- Update the policy engine from PPE 0.8.0 to 0.9.0, including Limitador
+  0.16.0. Praxis builds it from crates.io again instead of a
+  praxis-proxy/policy commit, and `deny.toml` no longer allows a git source.
+  See the [PPE 0.9.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.9.0/CHANGELOG.md#090---2026-12-17).
+
+- **Breaking:** the `policy` filter no longer fills `agent.session_id` from
+  `X-Session-Id`. To keep separate policy sessions, issue verified JWTs with
+  distinct mapped `session_id` claims. Otherwise PPE uses the authenticated
+  identity to derive the session. Calls that resolve to the same policy
+  session share its labels. Praxis does not migrate labels from earlier
+  session keys. During an upgrade or rollback, keep each active session
+  on one version until it ends. Even with a shared store, versions that
+  derive different keys cannot see each other's labels.
+  Replace direct Limitador bindings to `agent.session_id` with
+  `claim.session_id` after identity resolution. Grant the plugin
+  `read_claims` and provide the string claim on every matching request
+  to avoid HTTP 400.
+
+- **Breaking:** a `policy` filter config fails to load when an
+  `identity/jwt` resolver runs in a mode other than `sequential` or
+  `disabled`, when an `oauth/introspection` resolver sets neither
+  `audiences` nor `skip_audience_validation: true`, or when an APL rule names
+  a header in mixed case, such as `http.request_headers.Authorization`. Such
+  a rule never matched, because header names are lowercase. Set
+  `mode: sequential` (or omit `mode`), list the audiences the service
+  accepts, and write header names in lowercase.
+
+- **Breaking:** some `policy` rules behave differently. A CEL rule reads a
+  header whose name contains a dot as one key,
+  `http.request_headers['foo.bar']`. A `role: user` `identity/jwt` or
+  `oauth/introspection` resolver reads the RFC 8693 `act` claim, and a
+  malformed `act` denies with 401 (`auth.mapping_failed`). A
+  `ratelimit/limitador` condition that reads a missing map key is false, so
+  the limit does not apply to that request; check that conditions name keys
+  every request carries.
+
 - The router skips shorter routes after matching a nonempty request path, reducing lookup time for early matches in large route tables.
 
 - The `json_body_field` filter spends less CPU time extracting fields from
   requests with long strings, including chat prompts. It still waits for
   the complete body and uses the last occurrence of each field.
+
+- The `policy` filter rejects an upstream server-sent event response before
+  sending any event when inference output checks require a complete response.
+  Responses that end at the headers are exempt. Models without those
+  checks can still stream (#1528).
 
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`
@@ -157,6 +231,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and blocks its worker thread otherwise. See
   `docs/architecture/payload-processing.md` (#1782).
 
+- On the Pingora backend, rejected HTTP/1 uploads release capacity sooner.
+  After sending the response, the proxy checks for a full listener or runtime
+  `max_connections` limit every 250 ms during cleanup and closes the
+  connection if either limit is full. (#1495)
+
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
   `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
@@ -168,6 +247,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The `policy` filter finds an `oauth/introspection` resolver's credential
+  under `identity.credential`. A query parameter credential there is refused
+  beside delegation or routed credentials, and a header credential there is
+  removed before a routed credential is bound.
+
+- The metadata-only response view leaves out a rule that reads response
+  content through a quoted subscript, such as `llm['output'].tokens.total`,
+  as it already did for the dotted form.
+
+- Inference input policy now sees Anthropic document titles, context, and
+  inline text, plus search result titles and sources. This includes blocks
+  inside tool results (#1513).
+
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
   method: the bodyless `GET` that opens a server's stream, the bodyless
   `DELETE` that ends a session, and a client's response to a server request.
@@ -176,6 +268,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Filtered sub-requests now discard late hook results when a buffered step
   or recovery from an early transport failure exceeds its deadline (#1807).
+
+- For sampled requests handled by `iterative_request_router`, the `access_log`
+  fields `trace_id` and `span_id` now match the exported HTTP server span
+  (#1798).
 
 - A `policy` with entity routes (tool, prompt, resource) and no inference
   routes no longer rejects a request with a zero-byte body, of any method, as
@@ -188,6 +284,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
+
+- On mixed listeners, forward-proxy `CONNECT` requests no longer count
+  toward the reverse-proxy cluster's metrics or name it in spans, access
+  logs or CloudEvents. A required `context.cluster` mapping suppresses the
+  entire event. Tunnels no longer create or move sticky sessions
+  or set a session cookie (#1581).
 
 - HTTP upstreams fall back across the addresses their name resolves to. When
   a TCP connect is refused, has no route, or times out, the next checked

@@ -21,7 +21,7 @@ use hyper::{
     body::Incoming,
     client::conn::{http1, http2},
 };
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
@@ -30,6 +30,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream, rustls::ProtocolVersion};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::{
@@ -207,6 +208,7 @@ impl Connection {
 
     /// Close the connection under every handle.
     pub(super) fn close(&self) {
+        self.info.cancel.cancel();
         self.info.driver.abort();
     }
 
@@ -350,6 +352,8 @@ enum Sender {
 /// What every handle on one connection shares.
 #[derive(Debug)]
 struct ConnectionInfo {
+    /// Cancels hyper's separately spawned H2 driver and upload tasks too.
+    cancel: CancellationToken,
     /// Cancels the task driving the connection, which closes it.
     driver: AbortHandle,
 
@@ -395,7 +399,17 @@ pub(super) async fn dial(
     tls: &TlsConfigs,
     timeouts: SetupTimeouts,
 ) -> Result<Connection, EgressError> {
-    tokio::time::timeout(timeouts.total, establish(peer, tls, timeouts.connect))
+    dial_with_setup_mapping(peer, tls, timeouts, std::convert::identity).await
+}
+
+/// Let a caller distinguish a local TLS setup error from a failed dial.
+pub(super) async fn dial_with_setup_mapping(
+    peer: &PeerSpec,
+    tls: &TlsConfigs,
+    timeouts: SetupTimeouts,
+    local_error: fn(EgressError) -> EgressError,
+) -> Result<Connection, EgressError> {
+    tokio::time::timeout(timeouts.total, establish(peer, tls, timeouts.connect, local_error))
         .await
         .map_err(|_elapsed| {
             EgressError::Connect(format!(
@@ -408,12 +422,18 @@ pub(super) async fn dial(
 
 /// Run the TCP connect, the TLS handshake when the peer wants it, and the
 /// HTTP handshake.
-async fn establish(peer: &PeerSpec, tls: &TlsConfigs, connect_timeout: Duration) -> Result<Connection, EgressError> {
+async fn establish(
+    peer: &PeerSpec,
+    tls: &TlsConfigs,
+    connect_timeout: Duration,
+    local_error: fn(EgressError) -> EgressError,
+) -> Result<Connection, EgressError> {
     let versions = HttpVersions::from(peer.connection.http_version);
     let tls_setup = peer
         .tls
         .then(|| Ok::<_, EgressError>((tls.client_config(peer, versions)?, server_name(peer)?)))
-        .transpose()?;
+        .transpose()
+        .map_err(local_error)?;
     let stream = connect_tcp(peer.address, connect_timeout).await?;
     let Some((config, name)) = tls_setup else {
         let protocol = versions.select(false, None)?;
@@ -462,14 +482,16 @@ async fn handshake(
     tls_version: Option<ProtocolVersion>,
 ) -> Result<Connection, EgressError> {
     let io = TokioIo::new(transport);
+    let cancel = CancellationToken::new();
     let (idle, idle_changes) = watch::channel(IdleState::default());
     let (sender, driver) = match protocol {
         Protocol::Http1 => Box::pin(handshake_http1(io, idle_changes, peer_address)).await?,
-        Protocol::Http2 => Box::pin(handshake_http2(io, idle_changes, peer_address)).await?,
+        Protocol::Http2 => Box::pin(handshake_http2(io, idle_changes, peer_address, cancel.clone())).await?,
     };
 
     debug!(peer = %peer_address, ?protocol, tls = tls_version.is_some(), "opened an upstream connection");
     let info = ConnectionInfo {
+        cancel,
         driver,
         exchanges: AtomicU64::new(0),
         idle,
@@ -504,8 +526,9 @@ async fn handshake_http2(
     io: TokioIo<Transport>,
     idle: watch::Receiver<IdleState>,
     peer_address: SocketAddr,
+    cancel: CancellationToken,
 ) -> Result<(Sender, AbortHandle), EgressError> {
-    let (sender, connection) = http2::Builder::new(TokioExecutor::new())
+    let (sender, connection) = http2::Builder::new(ConnectionExecutor(cancel))
         .timer(TokioTimer::new())
         .initial_stream_window_size(HTTP2_WINDOW)
         .initial_connection_window_size(HTTP2_WINDOW)
@@ -514,6 +537,25 @@ async fn handshake_http2(
         .await
         .map_err(|err| handshake_failed(&err, peer_address))?;
     Ok((Sender::Http2(sender), spawn_driver(connection, idle, peer_address)))
+}
+
+/// Tie hyper's detached H2 tasks to the connection's explicit close operation.
+#[derive(Clone)]
+struct ConnectionExecutor(CancellationToken);
+
+impl<F> hyper::rt::Executor<F> for ConnectionExecutor
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        let cancel = self.0.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = cancel.cancelled() => {},
+                () = fut => {},
+            }
+        });
+    }
 }
 
 /// Spawn the task that drives `connection` until it ends or idles out.
@@ -671,6 +713,7 @@ mod tests {
             deadline: None,
         });
         let info = Arc::new(ConnectionInfo {
+            cancel: CancellationToken::new(),
             driver: driver.abort_handle(),
             exchanges: AtomicU64::new(1),
             idle,

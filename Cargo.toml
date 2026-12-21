@@ -56,6 +56,7 @@ http = "1.6.0"
 # The hyper network backend (the `hyper` feature of praxis-proxy-core and
 # praxis-proxy-protocol). Already in the lock through tonic and reqwest;
 # defaults off so each crate names only the client or server half it builds.
+http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
@@ -75,7 +76,7 @@ pingora-proxy = { version = "0.11.4", package = "quixotic-plecostomus-proxy", fe
 percent-encoding = "2.3.2"
 rand = "0.10.5"
 plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "line_series"] }
-ppe = { version = "0.8.0", package = "praxis-policy", default-features = false }
+ppe = { version = "0.9.0", package = "praxis-policy", default-features = false }
 parking_lot = "0.12.5"
 portable-atomic = "1.15.0"
 proptest = "1.12.0"
@@ -161,6 +162,7 @@ tikv-jemalloc-ctl = "0.7.0"
 tikv-jemalloc-sys = "0.7.0"
 tonic = "0.14.9"
 tonic-prost = "0.14.9"
+tower-service = "0.3.3"
 # Pingora 0.11 creates zero-capacity BufStreams, which Tokio 1.54 rejects.
 # Keep the 1.53 patch line until Pingora supports the new constructor contract.
 # https://github.com/tokio-rs/tokio/pull/8494
@@ -486,6 +488,3 @@ bare_urls = "deny"
 invalid_html_tags = "deny"
 missing_crate_level_docs = "deny"
 private_doc_tests = "allow"
-
-[patch.crates-io]
-praxis-policy = { git = "https://github.com/praxis-proxy/policy", branch = "main" }

@@ -79,8 +79,17 @@ impl HttpFilter for RecordBodyCalls {
 enum Ending {
     /// HEADERS with `END_STREAM` and no `Content-Length`.
     Head,
+    /// Event stream ending in the HEADERS frame without a length field.
+    #[cfg(feature = "policy-builtins")]
+    EventStream,
     /// HEADERS without `Content-Length`, then DATA with `END_STREAM`.
     Data,
+}
+
+/// Serve an empty event stream whose EOF is visible only through HTTP/2 framing.
+#[cfg(feature = "policy-builtins")]
+pub(super) fn empty_event_stream_backend() -> u16 {
+    start_h2_backend(vec![(200, Ending::EventStream)])
 }
 
 /// Serve prior-knowledge HTTP/2 requests with real frames, answering each
@@ -120,6 +129,15 @@ async fn serve(listener: tokio::net::TcpListener, script: Arc<Mutex<VecDeque<(u1
                     .expect("response head");
                 match ending {
                     Ending::Head => drop(respond.send_response(head, true)),
+                    #[cfg(feature = "policy-builtins")]
+                    Ending::EventStream => {
+                        let mut head = head;
+                        head.headers_mut().insert(
+                            http::header::CONTENT_TYPE,
+                            http::HeaderValue::from_static("text/event-stream"),
+                        );
+                        drop(respond.send_response(head, true));
+                    },
                     Ending::Data => {
                         if let Ok(mut stream) = respond.send_response(head, false) {
                             drop(stream.send_data(Bytes::from_static(b"body"), true));

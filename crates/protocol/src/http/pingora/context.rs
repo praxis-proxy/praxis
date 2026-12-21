@@ -391,7 +391,6 @@ pub struct PingoraRequestCtx {
     /// The upstream's final response head also ended its stream, so Pingora
     /// will deliver no body task. Set per head and consumed by
     /// `response_filter`, so it never outlives the attempt that produced it.
-    #[cfg(feature = "pingora")]
     pub(crate) upstream_head_ended_stream: bool,
 
     /// Whether the response was delivered to completion: a bodyless
@@ -404,8 +403,12 @@ pub struct PingoraRequestCtx {
     /// Number of upstream connection retries attempted.
     pub retries: u32,
 
-    /// Attempts started after the first, whatever retried them: the policy,
-    /// a stale pooled connection, or Pingora. Address fallbacks don't count.
+    /// Upstream attempts that reached a peer, including the first. Address
+    /// fallback stays within the current attempt.
+    pub(in crate::http) started_attempts: u32,
+
+    /// Retries approved by the policy, a stale pooled connection, or Pingora.
+    /// A retry may still stop before it has a peer to dial.
     #[cfg(feature = "pingora")]
     pub(in crate::http) retried_attempts: u32,
 
@@ -555,6 +558,7 @@ macro_rules! filter_context {
             response_delivery_complete: Some($ctx.response_delivery_complete),
             response_body_mode: $ctx.response_body_mode,
             response_header: $response_header,
+            upstream_head_ended_stream: $ctx.upstream_head_ended_stream,
             response_headers_modified: false,
             upstream_reached: $ctx.upstream_contacted && !$ctx.ended_by_client,
             rewritten_path: $ctx.rewritten_path.take(),
@@ -898,9 +902,9 @@ impl Default for PingoraRequestCtx {
             pending_rejection: None,
             #[cfg(feature = "pingora")]
             rejection_cleanup_pending: false,
-            #[cfg(feature = "pingora")]
             upstream_head_ended_stream: false,
             retries: 0,
+            started_attempts: 0,
             #[cfg(feature = "pingora")]
             retried_attempts: 0,
             rewritten_path: None,
