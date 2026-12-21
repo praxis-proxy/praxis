@@ -470,6 +470,14 @@ impl HttpFilter for IterativeRequestRouterFilter {
         true
     }
 
+    /// Failovers inside the steps, so a `circuit_breaker` ahead of this filter
+    /// is checked against them.
+    fn failover_routes(&self) -> Vec<(String, String)> {
+        self.reachable_steps()
+            .flat_map(|(_, pipeline)| pipeline.failover_routes())
+            .collect()
+    }
+
     fn consumes_bound_upstream(&self) -> bool {
         // The IRR owns no cluster selection itself; it consumes the binding
         // when a step a request can reach carries a bound-consuming load

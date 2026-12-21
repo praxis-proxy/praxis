@@ -18,6 +18,44 @@ mod bandwidth;
 // Config Validation
 // -----------------------------------------------------------------------------
 
+#[cfg(feature = "fallback-cluster")]
+#[test]
+fn a_breaker_before_a_step_that_fails_over_is_rejected() {
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: circuit_breaker
+  clusters:
+    - { name: primary, consecutive_failures: 3, recovery_window_secs: 5 }
+- filter: iterative_request_router
+  initial_step: call
+  steps:
+    - name: call
+      filters:
+        - filter: router
+          routes:
+            - { path_prefix: "/", cluster: primary }
+        - filter: load_balancer
+          clusters:
+            - { name: primary, endpoints: ["127.0.0.1:8080"], fallback_cluster: backup }
+            - { name: backup, endpoints: ["127.0.0.1:9090"] }
+      on_result:
+        - default: true
+          done: true
+"#,
+    )
+    .unwrap();
+    let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+
+    let errors = pipeline.ordering_errors(&entries, false, &praxis_core::config::SkipPipelineChecks::default());
+
+    assert!(
+        errors
+            .iter()
+            .any(|err| err.contains("circuit_breaker for cluster 'primary' runs before")),
+        "the backup's failures would trip the primary's breaker: {errors:?}"
+    );
+}
+
 #[test]
 fn valid_minimal_config() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
