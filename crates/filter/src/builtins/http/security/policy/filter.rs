@@ -111,6 +111,9 @@ const HANDLER_BUDGETS_PER_DISPATCH: u32 = 2;
 /// engine time to report its own timeout instead of failing every response.
 const MIN_RESPONSE_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1); // 1 s
 
+/// JSON-RPC 2.0 error code for a request object that is not valid.
+const JSON_RPC_INVALID_REQUEST: i64 = -32_600;
+
 /// Detached initialization threads that have not exited, in total and per
 /// policy key.
 struct InitCounts {
@@ -758,6 +761,19 @@ pub(super) enum ResponseCustomState {
 /// valid JSON is not refused for being malformed: it carries no usable
 /// `model`, so it is handled like any other body without one.
 ///
+/// On a policy with entity routes, a request whose classifier set
+/// `mcp.method` metadata gets the same check before the body phase resolves
+/// identity or runs any route, whether or not the policy has `llm:` routes.
+/// It covers every method, including ones that name no entity such as
+/// `tools/list`, and every depth, including the envelope, `params` and tool
+/// or prompt arguments. A body that repeats a key within one object, or holds
+/// two keys that differ only in case such as `method` and `Method` or `name`
+/// and `Name`, receives HTTP 400 with violation code `mcp.duplicate_key` and
+/// a JSON-RPC `-32600` error whose `id` is `null`. A classifier and a
+/// case-folding or first-wins upstream could otherwise read a method, tool
+/// name or argument that policy never judged. A policy without entity routes
+/// does not read MCP bodies and does not run this check.
+///
 /// A lone differently cased field such as `Tools` is not a duplicate.
 /// `llm.request` keeps the wire spelling, so a rule checking only `tools`
 /// will not see `Tools`. If an upstream accepts such aliases, cover them
@@ -767,6 +783,19 @@ pub(super) enum ResponseCustomState {
 /// and inline text, in that order. Search results contribute title, source,
 /// and content. This includes blocks inside tool results. Document URL and
 /// file references and base64 data are skipped.
+///
+/// Policy reads a request body as sent and decodes no content coding. On a
+/// policy with entity or `llm:` routes, a request whose `Content-Encoding`
+/// names anything but `identity` (such as `gzip`, `deflate` or `br`)
+/// receives HTTP 415 with violation code `policy.unsupported_content_encoding`
+/// and `Accept-Encoding: identity`, even with `llm.require_model: false` or
+/// `require_protocol_metadata: false`. Clients on these routes send
+/// uncompressed bodies.
+///
+/// Rules see every request header line the upstream receives. A value is
+/// read as UTF-8, and bytes that are not UTF-8 (`obs-text`) are replaced by
+/// U+FFFD, so such a header is still present to policy, though no rule can
+/// match its exact bytes.
 ///
 /// The CMF prompt text that policy steps and scanners read is projected from
 /// `system`, Responses `instructions`, `messages[].content`, legacy
@@ -778,6 +807,15 @@ pub(super) enum ResponseCustomState {
 /// `output`, `text`, `content`, and `summary`. File search result `text`, code
 /// interpreter `code` and output `logs`, and listed MCP tool `description`
 /// are also projected. Token-ID arrays, images, and files are skipped.
+///
+/// A policy with `tool:`, `prompt:`, `resource:` or `llm:` routes holds every
+/// request body until admission completes, under either `body_access`: no
+/// byte reaches the upstream before the allow, whether or not a protocol
+/// classifier also buffers. The hold is bounded by `max_buffer_bytes`, or
+/// `llm.max_request_bytes` when the policy has `llm:` routes; a larger body
+/// gets HTTP 413. Body hooks then run before any request-phase hook, so a
+/// classifier must tag the request in its body phase, ahead of `policy`. A
+/// policy with only `global:` and `http:` rules streams the request body.
 ///
 /// `body_access: read_write` enables the JSON-RPC re-serialization
 /// round-trip so policy field mutators (`redact()`, `assign()`) rewrite
@@ -836,6 +874,15 @@ pub(super) enum ResponseCustomState {
 /// zero or one message, with role `user` or `assistant` and one `text` content
 /// block containing a string `text`; `description` must be a string when
 /// present. Other prompt content types are uninspectable.
+///
+/// A `tools/call` result's `content` blocks may be `text` blocks with a
+/// string `text`, embedded `resource` blocks with text in the entry shape
+/// above, and `resource_link` blocks with a string `uri`. Embedded resource
+/// text is result data, like a text block. Policy also reads the embedded
+/// resource `uri` and `mimeType`, and the link's `uri`, `name`, `title`,
+/// `description` and `mimeType`, as message text. `image`, `audio` and
+/// embedded `blob` blocks, other block types, and a `content` that is not a
+/// list are uninspectable: binary data cannot be scanned or redacted.
 ///
 /// When a method has a response hook, a nonempty response that is malformed
 /// or contains neither an inspectable result nor a valid JSON-RPC error
@@ -3046,19 +3093,9 @@ impl PolicyFilter {
 
     /// Whether every Content-Encoding field names only identity codings.
     fn response_encoding_is_readable(ctx: &HttpFilterContext<'_>) -> bool {
-        ctx.response_header.as_ref().is_none_or(|response| {
-            response
-                .headers
-                .get_all(http::header::CONTENT_ENCODING)
-                .iter()
-                .all(|value| {
-                    value.to_str().ok().is_some_and(|value| {
-                        value
-                            .split(',')
-                            .all(|token| token.trim().eq_ignore_ascii_case("identity"))
-                    })
-                })
-        })
+        ctx.response_header
+            .as_ref()
+            .is_none_or(|response| codings_are_identity(&response.headers))
     }
 
     /// Reject an inference request over its configured body limit.
@@ -3903,6 +3940,30 @@ fn is_session_message(ctx: &HttpFilterContext<'_>, body: Option<&Bytes>, body_se
     }
 }
 
+/// Whether every Content-Encoding field of `headers` names only identity
+/// codings. No field at all is identity.
+fn codings_are_identity(headers: &http::HeaderMap) -> bool {
+    headers.get_all(http::header::CONTENT_ENCODING).iter().all(|value| {
+        value.to_str().ok().is_some_and(|value| {
+            value
+                .split(',')
+                .all(|token| token.trim().eq_ignore_ascii_case("identity"))
+        })
+    })
+}
+
+/// HTTP 415 rejection for an entity request body in a content coding policy
+/// does not decode, so its content would be hidden from policy.
+fn encoded_body_rejection() -> Rejection {
+    Rejection::status(415)
+        .with_header("Content-Type", "text/plain")
+        .with_header("Accept-Encoding", "identity")
+        .with_header(VIOLATION_HEADER, "policy.unsupported_content_encoding")
+        .with_body(Bytes::from_static(
+            b"policy: the request body must not carry a Content-Encoding",
+        ))
+}
+
 /// Build a missing inference model violation.
 fn missing_model_violation() -> PluginViolation {
     PluginViolation::new("llm.model_missing", "request body carries no usable top-level `model`")
@@ -3928,6 +3989,21 @@ fn duplicate_key_rejection() -> Rejection {
         .with_header(VIOLATION_HEADER, violation.code.clone())
         .with_header("Content-Type", "application/json")
         .with_body(llm_error_envelope_bytes_within(Some(&violation), usize::MAX))
+}
+
+/// Build an HTTP 400 JSON-RPC Invalid Request rejection for a classified MCP
+/// body that repeats a JSON object key. The `id` is `null`, since the body's
+/// own `id` may be the repeated key; nothing names the key or any value.
+fn json_rpc_duplicate_key_rejection() -> Rejection {
+    let violation = PluginViolation::new("mcp.duplicate_key", "request body repeats a JSON object key")
+        .with_proto_error_code(JSON_RPC_INVALID_REQUEST);
+    Rejection::status(400)
+        .with_header(VIOLATION_HEADER, violation.code.clone())
+        .with_header("Content-Type", "application/json")
+        .with_body(json_rpc_error_envelope_bytes(
+            Some(&violation),
+            &serde_json::Value::Null,
+        ))
 }
 
 /// Build an unmatched inference route violation.
@@ -3987,20 +4063,18 @@ impl HttpFilter for PolicyFilter {
         // race against an already-finished upstream write.
         // `StreamBuffer` accumulates chunks, calls our filter exactly
         // once at EOS with the full body, and forwards whatever we put
-        // back into `body`. `ReadOnly` inherits the default `Stream`.
+        // back into `body`.
         //
-        // Inference needs its own buffer because it has no classifier. A
-        // deferred identity is decided by the route at end of stream, so no
-        // byte may reach the upstream before then. A routed credential needs the
-        // entity's decision before `on_request` binds it.
+        // An entity decision runs at end of stream, so under `ReadOnly` the
+        // filter holds the body itself: a classifier may be absent or skip
+        // the request, and no chunk may reach the upstream before the allow.
+        // Inference keeps its own ceiling. A pure L7 policy keeps streaming.
         match self.cfg.body_access {
             BodyAccessMode::ReadOnly if self.llm_routes => BodyMode::StreamBuffer {
                 max_bytes: Some(self.cfg.llm.max_request_bytes),
             },
-            BodyAccessMode::ReadOnly if self.route_judges_identity || self.binds_after_body() => {
-                BodyMode::StreamBuffer {
-                    max_bytes: Some(self.cfg.max_buffer_bytes),
-                }
+            BodyAccessMode::ReadOnly if self.entity_routes => BodyMode::StreamBuffer {
+                max_bytes: Some(self.cfg.max_buffer_bytes),
             },
             BodyAccessMode::ReadOnly => BodyMode::Stream,
             // Both halves apply, so take whichever ceiling is lower.
@@ -4128,6 +4202,16 @@ impl HttpFilter for PolicyFilter {
             return Ok(action);
         }
 
+        // Policy reads the body as sent, so a coded body would hide its
+        // content from policy while the upstream decodes and acts on it.
+        if !codings_are_identity(&ctx.request.headers) {
+            tracing::debug!(
+                target: "policy.filter",
+                "entity request body carries a Content-Encoding; refusing (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(encoded_body_rejection()));
+        }
+
         // A streamed body arrives in chunks, so remember whether any carried bytes.
         if body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
             state_mut(ctx).request_body_seen = true;
@@ -4239,9 +4323,19 @@ impl HttpFilter for PolicyFilter {
             return self.complete_gated_admission(ctx).await;
         };
 
+        // A repeated or case-variant key lets the classifier, policy and a
+        // case-folding or first-wins upstream read different values.
+        let Ok(envelope) = ParsedEnvelope::parse_unique(body.as_ref().unwrap_or(&EMPTY_BODY)) else {
+            tracing::debug!(
+                target: "policy.filter",
+                protocol_method = %method,
+                "JSON-RPC body repeats a JSON object key; denying (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(json_rpc_duplicate_key_rejection()));
+        };
+
         if self.credential.is_some() {
-            let request_id = ParsedEnvelope::parse(body.as_ref().unwrap_or(&EMPTY_BODY)).id_value();
-            Self::expect_reply(ctx, ReplyFormat::JsonRpc(request_id));
+            Self::expect_reply(ctx, ReplyFormat::JsonRpc(envelope.id_value()));
         }
 
         // Refuse conflicting coordinates rather than choose the wrong policy.
@@ -4269,8 +4363,7 @@ impl HttpFilter for PolicyFilter {
             // Session methods such as `initialize` and `tools/list` name no
             // entity, so an `http:` route judges them and allows their credential.
             if self.binds_after_body() {
-                let request_id = ParsedEnvelope::parse(body.as_ref().unwrap_or(&EMPTY_BODY)).id_value();
-                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::JsonRpc(request_id))).await;
+                return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::JsonRpc(envelope.id_value()))).await;
             }
             return self.complete_gated_admission(ctx).await;
         };
@@ -4297,7 +4390,7 @@ impl HttpFilter for PolicyFilter {
         let mut extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
         // Parse the body for the typed CMF content, message ID and denial reply.
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
-        let parsed = ParsedEnvelope::parse(&body_bytes);
+        let parsed = envelope;
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
             return Ok(FilterAction::Reject(denied.json_rpc(&parsed.id_value())));
         }

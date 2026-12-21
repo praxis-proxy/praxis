@@ -264,6 +264,7 @@
 //! | Inference response deny | The response body is replaced; the committed status and headers cannot change. |
 //! | Oversized inference request | HTTP 413 with violation code `llm.body_too_large`. |
 //! | Request body repeating a JSON object key, on a policy with `llm:` routes and no `mcp.method` | HTTP 400 with violation code `llm.duplicate_key`. |
+//! | Request body with a non-`identity` `Content-Encoding`, on a policy with entity or `llm:` routes | HTTP 415 with violation code `policy.unsupported_content_encoding` and `Accept-Encoding: identity`. |
 //!
 //! Any violation carrying a `proto_error_code` overrides `-32001` on the
 //! wire, and its `details` map is merged into `error.data`; the pending

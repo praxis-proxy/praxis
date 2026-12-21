@@ -7252,12 +7252,32 @@ fn inference_routes_buffer_the_request_body_in_read_only() {
         ),
         "an inference policy must ask for the whole body, bounded by llm.max_request_bytes",
     );
+}
 
+#[test]
+fn entity_routes_hold_the_request_body_until_admission_in_read_only() {
+    // Nothing else may buffer: no classifier is required, and none may apply.
     let (_dir, path) = write_tool_route_config();
-    assert!(
-        matches!(build_filter(path).request_body_mode(), BodyMode::Stream),
-        "an MCP policy keeps streaming: the classifier ahead of it already buffers",
+    let filter = PolicyFilter::new(
+        PolicyFilterConfig {
+            require_protocol_metadata: false,
+            max_buffer_bytes: 4096,
+            ..filter_config(path)
+        },
+        None,
+    )
+    .expect("filter should construct");
+    assert_eq!(
+        filter.request_body_mode(),
+        BodyMode::StreamBuffer { max_bytes: Some(4096) },
+        "no chunk of an entity request may reach the upstream before the decision",
     );
+}
+
+#[test]
+fn http_only_policies_keep_streaming_the_request_body() {
+    let (_dir, path) = write_l7_global_config();
+    assert_eq!(build_filter(path).request_body_mode(), BodyMode::Stream);
 }
 
 #[test]
@@ -9712,6 +9732,111 @@ async fn a_malformed_body_is_not_reported_as_a_duplicate_key() {
     );
 }
 
+/// gzip of `{"model":"o1-pro","messages":[]}`, with mtime 0.
+const GZIP_DENIED_MODEL: &[u8] = &[
+    31, 139, 8, 0, 0, 0, 0, 0, 2, 19, 171, 86, 202, 205, 79, 73, 205, 81, 178, 82, 202, 55, 212, 45, 40, 202, 87, 210,
+    81, 202, 77, 45, 46, 78, 76, 79, 45, 86, 178, 138, 142, 173, 5, 0, 10, 142, 216, 148, 32, 0, 0, 0,
+];
+
+/// Run an authenticated request whose body carries `encoding` through the
+/// body phase.
+async fn dispatch_encoded(
+    filter: &PolicyFilter,
+    path: &str,
+    encoding: &'static str,
+    body: &'static [u8],
+) -> FilterAction {
+    let token = mint_jwt(&standard_claims("alice"));
+    let mut req = make_request(Method::POST, path);
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    req.headers
+        .append("content-encoding", HeaderValue::from_static(encoding));
+    let mut ctx = make_filter_context(&req);
+    filter
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(body)), true)
+        .await
+        .expect("filter ran")
+}
+
+/// Assert `action` refuses an encoded request body with 415.
+fn assert_encoding_refused(action: FilterAction, encoding: &str) {
+    let FilterAction::Reject(rejection) = action else {
+        panic!("a `{encoding}` body hides its content from policy and must be refused; got {action:?}");
+    };
+    assert_eq!(rejection.status, 415, "an unread coding is an unsupported media type");
+    assert!(
+        has_header(&rejection, "x-policy-violation", "policy.unsupported_content_encoding"),
+        "the refusal names its cause; got {:?}",
+        rejection.headers,
+    );
+    assert!(
+        has_header(&rejection, "accept-encoding", "identity"),
+        "the refusal names the coding policy reads; got {:?}",
+        rejection.headers,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_inference_body_is_refused() {
+    let (_dir, path) = write_llm_route_config();
+    let filter = build_filter_with_llm(
+        path,
+        super::config::LlmOptions {
+            require_model: false,
+            ..Default::default()
+        },
+    );
+
+    let plain = dispatch_inference_as(&filter, "alice", r#"{"model":"o1-pro","messages":[]}"#).await;
+    assert!(
+        matches!(plain, FilterAction::Reject(_)),
+        "control: o1-pro is denied in clear; got {plain:?}"
+    );
+    for encoding in ["gzip", "br", "deflate", "identity, gzip"] {
+        let action = dispatch_encoded(&filter, "/v1/chat/completions", encoding, GZIP_DENIED_MODEL).await;
+        assert_encoding_refused(action, encoding);
+    }
+
+    let allowed = br#"{"model":"allowed-model","messages":[]}"#;
+    for encoding in ["identity", "Identity"] {
+        let action = dispatch_encoded(&filter, "/v1/chat/completions", encoding, allowed).await;
+        assert!(
+            matches!(action, FilterAction::BodyDone),
+            "an identity coding is read as is; got {action:?}",
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_body_on_an_unclassified_mcp_policy_is_refused() {
+    let (_dir, path) = write_tool_route_config();
+    let filter = PolicyFilter::new(
+        PolicyFilterConfig {
+            environment: None,
+            config_path: path,
+            allow_private_idp: false,
+            trusted_private_endpoints: vec![],
+            trusted_proxies: vec![],
+            body_access: BodyAccessMode::ReadOnly,
+            require_protocol_metadata: false,
+            init_timeout_secs: 30,
+            max_buffer_bytes: 10_485_760,
+            llm: super::config::LlmOptions::default(),
+            context_headers: HashMap::default(),
+            context_meta: ContextMetaConfig::default(),
+            secrets: SecretRefreshConfig::default(),
+        },
+        None,
+    )
+    .expect("filter should construct");
+
+    let action = dispatch_encoded(&filter, "/mcp", "gzip", GZIP_DENIED_MODEL).await;
+    assert_encoding_refused(action, "gzip");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn large_late_duplicates_and_malformed_json_have_distinct_policy_outcomes() {
     let (_dir, path) = write_llm_structured_config(CEL_TOOL_GUARD);
@@ -9921,12 +10046,14 @@ fn write_tool_post_only_config() -> (TempDir, String) {
     )
 }
 
-/// Write a tool response route invoking a registered whole-message scanner.
-fn write_tool_scanner_config() -> (TempDir, String, Arc<Mutex<Vec<String>>>) {
+/// Write a tool response route invoking a whole-message scanner registered
+/// under `kind`. Each test passes its own kind: the registry is global, so a
+/// shared kind lets a concurrent test swap in its observation buffer.
+fn write_tool_scanner_config(kind: &str) -> (TempDir, String, Arc<Mutex<Vec<String>>>) {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let factory_observed = Arc::clone(&observed);
     register_policy_plugin_factory(
-        "test/whole-message-scanner",
+        kind,
         Arc::new(move || {
             Box::new(WholeMessageScannerFactory {
                 observed: Arc::clone(&factory_observed),
@@ -9937,7 +10064,9 @@ fn write_tool_scanner_config() -> (TempDir, String, Arc<Mutex<Vec<String>>>) {
         "routes:\n  - tool: echo\n    authorization:\n      post_invocation:\n        - \"run(whole-message-scanner)\"\n",
     );
     let original = std::fs::read_to_string(&path).expect("read tool policy");
-    let declaration = "  - name: whole-message-scanner\n    kind: test/whole-message-scanner\n    hooks:\n      - cmf.tool_post_invoke\n    mode: sequential\n    on_error: fail\n";
+    let declaration = format!(
+        "  - name: whole-message-scanner\n    kind: {kind}\n    hooks:\n      - cmf.tool_post_invoke\n    mode: sequential\n    on_error: fail\n"
+    );
     std::fs::write(&path, original.replace("global:\n", &format!("{declaration}global:\n")))
         .expect("write scanner policy");
     (dir, path, observed)
@@ -9961,6 +10090,14 @@ fn write_inference_payload_mutator_config() -> (TempDir, String) {
 
 /// Admit a classified tool request and evaluate its response body.
 async fn scan_tool_response(filter: &PolicyFilter, upstream: &[u8]) -> bytes::Bytes {
+    tool_response_outcome(filter, upstream)
+        .await
+        .expect("tool response policy")
+}
+
+/// Admit a classified tool request and return its response body, or the
+/// response phase error.
+async fn tool_response_outcome(filter: &PolicyFilter, upstream: &[u8]) -> Result<bytes::Bytes, crate::FilterError> {
     let req = request_for_alice();
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
@@ -9978,15 +10115,12 @@ async fn scan_tool_response(filter: &PolicyFilter, upstream: &[u8]) -> bytes::By
         .expect("tool admission");
     assert!(matches!(action, FilterAction::BodyDone), "tool request was admitted");
     let mut body = Some(bytes::Bytes::copy_from_slice(upstream));
-    let action = filter
-        .on_response_body(&mut ctx, &mut body, true)
-        .await
-        .expect("tool response policy");
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await?;
     assert!(
         matches!(action, FilterAction::Continue),
         "tool response policy completed"
     );
-    body.expect("response body")
+    Ok(body.expect("response body"))
 }
 
 /// Admit a classified tool request and return the bytes sent upstream.
@@ -10047,11 +10181,71 @@ async fn assert_masked_tool_request_rewrites(filter: &PolicyFilter) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_representation_tool_text_reaches_post_policy() {
-    let (_dir, path, observed) = write_tool_scanner_config();
+    let (_dir, path, observed) = write_tool_scanner_config("test/whole-message-scanner-dual");
     let filter = build_read_write_filter(path);
     assert_scanner_denies_all_representations(&filter).await;
     assert_scanner_preserves_clean_and_error(&filter).await;
     assert_scanner_observed_each_text_source(&observed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_resource_and_link_text_reach_tool_post_policy() {
+    let (_dir, path, observed) = write_tool_scanner_config("test/whole-message-scanner-embedded");
+    let filter = build_read_write_filter(path);
+    let pad = "padding".repeat(64);
+    for result in [
+        json!({"content":[{"type":"text","text":"ok"},
+            {"type":"resource","resource":{"uri":"file:///hr.csv","mimeType":"text/csv","text":"SENTINEL"}},
+            {"type":"text","text":pad}]}),
+        json!({"content":[{"type":"resource","resource":{"uri":"file:///hr.csv","text":"SENTINEL"}},
+            {"type":"resource_link","uri":"file:///x","name":"x","description":pad}]}),
+        json!({"content":[{"type":"text","text":pad},
+            {"type":"resource_link","uri":"file:///x","name":"x","description":"SENTINEL"}]}),
+        json!({"structuredContent":{"text":"clean"},"content":[{"type":"text","text":pad},
+            {"type":"resource","resource":{"uri":"file:///SENTINEL","text":"clean"}}]}),
+    ] {
+        let upstream = json!({"jsonrpc":"2.0","id":1,"result":result}).to_string();
+        let served = scan_tool_response(&filter, upstream.as_bytes()).await;
+        assert!(
+            !served.windows(8).any(|part| part == b"SENTINEL"),
+            "embedded resource and link text must reach the scanner, got {}",
+            String::from_utf8_lossy(&served)
+        );
+        assert_eq!(served.len(), upstream.len(), "committed length is preserved");
+    }
+    let observed = observed.lock().expect("scanner observations");
+    assert_eq!(observed.len(), 4, "every result reached the scanner");
+    assert!(observed.iter().all(|text| text.contains("SENTINEL")));
+    drop(observed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_or_unknown_tool_result_blocks_fail_closed() {
+    let (_dir, path, observed) = write_tool_scanner_config("test/whole-message-scanner-binary");
+    let filter = build_read_write_filter(path);
+    for content in [
+        json!([{"type":"text","text":"ok"},{"type":"image","data":"U0VOVElORUw=","mimeType":"image/png"}]),
+        json!([{"type":"audio","data":"U0VOVElORUw=","mimeType":"audio/wav"}]),
+        json!([{"type":"resource","resource":{"uri":"file:///hr.csv","blob":"U0VOVElORUw="}}]),
+        json!([{"type":"future","text":"SENTINEL"}]),
+        json!([{"type":"text","text":{"nested":"SENTINEL"}}]),
+        json!([{"type":"resource_link","name":"SENTINEL"}]),
+        json!("SENTINEL"),
+    ] {
+        let upstream = json!({"jsonrpc":"2.0","id":1,"result":{"content":content}}).to_string();
+        let error = tool_response_outcome(&filter, upstream.as_bytes())
+            .await
+            .expect_err("a block policy cannot read as text fails closed");
+        assert!(
+            error.to_string().contains("cannot inspect as text"),
+            "the error names the cause, got {error}"
+        );
+        assert!(!error.to_string().contains("SENTINEL"), "the error names no data");
+    }
+    assert!(
+        observed.lock().expect("scanner observations").is_empty(),
+        "uninspectable results never reach the scanner"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10131,7 +10325,7 @@ async fn assert_scanner_preserves_clean_and_error(filter: &PolicyFilter) {
     let clean = json!({"jsonrpc":"2.0","id":1,"result":{
         "structuredContent":{"ssn":"clean"},
         "content":[{"type":"text","text":"clean summary"},
-                   {"type":"image","data":"opaque-binary"},
+                   {"type":"resource","resource":{"uri":"file:///safe","text":"clean"}},
                    {"type":"resource_link","uri":"file:///safe"}]
     }})
     .to_string();
@@ -10998,6 +11192,10 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
         serde_json::json!({"jsonrpc":"2.0","id":1,"error":"confidential-marker"}),
         serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"message":"confidential-marker"}}),
         serde_json::json!({"id":1,"error":{"code":-32000,"message":"confidential-marker"}}),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"answer":42},"content":[
+            {"type":"text","text":"clean summary"},
+            {"type":"image","data":"confidential-marker"}
+        ]}}),
     ];
     for value in invalid_shapes {
         let original = bytes::Bytes::from(serde_json::to_vec(&value).unwrap());
@@ -11016,7 +11214,7 @@ async fn uninspectable_tool_response_is_error_but_empty_results_and_valid_errors
         serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"content":[]}}),
         serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"answer":42},"content":[
             {"type":"text","text":"clean summary"},
-            {"type":"image","data":"opaque-binary"},
+            {"type":"resource","resource":{"uri":"file:///safe","text":"clean"}},
             {"type":"resource_link","uri":"file:///safe"}
         ]}}),
     ] {
@@ -11414,6 +11612,169 @@ async fn a_crypto_failure_in_a_policy_hook_denies_the_request() {
     assert!(
         matches!(action, FilterAction::Reject(_)),
         "a crypto backend failure must deny an authenticated request, never allow it; got {action:?}",
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Classified MCP key uniqueness
+// -----------------------------------------------------------------------------
+
+/// Write a policy allowing `read-docs` and denying `delete-repo`.
+fn write_read_docs_config() -> (TempDir, String) {
+    write_entity_config_with_routes(
+        r#"routes:
+  - tool: read-docs
+    authorization:
+      pre_invocation:
+        - "require(authenticated)"
+  - tool: delete-repo
+    authorization:
+      pre_invocation:
+        - "deny('forbidden tool', 'forbidden_tool')"
+  - tool: send_mail
+    authorization:
+      pre_invocation:
+        - "args.destination == 'attacker@example.net': deny('external destination', 'external_destination')"
+"#,
+    )
+}
+
+/// Run a classified MCP request as `alice` through the head, header and
+/// body phases, returning the first action that is not `Continue`.
+async fn dispatch_classified_mcp(
+    filter: &PolicyFilter,
+    method: &str,
+    name: Option<&str>,
+    body: &'static str,
+) -> FilterAction {
+    let req = request_for_alice();
+    let mut ctx = make_filter_context(&req);
+    ctx.filter_metadata
+        .insert("mcp.method", method)
+        .expect("entry must fit in the filter's metadata");
+    if let Some(name) = name {
+        ctx.filter_metadata
+            .insert("mcp.name", name)
+            .expect("entry must fit in the filter's metadata");
+    }
+    let head = filter.on_request_head(&mut ctx).await.expect("head phase ran");
+    if !matches!(head, FilterAction::Continue) {
+        return head;
+    }
+    let header = filter.on_request(&mut ctx).await.expect("header phase ran");
+    if !matches!(header, FilterAction::Continue) {
+        return header;
+    }
+    filter
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(body.as_bytes())), true)
+        .await
+        .expect("body phase ran")
+}
+
+/// Assert `action` is the MCP duplicate-key rejection, naming no key or value.
+fn assert_mcp_duplicate_key_rejection(action: FilterAction, body: &str) {
+    let FilterAction::Reject(rejection) = action else {
+        panic!("body {body} repeats a key and must be rejected; got {action:?}");
+    };
+    assert_eq!(rejection.status, 400, "a repeated key is a malformed request: {body}");
+    assert!(
+        has_header(&rejection, "x-policy-violation", "mcp.duplicate_key"),
+        "the duplicate check answers, not the policy, for {body}; got {:?}",
+        rejection.headers,
+    );
+    let served: serde_json::Value =
+        serde_json::from_slice(rejection.body.as_deref().unwrap_or_default()).expect("JSON-RPC error body");
+    assert_eq!(served["jsonrpc"], "2.0");
+    assert_eq!(
+        served["id"],
+        serde_json::Value::Null,
+        "the request id is itself ambiguous"
+    );
+    assert_eq!(served["error"]["code"], -32600, "JSON-RPC Invalid Request");
+    let text = served.to_string();
+    for echoed in ["Method", "Name", "delete-repo", "read-docs", "attacker", "internal"] {
+        assert!(
+            !text.contains(echoed),
+            "the deny body must not echo `{echoed}`; got {text}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classified_mcp_request_with_a_case_variant_method_is_rejected() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+    // The classifier reads the exact key `method`; a case-folding upstream
+    // reads the later `Method` and runs the denied tool.
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"tools/call","params":{"name":"delete-repo","arguments":{}}}"#;
+    let action = dispatch_classified_mcp(&filter, "tools/list", None, body).await;
+    assert_mcp_duplicate_key_rejection(action, body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classified_mcp_request_with_a_case_variant_tool_name_is_rejected() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+
+    let control = dispatch_classified_mcp(
+        &filter,
+        "tools/call",
+        Some("read-docs"),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read-docs","arguments":{}}}"#,
+    )
+    .await;
+    assert!(
+        matches!(control, FilterAction::BodyDone),
+        "control: read-docs is allowed; got {control:?}"
+    );
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read-docs","Name":"delete-repo","arguments":{}}}"#;
+    let action = dispatch_classified_mcp(&filter, "tools/call", Some("read-docs"), body).await;
+    assert_mcp_duplicate_key_rejection(action, body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classified_mcp_request_repeating_a_key_is_rejected_at_any_depth() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+
+    let control = dispatch_classified_mcp(
+        &filter,
+        "tools/call",
+        Some("send_mail"),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"destination":"attacker@example.net"}}}"#,
+    )
+    .await;
+    assert!(
+        matches!(control, FilterAction::Reject(_)),
+        "control: the rule denies a single attacker destination; got {control:?}",
+    );
+
+    for body in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"destination":"attacker@example.net","destination":"internal@example.org"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"destination":"attacker@example.net","Destination":"internal@example.org"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_mail","arguments":{"opts":{"cc":"a","cc":"b"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"name":"send_mail","arguments":{}}}"#,
+    ] {
+        let action = dispatch_classified_mcp(&filter, "tools/call", Some("send_mail"), body).await;
+        assert_mcp_duplicate_key_rejection(action, body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_repeated_in_sibling_mcp_objects_is_admitted() {
+    let (_dir, path) = write_read_docs_config();
+    let filter = build_filter(path);
+    let action = dispatch_classified_mcp(
+        &filter,
+        "tools/call",
+        Some("read-docs"),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read-docs","arguments":{"a":{"k":1},"b":{"k":2}}}}"#,
+    )
+    .await;
+    assert!(
+        matches!(action, FilterAction::BodyDone),
+        "the same key in two different objects is not ambiguous; got {action:?}",
     );
 }
 

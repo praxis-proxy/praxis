@@ -337,6 +337,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
 
+### Security
+
+- A `policy` with entity routes refuses a classified MCP request whose body
+  repeats a JSON object key at any depth, including keys that differ only in
+  case, with HTTP 400, violation `mcp.duplicate_key` and a JSON-RPC `-32600`
+  error. A classifier or a case-folding or first-wins upstream could
+  otherwise act on a method, tool name or argument that policy never judged.
+  The check runs whether or not the policy has `llm:` routes.
+- `policy` tool response rules, scanners and `post_invocation` steps now read
+  embedded `resource` text in `tools/call` results as result data, and the
+  resource URI and MIME type and `resource_link` fields as message text. They
+  read only `text` blocks before, so data in an embedded resource shipped
+  unchecked. When a tool response hook exists, a result with an `image`,
+  `audio` or embedded `blob` block, an unknown block type, or a `content`
+  that is not a list is uninspectable and fails under `failure_mode`, as
+  uninspectable prompt and resource responses already do. Tools that return
+  media under a tool response rule need `failure_mode: open` or no response
+  rule.
+- A `policy` with `tool:`, `prompt:` or `resource:` routes under
+  `body_access: read_only` now holds the request body until admission
+  completes. It streamed chunks to the upstream while the entity decision
+  waited for the end of the body, relying on the protocol classifier to
+  buffer, so with no classifier on the request (such as
+  `require_protocol_metadata: false`, or a classifier scoped by `conditions`)
+  part of a denied request had already been sent. The hold is bounded by
+  `max_buffer_bytes`, or `llm.max_request_bytes` when the policy has `llm:`
+  routes; a larger body gets HTTP 413. The policy now decides in
+  the body pre-read, before any request-phase hook, so a custom classifier
+  must tag the request in its body phase, ahead of `policy`, as the bundled
+  ones do. Policies with only `global:` and `http:` rules still stream.
+- The `policy` filter read a request body as raw bytes whatever its
+  `Content-Encoding`, so with `llm.require_model: false` or
+  `require_protocol_metadata: false` a compressed body hid its model or tool
+  from policy while the upstream could decode it. On a policy with entity or
+  `llm:` routes, a request whose `Content-Encoding` is not `identity` now
+  receives HTTP 415 (`policy.unsupported_content_encoding`). Request header
+  values with bytes that are not visible ASCII were dropped from what policy
+  saw but still forwarded. They are now read as UTF-8, invalid bytes
+  replaced by U+FFFD, so every header line stays visible to rules.
+
 ## [0.9.0-beta] - 2026-12-14
 
 This beta is for testing ahead of 0.9.0. In a same-host benchmark, a request
