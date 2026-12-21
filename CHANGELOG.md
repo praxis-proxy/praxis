@@ -19,6 +19,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Health-based failover for inline `load_balancer` and `tcp_load_balancer`
+  clusters, behind the experimental `fallback-cluster` Cargo feature (off by
+  default): `fallback_cluster` names another cluster in the same
+  filter-local `clusters:` list, and when every endpoint of the routed
+  cluster is unhealthy the load balancer routes to that fallback (which
+  serves in panic mode when it is down too). Failover is single-hop; the
+  fallback target must not declare a `fallback_cluster` of its own. Both
+  clusters must have a matching top-level `health_check` declaration with
+  the same endpoint set. Records the routed cluster as the
+  `lb.fallback_from` filter metadata and as `fallback_from` in
+  `tcp_access_log` records, and adds the `praxis_lb_fallback_total` metric.
+  See `docs/operating/health-checking.md`.
+  Embedders validating outbound chains can check `fallback_cluster` with the
+  new `validate_chain_entries_inline_clusters_with_declarations`, which also
+  takes the top-level `clusters:`; `validate_chain_entries_inline_clusters`
+  keeps its signature and does not check `fallback_cluster`. Pipeline
+  validation rejects `credential_injection` ahead of a load balancer that can
+  fail over, and the load balancer answers 503 rather than fail over with a
+  credential queued for the routed cluster. It also rejects a
+  `circuit_breaker` for a routed cluster ahead of such a load balancer, and
+  warns when the breaker covers only the fallback. `sticky_sessions` reads the
+  session key with the effective cluster's config after a failover.
+
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,
   escapes of unreserved characters decoded, other escapes in uppercase hex,
@@ -145,6 +168,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `..Default::default()` in snapshot literals shared across feature sets.
 
 ### Changed
+
+- **Breaking:** `TcpFilterContext` now carries `fallback_from`, the routed
+  cluster when `tcp_load_balancer` failed a connection over to its
+  `fallback_cluster`; custom struct-literal constructors must set it to
+  `None`.
+- **Breaking:** with the `fallback-cluster` feature on, `Cluster` carries
+  `fallback_cluster`; custom struct-literal constructors must set it to
+  `None` (or build clusters with `Cluster::with_defaults`).
 
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.
@@ -445,29 +476,6 @@ pipeline that routes and adds one header took about 360 ns, up from about
   buffered or streaming delivery for one callout without a mode-selecting chain
   filter (#1731). Chain filters cannot override it, and staging streaming on a
   chain that buffers response bodies fails the callout.
-
-- Health-based failover for inline `load_balancer` and `tcp_load_balancer`
-  clusters, behind the experimental `fallback-cluster` Cargo feature (off by
-  default): `fallback_cluster` names another cluster in the same
-  filter-local `clusters:` list, and when every endpoint of the routed
-  cluster is unhealthy the load balancer routes to that fallback (which
-  serves in panic mode when it is down too). Failover is single-hop; the
-  fallback target must not declare a `fallback_cluster` of its own. Both
-  clusters must have a matching top-level `health_check` declaration with
-  the same endpoint set. Records the routed cluster as the
-  `lb.fallback_from` filter metadata and as `fallback_from` in
-  `tcp_access_log` records, and adds the `praxis_lb_fallback_total` metric.
-  See `docs/operating/health-checking.md`.
-  Embedders validating outbound chains can check `fallback_cluster` with the
-  new `validate_chain_entries_inline_clusters_with_declarations`, which also
-  takes the top-level `clusters:`; `validate_chain_entries_inline_clusters`
-  keeps its signature and does not check `fallback_cluster`. Pipeline
-  validation rejects `credential_injection` ahead of a load balancer that can
-  fail over, and the load balancer answers 503 rather than fail over with a
-  credential queued for the routed cluster. It also rejects a
-  `circuit_breaker` for a routed cluster ahead of such a load balancer, and
-  warns when the breaker covers only the fallback. `sticky_sessions` reads the
-  session key with the effective cluster's config after a failover.
 
 - With `chain-binding`, participating HTTP filters can bind a named or
   inline `outbound_chain` per instance. CloudEvents delivery supports the
@@ -881,13 +889,6 @@ pipeline that routes and adds one header took about 360 ns, up from about
   constructors must initialize it to `None`. Built-in TCP load balancing
   retains each acquired endpoint claim through timeout and cancellation
   cleanup.
-- **Breaking:** `TcpFilterContext` now carries `fallback_from`, the routed
-  cluster when `tcp_load_balancer` failed a connection over to its
-  `fallback_cluster`; custom struct-literal constructors must set it to
-  `None`.
-- **Breaking:** with the `fallback-cluster` feature on, `Cluster` carries
-  `fallback_cluster`; custom struct-literal constructors must set it to
-  `None` (or build clusters with `Cluster::with_defaults`).
 - Praxis uses the published 0.11.4 crates for its Pingora fork. Consumers
   can resolve these dependencies directly from crates.io.
 - **Breaking:** `HttpFilterContext::filter_metadata` is now a
