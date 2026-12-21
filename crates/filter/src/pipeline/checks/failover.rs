@@ -8,7 +8,10 @@
 //! request after a failover. These checks reject (or warn about) such filters
 //! on any path that reaches the load balancer.
 
-use std::{cell::Cell, collections::BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, HashMap},
+};
 
 use super::{PipelineFilter, RejoinTarget, ResolvedBranch, control_flow::always_answers};
 
@@ -109,8 +112,8 @@ fn breaker_covers(pf: &PipelineFilter, cluster: &str) -> bool {
 
 /// Filters to look for: does a `sink` run after a `source` on some path?
 struct Precedence<'a> {
-    /// Upper bound on visits to each top-level filter.
-    visits: Vec<u32>,
+    /// Upper bound on attempts at each re-entry branch, by name.
+    attempts: HashMap<&'a str, u32>,
     /// Filter whose effect may carry forward.
     source: &'a dyn Fn(&PipelineFilter) -> bool,
     /// Filter that must not run after a source.
@@ -124,12 +127,12 @@ struct Precedence<'a> {
 impl<'a> Precedence<'a> {
     /// Look for `sink` filters running after `source` filters.
     fn new(
-        filters: &[PipelineFilter],
+        filters: &'a [PipelineFilter],
         source: &'a dyn Fn(&PipelineFilter) -> bool,
         sink: &'a dyn Fn(&PipelineFilter) -> bool,
     ) -> Self {
         Self {
-            visits: visit_limits(filters),
+            attempts: reentry_attempts(filters),
             source,
             sink,
             record: Cell::new(false),
@@ -222,7 +225,7 @@ fn continuing_branches(pf: &PipelineFilter) -> Option<impl Iterator<Item = &Reso
         !answering
             || branch.condition.as_ref().is_none_or(|condition| {
                 crate::matches_filter_result(
-                    &std::collections::HashMap::new(),
+                    &HashMap::new(),
                     &condition.filter_name,
                     &condition.key,
                     &condition.matcher,
@@ -256,6 +259,32 @@ fn visit_limits(filters: &[PipelineFilter]) -> Vec<u32> {
     visits
 }
 
+/// Upper bound on attempts at each re-entry branch. The executor counts them
+/// by branch name, so every expansion of a named chain shares one budget.
+fn reentry_attempts(filters: &[PipelineFilter]) -> HashMap<&str, u32> {
+    let mut attempts = HashMap::new();
+    for (host, visits) in filters.iter().zip(visit_limits(filters)) {
+        count_attempts(host, visits, &mut attempts);
+    }
+    attempts
+}
+
+/// Add the re-entry attempts made while `host` is visited `visits` times.
+fn count_attempts<'a>(host: &'a PipelineFilter, visits: u32, attempts: &mut HashMap<&'a str, u32>) {
+    for branch in continuing_branches(host).into_iter().flatten() {
+        let mut runs = visits;
+        // The executor enforces the limit only on branches that re-enter.
+        if matches!(branch.rejoin, RejoinTarget::ReEnter(_)) {
+            let count = attempts.entry(branch.name.as_ref()).or_default();
+            *count = count.saturating_add(visits);
+            runs = branch.max_iterations.map_or(visits, |limit| visits.min(limit));
+        }
+        for pf in &branch.filters {
+            count_attempts(pf, runs, attempts);
+        }
+    }
+}
+
 /// Outgoing `(target, source_may_have_run)` edges of a top-level filter.
 fn top_level_edges(
     index: usize,
@@ -272,10 +301,9 @@ fn top_level_edges(
     let Some(branches) = continuing_branches(pf) else {
         return;
     };
-    let visits = precedence.visits.get(index).copied().unwrap_or(1);
     let mut carry = seen_in || (precedence.source)(pf);
     for branch in branches {
-        let branch_seen = chain_exit(branch, carry, precedence, visits);
+        let branch_seen = chain_exit(branch, carry, precedence);
         match branch.rejoin {
             RejoinTarget::Next => match branch_seen {
                 Some(seen) => carry = seen,
@@ -299,18 +327,13 @@ fn top_level_edges(
 
 /// State at the end of a branch sub-chain entered with `seen_in`, or `None`
 /// when every path through it ends the request.
-fn chain_exit(branch: &ResolvedBranch, seen_in: bool, precedence: &Precedence<'_>, visits: u32) -> Option<bool> {
-    // The executor enforces the limit only on branches that re-enter.
-    let visits = match (&branch.rejoin, branch.max_iterations) {
-        (RejoinTarget::ReEnter(_), Some(limit)) => visits.min(limit),
-        _ => visits,
-    };
+fn chain_exit(branch: &ResolvedBranch, seen_in: bool, precedence: &Precedence<'_>) -> Option<bool> {
     let mut carry = seen_in;
     for pf in &branch.filters {
         flag_sink(pf, carry, precedence);
         let skipped = (!pf.conditions.is_empty()).then_some(carry);
         let entry = carry || (precedence.source)(pf);
-        carry = join(skipped, nested_branches_exit(pf, entry, precedence, visits))?;
+        carry = join(skipped, nested_branches_exit(pf, entry, precedence))?;
     }
     Some(carry)
 }
@@ -318,12 +341,12 @@ fn chain_exit(branch: &ResolvedBranch, seen_in: bool, precedence: &Precedence<'_
 /// State leaving a nested host, or `None` when every path ends the request.
 /// Nested `SkipTo`/`ReEnter` continue at the next filter; a nested `Terminal`
 /// ends the path.
-fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precedence<'_>, visits: u32) -> Option<bool> {
+fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precedence<'_>) -> Option<bool> {
     let mut carry = Some(entry);
     let mut exit = None;
     for branch in continuing_branches(host)? {
         let Some(current) = carry else { break };
-        let branch_seen = chain_exit(branch, current, precedence, visits);
+        let branch_seen = chain_exit(branch, current, precedence);
         match branch.rejoin {
             RejoinTarget::Next if branch.condition.is_none() => carry = branch_seen,
             RejoinTarget::Next => carry = join(carry, branch_seen),
@@ -336,8 +359,9 @@ fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precede
                 exit = join(exit, branch_seen);
                 // Once the limit is spent, the executor skips this branch
                 // before running its filters and tries the next sibling.
+                let attempts = precedence.attempts.get(branch.name.as_ref()).copied().unwrap_or(0);
                 let exhaustible = matches!(branch.rejoin, RejoinTarget::ReEnter(_))
-                    && branch.max_iterations.is_some_and(|limit| visits > limit);
+                    && branch.max_iterations.is_some_and(|limit| attempts > limit);
                 if !exhaustible && branch.condition.is_none() {
                     carry = None;
                 }
@@ -475,18 +499,44 @@ mod tests {
         }
     }
 
+    /// A host whose re-entry branch `name` hides a breaker until it is spent.
+    fn breaker_behind_reentry(name: &str) -> PipelineFilter {
+        let mut reenter = make_branch_with_filters(name, vec![]);
+        reenter.rejoin = RejoinTarget::ReEnter(0);
+        reenter.max_iterations = Some(1);
+        let breaker = make_branch_with_filters("later", vec![noop_filter("circuit_breaker")]);
+        let mut host = noop_filter("request_id");
+        host.branches.extend([reenter, breaker]);
+        host
+    }
+
+    #[test]
+    fn copies_of_a_named_branch_share_one_reentry_limit() {
+        let wrap = |filters| {
+            let mut host = noop_filter("wrapper");
+            host.branches.push(make_branch_with_filters("outer", filters));
+            host
+        };
+        for (second, reaches) in [("retry", true), ("other", false)] {
+            let copies = || (breaker_behind_reentry("retry"), breaker_behind_reentry(second));
+            let (first, last) = copies();
+            let one_host = vec![wrap(vec![first, last])];
+            let (first, last) = copies();
+            let two_hosts = vec![wrap(vec![first]), wrap(vec![last])];
+            for mut path in [one_host, two_hosts] {
+                path.push(noop_filter("load_balancer"));
+                let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                    pf.filter.name() == "load_balancer"
+                });
+                assert_eq!(hit, reaches, "second copy named {second}");
+            }
+        }
+    }
+
     #[test]
     fn a_limit_on_a_forward_branch_does_not_bound_nested_reentry() {
         for rejoin in [RejoinTarget::Next, RejoinTarget::SkipTo(1)] {
-            let mut reenter = make_branch_with_filters("retry", vec![]);
-            reenter.rejoin = RejoinTarget::ReEnter(0);
-            reenter.max_iterations = Some(1);
-            let mut nested = noop_filter("request_id");
-            nested.branches.push(reenter);
-            nested
-                .branches
-                .push(make_branch_with_filters("later", vec![noop_filter("circuit_breaker")]));
-            let mut forward = make_branch_with_filters("forward", vec![nested]);
+            let mut forward = make_branch_with_filters("forward", vec![breaker_behind_reentry("retry")]);
             forward.rejoin = rejoin;
             forward.max_iterations = Some(1);
             let mut host = noop_filter("wrapper");
