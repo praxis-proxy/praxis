@@ -642,6 +642,10 @@ fn build_server_conf(shutdown_timeout_secs: u64, threads: usize, runtime: &Runti
         // handler still starts at most `MAX_ATTEMPTS_PER_REQUEST` attempts.
         max_retries: usize::try_from(crate::connectivity::dial::MAX_UPSTREAM_ATTEMPTS).unwrap_or(usize::MAX),
         threads,
+        // Praxis never starts in upgrade mode, so nothing it runs receives the
+        // listeners Pingora sends on SIGQUIT. An empty path fails that send
+        // instead of offering them on the shared `/tmp/pingora_upgrade.sock`.
+        upgrade_sock: String::new(),
         work_stealing: runtime.work_stealing,
         ..ServerConf::default()
     };
@@ -720,6 +724,10 @@ mod tests {
             server.configuration.graceful_shutdown_timeout_seconds,
             Some(25),
             "drain should get the remainder of the shutdown timeout"
+        );
+        assert!(
+            server.configuration.upgrade_sock.is_empty(),
+            "listeners must not be offered on Pingora's shared default upgrade socket"
         );
     }
 

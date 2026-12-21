@@ -2725,7 +2725,8 @@ async fn bodyless_request_without_credentials_is_denied_on_entity_policy() {
 
 /// An entity-bound method without its entity name cannot select the
 /// route-scoped resolver. The filter must reject instead of admitting the
-/// request with neither authorization nor a trusted identity projection.
+/// request with neither authorization nor a trusted identity projection, and
+/// report the client's invalid name as a 400 JSON-RPC error.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -2753,14 +2754,23 @@ async fn missing_entity_name_rejects_after_successful_identity_gate() {
         .insert("mcp.method", "tools/call")
         .expect("entry must fit in the filter's metadata");
 
+    let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bad\u0001name"}}"#;
     let action = filter
-        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::new()), true)
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from_static(body)), true)
         .await
         .expect("body policy ran");
+    let FilterAction::Reject(rejection) = &action else {
+        panic!("missing entity name must reject fail-closed; got {action:?}");
+    };
+    assert_eq!(rejection.status, 400, "an invalid entity name is a client error");
     assert!(
-        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
-        "missing entity name must reject fail-closed; got {action:?}",
+        has_header(rejection, "X-Policy-Violation", "mcp.invalid_name"),
+        "violation code should name the invalid entity name: {:?}",
+        rejection.headers,
     );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(rejection.body.as_ref().expect("rejection body")).expect("JSON-RPC error body");
+    assert_eq!(envelope["id"], 7, "the error should keep the request id");
     assert!(
         ctx.extensions.get::<AuthenticatedIdentity>().is_none(),
         "failed entity resolution must not publish authenticated identity",

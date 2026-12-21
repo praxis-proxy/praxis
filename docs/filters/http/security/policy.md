@@ -123,6 +123,8 @@ On a policy with `llm:` routes, a bodyless request (a `GET`, `HEAD`, `OPTIONS`, 
 
 On a policy with `llm:` routes, any request body without `mcp.method` metadata that repeats a key within one JSON object, at any depth, including keys that differ only in case, receives HTTP 400 with violation code `llm.duplicate_key` before any authorization rule runs, since backends disagree on which copy wins. This covers bodies with no `model` and unclaimed JSON-RPC envelopes too. The response names neither the key nor any value. A body that is not valid JSON is not refused for being malformed: it carries no usable `model`, so it is handled like any other body without one.
 
+An MCP call that names a tool, prompt or resource, such as `tools/call`, whose classified request carries no `mcp.name` (the classifier found no valid name) receives HTTP 400 with violation code `mcp.invalid_name`, as a JSON-RPC error carrying the request `id`.
+
 A lone differently cased field such as `Tools` is not a duplicate. `llm.request` keeps the wire spelling, so a rule checking only `tools` will not see `Tools`. If an upstream accepts such aliases, cover them explicitly in policy or require canonical field spelling at its boundary.
 
 The `cmf.llm_input` message includes Anthropic document titles, context, and inline text, in that order. Search results contribute title, source, and content. This includes blocks inside tool results. Document URL and file references and base64 data are skipped.

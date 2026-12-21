@@ -241,6 +241,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The Pingora server configuration that Praxis builds, including the one
+  `build_http_server` returns to embedders, no longer offers the listening
+  sockets on Pingora's shared default upgrade socket
+  (`/tmp/pingora_upgrade.sock`) on `SIGQUIT` (#1900).
+
+- A `policy` filter refuses an MCP call that names a tool, prompt or resource
+  but carries no valid name (no `mcp.name` metadata) with HTTP 400 and
+  violation code `mcp.invalid_name`, as a JSON-RPC error. Before, it answered
+  HTTP 500 with `config.missing_protocol_metadata`.
+
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
   beside delegation or routed credentials, and a header credential there is
