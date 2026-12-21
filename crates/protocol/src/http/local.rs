@@ -71,7 +71,11 @@ pub trait LocalTransport: Send {
     /// partial read progress in the transport. The next call resumes the read
     /// so each payload byte is returned exactly once.
     async fn read_body(&mut self) -> Result<Option<Bytes>, FilterError>;
-    /// Commit final headers. Any error may mean partial commitment.
+    /// Commit final headers.
+    ///
+    /// If `accept_body` left a `100 Continue` write unfinished, return an error
+    /// without committing any final headers. Other errors may indicate partial
+    /// commitment.
     async fn write_head(&mut self, head: &Response) -> Result<(), FilterError>;
     /// Await downstream backpressure before another source pull.
     async fn write_body(&mut self, chunk: Bytes) -> Result<(), FilterError>;
