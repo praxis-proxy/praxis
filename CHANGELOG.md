@@ -30,7 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `fallback_cluster` of its own. Both clusters must have a matching top-level
   `health_check` declaration with the same endpoint set. Records the routed cluster as the
   `lb.fallback_from` filter metadata when the metadata map has room, in the
-  `metadata.lb.fallback_from` access-log field, and as `fallback_from` in
+  `metadata.lb.fallback_from` access-log field when `fields` lists it (it is
+  not a default field), and as `fallback_from` in
   `tcp_access_log` records, and adds the `praxis_lb_fallback_total` metric.
   See `docs/operating/health-checking.md`.
   Embedders validating outbound chains can check `fallback_cluster` with the
