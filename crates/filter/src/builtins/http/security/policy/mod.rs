@@ -115,10 +115,13 @@
 //! JSON-object responses. For final successful body-bearing responses declaring
 //! an application JSON media type, nonempty malformed or non-object content
 //! is withheld; unsupported encodings are rejected before the final headers
-//! are committed. A provider can omit or relabel the media type, so this is
-//! a declared-format contract rather than proof of every output format.
-//! The filter rejects a body-bearing upstream SSE response before sending
-//! any event when the model has an output check that needs a complete response.
+//! are committed. When the model has an output check that needs a complete
+//! response, the same applies to every other media type except binary audio,
+//! image and video, which pass through uninspected. The filter also rejects a
+//! body-bearing upstream SSE response for such a model before sending any
+//! event. A provider can still relabel output as binary media, and a JSON
+//! object of an unrecognized shape is judged only on the text the projection
+//! below extracts, so this remains a declared-format contract.
 //! Output text projection covers Chat and legacy choices,
 //! Chat function arguments, Responses message text and function arguments,
 //! and Anthropic top-level content; it does not inspect arbitrary JSON fields.
