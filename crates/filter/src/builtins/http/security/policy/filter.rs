@@ -407,6 +407,15 @@ pub(super) enum ResponseCustomState {
 /// `global.defaults.http` or an `http:` route; other placements fail to load.
 /// See [Header assertions].
 ///
+/// At load, `policy` warns when an authentication resolver reads a credential
+/// from a header outside `global.assertions.request`. The check includes
+/// conditional authentication branches. A delegator removes caller credentials
+/// only when it attaches a token. Before stripping a header, check whether
+/// delegation writes to it. Request assertions and later filters can also
+/// remove the delegated token. If delegation does not use that header, add it
+/// to `global.assertions.request.strip`. With `dispatch: hooks`, use
+/// `request_remove` in a `headers` filter after `policy`.
+///
 /// Request correlation is captured at this filter's first head, request, or body
 /// callback and reused in response hooks. `request.trace_id` prefers the
 /// exported root HTTP request span's trace ID, published when the `otel`
@@ -1220,6 +1229,7 @@ impl PolicyFilter {
             Self::warn_on_inference_gaps(&policy_config, &cfg, llm_post);
         }
         Self::warn_on_inert_inference_defaults(&policy_config, llm_routes);
+        super::credential_warning::warn_on_forwarded_credentials(&policy_config);
         warn_on_rate_limits(&policy_config, &cfg.config_path);
         Self::warn_on_entity_response_gaps(&cfg, mcp_post_tool, mcp_post_prompt_resource);
 

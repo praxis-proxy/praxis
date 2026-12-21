@@ -103,6 +103,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   headers, with Reset in seconds and only when the engine supplies it
   (#1758). Header names outside these three and invalid values are dropped.
 
+- The `policy` filter warns at load when an authentication resolver reads
+  a credential from a header outside `global.assertions.request` (#1384).
+
 - A `policy` filter's `authentication:` list can choose its resolvers per
   request (praxis-proxy/policy#379). A `when:`/`do:` step runs its resolvers
   only when an APL or CEL condition on the request holds, and a
