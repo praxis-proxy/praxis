@@ -7,6 +7,9 @@
 //! `fallback_cluster` sees the routed cluster, not the one that serves the
 //! request after a failover. These checks reject (or warn about) such filters
 //! on any path that reaches the load balancer.
+//!
+//! The checks consider every path the branch executor can take. Where only the
+//! exact number of loop passes makes an order safe, they may still reject it.
 
 use std::{
     cell::Cell,
@@ -239,6 +242,39 @@ fn continuing_branches(pf: &PipelineFilter) -> Option<impl Iterator<Item = &Reso
     }))
 }
 
+/// Whether every request that starts `branch` ends inside it.
+fn always_ends(branch: &ResolvedBranch) -> bool {
+    branch.filters.iter().any(nested_filter_ends)
+}
+
+/// Whether every request reaching this filter inside a branch ends there.
+fn nested_filter_ends(pf: &PipelineFilter) -> bool {
+    if !pf.conditions.is_empty() {
+        return false;
+    }
+    let Some(branches) = continuing_branches(pf) else {
+        return true;
+    };
+    for branch in branches {
+        let ends = always_ends(branch);
+        if ends_siblings(branch, ends) {
+            return ends || matches!(branch.rejoin, RejoinTarget::Terminal);
+        }
+        // A jump out of a nested branch continues at the next filter.
+        if matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::ReEnter(_)) && !ends {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether no later branch of the same host runs once `branch` is tried.
+/// `ends` is [`always_ends`] for `branch`. A spent `ReEnter` is skipped, which
+/// leaves its siblings a chance, but one that always ends is never spent.
+fn ends_siblings(branch: &ResolvedBranch, ends: bool) -> bool {
+    branch.condition.is_none() && (ends || matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal))
+}
+
 /// Only a top-level backward jump can revisit a nested host. Each such
 /// branch has one shared budget across all visits to its enclosing filter.
 /// Loops on hosts whose `reachable` state is `None` never run.
@@ -250,6 +286,7 @@ fn visit_limits(filters: &[PipelineFilter], reachable: &[Option<bool>]) -> Vec<u
         };
         for branch in branches {
             if let RejoinTarget::ReEnter(start) = branch.rejoin
+                && !always_ends(branch)
                 && let Some(span) = visits.get_mut(start..=index)
             {
                 let budget = branch.max_iterations.unwrap_or(u32::MAX);
@@ -257,7 +294,7 @@ fn visit_limits(filters: &[PipelineFilter], reachable: &[Option<bool>]) -> Vec<u
                     *count = count.saturating_add(budget);
                 }
             }
-            if branch.condition.is_none() && matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal) {
+            if ends_siblings(branch, always_ends(branch)) {
                 break;
             }
         }
@@ -290,11 +327,11 @@ fn count_attempts<'a>(host: &'a PipelineFilter, visits: u32, attempts: &mut Hash
         }
         for pf in &branch.filters {
             count_attempts(pf, runs, attempts);
-            if pf.conditions.is_empty() && continuing_branches(pf).is_none() {
+            if nested_filter_ends(pf) {
                 break;
             }
         }
-        if branch.condition.is_none() && matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal) {
+        if ends_siblings(branch, always_ends(branch)) {
             break;
         }
     }
@@ -319,12 +356,11 @@ fn top_level_edges(
     let mut carry = seen_in || (precedence.source)(pf);
     for branch in branches {
         let branch_seen = chain_exit(branch, carry, precedence);
+        if branch_seen.is_none() && branch.condition.is_none() {
+            return;
+        }
         match branch.rejoin {
-            RejoinTarget::Next => match branch_seen {
-                Some(seen) => carry = seen,
-                None if branch.condition.is_none() => return,
-                None => {},
-            },
+            RejoinTarget::Next => carry = branch_seen.unwrap_or(carry),
             RejoinTarget::Terminal if branch.condition.is_none() => return,
             RejoinTarget::Terminal => {},
             RejoinTarget::SkipTo(target) | RejoinTarget::ReEnter(target) => {
@@ -377,7 +413,7 @@ fn nested_branches_exit(host: &PipelineFilter, entry: bool, precedence: &Precede
                 let attempts = precedence.attempts.get(branch.name.as_ref()).copied().unwrap_or(0);
                 let exhaustible = matches!(branch.rejoin, RejoinTarget::ReEnter(_))
                     && branch.max_iterations.is_some_and(|limit| attempts > limit);
-                if !exhaustible && branch.condition.is_none() {
+                if branch.condition.is_none() && (!exhaustible || branch_seen.is_none()) {
                     carry = None;
                 }
             },
@@ -392,7 +428,82 @@ mod tests {
         super::tests::{conditional_branch, make_branch_with_filters, make_condition, make_terminal_branch},
         *,
     };
-    use crate::pipeline::test_filters::{credential_binder, credential_injector, fallback_lb, noop_filter};
+    use crate::pipeline::test_filters::{
+        credential_binder, credential_injector, fallback_lb, noop_filter,
+    };
+
+    #[test]
+    fn branches_after_an_answering_sibling_do_not_spend_a_shared_reentry_limit() {
+        for conditional in [false, true] {
+            let mut answer = noop_filter("static_response");
+            if conditional {
+                answer.conditions.push(make_condition());
+            }
+            let mut dead_host = noop_filter("inner");
+            dead_host.branches = vec![
+                make_branch_with_filters("answers", vec![answer]),
+                make_branch_with_filters("after", vec![breaker_behind_reentry("retry")]),
+            ];
+            let mut first = noop_filter("wrapper");
+            first
+                .branches
+                .push(conditional_branch("local", vec![dead_host], RejoinTarget::Next));
+            let mut second = noop_filter("wrapper");
+            second
+                .branches
+                .push(make_branch_with_filters("outer", vec![breaker_behind_reentry("retry")]));
+            let path = [first, second, noop_filter("load_balancer")];
+            let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                pf.filter.name() == "load_balancer"
+            });
+            assert_eq!(hit, conditional, "a branch after an answering sibling never runs");
+        }
+    }
+
+    #[test]
+    fn a_reentry_that_always_answers_never_falls_through() {
+        for conditional in [false, true] {
+            let mut answer = noop_filter("static_response");
+            if conditional {
+                answer.conditions.push(make_condition());
+            }
+            let mut again = make_branch_with_filters("again", vec![answer]);
+            again.rejoin = RejoinTarget::ReEnter(0);
+            again.max_iterations = Some(1);
+            let mut host = noop_filter("circuit_breaker");
+            host.branches.push(again);
+            let path = [host, noop_filter("load_balancer")];
+            let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                pf.filter.name() == "load_balancer"
+            });
+            assert_eq!(hit, conditional, "the limit is never spent when every pass answers");
+        }
+    }
+
+    #[test]
+    fn loops_after_an_answering_sibling_do_not_add_visits() {
+        for conditional in [false, true] {
+            let mut answer = noop_filter("static_response");
+            if conditional {
+                answer.conditions.push(make_condition());
+            }
+            let mut wrapper = noop_filter("wrapper");
+            wrapper
+                .branches
+                .push(make_branch_with_filters("outer", vec![breaker_behind_reentry("retry")]));
+            let mut looper = noop_filter("looper");
+            looper.conditions.push(make_condition());
+            let mut again = make_branch_with_filters("again", vec![]);
+            again.rejoin = RejoinTarget::ReEnter(0);
+            again.max_iterations = Some(1);
+            looper.branches = vec![make_branch_with_filters("answers", vec![answer]), again];
+            let path = [wrapper, looper, noop_filter("load_balancer")];
+            let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                pf.filter.name() == "load_balancer"
+            });
+            assert_eq!(hit, conditional, "a loop after an answering sibling never runs");
+        }
+    }
 
     #[test]
     fn failover_must_precede_a_custom_credential_injector() {
