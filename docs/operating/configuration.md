@@ -408,7 +408,8 @@ network backends. The router, conditions, filters, access logs and the
 upstream all see the rewritten path; the query is kept as received. A path
 with no canonical form under the listener's `escaped_slashes` setting (an
 escaped slash under `reject`, a backslash, a malformed escape, a `..`
-segment in any spelling, or a target that is not UTF-8) is answered with
+segment in any spelling, a `.` or `..` segment with `;` parameters such as
+`/public/..;/admin`, or a target that is not UTF-8) is answered with
 `400` before any filter runs. On a
 `forward_proxy` listener, `CONNECT` and absolute-form requests keep their path
 and query as received, because the target belongs to the destination;

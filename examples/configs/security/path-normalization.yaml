@@ -12,6 +12,7 @@
 #   /%61dmin/stats           -> admin backend sees /admin/stats
 #   /api/a%2Fb               -> 400 (escaped slash)
 #   /api/%2e%2e/admin        -> 400 (dot-dot segment)
+#   /api/..;/admin           -> 400 (dot segment with parameters)
 #
 # The `gitlab` listener keeps an escaped slash inside a segment, as GitLab
 # project IDs need, and uppercases its hex:

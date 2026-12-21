@@ -40,7 +40,14 @@ fn every_spelling_of_a_path_reaches_its_route_in_canonical_form() {
 fn refused_spellings_are_answered_with_400() {
     let example = Example::start();
 
-    for path in ["/api/a%2Fb", "/api/%2e%2e/admin", "/api/a%5Cb", "/api/%zz"] {
+    for path in [
+        "/api/a%2Fb",
+        "/api/%2e%2e/admin",
+        "/api/a%5Cb",
+        "/api/%zz",
+        "/api/..;/admin",
+        "/..;x/api",
+    ] {
         let (status, _body) = http_get(&example.api, path, None);
         assert_eq!(status, 400, "{path} is refused before any filter runs");
     }

@@ -167,8 +167,9 @@ plaintext, and is for development and testing only.
   rules for security should build with the experimental `path-normalization`
   feature and set `path_normalization: canonical` on the listener; see
   [Request Path Normalization](configuration.md#request-path-normalization).
-  A canonical path keeps its case and any `;` parameters, so an upstream
-  that folds case or strips them can still disagree. On a `none` listener,
+  A canonical path keeps its case and `;` parameters such as `/admin;x`
+  (only a `.` or `..` segment with parameters, like `..;`, is refused), so
+  an upstream that folds case or strips parameters can still disagree. On a `none` listener,
   Praxis does not resolve dot-segments (`/./`,
   `/../`), collapse duplicate slashes (`//`), or percent-decode before
   matching, and forwards the path verbatim (deliberately, so `%2f` and `//`

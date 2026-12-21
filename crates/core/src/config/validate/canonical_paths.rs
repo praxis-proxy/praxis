@@ -577,6 +577,15 @@ mod tests {
     }
 
     #[test]
+    fn dot_segment_with_parameters_fails_with_never_matches() {
+        let err = load_err(&config(&[CANONICAL], &router("path_prefix: \"/public/..;/admin\"")));
+        assert!(
+            err.contains("'/public/..;/admin'") && err.contains("can never match"),
+            "a dot-dot segment with parameters can never match: {err}"
+        );
+    }
+
+    #[test]
     fn dot_dot_route_fails_with_never_matches() {
         let err = load_err(&config(&[CANONICAL], &router("path_prefix: \"/a/%2e%2e/b\"")));
         assert!(

@@ -49,9 +49,11 @@ pub enum PathCanonError {
     #[error("path contains a malformed percent-escape")]
     MalformedEscape,
 
-    /// A `..` segment after decoding, or a `.` or `..` piece between escaped
-    /// separators under [`EscapedSlashes::Keep`].
-    #[error("path contains a dot-dot segment")]
+    /// A `..` segment after decoding, a `.` or `..` piece between escaped
+    /// separators under [`EscapedSlashes::Keep`], or a `.` or `..` followed
+    /// by `;` parameters (`..;x`), which some upstreams resolve as a dot
+    /// segment.
+    #[error("path contains a dot-dot segment or a dot segment with parameters")]
     DotDot,
 }
 
@@ -74,8 +76,11 @@ pub enum PathCanonError {
 ///
 /// A `..` segment is refused in every spelling the request `..` detectors
 /// refuse (`..`, `%2E%2E`, `.%2e`, `%2e.`), so a configured path checked here is
-/// held to the same rule as a request. Returns [`Cow::Borrowed`] exactly
-/// when the path is already canonical; the empty string is returned as is.
+/// held to the same rule as a request. A segment whose part before the first
+/// `;` is `.` or `..` (`/public/..;/admin`) is refused too, because servlet
+/// containers drop `;` parameters and then resolve the dot segment. Returns
+/// [`Cow::Borrowed`] exactly when the path is already canonical; the empty
+/// string is returned as is.
 /// Only a plain ASCII path with no `%`, `\`, `//` or dot segment skips
 /// allocation; any other path is rebuilt before it is compared, even when
 /// the result is borrowed.
@@ -133,7 +138,7 @@ fn needs_no_rewrite(path: &str) -> bool {
     path.bytes()
         .all(|byte| byte.is_ascii() && byte != b'%' && byte != b'\\')
         && !path.contains("//")
-        && !path.split('/').any(|segment| segment == "." || segment == "..")
+        && !path.split('/').any(|segment| segment == "." || is_dot_piece(segment))
 }
 
 /// Build the canonical form segment by segment.
@@ -159,8 +164,8 @@ fn rewrite(path: &str, slashes: EscapedSlashes) -> Result<String, PathCanonError
     Ok(out)
 }
 
-/// Whether a kept segment is `..`, or holds a `.` or `..` piece between
-/// escaped separators.
+/// Whether a kept segment is `..` or a dot with `;` parameters, or holds
+/// such a piece between escaped separators.
 ///
 /// Every `%` in a decoded segment starts a three-byte escape, so splitting
 /// on `%2F` and `%5C` finds only real escaped separators.
@@ -168,7 +173,15 @@ fn has_dot_piece(segment: &str) -> bool {
     segment
         .replace("%5C", "%2F")
         .split("%2F")
-        .any(|piece| piece == "." || piece == "..")
+        .any(|piece| piece == "." || is_dot_piece(piece))
+}
+
+/// Whether `piece`, up to its first `;`, is `.` or `..`, except a bare `.`.
+fn is_dot_piece(piece: &str) -> bool {
+    let (name, params) = piece
+        .split_once(';')
+        .map_or((piece, None), |(name, rest)| (name, Some(rest)));
+    name == ".." || (name == "." && params.is_some())
 }
 
 /// Decode one segment (the text between two literal `/`) in a single pass.
@@ -412,7 +425,19 @@ mod tests {
     ];
 
     /// Paths that are already canonical under either mode.
-    const UNCHANGED: &[&str] = &["", "/", "/a/", "/a/b", "/a%20b", "/a%3Ab", "/caf%C3%A9", "/a/%252e/b"];
+    const UNCHANGED: &[&str] = &[
+        "",
+        "/",
+        "/a/",
+        "/a/b",
+        "/a%20b",
+        "/a%3Ab",
+        "/caf%C3%A9",
+        "/a/%252e/b",
+        "/admin;x",
+        "/a/...;x/b",
+        "/a/..%3Bx/b",
+    ];
 
     /// Paths holding an escaped separator, with their `keep` spelling.
     const SEPARATORS: &[(&str, &str)] = &[
@@ -446,6 +471,11 @@ mod tests {
         ("/..", PathCanonError::DotDot),
         ("/a/.%2e/b", PathCanonError::DotDot),
         ("/a/%2E./b", PathCanonError::DotDot),
+        ("/public/..;/admin", PathCanonError::DotDot),
+        ("/..;x/b", PathCanonError::DotDot),
+        ("/a/.;x/b", PathCanonError::DotDot),
+        ("/a/%2e%2e;x/b", PathCanonError::DotDot),
+        ("/a/..;", PathCanonError::DotDot),
     ];
 
     /// One path segment: ordinary text, a dot segment in any spelling,
@@ -455,7 +485,7 @@ mod tests {
     fn segment() -> impl Strategy<Value = String> {
         prop_oneof![
             "[a-zA-Z0-9_~-]{1,4}",
-            prop::sample::select(vec![".", "..", "%2e", "%2E", ".%2e", "%2e."]).prop_map(str::to_owned),
+            prop::sample::select(vec![".", "..", "%2e", "%2E", ".%2e", "%2e.", ".;p", "..;p"]).prop_map(str::to_owned),
             Just(String::new()),
             any::<u8>().prop_map(|byte| format!("%{byte:02x}")),
             any::<u8>().prop_map(|byte| format!("%{byte:02X}")),
