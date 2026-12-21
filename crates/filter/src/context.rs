@@ -722,6 +722,18 @@ impl HttpFilterContext<'_> {
         self.upstream.as_ref().map(|u| &*u.address)
     }
 
+    /// Cluster to credit for this request, excluding a route the adapter bypasses.
+    pub(crate) fn attributed_cluster_name(&self) -> Option<&str> {
+        self.cluster_name()
+            .filter(|_| self.extensions.get::<crate::ClusterNotContacted>().is_none())
+    }
+
+    /// Endpoint to report, excluding a peer selected only for cleanup.
+    pub(crate) fn attributed_upstream_addr(&self) -> Option<&str> {
+        self.upstream_addr()
+            .filter(|_| self.extensions.get::<crate::ClusterNotContacted>().is_none())
+    }
+
     /// Cap the live streaming body's next per-chunk read at `timeout`.
     ///
     /// Dispatch copies the selected peer's `read_timeout` into the live
