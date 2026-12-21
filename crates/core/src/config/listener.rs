@@ -89,9 +89,10 @@ pub struct Listener {
     #[serde(default)]
     pub downstream_read_timeout_ms: Option<u64>,
 
-    /// What a `path_normalization: canonical` listener does with escaped
-    /// path separators (`%2F`, `%5C`): `reject` (the default) or `keep`. No
-    /// effect under `path_normalization: none`. HTTP listeners only.
+    /// Whether a `path_normalization: canonical` listener accepts escaped
+    /// path separators (`%2F`, `%5C`) in rule paths: `reject` (the default)
+    /// or `keep`. No effect under `path_normalization: none`. Request
+    /// admission does not apply it yet. HTTP listeners only.
     #[cfg(feature = "path-normalization")]
     #[serde(default)]
     pub escaped_slashes: Option<EscapedSlashes>,
@@ -198,7 +199,8 @@ pub struct Listener {
 
     /// Whether this listener holds rule paths to the canonical request-path
     /// form: `none` (the default) or `canonical`, which refuses a rule path
-    /// the listener would never deliver. HTTP listeners only.
+    /// that is not canonical. Request admission does not apply it yet. HTTP
+    /// listeners only.
     #[cfg(feature = "path-normalization")]
     #[serde(default)]
     pub path_normalization: Option<PathNormalization>,

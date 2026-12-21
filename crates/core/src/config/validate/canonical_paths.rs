@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Refuse rule paths that a `path_normalization: canonical` listener would
-//! never deliver.
+//! Refuse rule paths that are not canonical on a `path_normalization:
+//! canonical` listener, and list the path rules the check leaves unchecked.
 
 use std::{
     borrow::Cow,
