@@ -1,0 +1,809 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! Incremental extraction of named top-level JSON object fields from a
+//! byte-chunk stream, without buffering the rest of the document.
+//!
+//! [`JsonFieldScan`] watches a fixed, small set of candidate key names at
+//! the root of a JSON object and captures each matched key's complete raw
+//! value, however many [`feed`](JsonFieldScan::feed) calls its bytes are
+//! split across. Everything else -- unmatched keys, their values, and
+//! whitespace -- is scanned just deeply enough to find where it ends, and
+//! is never copied anywhere.
+//!
+//! This exists because [`json_ops`](crate::json_ops) -- the crate's other
+//! JSON Pointer engine -- needs the complete body up front: a rewrite has
+//! to know the full extent of the document to copy untouched byte spans
+//! into its output, and its scanner is a plain index-based walk over one
+//! contiguous `&[u8]`. The `ratelimit.llm_output` report under
+//! `body_access: read_only` can't pay that cost -- the whole point is to
+//! read `usage` without forcing the response to buffer -- so this module
+//! takes the narrower, resumable path instead: it only ever needs to
+//! understand the root object's own keys, and a candidate's value is
+//! opaque internally beyond brace/bracket depth and string boundaries.
+//!
+//! # Fail-open
+//!
+//! [`feed`](JsonFieldScan::feed) never returns an error. A document that is
+//! malformed, too deeply nested, or carries an implausibly large value for
+//! a watched field simply fails to resolve that field -- indistinguishable
+//! from the field never having been present. This matches the report this
+//! backs: a field we can't make sense of is a field we don't charge tokens
+//! for, not a filter failure.
+//!
+//! # Known limitations
+//!
+//! - **Top level only.** Candidates are matched against the root object's own keys; a scalar nested inside a matched
+//!   key's value (for example `total_tokens` inside a captured `usage` object) is not addressable directly. The caller
+//!   gets the nested value's raw bytes back and must parse them separately (e.g. with `serde_json`) to reach anything
+//!   inside.
+//! - **No type coercion.** [`finish`](JsonFieldScan::finish) returns raw captured bytes exactly as they appeared in the
+//!   document, quotes and all for a string. There is no notion of an expected type to coerce or validate against,
+//!   unlike `acutejson`-style callback APIs that distinguish a JSON string from a bare numeric/bool/null token for the
+//!   caller.
+//! - **Infallible.** [`feed`](JsonFieldScan::feed) never returns an error or a done/need-more status; see "Fail-open"
+//!   above for what that means for malformed or oversized input. One consequence is that there is no early-exit signal
+//!   once every candidate has resolved; a scan always consumes every chunk it is fed.
+//! - **No grouping or aliasing.** Each candidate name resolves independently; there is no concept of alias candidates
+//!   for one logical field with "first (or last) to resolve wins" semantics. A caller that wants that -- for example
+//!   preferring `prompt_tokens` over `input_tokens` -- builds it on top of the returned map.
+//! - A key name is matched byte-for-byte against the candidates and escape sequences inside a key are never decoded, so
+//!   no escaped key ever matches: any key carrying one -- from a plain `\t` to a `\uXXXX` spelling (vanishingly rare in
+//!   practice; real serializers emit ASCII letters unescaped) -- is simply not a candidate. A leading byte-order mark
+//!   before the root `{` is not tolerated. Neither is a defect for the trusted class of input this parses (JSON API
+//!   responses); both fail open to "field not found" rather than panicking or misbehaving.
+
+// Outside `cfg(test)` nothing in this PR calls into this module yet; the
+// policy filter's `ratelimit.llm_output` extraction wires it up in a
+// follow-up PR (praxis-proxy/praxis#1853). Scoped to `not(test)` because
+// the module's own tests already count as a use under `cfg(test)`, where
+// this expectation would otherwise go unfulfilled.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the policy filter's ratelimit.llm_output extraction in a follow-up PR \
+                  (praxis-proxy/praxis#1853); this PR adds the scanner on its own for focused review"
+    )
+)]
+
+use std::collections::HashMap;
+
+use bytes::{Bytes, BytesMut};
+
+// -----------------------------------------------------------------------------
+// Limits
+// -----------------------------------------------------------------------------
+
+/// Maximum object/array nesting a captured candidate's value may reach
+/// before its capture is abandoned.
+///
+/// Counts only nesting *within* one candidate's value, not the document's
+/// own root object the value sits inside, so it is not directly
+/// comparable to [`json_ops`](crate::json_ops)'s `MAX_JSON_DEPTH`, which
+/// counts from the document root -- a value nested this deep sits one
+/// level deeper in the whole document than `json_ops` would allow.
+/// Exceeding it only drops that one candidate's capture, the same as
+/// [`MAX_CAPTURE_BYTES`]; it never stops the scan from finding a later
+/// field, including inside an unwatched value nested deeper than this.
+const MAX_DEPTH: u32 = 128;
+
+/// Maximum bytes retained for a single candidate's captured value.
+///
+/// Generous for a `usage`-shaped object (normally well under 200 bytes);
+/// bounds memory against a backend that sends an implausibly large value
+/// for a field this scanner watches. A value that crosses this cap is
+/// dropped entirely rather than truncated, since a truncated span could
+/// never parse as valid JSON anyway.
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes retained while scanning a key name.
+///
+/// Every candidate name is short; a key differing within this many bytes
+/// can already never match one, so capping retention here bounds memory
+/// without needing to compare incrementally.
+const MAX_KEY_BYTES: usize = 64;
+
+// -----------------------------------------------------------------------------
+// JsonFieldScan
+// -----------------------------------------------------------------------------
+
+/// Incrementally scans a top-level JSON object for a fixed set of field
+/// names, capturing each matched field's complete raw value.
+///
+/// Feed it the document as it arrives, in order, via [`feed`](Self::feed);
+/// read back whichever fields resolved via [`finish`](Self::finish). A
+/// field seen more than once resolves to its last occurrence, matching how
+/// `serde_json` and typical backend parsers treat duplicate keys.
+///
+/// Only the root object's own keys are matched structurally; a candidate's
+/// value may itself be arbitrarily nested, but its internal structure is
+/// opaque to the scanner -- it only tracks brace/bracket depth and string
+/// boundaries well enough to find where the value ends.
+pub(crate) struct JsonFieldScan {
+    /// Field names this scan resolves values for.
+    candidates: &'static [&'static str],
+    /// Raw value bytes captured so far, keyed by candidate name.
+    resolved: HashMap<&'static str, Bytes>,
+    /// Current position in the root object's grammar.
+    phase: Phase,
+}
+
+/// Where the scan is positioned relative to the root object's grammar.
+enum Phase {
+    /// Before the root `{`; only whitespace is valid.
+    BeforeRoot,
+    /// Just after `{` or `,`; expecting a key string or (only after `{`) `}`.
+    BeforeKey,
+    /// Inside a key string.
+    InKey {
+        /// The previous byte was an unconsumed `\\`, so this byte is
+        /// escaped rather than ending the key string.
+        escaped: bool,
+        /// Key bytes accumulated so far, capped at [`MAX_KEY_BYTES`].
+        name: BytesMut,
+    },
+    /// Key string closed; expecting `:`.
+    AfterKey {
+        /// The key this value belongs to.
+        name: Bytes,
+    },
+    /// Skipping whitespace before the value starts.
+    BeforeValue {
+        /// The key this value belongs to.
+        name: Bytes,
+    },
+    /// Inside the value.
+    InValue {
+        /// Structural progress through the value.
+        scan: ValueScan,
+        /// In-progress capture for a matched candidate; `None` once a
+        /// match overflows [`MAX_CAPTURE_BYTES`] (downgrading to a plain
+        /// skip) or when the key never matched a candidate.
+        capture: Option<(&'static str, BytesMut)>,
+    },
+    /// A value just closed; expecting `,` or the root's closing `}`.
+    AfterValue,
+    /// The root object closed; remaining input is ignored.
+    Done,
+    /// The document can't be made sense of; remaining input is ignored.
+    Failed,
+}
+
+impl JsonFieldScan {
+    /// Start a scan for the given top-level field names.
+    pub(crate) fn new(candidates: &'static [&'static str]) -> Self {
+        Self {
+            candidates,
+            resolved: HashMap::new(),
+            phase: Phase::BeforeRoot,
+        }
+    }
+
+    /// Feed the next slice of the document, in order.
+    ///
+    /// Never errors: a chunk that can't be made sense of moves the scan to
+    /// a terminal state that cheaply ignores the rest of this and any later
+    /// call, rather than failing anything.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        if matches!(self.phase, Phase::Failed | Phase::Done) {
+            return;
+        }
+        for &byte in chunk {
+            self.step(byte);
+            if matches!(self.phase, Phase::Failed | Phase::Done) {
+                return;
+            }
+        }
+    }
+
+    /// Finish the scan and return whatever fields resolved.
+    ///
+    /// Consumes `self`: there is nothing more a caller can usefully do with
+    /// a scan once it has read out the result. A document that never
+    /// closed its root object (truncated mid-stream) simply yields
+    /// whatever resolved before the stream ended.
+    pub(crate) fn finish(self) -> HashMap<&'static str, Bytes> {
+        self.resolved
+    }
+
+    /// Advance the scan by exactly one byte.
+    fn step(&mut self, byte: u8) {
+        self.phase = match std::mem::replace(&mut self.phase, Phase::Failed) {
+            Phase::BeforeRoot => Self::step_before_root(byte),
+            Phase::BeforeKey => Self::step_before_key(byte),
+            Phase::InKey { escaped, name } => Self::step_in_key(byte, escaped, name),
+            Phase::AfterKey { name } => Self::step_after_key(byte, name),
+            Phase::BeforeValue { name } => self.step_before_value(byte, &name),
+            Phase::InValue { scan, capture } => self.step_in_value(byte, scan, capture),
+            Phase::AfterValue => Self::after_value(byte),
+            // `feed` returns before stepping a terminal phase, so this never
+            // runs; returning the phase unchanged costs nothing and keeps
+            // this module's own no-panic contract even if that ever stopped
+            // holding.
+            terminal @ (Phase::Done | Phase::Failed) => terminal,
+        };
+    }
+
+    /// Advance from [`Phase::BeforeRoot`].
+    fn step_before_root(byte: u8) -> Phase {
+        if is_json_whitespace(byte) {
+            Phase::BeforeRoot
+        } else if byte == b'{' {
+            Phase::BeforeKey
+        } else {
+            Phase::Failed
+        }
+    }
+
+    /// Advance from [`Phase::BeforeKey`].
+    fn step_before_key(byte: u8) -> Phase {
+        if is_json_whitespace(byte) {
+            Phase::BeforeKey
+        } else if byte == b'"' {
+            Phase::InKey {
+                escaped: false,
+                name: BytesMut::new(),
+            }
+        } else if byte == b'}' {
+            Phase::Done
+        } else {
+            Phase::Failed
+        }
+    }
+
+    /// Advance from [`Phase::InKey`].
+    fn step_in_key(byte: u8, escaped: bool, mut name: BytesMut) -> Phase {
+        if escaped {
+            Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
+            return Phase::InKey { escaped: false, name };
+        }
+        match byte {
+            b'\\' => {
+                // Keep the backslash itself: an escaped key is never decoded
+                // (see the module's "Known limitations"), and retaining it
+                // guarantees an escaped key can never come out byte-equal to
+                // an unescaped candidate name.
+                Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
+                Phase::InKey { escaped: true, name }
+            },
+            b'"' => Phase::AfterKey { name: name.freeze() },
+            _ => {
+                Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
+                Phase::InKey { escaped: false, name }
+            },
+        }
+    }
+
+    /// Advance from [`Phase::AfterKey`].
+    fn step_after_key(byte: u8, name: Bytes) -> Phase {
+        if is_json_whitespace(byte) {
+            Phase::AfterKey { name }
+        } else if byte == b':' {
+            Phase::BeforeValue { name }
+        } else {
+            Phase::Failed
+        }
+    }
+
+    /// Advance from [`Phase::BeforeValue`].
+    fn step_before_value(&mut self, byte: u8, name: &Bytes) -> Phase {
+        if is_json_whitespace(byte) {
+            return Phase::BeforeValue { name: name.clone() };
+        }
+        let Some(scan) = ValueScan::start(byte) else {
+            return Phase::Failed;
+        };
+        let mut capture = self.match_candidate(name).map(|key| (key, BytesMut::new()));
+        if let Some((key, buf)) = capture.as_mut() {
+            // A later occurrence of a watched key always decides the
+            // outcome: drop whatever an earlier occurrence resolved now, so
+            // a malformed or oversized later value ends up unresolved
+            // rather than quietly falling back to the earlier one.
+            self.resolved.remove(key);
+            buf.extend_from_slice(&[byte]);
+        }
+        Phase::InValue { scan, capture }
+    }
+
+    /// Advance from [`Phase::InValue`].
+    fn step_in_value(&mut self, byte: u8, mut scan: ValueScan, mut capture: Option<(&'static str, BytesMut)>) -> Phase {
+        match scan.step(byte) {
+            StepOutcome::Continue => {
+                if let Some((_, buf)) = capture.as_mut() {
+                    if buf.len() < MAX_CAPTURE_BYTES && scan.depth() <= MAX_DEPTH {
+                        buf.extend_from_slice(&[byte]);
+                    } else {
+                        // Overflowed, in size or depth: abandon this value
+                        // (a truncated or implausibly deep span is not worth
+                        // keeping), but keep tracking the scan's own string
+                        // and container state so we still find where it
+                        // ends and can resume at the next key.
+                        capture = None;
+                    }
+                }
+                Phase::InValue { scan, capture }
+            },
+            StepOutcome::Done => {
+                if let Some((key, mut buf)) = capture
+                    && buf.len() < MAX_CAPTURE_BYTES
+                {
+                    buf.extend_from_slice(&[byte]);
+                    self.resolved.insert(key, buf.freeze());
+                }
+                Phase::AfterValue
+            },
+            StepOutcome::DoneBefore => {
+                if let Some((key, buf)) = capture {
+                    self.resolved.insert(key, buf.freeze());
+                }
+                Self::after_value(byte)
+            },
+        }
+    }
+
+    /// Advance from [`Phase::AfterValue`].
+    fn after_value(byte: u8) -> Phase {
+        if is_json_whitespace(byte) {
+            Phase::AfterValue
+        } else if byte == b',' {
+            Phase::BeforeKey
+        } else if byte == b'}' {
+            Phase::Done
+        } else {
+            Phase::Failed
+        }
+    }
+
+    /// The candidate this key name matches, if any.
+    fn match_candidate(&self, name: &[u8]) -> Option<&'static str> {
+        self.candidates
+            .iter()
+            .copied()
+            .find(|candidate| candidate.as_bytes() == name)
+    }
+
+    /// Append `byte` to `buf` unless it is already at `limit`.
+    ///
+    /// A key longer than the limit can never equal one of our (short)
+    /// candidate names regardless of its untracked tail, so silently
+    /// capping retention here is lossless for matching purposes.
+    fn push_bounded(buf: &mut BytesMut, byte: u8, limit: usize) {
+        if buf.len() < limit {
+            buf.extend_from_slice(&[byte]);
+        }
+    }
+}
+
+/// Whether `byte` is JSON insignificant whitespace: space, tab, line feed,
+/// or carriage return ([RFC 8259 §2]).
+///
+/// Narrower than [`u8::is_ascii_whitespace`], which also accepts form
+/// feed -- not JSON whitespace -- so the two must not be used
+/// interchangeably here.
+///
+/// [RFC 8259 §2]: https://www.rfc-editor.org/rfc/rfc8259#section-2
+fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+// -----------------------------------------------------------------------------
+// ValueScan
+// -----------------------------------------------------------------------------
+
+/// Byte-level progress through exactly one JSON value (string, number,
+/// literal, object, or array), resumable across chunk boundaries.
+///
+/// Only tracks enough structure to find the value's end: brace/bracket
+/// depth and string boundaries. A nested object's or array's own keys are
+/// opaque -- the scanner never needs them, since only the root object's
+/// keys are matched against candidates.
+#[derive(Clone, Copy)]
+enum ValueScan {
+    /// Inside a string literal.
+    InString {
+        /// The container depth to resume once this string closes; `0`
+        /// means the string is the value itself, not nested inside one.
+        depth: u32,
+        /// The previous byte was an unconsumed `\\`, so this byte is
+        /// escaped rather than ending the string.
+        escaped: bool,
+    },
+    /// Inside the value's own container(s), not currently in a string.
+    InContainer {
+        /// Nesting depth, counting the value's own outer container as 1.
+        depth: u32,
+    },
+    /// A bare scalar (number, `true`, `false`, or `null`) at depth 0.
+    BareScalar,
+}
+
+/// Progress after consuming one more byte of a value.
+enum StepOutcome {
+    /// The byte was consumed as part of the value; keep going.
+    Continue,
+    /// The byte was consumed and completed the value.
+    Done,
+    /// The byte was not part of the value -- a delimiter that ended a bare
+    /// scalar on the *previous* byte -- and must be re-processed by the
+    /// caller in the enclosing grammar (`,`, `}`, or whitespace after a
+    /// number, `true`, `false`, or `null`).
+    DoneBefore,
+}
+
+impl ValueScan {
+    /// Begin scanning a value whose first byte is `first`.
+    ///
+    /// `None` when `first` cannot begin any JSON value (for example a
+    /// structural byte like `,` or `:` that leaked in through a malformed
+    /// document); the caller fails the scan rather than treating it as a
+    /// bare scalar, which would otherwise capture nonsense bytes as if they
+    /// were a value.
+    ///
+    /// No valid JSON value is a single byte long when it is itself a
+    /// container or string (the shortest are `{}`, `[]`, and `""`, all two
+    /// bytes), and a bare scalar's first byte can only be followed, never
+    /// completed, by itself -- so starting never yields an outcome.
+    fn start(first: u8) -> Option<Self> {
+        match first {
+            b'"' => Some(Self::InString {
+                depth: 0,
+                escaped: false,
+            }),
+            b'{' | b'[' => Some(Self::InContainer { depth: 1 }),
+            b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => Some(Self::BareScalar),
+            _ => None,
+        }
+    }
+
+    /// The current container/string nesting depth; `0` for a bare scalar,
+    /// which never nests.
+    fn depth(self) -> u32 {
+        match self {
+            Self::InString { depth, .. } | Self::InContainer { depth } => depth,
+            Self::BareScalar => 0,
+        }
+    }
+
+    /// Advance by one more byte (never the value's first; see [`start`](Self::start)).
+    fn step(&mut self, byte: u8) -> StepOutcome {
+        match *self {
+            Self::InString { depth, escaped } => self.step_in_string(depth, escaped, byte),
+            Self::InContainer { depth } => self.step_in_container(depth, byte),
+            Self::BareScalar => Self::step_bare_scalar(byte),
+        }
+    }
+
+    /// Advance while inside a string literal at the remembered `depth`.
+    fn step_in_string(&mut self, depth: u32, escaped: bool, byte: u8) -> StepOutcome {
+        if escaped {
+            *self = Self::InString { depth, escaped: false };
+            return StepOutcome::Continue;
+        }
+        match byte {
+            b'\\' => {
+                *self = Self::InString { depth, escaped: true };
+                StepOutcome::Continue
+            },
+            b'"' => {
+                if depth == 0 {
+                    StepOutcome::Done
+                } else {
+                    *self = Self::InContainer { depth };
+                    StepOutcome::Continue
+                }
+            },
+            _ => StepOutcome::Continue,
+        }
+    }
+
+    /// Advance while inside the value's own container(s) at `depth`.
+    ///
+    /// Depth is tracked with no ceiling: it is a plain counter, not
+    /// recursion, so there is no stack to overflow, and [`MAX_DEPTH`] is
+    /// instead enforced by the caller as a capture-abandonment threshold
+    /// (see [`JsonFieldScan::step_in_value`]). Capping it here as an error
+    /// would desynchronize this counter from the document's real nesting,
+    /// misreading a later closing brace as ending the value early.
+    fn step_in_container(&mut self, depth: u32, byte: u8) -> StepOutcome {
+        match byte {
+            b'"' => {
+                *self = Self::InString { depth, escaped: false };
+                StepOutcome::Continue
+            },
+            b'{' | b'[' => {
+                *self = Self::InContainer {
+                    depth: depth.saturating_add(1),
+                };
+                StepOutcome::Continue
+            },
+            b'}' | b']' => {
+                let depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    StepOutcome::Done
+                } else {
+                    *self = Self::InContainer { depth };
+                    StepOutcome::Continue
+                }
+            },
+            _ => StepOutcome::Continue,
+        }
+    }
+
+    /// Advance while inside a bare scalar token.
+    fn step_bare_scalar(byte: u8) -> StepOutcome {
+        if byte == b',' || byte == b'}' || byte == b']' || is_json_whitespace(byte) {
+            StepOutcome::DoneBefore
+        } else {
+            StepOutcome::Continue
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::needless_raw_strings,
+    clippy::needless_raw_string_hashes,
+    clippy::missing_docs_in_private_items,
+    reason = "tests"
+)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const USAGE: &[&str] = &["usage"];
+    const USAGE_AND_MARKER: &[&str] = &["usage", "marker"];
+
+    /// Feed `body` to a fresh scan for `candidates` in one shot.
+    fn scan_whole(candidates: &'static [&'static str], body: &[u8]) -> HashMap<&'static str, Bytes> {
+        let mut scan = JsonFieldScan::new(candidates);
+        scan.feed(body);
+        scan.finish()
+    }
+
+    /// Feed `body` to a fresh scan for `candidates` split into `chunk_len`-byte pieces.
+    fn scan_chunked(
+        candidates: &'static [&'static str],
+        body: &[u8],
+        chunk_len: usize,
+    ) -> HashMap<&'static str, Bytes> {
+        let mut scan = JsonFieldScan::new(candidates);
+        for piece in body.chunks(chunk_len.max(1)) {
+            scan.feed(piece);
+        }
+        scan.finish()
+    }
+
+    #[test]
+    fn single_chunk_extracts_nested_object() {
+        let resolved = scan_whole(USAGE, br#"{"usage":{"total_tokens":42}}"#);
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#"{"total_tokens":42}"#.as_slice()),
+            "a nested object value must be captured verbatim, its own braces included"
+        );
+    }
+
+    #[test]
+    fn value_split_across_many_one_byte_chunks_still_resolves() {
+        let resolved = scan_chunked(USAGE, br#"{"usage":{"total_tokens":42}}"#, 1);
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#"{"total_tokens":42}"#.as_slice())
+        );
+    }
+
+    #[test]
+    fn missing_field_does_not_resolve() {
+        let resolved = scan_whole(USAGE, br#"{"other":1}"#);
+        assert!(
+            !resolved.contains_key("usage"),
+            "a key that is not a candidate must resolve nothing"
+        );
+    }
+
+    #[test]
+    fn malformed_json_fails_open_without_resolving() {
+        let resolved = scan_whole(USAGE, b"{not valid json}");
+        assert!(
+            resolved.is_empty(),
+            "a malformed document must fail open without resolving anything"
+        );
+    }
+
+    #[test]
+    fn truncated_json_fails_open_without_resolving() {
+        let resolved = scan_whole(USAGE, br#"{"usage":{"total_tokens":"#);
+        assert!(!resolved.contains_key("usage"));
+    }
+
+    #[test]
+    fn escaped_quote_inside_captured_value_does_not_confuse_the_boundary() {
+        let body = br#"{"usage":{"note":"a \"quoted\" word","total_tokens":5}}"#;
+        let resolved = scan_whole(USAGE, body);
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#"{"note":"a \"quoted\" word","total_tokens":5}"#.as_slice())
+        );
+    }
+
+    #[test]
+    fn duplicate_key_resolves_to_the_last_occurrence() {
+        let body = br#"{"usage":{"a":1},"other":0,"usage":{"a":2}}"#;
+        let resolved = scan_whole(USAGE, body);
+        assert_eq!(resolved.get("usage").map(AsRef::as_ref), Some(br#"{"a":2}"#.as_slice()));
+    }
+
+    #[test]
+    fn duplicate_key_whose_last_occurrence_overflows_does_not_fall_back_to_the_earlier_value() {
+        let padding = "a".repeat(MAX_CAPTURE_BYTES + 1);
+        let body = format!(r#"{{"usage":{{"a":1}},"usage":"{padding}"}}"#);
+        let resolved = scan_whole(USAGE, body.as_bytes());
+        assert!(
+            !resolved.contains_key("usage"),
+            "the last occurrence decides the outcome, even when it fails to resolve"
+        );
+    }
+
+    #[test]
+    fn an_escaped_key_byte_never_matches_an_unescaped_candidate() {
+        const TOTAL_TOKENS: &[&str] = &["total_tokens"];
+        let resolved = scan_whole(TOTAL_TOKENS, br#"{"\total_tokens":99}"#);
+        assert!(
+            resolved.is_empty(),
+            "an escaped key must never match an unescaped candidate: `\\t` decodes to a tab, so \
+             this key is a tab followed by \"otal_tokens\", not \"total_tokens\""
+        );
+    }
+
+    #[test]
+    fn oversized_value_is_dropped_but_scanning_continues() {
+        let padding = "a".repeat(MAX_CAPTURE_BYTES + 1);
+        let body = format!(r#"{{"usage":"{padding}","marker":"ok"}}"#);
+        let resolved = scan_whole(USAGE_AND_MARKER, body.as_bytes());
+        assert!(!resolved.contains_key("usage"), "oversized value must not resolve");
+        assert_eq!(
+            resolved.get("marker").map(AsRef::as_ref),
+            Some(br#""ok""#.as_slice()),
+            "a field after the oversized one must still resolve"
+        );
+    }
+
+    #[test]
+    fn a_value_of_exactly_the_capture_cap_resolves() {
+        let padding = "a".repeat(MAX_CAPTURE_BYTES - 2);
+        let body = format!(r#"{{"usage":"{padding}"}}"#);
+        let resolved = scan_whole(USAGE, body.as_bytes());
+        assert_eq!(
+            resolved.get("usage").map(Bytes::len),
+            Some(MAX_CAPTURE_BYTES),
+            "a value exactly at the cap (quotes included) must resolve"
+        );
+    }
+
+    #[test]
+    fn a_value_one_byte_over_the_capture_cap_is_dropped() {
+        let padding = "a".repeat(MAX_CAPTURE_BYTES - 1);
+        let body = format!(r#"{{"usage":"{padding}"}}"#);
+        let resolved = scan_whole(USAGE, body.as_bytes());
+        assert!(
+            !resolved.contains_key("usage"),
+            "a value one byte over the cap (quotes included) must not resolve"
+        );
+    }
+
+    #[test]
+    fn depth_overflow_in_a_later_value_does_not_disturb_an_earlier_resolved_field() {
+        let mut junk = String::from(r#"{"usage":{"total_tokens":1},"junk":"#);
+        for _ in 0..(MAX_DEPTH + 8) {
+            junk.push('[');
+        }
+        let resolved = scan_whole(USAGE, junk.as_bytes());
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#"{"total_tokens":1}"#.as_slice()),
+            "a field resolved before the depth overflow must survive it"
+        );
+    }
+
+    #[test]
+    fn a_candidate_value_exceeding_the_depth_cap_is_dropped_but_scanning_continues() {
+        let mut body = String::from(r#"{"usage":"#);
+        for _ in 0..(MAX_DEPTH + 8) {
+            body.push('[');
+        }
+        for _ in 0..(MAX_DEPTH + 8) {
+            body.push(']');
+        }
+        body.push_str(r#","marker":"ok"}"#);
+        let resolved = scan_whole(USAGE_AND_MARKER, body.as_bytes());
+        assert!(
+            !resolved.contains_key("usage"),
+            "a candidate's own value nested past the depth cap must not resolve"
+        );
+        assert_eq!(
+            resolved.get("marker").map(AsRef::as_ref),
+            Some(br#""ok""#.as_slice()),
+            "a field after the over-deep one must still resolve"
+        );
+    }
+
+    #[test]
+    fn a_deeply_nested_unwatched_field_does_not_block_a_later_field() {
+        let mut body = String::from(r#"{"junk":"#);
+        for _ in 0..(MAX_DEPTH + 8) {
+            body.push('[');
+        }
+        for _ in 0..(MAX_DEPTH + 8) {
+            body.push(']');
+        }
+        body.push_str(r#","usage":{"total_tokens":42}}"#);
+        let resolved = scan_whole(USAGE, body.as_bytes());
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#"{"total_tokens":42}"#.as_slice()),
+            "an unwatched field nested past the depth cap must not stop a later field from resolving"
+        );
+    }
+
+    #[test]
+    fn an_invalid_value_start_byte_fails_open() {
+        let resolved = scan_whole(USAGE, br#"{"usage":,"x":1}"#);
+        assert!(
+            resolved.is_empty(),
+            "a value that cannot start validly must fail the scan, not capture garbage"
+        );
+    }
+
+    #[test]
+    fn bare_scalar_value_is_captured() {
+        let resolved = scan_whole(USAGE, br#"{"usage":42}"#);
+        assert_eq!(resolved.get("usage").map(AsRef::as_ref), Some(b"42".as_slice()));
+    }
+
+    #[test]
+    fn empty_object_resolves_nothing() {
+        assert!(scan_whole(USAGE, b"{}").is_empty());
+    }
+
+    #[test]
+    fn non_object_root_fails_open() {
+        assert!(scan_whole(USAGE, br#"["usage"]"#).is_empty());
+        assert!(scan_whole(USAGE, br#""usage""#).is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn chunk_split_never_changes_the_result(
+            total_tokens in any::<u32>(),
+            prefix_len in 0_usize..64,
+            suffix_len in 0_usize..64,
+            chunk_len in 1_usize..17,
+        ) {
+            let prefix = "x".repeat(prefix_len);
+            let suffix = "y".repeat(suffix_len);
+            let body = format!(
+                r#"{{"prefix":"{prefix}","usage":{{"total_tokens":{total_tokens}}},"suffix":"{suffix}"}}"#
+            );
+            let expected = format!(r#"{{"total_tokens":{total_tokens}}}"#);
+            let whole = scan_whole(USAGE, body.as_bytes());
+            let chunked = scan_chunked(USAGE, body.as_bytes(), chunk_len);
+            prop_assert_eq!(
+                whole.get("usage").map(AsRef::as_ref),
+                Some(expected.as_bytes()),
+                "a single-shot scan must resolve the expected usage value"
+            );
+            prop_assert_eq!(whole, chunked, "a chunked feed must resolve identically to a single-shot feed");
+        }
+    }
+}
