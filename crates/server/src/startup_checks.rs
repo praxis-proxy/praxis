@@ -64,11 +64,6 @@ pub(crate) fn warn_kept_escaped_slashes(config: &Config) {
     }
 }
 
-/// Text a reload appends to the path warnings, since the reloaded config
-/// applies only if publication succeeds.
-#[cfg(feature = "path-normalization")]
-pub(crate) const RELOAD_NOTE: &str = " (proposed reload; applies if publication succeeds)";
-
 /// Warn that the `canonical` listener `name` is set to `escaped_slashes: keep`,
 /// ending the message with `note`.
 #[cfg(feature = "path-normalization")]

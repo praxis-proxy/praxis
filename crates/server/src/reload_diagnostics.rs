@@ -10,9 +10,6 @@ use praxis_core::config::Config;
 use praxis_core::{config::PathNormalization, path::EscapedSlashes};
 use tracing::{info, warn};
 
-#[cfg(feature = "path-normalization")]
-use crate::startup_checks::RELOAD_NOTE;
-
 // -----------------------------------------------------------------------------
 // Restart-Required Detection
 // -----------------------------------------------------------------------------
@@ -474,6 +471,11 @@ pub(crate) fn warn_weakened_path_handling(old: &Config, new: &Config) {
         );
     }
 }
+
+/// Text a reload appends to the path warnings, since the reloaded config
+/// applies only if publication succeeds.
+#[cfg(feature = "path-normalization")]
+const RELOAD_NOTE: &str = " (proposed reload; applies if publication succeeds)";
 
 /// Repeat the startup path-rule warnings for a reloaded config, and warn for
 /// each `canonical` listener with `escaped_slashes: keep` the reload adds.
