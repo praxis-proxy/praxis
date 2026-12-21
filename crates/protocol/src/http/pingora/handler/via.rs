@@ -5,13 +5,27 @@
 //!
 //! A proxy SHOULD append a `Via` header to forwarded requests
 //! and responses indicating the received protocol version and
-//! proxy pseudonym.
+//! proxy pseudonym. A request whose `Via` already names this proxy
+//! repeatedly is treated as a forwarding loop.
 //!
 //! [RFC 9110 Section 7.6.3]: https://datatracker.ietf.org/doc/html/rfc9110#section-7.6.3
 
 use http::Version;
 #[cfg(feature = "pingora")]
 use tracing::debug;
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Pseudonym this proxy records as `received-by` in every Via entry it appends.
+const PSEUDONYM: &[u8] = b"praxis";
+
+/// Entries naming this proxy at which an inbound `Via` counts as a loop.
+///
+/// Two distinct Praxis hops in a legitimate chain share the pseudonym, so
+/// two entries are still forwarded.
+const LOOP_THRESHOLD: usize = 3;
 
 // -----------------------------------------------------------------------------
 // Via Header Utilities
@@ -73,6 +87,30 @@ fn combined_via(headers: &http::HeaderMap, entry: &str) -> Option<String> {
         }
     }
     (!existing.is_empty()).then(|| format!("{}, {entry}", existing.join(", ")))
+}
+
+/// Whether the request's `Via` list names this proxy [`LOOP_THRESHOLD`] or
+/// more times, as when an upstream points back at its own listener.
+///
+/// Each entry is `received-protocol RWS received-by [ RWS comment ]` per
+/// [RFC 9110 Section 7.6.3]; it counts when `received-by` is this proxy's
+/// pseudonym, compared case-insensitively, whatever its protocol version.
+///
+/// [RFC 9110 Section 7.6.3]: https://datatracker.ietf.org/doc/html/rfc9110#section-7.6.3
+pub(in crate::http) fn is_via_loop(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::VIA)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .filter_map(|entry| {
+            entry
+                .split(u8::is_ascii_whitespace)
+                .filter(|token| !token.is_empty())
+                .nth(1)
+        })
+        .filter(|received_by| received_by.eq_ignore_ascii_case(PSEUDONYM))
+        .count()
+        >= LOOP_THRESHOLD
 }
 
 /// Append this proxy's Via entry to an `http` header map.
@@ -165,6 +203,43 @@ mod tests {
             via_value(Version::HTTP_2),
             "2 praxis",
             "Via value for HTTP/2 should be '2 praxis'"
+        );
+    }
+
+    #[test]
+    fn via_loop_counts_own_entries_across_field_lines() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("via", HeaderValue::from_static(via_value(Version::HTTP_11)));
+        headers.append("via", HeaderValue::from_static("1.0 edge, 2 praxis"));
+        assert!(!is_via_loop(&headers), "two own entries are below the threshold");
+
+        headers.append("via", HeaderValue::from_static(via_value(Version::HTTP_2)));
+        assert!(is_via_loop(&headers), "three own entries are a loop");
+        headers.append("via", HeaderValue::from_static(via_value(Version::HTTP_11)));
+        assert!(is_via_loop(&headers), "four own entries are still a loop");
+    }
+
+    #[test]
+    fn via_loop_matches_received_by_with_ows_case_and_comment() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "via",
+            HeaderValue::from_static("1.1 PRAXIS,1.1\tpraxis (edge) ,  HTTP/1.1  Praxis"),
+        );
+        assert!(
+            is_via_loop(&headers),
+            "received-by matches case-insensitively around OWS and comments"
+        );
+    }
+
+    #[test]
+    fn via_loop_ignores_other_received_by() {
+        let entries = "1.1 praxis-edge, 1.1 notpraxis, praxis 1.1, 1.1 (praxis)";
+        let mut headers = http::HeaderMap::new();
+        headers.insert("via", HeaderValue::from_str(&[entries; 3].join(", ")).unwrap());
+        assert!(
+            !is_via_loop(&headers),
+            "only an exact received-by of this proxy's pseudonym counts"
         );
     }
 

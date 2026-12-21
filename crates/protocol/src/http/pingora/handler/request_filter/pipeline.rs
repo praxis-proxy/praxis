@@ -2200,10 +2200,10 @@ mod tests {
         let pipeline = admission_cleanup_pipeline();
         let mut ctx = Box::pin(body_filtered_attempt(&pipeline)).await;
         let lease = Arc::clone(ctx.cluster_admission.as_ref().unwrap());
-        let mut retryable = pingora_http::ResponseHeader::build(503, None).unwrap();
+        let mut retryable = pingora_http::ResponseHeader::build(508, None).unwrap();
         let error = super::super::super::response_filter::execute(&pipeline, &mut retryable, &mut ctx)
             .await
-            .expect_err("the 503 should be retried before final-header cleanup");
+            .expect_err("the 508 should be retried before final-header cleanup");
         assert!(error.retry());
         assert!(!lease.is_released(), "admission must span all retry attempts");
         assert_eq!(lease.state().active_requests.load(AtomicOrdering::Relaxed), 1);
@@ -2211,6 +2211,10 @@ mod tests {
         let _target = super::super::super::upstream_peer::prepare_attempt(&mut ctx)
             .await
             .unwrap();
+        assert_eq!(
+            ctx.upstream_response_status, None,
+            "the next attempt starts without the old 508"
+        );
         let mut final_response = pingora_http::ResponseHeader::build(200, None).unwrap();
         super::super::super::response_filter::execute(&pipeline, &mut final_response, &mut ctx)
             .await

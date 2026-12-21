@@ -250,6 +250,55 @@ async fn on_response_records_server_error_as_failure() {
 }
 
 #[tokio::test]
+async fn cleanup_releases_the_breaker_after_a_terminal_loop_retry() {
+    let filter = make_filter(1, 30);
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.cluster = Some(Arc::from("backend"));
+    ctx.current_filter_id = Some(0);
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    ctx.upstream_reached = true;
+    ctx.extensions.insert(crate::UnfilteredLoopResponse);
+    drop(filter.on_response(&mut ctx).await.unwrap());
+    let mut next = crate::test_utils::make_filter_context(&request);
+    next.cluster = Some(Arc::from("backend"));
+    next.current_filter_id = Some(0);
+    assert!(matches!(
+        filter.on_request(&mut next).await.unwrap(),
+        FilterAction::Continue
+    ));
+}
+
+#[tokio::test]
+async fn loop_response_preserves_the_existing_breaker_failure_streak() {
+    let filter = make_filter(2, 30);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    for status in [500, 508, 500] {
+        let mut resp = crate::test_utils::make_response();
+        resp.status = http::StatusCode::from_u16(status).unwrap();
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from("backend"));
+        ctx.current_filter_id = Some(0);
+        assert!(matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        ctx.response_header = Some(&mut resp);
+        drop(filter.on_response(&mut ctx).await.unwrap());
+    }
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("backend"));
+    ctx.current_filter_id = Some(0);
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Reject(_)
+    ));
+}
+
+#[tokio::test]
 async fn on_response_success_resets_failures() {
     let filter = make_filter(2, 30);
     let req = crate::test_utils::make_request(http::Method::GET, "/");
@@ -848,8 +897,17 @@ impl crate::HttpFilter for PendingCircuitResponse {
 async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
     use std::time::{Duration, Instant};
 
+    use praxis_core::circuit::CircuitState;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    for (streaming, upstream_status) in [(false, 200), (true, 200), (false, 503), (true, 503)] {
+
+    for (streaming, upstream_status, expected) in [
+        (false, 200, CircuitState::Closed),
+        (true, 200, CircuitState::Closed),
+        (false, 503, CircuitState::Open),
+        (true, 503, CircuitState::Open),
+        (false, 508, CircuitState::HalfOpen),
+        (true, 508, CircuitState::HalfOpen),
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let backend = tokio::spawn(async move {
@@ -858,12 +916,8 @@ async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(socket.read_u8().await.unwrap());
             }
-            let response = if upstream_status == 200 {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()
-            } else {
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".as_slice()
-            };
-            socket.write_all(response).await.unwrap();
+            let response = format!("HTTP/1.1 {upstream_status} Test\r\nContent-Length: 0\r\n\r\n");
+            socket.write_all(response.as_bytes()).await.unwrap();
             head
         });
         let filter = Arc::new(make_filter(1, 0));
@@ -936,7 +990,7 @@ async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
             1,
             "pending response hook must still own the half-open token"
         );
-        assert_eq!(breaker.inner.state(), praxis_core::circuit::CircuitState::HalfOpen);
+        assert_eq!(breaker.inner.state(), CircuitState::HalfOpen);
         match tokio::time::timeout(Duration::from_secs(2), worker)
             .await
             .unwrap()
@@ -952,11 +1006,7 @@ async fn outer_deadline_cancels_response_hook_and_settles_observed_outcome() {
         );
         assert_eq!(
             breaker.inner.state(),
-            if upstream_status == 200 {
-                praxis_core::circuit::CircuitState::Closed
-            } else {
-                praxis_core::circuit::CircuitState::Open
-            },
+            expected,
             "observed upstream {upstream_status} must settle the cancelled probe"
         );
     }

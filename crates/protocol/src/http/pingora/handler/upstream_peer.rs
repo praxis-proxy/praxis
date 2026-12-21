@@ -210,6 +210,9 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
         tokio::time::sleep(backoff).await;
     }
 
+    // The previous attempt's response says nothing about this dial. A
+    // failure before headers must not inherit a retried loop response.
+    ctx.upstream_response_status = None;
     if ctx.reselect_on_retry {
         ctx.reselect_on_retry = false;
         let prior_sni = ctx.prior_attempt_sni.take();

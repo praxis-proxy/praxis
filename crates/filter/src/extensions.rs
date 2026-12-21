@@ -229,6 +229,11 @@ pub struct UpstreamForwardedEndpoint(pub Arc<str>);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExportedSpanTraceId(pub Arc<str>);
 
+/// The final upstream attempt returned a loop refusal before response filters
+/// ran. A status-based retry could not proceed, so cleanup receives no head.
+#[derive(Clone, Copy, Debug)]
+pub struct UnfilteredLoopResponse;
+
 /// The request will not reach the cluster a router selects for it.
 ///
 /// Published by an HTTP adapter before the request filters run, for a
