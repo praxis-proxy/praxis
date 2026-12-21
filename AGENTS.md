@@ -30,7 +30,8 @@ cargo xtask debug config.yaml # run example with dev settings
 
 ```console
 make setup-hooks    # install git pre-commit hook (fmt + lint)
-make build          # workspace build (includes benches)
+make build          # workspace build
+make build-benches  # compile benchmarks without running them
 make test           # tests outside tests/ (single pass, all features)
 make fmt            # format with nightly rustfmt
 make lint           # clippy (several feature sets) + nightly fmt check +

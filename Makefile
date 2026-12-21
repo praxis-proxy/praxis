@@ -148,9 +148,8 @@ $(NIGHTLY_FUZZ_TARGETS): check-prereqs-fuzz
 # Build
 # -------------------------------------------------------------------
 
-build: ## workspace build, benches included
+build: ## workspace build (use build-benches for benchmarks)
 	cargo build --workspace
-	cargo build --workspace --benches
 
 build-dev: ## workspace build with the dev feature set
 	cargo build --workspace --features dev

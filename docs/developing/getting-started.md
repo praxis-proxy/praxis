@@ -113,6 +113,10 @@ share of files matching each rule.
 
 ## Build
 
+`make build` and its alias `make all` build the workspace without linking
+benchmark executables. Use `make build-benches` to compile the benchmarks
+with their optional features, or `make bench` to run the microbenchmarks.
+
 ```console
 make build
 make release
