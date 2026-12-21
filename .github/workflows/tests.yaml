@@ -34,7 +34,6 @@ jobs:
 
   lint:
     env:
-      # 0.10.1 uses a Path API unavailable on our pinned Rust toolchain.
       CARGO_MACHETE_VERSION: "0.9.2"
       TYPOS_VERSION: "1.53.0"
     runs-on: ubuntu-24.04
@@ -47,7 +46,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust (stable + nightly fmt)
-        uses: praxis-proxy/conventions/.github/actions/setup-rust-lint@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: ./.github/actions/setup-rust-lint
 
       - name: Cache cargo-machete
         id: cache-machete
@@ -114,7 +113,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
         with:
           # Keep builds under target/fips from claiming the shared target/debug cache.
           cache-suffix: ${{ matrix.target == 'test-fips' && 'unit-fips-v1' || 'cargo' }}
@@ -161,7 +160,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@1dcaa9bf3270db3e812686752167a86687d42360 # Rust 1.100.1
 
       - name: Check each optional feature in isolation
         env:

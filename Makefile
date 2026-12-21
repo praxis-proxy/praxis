@@ -480,7 +480,7 @@ XTASK_FIPS              := cargo run -q -p xtask --no-default-features --
 # use. The stamp names the revision, so moving FIPS_CHECK_REV reinstalls.
 # Containerfile.fips installs the same revision (fips-deps checks they match).
 FIPS_CHECK_REPO         := https://github.com/praxis-proxy/cargo-fips-check
-FIPS_CHECK_REV          := a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79
+FIPS_CHECK_REV          := de65a319a9e6408536a094d645578dabb312a8e1
 FIPS_TOOLS_DIR          := $(FIPS_TARGET_DIR)/tools
 FIPS_CHECK_INSTALLED    := $(FIPS_TOOLS_DIR)/bin/cargo-fips-check
 FIPS_CHECK              ?= $(FIPS_CHECK_INSTALLED)
@@ -788,9 +788,9 @@ fips-scanner: | require-go ## build check-payload at the pinned revision (needs 
 # the module the host's OpenSSL loads, then the same questions of the FIPS
 # image (the crypto policy podman propagates into it, and the build of
 # fips.so it carries, looked up in the list cargo-fips-check carries).
-# Exit 1 on any unmet requirement; a module build still in validation is a
-# warning unless FIPS_HOST_CHECK_ARGS adds --require-certified. Writes the
-# attestation to target/fips/ for CI to keep.
+# Exit 1 on any unmet requirement. Builds without an active certificate
+# produce a warning unless FIPS_HOST_CHECK_ARGS adds --require-certified.
+# Writes the attestation to target/fips/ for CI to keep.
 FIPS_HOST_CHECK_ARGS    ?=
 fips-host-check: $(_FIPS_CHECK_DEP) | require-podman ## attest the FIPS host and the FIPS image
 	@mkdir -p $(FIPS_TARGET_DIR)
@@ -1273,8 +1273,16 @@ LLVM_COV_ARGS := --workspace \
 coverage: ## HTML coverage report in target/coverage
 	PRAXIS_TEST_READY_TIMEOUT_MS=30000 cargo llvm-cov $(LLVM_COV_ARGS) --html --output-dir target/coverage
 
+# Actions discards the runner's JSON file. Print the totals and uncovered lines
+# in the job log so a failed threshold can be diagnosed from the run.
+ifeq ($(GITHUB_ACTIONS),true)
+COVERAGE_CHECK_OUTPUT := --show-missing-lines
+else
+COVERAGE_CHECK_OUTPUT := --json --output-path target/coverage.json
+endif
+
 coverage-check: ## fail if line coverage is under COVERAGE_MIN
-	PRAXIS_TEST_READY_TIMEOUT_MS=30000 cargo llvm-cov $(LLVM_COV_ARGS) --json --output-path target/coverage.json
+	PRAXIS_TEST_READY_TIMEOUT_MS=30000 cargo llvm-cov $(LLVM_COV_ARGS) $(COVERAGE_CHECK_OUTPUT)
 
 # -------------------------------------------------------------------
 # Dev Setup

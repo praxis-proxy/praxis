@@ -1542,6 +1542,106 @@ mod tests {
     }
 
     #[test]
+    fn health_changes_affect_only_the_selected_cluster() {
+        let addresses = ["10.0.0.1:80", "10.0.0.2:80"];
+        let other = SlowStartBinding::new(
+            Arc::from("other"),
+            params(30_000, 1.0),
+            vec![(Arc::from(addresses[0]), 2), (Arc::from(addresses[1]), 3)],
+        );
+        let bindings = [other, binding(&addresses)];
+        let state = health(&addresses, &[1]);
+        let down = weights_for(&bindings, "backend", Some(&state)).unwrap();
+        assert_eq!(endpoint_weight(addresses[1], 1, Some(&down)), 0);
+
+        state.endpoints()[1].mark_healthy();
+        let recovered = weights_for(&bindings, "backend", Some(&state)).unwrap();
+        assert!(recovered.scales_capacity());
+        assert_eq!(recovered.of(addresses[1], 1), 0);
+
+        let unaffected = weights_for(&bindings, "other", Some(&state)).unwrap();
+        assert_eq!(unaffected.of(addresses[1], 3), 3 * WEIGHT_SCALE);
+        assert!(!unaffected.scales_capacity());
+        let missing = weights_for(&bindings, "unconfigured", Some(&state));
+        assert!(missing.is_none());
+        assert_eq!(endpoint_weight(addresses[1], 3, missing.as_ref()), 3);
+    }
+
+    #[test]
+    fn new_unhealthy_endpoint_waits_for_recovery_before_ramping() {
+        let mut ramp = ClusterRamp::new(params(30_000, 1.0));
+        let now = Instant::now();
+        let addresses = ["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"];
+        let mut endpoints = vec![(Arc::from(addresses[0]), 1)];
+        let baseline = ramp.weights(&endpoints, None, now);
+        assert_eq!(baseline.of(addresses[0], 1), WEIGHT_SCALE);
+
+        endpoints.extend([(Arc::from(addresses[1]), 4), (Arc::from(addresses[2]), 2)]);
+        let state = health(&addresses, &[2]);
+        let added = ramp.weights(&endpoints, Some(&state), now);
+        assert_eq!(added.of(addresses[1], 4), 0);
+        assert_eq!(added.of(addresses[2], 2), 0);
+
+        state.endpoints()[2].mark_healthy();
+        let midway = ramp.weights(&endpoints, Some(&state), now + Duration::from_secs(15));
+        assert_eq!(midway.of(addresses[0], 1), WEIGHT_SCALE);
+        assert_eq!(midway.of(addresses[1], 4), 2 * WEIGHT_SCALE);
+        assert_eq!(midway.of(addresses[2], 2), 0);
+
+        let later = ramp.weights(&endpoints, Some(&state), now + Duration::from_secs(30));
+        assert_eq!(later.of(addresses[1], 4), 4 * WEIGHT_SCALE);
+        assert_eq!(later.of(addresses[2], 2), WEIGHT_SCALE);
+    }
+
+    #[test]
+    fn an_aborted_reload_cannot_give_a_new_endpoint_a_head_start() {
+        let registry = Arc::new(SlowStartRegistry::default());
+        registry.pin(Instant::now());
+        let baseline = registry.enter_generation();
+        let live = binding(&["10.0.0.1:80"]).opened(&registry);
+        baseline.commit();
+
+        let failed = registry.enter_generation();
+        let abandoned = binding(&["10.0.0.1:80", "10.0.0.2:80"]).opened(&registry);
+        drop(failed);
+        registry.advance(Duration::from_secs(30));
+
+        let retry = registry.enter_generation();
+        let installed = binding(&["10.0.0.1:80", "10.0.0.2:80"]).opened(&registry);
+        retry.commit();
+        drop((abandoned, live));
+        let start = installed.snapshot(Some(&registry), None);
+        assert_eq!(start.of("10.0.0.1:80", 1), WEIGHT_SCALE);
+        assert_eq!(start.of("10.0.0.2:80", 1), 0);
+
+        registry.advance(Duration::from_secs(15));
+        let reorder = registry.enter_generation();
+        let reordered = binding(&["10.0.0.2:80", "10.0.0.1:80"]).opened(&registry);
+        reorder.commit();
+        let midway = reordered.snapshot(Some(&registry), None);
+        assert_eq!(midway.of("10.0.0.2:80", 1), WEIGHT_SCALE / 2);
+    }
+
+    #[test]
+    fn reload_uses_the_listener_with_the_most_matching_addresses() {
+        let registry = Arc::new(SlowStartRegistry::new());
+        registry.pin(Instant::now());
+        let initial = registry.enter_generation();
+        let left = binding(&["10.0.0.1:80", "10.0.0.2:80"]).opened(&registry);
+        let right = binding(&["10.0.0.3:80", "10.0.0.4:80"]).opened(&registry);
+        initial.commit();
+
+        let next = registry.enter_generation();
+        let expanded = binding(&["10.0.0.1:80", "10.0.0.3:80", "10.0.0.4:80"]).opened(&registry);
+        next.commit();
+        let weights = expanded.snapshot(Some(&registry), None);
+        assert_eq!(weights.of("10.0.0.1:80", 1), 0);
+        assert_eq!(weights.of("10.0.0.3:80", 1), WEIGHT_SCALE);
+        assert_eq!(weights.of("10.0.0.4:80", 1), WEIGHT_SCALE);
+        drop((left, right));
+    }
+
+    #[test]
     fn hash_strategies_do_not_consume_the_ramp() {
         assert!(strategy_ramps(&LoadBalancerStrategy::Simple(
             SimpleStrategy::RoundRobin

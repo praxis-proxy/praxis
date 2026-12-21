@@ -73,10 +73,6 @@ impl ClusterCalloutFilter {
     }
 
     /// Open the callout and verify the expected response framing.
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "opens a filtered subrequest using a stack-owned executor"
-    )]
     async fn call(&self, ctx: &HttpFilterContext<'_>) -> Result<CalloutResponse, FilterError> {
         let client = ctx.subrequest_client.ok_or("no sub-request client")?.clone();
         let downstream = SubrequestRuntime::from_context(ctx);

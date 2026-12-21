@@ -1358,6 +1358,51 @@ filter_chains:
         );
     }
 
+    /// A named reference followed by an inline chain with a deprecated filter.
+    fn audit_chain_with_deprecated_filter() -> crate::config::ChainRef {
+        serde_yaml::from_str(
+            "
+name: audit
+filters:
+  - filter: request_id
+    branch_chains:
+      - name: enrich
+        chains:
+          - shared
+          - name: local
+            filters: [{filter: basic_auth}]
+",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn outbound_deprecations_report_each_new_inline_location_once() {
+        use crate::config::{ChainRef, InlineChainDeprecations};
+
+        let chain = audit_chain_with_deprecated_filter();
+        let next = serde_yaml::from_str("name: export\nfilters: [{filter: basic_auth}]").unwrap();
+        let output = SharedBuffer::default();
+        with_bootstrap_writer(output.clone(), true, || {
+            let mut warnings = InlineChainDeprecations::default();
+            warnings.warn(&chain);
+            warnings.warn(&ChainRef::Named("shared".into()));
+            warnings.warn(&next);
+        });
+        let events: Vec<serde_json::Value> = output
+            .contents()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["fields"]["item"], "basic_auth");
+        assert_eq!(
+            events[0]["fields"]["path"],
+            "outbound_chains[audit].filters[0].branch_chains[0].chains[1].filters[0]"
+        );
+        assert_eq!(events[1]["fields"]["path"], "outbound_chains[export].filters[0]");
+    }
+
     #[test]
     fn bootstrap_logging_drops_events_below_warn() {
         let output = SharedBuffer::default();

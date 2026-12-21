@@ -140,13 +140,12 @@ struct Summary {
 fn parse_summary(line: &str) -> Option<Summary> {
     let fields: Vec<_> = line.trim().split(", ").collect();
     let count = |field: Option<&&str>, suffix: &str| -> Option<usize> { field?.strip_suffix(suffix)?.parse().ok() };
-    Some(Summary {
+    (fields.len() == 4).then_some(Summary {
         total: count(fields.first(), " tests")?,
         passed: count(fields.get(1), " passed")?,
         skipped: count(fields.get(2), " skipped")?,
         failed: count(fields.get(3), " failed")?,
     })
-    .filter(|_| fields.len() == 4)
 }
 
 /// Parse a failure title from h2spec's `× section: title` line.

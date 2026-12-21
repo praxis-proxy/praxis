@@ -9,6 +9,7 @@
 
 use http::HeaderMap;
 
+mod response_failures;
 mod runtime_buffer;
 
 /// Counts request-mode evaluation while remaining a non-buffering body reader.
@@ -1067,6 +1068,19 @@ fn subrequest_uri_applies_the_cluster_base_path() -> Result<(), crate::FilterErr
         Some("/grid-models/model-a/v2/completions?stream=true"),
         "the prefix should land on the rewritten path and keep its query"
     );
+    Ok(())
+}
+
+#[test]
+fn subrequest_base_path_preserves_non_path_targets_and_rejects_invalid_prefixes() -> Result<(), crate::FilterError> {
+    for target in ["*", "example.org:443"] {
+        let current = target.parse::<http::Uri>()?;
+        let resolved = super::sanitize::subrequest_uri(None, &current, Some("/prefix"))?;
+        assert_eq!(resolved, current);
+    }
+    let current = http::Uri::from_static("/object");
+    let error = super::sanitize::subrequest_uri(None, &current, Some("/invalid path")).unwrap_err();
+    assert!(error.to_string().contains("base path"), "{error}");
     Ok(())
 }
 

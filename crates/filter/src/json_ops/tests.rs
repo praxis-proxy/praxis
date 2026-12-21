@@ -467,6 +467,38 @@ fn extract_only_trailing_junk_does_not_promote_metadata() {
 }
 
 #[test]
+fn structured_capture_round_trips_through_an_escaped_object_key() {
+    let extract = JsonOps::builder()
+        .extract("/payload", ExtractDest::structured("source", "payload"))
+        .unwrap()
+        .build()
+        .unwrap();
+    let key = "label\"\\\r\n\t\u{0000}\u{001f}雪";
+    let insert = JsonOps::builder()
+        .add(format!("/{key}"), JsonValue::structured("source", "payload"))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut store = MapStore::new();
+    extract
+        .apply(br#"{"payload":[false,null,{"n":3}]}"#, Some(&mut store))
+        .unwrap();
+    let rewritten = insert.apply(br#"{"existing":1}"#, Some(&mut store)).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&rewritten.output.unwrap()).unwrap();
+    assert_eq!(result, json!({"existing":1, (key):[false,null,{"n":3}]}));
+}
+
+#[test]
+fn structured_metadata_requires_both_namespace_and_key() {
+    for (namespace, key) in [("", "field"), ("data", "")] {
+        let extract = JsonOps::builder().extract("/field", ExtractDest::structured(namespace, key));
+        let insert = JsonOps::builder().add("/field", JsonValue::structured(namespace, key));
+        assert!(matches!(extract, Err(JsonError::Compile(_))));
+        assert!(matches!(insert, Err(JsonError::Compile(_))));
+    }
+}
+
+#[test]
 fn extract_only_trailing_junk_blocks_structured_metadata() {
     let ops = JsonOps::builder()
         .extract("/user", ExtractDest::structured("ext", "user"))

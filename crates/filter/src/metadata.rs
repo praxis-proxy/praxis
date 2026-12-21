@@ -460,6 +460,22 @@ mod tests {
     }
 
     #[test]
+    fn dropping_rejected_writes_preserves_entries_until_space_is_freed() {
+        let mut metadata = full_metadata();
+        let oversized = "x".repeat(MAX_VALUE_LEN.saturating_add(1));
+        for (key, value) in [("", "unused"), ("key.0", oversized.as_str()), ("new", "unused")] {
+            let replaced = metadata.insert(key, value).unwrap_or_else(FilterMetadata::log_loss);
+            assert_eq!(replaced, None);
+        }
+        assert_eq!(metadata, full_metadata());
+        metadata.retain(|key, _| key != "key.0");
+        assert_eq!(metadata.insert("new", "saved"), Ok(None));
+        assert_eq!(metadata.get("key.0"), None);
+        assert_eq!(metadata.get("new"), Some("saved"));
+        assert_eq!(metadata.len(), MAX_ENTRIES);
+    }
+
+    #[test]
     fn iterators_yield_every_entry() {
         let mut metadata = FilterMetadata::default();
         metadata

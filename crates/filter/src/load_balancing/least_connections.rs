@@ -15,7 +15,7 @@ use praxis_core::health::ClusterHealthState;
 
 use super::{
     endpoint::WeightedEndpoint,
-    is_excluded,
+    is_excluded, release_counter,
     slow_start::{self, EffectiveWeights},
 };
 
@@ -146,7 +146,7 @@ impl LeastConnections {
     /// Decrement the in-flight counter for `addr` after a response.
     pub(crate) fn release(&self, addr: &str) {
         if let Some(counter) = self.index_by_addr.get(addr).and_then(|pos| self.counters.get(*pos)) {
-            _ = counter.fetch_update(Ordering::Release, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+            release_counter(counter);
         }
     }
 

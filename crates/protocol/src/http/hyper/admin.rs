@@ -425,7 +425,6 @@ mod tests {
         config::Config,
         health::{ClusterHealthEntry, EndpointHealth},
         kv::KvStoreRegistry,
-        server::ServerRuntime as _,
     };
     use tokio::sync::oneshot;
     use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, reload};

@@ -103,10 +103,6 @@ struct CanonicalRequestBody(Bytes);
 /// and starts any hedged attempts.
 #[cfg(feature = "pingora")]
 #[expect(clippy::too_many_lines, reason = "orchestration function")]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "primary request handler with multiple filter stages"
-)]
 pub(in crate::http) async fn execute(
     pipeline: &FilterPipeline,
     session: &mut Session,
@@ -261,14 +257,12 @@ pub(in crate::http) async fn execute(
             }
             apply_request_mutations_to_session(session, &header_mutations);
             apply_promoted_headers(session.req_header_mut(), extra_headers);
-            if reject_mutated_websocket(session, ctx).await {
-                return Ok(true);
-            }
+            let rejected = reject_mutated_websocket(session, ctx).await;
             #[cfg(feature = "managed-websocket")]
-            if let Some(offer) = managed_offer {
+            if !rejected && let Some(offer) = managed_offer {
                 return super::managed_websocket::dispatch(pipeline, session, ctx, offer).await;
             }
-            Ok(false)
+            Ok(rejected)
         },
         Ok(PipelineResult {
             action: FilterAction::Reject(rejection),

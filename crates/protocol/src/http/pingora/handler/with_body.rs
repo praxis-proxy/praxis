@@ -342,13 +342,6 @@ impl ProxyHttp for PingoraHttpHandler {
         Ok(())
     }
 
-    #[cfg_attr(
-        feature = "forward-proxy",
-        expect(
-            clippy::large_stack_frames,
-            reason = "session and pinned pipeline state across the pipeline await"
-        )
-    )]
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         ctx.lifecycle = Some(self.lifecycle.clone());
         request_filter::pipeline::remember_downstream_connection(session, ctx);
@@ -376,10 +369,13 @@ impl ProxyHttp for PingoraHttpHandler {
             return Ok(true);
         }
         #[cfg(feature = "hedged-requests")]
-        if Box::pin(request_filter::dispatch_hedged(&pipeline, session, ctx)).await? {
-            return Ok(true);
+        {
+            Box::pin(request_filter::dispatch_hedged(&pipeline, session, ctx)).await
         }
-        Ok(false)
+        #[cfg(not(feature = "hedged-requests"))]
+        {
+            Ok(false)
+        }
     }
 
     async fn request_body_filter(

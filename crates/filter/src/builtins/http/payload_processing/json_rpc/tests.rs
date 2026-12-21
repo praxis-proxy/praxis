@@ -734,6 +734,23 @@ fn envelope_entry_points_select_first_valid_batch_message() {
 }
 
 #[test]
+fn batch_first_skips_numeric_values_and_preserves_negative_request_ids() {
+    let config = make_config_with_batch_limit(3);
+    let body = r#"[-1,2.5,{"jsonrpc":"2.0","method":"read","id":-7}]"#;
+    assert_envelope_from_both(
+        body,
+        &config,
+        Some(&JsonRpcEnvelope {
+            batch_len: Some(3),
+            id: Some("-7".to_owned()),
+            id_kind: JsonRpcIdKind::Integer,
+            kind: JsonRpcKind::Batch,
+            method: Some("read".to_owned()),
+        }),
+    );
+}
+
+#[test]
 fn envelope_entry_points_enforce_batch_limits_before_selection() {
     let config = make_config_with_batch_limit(2);
     let body = r#"[{"jsonrpc":"2.0","method":"first","id":1},false,null]"#;
@@ -787,6 +804,7 @@ fn envelope_entry_points_report_invalid_rpc_errors() {
             "missing 'method' field for request/notification",
         ),
         (r#"{"jsonrpc":"2.0","method":3.5}"#, "'method' must be a string"),
+        (r#"{"jsonrpc":"2.0","method":-1}"#, "'method' must be a string"),
         (
             r#"{"jsonrpc":"2.0","method":"run","id":true}"#,
             "'id' must be string, number, or null",
@@ -802,10 +820,14 @@ fn envelope_entry_points_apply_non_rpc_policy() {
     for body in [
         "null",
         "42",
+        "-1",
         "true",
         r#""plain text""#,
         r#"{"method":"plain"}"#,
         r#"{"jsonrpc":2}"#,
+        r#"{"jsonrpc":-1}"#,
+        r#"{"jsonrpc":2.0}"#,
+        r#"{"jsonrpc":null}"#,
     ] {
         assert_envelope_from_both(body, &config, None);
     }

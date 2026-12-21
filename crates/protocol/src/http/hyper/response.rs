@@ -546,7 +546,7 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use praxis_core::{
         config::{HttpStatusCode, RetriableCondition, RetryPolicy, UpstreamHttpVersion},
-        egress::{Connector as _, PeerSpec, RequestHead, Session as _, hyper::HyperConnector},
+        egress::{Connector as _, PeerSpec, RequestHead, hyper::HyperConnector},
     };
     use praxis_filter::{
         BodyAccess, BodyMode, BodyRequirement, FilterEntry, FilterFactory, FilterPipeline, FilterRegistry, HttpFilter,

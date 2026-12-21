@@ -369,19 +369,19 @@ fn initial_settings_length(header: &[u8; H2_FRAME_HEADER_LEN]) -> Option<usize> 
 
 /// Validate the constrained server setting values while accepting extensions.
 fn settings_values_valid(payload: &[u8]) -> bool {
-    payload.chunks_exact(6).all(|setting| {
-        let [id_hi, id_lo, value_a, value_b, value_c, value_d] = setting else {
-            return false;
-        };
-        let id = u16::from_be_bytes([*id_hi, *id_lo]);
-        let value = u32::from_be_bytes([*value_a, *value_b, *value_c, *value_d]);
-        match id {
-            2 => value == 0,
-            4 => value <= 2_147_483_647,
-            5 => (16_384..=16_777_215).contains(&value),
-            _ => true,
-        }
-    })
+    let (settings, _) = payload.as_chunks::<6>();
+    settings
+        .iter()
+        .all(|[id_hi, id_lo, value_a, value_b, value_c, value_d]| {
+            let id = u16::from_be_bytes([*id_hi, *id_lo]);
+            let value = u32::from_be_bytes([*value_a, *value_b, *value_c, *value_d]);
+            match id {
+                2 => value == 0,
+                4 => value <= 2_147_483_647,
+                5 => (16_384..=16_777_215).contains(&value),
+                _ => true,
+            }
+        })
 }
 
 /// Send SETTINGS ACK and GOAWAY, then drain remaining data.

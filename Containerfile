@@ -8,7 +8,7 @@
 # the binary's OpenSSL and musl are linked against. Dependabot bumps the
 # runtime `alpine:` tag but cannot move this tag's `-alpine` suffix, so
 # `make lint` (lint-containers) fails until this line follows.
-FROM rust:1.96-alpine3.24 AS builder
+FROM rust:1.100.1-alpine3.24 AS builder
 
 # praxis performs all of its cryptography in the system OpenSSL and links it
 # dynamically, so the musl target must not produce a static executable (the

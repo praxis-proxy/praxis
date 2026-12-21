@@ -1926,7 +1926,6 @@ impl PolicyFilter {
     /// resolved [`IdentityPayload`] (subject / client / workload / raw
     /// credentials / delegation) or a rejection when no identity
     /// continues.
-    #[expect(clippy::large_stack_frames, reason = "async handler over large CMF/pipeline types")]
     async fn resolve_identity(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -2250,7 +2249,6 @@ impl PolicyFilter {
     ///
     /// Reserved entity-less coordinates select global authentication; absent
     /// coordinates would be rejected as an unidentified request.
-    #[expect(clippy::large_stack_frames, reason = "async PPE identity payload")]
     async fn resolve_gated_identity(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -2286,10 +2284,6 @@ impl PolicyFilter {
 
     /// Finish an identity-only admission after classification establishes that
     /// no entity-specific resolver can apply.
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "PPE identity resolution carries large async payloads"
-    )]
     async fn complete_gated_admission(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         let identity = match self.gated_identity(ctx).await? {
             Ok(identity) => identity,
@@ -2306,10 +2300,6 @@ impl PolicyFilter {
     }
 
     /// Enforce baseline identity unless admission already ran or requires a route.
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "PPE identity resolution carries large async payloads"
-    )]
     async fn identity_gate(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -3029,7 +3019,6 @@ impl PolicyFilter {
     /// plain HTTP response ([`super::error::http_authz_rejection`]); an
     /// identity failure is the usual 401. Both request-phase and pre-read
     /// admission use this body-independent policy boundary.
-    #[expect(clippy::large_stack_frames, reason = "async handler over large CMF/pipeline types")]
     async fn on_request_http_authz(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
         // The head gate resolved on these same coordinates.
@@ -3112,7 +3101,6 @@ impl PolicyFilter {
     /// # Errors
     ///
     /// Fails when an earlier dispatch lost the context table.
-    #[expect(clippy::large_stack_frames, reason = "async handler over large CMF/pipeline types")]
     async fn admit_http_fallback(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -4344,9 +4332,7 @@ impl HttpFilter for PolicyFilter {
 
     #[expect(
         clippy::too_many_lines,
-        clippy::large_stack_frames,
-        reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite); splitting obscures it, \
-                  and it awaits several large dispatch futures"
+        reason = "keep identity reconstruction, dispatch and response decisions in order"
     )]
     async fn on_response_body(
         &self,

@@ -345,10 +345,6 @@ fn connect_request(session: &mut Session) -> Option<(Request, ConnectDestination
 /// Returns `Ok(true)` when the request is fully served (rejection,
 /// terminal response, or a completed tunnel), matching `request_filter`
 /// semantics.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "session and pipeline state dominate the CONNECT lifecycle"
-)]
 pub(super) async fn handle(
     forward_proxy: &ForwardProxyRuntime,
     pipeline: &FilterPipeline,
@@ -410,10 +406,6 @@ fn prepare_context(pipeline: &FilterPipeline, session: &Session, ctx: &mut Pingo
 }
 
 /// Run the request pipeline, then establish the tunnel when it approves.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "request and session state across the pipeline await"
-)]
 #[expect(
     clippy::too_many_arguments,
     reason = "request lifecycle state threaded through the CONNECT path"

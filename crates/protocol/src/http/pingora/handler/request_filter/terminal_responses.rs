@@ -298,10 +298,6 @@ pub(in crate::http) async fn run_parent_terminal_body_filters(
     clippy::cognitive_complexity,
     reason = "linear state machine with explicit error paths"
 )]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "streaming lifecycle with body filter writeback"
-)]
 pub(in crate::http) async fn run_streaming_terminal_response(
     pipeline: &FilterPipeline,
     session: &mut Session,
