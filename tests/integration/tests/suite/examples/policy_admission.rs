@@ -754,7 +754,7 @@ fn tool_call(addr: &str, tool: &str, token: &str) -> String {
 }
 
 /// Stands in for the protocol classifier: tags each request as a
-/// `tools/call` for the tool named in `X-Tool`, after the head phase.
+/// `tools/call` for the tool named in `X-Tool`, in the body phase.
 struct ToolTagger;
 
 #[async_trait::async_trait]
@@ -763,7 +763,24 @@ impl HttpFilter for ToolTagger {
         "tool_tagger"
     }
 
-    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+    fn request_body_access(&self) -> praxis_filter::BodyAccess {
+        praxis_filter::BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    }
+
+    fn may_end_request(&self) -> bool {
+        false
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    async fn on_request_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        _end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
         let tool = ctx
             .request
             .headers

@@ -221,6 +221,10 @@ pub(crate) fn reload_pipelines(
     // mutex so a blocked synchronous log sink cannot hold up watcher shutdown.
     log_restart_required_changes(old_config, new_config);
     warn_insecure_option_escalations(old_config, new_config);
+    #[cfg(feature = "path-normalization")]
+    crate::reload_diagnostics::warn_weakened_path_handling(old_config, new_config);
+    #[cfg(feature = "path-normalization")]
+    crate::reload_diagnostics::warn_reload_path_rules(old_config, new_config);
     warn_stateful_filter_reset(new_config);
     log_config_change_audit(old_config, new_config);
 

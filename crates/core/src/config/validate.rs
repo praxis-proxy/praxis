@@ -6,6 +6,8 @@
 use crate::errors::ProxyError;
 
 mod branch_chain;
+#[cfg(feature = "path-normalization")]
+mod canonical_paths;
 pub use branch_chain::{
     MAX_BRANCH_DEPTH, MAX_ITERATIONS_CEILING, count_build_branches, validate_chain_entries_branch_chains,
 };

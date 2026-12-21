@@ -346,16 +346,14 @@ fn build_target_dir() -> PathBuf {
     } else {
         target
     };
-    let target = if cfg!(feature = "udp-proxy") {
-        target.join("udp")
-    } else {
-        target
-    };
-    let target = if cfg!(feature = "fallback-cluster") {
-        target.join("fallback-cluster")
-    } else {
-        target
-    };
+    let target = [
+        ("udp", cfg!(feature = "udp-proxy")),
+        ("fallback-cluster", cfg!(feature = "fallback-cluster")),
+        ("path-normalization", cfg!(feature = "path-normalization")),
+    ]
+    .into_iter()
+    .filter(|(_, selected)| *selected)
+    .fold(target, |target, (directory, _)| target.join(directory));
     let default_bundle =
         effective_policy_features(&selected_policy_features()) == effective_policy_features(&["policy-builtins"]);
     let target = if default_bundle { target } else { target.join("policy") };
@@ -404,6 +402,7 @@ fn backend_build_args() -> Vec<String> {
             feature = "hyper",
             feature = "overload-actions",
             feature = "fallback-cluster",
+            feature = "path-normalization",
             feature = "udp-proxy"
         ))
     {
@@ -423,6 +422,7 @@ fn subprocess_features(backend: &str, policy: &[&str]) -> String {
         .into_iter()
         .chain(cfg!(feature = "udp-proxy").then_some("udp-proxy"))
         .chain(cfg!(feature = "fallback-cluster").then_some("fallback-cluster"))
+        .chain(cfg!(feature = "path-normalization").then_some("path-normalization"))
         .chain(policy.iter().copied())
         .chain(cfg!(feature = "overload-actions").then_some("overload-actions"))
         .collect::<Vec<_>>()
@@ -451,6 +451,12 @@ fn binary_profile_matches(path: &Path) -> Result<(), String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     if stdout.lines().any(|line| line == "udp proxy: enabled") != cfg!(feature = "udp-proxy") {
         return Err(format!("{} UDP feature differs from the test suite", path.display()));
+    }
+    if stdout.lines().any(|line| line == "path normalization: enabled") != cfg!(feature = "path-normalization") {
+        return Err(format!(
+            "{} path-normalization feature differs from the test suite",
+            path.display()
+        ));
     }
     backend_version_matches(path, &stdout)?;
     policy_version_matches(path, &stdout)
@@ -2066,7 +2072,14 @@ insecure_options:
             policy.join(",")
         };
         let udp = if enabled { "enabled" } else { "disabled" };
-        format!("praxis test\nudp proxy: {udp}\nnetwork backend: {NETWORK_BACKEND}\npolicy features: {policy}\n")
+        let paths = if cfg!(feature = "path-normalization") {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        format!(
+            "praxis test\nudp proxy: {udp}\npath normalization: {paths}\nnetwork backend: {NETWORK_BACKEND}\npolicy features: {policy}\n"
+        )
     }
 
     /// Version output with the opposite backend and the same Policy profile.

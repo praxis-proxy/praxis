@@ -63,8 +63,18 @@ pub(super) enum InferenceResponseKind {
     Streamed,
     /// A body-bearing successful response declares a JSON representation.
     DeclaredJson,
+    /// A body-bearing successful response without a declared JSON or media
+    /// type, which output checks that need a completion must still read.
+    UndeclaredCompletion,
     /// The final head is outside either inspected representation.
     Other,
+}
+
+impl InferenceResponseKind {
+    /// Whether body-phase output checks must read this response as a JSON completion.
+    pub(super) fn needs_completion(self) -> bool {
+        matches!(self, Self::DeclaredJson | Self::UndeclaredCompletion)
+    }
 }
 
 /// Metadata-only inference response dispatch lifecycle.

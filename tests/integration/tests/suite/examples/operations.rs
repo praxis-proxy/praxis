@@ -365,3 +365,73 @@ fn hot_reload_example_applies_config_change() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[cfg(feature = "path-normalization")]
+#[test]
+#[cfg_attr(coverage, ignore = "spawns the praxis binary")]
+fn hot_reload_example_refuses_non_canonical_rule_path_then_applies_fix() {
+    let proxy_port = free_port();
+    let addr = format!("127.0.0.1:{proxy_port}");
+    let path = example_config_path("operations/hot-reload.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let canonical = patch_yaml(&yaml, proxy_port, &HashMap::new()).replacen(
+        "  - name: gateway\n",
+        "  - name: gateway\n    path_normalization: canonical\n",
+        1,
+    );
+    assert!(
+        canonical.contains("path_normalization: canonical"),
+        "the listener should opt in"
+    );
+    let proxy = PraxisProcess::spawn_with_env(&canonical, &addr, &[("RUST_LOG", "info")]);
+    wait_for_log(&proxy, "config file watcher started");
+    assert_eq!(
+        http_get(&addr, "/api/hello", None),
+        (200, r#"{"message": "hello from praxis"}"#.to_owned())
+    );
+
+    let reloaded = canonical.replace("hello from praxis", "reloaded");
+    proxy.write_config(&reloaded.replace("path_prefix: \"/api/\"", "path_prefix: \"/%61pi/\""));
+    let logs = wait_for_log(&proxy, "config reload failed");
+    assert!(
+        logs.contains("rule path '/%61pi/' is not canonical; use '/api/' instead"),
+        "the reload is refused for the rule path: {logs}"
+    );
+    assert_eq!(
+        http_get(&addr, "/api/hello", None),
+        (200, r#"{"message": "hello from praxis"}"#.to_owned()),
+        "the refused reload must leave the old pipeline serving"
+    );
+
+    proxy.write_config(&reloaded);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = http_get(&addr, "/api/hello", None);
+        if status == 200 && body.contains("reloaded") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the corrected config should serve, last: {status} {body}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Test Utilities
+// -----------------------------------------------------------------------------
+
+/// Wait until the process logs `message`, returning the logs.
+#[cfg(feature = "path-normalization")]
+fn wait_for_log(proxy: &PraxisProcess, message: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let logs = proxy.logs();
+        if logs.contains(message) {
+            return logs;
+        }
+        assert!(Instant::now() < deadline, "missing {message:?}: {logs}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

@@ -127,31 +127,36 @@ const MAX_CONTENT_DEPTH: u8 = 4;
 /// A parsed inference request body.
 pub(super) struct ParsedLlmRequest(serde_json::Value);
 
-/// An inference request body that repeats a key within one JSON object.
+/// A request body that repeats a key within one JSON object.
 ///
 /// Parsers disagree on which copy wins, so policy could judge a value the
 /// backend never acts on. The error carries neither the key nor a value.
 #[derive(Debug)]
 pub(super) struct DuplicateKey;
 
+/// Parse `body`, refusing a repeated object key at any depth.
+///
+/// Keys that differ only in case count as repeated. Valid JSON that repeats a
+/// key is an error. Input that is not valid JSON, including empty input and
+/// nesting past `serde_json`'s recursion limit, yields `Null` whether or not
+/// it also repeats a key. Without duplicates the value equals what
+/// `serde_json::from_slice` builds.
+pub(super) fn parse_unique_keys(body: &Bytes) -> Result<serde_json::Value, DuplicateKey> {
+    let duplicate = Cell::new(false);
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let parsed = serde::de::DeserializeSeed::deserialize(UniqueKeys { duplicate: &duplicate }, &mut deserializer)
+        .and_then(|value| deserializer.end().map(|()| value));
+    match parsed {
+        Ok(_) if duplicate.get() => Err(DuplicateKey),
+        Ok(value) => Ok(value),
+        Err(_) => Ok(serde_json::Value::Null),
+    }
+}
+
 impl ParsedLlmRequest {
-    /// Parse `body`, refusing a repeated object key at any depth.
-    ///
-    /// Valid JSON that repeats a key is an error. Input that is not valid
-    /// JSON, including empty input and nesting past `serde_json`'s recursion
-    /// limit, yields a `Null` document whether or not it also repeats a key.
-    /// Without duplicates the document equals what `serde_json::from_slice`
-    /// builds.
+    /// Parse `body` with [`parse_unique_keys`].
     pub(super) fn parse(body: &Bytes) -> Result<Self, DuplicateKey> {
-        let duplicate = Cell::new(false);
-        let mut deserializer = serde_json::Deserializer::from_slice(body);
-        let parsed = serde::de::DeserializeSeed::deserialize(UniqueKeys { duplicate: &duplicate }, &mut deserializer)
-            .and_then(|value| deserializer.end().map(|()| value));
-        match parsed {
-            Ok(_) if duplicate.get() => Err(DuplicateKey),
-            Ok(value) => Ok(Self(value)),
-            Err(_) => Ok(Self(serde_json::Value::Null)),
-        }
+        parse_unique_keys(body).map(Self)
     }
 
     /// Parse `body` with `serde_json`'s last-wins handling of repeated keys.

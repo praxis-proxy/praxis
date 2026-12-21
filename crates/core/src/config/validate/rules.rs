@@ -89,6 +89,8 @@ impl Config {
         crate::config::jobs::validate_listener_job_queues(&self.listeners, self.jobs.as_ref())?;
         validate_filter_chains(&self.filter_chains, &self.listeners)?;
         validate_branch_chains(&self.filter_chains)?;
+        #[cfg(feature = "path-normalization")]
+        super::canonical_paths::validate_canonical_rule_paths(&self.filter_chains, &self.listeners)?;
         let metrics_address = self
             .admin
             .metrics_address

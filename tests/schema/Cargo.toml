@@ -20,6 +20,7 @@ upstream-binding = ["praxis-core/upstream-binding"]
 slow-start = ["praxis-core/slow-start"]
 fallback-cluster = ["praxis-core/fallback-cluster"]
 forward-proxy = ["praxis-core/forward-proxy"]
+path-normalization = ["praxis-core/path-normalization"]
 jobs-config = ["praxis-core/jobs-config"]
 cloud-events-filter = ["praxis-filter/cloud-events-filter"]
 

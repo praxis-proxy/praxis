@@ -68,6 +68,10 @@ forward-proxy = []
 # key. The bounds land before the background job runtime that reads them, so
 # an end-to-end review precedes promotion out of experimental.
 jobs-config = []
+# Listener `path_normalization` and `escaped_slashes` settings and the
+# rule-path check they drive. Off by default; experimental. Without this
+# feature both keys are unknown. Request admission does not apply them yet.
+path-normalization = []
 spiffe = ["praxis-tls/spiffe"]
 test-support = []
 otel = [

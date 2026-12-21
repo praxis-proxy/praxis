@@ -82,8 +82,9 @@ pub(crate) struct PolicyFilterConfig {
     /// Maximum request or response body size in `ReadWrite` mode.
     /// Also used as the default inference request limit.
     ///
-    /// Also sets the request buffer limit for a `ReadOnly` policy that defers
-    /// identity to the route; inference policies use `llm.max_request_bytes`.
+    /// Also sets the request buffer limit for a `ReadOnly` policy with
+    /// `tool:`, `prompt:` or `resource:` routes, which holds the request body
+    /// until admission; inference policies use `llm.max_request_bytes`.
     /// Other filters can raise the limit within `body_limits.max_buffer_bytes`
     /// and `body_limits.max_request_bytes`. Larger bodies receive HTTP 413.
     #[serde(default = "default_max_buffer_bytes")]

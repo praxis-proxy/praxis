@@ -13,6 +13,7 @@ pub(crate) mod value_safety;
 
 #[cfg(feature = "cloud-events-filter")]
 pub use observability::CloudEventsFilter;
+pub(crate) use observability::is_valid_inbound_id;
 pub use observability::{
     AccessLogFilter, RequestIdFilter, TraceContextFilter, access_record_already_emitted, bodyless_response,
     emit_access_record, mark_access_record_emitted, shutdown_access_log_sinks,
