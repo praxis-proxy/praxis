@@ -157,6 +157,7 @@ mod protocols;
 mod random;
 mod rate_limit_shadow;
 mod redirect;
+mod retry_outcomes;
 mod retry_policy;
 mod ring_hash;
 mod round_robin;

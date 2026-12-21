@@ -37,7 +37,7 @@ use super::{
     health_util::{ended_by_client, record_passive_health},
     hop_by_hop::{self, RemoveHeader as _},
     logging_util::{emit_completion_observers, logging_cleanup},
-    metrics_util::emit_request_metrics,
+    metrics_util::{emit_request_metrics, start_upstream_attempt},
     request_body_filter, request_filter, response_body_filter, response_filter, response_trailer_filter,
     response_trailers,
     retry::is_dial_failure,
@@ -705,6 +705,7 @@ impl ProxyHttp for PingoraHttpHandler {
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
         let span = ctx.request_span.clone();
         let peer = upstream_peer::execute(ctx).instrument(span).await?;
+        start_upstream_attempt(ctx);
         connected_to_upstream::open_attempt(&peer, ctx);
         Ok(peer)
     }
@@ -765,7 +766,7 @@ impl ProxyHttp for PingoraHttpHandler {
         .await;
         // Pingora has released the upstream; record completion before lingering.
         if std::mem::take(&mut ctx.rejection_cleanup_pending) {
-            crate::http::pingora::rejection_cleanup::finish_rejection(session).await;
+            crate::http::pingora::rejection_cleanup::finish_rejection(session, ctx).await;
         }
     }
 }

@@ -35,6 +35,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   must use `BoundUpstreamMatch` in place of `ApplicationMatch`. Set `cluster: None`
   to keep matching only the application protocol or provider. Implementations of
   `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
+- `praxis_upstream_attempts_total` counts initial and retry attempts.
+  `praxis_http_retried_requests_total` counts each retried HTTP request once
+  by the status class sent to the client, or `unknown` if no status was sent
+  (#1765).
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication
@@ -111,6 +115,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   credential headers removed before a routed credential is bound, cover
   resolvers inside these steps and branches. See
   `examples/configs/security/policy-conditional-auth.yaml`.
+
+- Praxis builds with `otel` report failed OTLP span batches in the process
+  log at runtime, with a rate limit and without collector error details.
 
 - Experimental `udp-proxy` builds support unicast UDP listeners, bounded
   per-session or per-packet load balancing, and UDP access logs. Existing Rust
@@ -198,6 +205,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and blocks its worker thread otherwise. See
   `docs/architecture/payload-processing.md` (#1782).
 
+- On the Pingora backend, rejected HTTP/1 uploads release capacity sooner.
+  After sending the response, the proxy checks for a full listener or runtime
+  `max_connections` limit every 250 ms during cleanup and closes the
+  connection if either limit is full. (#1495)
+
 - On the Pingora backend, connecting to an HTTP upstream (TCP connect plus
   TLS handshake) is bounded by the connect budget:
   `total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
@@ -217,6 +229,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The metadata-only response view leaves out a rule that reads response
   content through a quoted subscript, such as `llm['output'].tokens.total`,
   as it already did for the dotted form.
+
+- Inference input policy now sees Anthropic document titles, context, and
+  inline text, plus search result titles and sources. This includes blocks
+  inside tool results (#1513).
 
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
   method: the bodyless `GET` that opens a server's stream, the bodyless
@@ -238,6 +254,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Staged cluster callouts reject cloud metadata addresses in configured endpoints
   and DNS results, even when private upstreams are allowed.
+
+- On mixed listeners, forward-proxy `CONNECT` requests no longer count
+  toward the reverse-proxy cluster's metrics or name it in spans, access
+  logs or CloudEvents. A required `context.cluster` mapping suppresses the
+  entire event. Tunnels no longer create or move sticky sessions
+  or set a session cookie (#1581).
 
 - HTTP upstreams fall back across the addresses their name resolves to. When
   a TCP connect is refused, has no route, or times out, the next checked

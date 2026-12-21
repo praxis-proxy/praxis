@@ -125,7 +125,6 @@ Conventions" in `docs/developing/conventions.md`.
 - At most 500 added lines of production code per PR. Tests, docs,
   examples, benchmarks, and `Cargo.toml`/`Cargo.lock` don't count. Split
   bigger changes into a stack.
-- Every PR description says what the change does and why.
 
 One rule CI doesn't check: a PR with a user-visible change also adds its entry
 under `[Unreleased]` in `CHANGELOG.md`.

@@ -741,6 +741,11 @@ pub(super) enum ResponseCustomState {
 /// will not see `Tools`. If an upstream accepts such aliases, cover them
 /// explicitly in policy or require canonical field spelling at its boundary.
 ///
+/// The `cmf.llm_input` message includes Anthropic document titles, context,
+/// and inline text, in that order. Search results contribute title, source,
+/// and content. This includes blocks inside tool results. Document URL and
+/// file references and base64 data are skipped.
+///
 /// The CMF prompt text that policy steps and scanners read is projected from
 /// `system`, Responses `instructions`, `messages[].content`, legacy
 /// `prompt`, and `input`. For Responses and embeddings `input`, only text
