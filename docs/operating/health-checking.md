@@ -270,8 +270,9 @@ fallback endpoint, but the callout transport applies cluster retries and
 per-try timeouts only to staged destinations. Staging fixes the upstream
 before load balancing, so it bypasses health-based failover.
 
-Place `credential_injection` and any filter that binds a route credential
-after a `load_balancer` that can fail over. Pipeline validation rejects the
+Place `credential_injection` and any other filter that declares
+`injects_upstream_credential` or `binds_route_credential` after a
+`load_balancer` that can fail over. Pipeline validation rejects the
 reverse order. If a credential for the routed cluster is already queued,
 the load balancer refuses failover with 503.
 
@@ -294,7 +295,8 @@ When a request fails over:
 
 - A branch that runs the `router` again must match the primary's or the
   fallback's route. The endpoint is already chosen, so a route to any other
-  cluster is refused with 503.
+  cluster is refused with 503. A custom router that publishes a route decision
+  gets a `FailedOver` error instead and must reject the request.
 - An endpoint pinned by `sticky_sessions` for the primary is ignored for that
   request, even with `failover: false`. If the fallback has its own sticky
   config, it records the endpoint that served in its own store, but that

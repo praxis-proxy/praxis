@@ -514,6 +514,17 @@ pub(crate) struct FailoverOrigin {
     pub(crate) fallback: Arc<str>,
 }
 
+impl FailoverOrigin {
+    /// The backup, if it may serve a request routed again to `cluster`.
+    ///
+    /// The endpoint is already chosen, so only the failed-over route and the
+    /// backup's own route can keep it. For any other cluster, later filters
+    /// would act for that cluster and send its credential to the backup.
+    pub(crate) fn serving(&self, cluster: &str) -> Option<&Arc<str>> {
+        (*self.routed == *cluster || *self.fallback == *cluster).then_some(&self.fallback)
+    }
+}
+
 /// Metadata and access-log key for the original route.
 pub(crate) const FALLBACK_FROM_KEY: &str = "lb.fallback_from";
 

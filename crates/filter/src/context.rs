@@ -970,6 +970,11 @@ impl HttpFilterContext<'_> {
         crate::route_decision::published(&self.extensions)
     }
 
+    /// The failover whose backup endpoint is already selected, if any.
+    pub(crate) fn active_failover(&self) -> Option<&crate::extensions::FailoverOrigin> {
+        self.upstream.as_ref().and_then(|_| self.extensions.get())
+    }
+
     /// Resolve `cluster` through the pipeline `catalog` and publish the binding.
     ///
     /// The built-in router and `RouteDecisionPublisher` call this before they
