@@ -301,7 +301,10 @@ fn request_session_key_reads_fallback_key_without_primary_metadata() {
         "same-cluster pinned hit records no key"
     );
 
-    ctx.extensions.insert(FailoverOrigin("primary".into()));
+    ctx.extensions.insert(FailoverOrigin {
+        routed: "primary".into(),
+        fallback: "backend".into(),
+    });
     assert!(ctx.filter_metadata.get("lb.fallback_from").is_none());
 
     assert_eq!(

@@ -505,9 +505,14 @@ impl RequestExtensions {
     }
 }
 
-/// The original route for a health-based failover. Keep the interned name
-/// available to response filters even when the metadata map is full.
-pub(crate) struct FailoverOrigin(pub(crate) Arc<str>);
+/// The clusters of a health-based failover. Keep the interned names
+/// available to later filters even when the metadata map is full.
+pub(crate) struct FailoverOrigin {
+    /// The unhealthy cluster the router selected.
+    pub(crate) routed: Arc<str>,
+    /// The backup whose endpoint serves the request.
+    pub(crate) fallback: Arc<str>,
+}
 
 /// Metadata and access-log key for the original route.
 pub(crate) const FALLBACK_FROM_KEY: &str = "lb.fallback_from";

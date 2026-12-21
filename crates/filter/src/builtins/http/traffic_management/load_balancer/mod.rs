@@ -314,11 +314,16 @@ impl LoadBalancerFilter {
             return FilterAction::Reject(rejection);
         }
         // The preset address answers for the routed cluster, so it is
-        // reached under that cluster's base path.
-        if let Some(base_path) = entry.base_path.clone()
+        // reached under that cluster's base path. A backup restored after a
+        // detour through another route also clears that route's base path.
+        let restored_backup = ctx
+            .extensions
+            .get::<FailoverOrigin>()
+            .is_some_and(|origin| origin.fallback == *cluster);
+        if (entry.base_path.is_some() || restored_backup)
             && let Some(upstream) = ctx.upstream.as_mut()
         {
-            upstream.base_path = Some(base_path);
+            upstream.base_path.clone_from(&entry.base_path);
         }
         // A preset upstream still serves the routed cluster, so
         // `selected_upstream` conditions must see its metadata.
@@ -375,7 +380,10 @@ impl LoadBalancerFilter {
             return (routed, None);
         }
         debug!(routed = %routed.0, effective = %resolved.0, "cluster unhealthy, routing to fallback");
-        ctx.extensions.insert(FailoverOrigin(Arc::clone(routed.0)));
+        ctx.extensions.insert(FailoverOrigin {
+            routed: Arc::clone(routed.0),
+            fallback: Arc::clone(resolved.0),
+        });
         if let Err(err) = ctx.filter_metadata.insert(FALLBACK_FROM_KEY, routed.0.as_ref()) {
             debug!(error = ?err, "load_balancer: lb.fallback_from not recorded");
         }

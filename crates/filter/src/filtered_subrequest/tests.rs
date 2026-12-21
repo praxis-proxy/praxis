@@ -15,17 +15,21 @@ mod runtime_buffer;
 fn nested_failover_origins_belong_to_their_own_exchange() {
     use crate::extensions::{FailoverOrigin, RequestExtensions};
 
+    let origin = |routed: &str| FailoverOrigin {
+        routed: routed.into(),
+        fallback: "spare".into(),
+    };
     let mut extensions = RequestExtensions::default();
-    extensions.insert(FailoverOrigin("parent".into()));
+    extensions.insert(origin("parent"));
     super::enter_nested_upstream_scope(&mut extensions, false);
     assert!(extensions.get::<FailoverOrigin>().is_none());
-    extensions.insert(FailoverOrigin("child".into()));
+    extensions.insert(origin("child"));
     super::enter_nested_upstream_scope(&mut extensions, false);
     assert!(extensions.get::<FailoverOrigin>().is_none());
     super::restore_parent_upstream_scope(&mut extensions);
-    assert_eq!(extensions.get::<FailoverOrigin>().unwrap().0.as_ref(), "child");
+    assert_eq!(extensions.get::<FailoverOrigin>().unwrap().routed.as_ref(), "child");
     super::restore_parent_upstream_scope(&mut extensions);
-    assert_eq!(extensions.get::<FailoverOrigin>().unwrap().0.as_ref(), "parent");
+    assert_eq!(extensions.get::<FailoverOrigin>().unwrap().routed.as_ref(), "parent");
 }
 
 /// Counts request-mode evaluation while remaining a non-buffering body reader.

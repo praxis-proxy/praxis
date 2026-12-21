@@ -337,15 +337,14 @@ impl RouterFilter {
         }
         ctx.metrics_route = Some(resolved.metrics_label.clone());
         // A branch can revisit this route with the backup address already
-        // selected. Keep its effective cluster and base path together.
-        let confirmed_failover = ctx.upstream.is_some()
-            && ctx
-                .extensions
-                .get::<crate::extensions::FailoverOrigin>()
-                .is_some_and(|origin| origin.0 == resolved.route.cluster);
-        if !confirmed_failover {
-            ctx.cluster = Some(Arc::clone(&resolved.route.cluster));
-        }
+        // selected. Name the backup again: a route to another cluster may
+        // have replaced it since the failover.
+        let backup = ctx
+            .extensions
+            .get::<crate::extensions::FailoverOrigin>()
+            .filter(|origin| ctx.upstream.is_some() && origin.routed == resolved.route.cluster)
+            .map(|origin| Arc::clone(&origin.fallback));
+        ctx.cluster = Some(backup.unwrap_or_else(|| Arc::clone(&resolved.route.cluster)));
         ctx.route_retry_policy = resolved.retry_policy.as_ref().map(Arc::clone);
         ctx.hedge_policy = resolved.hedge_policy.as_ref().map(Arc::clone);
         FilterAction::Continue

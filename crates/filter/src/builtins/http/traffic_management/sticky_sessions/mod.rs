@@ -195,7 +195,7 @@ impl StickySessionsFilter {
                 if ctx
                     .extensions
                     .get::<FailoverOrigin>()
-                    .is_some_and(|origin| origin.0.as_ref() != cluster) =>
+                    .is_some_and(|origin| origin.routed.as_ref() != cluster) =>
             {
                 Self::extract_session_key(cfg, ctx).map(Cow::Owned)
             },
