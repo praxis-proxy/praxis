@@ -217,6 +217,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   content through a quoted subscript, such as `llm['output'].tokens.total`,
   as it already did for the dotted form.
 
+- Inference input policy now sees Anthropic document titles, context, and
+  inline text, plus search result titles and sources. This includes blocks
+  inside tool results (#1513).
+
 - A `policy` with MCP routes no longer refuses the MCP messages that carry no
   method: the bodyless `GET` that opens a server's stream, the bodyless
   `DELETE` that ends a session, and a client's response to a server request.
