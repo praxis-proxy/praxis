@@ -250,6 +250,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The container image declares its runtime user numerically, matching
+  `Containerfile.fips` (`USER 1001:1001` instead of the `praxis` name). The
+  kubelet verifies `runAsNonRoot` against the image's user and cannot
+  resolve a name, so pods that set `runAsNonRoot` without an explicit
+  `runAsUser` failed with `CreateContainerConfigError` and never started.
+  The image default changes from `100:101` to `1001:1001`. Setting only
+  `runAsUser: 100` can change the primary group. If access depends on GID
+  101, also set `runAsGroup: 101` where permitted or grant access to the
+  pod's effective identity.
+  Let each UID traverse the parent directories of its TLS keys and logs,
+  append to existing logs and write to directories where it creates logs.
+  Keep private keys at mode `0600`, owned by the effective UID.
+  For a read-only Kubernetes Secret, an init container can stage the
+  certificate and key with these permissions in a per-pod
+  [memory-backed `emptyDir`](https://kubernetes.io/docs/reference/storage/volume-types/#emptydir).
+  Point Praxis at the copies and replace pods on rotation to refresh them.
+  Mount separate keys for different UIDs during rolling updates and
+  rollbacks. A single shared key requires downtime in both directions.
+  Stop all pods using it, change its owner to the incoming UID, then
+  start the replacement pods. Verify rotation on every running version.
+
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
   beside delegation or routed credentials, and a header credential there is

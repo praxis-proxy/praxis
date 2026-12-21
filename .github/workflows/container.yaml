@@ -28,6 +28,14 @@ jobs:
       - name: Build container image
         run: docker build -t praxis:ci -f Containerfile .
 
+      - name: Verify numeric runtime user and group
+        run: |
+          identity=$(docker image inspect --format='{{.Config.User}}' praxis:ci)
+          if [ "$identity" != "1001:1001" ]; then
+            echo "Expected image user 1001:1001, got '$identity'" >&2
+            exit 1
+          fi
+
       - name: Run container
         run: docker run -d --name praxis praxis:ci
 
