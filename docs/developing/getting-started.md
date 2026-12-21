@@ -57,8 +57,15 @@ make fmt
 make lint
 ```
 
-`make setup-hooks` installs a pre-commit hook that runs the linters before
-every commit.
+Run `make setup-hooks` once from a worktree that uses Git's default hooks
+directory. Before each commit, Git runs the active worktree's
+`.hooks/pre-commit` to check signing and run `make lint`. If a sparse checkout
+omits that script, the shared hook runs the primary worktree's script in
+the active checkout.
+
+A worktree with `core.hooksPath=.hooks` already runs the script directly.
+If you use another hooks directory or have your own pre-commit hook, call
+`./.hooks/pre-commit` from that hook instead.
 
 ## Dev Utilities
 

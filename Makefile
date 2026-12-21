@@ -1194,7 +1194,7 @@ lint-containers: ## builder and runtime Alpine releases match
 lint-extra: check-prereqs-extra ## typos + taplo + shellcheck + actionlint
 	typos
 	taplo fmt --check
-	shellcheck .hooks/pre-commit xtask/assets/fips/verify-image.sh
+	shellcheck .hooks/pre-commit .hooks/pre-commit-wrapper .hooks/setup xtask/assets/fips/verify-image.sh
 	actionlint
 
 generate-filter-docs: ## regenerate the per-filter docs under docs/filters/
@@ -1282,8 +1282,7 @@ coverage-check: ## fail if line coverage is under COVERAGE_MIN
 
 ##@ Dev
 setup-hooks: ## install the git pre-commit hook (runs make lint)
-	ln -sf ../../.hooks/pre-commit .git/hooks/pre-commit
-	@echo "Git hooks installed."
+	@.hooks/setup
 
 # -------------------------------------------------------------------
 # Dev tools

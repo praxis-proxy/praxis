@@ -224,6 +224,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- `make setup-hooks` now works from linked Git worktrees. The shared hook runs
+  the active worktree's `.hooks/pre-commit` and falls back to the primary
+  worktree's script if the file is missing.
+
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
   beside delegation or routed credentials, and a header credential there is
