@@ -197,8 +197,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   checks can still stream (#1528). Under `read_write`, a model with those
   checks also withholds any other nonempty successful body that is not a
   JSON object, such as multi-line NDJSON, a Bedrock event stream or SSE
-  labeled `text/plain`, with `llm.response_unreadable`. Binary audio, image
-  and video media types pass through. Text formats such as transcriptions
+  labeled `text/plain`, with `llm.response_unreadable`. The replacement
+  keeps the upstream status and fits the original body length, so a very
+  short body gets a shorter envelope or `{}`. Binary audio, image and video
+  media types pass through, except subtypes with a `+xml` or `+json`
+  suffix, such as `image/svg+xml`. Text formats such as transcriptions
   returned as `text/plain` or `text/vtt` are withheld too, so scope output
   checks away from those models.
 

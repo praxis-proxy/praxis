@@ -793,13 +793,14 @@ pub(super) enum ResponseCustomState {
 /// restriction covers the entire matched model route, even when a
 /// request condition would skip the completion check.
 ///
-/// Under `read_write`, such a model also withholds any other nonempty
-/// successful body that is not a JSON object, such as multi-line NDJSON or a
-/// mislabeled event stream, with `llm.response_unreadable`. The withheld body
-/// keeps status 200 and the upstream `Content-Type`. A content-encoded body of
-/// this kind gets HTTP 403 at the headers instead. Binary audio, image and
-/// video media types pass through; `image/svg+xml` and other `+xml` or
-/// `+json` types do not count as binary.
+/// Under `read_write`, a model with such a check also withholds any other
+/// nonempty successful body that is not a JSON object, such as multi-line
+/// NDJSON or a mislabeled event stream, with `llm.response_unreadable`. The
+/// replacement keeps the upstream status and `Content-Type` and fits the
+/// original body length, so a very short body gets a shorter envelope or
+/// `{}`. A content-encoded body of this kind gets HTTP 403 at the headers
+/// instead. Binary audio, image and video media types pass through;
+/// `image/svg+xml` and other `+xml` or `+json` types do not count as binary.
 ///
 /// Host filters can provide trusted response metadata through
 /// `PolicyResponseContext`. The `cmf.llm_output` hook evaluates `custom.*`
