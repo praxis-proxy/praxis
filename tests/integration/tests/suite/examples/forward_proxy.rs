@@ -694,10 +694,7 @@ fn assert_destination_closes(destination: TcpListener) {
         .recv_timeout(closure_limit)
         .expect("the destination should observe tunnel closure within 3 seconds of starting the stalled transfer");
     assert!(
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        ),
+        matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset),
         "the proxy should close the destination connection at the tunnel idle timeout, got {error}"
     );
     writer.join().unwrap();
