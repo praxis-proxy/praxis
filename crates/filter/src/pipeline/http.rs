@@ -328,6 +328,9 @@ impl FilterPipeline {
                 HeaderFilterOutcome::Continue => {},
             }
             ctx.executed_filter_indices[idx] = true;
+            if let Some(refusal) = super::evaluate::refuse_moved_failover(ctx) {
+                return Ok(refusal);
+            }
             // Freeze before this filter's branches run so they, every later
             // filter, and any ReEnter pass all see the one binding.
             #[cfg(feature = "upstream-binding")]

@@ -18,6 +18,7 @@ fn nested_failover_origins_belong_to_their_own_exchange() {
     let origin = |routed: &str| FailoverOrigin {
         routed: routed.into(),
         fallback: "spare".into(),
+        address: None,
     };
     let mut extensions = RequestExtensions::default();
     extensions.insert(origin("parent"));

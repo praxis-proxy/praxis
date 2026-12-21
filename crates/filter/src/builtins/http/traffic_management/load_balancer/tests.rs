@@ -823,6 +823,7 @@ async fn failover_releases_admission_at_headers_even_with_full_metadata() {
     }
 }
 
+#[cfg(feature = "fallback-cluster")]
 #[tokio::test]
 async fn failover_reentering_the_same_route_keeps_the_backup_base_path() {
     let router = crate::builtins::http::traffic_management::RouterFilter::from_config(
@@ -845,72 +846,12 @@ async fn failover_reentering_the_same_route_keeps_the_backup_base_path() {
             router.on_request(&mut ctx).await.unwrap(),
             FilterAction::Continue
         ));
+        ctx.hold_failover().unwrap();
         assert!(matches!(lb.on_request(&mut ctx).await.unwrap(), FilterAction::Continue));
         assert_eq!(ctx.cluster.as_deref(), Some("spare"));
         let upstream = ctx.upstream.as_ref().unwrap();
         assert_eq!(upstream.address.as_ref(), "127.0.0.1:9090");
         assert_eq!(upstream.base_path.as_deref(), Some("/backup"));
-    }
-}
-
-#[tokio::test]
-async fn failover_keeps_the_backup_and_refuses_other_routes_on_reentry() {
-    let router = |cluster: &str| {
-        crate::builtins::http::traffic_management::RouterFilter::from_config(
-            &serde_yaml::from_str(&format!("routes: [{{ path_prefix: /, cluster: {cluster} }}]")).unwrap(),
-        )
-        .unwrap()
-    };
-    let mut lb = LoadBalancerFilter::new(&[
-        test_cluster("web", &["127.0.0.1:8080"]),
-        test_cluster("spare", &["127.0.0.1:9090"]),
-        test_cluster("other", &["127.0.0.1:7070"]),
-    ]);
-    lb.clusters.get_mut("web").unwrap().fallback_cluster = Some(Arc::from("spare"));
-    let registry = health_registry("web", &["127.0.0.1:8080"], &[0]);
-    let req = crate::test_utils::make_request(http::Method::GET, "/");
-    let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.health_registry = Some(&registry);
-    for route in ["web", "spare", "web"] {
-        assert!(matches!(
-            router(route).on_request(&mut ctx).await.unwrap(),
-            FilterAction::Continue
-        ));
-        assert!(matches!(lb.on_request(&mut ctx).await.unwrap(), FilterAction::Continue));
-        assert_eq!(ctx.cluster.as_deref(), Some("spare"), "route to {route}");
-    }
-    let action = router("other").on_request(&mut ctx).await.unwrap();
-    assert!(
-        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 503),
-        "the backup's address must not serve another cluster's route: {action:?}"
-    );
-    assert_eq!(ctx.cluster.as_deref(), Some("spare"), "a refused route changes nothing");
-}
-
-#[tokio::test]
-async fn failover_keeps_the_backup_when_a_filter_sets_the_cluster_directly() {
-    let mut lb = LoadBalancerFilter::new(&[
-        test_cluster("web", &["127.0.0.1:8080"]),
-        test_cluster("spare", &["127.0.0.1:9090"]),
-        test_cluster("other", &["127.0.0.1:7070"]),
-    ]);
-    lb.clusters.get_mut("web").unwrap().fallback_cluster = Some(Arc::from("spare"));
-    let registry = health_registry("web", &["127.0.0.1:8080"], &[0]);
-    let req = crate::test_utils::make_request(http::Method::GET, "/");
-    let mut ctx = crate::test_utils::make_filter_context(&req);
-    ctx.health_registry = Some(&registry);
-    for cluster in ["web", "spare", "web"] {
-        ctx.cluster = Some(Arc::from(cluster));
-        assert!(matches!(lb.on_request(&mut ctx).await.unwrap(), FilterAction::Continue));
-        assert_eq!(ctx.cluster.as_deref(), Some("spare"), "cluster set to {cluster}");
-    }
-    for cluster in [Some("other"), Some("undeclared"), None] {
-        ctx.cluster = cluster.map(Arc::from);
-        let action = lb.on_request(&mut ctx).await.unwrap();
-        assert!(
-            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 503),
-            "the backup's address must not serve {cluster:?}: {action:?}"
-        );
     }
 }
 
@@ -1184,7 +1125,7 @@ mod failover_tests {
     }
 
     #[tokio::test]
-    async fn failover_refuses_a_credential_queued_for_the_routed_cluster() {
+    async fn failover_refuses_a_credential_queued_for_any_other_cluster() {
         let lb = LoadBalancerFilter::new(&[
             cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
             test_cluster("backup", &["127.0.0.1:9090"]),
@@ -1194,24 +1135,26 @@ mod failover_tests {
             ("backup", &["127.0.0.1:9090"], &[]),
         ]);
         let req = crate::test_utils::make_request(http::Method::GET, "/");
-        let mut ctx = crate::test_utils::make_filter_context(&req);
-        ctx.cluster = Some(Arc::from("primary"));
-        ctx.health_registry = Some(&registry);
-        ctx.extensions
-            .get_or_insert_with(crate::extensions::QueuedCredentialClusters::default)
-            .record(&Arc::from("primary"));
+        for queued in ["primary", "other"] {
+            let mut ctx = crate::test_utils::make_filter_context(&req);
+            ctx.cluster = Some(Arc::from("primary"));
+            ctx.health_registry = Some(&registry);
+            ctx.extensions
+                .get_or_insert_with(crate::extensions::QueuedCredentialClusters::default)
+                .record(&Arc::from(queued));
 
-        let action = lb.on_request(&mut ctx).await.unwrap();
+            let action = lb.on_request(&mut ctx).await.unwrap();
 
-        let FilterAction::Reject(rejection) = action else {
-            panic!("a failover carrying the routed cluster's credential must be refused");
-        };
-        assert_eq!(rejection.status, 503);
-        assert!(ctx.upstream.is_none(), "no upstream is selected");
+            assert!(
+                matches!(&action, FilterAction::Reject(rejection) if rejection.status == 503),
+                "a credential for {queued} must not reach the backup: {action:?}"
+            );
+            assert!(ctx.upstream.is_none(), "no upstream is selected");
+        }
     }
 
     #[tokio::test]
-    async fn failover_keeps_a_credential_queued_for_another_cluster() {
+    async fn failover_keeps_a_credential_queued_for_the_fallback() {
         let lb = LoadBalancerFilter::new(&[
             cluster_with_fallback("primary", &["127.0.0.1:8080"], "backup"),
             test_cluster("backup", &["127.0.0.1:9090"]),
@@ -1298,6 +1241,112 @@ mod failover_tests {
             ["x-backup-key"],
             "only the fallback cluster's credential is queued"
         );
+    }
+
+    /// Points the request at another cluster or address, as a custom filter can.
+    struct MoveRequest(serde_yaml::Value);
+
+    #[async_trait::async_trait]
+    impl crate::HttpFilter for MoveRequest {
+        fn name(&self) -> &'static str {
+            "move_request"
+        }
+
+        async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+            if let Some(cluster) = self.0.get("cluster").and_then(|value| value.as_str()) {
+                ctx.cluster = Some(Arc::from(cluster));
+            }
+            if let (Some(address), Some(upstream)) = (
+                self.0.get("address").and_then(|value| value.as_str()),
+                ctx.upstream.as_mut(),
+            ) {
+                upstream.address = Arc::from(address);
+            }
+            Ok(FilterAction::Continue)
+        }
+    }
+
+    /// Run `credential_failover_entries` with `moves` applied after the
+    /// failover, and return the action, final cluster and queued headers.
+    async fn run_with_move(moves: &str) -> (FilterAction, Option<String>, Vec<String>) {
+        let mut factories = crate::FilterRegistry::with_builtins();
+        factories
+            .register(
+                "move_request",
+                crate::FilterFactory::Http(Arc::new(|config| Ok(Box::new(MoveRequest(config.clone()))))),
+            )
+            .unwrap();
+        let mut entries = credential_failover_entries(false);
+        entries.insert(2, serde_yaml::from_str(moves).unwrap());
+        let pipeline = crate::FilterPipeline::build_with_chains(
+            &mut entries,
+            &factories,
+            &HashMap::new(),
+            &praxis_core::config::InsecureOptions::default(),
+            &[],
+        )
+        .unwrap();
+        let health = multi_health_registry(&[
+            ("primary", &["127.0.0.1:8080"], &[0]),
+            ("backup", &["127.0.0.1:9090"], &[]),
+        ]);
+        let req = crate::test_utils::make_request(http::Method::GET, "/");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.health_registry = Some(&health);
+        let action = pipeline.execute_http_request(&mut ctx).await.unwrap();
+        let queued = ctx.extra_request_headers.iter().map(|(name, _)| name.to_string());
+        (action, ctx.cluster.as_deref().map(str::to_owned), queued.collect())
+    }
+
+    #[tokio::test]
+    async fn no_filter_can_move_a_failed_over_request() {
+        for (moves, served) in [
+            ("cluster: primary", true),
+            ("cluster: backup", true),
+            ("cluster: other", false),
+            ("address: '127.0.0.1:6060'", false),
+        ] {
+            let mover = format!("{{ filter: move_request, {moves} }}");
+            let branch = format!(
+                "{{ filter: request_id, branch_chains: [{{ name: b, chains: [{{ name: c, filters: [{mover}] }}] }}] }}"
+            );
+            for entry in [mover, branch] {
+                let (action, cluster, queued) = run_with_move(&entry).await;
+                if served {
+                    assert!(matches!(action, FilterAction::Continue), "{entry}: {action:?}");
+                    assert_eq!(cluster.as_deref(), Some("backup"), "{entry}");
+                    assert!(queued.contains(&"x-backup-key".to_owned()), "{entry}: {queued:?}");
+                } else {
+                    assert!(
+                        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 503),
+                        "{entry}: {action:?}"
+                    );
+                    assert!(!queued.contains(&"x-backup-key".to_owned()), "{entry}: {queued:?}");
+                }
+                assert!(!queued.contains(&"x-primary-key".to_owned()), "{entry}: {queued:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn endpoint_selector_after_a_failover_load_balancer_is_rejected() {
+        let skip = praxis_core::config::SkipPipelineChecks::default();
+        for (selector_first, rejected) in [(false, true), (true, false)] {
+            let mut entries = credential_failover_entries(false);
+            let selector = serde_yaml::from_str("{ filter: endpoint_selector, source_header: x-endpoint }").unwrap();
+            entries.insert(if selector_first { 1 } else { entries.len() }, selector);
+            let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+
+            let errors = pipeline.ordering_errors(&entries, false, &skip);
+
+            assert_eq!(
+                errors
+                    .iter()
+                    .any(|err| err.contains("runs after a load_balancer with a fallback_cluster")),
+                rejected,
+                "selector first: {selector_first}: {errors:?}"
+            );
+        }
     }
 
     #[test]

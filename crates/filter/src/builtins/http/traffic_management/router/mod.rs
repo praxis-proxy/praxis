@@ -34,7 +34,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::header::HeaderName;
 use praxis_core::config::{PathMatch, Route};
-use tracing::{debug, info, trace, warn};
+#[cfg(feature = "upstream-binding")]
+use tracing::warn;
+use tracing::{debug, info, trace};
 
 #[cfg(feature = "router-json-aliases")]
 use self::config::{
@@ -333,34 +335,12 @@ impl RouterFilter {
             );
             return FilterAction::Reject(Rejection::status(500));
         }
-        let cluster = match effective_cluster(ctx, &resolved.route.cluster) {
-            Ok(cluster) => cluster,
-            Err(rejection) => return FilterAction::Reject(rejection),
-        };
         ctx.metrics_route = Some(resolved.metrics_label.clone());
-        ctx.cluster = Some(cluster);
+        ctx.cluster = Some(Arc::clone(&resolved.route.cluster));
         ctx.route_retry_policy = resolved.retry_policy.as_ref().map(Arc::clone);
         ctx.hedge_policy = resolved.hedge_policy.as_ref().map(Arc::clone);
         FilterAction::Continue
     }
-}
-
-/// The cluster that serves a request matched to `routed`.
-///
-/// A branch can run the router again after a failover, with the backup's
-/// address already selected. A route the backup may not serve is refused.
-fn effective_cluster(ctx: &HttpFilterContext<'_>, routed: &Arc<str>) -> Result<Arc<str>, Rejection> {
-    let Some(origin) = ctx.active_failover() else {
-        return Ok(Arc::clone(routed));
-    };
-    origin.serving(routed).map(Arc::clone).ok_or_else(|| {
-        warn!(
-            fallback = %origin.fallback,
-            attempted = %routed,
-            "request failed over and was then routed to another cluster; refusing it",
-        );
-        Rejection::status(503).with_body("cluster unavailable")
-    })
 }
 
 /// Prefer the more-specific resolved route (same rules as [`update_best_match`]).

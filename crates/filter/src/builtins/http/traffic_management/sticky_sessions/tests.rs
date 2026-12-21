@@ -304,6 +304,7 @@ fn request_session_key_reads_fallback_key_without_primary_metadata() {
     ctx.extensions.insert(FailoverOrigin {
         routed: "primary".into(),
         fallback: "backend".into(),
+        address: None,
     });
     assert!(ctx.filter_metadata.get("lb.fallback_from").is_none());
 

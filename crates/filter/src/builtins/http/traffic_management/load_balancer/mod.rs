@@ -303,9 +303,6 @@ impl LoadBalancerFilter {
     /// publish, and it passes through untouched.
     fn preset_upstream(&self, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
         debug!("upstream already set, skipping LB selection");
-        if let Some(rejection) = keep_backup(ctx) {
-            return FilterAction::Reject(rejection);
-        }
         let Some((cluster, entry)) = ctx
             .cluster
             .as_deref()
@@ -381,6 +378,7 @@ impl LoadBalancerFilter {
         ctx.extensions.insert(FailoverOrigin {
             routed: Arc::clone(routed.0),
             fallback: Arc::clone(resolved.0),
+            address: None,
         });
         if let Err(err) = ctx.filter_metadata.insert(FALLBACK_FROM_KEY, routed.0.as_ref()) {
             debug!(error = ?err, "load_balancer: lb.fallback_from not recorded");
@@ -399,27 +397,6 @@ fn cluster_overloaded() -> crate::Rejection {
     crate::Rejection::status(503)
         .with_header("Retry-After", "1")
         .with_body("cluster at max_connections")
-}
-
-/// Name the backup again when an earlier pass failed over, or answer with the
-/// 503 for a cluster it may not serve.
-///
-/// The built-in router checks this itself, but a custom filter can set
-/// [`HttpFilterContext::cluster`] directly. Later filters would then send that
-/// cluster's credential to the backup's address.
-fn keep_backup(ctx: &mut HttpFilterContext<'_>) -> Option<crate::Rejection> {
-    let origin = ctx.active_failover()?;
-    let serving = ctx.cluster.as_deref().and_then(|cluster| origin.serving(cluster));
-    if let Some(backup) = serving.map(Arc::clone) {
-        ctx.cluster = Some(backup);
-        return None;
-    }
-    tracing::warn!(
-        fallback = %origin.fallback,
-        attempted = ctx.cluster.as_deref(),
-        "request failed over and was then moved to another cluster; refusing it"
-    );
-    Some(crate::Rejection::status(503).with_body("cluster unavailable"))
 }
 
 /// Count a preset upstream against its cluster's `max_connections`
@@ -463,27 +440,38 @@ fn slow_start_bindings(clusters: &[Cluster]) -> Vec<crate::load_balancing::slow_
         .collect()
 }
 
-/// Whether an earlier filter queued a credential header for `cluster`.
-#[cfg(feature = "fallback-cluster")]
-fn credential_queued_for(ctx: &HttpFilterContext<'_>, cluster: &str) -> bool {
-    ctx.extensions
-        .get::<crate::extensions::QueuedCredentialClusters>()
-        .is_some_and(|queued| queued.contains(cluster))
+/// Send the request to `address`, an endpoint of `entry`'s cluster.
+fn select_endpoint(entry: &ClusterEntry, address: Arc<str>, ctx: &mut HttpFilterContext<'_>) {
+    let upstream = entry.build_upstream(address, ctx);
+    if let Some(origin) = ctx.extensions.get_mut::<FailoverOrigin>() {
+        origin.address = Some(Arc::clone(&upstream.address));
+    }
+    ctx.upstream = Some(upstream);
+    entry.publish_application(ctx);
 }
 
-/// The 503 a failover answers with when a credential was queued for the
-/// routed cluster.
+/// Whether an earlier filter queued a credential for a cluster other than
+/// `fallback`, which the failover would send there.
+#[cfg(feature = "fallback-cluster")]
+fn foreign_credential_queued(ctx: &HttpFilterContext<'_>, fallback: &str) -> bool {
+    ctx.extensions
+        .get::<crate::extensions::QueuedCredentialClusters>()
+        .is_some_and(|queued| queued.other_than(fallback).is_some())
+}
+
+/// The 503 a failover answers with when a credential was queued for a cluster
+/// other than the fallback.
 ///
-/// `credential_injection` picked that header for the routed cluster before
-/// this filter switched to the fallback, so sending it would hand the routed
-/// cluster's secret to the fallback's upstream. Pipeline validation rejects
-/// that filter order; this is the fail-closed backstop.
+/// An earlier filter picked that credential before this filter switched to the
+/// fallback, so sending it would hand another cluster's secret to the
+/// fallback's upstream. Pipeline validation rejects that filter order; this is
+/// the fail-closed backstop.
 #[cfg(feature = "fallback-cluster")]
 fn failover_credential_rejection(routed: &str, fallback: &str) -> crate::Rejection {
     tracing::warn!(
         routed = %routed,
         fallback = %fallback,
-        "credential queued for the routed cluster; refusing to fail over with it"
+        "a credential is queued for another cluster; refusing to fail over with it"
     );
     crate::Rejection::status(503).with_body("cluster unavailable")
 }
@@ -579,7 +567,7 @@ impl HttpFilter for LoadBalancerFilter {
         let ((cluster, entry), fallback_from) = self.resolve_failover(routed, ctx);
         #[cfg(feature = "fallback-cluster")]
         if let Some(from) = fallback_from
-            && credential_queued_for(ctx, from)
+            && foreign_credential_queued(ctx, cluster)
         {
             return Ok(FilterAction::Reject(failover_credential_rejection(from, cluster)));
         }
@@ -608,8 +596,7 @@ impl HttpFilter for LoadBalancerFilter {
                 // cluster's concurrency ceiling. Health-check-detected outages
                 // are handled upstream by the session-affinity filter, which
                 // does not pin to a down endpoint.
-                ctx.upstream = Some(entry.build_upstream(pinned_addr, ctx));
-                entry.publish_application(ctx);
+                select_endpoint(entry, pinned_addr, ctx);
                 return Ok(FilterAction::Continue);
             }
             debug!(
@@ -683,8 +670,7 @@ impl HttpFilter for LoadBalancerFilter {
             ctx.endpoint_lease = Some(Arc::new(EndpointLease::new(reselector, Arc::clone(&addr))));
         }
         ctx.attempted_endpoints.push(Arc::clone(&addr));
-        ctx.upstream = Some(entry.build_upstream(addr, ctx));
-        entry.publish_application(ctx);
+        select_endpoint(entry, addr, ctx);
 
         Ok(FilterAction::Continue)
     }

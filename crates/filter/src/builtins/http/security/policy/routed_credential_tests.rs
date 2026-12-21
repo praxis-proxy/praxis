@@ -212,19 +212,12 @@ async fn metadata_written_from_a_body_does_not_change_the_credential() {
     assert!(matches!(action, FilterAction::Continue), "{action:?}");
 
     assert_eq!(credentials_sent(&ctx), [bearer()], "only the typed decision counts");
-    #[cfg(feature = "chain-binding")]
+    #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
     assert!(
         ctx.extensions
             .get::<crate::extensions::QueuedCredentialClusters>()
             .is_some_and(|queued| queued.other_than("anthropic") == Some("openai")),
-        "a callout staged at another cluster must see the queued credential"
-    );
-    #[cfg(feature = "fallback-cluster")]
-    assert!(
-        ctx.extensions
-            .get::<crate::extensions::QueuedCredentialClusters>()
-            .is_some_and(|queued| queued.contains("openai")),
-        "failover must see the routed cluster of the queued credential"
+        "a staged callout or a failover to another cluster must see the queued credential"
     );
 }
 

@@ -285,9 +285,7 @@ impl RouteDecisionPublisher {
     /// # Errors
     ///
     /// Returns [`RouteDecisionError::AlreadyPublished`] when the request already
-    /// has a decision, [`RouteDecisionError::FailedOver`] when it failed over
-    /// and the decision names neither the failed-over cluster nor its backup,
-    /// and [`RouteDecisionError::BindingConflict`] when this
+    /// has a decision, and [`RouteDecisionError::BindingConflict`] when this
     /// publication would bind the logical upstream and another cluster already
     /// holds it. In a pipeline that reads no binding, an inherited one is
     /// ignored, as the built-in `router` ignores it.
@@ -301,7 +299,6 @@ impl RouteDecisionPublisher {
                 router: Arc::clone(&existing.router),
             });
         }
-        let cluster = serving_cluster(ctx, &decision.cluster)?;
         #[cfg(feature = "upstream-binding")]
         let binds = if let Some(catalog) = self.catalog.get() {
             if let Some(bound) = ctx.bound_cluster().filter(|bound| *bound != decision.cluster()) {
@@ -321,7 +318,7 @@ impl RouteDecisionPublisher {
         };
         #[cfg(not(feature = "upstream-binding"))]
         let binds = false;
-        ctx.cluster = Some(cluster);
+        ctx.cluster = Some(Arc::clone(&decision.cluster));
         ctx.extensions.insert(PublishedRouteDecision { decision, binds });
         Ok(())
     }
@@ -432,16 +429,6 @@ pub enum RouteDecisionError {
         bound: Arc<str>,
     },
 
-    /// The request already failed over, and its endpoint belongs to the backup.
-    #[error("cannot route to cluster '{attempted}': the request already failed over to '{fallback}'")]
-    FailedOver {
-        /// The cluster the decision named.
-        attempted: Arc<str>,
-
-        /// The backup serving the request.
-        fallback: Arc<str>,
-    },
-
     /// A name is empty, too long, or holds a character it may not.
     #[error("invalid route decision field '{field}'")]
     InvalidField {
@@ -454,21 +441,6 @@ pub enum RouteDecisionError {
 // -----------------------------------------------------------------------------
 // Validation Utilities
 // -----------------------------------------------------------------------------
-
-/// The cluster that serves a request routed to `decided`: after a failover,
-/// the backup whose endpoint is already selected.
-fn serving_cluster(ctx: &HttpFilterContext<'_>, decided: &Arc<str>) -> Result<Arc<str>, RouteDecisionError> {
-    let Some(origin) = ctx.active_failover() else {
-        return Ok(Arc::clone(decided));
-    };
-    origin
-        .serving(decided)
-        .map(Arc::clone)
-        .ok_or_else(|| RouteDecisionError::FailedOver {
-            attempted: Arc::clone(decided),
-            fallback: Arc::clone(&origin.fallback),
-        })
-}
 
 /// Accept a non-empty, bounded name without control characters.
 fn label(field: &'static str, value: &str) -> Result<Arc<str>, RouteDecisionError> {
@@ -564,30 +536,6 @@ mod tests {
             ctx.filter_metadata.is_empty(),
             "the decision must not travel in filter metadata"
         );
-    }
-
-    #[test]
-    fn a_decision_after_failover_keeps_the_backup_or_is_refused() {
-        let request = make_request(Method::POST, "/");
-        for (routed, accepted) in [("web", true), ("spare", true), ("other", false)] {
-            let mut ctx = make_filter_context(&request);
-            ctx.cluster = Some(Arc::from("spare"));
-            ctx.upstream = Some(praxis_core::connectivity::Upstream {
-                address: Arc::from("127.0.0.1:9090"),
-                authority: None,
-                base_path: None,
-                connection: Arc::default(),
-                tls: None,
-            });
-            ctx.extensions.insert(crate::extensions::FailoverOrigin {
-                routed: Arc::from("web"),
-                fallback: Arc::from("spare"),
-            });
-            let result = RouteDecisionPublisher::new().publish(&mut ctx, required(routed));
-            assert_eq!(ctx.cluster.as_deref(), Some("spare"), "route to {routed}");
-            assert_eq!(result.is_ok(), accepted, "route to {routed}: {result:?}");
-            assert_eq!(ctx.route_decision().is_some(), accepted, "a refusal records nothing");
-        }
     }
 
     #[test]

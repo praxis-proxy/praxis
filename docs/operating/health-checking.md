@@ -274,9 +274,14 @@ Place `credential_injection` and any other filter that declares
 `injects_upstream_credential` or `binds_route_credential` after a
 `load_balancer` that can fail over. Pipeline validation rejects the
 reverse order. If `credential_injection` or `policy` already queued a
-credential for the routed cluster, the load balancer refuses failover with
-503. It cannot see credentials that custom filters queue, so those filters
+credential for any cluster but the fallback, the load balancer refuses failover
+with 503. It cannot see credentials that custom filters queue, so those filters
 must declare themselves and must not rely on `skip_pipeline_validation`.
+
+Tokens that `policy` obtains with `delegate(...)` belong to the caller and the
+policy route, not to a cluster, so they follow the request to the fallback
+like any other request header. Set `fallback_cluster` on such a route only if
+the fallback may receive those tokens.
 
 Do not configure failover on a route that requires a credential bound to its
 primary by `policy`. The route decision still names the primary after
@@ -295,12 +300,11 @@ pass it without being counted.
 
 When a request fails over:
 
-- A branch that runs the `router` again must match the primary's or the
-  fallback's route. The endpoint is already chosen, so a route to any other
-  cluster is refused with 503. A custom router that publishes a route decision
-  gets a `FailedOver` error instead and must reject the request. A custom
-  filter that sets `ctx.cluster` directly is checked when the request passes
-  the `load_balancer` again, so re-enter ahead of it.
+- The request stays on the endpoint and cluster it failed over to. Praxis
+  checks this after every filter. A filter that routes it to the primary again,
+  such as a branch that runs the `router` twice, leaves it on the fallback. One
+  that moves it to any other cluster or address gets the request refused with
+  503. A later `tcp_load_balancer` likewise keeps the endpoint already chosen.
 - An endpoint pinned by `sticky_sessions` for the primary is ignored for that
   request, even with `failover: false`. If the fallback has its own sticky
   config, it records the endpoint that served in its own store, but that
@@ -320,7 +324,10 @@ When a request fails over:
   the failover, for HTTP and TCP.
 
 A request whose upstream was already chosen by `endpoint_selector` never fails
-over.
+over. Place `endpoint_selector`, and any other filter that declares
+`selects_upstream_endpoint`, before a `load_balancer` that can fail over.
+Pipeline validation rejects the reverse order: after a failover, the endpoint
+it sets would receive the fallback's credential.
 
 ## Admin Health Endpoints
 

@@ -846,6 +846,7 @@ fn build_record_reads_failover_origin_when_metadata_is_full() {
     ctx.extensions.insert(crate::extensions::FailoverOrigin {
         routed: "web".into(),
         fallback: "spare".into(),
+        address: None,
     });
     let fields = [FieldToken::Metadata("lb.fallback_from".to_owned())];
     let record = build_record_from_fields(&fields, &ctx, 200, None, 0);

@@ -507,22 +507,17 @@ impl RequestExtensions {
 
 /// The clusters of a health-based failover. Keep the interned names
 /// available to later filters even when the metadata map is full.
+#[cfg_attr(
+    not(feature = "fallback-cluster"),
+    expect(dead_code, reason = "the backup is read only where failover can happen")
+)]
 pub(crate) struct FailoverOrigin {
     /// The unhealthy cluster the router selected.
     pub(crate) routed: Arc<str>,
     /// The backup whose endpoint serves the request.
     pub(crate) fallback: Arc<str>,
-}
-
-impl FailoverOrigin {
-    /// The backup, if it may serve a request routed again to `cluster`.
-    ///
-    /// The endpoint is already chosen, so only the failed-over route and the
-    /// backup's own route can keep it. For any other cluster, later filters
-    /// would act for that cluster and send its credential to the backup.
-    pub(crate) fn serving(&self, cluster: &str) -> Option<&Arc<str>> {
-        (*self.routed == *cluster || *self.fallback == *cluster).then_some(&self.fallback)
-    }
+    /// The backup endpoint's address, once the load balancer has selected it.
+    pub(crate) address: Option<Arc<str>>,
 }
 
 /// Metadata and access-log key for the original route.
@@ -535,7 +530,7 @@ pub(crate) const FALLBACK_FROM_KEY: &str = "lb.fallback_from";
 /// cluster differs from the staged one, so a chain that points `ctx.cluster`
 /// elsewhere and back cannot deliver another cluster's secret. A
 /// `load_balancer` failing over to its `fallback_cluster` fails closed the
-/// same way when a credential was queued for the routed cluster.
+/// same way when a credential was queued for any cluster but that fallback.
 #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
 #[derive(Debug, Default)]
 pub(crate) struct QueuedCredentialClusters(Vec<Arc<str>>);
@@ -549,14 +544,7 @@ impl QueuedCredentialClusters {
         }
     }
 
-    /// Whether a credential for `cluster` was queued.
-    #[cfg(feature = "fallback-cluster")]
-    pub(crate) fn contains(&self, cluster: &str) -> bool {
-        self.0.iter().any(|queued| queued.as_ref() == cluster)
-    }
-
     /// The first recorded cluster that is not `staged`, if any.
-    #[cfg(feature = "chain-binding")]
     pub(crate) fn other_than(&self, staged: &str) -> Option<&str> {
         self.0.iter().map(AsRef::as_ref).find(|cluster| *cluster != staged)
     }

@@ -970,9 +970,48 @@ impl HttpFilterContext<'_> {
         crate::route_decision::published(&self.extensions)
     }
 
-    /// The failover whose backup endpoint is already selected, if any.
-    pub(crate) fn active_failover(&self) -> Option<&crate::extensions::FailoverOrigin> {
-        self.upstream.as_ref().and_then(|_| self.extensions.get())
+    /// Keep a failed-over request on its backup.
+    ///
+    /// The pipeline runs this after every request filter, so no filter, built
+    /// in or custom, can leave the request with the backup's endpoint and
+    /// another cluster's name, or the reverse. Later filters act for
+    /// [`cluster`]: they attach its credential, charge its circuit breaker and
+    /// pin its sessions. A filter that names the original cluster again gets
+    /// the backup back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a 503 when the request was moved to another cluster or address.
+    ///
+    /// [`cluster`]: Self::cluster
+    #[cfg(feature = "fallback-cluster")]
+    pub(crate) fn hold_failover(&mut self) -> Result<(), crate::Rejection> {
+        let Some(upstream) = &self.upstream else {
+            return Ok(());
+        };
+        let Some((origin, address)) = self
+            .extensions
+            .get::<crate::extensions::FailoverOrigin>()
+            .and_then(|origin| Some((origin, origin.address.as_ref()?)))
+        else {
+            return Ok(());
+        };
+        let same_address = upstream.address == *address;
+        let cluster = self.cluster.as_deref();
+        if same_address && cluster == Some(&origin.fallback) {
+            return Ok(());
+        }
+        if same_address && cluster == Some(&origin.routed) {
+            self.cluster = Some(Arc::clone(&origin.fallback));
+            return Ok(());
+        }
+        tracing::warn!(
+            fallback = %origin.fallback,
+            attempted = cluster,
+            same_address,
+            "request failed over and was then moved to another cluster or address; refusing it"
+        );
+        Err(crate::Rejection::status(503).with_body("cluster unavailable"))
     }
 
     /// Resolve `cluster` through the pipeline `catalog` and publish the binding.
