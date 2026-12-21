@@ -14,6 +14,11 @@ path = "../../crates/server/examples/composition_config.rs"
 required-features = ["composition-config"]
 test = false
 
+# Isolate process-wide CONNECT metrics from the other listeners in the suite.
+[[test]]
+name = "forward_proxy_attribution"
+required-features = ["forward-proxy", "cloud-events-filter"]
+
 [features]
 udp-proxy = ["praxis-test-utils/udp-proxy"]
 # Exercise embedded managed WebSocket filters on Pingora.
@@ -61,6 +66,7 @@ iterative-request-router = ["praxis/iterative-request-router"]
 # Off by default; runs the cluster-staged callout tests against a proxy built
 # with the chain-binding extension API.
 chain-binding = ["praxis/chain-binding", "praxis-filter/chain-binding"]
+cluster-grpc = ["chain-binding", "praxis-filter/cluster-grpc"]
 slow-start = ["praxis/slow-start"]
 fallback-cluster = ["praxis-test-utils/fallback-cluster"]
 overload-actions = ["praxis/overload-actions", "praxis-test-utils/overload-actions"]

@@ -47,10 +47,7 @@ filter_chains:
         config_path: /etc/praxis/policy.yaml
         require_protocol_metadata: true
 
-        # Map reserved-prefix headers to extension fields.
-        # Keys are typed: only agent.* and framework.* targets listed
-        # in ContextField are accepted (agent.session_id is excluded —
-        # it has dedicated handling via the session taint subsystem).
+        # Map reserved-prefix headers to agent and framework context fields.
         context_headers:
           agent.agent_id: x-ext-agent-id
           agent.conversation_id: x-ext-agent-conversation

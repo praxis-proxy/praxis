@@ -18,9 +18,8 @@ Configs for deploying, administering, and running the proxy.
   network policies.
 - **Container default**: minimal production config for containers, with
   health checks on port 9902 and proxy traffic on port 8080.
-- **Background jobs**: enables the background job runtime so filters can
-  submit fire-and-forget async work. Submission is opt-in per listener
-  through `job_queue`.
+- **Background jobs**: listeners with `job_queue` let filters submit work and
+  [track its outcome](../../../docs/developing/extensions.md#background-jobs).
 - **Config reload**: watches the config file and swaps filter pipelines
   atomically, without a process restart.
 - **Drain handoff**: reports draining on `/ready` while listeners stay open

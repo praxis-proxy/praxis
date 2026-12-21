@@ -232,7 +232,7 @@ global:
   # Session store — where the engine persists taint labels.
   # ----------------------------------------------------------------
   # `taint(secret, session)` on get_compensation writes a `secret`
-  # label keyed by H(subject : X-Session-Id); send_email reads it back
+  # label keyed by H(subject : session); send_email reads it back
   # via `security.labels contains "secret"`. With this Valkey backend
   # the label survives a gateway restart and can be shared across
   # gateway instances (the default is an in-process store that resets

@@ -67,6 +67,7 @@ Options are in
 | [overload-actions.yaml](configs/observability/overload-actions.yaml) | Purges unused allocator pages under memory pressure, closes HTTP/1 keep-alives, scales transport deadlines and idle pools, and refuses new work at sustained saturation while admitted streams complete |
 | [overload-gauges.yaml](configs/observability/overload-gauges.yaml) | Publishes smoothed `praxis_overload_pressure` gauges for cgroup memory, anonymous resident memory, CPU stall time, connections, and file descriptors |
 | [process-logging.yaml](configs/observability/process-logging.yaml) | Non-blocking process logs written to a file |
+| [retry-outcomes.yaml](configs/observability/retry-outcomes.yaml) | Count upstream attempts and group retried requests by the HTTP status class sent to the client |
 | [route-templates.yaml](configs/observability/route-templates.yaml) | Collapses dynamic path segments in the Prometheus route label into stable templates, so high-variety URLs share one series instead of widening cardinality |
 | [status-code-label.yaml](configs/observability/status-code-label.yaml) | Adds the opt-in `status_code` label to `praxis_http_requests_total`, so a rate limit (429) and a missing route (404) stop sharing one `4xx` series |
 | [tcp-access-log.yaml](configs/observability/tcp-access-log.yaml) | Structured JSON logging of TCP connection events (connect and disconnect) |
@@ -85,7 +86,7 @@ Options are in
 | ------ | ------------- |
 | [admin-interface.yaml](configs/operations/admin-interface.yaml) | Exposes separate admin API and health/metrics listeners |
 | [admin-kv-store.yaml](configs/operations/admin-kv-store.yaml) | Serves runtime key-value stores on the admin API for an application that embeds Praxis and registers the stores in code |
-| [background-jobs.yaml](configs/operations/background-jobs.yaml) | Enable the background job runtime so filters can submit fire-and-forget async work (response storage, deferred webhooks) without blocking the request path |
+| [background-jobs.yaml](configs/operations/background-jobs.yaml) | Run background work and let filters observe the result after the request ends |
 | [composition-config.yaml](configs/operations/composition-config.yaml) | Bundles a listener as the distribution default for offline configuration dumps |
 | [container-default.yaml](configs/operations/container-default.yaml) | Default config for containerized deployments |
 | [drain-handoff.yaml](configs/operations/drain-handoff.yaml) | Readiness-first SIGTERM handoff: `/ready` reports draining immediately while the listener keeps accepting for `shutdown_drain_delay_secs`, then closes existing HTTP/1 connections cleanly |
@@ -133,6 +134,7 @@ Options are in
 
 | File | Description |
 | ------ | ------------- |
+| [cluster-grpc-callout.yaml](configs/protocols/cluster-grpc-callout.yaml) | An embedded filter calls a named gRPC service with bidirectional streaming |
 | [grpc-http2-upstream.yaml](configs/protocols/grpc-http2-upstream.yaml) | Praxis proxies to upstreams over HTTP/1.1 by default. gRPC backends speak HTTP/2 only, and a call's outcome (`grpc-status`) arrives in response trailers, which no HTTP/1.1 leg can carry |
 | [managed-websocket-callout.yaml](configs/protocols/managed-websocket-callout.yaml) | An embedded application accepts a WebSocket and streams an HTTP callout response |
 | [mixed-protocol.yaml](configs/protocols/mixed-protocol.yaml) | HTTP and TCP listeners run on a single server instance |
@@ -194,6 +196,7 @@ Options are in
 | [policy-llm-rate-limit.yaml](configs/security/policy-llm-rate-limit.yaml) | Rate limits inference requests per model at the `ratelimit.llm_input` stage with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador`, experimental) |
 | [policy-llm-token-rate-limit.yaml](configs/security/policy-llm-token-rate-limit.yaml) | Limits inference by tokens per model with the Praxis Policy Engine's in-process limiter (`ratelimit/limitador` with `unit: tokens`, experimental). `ratelimit.llm_input` denies a request once the model's budget is used up, and `ratelimit.llm_output` charges the tokens the response reports, so the budget advances by what the model actually spent |
 | [policy-llm.yaml](configs/security/policy-llm.yaml) | Authorizes body-addressed inference requests against `llm:` policy routes |
+| [policy-mcp-request.yaml](configs/security/policy-mcp-request.yaml) | Applies APL predicates to the classified tool name, prompt name, or resource URI and the JSON-RPC request ID |
 | [policy-mcp-response.yaml](configs/security/policy-mcp-response.yaml) | Inspects `resources/read` and `prompts/get` responses with `resource:` and `prompt:` policy routes, so `result.*` rules can redact or deny resource and prompt text before it reaches the client |
 | [policy-mcp-routed-credential.yaml](configs/security/policy-mcp-routed-credential.yaml) | Sends an MCP server the key its router chose, for tool calls and for the session methods around them |
 | [policy-query-credential.yaml](configs/security/policy-query-credential.yaml) | Authenticates requests whose API key arrives in the query string, as WebSocket and SSE clients that cannot set headers send it |

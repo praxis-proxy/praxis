@@ -34,17 +34,20 @@ pingora = ["dep:h2", "dep:pingora-core", "dep:pingora-http"]
 # `experimental`. The two backend features are mutually exclusive; a hyper
 # build starts from `--no-default-features`. See
 # docs/developing/adding-backends.md.
-hyper = [
+hyper = ["duplex-egress", "tokio/signal"]
+# Streaming HTTP/2 library transport, also usable with the Pingora server.
+# Does not select the hyper listener backend. Off by default; experimental.
+duplex-egress = [
     "dep:h2",
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
     "dep:rustls-native-certs",
     "dep:tokio-rustls",
+    "dep:tokio-util",
     "tokio/io-util",
     "tokio/net",
     "tokio/rt-multi-thread",
-    "tokio/signal",
 ]
 # Config support for logical upstream binding (`bound_upstream` conditions).
 # Off by default; experimental. The filter crate's `upstream-binding` turns it on.
@@ -70,6 +73,7 @@ test-support = []
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
+    "opentelemetry_sdk/internal-logs",
     "dep:opentelemetry-otlp",
     "dep:tonic",
     "dep:tracing-opentelemetry",
@@ -102,6 +106,7 @@ thiserror = { workspace = true }
 
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-rustls = { workspace = true, optional = true }
+tokio-util = { workspace = true, features = ["rt"], optional = true }
 tonic = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }

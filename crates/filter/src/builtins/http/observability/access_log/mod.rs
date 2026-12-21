@@ -31,10 +31,14 @@ use bytes::Bytes;
 use chrono::Local;
 use chrono::{DateTime, SecondsFormat, Utc};
 use http::header::HeaderName;
+#[cfg(feature = "otel")]
+use opentelemetry::trace::{SpanId, TraceContextExt as _, TraceId};
 use serde::Deserialize;
 #[cfg(feature = "access-log-syslog")]
 use syslog::{Formatter3164, LogFormat, Logger, LoggerBackend, Severity};
 use tracing::info;
+#[cfg(feature = "otel")]
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{
     BodyAccess, FilterAction, FilterError,
@@ -1237,6 +1241,16 @@ struct AccessLogState {
 // -----------------------------------------------------------------------------
 
 impl AccessLogFilter {
+    /// Save the sampled listener span before entering the filter's own debug span.
+    #[cfg(feature = "otel")]
+    pub(crate) fn remember_request_span(ctx: &mut HttpFilterContext<'_>) {
+        if ctx.response_delivery_complete.is_some()
+            && let Some(ids) = SpanIds::current().filter(|ids| ids.sampled)
+        {
+            ctx.extensions.insert(ids);
+        }
+    }
+
     /// Create an access log filter from parsed YAML config.
     ///
     /// # Errors
@@ -1516,8 +1530,8 @@ impl AccessLogFilter {
             client_ip = %client_ip,
             status,
             duration_ms,
-            cluster = ctx.cluster_name().unwrap_or("-"),
-            upstream = ctx.upstream_addr().unwrap_or("-"),
+            cluster = ctx.attributed_cluster_name().unwrap_or("-"),
+            upstream = ctx.attributed_upstream_addr().unwrap_or("-"),
             request_id = ctx.request_id().unwrap_or("-"),
             request_body_bytes = ctx.request_body_bytes,
             response_body_bytes = ctx.response_body_bytes,
@@ -1694,11 +1708,9 @@ pub fn mark_access_record_emitted(ctx: &mut HttpFilterContext<'_>) {
 
 /// Emit a structured access log record for the current request.
 ///
-/// When the `otel` feature is enabled and a valid `OpenTelemetry` context
-/// is attached to the current tracing span, the entry includes `trace_id`
-/// (32-char hex, W3C format) and `span_id` (16-char hex) fields for
-/// correlation with OTLP-exported traces. The fields are omitted when
-/// no `OTel` context is available.
+/// With `otel`, the sampled request span supplies `trace_id` (32 hex digits)
+/// and `span_id` (16 hex digits). Without those IDs the current span supplies
+/// them if it has a valid OpenTelemetry context. Otherwise both are omitted.
 ///
 /// Shared by [`AccessLogFilter`]'s completion hooks and the protocol
 /// layer's fallback for requests whose lifecycle ended before those
@@ -1711,12 +1723,12 @@ pub fn emit_access_record(ctx: &HttpFilterContext<'_>, status: u16) {
     let client_ip = ctx.client_addr.map(|a| a.to_string()).unwrap_or_default();
 
     #[cfg(feature = "otel")]
-    if let Some((trace_id, span_id)) = extract_otel_ids() {
+    if let Some(SpanIds { trace_id, span_id, .. }) = SpanIds::for_request(ctx) {
         info!(
             method = %ctx.request.method,
             path = %path,
             client_ip = %client_ip,
-            cluster = ctx.cluster_name().unwrap_or("-"),
+            cluster = ctx.attributed_cluster_name().unwrap_or("-"),
             duration_ms = truncate_u128(ctx.request_start.elapsed().as_millis()),
             request_body_bytes = ctx.request_body_bytes,
             request_id = ctx.request_id().unwrap_or("-"),
@@ -1724,7 +1736,7 @@ pub fn emit_access_record(ctx: &HttpFilterContext<'_>, status: u16) {
             span_id = %span_id,
             status,
             trace_id = %trace_id,
-            upstream = ctx.upstream_addr().unwrap_or("-"),
+            upstream = ctx.attributed_upstream_addr().unwrap_or("-"),
             "access"
         );
         return;
@@ -1736,8 +1748,8 @@ pub fn emit_access_record(ctx: &HttpFilterContext<'_>, status: u16) {
         client_ip = %client_ip,
         status,
         duration_ms = truncate_u128(ctx.request_start.elapsed().as_millis()),
-        cluster = ctx.cluster_name().unwrap_or("-"),
-        upstream = ctx.upstream_addr().unwrap_or("-"),
+        cluster = ctx.attributed_cluster_name().unwrap_or("-"),
+        upstream = ctx.attributed_upstream_addr().unwrap_or("-"),
         request_id = ctx.request_id().unwrap_or("-"),
         request_body_bytes = ctx.request_body_bytes,
         response_body_bytes = ctx.response_body_bytes,
@@ -1810,13 +1822,21 @@ fn resolve_field<'a>(
         FieldToken::ClientIp => Cow::Owned(ctx.client_addr.map(|a| a.to_string()).unwrap_or_default()),
         FieldToken::Status => Cow::Owned(status.to_string()),
         FieldToken::DurationMs => Cow::Owned(duration_ms.to_string()),
-        FieldToken::Cluster => Cow::Borrowed(ctx.cluster_name().unwrap_or("-")),
-        FieldToken::Upstream => Cow::Borrowed(ctx.upstream_addr().unwrap_or("-")),
+        FieldToken::Cluster => Cow::Borrowed(ctx.attributed_cluster_name().unwrap_or("-")),
+        FieldToken::Upstream => Cow::Borrowed(ctx.attributed_upstream_addr().unwrap_or("-")),
         FieldToken::RequestId => Cow::Borrowed(ctx.request_id().unwrap_or("-")),
         FieldToken::RequestBodyBytes => Cow::Owned(ctx.request_body_bytes.to_string()),
         FieldToken::ResponseBodyBytes => Cow::Owned(ctx.response_body_bytes.to_string()),
-        FieldToken::TraceId => Cow::Owned(current_trace_id()),
-        FieldToken::SpanId => Cow::Owned(current_span_id()),
+        #[cfg(feature = "otel")]
+        FieldToken::TraceId => {
+            SpanIds::for_request(ctx).map_or(Cow::Borrowed("-"), |ids| Cow::Owned(ids.trace_id.to_string()))
+        },
+        #[cfg(feature = "otel")]
+        FieldToken::SpanId => {
+            SpanIds::for_request(ctx).map_or(Cow::Borrowed("-"), |ids| Cow::Owned(ids.span_id.to_string()))
+        },
+        #[cfg(not(feature = "otel"))]
+        FieldToken::TraceId | FieldToken::SpanId => Cow::Borrowed("-"),
         FieldToken::GrpcStatus => ctx.grpc_completion().map_or(Cow::Borrowed("-"), |completion| {
             Cow::Owned(completion.raw_code().to_string())
         }),
@@ -2146,40 +2166,40 @@ fn first_header_value<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-/// Extract `trace_id` and `span_id` from the `OpenTelemetry` context
-/// attached to the current tracing span.
-///
-/// Returns `None` when no `OTel` layer is active or the span context
-/// is invalid (e.g. tracing is not configured with OTLP export).
+/// The two IDs come from the same span. Keeping just the values lets the
+/// request span close even while a sink is still draining its queue.
 #[cfg(feature = "otel")]
-fn extract_otel_ids() -> Option<(String, String)> {
-    use opentelemetry::trace::TraceContextExt as _;
-    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-
-    let span = tracing::Span::current();
-    let otel_ctx = span.context();
-    let span_ref = otel_ctx.span();
-    let span_context = span_ref.span_context();
-
-    span_context
-        .is_valid()
-        .then(|| (span_context.trace_id().to_string(), span_context.span_id().to_string()))
+#[derive(Clone, Copy)]
+struct SpanIds {
+    /// Whether the sampler chose this span for export.
+    sampled: bool,
+    /// Identifier of the span in its trace.
+    span_id: SpanId,
+    /// Identifier shared by the spans in this trace.
+    trace_id: TraceId,
 }
 
-fn current_trace_id() -> String {
-    #[cfg(feature = "otel")]
-    if let Some((trace_id, _)) = extract_otel_ids() {
-        return trace_id;
+#[cfg(feature = "otel")]
+impl SpanIds {
+    /// Read a valid context from the active tracing subscriber.
+    fn current() -> Option<Self> {
+        let context = tracing::Span::current().context();
+        let span = context.span();
+        let ids = span.span_context();
+        ids.is_valid().then(|| Self {
+            sampled: ids.is_sampled(),
+            span_id: ids.span_id(),
+            trace_id: ids.trace_id(),
+        })
     }
-    "-".to_owned()
-}
 
-fn current_span_id() -> String {
-    #[cfg(feature = "otel")]
-    if let Some((_, span_id)) = extract_otel_ids() {
-        return span_id;
+    /// Terminal responses can run outside the request span. Subrequests
+    /// share extensions with the listener but have their own tracing scope.
+    fn for_request(ctx: &HttpFilterContext<'_>) -> Option<Self> {
+        ctx.response_delivery_complete
+            .and_then(|_| ctx.extensions.get::<Self>().copied())
+            .or_else(Self::current)
     }
-    "-".to_owned()
 }
 
 /// Project selected fields into a single `tracing::info!` record.

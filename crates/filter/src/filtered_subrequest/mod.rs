@@ -298,14 +298,16 @@ pub(super) struct PeerPreparationGate {
 
 /// Parent transport signals suspended while a child sub-request executes.
 #[derive(Default)]
-struct ParentTransportOutcomes(Vec<ParentTransport>);
+struct ParentTransportOutcomes(Vec<ParentTransportState>);
 
-/// Exchange-local transport signals saved at one nesting depth.
-struct ParentTransport {
-    /// Parent circuit-breaker signal.
+/// Transport metadata that belongs only to the containing exchange.
+struct ParentTransportState {
+    /// Parent cancellation and circuit state.
     outcome: Option<NestedTransportOutcome>,
-    /// Endpoint that received the parent request.
+    /// Endpoint reached by the parent.
     forwarded: Option<crate::UpstreamForwardedEndpoint>,
+    /// The parent bypassed its selected cluster.
+    uncontacted: Option<crate::ClusterNotContacted>,
     /// Routed cluster before the parent failed over.
     origin: Option<FailoverOrigin>,
 }
@@ -315,10 +317,11 @@ fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
     #[cfg(feature = "bandwidth")]
     crate::BandwidthLimitFilter::enter_body_scope(extensions);
     let mut stack = extensions.remove::<ParentTransportOutcomes>().unwrap_or_default();
-    stack.0.push(ParentTransport {
-        outcome: extensions.remove(),
-        forwarded: extensions.remove(),
-        origin: extensions.remove(),
+    stack.0.push(ParentTransportState {
+        outcome: extensions.remove::<NestedTransportOutcome>(),
+        forwarded: extensions.remove::<crate::UpstreamForwardedEndpoint>(),
+        uncontacted: extensions.remove::<crate::ClusterNotContacted>(),
+        origin: extensions.remove::<FailoverOrigin>(),
     });
     extensions.insert(stack);
 }
@@ -333,14 +336,18 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
     let Some(mut stack) = extensions.remove::<ParentTransportOutcomes>() else {
         return;
     };
-    if let Some(parent) = stack.0.pop() {
-        if let Some(outcome) = parent.outcome {
-            extensions.insert(outcome);
+    if let Some(state) = stack.0.pop() {
+        extensions.remove::<crate::ClusterNotContacted>();
+        if let Some(marker) = state.uncontacted {
+            extensions.insert(marker);
         }
-        if let Some(forwarded) = parent.forwarded {
+        if let Some(parent) = state.outcome {
+            extensions.insert(parent);
+        }
+        if let Some(forwarded) = state.forwarded {
             extensions.insert(forwarded);
         }
-        if let Some(origin) = parent.origin {
+        if let Some(origin) = state.origin {
             extensions.insert(origin);
         }
     }
@@ -1726,7 +1733,9 @@ impl FilteredSubrequestExecutor {
                                 .map_err(|error| -> FilterError { format!("invalid upstream status: {error}").into() })?;
                             response_header.headers.clone_from(&headers);
                             filter_ctx.response_header = Some(&mut response_header);
+                            filter_ctx.upstream_head_ended_stream = response.body.is_done();
                             let response_action = pipeline.execute_http_response(&mut filter_ctx).await?;
+                            filter_ctx.upstream_head_ended_stream = false;
                             if let FilterAction::Reject(rejection) = response_action {
                                 response.body.cancel().await;
                                 return Ok(RawResponse::Rejected(rejection));

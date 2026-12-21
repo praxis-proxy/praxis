@@ -905,22 +905,83 @@ fn build_record_trace_id_defaults_to_dash_without_span() {
     assert_eq!(record.get("span_id"), Some(&"-".to_owned()));
 }
 
+/// Install a local subscriber that also records the filter's debug spans.
 #[cfg(feature = "otel")]
-#[test]
-fn extract_otel_ids_returns_ids_with_active_otel_span() {
+fn otel_subscriber() -> tracing::subscriber::DefaultGuard {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
-    let tracer = provider.tracer("test");
-    let layer = tracing_opentelemetry::layer().with_tracer(tracer);
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(layer))
+}
 
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn listener_access_log_keeps_the_server_span_across_scopes() {
+    use tracing::Instrument as _;
+
+    let _guard = otel_subscriber();
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let mut entries = serde_yaml::from_str::<Vec<crate::FilterEntry>>("- filter: access_log").unwrap();
+    let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+    let server = tracing::info_span!("http_request", "otel.kind" = "server");
+    let context = server.context();
+    let span = context.span();
+    let expected = span.span_context();
+    let action = pipeline
+        .execute_http_request(&mut ctx)
+        .instrument(server.clone())
+        .await
+        .unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+
+    let child = tracing::info_span!(parent: &server, "filtered_subrequest");
+    let fields = [FieldToken::TraceId, FieldToken::SpanId];
+    let record = child.in_scope(|| build_record_from_fields(&fields, &ctx, 200, None, 0));
+    assert_eq!(record["trace_id"], expected.trace_id().to_string());
+    assert_eq!(record["span_id"], expected.span_id().to_string());
+
+    let filter = test_filter(&serde_yaml::from_str("template: '{status} {trace_id} {span_id}'").unwrap());
+    let logged = capture_logs(|| assert!(filter.emit_deferred_record(&ctx, 502)));
+    assert!(logged.contains(&format!("line=502 {} {}", expected.trace_id(), expected.span_id())));
+
+    let fallback = capture_logs(|| emit_access_record(&ctx, 502));
+    assert!(fallback.contains(&format!("trace_id={}", expected.trace_id())));
+    assert!(fallback.contains(&format!("span_id={}", expected.span_id())));
+}
+
+#[cfg(feature = "otel")]
+#[test]
+fn subrequest_access_log_neither_uses_nor_overwrites_listener_ids() {
+    let _guard = otel_subscriber();
+    let request = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let server = tracing::info_span!("http_request");
+    server.in_scope(|| AccessLogFilter::remember_request_span(&mut ctx));
+
+    let child = tracing::info_span!(parent: &server, "filtered_subrequest");
+    ctx.response_delivery_complete = None;
+    child.in_scope(|| AccessLogFilter::remember_request_span(&mut ctx));
+    let nested = child.in_scope(|| SpanIds::for_request(&ctx)).unwrap();
+    assert_eq!(nested.span_id, child.context().span().span_context().span_id());
+
+    ctx.response_delivery_complete = Some(false);
+    let parent = SpanIds::for_request(&ctx).unwrap();
+    assert_eq!(parent.span_id, server.context().span().span_context().span_id());
+}
+
+#[cfg(feature = "otel")]
+#[test]
+fn current_span_ids_are_valid_with_an_active_otel_span() {
+    let _guard = otel_subscriber();
     let span = tracing::info_span!("test_span");
     let _entered = span.enter();
 
-    let (trace_id, span_id) = extract_otel_ids().expect("ids should be present with an active OTel span");
+    let ids = SpanIds::current().expect("ids should be present with an active OTel span");
+    let trace_id = ids.trace_id.to_string();
+    let span_id = ids.span_id.to_string();
     assert_eq!(trace_id.len(), 32, "trace_id must be 32 hex chars, got {trace_id}");
     assert_ne!(trace_id, "0".repeat(32), "trace_id must not be all-zero");
     assert_eq!(span_id.len(), 16, "span_id must be 16 hex chars, got {span_id}");
