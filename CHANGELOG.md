@@ -176,6 +176,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `mode: sequential` (or omit `mode`), list the audiences the service
   accepts, and write header names in lowercase.
 
+- **Breaking:** the `policy` filter rejects HTTP-scoped request authorization
+  and authentication on `http:` routes alongside MCP or model routes,
+  including rules inherited from groups or `global.defaults.http`. Move
+  shared rules to `global` and entity-specific rules to the entity routes.
+  HTTP response authorization can stay on the `http:` route.
+
 - **Breaking:** some `policy` rules behave differently. A CEL rule reads a
   header whose name contains a dot as one key,
   `http.request_headers['foo.bar']`. A `role: user` `identity/jwt` or

@@ -11,12 +11,14 @@ use std::collections::BTreeSet;
 
 use ppe::praxis_policy_core::{
     CRYPTO_FAILED_CODE,
-    config::{PolicyConfig, PolicyGroup, route_bundle_names},
+    cmf::constants::ENTITY_HTTP,
+    config::{PolicyConfig, PolicyGroup, RouteEntry, route_bundle_names},
     delegation::HOOK_TOKEN_DELEGATE,
     error::PluginError,
     identity::RouteIdentityConfig,
 };
 use praxis_core::connectivity::CidrRange;
+use serde_yaml::Value as YamlValue;
 
 use super::routed_credential::CredentialContract;
 use crate::FilterError;
@@ -206,6 +208,85 @@ fn validate_jwks_key(key: &serde_json::Value, name: &str, can_fetch: bool) -> Re
     Ok(())
 }
 
+/// Refuse HTTP-scoped request rules when admission can use entity coordinates.
+///
+/// Response authorization still reaches the HTTP response hook after entity
+/// admission. The engine's typed config omits APL phases, so read those phases
+/// from the same validated document and use its resolved bundle membership.
+pub(super) fn refuse_http_admission_rules(yaml: &str, policy: &PolicyConfig) -> Result<(), FilterError> {
+    let doc: YamlValue = serde_yaml::from_str(yaml)
+        .map_err(|_error| "policy: could not re-read the policy document to check HTTP admission rules")?;
+    let routes = policy.routes.iter().enumerate();
+    for (index, route) in routes.filter(|(_, route)| route.http.is_some()) {
+        let bundles = route_bundle_names(route);
+        if let Some(path) =
+            http_authorization_path(&doc, index, &bundles).or_else(|| http_authentication_path(policy, route, &bundles))
+        {
+            return Err(http_admission_error(index, &path));
+        }
+    }
+    Ok(())
+}
+
+/// Find the request authorization rule in the raw HTTP route, defaults or groups.
+fn http_authorization_path(doc: &YamlValue, index: usize, bundles: &[String]) -> Option<String> {
+    let local = doc.get("routes").and_then(|routes| routes.get(index));
+    if has_request_authorization(local) {
+        return Some("authorization.pre_invocation".to_owned());
+    }
+    if has_request_authorization(http_default(doc)) {
+        return Some("global.defaults.http.authorization.pre_invocation".to_owned());
+    }
+    bundles
+        .iter()
+        .find(|name| has_request_authorization(doc.get("groups").and_then(|groups| groups.get(name.as_str()))))
+        .map(|name| format!("groups.{name}.authorization.pre_invocation"))
+}
+
+/// The raw HTTP default layer, when declared.
+fn http_default(doc: &YamlValue) -> Option<&YamlValue> {
+    doc.get("global")?.get("defaults")?.get(ENTITY_HTTP)
+}
+
+/// Whether a validated APL section contributes any request authorization steps.
+fn has_request_authorization(section: Option<&YamlValue>) -> bool {
+    section
+        .and_then(|section| section.get("authorization"))
+        .and_then(|authorization| authorization.get("pre_invocation"))
+        .and_then(YamlValue::as_sequence)
+        .is_some_and(|steps| !steps.is_empty())
+}
+
+/// Find the rule that changes the HTTP resolver list, including inherited rules.
+fn http_authentication_path(policy: &PolicyConfig, route: &RouteEntry, bundles: &[String]) -> Option<String> {
+    let authenticates = |group: &PolicyGroup| group.authentication.as_ref().is_some_and(has_route_authentication);
+    if route.authentication.as_ref().is_some_and(has_route_authentication) {
+        return Some("authentication".to_owned());
+    }
+    if policy.global.defaults.get(ENTITY_HTTP).is_some_and(authenticates) {
+        return Some("global.defaults.http.authentication".to_owned());
+    }
+    bundles
+        .iter()
+        .find(|name| policy.global.bundles.get(name.as_str()).is_some_and(authenticates))
+        .map(|name| format!("groups.{name}.authentication"))
+}
+
+/// Whether an authentication block changes the inherited resolver list.
+fn has_route_authentication(authentication: &RouteIdentityConfig) -> bool {
+    authentication.replace_inherited || !authentication.steps.is_empty()
+}
+
+/// Tell the operator where to put request rules that must cover entity traffic.
+fn http_admission_error(index: usize, rules: &str) -> FilterError {
+    format!(
+        "policy: `routes[{index}]` selects `http:` with `{rules}` alongside MCP or model entity routes. \
+         Classified requests use their entity routes for admission. Move shared rules to the `global` \
+         block, put entity-specific rules on their entity routes, or use a separate filter for HTTP-only traffic."
+    )
+    .into()
+}
+
 /// Return a section-specific reason to defer identity resolution to the route.
 ///
 /// Assumes inherited authentication steps decide consistently across HTTP and
@@ -225,7 +306,7 @@ pub(super) fn head_identity_blocker(policy: &PolicyConfig) -> Option<String> {
     sections
         .chain(routes)
         .find_map(|(section, auth, http_route)| {
-            if http_route || section == "global.defaults.http" {
+            if (http_route || section == "global.defaults.http") && has_route_authentication(auth) {
                 Some(format!("`{section}` adds authentication on the http coordinates"))
             } else {
                 auth.replace_inherited
@@ -243,7 +324,8 @@ fn http_route_group_blocker(policy: &PolicyConfig) -> Option<String> {
             .bundles
             .get(name)
             .or_else(|| policy.groups.get(name))
-            .is_some_and(|group| group.authentication.is_some())
+            .and_then(|group| group.authentication.as_ref())
+            .is_some_and(has_route_authentication)
     };
     policy
         .routes

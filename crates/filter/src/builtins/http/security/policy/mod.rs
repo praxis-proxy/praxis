@@ -219,7 +219,7 @@
 //!
 //! For entity policies, identity resolution waits for the route when an entity
 //! default, group or route sets `authentication.replace_inherited`, or when
-//! `global.defaults.http`, an `http:` route or its groups add authentication.
+//! `global.defaults.http` adds authentication.
 //! A startup warning identifies the blocking section. Head admission then
 //! enforces only `ratelimit.pre_identity`.
 //!

@@ -5041,57 +5041,72 @@ async fn an_http_route_authentication_list_governs_its_own_path() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "test fixture: the YAML literal is the bulk")]
-async fn an_http_route_authentication_list_defers_identity_to_the_route() {
+async fn a_classified_tool_call_uses_entity_authentication() {
+    let (_dir, path) = write_entity_authentication_fixture();
+    let filter = build_filter(path);
+    for (token, admitted) in [
+        (mint_route_jwt("alice"), true),
+        (mint_jwt(&standard_claims("alice")), false),
+    ] {
+        let req = authenticated_mcp_request(&token);
+        let mut ctx = make_filter_context(&req);
+        assert!(matches!(
+            filter.on_request_head(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        let action = admit_classified_echo(&filter, &mut ctx).await;
+        if admitted {
+            assert!(matches!(action, FilterAction::BodyDone));
+            assert!(matches!(
+                filter.on_request(&mut ctx).await.unwrap(),
+                FilterAction::Continue
+            ));
+        } else {
+            assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 401));
+        }
+    }
+}
+
+/// Write a mixed policy whose tool uses its own issuer.
+fn write_entity_authentication_fixture() -> (TempDir, String) {
     let dir = TempDir::new().expect("create tempdir");
-    let cfg_path = dir.path().join("cpex.yaml");
+    let path = dir.path().join("policy.yaml");
+    let plugins = two_issuer_plugins();
     let yaml = format!(
         r#"{plugins}
 global:
-  authentication:
-    - global-jwt
+  authentication: [global-jwt]
 routes:
-  - tool: echo
-    authorization:
-      pre_invocation:
-        - "require(authenticated)"
   - http:
       path_prefix: /mcp
+  - tool: echo
     authentication:
       replace_inherited: true
-      steps:
-        - route-jwt
+      steps: [route-jwt]
+    authorization:
+      pre_invocation: ["require(authenticated)"]
 "#,
-        plugins = two_issuer_plugins()
     );
-    std::fs::write(&cfg_path, yaml).expect("write cpex.yaml");
-    let filter = build_filter(cfg_path.to_str().expect("utf8 path").to_owned());
-    assert_eq!(
-        filter.derived_shape(),
-        (false, true),
-        "the fixture is entity-routed, which takes the early-gate path",
-    );
+    std::fs::write(&path, yaml).expect("write policy");
+    (dir, path.to_str().expect("utf8 path").to_owned())
+}
 
-    assert!(
-        matches!(filter.request_body_mode(), BodyMode::StreamBuffer { .. }),
-        "the route judges identity once the body is read",
-    );
-
-    let mut req = make_request(Method::POST, "/mcp/rpc");
+/// Make a tool request carrying a token from one of the fixture issuers.
+fn authenticated_mcp_request(token: &str) -> crate::Request {
+    let mut req = make_request(Method::POST, "/mcp");
     req.headers.insert(
-        "Authorization",
-        HeaderValue::from_str(&format!("Bearer {}", mint_route_jwt("alice"))).expect("header value"),
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
     );
-    let mut ctx = make_filter_context(&req);
-    let head = filter.on_request_head(&mut ctx).await.expect("head ran");
-    assert!(
-        matches!(head, FilterAction::Continue),
-        "the global gate must not judge a credential only the route accepts; got {head:?}",
-    );
-    let FilterAction::Reject(rejection) = filter.on_request(&mut ctx).await.expect("header phase ran") else {
-        panic!("a request phase the route never judged must fail closed");
-    };
-    assert_eq!(rejection.status, 500);
+    req
+}
+
+/// Run the classified body phase before the request header phase.
+async fn admit_classified_echo(filter: &PolicyFilter, ctx: &mut crate::HttpFilterContext<'_>) -> FilterAction {
+    ctx.filter_metadata.insert("mcp.method", "tools/call").unwrap();
+    ctx.filter_metadata.insert("mcp.name", "echo").unwrap();
+    let body = bytes::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#);
+    filter.on_request_body(ctx, &mut Some(body), true).await.unwrap()
 }
 
 /// Write an assertion fixture with caller-selected header casing.
@@ -11516,105 +11531,143 @@ fn read_write_prompt_and_resource_response_policies_do_not_warn() {
     }
 }
 
-/// An `http:` route that only `bob` satisfies, beside a post-only `tool:`
-/// route. Classified `tools/call` traffic resolves to the tool route, so the
-/// `http:` route never authorizes it.
-fn write_http_route_beside_tool_route_config() -> (TempDir, String) {
-    write_entity_config_with_routes(
-        r#"routes:
+#[test]
+fn a_later_http_route_is_checked_for_request_authorization() {
+    let (_dir, path) = write_entity_config_with_routes(
+        "routes:
   - http:
       path_prefix: /mcp
-    authorization:
-      pre_invocation:
-        - "require(subject.id == 'bob')"
   - tool: echo
-    result:
-      ssn: "str | mask(2)"
-"#,
-    )
+    authorization:
+      pre_invocation: [allow]
+  - http:
+      path_prefix: /other
+    authorization:
+      pre_invocation: [allow]
+",
+    );
+    let error = try_build_filter(path)
+        .err()
+        .expect("the second HTTP route declares request authorization");
+    assert!(
+        error
+            .to_string()
+            .contains("`routes[2]` selects `http:` with `authorization.pre_invocation`"),
+        "expected the HTTP authorization error to identify the third route"
+    );
 }
 
 #[test]
 fn an_http_route_beside_entity_routes_is_refused_at_load() {
-    let (_dir, path) = write_http_route_beside_tool_route_config();
-    let yaml = std::fs::read_to_string(&path).expect("read policy");
+    for entity in [
+        "  - tool: echo\n    result: { ssn: 'str | mask(2)' }",
+        "  - llm: test-model\n    authorization:\n      pre_invocation: [allow]",
+    ] {
+        let (_dir, path) = write_mixed_admission_fixture(
+            "    authorization:\n      pre_invocation: ['require(authenticated)']",
+            "",
+            entity,
+            "",
+        );
+        let error = try_build_filter(path)
+            .err()
+            .expect("construction must refuse mixed request authorization");
+        assert!(
+            error
+                .to_string()
+                .contains("`routes[0]` selects `http:` with `authorization.pre_invocation`")
+        );
+        assert!(error.to_string().contains("the `global` block"));
+    }
+}
 
-    let refusal = PolicyFilter::http_route_beside_entity_routes(&yaml, /* mcp_routes= */ true)
-        .expect("an authorizing `http:` route beside entity routes never gates a tool call");
+#[test]
+fn inherited_http_request_authorization_is_refused_at_load() {
+    let entity = "  - tool: echo\n    authorization:\n      pre_invocation: [allow]";
+    let group = "groups:\n  restricted:\n    authorization:\n      pre_invocation: ['require(authenticated)']";
+    let default = "  defaults:\n    http:\n      authorization:\n        pre_invocation: ['require(authenticated)']";
+    for (source, route, defaults, groups) in [
+        ("groups.restricted.", "    groups: restricted", "", group),
+        ("groups.restricted.", "    meta: { tags: [restricted] }", "", group),
+        ("global.defaults.http.", "", default, ""),
+    ] {
+        let (_dir, path) = write_mixed_admission_fixture(route, defaults, entity, groups);
+        let error = try_build_filter(path)
+            .err()
+            .expect("construction must refuse inherited request authorization");
+        let expected = format!("`routes[0]` selects `http:` with `{source}authorization.pre_invocation`");
+        assert!(error.to_string().contains(&expected), "missing policy path: {expected}");
+    }
+}
+
+#[test]
+fn http_authentication_is_refused_at_load() {
+    let entity = "  - tool: echo\n    authorization:\n      pre_invocation: [allow]";
+    let group = "groups:\n  restricted:\n    authentication: [jwt-user]";
+    let default = "  defaults:\n    http:\n      authentication: [jwt-user]";
+    let replacement = "    authentication: { replace_inherited: true, steps: [] }";
+    for (source, route, defaults, groups) in [
+        ("", "    authentication: [jwt-user]", "", ""),
+        ("groups.restricted.", "    groups: restricted", "", group),
+        ("groups.restricted.", "    meta: { tags: [restricted] }", "", group),
+        ("global.defaults.http.", "", default, ""),
+        ("", replacement, "", ""),
+    ] {
+        let (_dir, path) = write_mixed_admission_fixture(route, defaults, entity, groups);
+        let error = try_build_filter(path)
+            .err()
+            .expect("construction must refuse HTTP authentication");
+        let expected = format!("`routes[0]` selects `http:` with `{source}authentication`");
+        assert!(error.to_string().contains(&expected), "missing policy path: {expected}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_only_http_route_runs_after_a_classified_tool_call() {
+    let (_dir, path) = write_response_only_http_fixture();
+    let filter = build_filter(path);
     assert!(
-        refusal.contains("`global` block") && refusal.contains("never gate one"),
-        "the refusal has to name the remedy, or an operator has nowhere to go; got {refusal}",
+        matches!(filter.request_body_mode(), BodyMode::Stream),
+        "an empty HTTP authentication list must preserve streaming"
     );
-    assert_eq!(
-        PolicyFilter::http_route_beside_entity_routes(&yaml, /* mcp_routes= */ false),
-        None,
-        "with no entity routes the `http:` route is the only thing evaluating, so it is fine",
-    );
-}
-
-#[test]
-fn an_unreadable_policy_document_is_refused_rather_than_admitted() {
-    let refusal = PolicyFilter::http_route_beside_entity_routes("routes: [unclosed", /* mcp_routes= */ true)
-        .expect("an unreadable document means the contract is unchecked, so refuse");
-    assert!(
-        refusal.contains("could not re-read"),
-        "the refusal has to say the check could not run, not invent a finding; got {refusal}",
-    );
-}
-
-#[test]
-fn a_policy_with_no_routes_block_is_not_refused() {
-    assert_eq!(
-        PolicyFilter::http_route_beside_entity_routes("global:\n  authentication: []\n", /* mcp_routes= */ true),
-        None,
-        "no `routes:` key means no route to object to, which is a real answer, not a failure",
-    );
-}
-
-#[test]
-fn an_http_route_scoping_only_authentication_still_loads() {
-    let yaml = r#"routes:
-  - tool: echo
-    authorization:
-      pre_invocation:
-        - "require(authenticated)"
-  - http:
-      path_prefix: /mcp
-    authentication:
-      replace_inherited: true
-      steps:
-        - route-jwt
-"#;
-    assert_eq!(
-        PolicyFilter::http_route_beside_entity_routes(yaml, /* mcp_routes= */ true),
-        None,
-        "an `http:` route that only scopes authentication is a supported shape",
-    );
-}
-
-#[test]
-fn an_http_route_beside_entity_routes_fails_filter_construction() {
-    let (_dir, path) = write_http_route_beside_tool_route_config();
-    let cfg = PolicyFilterConfig {
-        environment: None,
-        config_path: path,
-        allow_private_idp: false,
-        trusted_private_endpoints: vec![],
-        trusted_proxies: vec![],
-        body_access: BodyAccessMode::ReadWrite,
-        require_protocol_metadata: true,
-        init_timeout_secs: 30,
-        max_buffer_bytes: 10_485_760,
-        llm: super::config::LlmOptions::default(),
-        context_headers: HashMap::default(),
-        context_meta: ContextMetaConfig::default(),
-        secrets: SecretRefreshConfig::default(),
+    let req = authenticated_mcp_request(&mint_jwt(&standard_claims("alice")));
+    let mut ctx = make_filter_context(&req);
+    assert!(matches!(
+        admit_classified_echo(&filter, &mut ctx).await,
+        FilterAction::BodyDone
+    ));
+    let mut response = crate::test_utils::make_response();
+    ctx.response_header = Some(&mut response);
+    let action = filter.on_response(&mut ctx).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("the HTTP response rule must reject")
     };
-    let err = PolicyFilter::new(cfg, None).err().expect("construction must fail");
-    assert!(
-        format!("{err}").contains("declare `authorization:` alongside MCP entity routes"),
-        "the refusal has to reach the operator as a startup failure; got {err}",
-    );
+    assert!(has_header(
+        &rejection,
+        "x-policy-violation",
+        "test_response_unavailable"
+    ));
+}
+
+/// Configure an empty HTTP resolver list and a response rule alongside a tool route.
+fn write_response_only_http_fixture() -> (TempDir, String) {
+    write_mixed_admission_fixture(
+        r#"    authentication: []
+    authorization:
+      pre_invocation: []
+      post_invocation:
+        - "authenticated: deny('response unavailable', 'test_response_unavailable')""#,
+        "",
+        "  - tool: echo\n    authorization:\n      pre_invocation: ['require(authenticated)']",
+        "",
+    )
+}
+
+/// Write a single-issuer policy with an HTTP route and an entity route.
+fn write_mixed_admission_fixture(route: &str, defaults: &str, entity: &str, groups: &str) -> (TempDir, String) {
+    write_entity_config_with_routes(&format!(
+        "{defaults}\n{groups}\nroutes:\n  - http:\n      path_prefix: /mcp\n{route}\n{entity}\n",
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread")]
