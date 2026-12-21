@@ -4,9 +4,9 @@
 # async work (response storage, deferred webhooks) without blocking the
 # request path.
 #
-# `jobs:` configures the runtime: bounded queue, fixed worker pool, and
-# per-job timeouts. Submission is opt-in per listener through `job_queue`.
-# Listeners without `job_queue` cannot enqueue work.
+# Up to 50 jobs with 1024 declared payload bytes in total may wait here.
+# Each job releases its slot and bytes when a worker takes it. Only
+# listeners with `job_queue` can submit work.
 #
 # Usage:
 #   cargo run -p praxis-proxy --features jobs-config -- \
@@ -14,6 +14,7 @@
 #   curl http://localhost:8080/
 
 jobs:
+  max_queued_bytes: 1024
   queue_size: 50
   workers: 4
   timeout_secs: 120

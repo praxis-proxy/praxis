@@ -54,9 +54,9 @@ impl fmt::Display for JobId {
 pub enum JobSubmissionError {
     /// The queue is full (slot count reached).
     QueueFull,
-    /// Accepting the payload would exceed the byte budget.
+    /// Other waiting jobs leave too few bytes for this payload.
     ByteBudgetExceeded,
-    /// The payload exceeds the per-job size limit.
+    /// This payload exceeds the entire queue budget, even when empty.
     PayloadTooLarge,
     /// No job runtime is configured.
     NoRuntime,
@@ -83,9 +83,31 @@ impl std::error::Error for JobSubmissionError {}
 pub type JobFuture = Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>>;
 
 /// A unit of background work to submit.
+///
+/// Declare the byte length of the payload retained by the future while
+/// waiting. The runtime cannot inspect the future's captures.
+///
+/// ```
+/// use praxis_filter::jobs::JobSpec;
+///
+/// let (store, _received) = std::sync::mpsc::channel();
+/// let body = b"example".to_vec();
+/// let spec = JobSpec {
+///     label: "store".to_owned(),
+///     payload_bytes: u64::try_from(body.len())?,
+///     task: Box::pin(async move { Ok(store.send(body)?) }),
+///     timeout: None,
+/// };
+/// assert_eq!(spec.payload_bytes, 7);
+/// # Ok::<(), std::num::TryFromIntError>(())
+/// ```
 pub struct JobSpec {
     /// Human-readable label for logging and metrics.
     pub label: String,
+
+    /// Total payload bytes held until a worker takes this job. Use zero
+    /// only for jobs without a payload. The budget excludes runtime overhead.
+    pub payload_bytes: u64,
 
     /// Per-job timeout override; `None` uses the configured default.
     pub timeout: Option<Duration>,
@@ -98,6 +120,7 @@ impl fmt::Debug for JobSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JobSpec")
             .field("label", &self.label)
+            .field("payload_bytes", &self.payload_bytes)
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
@@ -177,6 +200,7 @@ impl fmt::Debug for JobHandle {
 /// let handle = JobHandle::new(Arc::new(NullJobSubmitter));
 /// let spec = JobSpec {
 ///     label: "test".to_owned(),
+///     payload_bytes: 0,
 ///     timeout: None,
 ///     task: Box::pin(async { Ok(()) }),
 /// };
@@ -216,6 +240,7 @@ mod tests {
         let handle = JobHandle::new(Arc::new(NullJobSubmitter));
         let spec = JobSpec {
             label: "noop".to_owned(),
+            payload_bytes: 0,
             timeout: None,
             task: Box::pin(async { Ok(()) }),
         };

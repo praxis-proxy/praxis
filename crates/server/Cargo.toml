@@ -95,9 +95,8 @@ basic-auth-filter = ["praxis-filter/basic-auth-filter", "experimental"]
 # payloads wait for its reservations, and IRR steps and bound outbound chains
 # wait in the filtered sub-request executor.
 bandwidth = ["praxis-filter/bandwidth", "praxis-protocol/bandwidth", "experimental"]
-# The `jobs:` config section and its not-yet-read startup warning. Off by
-# default; experimental. The bounds land before the background job runtime
-# that reads them, so an end-to-end review precedes promotion.
+# The `jobs:` section and bounded background job runtime. Off by default,
+# experimental.
 jobs-config = ["praxis-core/jobs-config", "experimental"]
 cloud-events-filter = ["praxis-filter/cloud-events-filter", "experimental"]
 # Graduated overload actions. Both runtime overload flags must also be enabled.
