@@ -50,6 +50,8 @@ pub(super) struct Observations {
     pub(super) upstream_connections: usize,
     pub(super) forwarded_bytes: u64,
     pub(super) completions: usize,
+    /// Outcome from the most recent transport completion.
+    pub(super) completion_outcome: Option<LocalOutcome>,
     pub(super) finalizations: Vec<LocalOutcome>,
     /// Delay injected into handler finalization.
     pub(super) finalizer_delay: Option<Duration>,
@@ -678,10 +680,11 @@ impl LocalTransport for Transport {
         }
     }
 
-    fn complete(&mut self, _completion: LocalCompletion, ctx: &HttpFilterContext<'_>) {
+    fn complete(&mut self, completion: LocalCompletion, ctx: &HttpFilterContext<'_>) {
         self.state.event("complete");
         let mut inner = self.state.inner.lock().unwrap();
         inner.completions += 1;
+        inner.completion_outcome = Some(completion.outcome);
         if let Some(extensions) = ctx.extensions.get::<ExtensionState>() {
             inner.completion_extensions = extensions.0.clone();
         }

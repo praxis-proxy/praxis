@@ -720,6 +720,7 @@ async fn exact_limit_and_plus_one_are_enforced_before_handoff_and_after_filterin
     assert_eq!(result.response_bytes, 0);
 }
 
+/// The preflight chunk exhausts the limit, so commitment must not reset the counter.
 #[tokio::test]
 async fn response_over_limit_after_commit_aborts_without_writing_the_tail() {
     let state = State::default();
@@ -728,15 +729,24 @@ async fn response_over_limit_after_commit_aborts_without_writing_the_tail() {
     owner.routes.first_mut().unwrap().response_limit = 65_536;
     let pipeline = pipeline(vec![owner]);
     let result = run(&pipeline, &state, Input::bytes(1), "/files", http::Method::POST).await;
+    assert!(result.committed);
     assert_eq!(result.status, 200);
     assert_eq!(result.outcome, LocalOutcome::LimitExceeded);
     assert_eq!(result.response_bytes, 65_536);
-    let events = state.events();
-    for event in ["headers", "write", "abort"] {
-        assert_eq!(events.iter().filter(|seen| *seen == event).count(), 1, "{event}");
-    }
-    assert_eq!(state.inner.lock().unwrap().source_cancels, 1);
     assert_complete(&state, 1);
+
+    let inner = state.inner.lock().unwrap();
+    let io: Vec<_> = inner
+        .events
+        .iter()
+        .map(String::as_str)
+        .filter(|event| matches!(*event, "source" | "headers" | "write" | "finish" | "abort" | "complete"))
+        .collect();
+    assert_eq!(io, ["source", "headers", "write", "source", "abort", "complete"]);
+    assert_eq!(inner.head.as_ref().unwrap().0, 200);
+    assert_eq!(inner.max_chunk, 65_536);
+    assert_eq!(inner.source_cancels, 1);
+    assert_eq!(inner.completion_outcome, Some(LocalOutcome::LimitExceeded));
 }
 
 #[test]
