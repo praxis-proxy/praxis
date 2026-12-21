@@ -420,6 +420,10 @@ path, which need not be canonical. Check router paths manually when the
 rewrite runs later, has a condition or can leave the path unchanged. In
 those cases the router can still receive the canonical request path.
 
+Other path selectors are not checked: `path_rewrite` and `url_rewrite` match
+patterns, access log `paths`, and the `http:` route paths in a `policy`
+filter's policy file. Write them in canonical form by hand.
+
 ```yaml
 listeners:
   - name: gitlab
