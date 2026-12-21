@@ -12,6 +12,8 @@
 //! Per-module overrides come from `runtime.log_overrides` in the config YAML.
 
 mod log_level;
+#[cfg(feature = "otel")]
+mod otel_diagnostics;
 
 use std::sync::Arc;
 
@@ -381,44 +383,42 @@ fn init_with_otel(
     log_level: Arc<LogLevelState>,
 ) -> Result<TracingGuard, ProxyError> {
     use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::{Layer as _, filter::filter_fn};
 
     let (provider, otel_runtime) = build_otel_provider(telemetry)?;
+    let diagnostics = otel_diagnostics::ExportLogs::default();
+    let spans = provider.as_ref().map(|provider| {
+        tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("praxis"))
+            .with_filter(filter_fn(otel_diagnostics::can_export))
+    });
+    let subscriber = tracing_subscriber::registry().with(filter_layer).with(spans);
     let writer = writer_bundle.writer;
-    let worker_guard = writer_bundle.worker_guard;
-
     if json {
-        let otel_layer = provider
-            .as_ref()
-            .map(|tracer_provider| tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("praxis")));
-        tracing_subscriber::registry()
-            .with(filter_layer)
+        subscriber
             .with(
                 tracing_subscriber::fmt::layer()
                     .json()
                     .with_writer(writer)
                     .with_current_span(true)
-                    .with_span_list(true),
+                    .with_span_list(true)
+                    .with_filter(diagnostics),
             )
-            .with(otel_layer)
             .try_init()
-            .map_err(subscriber_init_error)?;
     } else {
-        let otel_layer = provider
-            .as_ref()
-            .map(|tracer_provider| tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("praxis")));
-        tracing_subscriber::registry()
-            .with(filter_layer)
-            .with(tracing_subscriber::fmt::layer().with_writer(writer))
-            .with(otel_layer)
+        subscriber
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(writer)
+                    .with_filter(diagnostics),
+            )
             .try_init()
-            .map_err(subscriber_init_error)?;
     }
+    .map_err(subscriber_init_error)?;
 
     Ok(TracingGuard {
-        #[cfg(feature = "otel")]
         provider,
-        worker_guard,
-        #[cfg(feature = "otel")]
+        worker_guard: writer_bundle.worker_guard,
         _otel_runtime: otel_runtime,
         log_level,
     })
@@ -693,7 +693,7 @@ fn build_batch_processor(
         .with_scheduled_delay(std::time::Duration::from_secs(batch_interval))
         .build();
 
-    opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
+    opentelemetry_sdk::trace::BatchSpanProcessor::builder(otel_diagnostics::RedactedExporter(exporter))
         .with_batch_config(batch_config)
         .build()
 }

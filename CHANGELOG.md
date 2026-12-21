@@ -116,6 +116,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   resolvers inside these steps and branches. See
   `examples/configs/security/policy-conditional-auth.yaml`.
 
+- Praxis builds with `otel` report failed OTLP span batches in the process
+  log at runtime, with a rate limit and without collector error details.
+
 - Experimental `udp-proxy` builds support unicast UDP listeners, bounded
   per-session or per-packet load balancing, and UDP access logs. Existing Rust
   `Listener` literals still compile when core UDP is off. If any dependency

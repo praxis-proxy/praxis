@@ -67,6 +67,7 @@ test-support = []
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
+    "opentelemetry_sdk/internal-logs",
     "dep:opentelemetry-otlp",
     "dep:tonic",
     "dep:tracing-opentelemetry",
