@@ -1848,6 +1848,21 @@ impl HttpFilter for AccessLogFilter {
         "access_log"
     }
 
+    /// The emit-time `conditions.paths` prefixes.
+    #[cfg(feature = "path-normalization")]
+    fn request_path_selectors(&self) -> Vec<crate::RequestPathSelector> {
+        self.emit_conditions
+            .iter()
+            .flat_map(|conditions| conditions.paths.iter().flatten())
+            .enumerate()
+            .map(|(idx, path)| crate::RequestPathSelector {
+                key: format!("conditions.paths[{idx}]"),
+                path: path.clone(),
+                prefix: true,
+            })
+            .collect()
+    }
+
     fn may_end_request(&self) -> bool {
         false
     }
