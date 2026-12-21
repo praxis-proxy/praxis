@@ -200,6 +200,22 @@ until the next reboot:
 sudo sysctl -w net.inet.tcp.msl=1000
 ```
 
+### Check a single feature
+
+To check one feature while editing, use the same isolated builds as CI
+without populating `target/` with unrelated feature combinations.
+
+```console
+make check-feature FEATURE=otel
+make check-feature FEATURE=policy-api-key
+```
+
+Use the name from the feature checks in the Makefile. Some selections run
+more than one check. For example, `policy-api-key` checks both supported
+crypto backends, and `managed-websocket` checks the filter, protocol and
+integration crates. Missing and unknown names fail. Run `make check-features`
+for the complete matrix regardless of `FEATURE`.
+
 ### Supply Chain Safety
 
 `make audit` runs `cargo audit` and `cargo deny check`. `deny.toml` bans

@@ -35,7 +35,7 @@ RUST_TARGETS := all build release check \
 	test-security test-security-suite test-resilience \
 	test-config-validation test-config \
 	bench bench-integration-threads build-benches \
-	check-features check-features-pingora check-features-policy check-library-consumer \
+	check-feature check-features check-features-pingora check-features-policy check-library-consumer \
 	lint fmt doc audit coverage coverage-check \
 	build-fips release-fips check-fips lint-fips test-fips fips-deps fips-report \
 	build-hyper check-hyper lint-hyper test-hyper \
@@ -70,7 +70,7 @@ endif
 # Meta-lint tools checked by lint-extra.
 LINT_EXTRA_CMDS := typos taplo shellcheck actionlint
 
-.PHONY: all build build-dev release check check-features \
+.PHONY: all build build-dev release check check-feature check-features \
 	check-features-pingora check-features-policy check-library-consumer clean \
 	test test-unit test-harness test-harness-hyper \
 	test-schema test-integration test-conformance \
@@ -181,38 +181,56 @@ check-library-consumer: ## check a standalone default library consumer
 # build.
 check-features: check-features-pingora check-features-policy ## check each optional feature on its own
 
+check-feature: ## check one feature in isolation (FEATURE=otel)
 check-features-pingora: ## check components and individual Pingora features
-	cargo check -p xtask --no-default-features --features filter-docs --all-targets
-	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
-	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
-	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
-	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
-	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
-	          cloud-events-filter upstream-binding iterative-request-router \
-	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
-	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config; do \
-		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
-		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \
-	done
-
 check-features-policy: ## check Policy combinations and Hyper on its own
-	# Policy needs exactly one shared crypto backend, so each granular
-	# selection is checked with the ordinary one.
-	@for f in policy-engine policy-api-key policy-jwt policy-oauth policy-metadata-http policy-delegator-vault \
-	          policy-elicitation-ciba policy-cedar policy-cel policy-opa policy-valkey \
-	          policy-secrets-vault policy-experimental-ratelimit; do \
-		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f,policy-crypto-default --all-targets =="; \
-		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f,policy-crypto-default" --all-targets || exit 1; \
-	done
-	# The supported FIPS Policy selections compile without the FIPS module;
-	# the FIPS targets run them.
-	@for f in policy-engine policy-api-key policy-jwt-openssl-fips policy-api-key,policy-jwt-openssl-fips; do \
-		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f,policy-crypto-fips --all-targets =="; \
-		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f,policy-crypto-fips" --all-targets || exit 1; \
-	done
-	# The other backend, on its own: the loop above always names pingora, and
-	# the two backends refuse to build together.
-	cargo check -p praxis-proxy --no-default-features --features hyper --all-targets
+
+# Only the singular target consults FEATURE. CI runs each complete group
+# even if a developer has exported a selector in their environment.
+# Each check's first argument names the selection. Policy needs one
+# crypto backend per build. Its supported FIPS combinations can compile
+# without the FIPS module, but only the FIPS targets run them.
+check-feature check-features-pingora check-features-policy:
+	@set -eu; \
+	matched=false; \
+	check() { \
+		if [ "$@" = check-feature ] && [ "$$1" != "$${FEATURE-}" ]; then return 0; fi; \
+		matched=true; \
+		shift; \
+		echo "== cargo check $$* =="; \
+		cargo check "$$@"; \
+	}; \
+	if [ "$@" != check-features-policy ]; then \
+		check filter-docs -p xtask --no-default-features --features filter-docs --all-targets; \
+		check bandwidth -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets; \
+		check managed-websocket -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets; \
+		check managed-websocket -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets; \
+		check managed-websocket -p praxis-tests-integration --no-default-features --features managed-websocket --test suite; \
+		for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
+		         cloud-events-filter upstream-binding iterative-request-router \
+		         router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
+		         udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy \
+		         overload-actions runtime-services composition-config; do \
+			check "$$f" -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets; \
+		done; \
+	fi; \
+	if [ "$@" != check-features-pingora ]; then \
+		for f in policy-engine policy-api-key policy-jwt policy-oauth policy-metadata-http policy-delegator-vault \
+		         policy-elicitation-ciba policy-cedar policy-cel policy-opa policy-valkey \
+		         policy-secrets-vault policy-experimental-ratelimit; do \
+			check "$$f" -p praxis-proxy --no-default-features \
+				--features "pingora,$$f,policy-crypto-default" --all-targets; \
+		done; \
+		for f in policy-engine policy-api-key policy-jwt-openssl-fips policy-api-key,policy-jwt-openssl-fips; do \
+			check "$$f" -p praxis-proxy --no-default-features \
+				--features "pingora,$$f,policy-crypto-fips" --all-targets; \
+		done; \
+		check hyper -p praxis-proxy --no-default-features --features hyper --all-targets; \
+	fi; \
+	if [ "$$matched" = false ]; then \
+		echo "Set FEATURE to an isolation check name, e.g. make check-feature FEATURE=otel" >&2; \
+		exit 1; \
+	fi
 
 clean: ## cargo clean
 	cargo clean
