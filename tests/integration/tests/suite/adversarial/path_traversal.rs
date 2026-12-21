@@ -205,3 +205,65 @@ insecure_options:
     );
     Ok(())
 }
+
+#[cfg(all(feature = "path-normalization", feature = "policy-engine"))]
+#[test]
+fn non_canonical_spellings_meet_the_policy_for_their_canonical_path() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = start_uri_echo_backend();
+    let dir = tempfile::TempDir::new()?;
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        r#"
+routes:
+  - http:
+      path_prefix: /admin
+    authorization:
+      pre_invocation:
+        - "deny('admin only', 'admin_only')"
+"#,
+    )?;
+    let proxy_port = free_port();
+    let yaml = format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+    path_normalization: canonical
+filter_chains:
+  - name: main
+    filters:
+      - filter: policy
+        config_path: "{policy}"
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: "backend"
+      - filter: load_balancer
+        clusters:
+          - name: "backend"
+            endpoints:
+              - "127.0.0.1:{backend_port}"
+insecure_options:
+  allow_private_endpoints: true
+"#,
+        policy = policy.display(),
+        backend_port = backend.port(),
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml)?);
+
+    for target in ["/admin/users", "//admin/users", "/./admin/users", "/%61dmin/users"] {
+        let (status, _) = http_get(proxy.addr(), target, None);
+        assert_eq!(status, 403, "{target} is denied by the /admin route");
+    }
+    let (status, _) = http_get(proxy.addr(), "/admin%2Fusers", None);
+    assert_eq!(status, 400, "an escaped slash is refused under the default reject");
+    let (status, body) = http_get(proxy.addr(), "/ADMIN/users", None);
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "/ADMIN/users"),
+        "/ADMIN is a distinct path"
+    );
+    Ok(())
+}
