@@ -9851,12 +9851,14 @@ fn write_tool_post_only_config() -> (TempDir, String) {
     )
 }
 
-/// Write a tool response route invoking a registered whole-message scanner.
-fn write_tool_scanner_config() -> (TempDir, String, Arc<Mutex<Vec<String>>>) {
+/// Write a tool response route invoking a whole-message scanner registered
+/// under `kind`. Each test passes its own kind: the registry is global, so a
+/// shared kind lets a concurrent test swap in its observation buffer.
+fn write_tool_scanner_config(kind: &str) -> (TempDir, String, Arc<Mutex<Vec<String>>>) {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let factory_observed = Arc::clone(&observed);
     register_policy_plugin_factory(
-        "test/whole-message-scanner",
+        kind,
         Arc::new(move || {
             Box::new(WholeMessageScannerFactory {
                 observed: Arc::clone(&factory_observed),
@@ -9867,7 +9869,9 @@ fn write_tool_scanner_config() -> (TempDir, String, Arc<Mutex<Vec<String>>>) {
         "routes:\n  - tool: echo\n    authorization:\n      post_invocation:\n        - \"run(whole-message-scanner)\"\n",
     );
     let original = std::fs::read_to_string(&path).expect("read tool policy");
-    let declaration = "  - name: whole-message-scanner\n    kind: test/whole-message-scanner\n    hooks:\n      - cmf.tool_post_invoke\n    mode: sequential\n    on_error: fail\n";
+    let declaration = format!(
+        "  - name: whole-message-scanner\n    kind: {kind}\n    hooks:\n      - cmf.tool_post_invoke\n    mode: sequential\n    on_error: fail\n"
+    );
     std::fs::write(&path, original.replace("global:\n", &format!("{declaration}global:\n")))
         .expect("write scanner policy");
     (dir, path, observed)
@@ -9982,7 +9986,7 @@ async fn assert_masked_tool_request_rewrites(filter: &PolicyFilter) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_representation_tool_text_reaches_post_policy() {
-    let (_dir, path, observed) = write_tool_scanner_config();
+    let (_dir, path, observed) = write_tool_scanner_config("test/whole-message-scanner-dual");
     let filter = build_read_write_filter(path);
     assert_scanner_denies_all_representations(&filter).await;
     assert_scanner_preserves_clean_and_error(&filter).await;
@@ -9991,7 +9995,7 @@ async fn dual_representation_tool_text_reaches_post_policy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn embedded_resource_and_link_text_reach_tool_post_policy() {
-    let (_dir, path, observed) = write_tool_scanner_config();
+    let (_dir, path, observed) = write_tool_scanner_config("test/whole-message-scanner-embedded");
     let filter = build_read_write_filter(path);
     let pad = "padding".repeat(64);
     for result in [
@@ -10022,7 +10026,7 @@ async fn embedded_resource_and_link_text_reach_tool_post_policy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_or_unknown_tool_result_blocks_fail_closed() {
-    let (_dir, path, observed) = write_tool_scanner_config();
+    let (_dir, path, observed) = write_tool_scanner_config("test/whole-message-scanner-binary");
     let filter = build_read_write_filter(path);
     for content in [
         json!([{"type":"text","text":"ok"},{"type":"image","data":"U0VOVElORUw=","mimeType":"image/png"}]),
