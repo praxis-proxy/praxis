@@ -419,7 +419,10 @@ If any reachable chain contains `path_rewrite` or `url_rewrite`, validation
 skips all router paths on that listener. A router can match the rewritten
 path, which need not be canonical. Check router paths manually when the
 rewrite runs later, has a condition or can leave the path unchanged. In
-those cases the router can still receive the canonical request path.
+those cases the router can still receive the canonical request path. At
+startup and on reload, Praxis logs a warning listing each skipped router path
+that is not canonical. Only `path_rewrite` and `url_rewrite` count as
+rewrites; a custom filter that rewrites the path does not.
 
 Other path selectors are not checked: `path_rewrite` and `url_rewrite` match
 patterns, access log `paths`, and the `http:` route paths in a `policy`
@@ -435,10 +438,14 @@ listeners:
 ```
 
 At startup, Praxis logs a warning for each `canonical` listener set to
-`escaped_slashes: keep`. A config that fails the check fails to load. A reload
-that fails it is refused and the old config keeps serving. A reload that moves
-a listener from `canonical` to `none`, or from `reject` to `keep` while it
-stays `canonical`, logs a warning naming the listener and still applies.
+`escaped_slashes: keep`, and for each `none` listener whose chains match
+request paths with a router, `head_classifier`, condition, rewrite or `policy`
+filter. A catch-all `/` prefix does not count. Reloads repeat the `none`
+warning, and warn for each added `canonical` listener set to `keep`. A config
+that fails the check fails to load. A reload that fails it is refused and the
+old config keeps serving. A reload that moves a listener from `canonical` to
+`none`, or from `reject` to `keep` while it stays `canonical`, logs a warning
+naming the listener and still applies.
 
 ## Filter Chains
 

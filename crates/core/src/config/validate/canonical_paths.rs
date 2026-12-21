@@ -12,7 +12,7 @@ use std::{
 use super::inline_clusters::{STEP_BEARING_FILTER, extract_indexed_step_filters};
 use crate::{
     config::{
-        BranchChainConfig, ChainRef, Condition, FilterChainConfig, FilterEntry, Listener, PathNormalization,
+        BranchChainConfig, ChainRef, Condition, Config, FilterChainConfig, FilterEntry, Listener, PathNormalization,
         ProtocolKind,
     },
     errors::ProxyError,
@@ -31,8 +31,13 @@ const PATH_RULE_FILTERS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// Filters that set the rewritten path the `router` matches instead of the
-/// request path.
+/// request path. A filter outside this list that sets the rewritten path is
+/// not detected, so a router behind it is still checked.
 const REWRITE_FILTERS: &[&str] = &["path_rewrite", "url_rewrite"];
+
+/// Filters that match request paths with selectors this check cannot read:
+/// rewrite patterns and the `policy` filter's `http:` routes.
+const OPAQUE_PATH_FILTERS: &[&str] = &["path_rewrite", "url_rewrite", "policy"];
 
 // -----------------------------------------------------------------------------
 // Validation
@@ -61,6 +66,57 @@ pub(super) fn validate_canonical_rule_paths(
         }
     }
     Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostics
+// -----------------------------------------------------------------------------
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the path-rule diagnostics live next to the check they report on"
+)]
+impl Config {
+    /// For each canonical HTTP listener that reaches a `path_rewrite` or
+    /// `url_rewrite`, the router rules the check skipped that it would have
+    /// refused, each as `chain '<name>', <key> '<path>'`. Listeners with no
+    /// such rule are left out.
+    pub fn unchecked_router_paths(&self) -> Vec<(&str, Vec<String>)> {
+        self.http_listener_paths(PathNormalization::Canonical)
+            .filter_map(|(listener, found)| {
+                let skipped: Vec<String> = found
+                    .paths
+                    .iter()
+                    .filter(|rule| found.rewrites && rule.routed && check_path(listener, rule).is_err())
+                    .map(|rule| format!("chain '{}', {} '{}'", rule.chain, rule.key, rule.path))
+                    .collect();
+                (!skipped.is_empty()).then_some((listener.name.as_str(), skipped))
+            })
+            .collect()
+    }
+
+    /// Names of the HTTP listeners left at `path_normalization: none` whose
+    /// chains match request paths: a router, `head_classifier` or condition
+    /// path other than the catch-all `/`, a rewrite or a `policy` filter.
+    pub fn listeners_with_unchecked_path_rules(&self) -> Vec<&str> {
+        self.http_listener_paths(PathNormalization::None)
+            .filter(|(_, found)| found.opaque || found.paths.iter().any(|rule| !rule.matches_everything()))
+            .map(|(listener, _)| listener.name.as_str())
+            .collect()
+    }
+
+    /// Each HTTP listener set to `mode`, with the rule paths it reaches.
+    fn http_listener_paths(&self, mode: PathNormalization) -> impl Iterator<Item = (&Listener, Collected)> {
+        let by_name: HashMap<&str, &FilterChainConfig> = self
+            .filter_chains
+            .iter()
+            .map(|chain| (chain.name.as_str(), chain))
+            .collect();
+        self.listeners
+            .iter()
+            .filter(move |listener| listener.protocol == ProtocolKind::Http && listener.path_normalization() == mode)
+            .filter_map(move |listener| Some((listener, collect_listener_paths(listener, &by_name).ok()?)))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -111,6 +167,14 @@ impl Matcher {
     }
 }
 
+impl RulePath {
+    /// Whether the rule is a catch-all prefix (`""` or `/`), which no
+    /// spelling of a path can escape.
+    fn matches_everything(&self) -> bool {
+        self.matcher != Matcher::Exact && self.path.strip_suffix('/').unwrap_or(&self.path).is_empty()
+    }
+}
+
 /// What collecting one listener's chains found.
 #[derive(Default)]
 struct Collected {
@@ -122,6 +186,9 @@ struct Collected {
 
     /// Whether any reached filter rewrites the path.
     rewrites: bool,
+
+    /// Whether any reached filter matches paths this check cannot read.
+    opaque: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -155,6 +222,7 @@ fn collect_listener_paths(
 /// branch chains are queued.
 fn entry_paths(chain: &str, at: &str, entry: &FilterEntry, found: &mut Collected) -> Result<(), ProxyError> {
     found.rewrites |= REWRITE_FILTERS.contains(&entry.filter_type.as_str());
+    found.opaque |= OPAQUE_PATH_FILTERS.contains(&entry.filter_type.as_str());
     condition_paths(chain, &format!("{at}.conditions"), &entry.conditions, found);
     rule_list_paths(chain, at, entry, found);
     for (branch_idx, branch) in entry.branch_chains.iter().flatten().enumerate() {
@@ -559,6 +627,63 @@ mod tests {
             err.contains("use '/admin' instead"),
             "conditions match the request path: {err}"
         );
+    }
+
+    #[test]
+    fn unchecked_router_paths_lists_skipped_rules_that_are_not_canonical() {
+        let filters = format!(
+            "      - filter: path_rewrite\n        strip_prefix: /v1\n{}          - path_prefix: \"/ok\"\n            cluster: web\n",
+            router("path_prefix: \"/%61dmin\"")
+        );
+        let loaded = Config::from_yaml(&config(&[CANONICAL, NONE], &filters))
+            .expect("router rules behind a rewrite are skipped");
+        assert_eq!(
+            loaded.unchecked_router_paths(),
+            vec![(
+                "l0",
+                vec!["chain 'main', filters[1].routes[0].path_prefix '/%61dmin'".to_owned()]
+            )],
+            "only the canonical listener's skipped non-canonical rule is listed"
+        );
+        let plain =
+            Config::from_yaml(&config(&[CANONICAL], &router("path_prefix: \"/ok\""))).expect("canonical route loads");
+        assert!(
+            plain.unchecked_router_paths().is_empty(),
+            "nothing is skipped without a rewrite"
+        );
+    }
+
+    #[test]
+    fn none_listeners_with_path_rules_are_listed() {
+        let cases = [
+            (router("path_prefix: \"/admin\""), vec!["l0"]),
+            (router("path_prefix: \"/\""), vec![]),
+            (
+                "      - filter: path_rewrite\n        strip_prefix: /v1\n".to_owned(),
+                vec!["l0"],
+            ),
+            (
+                "      - filter: policy\n        config_path: policy.yaml\n".to_owned(),
+                vec!["l0"],
+            ),
+            (
+                "      - filter: headers\n        conditions:\n          - when:\n              path: /admin\n"
+                    .to_owned(),
+                vec!["l0"],
+            ),
+            (
+                "      - filter: static_response\n        status: 200\n".to_owned(),
+                vec![],
+            ),
+        ];
+        for (filters, expected) in cases {
+            let loaded = Config::from_yaml(&config(&["", CANONICAL], &filters)).expect("config loads");
+            assert_eq!(
+                loaded.listeners_with_unchecked_path_rules(),
+                expected,
+                "only the none listener with path rules is listed: {filters}"
+            );
+        }
     }
 
     #[test]

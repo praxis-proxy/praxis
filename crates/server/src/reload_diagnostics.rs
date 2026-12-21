@@ -465,11 +465,27 @@ pub(crate) fn warn_weakened_path_handling(old: &Config, new: &Config) {
         };
         warn!(
             listener = %new_l.name,
-            "proposed reload weakens path handling on listener '{}' ({weakened}); \
+            "proposed reload relaxes the rule-path check on listener '{}' ({weakened}); \
              applies if publication succeeds",
             new_l.name
         );
     }
+}
+
+/// Repeat the startup path-rule warnings for a reloaded config, and warn for
+/// each `canonical` listener with `escaped_slashes: keep` the reload adds.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_reload_path_rules(old: &Config, new: &Config) {
+    let old_by_name = listeners_by_name(old);
+    let added_kept = new.listeners.iter().filter(|listener| {
+        !old_by_name.contains_key(listener.name.as_str())
+            && listener.path_normalization() == PathNormalization::Canonical
+            && listener.escaped_slashes() == EscapedSlashes::Keep
+    });
+    for listener in added_kept {
+        crate::startup_checks::warn_kept_escaped_slash_listener(&listener.name);
+    }
+    crate::startup_checks::warn_unchecked_path_rules(new);
 }
 
 // -----------------------------------------------------------------------------
@@ -809,6 +825,30 @@ mod tests {
                 "{old_line:?} -> {new_line:?} should not warn: {warnings:?}"
             );
         }
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn reload_adding_a_kept_canonical_listener_warns() {
+        const CANONICAL_KEEP: &str = "    path_normalization: canonical\n    escaped_slashes: keep\n";
+        let old = config_with_listener_line(CANONICAL_KEEP);
+        let added = Config::from_yaml(&format!(
+            "listeners:\n  - name: web\n    address: \"127.0.0.1:8080\"\n{CANONICAL_KEEP}    filter_chains: [main]\n  \
+             - name: extra\n    address: \"127.0.0.1:8081\"\n{CANONICAL_KEEP}    filter_chains: [main]\n\
+             filter_chains:\n  - name: main\n    filters:\n      - filter: static_response\n        status: 200\n"
+        ))
+        .unwrap();
+        let warnings = capture_warnings(|| warn_reload_path_rules(&old, &added));
+        assert_eq!(warnings.len(), 1, "only the added listener warns: {warnings:?}");
+        assert!(
+            warnings[0].contains("listener 'extra' sets escaped_slashes: keep"),
+            "the warning names the added listener: {warnings:?}"
+        );
+        let unchanged = capture_warnings(|| warn_reload_path_rules(&old, &old));
+        assert!(
+            unchanged.is_empty(),
+            "an unchanged kept listener does not warn again: {unchanged:?}"
+        );
     }
 
     #[test]

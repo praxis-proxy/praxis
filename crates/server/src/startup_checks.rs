@@ -60,11 +60,40 @@ pub(crate) fn warn_kept_escaped_slashes(config: &Config) {
             && listener.escaped_slashes() == EscapedSlashes::Keep
     });
     for listener in kept {
+        warn_kept_escaped_slash_listener(&listener.name);
+    }
+}
+
+/// Warn that the `canonical` listener `name` is set to `escaped_slashes: keep`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_kept_escaped_slash_listener(name: &str) {
+    tracing::warn!(
+        listener = %name,
+        "listener '{name}' sets escaped_slashes: keep; an upstream that decodes %2F into / \
+         sees more path segments than the rules judged"
+    );
+}
+
+/// Warn about path rules the rule-path check leaves unchecked: router rules
+/// a `canonical` listener skips behind a rewrite, and every path rule on a
+/// listener left at `path_normalization: none`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_unchecked_path_rules(config: &Config) {
+    for (listener, rules) in config.unchecked_router_paths() {
         tracing::warn!(
-            listener = %listener.name,
-            "listener '{}' sets escaped_slashes: keep; an upstream that decodes %2F into / \
-             sees more path segments than the rules judged",
-            listener.name
+            listener = %listener,
+            "listener '{listener}' reaches a path_rewrite or url_rewrite, so these router rule paths \
+             are not checked against the canonical form: {}; write them in canonical form if the \
+             router can see the request path",
+            rules.join("; ")
+        );
+    }
+    for listener in config.listeners_with_unchecked_path_rules() {
+        tracing::warn!(
+            listener = %listener,
+            "listener '{listener}' runs path_normalization: none, so encoded and dot-segment \
+             spellings such as //admin, /%61dmin or /./admin can bypass its path rules; see \
+             path_normalization: canonical"
         );
     }
 }
@@ -1490,6 +1519,37 @@ filter_chains:
         assert!(
             warnings[0].contains("listener 'kept'"),
             "the warning names the listener: {warnings:?}"
+        );
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn unchecked_path_rules_warn_naming_listener_and_rule() {
+        let config = Config::from_yaml(
+            "listeners:\n  - name: rewritten\n    address: \"127.0.0.1:8080\"\n    filter_chains: [rewrite]\n    \
+             path_normalization: canonical\n  - name: raw\n    address: \"127.0.0.1:8081\"\n    \
+             filter_chains: [main]\n  - name: plain\n    address: \"127.0.0.1:8082\"\n    filter_chains: [static]\n\
+             filter_chains:\n  - name: rewrite\n    filters:\n      - filter: path_rewrite\n        strip_prefix: /v1\n      \
+             - filter: router\n        routes:\n          - path_prefix: \"/%61dmin\"\n            cluster: web\n  \
+             - name: main\n    filters:\n      - filter: router\n        routes:\n          - path_prefix: /admin\n            \
+             cluster: web\n  - name: static\n    filters:\n      - filter: static_response\n        status: 200\n",
+        )
+        .expect("config with path settings should parse");
+        let warnings = capture_warnings(|| super::warn_unchecked_path_rules(&config));
+        assert_eq!(
+            warnings.len(),
+            2,
+            "one warning per listener with unchecked rules: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("listener 'rewritten' reaches a path_rewrite")
+                && warnings[0].contains("chain 'rewrite', filters[1].routes[0].path_prefix '/%61dmin'"),
+            "the skipped router rule is listed: {warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("listener 'raw' runs path_normalization: none")
+                && warnings[1].contains("can bypass its path rules"),
+            "the none listener with a router is named: {warnings:?}"
         );
     }
 
