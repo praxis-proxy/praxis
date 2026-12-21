@@ -9,7 +9,7 @@ use http::{HeaderValue, Method};
 use super::{
     config::{BodyAccessMode, LlmOptions, PolicyFilterConfig},
     filter::PolicyFilter,
-    rate_limit_tests::{context, filter_config, recorded_policy, request},
+    rate_limit_tests::{context, filter_config, recorded_policy, rejection, request},
     tests::{
         OVER_BUDGET_RESPONSE, ROOMY_MCP_RESPONSE, build_read_write_filter, json_response, mint_jwt, post_only_exchange,
         standard_claims, write_entity_config_with_global_authz, write_entity_config_with_routes,
@@ -44,8 +44,13 @@ async fn drive(filter: &PolicyFilter, ctx: &mut crate::HttpFilterContext<'_>, bo
 
 /// Alice calls `method` on `name`; `global` admits only bob.
 async fn alice_calls(filter: &PolicyFilter, method: &str, name: &str, body: &'static [u8]) -> FilterAction {
+    calls_as(filter, "alice", method, name, body).await
+}
+
+/// `subject` calls `method` on `name`.
+async fn calls_as(filter: &PolicyFilter, subject: &str, method: &str, name: &str, body: &'static [u8]) -> FilterAction {
     let mut req = make_request(Method::POST, "/mcp");
-    let token = mint_jwt(&standard_claims("alice"));
+    let token = mint_jwt(&standard_claims(subject));
     req.headers.insert(
         "Authorization",
         HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
@@ -80,6 +85,44 @@ async fn routing_one_tool_keeps_global_on_the_others() {
         assert!(
             matches!(action, FilterAction::Reject(_)),
             "an unrouted {method} must still run `global`; got {action:?}",
+        );
+    }
+}
+
+/// A rule for every tool that admits only bob; nothing routes a tool.
+const TOOL_DEFAULT_ADMITS_BOB: &str = "  defaults:
+    tool:
+      authorization:
+        pre_invocation:
+          - \"require(subject.id == 'bob')\"
+";
+
+/// One `llm:` route, and no MCP route.
+const ONLY_AN_LLM_ROUTE: &str = "routes:
+  - llm: gpt-4o
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_default_governs_tools_without_a_tool_route() {
+    for routes in ["", ONLY_AN_LLM_ROUTE] {
+        let (_dir, path) = write_entity_config_with_routes(&format!("{TOOL_DEFAULT_ADMITS_BOB}{routes}"));
+        let filter = build_read_write_filter(path);
+        assert!(
+            filter.derived_shape().1,
+            "`global.defaults.tool` must turn on tool evaluation (routes: {routes:?})",
+        );
+        let action = alice_calls(&filter, "tools/call", "other", OTHER_TOOL).await;
+        assert!(
+            matches!(action, FilterAction::Reject(_)),
+            "an unrouted tool must run `global.defaults.tool` (routes: {routes:?}); got {action:?}",
+        );
+        let action = calls_as(&filter, "bob", "tools/call", "other", OTHER_TOOL).await;
+        assert!(
+            matches!(action, FilterAction::BodyDone),
+            "the default admits bob (routes: {routes:?}); got {action:?}",
         );
     }
 }
@@ -199,17 +242,30 @@ async fn an_uninspectable_unrouted_response_fails_closed() {
 }
 
 #[test]
-fn catchall_response_rules_alone_keep_the_http_shape() {
+fn global_response_rules_alone_keep_the_http_shape() {
     let (_dir, path) = write_entity_config_with_routes(
-        "  authorization:\n    post_invocation:\n      - \"deny('withheld', 'withheld')\"\n  defaults:\n    tool:\n      \
-         authorization:\n        post_invocation:\n          - \"deny('withheld', 'withheld')\"\n",
+        "  authorization:\n    post_invocation:\n      - \"deny('withheld', 'withheld')\"\n",
     );
     let filter = build_read_write_filter(path);
     assert!(
         !filter.derived_shape().1,
-        "catch-all response rules alone must not switch the filter to entity routes",
+        "`global` response rules alone must not switch the filter to entity routes",
     );
     assert_eq!(filter.derived_llm_shape(), (false, false));
+}
+
+#[test]
+fn an_entity_default_alone_takes_the_entity_shape() {
+    let (_dir, path) = write_entity_config_with_routes(
+        "  defaults:\n    tool:\n      authorization:\n        post_invocation:\n          - \"deny('withheld', \
+         'withheld')\"\n",
+    );
+    let filter = build_read_write_filter(path);
+    assert!(
+        filter.derived_shape().1,
+        "`global.defaults.tool` runs nowhere else, so it must switch the filter to entity routes",
+    );
+    assert_eq!(filter.derived_llm_shape(), (false, false), "no model rule");
 }
 
 /// A model limiter and a response rule for every model, with no `llm:` route.
@@ -278,5 +334,46 @@ async fn an_unrouted_model_response_runs_the_llm_default() {
     assert!(
         served.windows(13).all(|part| part != b"a long answer"),
         "an unrouted model's response must run `global.defaults.llm`; got {served:?}",
+    );
+}
+
+/// A rule that closes every model, beside a single `tool:` route.
+const LLM_DEFAULT_BESIDE_TOOL: &str = "plugins:
+  - name: who
+    kind: {kind}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+global:
+  authentication: [who]
+  defaults:
+    llm:
+      authorization:
+        pre_invocation:
+          - \"deny('models are closed', 'models_closed')\"
+routes:
+  - tool: echo
+    authorization:
+      pre_invocation:
+        - \"require(authenticated)\"
+";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_llm_default_governs_models_beside_only_mcp_routes() {
+    let (_dir, path, _calls) = recorded_policy("test/llm-default-beside-tool", LLM_DEFAULT_BESIDE_TOOL);
+    let filter = unlisted_model_filter(path);
+    assert_eq!(
+        filter.derived_llm_shape(),
+        (true, false),
+        "`global.defaults.llm` must turn on inference evaluation"
+    );
+
+    let req = request(Some("alice"));
+    let mut ctx = context(&req, 1);
+    let inference = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    let action = drive(&filter, &mut ctx, inference).await;
+    let body = rejection(action).body.unwrap_or_default();
+    assert!(
+        body.windows(13).any(|part| part == b"models_closed"),
+        "the default's own denial; got {body:?}",
     );
 }

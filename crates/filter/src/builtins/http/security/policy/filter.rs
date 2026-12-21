@@ -890,12 +890,14 @@ pub(super) enum ResponseCustomState {
 /// response-only route adds no request-phase route rule; identity checks and
 /// `global` policy still apply.
 ///
-/// Once a policy has `tool:`, `prompt:`, `resource:` or `llm:` routes, a
-/// name no route matches still runs `global` and `global.defaults.<entity>`,
-/// as a route stacks them: on its request, and under `read_write` on its
-/// response, where an uninspectable response fails closed as on a route. These
-/// rules alone do not add entity routes, so a policy with only `global:` and
-/// `http:` rules keeps authorizing at the HTTP layer.
+/// A tool, prompt, resource or model no route names still runs `global` and
+/// `global.defaults.<entity>`, as a route stacks them: on its request, and
+/// under `read_write` on its response, where an uninspectable response fails
+/// closed as on a route. A `global.defaults.<entity>` authorization policy
+/// turns on entity evaluation for its protocol as a route does, even with no
+/// route of its type: `global.defaults.tool` alone, or beside only `llm:`
+/// routes, still governs every tool call. `global` alone does not, so a policy
+/// with only `global:` and `http:` rules keeps authorizing at the HTTP layer.
 ///
 /// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
 /// On a `resource:` route, `result.content` (the entry's `text`) and
@@ -1355,9 +1357,11 @@ impl PolicyFilter {
                 .any(|route| route.llm.is_some() && unhooked(route));
         let entity_routes = mcp_routes || llm_routes;
         // A name no route matches runs a catch-all built from `global` and
-        // `global.defaults.<entity>`, which `has_hooks_for` leaves out so it
-        // does not change the dispatch shape above. Once entity hooks
-        // dispatch, judge an unrouted name's response by that catch-all too.
+        // `global.defaults.<entity>`. `has_hooks_for` above counts one that
+        // carries an entity default, which runs nowhere else, and leaves out a
+        // `global`-only one, which `http.request` already runs. Once entity
+        // hooks dispatch, judge an unrouted name's response by its catch-all,
+        // `global` response rules included.
         mcp_post_tool |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_TOOL_POST_INVOKE);
         mcp_post_prompt |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_PROMPT_POST_INVOKE);
         mcp_post_resource |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_RESOURCE_POST_FETCH);
@@ -1808,9 +1812,9 @@ impl PolicyFilter {
         }
         tracing::warn!(
             target: "policy.filter",
-            "policy declares `global.defaults.llm` but no `llm:` route: the defaults layer only \
-             stacks onto routes, so no inference call is evaluated. Add an `llm:` route (a \
-             catch-all `llm: \"*\"` at minimum) for the defaults to apply to.",
+            "policy declares `global.defaults.llm` but neither it nor an `llm:` route has an \
+             inference rule, so no inference call is evaluated and the default does not apply. \
+             Add an `authorization:` rule to the default, or an `llm:` route.",
         );
     }
 

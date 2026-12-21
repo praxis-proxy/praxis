@@ -440,9 +440,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   unrouted name's response rules run, an uninspectable response fails closed
   as on a route, and a model's response is judged where before it passed
   unread. A policy that left a name unrouted to keep it open now applies
-  `global` to it. A policy with only `global:` and `http:` rules keeps
-  authorizing at the HTTP layer. This needs a praxis-policy with
-  `PolicyEngine::has_entity_catchall_for`.
+  `global` to it. A `global.defaults.<entity>` authorization policy now
+  turns on entity evaluation for its protocol, so `global.defaults.tool`
+  with no `tool:`, `prompt:` or `resource:` route, or beside only `llm:`
+  routes, governs every tool call, and `global.defaults.llm` beside only
+  MCP routes governs every model. A policy with only `global:` and `http:`
+  rules keeps authorizing at the HTTP layer. This needs a praxis-policy with
+  `PolicyEngine::has_entity_catchall_for`, whose `has_hooks_for` counts an
+  entity default's catch-all.
 - When a `policy` `delegate(...)` step minted no token and the request still
   proceeded (`on_error: continue`, or a lenient delegator), the filter
   forwarded the caller's own credential upstream where a delegated token was
