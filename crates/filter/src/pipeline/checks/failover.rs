@@ -132,7 +132,7 @@ impl<'a> Precedence<'a> {
         sink: &'a dyn Fn(&PipelineFilter) -> bool,
     ) -> Self {
         Self {
-            attempts: reentry_attempts(filters),
+            attempts: reentry_attempts(filters, &vec![Some(false); filters.len()]),
             source,
             sink,
             record: Cell::new(false),
@@ -153,7 +153,12 @@ fn source_may_precede_sink(
     source: &dyn Fn(&PipelineFilter) -> bool,
     sink: &dyn Fn(&PipelineFilter) -> bool,
 ) -> bool {
-    let precedence = &Precedence::new(filters, source, sink);
+    let mut precedence = Precedence::new(filters, source, sink);
+    // Counting every host finds all that may run. Recount from those alone,
+    // so a copy that is jumped over spends no re-entry budget.
+    let reachable = compute_top_level_states(filters, &precedence);
+    precedence.attempts = reentry_attempts(filters, &reachable);
+    let precedence = &precedence;
     let states = compute_top_level_states(filters, precedence);
     let mut edges = Vec::new();
     precedence.record.set(true);
@@ -261,10 +266,13 @@ fn visit_limits(filters: &[PipelineFilter]) -> Vec<u32> {
 
 /// Upper bound on attempts at each re-entry branch. The executor counts them
 /// by branch name, so every expansion of a named chain shares one budget.
-fn reentry_attempts(filters: &[PipelineFilter]) -> HashMap<&str, u32> {
+/// Hosts whose `reachable` state is `None` never run and are left out.
+fn reentry_attempts<'a>(filters: &'a [PipelineFilter], reachable: &[Option<bool>]) -> HashMap<&'a str, u32> {
     let mut attempts = HashMap::new();
-    for (host, visits) in filters.iter().zip(visit_limits(filters)) {
-        count_attempts(host, visits, &mut attempts);
+    for ((host, visits), state) in filters.iter().zip(visit_limits(filters)).zip(reachable) {
+        if state.is_some() {
+            count_attempts(host, visits, &mut attempts);
+        }
     }
     attempts
 }
@@ -281,6 +289,9 @@ fn count_attempts<'a>(host: &'a PipelineFilter, visits: u32, attempts: &mut Hash
         }
         for pf in &branch.filters {
             count_attempts(pf, runs, attempts);
+        }
+        if branch.condition.is_none() && matches!(branch.rejoin, RejoinTarget::SkipTo(_) | RejoinTarget::Terminal) {
+            break;
         }
     }
 }
@@ -529,6 +540,36 @@ mod tests {
                     pf.filter.name() == "load_balancer"
                 });
                 assert_eq!(hit, reaches, "second copy named {second}");
+            }
+        }
+    }
+
+    #[test]
+    fn unreachable_copies_do_not_spend_a_shared_reentry_limit() {
+        let host = |filters| {
+            let mut host = noop_filter("wrapper");
+            host.branches.push(make_branch_with_filters("outer", filters));
+            host
+        };
+        let copy = || breaker_behind_reentry("retry");
+        for (rejoin, reaches) in [(RejoinTarget::SkipTo(2), false), (RejoinTarget::Next, true)] {
+            let jump = || {
+                let mut over = make_branch_with_filters("over", vec![]);
+                over.rejoin = rejoin.clone();
+                let mut jump = noop_filter("jump");
+                jump.branches.push(over);
+                jump
+            };
+            let mut nested = jump();
+            nested.branches.push(make_branch_with_filters("copy", vec![copy()]));
+            let jumped_host = vec![jump(), host(vec![copy()]), host(vec![copy()])];
+            let jumped_sibling = vec![host(vec![nested]), host(vec![copy()])];
+            for mut path in [jumped_host, jumped_sibling] {
+                path.push(noop_filter("load_balancer"));
+                let hit = source_may_precede_sink(&path, &|pf| pf.filter.name() == "circuit_breaker", &|pf| {
+                    pf.filter.name() == "load_balancer"
+                });
+                assert_eq!(hit, reaches, "only a copy that can run spends the limit");
             }
         }
     }
