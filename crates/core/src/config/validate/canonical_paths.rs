@@ -260,12 +260,13 @@ fn check_path(listener: &Listener, rule: &RulePath) -> Result<(), ProxyError> {
 /// The spelling to use instead of `rule`, whose canonical form is
 /// `canonical`. A prefix matcher ignores one trailing `/`, so a prefix whose
 /// matched part canonicalizes to a path ending in `/` has no prefix spelling
-/// that matches the same canonical requests. An exact `path` is offered only
-/// when the rule type takes one.
+/// that matches the same canonical requests, except the root `/`, which
+/// matches everything either way. An exact `path` is offered only when the
+/// rule type takes one.
 fn replacement(rule: &RulePath, canonical: &str) -> String {
     let matched = rule.path.strip_suffix('/').unwrap_or(&rule.path);
     match canonicalize_path(matched, EscapedSlashes::Keep) {
-        Ok(base) if rule.matcher != Matcher::Exact && base.ends_with('/') => {
+        Ok(base) if rule.matcher != Matcher::Exact && base.ends_with('/') && base != "/" => {
             let base = base.replace('\'', "''");
             let subtree = base.strip_suffix('/').filter(|rest| !rest.is_empty()).unwrap_or("/");
             let alternatives = if rule.matcher == Matcher::Prefix {
@@ -484,6 +485,17 @@ mod tests {
                 && !err.contains("use '/assets/' instead"),
             "the error offers both narrower and broader rules without picking one: {err}"
         );
+    }
+
+    #[test]
+    fn root_prefix_spellings_get_the_root_prefix() {
+        for path in ["//", "/.", "/./"] {
+            let err = load_err(&config(&[CANONICAL], &router(&format!("path_prefix: \"{path}\""))));
+            assert!(
+                err.contains("use '/' instead") && !err.contains("no path_prefix matches"),
+                "'{path}' matches every request, as '/' does: {err}"
+            );
+        }
     }
 
     #[test]
