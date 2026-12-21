@@ -616,6 +616,19 @@ What the executor does with a staged cluster:
   have picked headers for the other cluster, such as a `credential_injection`
   secret. Staging `StagedCluster` together with `StagedUpstream` fails the
   callout.
+- **Address fallback.** When the endpoint is a hostname and the TCP connect or
+  TLS handshake fails, the attempt dials the next address the name resolves
+  to, for up to four addresses. They share the attempt's deadline and connect
+  budget (`total_connection_timeout_ms`, else `connection_timeout_ms` or 10 s,
+  whichever is longer). With a single dialable address, the configured
+  timeouts apply unchanged. An address with an open callout circuit is
+  skipped. Every address passes the private-address check, and cloud
+  metadata addresses are never dialed. `Host`, SNI, credentials, and the
+  reported endpoint stay those of the configured endpoint. A fallback is not a
+  retry: it needs no `retry_policy`, takes no retry budget, and applies to
+  non-idempotent methods, since no request was sent. All the addresses count
+  as one attempt for passive health. Set `connection_timeout_ms` on the
+  cluster so an address that never answers leaves time for the next.
 - **Retries.** The cluster's `retry_policy` applies, with the same decision the
   main proxy path makes. A connect error counts as `connect_failure` and an
   I/O error as `reset`. HTTP/2 errors are classified as on the main path:
@@ -654,24 +667,27 @@ What the executor does with a staged cluster:
   nothing for the stream idle timeout. A stream that ends on the caller's own
   step deadline is not counted.
 
-To keep state that lives on one endpoint (a backend session, say), pin later
-callouts to the endpoint an earlier one dialed. Stage a `DialedEndpoint` to
-learn it; the executor sets it to the endpoint the last attempt dialed,
-whether or not that connection succeeded, and leaves it `None` when no
-attempt dialed:
+For a backend session, save the socket that returned the successful buffered
+response. A hostname can point to several backends. The socket must still
+belong to that endpoint when a later call uses the session.
 
 ```rust,ignore
 let dialed = DialedEndpoint::default();
 extensions.insert(StagedCluster::new(&cluster));
 extensions.insert(dialed.clone());
 executor.run(&outbound, &request, extensions, deadline).await?;
-let endpoint = dialed.get(); // Option<Arc<str>>, as listed in `endpoints`
+let session = dialed.session_pin(); // Some after a buffered upstream 2xx
 
-// Later calls:
-if let Some(endpoint) = endpoint {
-    extensions.insert(StagedCluster::new(&cluster).with_endpoint(endpoint));
+if let Some(destination) = session {
+    let mut next = RequestExtensions::default();
+    next.insert(destination);
+    executor.run(&outbound, &follow_up, next, deadline).await?;
 }
 ```
+
+For endpoint-level affinity, `dialed.get()` reports the last configured
+endpoint dialed, even on failure. Passing it to `with_endpoint` permits
+address fallback within that endpoint. It clears any socket pin.
 
 A pinned callout differs from the rules above in four ways:
 
@@ -685,8 +701,10 @@ A pinned callout differs from the rules above in four ways:
 
 An address pin claims its own `max_connections` slot. To reply to an open
 cluster stream, insert the destination returned by `dialed.follow_up()` into
-the reply's extensions. It targets the stream's resolved cluster and endpoint
-and shares its admission, so the reply can proceed when the cluster is full.
+the reply's extensions. It dials only the socket that accepted the stream and
+fails if that address is no longer a validated candidate for the endpoint.
+The configured endpoint still determines Host and TLS identity. The reply
+shares admission with the stream, so it can proceed when the cluster is full.
 Once the shared slot is released, staging that destination claims a fresh slot.
 
 Passive health, credentials, and the cluster's TLS, authority, and

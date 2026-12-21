@@ -22,8 +22,8 @@ use praxis_filter::{
     StagedCluster, StreamingTerminalResponse, SubRequest, SubRequestResponseMode, SubrequestRuntime,
 };
 use praxis_test_utils::{
-    BackendGuard, free_port, http_get, start_full_proxy_with_registry, start_header_echo_backend,
-    start_recording_backend,
+    BackendGuard, free_port, http_get, ipv6_available, start_backend_v6, start_full_proxy_with_registry,
+    start_header_echo_backend, start_recording_backend,
 };
 
 // -----------------------------------------------------------------------------
@@ -352,6 +352,37 @@ fn cluster_callout_fails_over_to_second_endpoint() {
 
     assert_eq!(status, 200, "the refused endpoint was retried on the live one");
     assert_eq!(body, "live", "the body comes from the second endpoint");
+}
+
+#[test]
+fn cluster_callout_falls_back_to_the_names_next_address() {
+    if !ipv6_available() {
+        eprintln!("skipping: no IPv6 loopback in this environment");
+        return;
+    }
+    let host = "callout.address-fallback.test";
+    let backend_port = start_backend_v6("from-ipv6");
+    praxis_core::connectivity::peer::seed_dns(
+        host,
+        &[
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::Ipv6Addr::LOCALHOST.into(),
+        ],
+    );
+    let cluster = format!(
+        "  - name: weather-mcp\n    endpoints: [\"{host}:{backend_port}\"]\n    retry_policy:\n      max_retries: 0\n"
+    );
+    let mut config = config(free_port(), "[]", &cluster, Mode::Sticky);
+    config.insecure_options.allow_private_upstreams = true;
+    let proxy = start_full_proxy_with_registry(&config, &registry());
+
+    for callout in 1..=2 {
+        assert_eq!(
+            http_get(proxy.addr(), "/", None),
+            (200, "from-ipv6".to_owned()),
+            "callout {callout} reaches the IPv6 address, the second one through its endpoint pin"
+        );
+    }
 }
 
 #[test]

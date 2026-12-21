@@ -203,6 +203,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Staged cluster callouts fall back across the addresses their endpoint's name
+  resolves to. When an address fails to connect or its callout circuit is
+  open, the next checked address is dialed within the attempt's deadline and
+  connect budget, for up to four addresses. Before, only one address was
+  dialed, the first IPv4 one when the name had any, so a callout failed even
+  when another address answered. Callouts with a staged address set now also
+  skip an address whose circuit is open. Use `DialedEndpoint::session_pin`
+  to send later buffered calls to the socket that created a session.
+  A stream's `follow_up` also stays on its original socket. (#1810)
+
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
   beside delegation or routed credentials, and a header credential there is

@@ -447,7 +447,7 @@ impl StagedUpstream {
 /// first address its [`PreparedTarget`] resolved), which closes the
 /// resolve-then-dial SSRF race. When a hostname resolved to several addresses,
 /// staging this alongside it lets the executor advance past a connection
-/// refusal to the next validated address — preserving the DNS fallback the
+/// refusal or an open circuit to the next validated address — preserving the DNS fallback the
 /// low-level transport performs — without ever re-resolving DNS. Every address
 /// was SSRF-validated together by the same preparation hook, and each literal
 /// is re-checked at connect time, so dialing any of them is safe. Absent this
@@ -501,10 +501,10 @@ impl StagedUpstreamFallback {
 /// Staging a `StagedCluster` together with a [`StagedUpstream`] or
 /// [`StagedUpstreamFallback`] fails the callout.
 ///
-/// [`with_endpoint`](Self::with_endpoint) pins the callout to one endpoint
-/// of the cluster, for state that lives only on the endpoint that created it
-/// (for example a backend session). Stage a [`DialedEndpoint`] to learn which
-/// endpoint a callout reached. Use [`DialedEndpoint::follow_up`] to reply to
+/// [`with_endpoint`](Self::with_endpoint) selects a configured endpoint,
+/// which may have several IP addresses. For state held by one backend,
+/// stage a [`DialedEndpoint`] and use [`DialedEndpoint::session_pin`] after a
+/// successful buffered call. Use [`DialedEndpoint::follow_up`] to reply to
 /// an open cluster stream under its admission slot.
 ///
 /// [`ChainBindingContext::cluster`]: crate::ChainBindingContext::cluster
@@ -519,6 +519,9 @@ pub struct StagedCluster {
     /// The endpoint the callout is pinned to, if any.
     pub(crate) endpoint: Option<Arc<str>>,
 
+    /// Validated socket for a session or stream follow-up.
+    pub(super) pinned_socket: Option<SocketAddr>,
+
     /// Shared admission for a follow-up to a streaming cluster callout.
     pub(crate) admission: std::sync::Weak<praxis_core::retry::AdmissionLease>,
 }
@@ -531,6 +534,7 @@ impl StagedCluster {
         Self {
             cluster: cluster.clone(),
             endpoint: None,
+            pinned_socket: None,
             admission: std::sync::Weak::new(),
         }
     }
@@ -547,9 +551,12 @@ impl StagedCluster {
     /// authority, and connection options still apply. Like a
     /// `load_balancer` session-affinity pin, the pick is not counted by
     /// strategies that track in-flight load. Calling this method discards any
-    /// shared admission from [`DialedEndpoint::follow_up`], even for the same address.
+    /// shared admission and socket pin, even for the same endpoint. A hostname
+    /// can resolve to multiple backends. Use [`DialedEndpoint::session_pin`]
+    /// for state held by a particular socket.
     #[must_use]
     pub fn with_endpoint(mut self, endpoint: impl Into<Arc<str>>) -> Self {
+        self.pinned_socket = None;
         self.admission = std::sync::Weak::new();
         self.endpoint = Some(endpoint.into());
         self
@@ -589,15 +596,29 @@ impl StagedCluster {
 #[derive(Clone, Debug, Default)]
 pub struct DialedEndpoint(Arc<parking_lot::Mutex<DialReport>>);
 
-/// Last dial attempt and the destination for a related streaming follow-up.
+/// Last dial attempt and any destination for a related callout.
 #[cfg(feature = "chain-binding")]
 #[derive(Debug, Default)]
 struct DialReport {
-    /// Address attempted by the transport.
-    endpoint: Option<Arc<str>>,
+    /// Reported endpoint and the socket attempted by the transport.
+    endpoint: Option<(Arc<str>, SocketAddr)>,
+
+    /// Pin issued for a successful buffered session call.
+    session: Option<StagedCluster>,
 
     /// Pin issued when the staged cluster returned an open stream.
     follow_up: Option<StagedCluster>,
+}
+
+#[cfg(feature = "chain-binding")]
+impl DialReport {
+    /// Preserve the configured endpoint and the particular socket that answered.
+    fn destination(&self, cluster: &crate::ClusterRef) -> Option<StagedCluster> {
+        let (endpoint, address) = self.endpoint.as_ref()?;
+        let mut destination = StagedCluster::new(cluster).with_endpoint(Arc::clone(endpoint));
+        destination.pinned_socket = Some(*address);
+        Some(destination)
+    }
 }
 
 #[cfg(feature = "chain-binding")]
@@ -610,13 +631,34 @@ impl DialedEndpoint {
     /// The endpoint the last attempt dialed, if any.
     #[must_use]
     pub fn get(&self) -> Option<Arc<str>> {
-        self.0.lock().endpoint.clone()
+        self.0
+            .lock()
+            .endpoint
+            .as_ref()
+            .map(|(endpoint, _)| Arc::clone(endpoint))
+    }
+
+    /// Pin later calls to the socket that returned a buffered 2xx response.
+    ///
+    /// Insert this destination into a fresh set of extensions for each call.
+    /// The socket must still resolve for the configured endpoint. Each call
+    /// acquires its own admission. For open streams use [`Self::follow_up`].
+    #[must_use]
+    pub fn session_pin(&self) -> Option<StagedCluster> {
+        self.0.lock().session.clone()
+    }
+
+    /// Save a successful buffered call's destination without sharing admission.
+    pub(super) fn completed_session(&self, cluster: &crate::ClusterRef) {
+        let mut report = self.0.lock();
+        report.session = report.destination(cluster);
     }
 
     /// Stage a related callout at the endpoint of the reported cluster stream.
     ///
     /// Insert the returned destination into the follow-up's extensions. It
-    /// shares the stream's admission while the slot is held and claims a new
+    /// dials only the stream's socket while it remains a validated candidate.
+    /// It shares the stream's admission while the slot is held and claims a new
     /// slot once released. Concurrent replies staged with this destination share
     /// one slot. Keeping the destination alone does not hold a slot.
     /// Returns `None` until a staged cluster callout opens a streaming response.
@@ -628,15 +670,14 @@ impl DialedEndpoint {
     /// Bind the last dialed endpoint to the open stream's cluster and admission.
     pub(super) fn opened_stream(&self, pinned: &super::staged_cluster::PinnedCluster) {
         let mut report = self.0.lock();
-        report.follow_up = report.endpoint.as_ref().map(|endpoint| StagedCluster {
-            cluster: pinned.cluster.clone(),
-            endpoint: Some(Arc::clone(endpoint)),
-            admission: Arc::downgrade(pinned.lease.admission()),
+        report.follow_up = report.destination(&pinned.cluster).map(|mut destination| {
+            destination.admission = Arc::downgrade(pinned.lease.admission());
+            destination
         });
     }
 
     /// Record `endpoint` as dialed.
-    pub(crate) fn set(&self, endpoint: Arc<str>) {
-        self.0.lock().endpoint = Some(endpoint);
+    pub(crate) fn set(&self, endpoint: Arc<str>, address: SocketAddr) {
+        self.0.lock().endpoint = Some((endpoint, address));
     }
 }

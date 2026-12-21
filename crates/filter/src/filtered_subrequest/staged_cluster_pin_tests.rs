@@ -647,7 +647,7 @@ fn follow_up_claims_fresh_admission_after_release_or_repin() {
     ctx.extensions.insert(StagedCluster::new(&target));
     let (_, parent) = super::staged_cluster::stage_cluster(&mut ctx, false).unwrap().unwrap();
     let report = DialedEndpoint::default();
-    report.set(Arc::from(address));
+    report.set(Arc::from(address), address.parse().unwrap());
     report.opened_stream(&parent);
     let pin = report.follow_up().unwrap();
 

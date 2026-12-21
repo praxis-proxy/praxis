@@ -11,7 +11,10 @@ use crate::{
     circuit::PeerKey,
     connectivity::{
         ConnectionOptions, Upstream,
-        peer::{AddressResolutionError, MissingServerName, resolve_upstream_checked, tls_server_name},
+        peer::{
+            AddressResolutionError, MissingServerName, resolve_upstream_candidates, resolve_upstream_checked,
+            resolve_upstream_pin, tls_server_name,
+        },
     },
 };
 
@@ -111,7 +114,50 @@ impl PeerSpec {
     /// refused, or when TLS is on without a server name.
     pub async fn from_upstream(upstream: &Upstream, allow_private: bool) -> Result<Self, UpstreamPeerError> {
         let address = resolve_upstream_checked(upstream, allow_private).await?;
+        Ok(Self::resolved(upstream, address)?)
+    }
 
+    /// Resolve a configured [`Upstream`] into one peer per address it may be
+    /// dialed at, in dial order.
+    ///
+    /// The peers differ only in their address. The first is the peer
+    /// [`from_upstream`] returns; a later address is kept only when it passes
+    /// the same private-range check ([`resolve_upstream_candidates`]).
+    ///
+    /// [`from_upstream`]: Self::from_upstream
+    ///
+    /// # Errors
+    ///
+    /// As [`from_upstream`](Self::from_upstream).
+    pub async fn candidates_from_upstream(
+        upstream: &Upstream,
+        allow_private: bool,
+    ) -> Result<Vec<Self>, UpstreamPeerError> {
+        resolve_upstream_candidates(upstream, allow_private)
+            .await?
+            .into_iter()
+            .map(|address| Ok(Self::resolved(upstream, address)?))
+            .collect()
+    }
+
+    /// Rebuild the original peer of a session, even when DNS now lists it
+    /// beyond the fallback limit. A removed socket or a leading cloud
+    /// metadata address yields `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_upstream`] for the pinned socket.
+    pub async fn pinned_from_upstream(
+        upstream: &Upstream,
+        allow_private: bool,
+        pin: SocketAddr,
+    ) -> Result<Option<Self>, UpstreamPeerError> {
+        let address = resolve_upstream_pin(upstream, allow_private, pin).await?;
+        Ok(address.map(|addr| Self::resolved(upstream, addr)).transpose()?)
+    }
+
+    /// The peer for `upstream` at its already checked `address`.
+    fn resolved(upstream: &Upstream, address: SocketAddr) -> Result<Self, MissingServerName> {
         let sni = upstream
             .tls
             .as_ref()
@@ -209,5 +255,32 @@ mod tests {
             Arc::ptr_eq(&peer.connection, &upstream.connection),
             "connection options are shared, not copied"
         );
+    }
+
+    #[tokio::test]
+    async fn candidates_differ_only_in_their_address() {
+        let host = "candidates.peer-spec.test";
+        crate::connectivity::peer::seed_dns(host, &["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()]);
+        let upstream = Upstream {
+            address: Arc::from(format!("{host}:80")),
+            authority: None,
+            base_path: None,
+            connection: Arc::new(ConnectionOptions::default()),
+            tls: None,
+        };
+
+        let peers = PeerSpec::candidates_from_upstream(&upstream, true).await.unwrap();
+
+        let addresses: Vec<_> = peers.iter().map(|peer| peer.address.to_string()).collect();
+        assert_eq!(addresses, ["127.0.0.1:80", "[::1]:80"], "IPv4 is dialed first");
+        assert!(
+            peers
+                .iter()
+                .all(|peer| Arc::ptr_eq(&peer.connection, &upstream.connection)),
+            "every candidate keeps the upstream's connection options"
+        );
+        PeerSpec::candidates_from_upstream(&upstream, false)
+            .await
+            .expect_err("a private answer is refused without the opt-in");
     }
 }
