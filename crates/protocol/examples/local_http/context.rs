@@ -52,6 +52,7 @@ pub(super) fn context<'request>(
         response_body_mode: praxis_filter::BodyMode::Stream,
         response_delivery_complete: None,
         response_header: None,
+        upstream_head_ended_stream: false,
         response_headers_modified: false,
         upstream_reached: false,
         rewritten_path: None,
