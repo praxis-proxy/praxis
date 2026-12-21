@@ -231,6 +231,7 @@ impl<'borrow, 'request> TerminalExtensionLoan<'borrow, 'request> {
     ) -> Self {
         if let Some(source) = source.as_mut() {
             source.swap_extensions(&mut context.extensions);
+            context.resume_nested_response();
         }
         Self { context, source }
     }

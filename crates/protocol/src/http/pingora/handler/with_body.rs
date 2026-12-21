@@ -666,7 +666,6 @@ impl ProxyHttp for PingoraHttpHandler {
         Self::CTX: Send + Sync,
     {
         // Taken before a status retry can return, so it never reaches the next attempt.
-        let ended_at_head = std::mem::take(&mut ctx.upstream_head_ended_stream);
         close_keepalive_under_overload(session, ctx.overload.as_deref());
         let pipeline = ctx.pipeline(&self.pipeline);
         let span = ctx.request_span.clone();
@@ -675,6 +674,7 @@ impl ProxyHttp for PingoraHttpHandler {
         let upstream_ver = upstream_response.version;
         async {
             let result = response_filter::execute(&pipeline, upstream_response, ctx).await;
+            let ended_at_head = std::mem::take(&mut ctx.upstream_head_ended_stream);
             close_keepalive_under_overload(session, ctx.overload.as_deref());
             result?;
             add_drain_connection_close(session, upstream_response, ctx, &self.lifecycle)?;

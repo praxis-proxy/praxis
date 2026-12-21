@@ -74,6 +74,7 @@ pub(crate) fn make_ctx(req: &Request) -> HttpFilterContext<'_> {
         response_delivery_complete: None,
         response_body_mode: praxis_filter::BodyMode::Stream,
         response_header: None,
+        upstream_head_ended_stream: false,
         response_headers_modified: false,
         rewritten_path: None,
         selected_endpoint_index: None,

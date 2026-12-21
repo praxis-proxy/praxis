@@ -71,7 +71,7 @@ use super::{
     request_facts::{RequestFacts, RequestView},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
-    response_rules::metadata_only_policy,
+    response_rules::{StreamResponsePolicy, metadata_only_policy, stream_response_policy},
     routed_credential::{self, CredentialContract, Refusal, ReplyFormat},
     secret_providers::secret_provider_registry,
     secret_refresh::SecretRefresher,
@@ -80,6 +80,7 @@ use super::{
 use crate::{
     AuthenticatedIdentity, FilterAction, FilterError, FilterMetadata, Rejection,
     body::{BodyAccess, BodyMode},
+    extensions::InferenceResponseHead,
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
 };
@@ -772,6 +773,14 @@ pub(super) enum ResponseCustomState {
 /// `cmf.llm_output` for non-streaming inference responses. Policy field
 /// mutators do not rewrite inference bodies.
 ///
+/// When the upstream returns `text/event-stream` for a model with an output
+/// check that needs a complete response, the filter returns HTTP 403 with
+/// `llm.streaming_response_unsupported` before sending any event. This also
+/// applies under `read_only` and when the request omits `stream`.
+/// Responses that end at the headers are exempt. For APL policies, the
+/// restriction covers the entire matched model route, even when a
+/// request condition would skip the completion check.
+///
 /// Host filters can provide trusted response metadata through
 /// `PolicyResponseContext`. The `cmf.llm_output` hook evaluates `custom.*`
 /// values at end of stream, including under `read_only`, and returns
@@ -917,6 +926,8 @@ pub struct PolicyFilter {
     llm_routes: bool,
     /// Whether the policy declares inference response hooks.
     llm_post: bool,
+    /// Inference output obligations that cannot be evaluated over an event stream.
+    stream_response_policy: StreamResponsePolicy,
     /// Whether a limiter runs at `ratelimit.pre_identity`.
     limit_pre: bool,
     /// Whether a limiter runs at `ratelimit.post_identity`.
@@ -1216,6 +1227,11 @@ impl PolicyFilter {
         let entity_routes = mcp_routes || llm_routes;
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
+        let stream_response_policy = if llm_post {
+            stream_response_policy(&yaml, &policy_config, &mgr)?
+        } else {
+            StreamResponsePolicy::default()
+        };
         let response_context_mgr = if llm_post {
             metadata_only_policy(&yaml)?
                 .map(|filtered| {
@@ -1308,6 +1324,7 @@ impl PolicyFilter {
             mcp_post_resource,
             llm_routes,
             llm_post,
+            stream_response_policy,
             limit_pre,
             limit_post,
             limit_llm_input,
@@ -1584,13 +1601,6 @@ impl PolicyFilter {
                  `body_access: read_write`.",
             );
         }
-        tracing::debug!(
-            target: "policy.filter",
-            "policy declares response-phase `llm:` rules: a response the upstream streams as \
-             server-sent events carries no single completion, so those rules cannot run for it. \
-             Deny `custom.llm.stream` in the request phase for the models this policy must \
-             enforce on the way back.",
-        );
     }
 
     /// Warn when configured MCP entity response rules cannot run.
@@ -2434,6 +2444,9 @@ impl PolicyFilter {
         }
         Self::store_identity(ctx, identity);
         state_mut(ctx).inference_model = Some(model.clone());
+        if self.reads_inference_response() && ctx.extensions.get::<InferenceResponseHead>().is_none() {
+            ctx.extensions.insert(InferenceResponseHead::default());
+        }
 
         // Moved into CmfHook below; keep them only when a limiter will reuse them.
         let llm_input = self.limit_llm_input.then(|| (payload.clone(), extensions.clone()));
@@ -2807,14 +2820,14 @@ impl PolicyFilter {
     /// answered, and the answer is a 2xx that is not an event stream. A 2xx
     /// without a body counts. An informational head is not final, so it never
     /// arms.
-    fn arm_llm_output_report(&self, ctx: &mut HttpFilterContext<'_>) {
+    fn arm_llm_output_report(&self, ctx: &mut HttpFilterContext<'_>, event_stream: bool) {
         let owed = self.limit_llm_output
             && ctx.upstream_reached
             && ctx
                 .response_header
                 .as_ref()
                 .is_some_and(|response| response.status.is_success())
-            && !Self::response_is_event_stream(ctx)
+            && !event_stream
             && state(ctx).is_some_and(|state| state.limits.llm_input_admitted);
         if owed {
             state_mut(ctx).limits.llm_output.arm();
@@ -2998,12 +3011,6 @@ impl PolicyFilter {
     /// Either one forces a buffered response body, so both release event streams.
     fn reads_inference_response(&self) -> bool {
         self.llm_post || self.limit_llm_output
-    }
-
-    /// Whether the upstream is streaming this response as server-sent events.
-    fn response_is_event_stream(ctx: &HttpFilterContext<'_>) -> bool {
-        Self::response_header_value(ctx, &http::header::CONTENT_TYPE)
-            .is_some_and(|value| media_type_is(value, "text/event-stream"))
     }
 
     /// Whether every Content-Encoding field names only identity codings.
@@ -3549,32 +3556,6 @@ impl PolicyFilter {
         state.response_status = Some(status);
     }
 
-    /// Whether the final response is complete when its headers are delivered.
-    fn response_ends_at_headers(ctx: &HttpFilterContext<'_>) -> bool {
-        let Some(response) = ctx.response_header.as_ref() else {
-            return false;
-        };
-        if response.status.is_informational() {
-            return false;
-        }
-        if crate::bodyless_response(response.status, &ctx.request.method) {
-            return true;
-        }
-        if response.headers.contains_key(http::header::TRANSFER_ENCODING) {
-            return false;
-        }
-        let mut values = response.headers.get_all(http::header::CONTENT_LENGTH).iter();
-        let Some(first) = values.next() else {
-            return false;
-        };
-        std::iter::once(first).chain(values).all(|value| {
-            value
-                .to_str()
-                .ok()
-                .is_some_and(|value| value.split(',').all(|part| part.trim() == "0"))
-        })
-    }
-
     /// Run the configured generic HTTP response hook, when present.
     async fn dispatch_http_response_hook(
         &self,
@@ -3608,14 +3589,40 @@ impl PolicyFilter {
         Ok(None)
     }
 
+    /// Enforce stream admission before a generic HTTP response hook can fail open.
+    fn admit_response_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<bool, Rejection> {
+        if let Some(header) = state(ctx).and_then(|state| state.credential.header.clone()) {
+            routed_credential::strip_echo(ctx, &header);
+        }
+        let event_stream = InferenceResponseHead::is_event_stream(ctx);
+        if event_stream && let Some(rejection) = self.record_final_inference_response(ctx, true) {
+            return Err(rejection);
+        }
+        Ok(event_stream)
+    }
+
     /// Classify only the final response head visible to this filter.
-    fn record_final_inference_response(&self, ctx: &mut HttpFilterContext<'_>) -> Option<Rejection> {
+    fn record_final_inference_response(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        event_stream: bool,
+    ) -> Option<Rejection> {
         let response = ctx.response_header.as_ref()?;
         if response.status.is_informational() {
             return None;
         }
-        let kind = self.classify_inference_response(ctx);
+        let kind = self.classify_inference_response(ctx, event_stream);
         state_mut(ctx).inference_response_kind = kind;
+        if kind == InferenceResponseKind::Streamed
+            && !InferenceResponseHead::ends_at_headers(ctx)
+            && self.stream_requires_completion(ctx)
+        {
+            let violation = PluginViolation::new(
+                "llm.streaming_response_unsupported",
+                "the inference response policy cannot be enforced on server-sent events",
+            );
+            return Some(llm_deny_rejection(Some(&violation)));
+        }
         if kind == InferenceResponseKind::DeclaredJson && !Self::response_encoding_is_readable(ctx) {
             let violation = PluginViolation::new(
                 "llm.response_unreadable",
@@ -3626,10 +3633,40 @@ impl PolicyFilter {
         None
     }
 
+    /// Whether PPE would dispatch an output rule that cannot run on an event stream.
+    fn stream_requires_completion(&self, ctx: &HttpFilterContext<'_>) -> bool {
+        let Some(model) = state(ctx).and_then(|state| state.inference_model.as_deref()) else {
+            return false;
+        };
+        if !self.stream_response_policy.hooks.is_empty() {
+            let Some(identity) = Self::admitted_identity(ctx) else {
+                return true;
+            };
+            let view = Self::request_view(ctx, &self.cfg.context_headers, &self.trusted_proxies);
+            let extensions = Self::extensions_from_identity(&view, identity, ENTITY_LLM, model, &self.cfg);
+            return self
+                .stream_response_policy
+                .hooks
+                .iter()
+                .any(|plugin| plugin.trusted_config().passes_conditions(&extensions));
+        }
+        let authenticated = Self::admitted_identity(ctx)
+            .and_then(|identity| identity.subject.as_ref()?.id.as_ref())
+            .is_some();
+        self.llm_route_table.as_ref().is_some_and(|config| {
+            self.stream_response_policy.requires_completion(
+                config,
+                model,
+                self.cfg.context_meta.scope.as_deref(),
+                authenticated,
+            )
+        })
+    }
+
     /// Select the response representation that controls body-phase policy.
-    fn classify_inference_response(&self, ctx: &HttpFilterContext<'_>) -> InferenceResponseKind {
+    fn classify_inference_response(&self, ctx: &HttpFilterContext<'_>, event_stream: bool) -> InferenceResponseKind {
         let model = state(ctx).is_some_and(|state| state.inference_model.is_some());
-        if model && self.reads_inference_response() && Self::response_is_event_stream(ctx) {
+        if model && self.reads_inference_response() && event_stream {
             return InferenceResponseKind::Streamed;
         }
         let json = model
@@ -3639,7 +3676,7 @@ impl PolicyFilter {
                 .response_header
                 .as_ref()
                 .is_some_and(|response| response.status.is_success())
-            && !Self::response_ends_at_headers(ctx)
+            && !InferenceResponseHead::ends_at_headers(ctx)
             && Self::response_is_json(ctx);
         if json {
             InferenceResponseKind::DeclaredJson
@@ -3794,14 +3831,6 @@ fn llm_deny_body(violation: Option<&PluginViolation>, original_len: usize, reaso
         .filter(|body| body.len() <= original_len)
         .unwrap_or_else(|| llm_error_envelope_bytes_within(violation, original_len));
     fit_to_original_length(chosen, original_len, "llm", reason)
-}
-
-/// Whether a header has the given media type, ignoring case and parameters.
-fn media_type_is(header: &str, media_type: &str) -> bool {
-    header
-        .split(';')
-        .next()
-        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case(media_type))
 }
 
 /// Whether both the method and received bytes indicate a bodyless request.
@@ -4338,10 +4367,11 @@ impl HttpFilter for PolicyFilter {
         if ctx.response_header.is_none() {
             return Ok(FilterAction::Continue);
         }
-        if let Some(header) = state(ctx).and_then(|state| state.credential.header.clone()) {
-            routed_credential::strip_echo(ctx, &header);
-        }
-        self.arm_llm_output_report(ctx);
+        let event_stream = match self.admit_response_head(ctx) {
+            Ok(event_stream) => event_stream,
+            Err(rejection) => return Ok(FilterAction::Reject(rejection)),
+        };
+        self.arm_llm_output_report(ctx, event_stream);
         // The model ran whatever happens to the response, so a replaced or
         // failed response still reports before it is returned.
         let hook = self.dispatch_http_response_hook(ctx).await;
@@ -4351,12 +4381,12 @@ impl HttpFilter for PolicyFilter {
         if let Some(action) = hook? {
             return Ok(action);
         }
-        if let Some(rejection) = self.record_final_inference_response(ctx) {
+        if !event_stream && let Some(rejection) = self.record_final_inference_response(ctx, false) {
             self.report_llm_output_at_head(ctx).await;
             return Ok(FilterAction::Reject(rejection));
         }
         Self::snapshot_response_context(ctx);
-        if Self::response_ends_at_headers(ctx) {
+        if InferenceResponseHead::ends_at_headers(ctx) {
             self.report_llm_output(ctx, None).await;
             if self.entity_routes && self.llm_post {
                 return Box::pin(self.dispatch_llm_response_context(ctx)).await;
@@ -4377,8 +4407,8 @@ impl HttpFilter for PolicyFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        // Release SSE chunks immediately because there is no single completion to buffer.
-        // Keep the clean-EOF callback available for metadata-only response policy.
+        // The final header phase rejected streams that require a complete response.
+        // Release admitted SSE chunks while keeping the clean-EOF metadata callback.
         if !end_of_stream
             && matches!(self.cfg.body_access, BodyAccessMode::ReadWrite)
             && self.inference_response_is_streamed(ctx)

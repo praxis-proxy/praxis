@@ -106,6 +106,7 @@ struct Promoted;
 /// #   subrequest_response_mode: SubRequestResponseMode::Buffered, request: &req, request_body_bytes: 0,
 /// #   request_body_mode: BodyMode::Stream, request_start: std::time::Instant::now(), response_body_bytes: 0,
 /// #   response_delivery_complete: None, response_body_mode: BodyMode::Stream, response_header: None,
+/// #   upstream_head_ended_stream: false,
 /// #   response_headers_modified: false, rewritten_path: None, selected_endpoint_index: None,
 /// #   attempted_endpoints: vec![], retry_policy: None, route_retry_policy: None, hedge_policy: None,
 /// #   cluster_admission: None, endpoint_lease: None, endpoint_reselector: None, pinned_endpoint_address: None,

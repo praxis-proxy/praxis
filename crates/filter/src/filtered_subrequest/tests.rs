@@ -5164,6 +5164,7 @@ async fn streaming_response_body_context_inherits_parent_session_stores() {
 // can be asserted even on a transport-overflow path where an empty response is
 // synthesized.
 struct ResponseHeaderRecorderFilter {
+    expected_eof: bool,
     saw_on_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -5182,11 +5183,56 @@ impl crate::HttpFilter for ResponseHeaderRecorderFilter {
 
     async fn on_response(
         &self,
-        _ctx: &mut crate::HttpFilterContext<'_>,
+        ctx: &mut crate::HttpFilterContext<'_>,
     ) -> Result<crate::FilterAction, crate::FilterError> {
+        assert_eq!(ctx.upstream_head_ended_stream, self.expected_eof);
         self.saw_on_response.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(crate::FilterAction::Continue)
     }
+}
+
+#[tokio::test]
+async fn streaming_callout_reports_header_eof_before_response_filters() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    let (addr, backend) = spawn_raw_backend("HTTP/1.1 204 No Content\r\n\r\n").await;
+    let seen = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&seen);
+    let mut registry = callout_registry();
+    registry
+        .register(
+            "test_response_header_recorder",
+            crate::FilterFactory::Http(Arc::new(move |_| {
+                Ok(Box::new(ResponseHeaderRecorderFilter {
+                    expected_eof: true,
+                    saw_on_response: Arc::clone(&observed),
+                }))
+            })),
+        )
+        .unwrap();
+    let mut entries: Vec<crate::FilterEntry> =
+        serde_yaml::from_str(&routed_chain_yaml(addr, "- filter: test_response_header_recorder\n")).unwrap();
+    let pipeline = Arc::new(crate::FilterPipeline::build(&mut entries, &registry).unwrap());
+    let request = crate::SubRequest {
+        method: http::Method::GET,
+        uri: http::Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    };
+    let executor = streaming_executor(1024);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = Box::pin(executor.run(&pipeline, &request, crate::RequestExtensions::default(), deadline))
+        .await
+        .unwrap();
+    assert!(matches!(result, crate::CalloutResponse::Streaming { .. }));
+    assert!(seen.load(Ordering::SeqCst));
+    backend.abort();
 }
 
 // Grows the buffered response body to `target` bytes at end-of-stream, so the
@@ -5732,6 +5778,7 @@ async fn run_classified_runs_response_filters_on_transport_overflow() {
                 "test_response_header_recorder",
                 crate::FilterFactory::Http(Arc::new(move |_| {
                     Ok(Box::new(ResponseHeaderRecorderFilter {
+                        expected_eof: false,
                         saw_on_response: Arc::clone(&saw_on_response),
                     }))
                 })),
