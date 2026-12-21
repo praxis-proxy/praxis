@@ -1,14 +1,20 @@
 # TCP Timeouts
 #
-# TCP proxy with session and max duration timeouts.
-# `tcp_session_timeout_ms` wraps the entire TCP
-# forwarding session in a hard deadline, terminating
-# connections after the threshold regardless of
-# activity. `tcp_max_duration_secs` caps the total
-# session duration in seconds.
+# TCP proxy with idle, session, and max duration
+# timeouts. `tcp_idle_timeout_ms` closes a session
+# after no bytes move in either direction for the
+# configured duration. `tcp_session_timeout_ms`
+# wraps the entire TCP forwarding session in a hard
+# deadline, terminating connections after the
+# threshold regardless of activity.
+# `tcp_max_duration_secs` caps the total session
+# duration in seconds.
 #
-# Both are optional. Without them, TCP sessions run
-# until either side closes the connection.
+# All are optional. Without `tcp_idle_timeout_ms`, the
+# built-in five-minute session default applies. A shorter
+# idle window keeps that default; a window of five
+# minutes or longer suppresses it unless
+# `tcp_session_timeout_ms` is set explicitly.
 #
 #   Client -> TCP -> Praxis :5432 -> TCP -> PostgreSQL :15432
 #
@@ -23,5 +29,6 @@ listeners:
     address: "127.0.0.1:5432"
     protocol: tcp
     upstream: "127.0.0.1:15432"
+    tcp_idle_timeout_ms: 120000 # 2 minutes idle
     tcp_session_timeout_ms: 300000 # 5 minutes
     tcp_max_duration_secs: 3600 # 1 hour

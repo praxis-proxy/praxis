@@ -23,8 +23,9 @@ use crate::{ListenerPipelines, Protocol};
 
 /// Pingora-backed raw TCP/L4 protocol implementation.
 ///
-/// Groups TCP listeners by `(upstream address, idle timeout, max duration)`,
-/// creating one bidirectional forwarder per unique combination. Implements [`Protocol`].
+/// Groups TCP listeners by `(upstream address, cluster, session timeout,
+/// idle timeout, max duration)`, creating one bidirectional forwarder per
+/// unique combination. Implements [`Protocol`].
 ///
 /// [`Protocol`]: crate::Protocol
 pub struct PingoraTcp;

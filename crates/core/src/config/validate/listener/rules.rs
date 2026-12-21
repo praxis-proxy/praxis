@@ -263,6 +263,7 @@ fn reject_tcp_only_fields(listener: &Listener) -> Result<(), ProxyError> {
         ("upstream", listener.upstream.is_some()),
         ("cluster", listener.cluster.is_some()),
         ("tcp_session_timeout_ms", listener.tcp_session_timeout_ms.is_some()),
+        ("tcp_idle_timeout_ms", listener.tcp_idle_timeout_ms.is_some()),
         ("tcp_max_duration_secs", listener.tcp_max_duration_secs.is_some()),
     ];
     tcp_only.iter().find(|(_, set)| *set).map_or(Ok(()), |(field, _)| {
@@ -397,6 +398,7 @@ listeners:
             ("upstream", "\"10.0.0.1:80\""),
             ("cluster", "web"),
             ("tcp_session_timeout_ms", "30000"),
+            ("tcp_idle_timeout_ms", "30000"),
             ("tcp_max_duration_secs", "60"),
         ] {
             let yaml = format!("name: web\naddress: \"127.0.0.1:8080\"\n{field}: {value}\n");
