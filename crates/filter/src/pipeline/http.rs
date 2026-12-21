@@ -408,6 +408,8 @@ impl FilterPipeline {
     pub async fn execute_http_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         // Admission cleanup must not depend on conditions or a preceding hook completing.
         ctx.finish_upstream_response();
+        #[cfg(feature = "policy-engine")]
+        crate::extensions::InferenceResponseHead::capture(ctx);
         // Reset body-done tracking at the request -> response boundary. The
         // request-body and response-body loops share body_done_indices, so a
         // filter with both request- and response-body access that returned

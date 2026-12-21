@@ -186,14 +186,10 @@ pub(crate) struct PolicyFilterConfig {
     /// `agent.parent_agent_id`, `agent.input`, `framework.framework`,
     /// `framework.framework_version`, `framework.node_id`, and `framework.graph_id`.
     ///
-    /// Only headers with a reserved prefix (`x-praxis-*`, `x-ext-agent-*`,
-    /// or `x-ext-protocol-*`) are accepted — this guarantees the value was set
-    /// by a trusted gateway filter, not spoofed by the client (Praxis
-    /// ingress strips reserved-prefix headers from client requests
-    /// with a 400 reject).
-    ///
-    /// `agent.session_id` keeps its dedicated `X-Session-Id` handling
-    /// and must not appear in this map.
+    /// Header names must use a reserved prefix (`x-praxis-*`, `x-ext-agent-*`,
+    /// or `x-ext-protocol-*`), or the filter fails to load. Set them in a
+    /// trusted gateway filter. Praxis rejects incoming client requests
+    /// carrying these reserved headers with HTTP 400.
     ///
     /// An absent or empty header leaves the extension field unset.
     /// A slot with no populated fields is left `None` on `Extensions`.
@@ -275,10 +271,9 @@ pub(crate) struct ContextMetaConfig {
 
 /// Extension field that a `context_headers` entry can target.
 ///
-/// The enum enforces the supported target set during deserialization,
-/// so unknown fields and `agent.session_id` (which has dedicated
-/// handling bound to the subject via `H(subject : session_id)`) are
-/// rejected by serde before any runtime validation runs.
+/// The enum enforces the supported target set during deserialization.
+/// That set excludes `agent.session_id`, which PPE reserves for a
+/// pre-resolved session.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
 pub(crate) enum ContextField {
     // -- agent.* --------------------------------------------------------

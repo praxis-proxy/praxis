@@ -52,7 +52,7 @@ fn policy_file(rule: &str) -> (tempfile::TempDir, String) {
     let dir = tempfile::TempDir::new().expect("policy directory");
     let path = dir.path().join("policy.yaml");
     let yaml = format!(
-        "plugins:\n  - name: jwt-user\n    kind: identity/jwt\n    hooks:\n      - identity.resolve\n    on_error: fail\n    config:\n      header: Authorization\n      trusted_issuers:\n        - issuer: https://idp.example.com\n          audiences: [praxis-policy-example]\n          algorithms: [HS256]\n          decoding_key:\n            kind: secret\n            secret: {SECRET}\n          leeway_seconds: 60\n      claim_mapper: standard\nglobal:\n  authentication:\n    - jwt-user\nroutes:\n  - llm: \"*\"\n    authorization:\n      pre_invocation:\n        - \"require(authenticated)\"\n      post_invocation:\n        - \"{rule}\"\n"
+        "plugins:\n  - name: jwt-user\n    kind: identity/jwt\n    hooks:\n      - identity.resolve\n    on_error: fail\n    config:\n      header: Authorization\n      trusted_issuers:\n        - issuer: https://idp.example.com\n          audiences: [praxis-policy-example]\n          algorithms: [HS256]\n          decoding_key:\n            kind: secret\n            secret: {SECRET}\n          leeway_seconds: 60\n      claim_mapper: standard\nglobal:\n  authentication:\n    - jwt-user\nroutes:\n  - llm: \"*\"\n    authorization:\n      pre_invocation:\n        - \"require(authenticated)\"\n      post_invocation:\n        - \"{rule}\"\n  - llm: unprotected\n    authorization:\n      pre_invocation:\n        - \"require(authenticated)\"\n"
     );
     std::fs::write(&path, yaml).expect("write policy");
     (dir, path.to_str().expect("UTF-8 path").to_owned())
@@ -206,7 +206,63 @@ fn declared_json_suffix_denies_unreadable_completion_on_the_wire() {
 }
 
 #[test]
-fn final_sse_completion_releases_the_first_event_before_upstream_eof() {
+fn inference_output_check_accepts_empty_h2_event_stream_without_content_length() {
+    let (_dir, policy) = policy_file("require(completion.tokens.total > 100)");
+    let backend = super::response_body_end_of_stream::empty_event_stream_backend();
+    let mut config = proxy_config(free_port(), backend, &policy);
+    let filters = &mut config.filter_chains.first_mut().expect("proxy chain").filters;
+    let balancer = filters.last_mut().expect("load balancer");
+    balancer.config["clusters"][0]["http"]["version"] = serde_yaml::Value::String("h2".to_owned());
+    let proxy = start_proxy(&config);
+    let (response, body) = request_response(proxy.addr());
+    assert_eq!(response.status, Some(200), "the final headers carry no events");
+    assert!(has_header(&response, "content-type", "text/event-stream"));
+    assert!(body.is_empty());
+}
+
+#[test]
+fn inference_output_check_withholds_sse_from_a_request_for_json() {
+    let (_dir, policy) = policy_file("authenticated: deny('withheld', 'output_withheld')");
+    let (listener, backend_port) = bind_unique_port();
+    let (release, release_rx) = mpsc::channel();
+    let mut release = SseRelease(Some(release));
+    let backend = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("backend accept");
+        praxis_test_utils::read_http_request(&mut stream);
+        let first = b"data: SENTINEL\n\n";
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n",
+            first.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(first);
+        response.extend_from_slice(b"\r\n");
+        stream
+            .write_all(&response)
+            .expect("write the final head and first event");
+        release_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("release upstream stream");
+    });
+    let mut config = proxy_config(free_port(), backend_port, &policy);
+    config.filter_chains.first_mut().expect("proxy chain").filters.push(
+        serde_yaml::from_str("filter: headers\nresponse_set:\n  - name: Content-Type\n    value: application/json\n")
+            .expect("header rewrite config"),
+    );
+    let proxy = start_proxy(&config);
+    let (response, body) = request_response(proxy.addr());
+    release.release();
+    backend.join().expect("backend thread");
+    assert_eq!(response.status, Some(403), "SSE must receive a local rejection");
+    assert_eq!(response.completion, Some(H1Completion::ContentLength));
+    assert!(has_header(&response, "content-type", "application/json"));
+    let denial: serde_json::Value = serde_json::from_slice(&body).expect("denial JSON");
+    assert_eq!(denial["error"]["code"], "llm.streaming_response_unsupported");
+    assert!(!body.windows(8).any(|part| part == b"SENTINEL"));
+}
+
+#[test]
+fn model_without_output_checks_receives_first_event_before_upstream_eof() {
     let (_dir, policy) = policy_file("authenticated: deny('withheld', 'output_withheld')");
     let (listener, backend_port) = bind_unique_port();
     let (first_sent, first_ready) = mpsc::channel();
@@ -233,12 +289,13 @@ fn final_sse_completion_releases_the_first_event_before_upstream_eof() {
     let (part_tx, part_rx) = mpsc::channel();
     let addr = proxy.addr().to_owned();
     let reader = std::thread::spawn(move || {
+        let request = REQUEST_BODY.replace("gpt-4o", "unprotected");
         let token = bearer_token();
         let mut stream = TcpStream::connect(&addr).expect("proxy connection");
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("read timeout");
-        write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REQUEST_BODY}", REQUEST_BODY.len()).expect("send request");
+        write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).expect("send request");
         let mut body = Vec::new();
         let response = read_h1_response(&mut BufReader::new(stream), false, 1_048_576, |part| {
             body.extend_from_slice(part);

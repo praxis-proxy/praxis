@@ -49,6 +49,97 @@ pub(crate) struct AccessRecordEmitted;
 #[derive(Clone, Copy, Debug)]
 pub struct ResponseTrailersPending;
 
+/// Media type and framing of the original response head, before response filters can edit it.
+#[derive(Default)]
+pub(crate) struct InferenceResponseHead {
+    /// Whether the upstream declared SSE. No value until the response phase runs.
+    #[cfg(feature = "policy-engine")]
+    event_stream: Option<bool>,
+    /// Whether the upstream response was already complete before header edits.
+    #[cfg(feature = "policy-engine")]
+    ended: bool,
+    /// The listener is resuming the same nested stream, not a new response.
+    pub(crate) handoff: bool,
+}
+
+#[cfg(feature = "policy-engine")]
+impl InferenceResponseHead {
+    /// Capture the original response when an inference filter requested it.
+    pub(crate) fn capture(ctx: &mut crate::HttpFilterContext<'_>) {
+        let Some(head) = ctx.extensions.get_mut::<Self>() else {
+            return;
+        };
+        if std::mem::take(&mut head.handoff) && head.event_stream.is_some() {
+            return;
+        }
+        let ended = Self::original_ends_at_headers(ctx);
+        if let Some(original) = ctx.extensions.get_mut::<Self>() {
+            original.ended = ended;
+            original.event_stream = ctx
+                .response_header
+                .as_ref()
+                .map(|response| Self::headers_are_event_stream(&response.headers));
+        }
+    }
+
+    /// Use original framing when the pipeline has captured the response.
+    pub(crate) fn ends_at_headers(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .filter(|head| head.event_stream.is_some())
+            .map_or_else(|| Self::original_ends_at_headers(ctx), |head| head.ended)
+    }
+
+    /// Whether the final response is complete when its headers are delivered.
+    fn original_ends_at_headers(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        let Some(response) = ctx.response_header.as_ref() else {
+            return false;
+        };
+        if response.status.is_informational() {
+            return false;
+        }
+        if ctx.upstream_head_ended_stream || crate::bodyless_response(response.status, &ctx.request.method) {
+            return true;
+        }
+        if response.headers.contains_key(http::header::TRANSFER_ENCODING) {
+            return false;
+        }
+        let mut values = response.headers.get_all(http::header::CONTENT_LENGTH).iter();
+        let Some(first) = values.next() else {
+            return false;
+        };
+        std::iter::once(first).chain(values).all(|value| {
+            value
+                .to_str()
+                .ok()
+                .is_some_and(|value| value.split(',').all(|part| part.trim() == "0"))
+        })
+    }
+
+    /// Use the original media type, or the current one when invoked directly.
+    pub(crate) fn is_event_stream(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .and_then(|head| head.event_stream)
+            .unwrap_or_else(|| {
+                ctx.response_header
+                    .as_ref()
+                    .is_some_and(|response| Self::headers_are_event_stream(&response.headers))
+            })
+    }
+
+    /// Whether the received headers declare the event stream media type.
+    fn headers_are_event_stream(headers: &http::HeaderMap) -> bool {
+        headers.get_all(http::header::CONTENT_TYPE).iter().any(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+    }
+}
+
 /// Endpoint whose connected upstream exchange reached request forwarding.
 ///
 /// Published by an HTTP adapter after a successful connection and request-head

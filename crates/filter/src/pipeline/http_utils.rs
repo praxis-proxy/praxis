@@ -320,11 +320,16 @@ pub(super) async fn run_request_filter(
     failure_mode: FailureMode,
     metrics_enabled: bool,
 ) -> Result<HeaderFilterOutcome, FilterError> {
-    let _activity = crate::metrics::FilterActivity::new(http_filter.name());
+    let name = http_filter.name();
+    #[cfg(feature = "otel")]
+    if name == "access_log" {
+        crate::builtins::AccessLogFilter::remember_request_span(ctx);
+    }
+    let _activity = crate::metrics::FilterActivity::new(name);
     let filter_span = debug_span!(
         "filter",
-        "otel.name" = %format_args!("filter:{}:request", http_filter.name()),
-        "filter.name" = http_filter.name(),
+        "otel.name" = %format_args!("filter:{name}:request"),
+        "filter.name" = name,
         "filter.phase" = "request",
         "filter.result" = tracing::field::Empty,
     );

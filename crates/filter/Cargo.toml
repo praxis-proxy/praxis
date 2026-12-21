@@ -111,6 +111,9 @@ bound-upstream-request-body = ["upstream-binding"]
 # ChainBindingContext::bind_chain). Off by default; experimental. No in-tree
 # consumer yet; provided for out-of-tree callout filters.
 chain-binding = []
+# Named-cluster streaming gRPC clients. No listener backend selection.
+# Off by default; experimental.
+cluster-grpc = ["chain-binding", "praxis-core/duplex-egress", "dep:http-body", "dep:tower-service"]
 
 # The `peer_identity_trust` filter (mTLS peer-identity authorization). Off by
 # default; experimental. Grouped with the server's `spiffe` feature.
@@ -139,6 +142,7 @@ ppe = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 dashmap = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true, optional = true }
 metrics = { workspace = true }
 # Watches directories holding `file` secrets so the policy filter refreshes
 # them soon after a rotation.
@@ -165,12 +169,20 @@ thiserror = { workspace = true }
 # construction and JWT identity plugins that fetch JWKS at init time.
 tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
 tracing = { workspace = true }
+tower-service = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 unicase = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+h2 = { workspace = true }
+http-body-util = { workspace = true }
+praxis-tls = { workspace = true, features = ["bench-utils"] }
+tokio-rustls = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
 dhat = { workspace = true }
 # The policy tests mint HS256 JWTs through the system OpenSSL rather than
 # jsonwebtoken, whose crypto backend would unify into Policy's own copy.

@@ -120,6 +120,7 @@ fn every_example_resolves_its_pipelines() {
 fn requires_embedder(path: &std::path::Path, root: &std::path::Path) -> bool {
     [
         "protocols/managed-websocket-callout.yaml",
+        "protocols/cluster-grpc-callout.yaml",
         "security/policy-mcp-routed-credential.yaml",
         "security/policy-routed-credential.yaml",
     ]
@@ -749,6 +750,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
             path: "/etc/praxis/api-key-policy.yaml",
             loader: FileLoader::Policy,
         }],
+        "security/policy-conditional-auth.yaml" => &[ExternalFile {
+            path: "/etc/praxis/conditional-auth-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
         "security/policy-admission.yaml" => &[ExternalFile {
             path: "/etc/praxis/admission-policy.yaml",
             loader: FileLoader::Policy,
@@ -767,6 +772,10 @@ fn external_files(example: &std::path::Path) -> &'static [ExternalFile<'static>]
         }],
         "security/policy-llm-input.yaml" => &[ExternalFile {
             path: "/etc/praxis/llm-input-policy.yaml",
+            loader: FileLoader::Policy,
+        }],
+        "security/policy-mcp-request.yaml" => &[ExternalFile {
+            path: "/etc/praxis/mcp-request-policy.yaml",
             loader: FileLoader::Policy,
         }],
         "security/policy-mcp-response.yaml" => &[ExternalFile {

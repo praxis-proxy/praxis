@@ -19,6 +19,8 @@ mod all_examples_validate;
 mod api_key_filter;
 mod authority_from_endpoint;
 mod authority_override;
+#[cfg(feature = "jobs-config")]
+mod background_job_outcomes;
 mod background_jobs;
 #[cfg(feature = "bandwidth")]
 mod bandwidth_limiting;
@@ -31,6 +33,8 @@ mod circuit_breaker;
 #[cfg(feature = "cloud-events-filter")]
 mod cloud_events;
 mod cluster_base_path;
+#[cfg(feature = "cluster-grpc")]
+mod cluster_grpc;
 mod cluster_max_connections;
 mod cluster_references;
 #[cfg(feature = "composition-config")]
@@ -113,6 +117,8 @@ mod policy_assertions;
 #[cfg(feature = "policy-builtins")]
 mod policy_basic;
 #[cfg(feature = "policy-builtins")]
+mod policy_conditional_auth;
+#[cfg(feature = "policy-builtins")]
 mod policy_context;
 #[cfg(feature = "policy-builtins")]
 mod policy_dpop;
@@ -135,6 +141,8 @@ mod policy_llm_request;
 #[cfg(feature = "policy-builtins")]
 mod policy_llm_token_rate_limit;
 #[cfg(feature = "policy-builtins")]
+mod policy_mcp_request;
+#[cfg(feature = "policy-builtins")]
 mod policy_mcp_response;
 #[cfg(feature = "policy-builtins")]
 mod policy_mcp_routed_credential;
@@ -155,6 +163,7 @@ mod protocols;
 mod random;
 mod rate_limit_shadow;
 mod redirect;
+mod retry_outcomes;
 mod retry_policy;
 mod ring_hash;
 mod round_robin;

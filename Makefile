@@ -182,7 +182,11 @@ check-library-consumer: ## check a standalone default library consumer
 check-features: check-features-pingora check-features-policy ## check each optional feature on its own
 
 check-features-pingora: ## check components and individual Pingora features
+	cargo check -p xtask --no-default-features --features filter-docs --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
+	cargo check -p praxis-proxy-core --no-default-features --features duplex-egress --all-targets
+	cargo check -p praxis-proxy-filter --no-default-features --features cluster-grpc --all-targets
+	cargo check -p praxis-tests-integration --no-default-features --features pingora,cluster-grpc --test suite
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
@@ -1160,6 +1164,9 @@ fuzz-build: ## build every fuzz target without running it
 # Quality
 # -------------------------------------------------------------------
 
+# Use one xtask build for all five checks, including the filter source parser.
+XTASK_LINT := cargo run -p xtask --no-default-features --features filter-docs --
+
 ##@ Quality
 lint: ## clippy, fmt check, machete, xtask lints, FIPS deps, containers
 	$(call require-features,$(ALL_FEATURES))
@@ -1171,11 +1178,11 @@ lint: ## clippy, fmt check, machete, xtask lints, FIPS deps, containers
 	cargo clippy -p praxis-proxy-protocol --no-default-features --features admin-api --all-targets -- -D warnings
 	cargo +$(NIGHTLY_VERSION) fmt --all -- --check
 	cargo machete
-	cargo xtask lint-deps
-	cargo xtask lint-example-tests
-	cargo xtask lint-doc-links
-	cargo xtask sync-example-readme
-	cargo xtask lint-filter-docs
+	$(XTASK_LINT) lint-deps
+	$(XTASK_LINT) lint-example-tests
+	$(XTASK_LINT) lint-doc-links
+	$(XTASK_LINT) sync-example-readme
+	$(XTASK_LINT) lint-filter-docs
 	$(MAKE) --no-print-directory fips-deps
 	$(MAKE) --no-print-directory lint-containers
 

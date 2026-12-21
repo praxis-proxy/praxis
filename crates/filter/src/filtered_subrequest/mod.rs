@@ -306,6 +306,8 @@ struct ParentTransportState {
     outcome: Option<NestedTransportOutcome>,
     /// The enclosing request's chosen endpoint.
     forwarded: Option<crate::UpstreamForwardedEndpoint>,
+    /// The parent bypassed its selected cluster.
+    uncontacted: Option<crate::ClusterNotContacted>,
     /// Only the enclosing exchange may own this route.
     #[cfg(feature = "local-http")]
     local: Option<crate::local_http::LocalHttpActive>,
@@ -321,6 +323,7 @@ fn enter_nested_transport_scope(extensions: &mut RequestExtensions) {
     stack.0.push(ParentTransportState {
         outcome: parent,
         forwarded,
+        uncontacted: extensions.remove::<crate::ClusterNotContacted>(),
         #[cfg(feature = "local-http")]
         local: extensions.remove::<crate::local_http::LocalHttpActive>(),
     });
@@ -337,6 +340,10 @@ fn restore_parent_transport_scope(extensions: &mut RequestExtensions) {
         return;
     };
     if let Some(parent) = stack.0.pop() {
+        extensions.remove::<crate::ClusterNotContacted>();
+        if let Some(marker) = parent.uncontacted {
+            extensions.insert(marker);
+        }
         if let Some(outcome) = parent.outcome {
             extensions.insert(outcome);
         }
@@ -1733,7 +1740,9 @@ impl FilteredSubrequestExecutor {
                                 .map_err(|error| -> FilterError { format!("invalid upstream status: {error}").into() })?;
                             response_header.headers.clone_from(&headers);
                             filter_ctx.response_header = Some(&mut response_header);
+                            filter_ctx.upstream_head_ended_stream = response.body.is_done();
                             let response_action = pipeline.execute_http_response(&mut filter_ctx).await?;
+                            filter_ctx.upstream_head_ended_stream = false;
                             if let FilterAction::Reject(rejection) = response_action {
                                 response.body.cancel().await;
                                 return Ok(RawResponse::Rejected(rejection));
