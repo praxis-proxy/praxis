@@ -291,13 +291,13 @@ impl TcpFilter for TcpLoadBalancerFilter {
             "tcp_load_balancer: no cluster set in context (is a cluster configured on the listener?)".into()
         })?;
         let cluster_name = cluster.as_ref();
-        // A prior balancer can route to a backup that only it declares.
-        // Retain its claim only while both selected values still match.
+        // A prior balancer already failed over. Its backup's endpoints were
+        // checked against health, so keep its choice even when this balancer
+        // declares other endpoints under the same name.
         if ctx
             .fallback_from
             .as_ref()
-            .is_some_and(|from| self.clusters.contains_key(from))
-            && !self.clusters.contains_key(cluster_name)
+            .is_some_and(|from| self.clusters.contains_key(from) || self.clusters.contains_key(cluster_name))
             && ctx
                 .lb_selection
                 .as_ref()
@@ -981,6 +981,33 @@ clusters:
                 None,
                 "the routed cluster is not attributed with panic mode"
             );
+        }
+
+        #[tokio::test]
+        async fn a_later_balancer_keeps_the_backup_endpoint() {
+            let first = TcpLoadBalancerFilter::new(&[
+                cluster_with_fallback("primary", &["10.0.0.1:5432"], "backup"),
+                test_cluster("backup", &["10.0.0.2:5432"]),
+            ]);
+            let same_name = test_cluster("backup", &["10.9.9.9:5432"]);
+            for clusters in [
+                vec![test_cluster("primary", &["10.0.0.1:5432"]), same_name.clone()],
+                vec![same_name],
+            ] {
+                let later = TcpLoadBalancerFilter::new(&clusters);
+                let registry = multi_health_registry(&[
+                    ("primary", &["10.0.0.1:5432"], &[0]),
+                    ("backup", &["10.0.0.2:5432"], &[]),
+                ]);
+                let mut ctx = make_ctx_with_health("primary", &registry);
+                first.on_connect(&mut ctx).await.unwrap();
+                later.on_connect(&mut ctx).await.unwrap();
+                assert_eq!(
+                    ctx.upstream_addr.as_deref(),
+                    Some("10.0.0.2:5432"),
+                    "the connection stays on the health-checked backup"
+                );
+            }
         }
 
         #[tokio::test]
