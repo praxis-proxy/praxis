@@ -4723,6 +4723,32 @@ async fn a_headers_filter_cannot_set_the_session_for_an_entity_route() {
     );
 }
 
+/// Without `ttl_seconds`, asserted sessions never expire, so the filter warns
+/// that a subject's asserted budget fills until restart; with it, no warning.
+#[test]
+fn a_session_id_header_without_a_session_ttl_warns_at_load() {
+    let (_dir, path) = write_taint_config();
+    let logs = capture_warnings(|| drop(build_session_header_filter(path.clone())));
+    assert!(
+        logs.contains("has no `ttl_seconds`, so asserted sessions never expire"),
+        "a policy without a session TTL must warn; got {logs}",
+    );
+
+    let yaml = std::fs::read_to_string(&path).expect("read policy");
+    let with_ttl = yaml.replacen(
+        "global:\n",
+        "global:\n  session_store:\n    kind: memory\n    ttl_seconds: 3600\n",
+        1,
+    );
+    assert_ne!(yaml, with_ttl, "the fixture has a `global:` block");
+    std::fs::write(&path, with_ttl).expect("write policy");
+    let logs = capture_warnings(|| drop(build_session_header_filter(path)));
+    assert!(
+        !logs.contains("ttl_seconds"),
+        "a policy with a session TTL must not warn; got {logs}",
+    );
+}
+
 /// A `session_id_header` that is not a valid header name fails construction.
 #[test]
 fn invalid_session_id_header_is_refused() {

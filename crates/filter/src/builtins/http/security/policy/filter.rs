@@ -1413,7 +1413,7 @@ impl PolicyFilter {
         }
         Self::warn_on_inert_inference_defaults(&policy_config, llm_routes);
         super::credential_warning::warn_on_forwarded_credentials(&policy_config);
-        Self::check_session_id_header(&cfg, &policy_config)?;
+        Self::check_session_id_header(&cfg, &policy_config, &yaml)?;
         warn_on_rate_limits(&policy_config, &cfg.config_path);
         Self::warn_on_entity_response_gaps(&cfg, mcp_post_tool, mcp_post_prompt_resource);
 
@@ -1819,7 +1819,7 @@ impl PolicyFilter {
     /// session that changes with every token refresh. Kept out of line so it
     /// does not grow `build`'s stack frame.
     #[inline(never)]
-    fn check_session_id_header(cfg: &PolicyFilterConfig, policy: &PolicyConfig) -> Result<(), FilterError> {
+    fn check_session_id_header(cfg: &PolicyFilterConfig, policy: &PolicyConfig, yaml: &str) -> Result<(), FilterError> {
         const CREDENTIAL_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
         let Some(name) = cfg.session_id_header.as_deref() else {
             return Ok(());
@@ -1835,7 +1835,25 @@ impl PolicyFilter {
             .into());
         }
         Self::warn_on_session_id_header(name);
+        if !Self::session_store_expires(yaml) {
+            tracing::warn!(
+                target: "policy.filter",
+                "policy: session_id_header `{name}` is set but the policy's `global.session_store` has no \
+                 `ttl_seconds`, so asserted sessions never expire: each subject's asserted budget \
+                 (`max_sessions_per_subject`, 1,000 by default) fills, and its next new session is refused with \
+                 `session.capacity_exceeded` until restart"
+            );
+        }
         Ok(())
+    }
+
+    /// Whether the policy's `global.session_store` sets `ttl_seconds`. A
+    /// document that cannot be read as YAML here was refused earlier.
+    fn session_store_expires(yaml: &str) -> bool {
+        serde_yaml::from_str::<serde_yaml::Value>(yaml)
+            .ok()
+            .and_then(|doc| doc.get("global")?.get("session_store")?.get("ttl_seconds").cloned())
+            .is_some_and(|ttl| !ttl.is_null())
     }
 
     /// Warn which writers can set `session_id_header` before policy reads it.

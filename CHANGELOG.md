@@ -175,13 +175,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   identity serving many conversations behind a trusted orchestrator, or API
   key and service account callers. Set `global.session_store.ttl_seconds` in
   the policy, since asserted sessions fill a per-subject budget of their own
-  until they expire. A Limitador binding that read `agent.session_id` from the
-  header reads `agent.asserted_session_id` instead. The value is read once
-  where `policy` decides, and a client header that arrived on several lines or
-  as non-text bytes is ignored. Setting the option turns head admission off,
-  as `context_headers` does. A value that is not a valid header name, or that
-  names a credential header such as `authorization` or `cookie`, fails the
-  load.
+  until they expire; the filter warns at load when it is missing. A policy can
+  keep routes where taint matters on verified sessions with
+  `require(session.source != "asserted")`. A Limitador binding that read
+  `agent.session_id` from the header reads `agent.asserted_session_id`
+  instead. The value is read once where `policy` decides, and a client header
+  that arrived on several lines or as non-text bytes is ignored. Setting the
+  option turns head admission off, as `context_headers` does. A value that is
+  not a valid header name, or that names a credential header such as
+  `authorization` or `cookie`, fails the load.
 
 ### Changed
 
