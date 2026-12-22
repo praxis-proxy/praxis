@@ -33,7 +33,7 @@ use ppe::{
         executor::PipelineResult,
         extensions::{
             CompletionExtension, Credential, LLMExtension, LlmRequestDocument, MetaExtension, ProvenanceExtension,
-            http::SecretHeaderProvenance,
+            TokenUsage, http::SecretHeaderProvenance,
         },
         hooks::{Extensions, HookTypeDef},
         http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
@@ -67,7 +67,7 @@ use super::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
         reserialize_json_rpc_response_body, uninspectable_reason,
     },
-    llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message},
+    llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message, tokens_from_usage},
     request_facts::{RequestFacts, RequestView},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
@@ -83,6 +83,7 @@ use crate::{
     extensions::InferenceResponseHead,
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
+    json_stream::JsonFieldScan,
 };
 
 // -----------------------------------------------------------------------------
@@ -110,6 +111,10 @@ const HANDLER_BUDGETS_PER_DISPATCH: u32 = 2;
 /// Floor for the dispatch bound, so a `plugin_timeout` of zero leaves the
 /// engine time to report its own timeout instead of failing every response.
 const MIN_RESPONSE_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1); // 1 s
+
+/// Top-level response field the `ratelimit.llm_output` usage scan watches
+/// under `body_access: read_only`. See [`JsonFieldScan`].
+const USAGE_SCAN_FIELDS: &[&str] = &["usage"];
 
 /// JSON-RPC 2.0 error code for a request object that is not valid.
 const JSON_RPC_INVALID_REQUEST: i64 = -32_600;
@@ -568,12 +573,15 @@ pub(super) enum ResponseCustomState {
 /// that `ratelimit.llm_input` admitted and whose upstream answered 2xx other
 /// than an event stream, before `cmf.llm_output`. It only reports: a timeout,
 /// error or denial is logged and never changes the response, and `failure_mode`
-/// does not apply. The report reads `usage` from the buffered response, so a
-/// token limiter needs `body_access: read_write` and the filter refuses to load
-/// it under `read_only`. That buffering holds the first byte until the body
-/// ends, and a body over `max_buffer_bytes` is aborted; an event stream is
-/// passed through as it arrives. A body with no readable usage, or a usage of
-/// zero, is charged the limiter's `missing_usage_charge`. The filter sets
+/// does not apply. The report reads the response's top-level `usage` field.
+/// Under `body_access: read_write` that means the whole buffered response,
+/// which holds the first byte until the body ends and aborts a body over
+/// `max_buffer_bytes`. Under `read_only` the field is read incrementally as
+/// the response streams through instead, without buffering it; only `usage`
+/// is ever retained, and the rest of the response, and its timing, are
+/// unaffected. An event stream is passed through as it arrives either way. A
+/// body with no readable usage, or a usage of zero, is charged the limiter's
+/// `missing_usage_charge`. The filter sets
 /// `Accept-Encoding: identity` on the upstream request so the body is readable.
 /// Response filters run in reverse, so a filter listed after `policy` sees the
 /// response first: one that removes `usage` from the body leaves every request
@@ -1286,7 +1294,6 @@ impl PolicyFilter {
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
         let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
-        Self::refuse_read_only_report(&cfg, limit_llm_output)?;
         // A limiter-only policy must still take the inference path or it never runs.
         // A post-only route still needs request state for response dispatch.
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
@@ -1638,24 +1645,6 @@ impl PolicyFilter {
         if llm_post {
             Self::warn_on_inference_response_gaps(cfg);
         }
-    }
-
-    /// Refuse a token limiter that reports usage under `body_access: read_only`.
-    ///
-    /// The report reads `usage` out of the buffered response, and `read_only`
-    /// leaves the response streaming. Buffering it for the report would change
-    /// delivery for every filter in the pipeline, and a report only observes, so
-    /// the combination is refused instead of letting the budget silently never settle.
-    fn refuse_read_only_report(cfg: &PolicyFilterConfig, limit_llm_output: bool) -> Result<(), FilterError> {
-        if limit_llm_output && matches!(cfg.body_access, BodyAccessMode::ReadOnly) {
-            return Err(format!(
-                "policy: {}: a token rate limit reports usage from the response body, which \
-                 `body_access: read_only` does not buffer: set `body_access: read_write`",
-                cfg.config_path,
-            )
-            .into());
-        }
-        Ok(())
     }
 
     /// Report inference response rules that cannot cover every response.
@@ -2908,7 +2897,13 @@ impl PolicyFilter {
             && !event_stream
             && state(ctx).is_some_and(|state| state.limits.llm_input_admitted);
         if owed {
-            state_mut(ctx).limits.llm_output.arm();
+            let limits = &mut state_mut(ctx).limits;
+            limits.llm_output.arm();
+            // `read_write` parses the buffered body directly at end of
+            // stream instead; see `report_llm_output_at_end_of_stream`.
+            if matches!(self.cfg.body_access, BodyAccessMode::ReadOnly) {
+                limits.llm_output_usage_scan = Some(JsonFieldScan::new(USAGE_SCAN_FIELDS));
+            }
         }
     }
 
@@ -2993,13 +2988,19 @@ impl PolicyFilter {
         }
     }
 
-    /// Send the `ratelimit.llm_output` report at end of stream, with the usage
-    /// the buffered body carries. Does nothing unless a report is owed.
+    /// Send the `ratelimit.llm_output` report at end of stream, with
+    /// whatever usage the response carried. Does nothing unless a report is
+    /// owed.
     ///
-    /// Only a body still in `StreamBuffer` mode is the whole response. Once any
-    /// filter released the buffer, the body is just the last chunk and its usage
-    /// would be a guess, so the report goes without tokens and nothing is parsed.
-    /// Returns the parse so response policy reads the same one.
+    /// Under `read_only`, usage comes from the scan armed in
+    /// [`Self::arm_llm_output_report`], fed from every chunk this filter saw
+    /// (see [`Self::feed_usage_scan`]); no `ParsedLlmResponse` exists, since
+    /// the body is never buffered, so this always returns `None` on that
+    /// path. Under `read_write`, only a body still in `StreamBuffer` mode is
+    /// the whole response: once any filter released the buffer, the body is
+    /// just the last chunk and its usage would be a guess, so the report
+    /// goes without tokens and nothing is parsed. Returns the parse so
+    /// response policy reads the same one.
     ///
     /// Boxed here so `on_response_body`, already near the stack-frame limit,
     /// holds a pointer instead of the report's future.
@@ -3012,12 +3013,42 @@ impl PolicyFilter {
             if !state(ctx).is_some_and(|state| state.limits.llm_output.is_due()) {
                 return None;
             }
+            if matches!(self.cfg.body_access, BodyAccessMode::ReadOnly) {
+                let tokens = Self::take_usage_scan_tokens(ctx);
+                let completion = tokens.map(|tokens| CompletionExtension {
+                    tokens: Some(tokens),
+                    ..CompletionExtension::default()
+                });
+                self.report_llm_output(ctx, completion).await;
+                return None;
+            }
             let parsed = matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. })
                 .then(|| ParsedLlmResponse::parse(&body.cloned().unwrap_or_default()));
             self.report_llm_output(ctx, parsed.as_ref().map(ParsedLlmResponse::completion))
                 .await;
             parsed
         })
+    }
+
+    /// Feed one response-body chunk to the armed `ratelimit.llm_output`
+    /// usage scan, under `read_only`. A no-op when no report is owed, since
+    /// [`Self::arm_llm_output_report`] only arms the scan then.
+    fn feed_usage_scan(ctx: &mut HttpFilterContext<'_>, body: Option<&Bytes>) {
+        let Some(scan) = state_mut(ctx).limits.llm_output_usage_scan.as_mut() else {
+            return;
+        };
+        if let Some(bytes) = body {
+            scan.feed(bytes);
+        }
+    }
+
+    /// Consume the armed usage scan and resolve its `usage` field to token
+    /// counts, if the field resolved and parses as a JSON object.
+    fn take_usage_scan_tokens(ctx: &mut HttpFilterContext<'_>) -> Option<TokenUsage> {
+        let scan = state_mut(ctx).limits.llm_output_usage_scan.take()?;
+        let usage = scan.finish().remove("usage")?;
+        let usage = serde_json::from_slice::<serde_json::Value>(&usage).ok()?;
+        tokens_from_usage(&usage)
     }
 
     /// Report without completion data, for a response that is replaced or
@@ -4558,6 +4589,11 @@ impl HttpFilter for PolicyFilter {
             && self.inference_response_is_streamed(ctx)
         {
             return Ok(FilterAction::Release);
+        }
+        // `read_write` parses the buffered body in one pass at end of stream
+        // instead; under `read_only`, this is a no-op unless a report is owed.
+        if matches!(self.cfg.body_access, BodyAccessMode::ReadOnly) {
+            Self::feed_usage_scan(ctx, body.as_ref());
         }
         if !end_of_stream {
             return Ok(FilterAction::Continue);

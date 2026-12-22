@@ -833,20 +833,7 @@ impl ParsedLlmResponse {
 
     /// Token counts, when the response reported any.
     fn token_usage(&self) -> Option<TokenUsage> {
-        let usage = self.0.get("usage")?;
-        let input = count(usage, "prompt_tokens").or_else(|| count(usage, "input_tokens"));
-        let output = count(usage, "completion_tokens").or_else(|| count(usage, "output_tokens"));
-        let total = count(usage, "total_tokens");
-        // Anthropic omits the total, so derive it for provider-neutral rules.
-        let total = total.or_else(|| {
-            (input.is_some() || output.is_some()).then(|| input.unwrap_or(0).saturating_add(output.unwrap_or(0)))
-        });
-        (input.is_some() || output.is_some() || total.is_some()).then(|| TokenUsage {
-            input_tokens: input.unwrap_or(0),
-            output_tokens: output.unwrap_or(0),
-            total_tokens: total.unwrap_or(0),
-            ..TokenUsage::default()
-        })
+        tokens_from_usage(self.0.get("usage")?)
     }
 
     /// Map a recognized provider stop reason to CMF.
@@ -921,6 +908,30 @@ fn push_response_output_text(parts: &mut Vec<ContentPart>, item: &serde_json::Va
         },
         Some(_) | None => {},
     }
+}
+
+/// Token counts from an already-located `usage` object.
+///
+/// Shared by [`ParsedLlmResponse::token_usage`], which locates `usage` in a
+/// fully parsed response body (`body_access: read_write`), and the
+/// `ratelimit.llm_output` extraction under `body_access: read_only`,
+/// which locates it by scanning the response as it streams through
+/// instead (see [`crate::json_stream`]). Both read the same field-alias
+/// precedence from the same `usage` shape.
+pub(super) fn tokens_from_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
+    let input = count(usage, "prompt_tokens").or_else(|| count(usage, "input_tokens"));
+    let output = count(usage, "completion_tokens").or_else(|| count(usage, "output_tokens"));
+    let total = count(usage, "total_tokens");
+    // Anthropic omits the total, so derive it for provider-neutral rules.
+    let total = total.or_else(|| {
+        (input.is_some() || output.is_some()).then(|| input.unwrap_or(0).saturating_add(output.unwrap_or(0)))
+    });
+    (input.is_some() || output.is_some() || total.is_some()).then(|| TokenUsage {
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+        total_tokens: total.unwrap_or(0),
+        ..TokenUsage::default()
+    })
 }
 
 /// Read a token count, rounding up fractions and saturating at `u32::MAX`.

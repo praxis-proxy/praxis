@@ -8,10 +8,11 @@
 # `missing_usage_charge`. A denial is HTTP 429 with `Retry-After` and never
 # reaches the backend.
 #
-# The report reads `usage` from the buffered response, so the filter needs
-# `body_access: read_write`; under the default `read_only` the config fails to
-# load. The first response byte waits for the whole body, up to
-# `max_buffer_bytes`.
+# The report reads the response's `usage` field. Under `body_access:
+# read_write`, set here, that means the whole buffered response: the first
+# response byte waits for the whole body, up to `max_buffer_bytes`. The
+# default `read_only` also works; `usage` is read incrementally as the
+# response streams through instead, without buffering it or adding latency.
 #
 # The policy document at /etc/praxis/llm-token-rate-limit-policy.yaml must be
 # provisioned before startup; see

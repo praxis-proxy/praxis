@@ -121,6 +121,12 @@ pub(super) struct LimitStages {
     pub(super) llm_input_admitted: bool,
     /// Where the `ratelimit.llm_output` report is in its lifecycle.
     pub(super) llm_output: OutputReport,
+    /// Incremental scan for the response's `usage` field, armed alongside
+    /// `llm_output` when a report is owed under `body_access: read_only`,
+    /// which cannot buffer the response to parse it in one pass. `None`
+    /// under `read_write` (the buffered body is parsed directly instead)
+    /// and once the scan has been consumed at end of stream.
+    pub(super) llm_output_usage_scan: Option<crate::json_stream::JsonFieldScan>,
 }
 
 /// Lifecycle of the one `ratelimit.llm_output` report a request may owe.
