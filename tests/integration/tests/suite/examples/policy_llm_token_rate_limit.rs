@@ -313,8 +313,15 @@ fn example_yaml_with(fixture: &str, body_access: &str) -> String {
     let example_path = example_config_path("security/policy-llm-token-rate-limit.yaml");
     let policy_path = format!("{}/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
     let raw = std::fs::read_to_string(&example_path).unwrap_or_else(|e| panic!("read {example_path}: {e}"));
-    raw.replace("/etc/praxis/llm-token-rate-limit-policy.yaml", &policy_path)
-        .replace("body_access: read_write", &format!("body_access: {body_access}"))
+    let with_policy = raw.replace("/etc/praxis/llm-token-rate-limit-policy.yaml", &policy_path);
+    const BODY_ACCESS: &str = "body_access: read_write";
+    assert_eq!(
+        with_policy.matches(BODY_ACCESS).count(),
+        1,
+        "the example must carry exactly one `{BODY_ACCESS}` line to override; if it moved or \
+         changed, the `read_only` variants would silently run under `read_write`"
+    );
+    with_policy.replace(BODY_ACCESS, &format!("body_access: {body_access}"))
 }
 
 /// Parse the example's YAML with its listener and backend addresses patched.

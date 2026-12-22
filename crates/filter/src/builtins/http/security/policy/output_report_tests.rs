@@ -303,17 +303,12 @@ async fn a_read_only_report_falls_back_to_the_whole_body_under_a_neighbors_strea
     ctx.response_header = Some(&mut response);
     let _head = policy.on_response(&mut ctx).await.unwrap();
 
-    // A neighbor already forced the whole response direction into
-    // `StreamBuffer`, so every call carries that mode, not just the last.
     ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: None };
     let (first, _rest) = WITH_USAGE.split_at(WITH_USAGE.find("\"usage\"").unwrap());
     let mut chunk = Some(Bytes::from_static(first.as_bytes()));
     let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue), "{action:?}");
 
-    // At end of stream the shared buffer hands back the whole document, not
-    // just the tail increment, mirroring `accumulate_stream_buffer`'s
-    // freeze-on-EOS behavior; the scan already saw `first` once.
     let mut chunk = Some(Bytes::from_static(WITH_USAGE.as_bytes()));
     let action = policy.on_response_body(&mut ctx, &mut chunk, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue), "{action:?}");
@@ -321,7 +316,9 @@ async fn a_read_only_report_falls_back_to_the_whole_body_under_a_neighbors_strea
     assert_eq!(
         reports(&calls),
         ["tokens=60 status=200"],
-        "a neighbor forcing StreamBuffer for the whole response must not corrupt or skip the scan"
+        "a neighbor forcing StreamBuffer for the whole response hands the full document to the \
+         end-of-stream call after the scan already saw its first half, and the report must \
+         survive that without corrupting or double-counting"
     );
 }
 

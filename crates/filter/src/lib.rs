@@ -70,6 +70,7 @@ mod grpc_response;
 pub mod jobs;
 pub mod json_ops;
 pub mod json_size;
+#[cfg(feature = "policy-engine")]
 mod json_stream;
 pub(crate) mod load_balancing;
 #[cfg(feature = "managed-websocket")]

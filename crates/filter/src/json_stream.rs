@@ -60,20 +60,6 @@
 //!   before the root `{` is not tolerated. Neither is a defect for the trusted class of input this parses (JSON API
 //!   responses); both fail open to "field not found" rather than panicking or misbehaving.
 
-// The policy filter's `ratelimit.llm_output` extraction is this module's
-// only caller, and it only compiles under `policy-engine`; without that
-// feature, nothing in the crate uses this module. Scoped to exclude
-// `cfg(test)` too, since the module's own tests already count as a use
-// there, where this expectation would otherwise go unfulfilled.
-#![cfg_attr(
-    not(any(test, feature = "policy-engine")),
-    expect(
-        dead_code,
-        reason = "consumed by the policy filter's ratelimit.llm_output extraction, which only compiles \
-                  under the `policy-engine` feature (praxis-proxy/praxis#1853)"
-    )
-)]
-
 use std::collections::HashMap;
 
 use bytes::{Bytes, BytesMut};

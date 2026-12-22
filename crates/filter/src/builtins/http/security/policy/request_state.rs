@@ -11,7 +11,7 @@ use std::{
 use ppe::praxis_policy_core::{context::PluginContextTable, extensions::RequestExtension, identity::IdentityPayload};
 
 use super::{request_facts::RequestFacts, routed_credential::CredentialState};
-use crate::filter::HttpFilterContext;
+use crate::{filter::HttpFilterContext, json_stream::JsonFieldScan};
 
 // -----------------------------------------------------------------------------
 // RequestState
@@ -126,7 +126,7 @@ pub(super) struct LimitStages {
     /// which cannot buffer the response to parse it in one pass. `None`
     /// under `read_write` (the buffered body is parsed directly instead)
     /// and once the scan has been consumed at end of stream.
-    pub(super) llm_output_usage_scan: Option<crate::json_stream::JsonFieldScan>,
+    pub(super) llm_output_usage_scan: Option<JsonFieldScan>,
 }
 
 /// Lifecycle of the one `ratelimit.llm_output` report a request may owe.

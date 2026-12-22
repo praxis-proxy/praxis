@@ -3004,8 +3004,12 @@ impl PolicyFilter {
     /// that path, so this always returns `None`. A `StreamBuffer` body is
     /// the whole response, whether from this filter's own `read_write` or a
     /// neighbor forcing it under `read_only`: `body` is parsed whole and any
-    /// armed scan is left unconsumed, since it would otherwise double-count
-    /// bytes already seen by the scan path. A body released mid-stream back
+    /// armed scan is taken and dropped, releasing the bytes it captured for
+    /// the rest of the request. Double-feeding is prevented at the call site,
+    /// which skips the scan feed for the end-of-stream call while buffering
+    /// (`still_buffering_at_eos` in `on_response_body`); the scan is not used
+    /// here because the full parse already supplies the tokens. A body
+    /// released mid-stream back
     /// to `Stream` falls to the scan path with whatever it already
     /// accumulated; under `read_write` that scan never existed, so the
     /// report goes without tokens, matching the pre-release guess it would
@@ -3032,6 +3036,11 @@ impl PolicyFilter {
                 self.report_llm_output(ctx, completion).await;
                 return None;
             }
+            // The scan is redundant here: the whole document is parsed below.
+            // Taking it releases the bytes it captured (capped at the
+            // scanner's per-field limit, 64 KiB) for the rest of the request,
+            // instead of holding them until the request state drops.
+            state_mut(ctx).limits.llm_output_usage_scan.take();
             let parsed = Some(ParsedLlmResponse::parse(&body.cloned().unwrap_or_default()));
             self.report_llm_output(ctx, parsed.as_ref().map(ParsedLlmResponse::completion))
                 .await;
@@ -3048,10 +3057,7 @@ impl PolicyFilter {
     /// [`Self::report_llm_output_at_end_of_stream`] — or the scan sees the
     /// same bytes twice.
     fn feed_usage_scan(ctx: &mut HttpFilterContext<'_>, body: Option<&Bytes>) {
-        let Some(scan) = state_mut(ctx).limits.llm_output_usage_scan.as_mut() else {
-            return;
-        };
-        if let Some(bytes) = body {
+        if let (Some(scan), Some(bytes)) = (state_mut(ctx).limits.llm_output_usage_scan.as_mut(), body) {
             scan.feed(bytes);
         }
     }
