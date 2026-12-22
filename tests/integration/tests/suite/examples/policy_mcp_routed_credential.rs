@@ -120,18 +120,25 @@ fn a_tool_call_the_route_denies_never_reaches_the_server() {
 
 #[test]
 fn the_server_stream_and_the_session_end_get_the_servers_key() {
-    let gateway = Gateway::start();
     let token = mint_token(&[]);
 
-    for method in ["GET", "DELETE"] {
-        let raw = gateway.bodyless(method, Some(&token));
+    for required in [false, true] {
+        let gateway = Gateway::start_with_head_authentication(required);
 
-        assert_eq!(parse_status(&raw), 200, "{method} must be forwarded: {raw}");
+        for method in ["GET", "DELETE"] {
+            let raw = gateway.bodyless(method, Some(&token));
+
+            assert_eq!(
+                parse_status(&raw),
+                200,
+                "{method} must be forwarded (required head authentication: {required}): {raw}"
+            );
+        }
+        let raw = gateway.send(Some(&token), CLIENT_RESULT);
+        assert_eq!(parse_status(&raw), 200, "a client result must be forwarded: {raw}");
+        let bearer = vec![("authorization".to_owned(), format!("Bearer {SERVER_KEY}"))];
+        assert_eq!(gateway.credentials(), vec![bearer; 3]);
     }
-    let raw = gateway.send(Some(&token), CLIENT_RESULT);
-    assert_eq!(parse_status(&raw), 200, "a client result must be forwarded: {raw}");
-    let bearer = vec![("authorization".to_owned(), format!("Bearer {SERVER_KEY}"))];
-    assert_eq!(gateway.credentials(), vec![bearer; 3]);
 }
 
 #[test]
@@ -187,6 +194,11 @@ struct Gateway {
 impl Gateway {
     /// Start the example as written.
     fn start() -> Self {
+        Self::start_with_head_authentication(false)
+    }
+
+    /// Start the example, optionally requiring authentication before the request body.
+    fn start_with_head_authentication(required: bool) -> Self {
         let secrets = tempfile::tempdir().expect("temporary directory");
         std::fs::create_dir(secrets.path().join("tools-server")).expect("create the Secret's directory");
         std::fs::write(secrets.path().join("tools-server").join("token"), SERVER_KEY).expect("write the key");
@@ -203,6 +215,14 @@ impl Gateway {
             "/etc/praxis/mcp-routed-credential-policy.yaml",
             &policy_path.display().to_string(),
         );
+        let with_policy = if required {
+            let (before, after) = with_policy
+                .split_once("      - filter: policy\n")
+                .expect("the example must have a policy filter");
+            format!("{before}      - filter: policy\n        authenticate_at_head: required\n{after}")
+        } else {
+            with_policy
+        };
         let yaml = patch_yaml(
             &with_policy,
             free_port(),

@@ -4603,9 +4603,13 @@ impl HttpFilter for PolicyFilter {
                     target: "policy.filter",
                     "MCP session message without a method; no CMF dispatch",
                 );
-                if self.authenticate_at_head == AuthenticateAtHead::Required && !has_body && !self.llm_routes {
-                    // The broker handles bodyless session control in its request
-                    // hook. No tool call is present for the global CEL rule.
+                if self.authenticate_at_head == AuthenticateAtHead::Required
+                    && !has_body
+                    && !self.llm_routes
+                    && !self.binds_after_body()
+                {
+                    // The broker handles bodyless session control. Use the HTTP
+                    // fallback if the request still needs a credential plan.
                     return self.complete_gated_admission(ctx).await;
                 }
                 return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::Http)).await;

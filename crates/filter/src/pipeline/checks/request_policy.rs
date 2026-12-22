@@ -13,6 +13,8 @@ fn stage(filter: &PipelineFilter) -> Option<RequestPolicyStage> {
     match &filter.filter {
         AnyFilter::Http(http) => http.request_policy_stage(),
         AnyFilter::Tcp(_) => None,
+        #[cfg(feature = "udp-proxy")]
+        AnyFilter::Udp(_) => None,
     }
 }
 

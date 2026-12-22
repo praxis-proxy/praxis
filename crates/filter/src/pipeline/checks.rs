@@ -982,7 +982,7 @@ pub(super) fn check_selected_upstream_condition_pre_read(
 /// Warn when filter ordering or request conditions prevent head admission.
 pub(super) fn check_head_admission_ordering(filters: &[PipelineFilter], warnings: &mut Vec<String>) {
     for (position, pf) in filters.iter().enumerate() {
-        if !admits_at_request_head(pf) {
+        if !admits_at_request_head(pf) || super::body::requires_head_authentication(pf) {
             continue;
         }
         let name = pf.filter.name();

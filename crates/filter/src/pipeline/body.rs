@@ -177,7 +177,7 @@ pub(super) fn admits_in_request_phase(filters: &[PipelineFilter], position: usiz
 }
 
 /// The explicit request policy stage has opted out of terminal-response precedence.
-fn requires_head_authentication(filter: &PipelineFilter) -> bool {
+pub(super) fn requires_head_authentication(filter: &PipelineFilter) -> bool {
     matches!(
         &filter.filter,
         AnyFilter::Http(http) if http.request_policy_stage() == Some(RequestPolicyStage::Authorize)
@@ -1433,6 +1433,10 @@ mod tests {
         ];
         assert_eq!(request_head_filter_indices(&filters), [1]);
         assert!(shielded_admitter_indices(&filters).is_empty());
+
+        let mut warnings = Vec::new();
+        super::super::checks::check_head_admission_ordering(&filters, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
