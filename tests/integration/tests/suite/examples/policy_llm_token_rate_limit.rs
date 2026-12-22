@@ -12,7 +12,8 @@
 //! reaches it. The example's own `body_access: read_write` is covered first;
 //! the `_under_read_only` variants repeat the same scenarios with the
 //! example's `body_access` overridden, proving the incremental scan resolves
-//! the same usage over a real, arbitrarily chunked socket.
+//! the same usage over a real socket whose separately-flushed chunks cut
+//! inside the `usage` field.
 //!
 //! Two further scenarios pin the `read_only` contract: a `json_body` neighbor
 //! that buffers and rewrites the response still redacts every chunk while the
@@ -91,7 +92,7 @@ fn policy_llm_token_rate_limit_settles_the_budget_on_reported_tokens() {
 
 #[test]
 fn policy_llm_token_rate_limit_settles_the_budget_on_reported_tokens_under_read_only() {
-    let (backend, hits) = start_request_counting_backend(SIXTY_TOKENS);
+    let (backend, hits) = start_chunked_response_backend("HTTP/1.1 200 OK", SIXTY_TOKENS, &[21, 85]);
     let proxy = start_proxy(&load_example_with_body_access(free_port(), backend.port(), "read_only"));
 
     for attempt in 1..=2 {
@@ -104,7 +105,8 @@ fn policy_llm_token_rate_limit_settles_the_budget_on_reported_tokens_under_read_
     assert_eq!(
         parse_status(&denied),
         429,
-        "read_only resolves the same usage as read_write by scanning the response as it streams: {denied}"
+        "read_only resolves the same usage as read_write by scanning the response as it streams, \
+         reassembling `usage` from chunks whose boundaries cut inside it: {denied}"
     );
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -135,7 +137,7 @@ fn policy_llm_token_rate_limit_charges_the_fallback_under_read_only_when_the_res
 
 #[test]
 fn policy_llm_token_rate_limit_redacts_every_chunk_beside_json_body_and_still_reports() {
-    let backend = start_chunked_response_backend("HTTP/1.1 200 OK", REDACTED_NEIGHBOR_TOKENS, &[30, 80]);
+    let (backend, _hits) = start_chunked_response_backend("HTTP/1.1 200 OK", REDACTED_NEIGHBOR_TOKENS, &[22, 42, 106]);
     let proxy = start_proxy(&load_example_with_removing_neighbor(
         free_port(),
         backend.port(),
@@ -168,7 +170,7 @@ fn policy_llm_token_rate_limit_redacts_every_chunk_beside_json_body_and_still_re
 
 #[test]
 fn policy_llm_token_rate_limit_charges_the_fallback_when_a_neighbor_removes_usage() {
-    let backend = start_chunked_response_backend("HTTP/1.1 200 OK", SIXTY_TOKENS, &[30, 80]);
+    let (backend, _hits) = start_chunked_response_backend("HTTP/1.1 200 OK", SIXTY_TOKENS, &[21, 85]);
     let proxy = start_proxy(&load_example_with_removing_neighbor(
         free_port(),
         backend.port(),
@@ -196,7 +198,7 @@ fn policy_llm_token_rate_limit_charges_the_fallback_when_a_neighbor_removes_usag
 
 #[test]
 fn policy_llm_token_rate_limit_delivers_a_response_owing_no_report_byte_for_byte() {
-    let backend = start_chunked_response_backend("HTTP/1.1 500 Internal Server Error", UPSTREAM_ERROR, &[20]);
+    let (backend, _hits) = start_chunked_response_backend("HTTP/1.1 500 Internal Server Error", UPSTREAM_ERROR, &[20]);
     let baseline = start_proxy(&load_example_with_fixture(
         free_port(),
         backend.port(),
@@ -218,10 +220,30 @@ fn policy_llm_token_rate_limit_delivers_a_response_owing_no_report_byte_for_byte
         "the non-2xx response is passed through rather than reported on: {actual}"
     );
     assert_eq!(
-        actual, expected,
-        "a response that owes no report is delivered byte for byte and chunk for chunk \
-         as through a policy without the report hook"
+        without_date(&actual),
+        without_date(&expected),
+        "a response that owes no report is delivered byte for byte and chunk for chunk, \
+         with only the proxy-generated Date masked, as through a policy without the report hook"
     );
+}
+
+/// The response with the proxy-generated `Date` value masked, so two captures
+/// taken across a second boundary still compare byte for byte.
+fn without_date(raw: &str) -> String {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return raw.to_owned();
+    };
+    let head = head
+        .lines()
+        .map(|line| {
+            let is_date = line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("date"));
+            if is_date { "Date: <masked>" } else { line }
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    format!("{head}\r\n\r\n{body}")
 }
 
 // -----------------------------------------------------------------------------
@@ -231,7 +253,7 @@ fn policy_llm_token_rate_limit_delivers_a_response_owing_no_report_byte_for_byte
 /// With a backend answering `body`, one request is charged the fixture's
 /// `missing_usage_charge` (the whole budget), so the next is 429.
 fn assert_fallback_charged(body: &str, body_access: &str) {
-    let (backend, _hits) = start_request_counting_backend(body);
+    let (backend, _hits) = start_chunked_response_backend("HTTP/1.1 200 OK", body, &[21, 85]);
     let proxy = start_proxy(&load_example_with_body_access(free_port(), backend.port(), body_access));
 
     let first = send(proxy.addr(), "gpt-4o");

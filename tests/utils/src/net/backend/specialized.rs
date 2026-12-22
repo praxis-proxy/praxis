@@ -253,45 +253,69 @@ pub fn start_request_counting_backend(body: &str) -> (BackendGuard, Arc<AtomicUs
     (guard, hits)
 }
 
+/// Pause between response frames, long enough that the proxy reads each
+/// frame as its own arrival instead of the whole document at once.
+const CHUNK_FRAME_GAP: Duration = Duration::from_millis(20);
+
 /// Start a backend that answers every request with `status_line` and `body`
-/// as a chunked response, splitting `body` at the ascending byte offsets in
-/// `cuts`. The chunk boundaries are fixed, so tests can pin them.
+/// as a chunked response, splitting `body` at the byte offsets in `cuts`
+/// (clamped into the body). Each frame is written separately with a pause
+/// before it, so the proxy reads it as its own chunk; cuts can land inside a
+/// JSON token to exercise scanners across chunk boundaries. Counts the
+/// requests it receives.
 ///
 /// # Panics
 ///
-/// Panics if the server fails to bind, or if `cuts` is not ascending or falls
-/// outside `body`.
-pub fn start_chunked_response_backend(status_line: &str, body: &str, cuts: &[usize]) -> BackendGuard {
-    let response = chunked_response(status_line, body, cuts);
-    spawn_tcp_server_with_shutdown(move |mut stream| {
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let _headers = read_until_headers_complete(&mut stream);
-        let _sent = stream.write_all(&response);
-    })
-}
-
-/// Encode `status_line` and `body` as a chunked response with a chunk boundary
-/// at each offset in `cuts` (which must be ascending and inside `body`).
-fn chunked_response(status_line: &str, body: &str, cuts: &[usize]) -> Vec<u8> {
-    let bytes = body.as_bytes();
-    let mut response = format!(
+/// Panics if the server fails to bind.
+pub fn start_chunked_response_backend(
+    status_line: &str,
+    body: &str,
+    cuts: &[usize],
+) -> (BackendGuard, Arc<AtomicUsize>) {
+    let head = format!(
         "{status_line}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\
          Connection: close\r\n\r\n"
-    )
-    .into_bytes();
+    );
+    let frames = chunked_frames(body, cuts);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let guard = spawn_tcp_server_with_shutdown(move |mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _request = read_request_fully(&mut stream);
+        counter.fetch_add(1, Ordering::SeqCst);
+        let _sent = stream.write_all(head.as_bytes());
+        for (index, frame) in frames.iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(CHUNK_FRAME_GAP);
+            }
+            let _sent = stream.write_all(frame);
+        }
+    });
+    (guard, hits)
+}
+
+/// `body` as chunked-encoding frames with a boundary at each offset in
+/// `cuts`, plus the terminating frame. Empty ranges are skipped so clamped
+/// cuts cannot produce a zero-length data chunk, which would read as the
+/// terminator.
+fn chunked_frames(body: &str, cuts: &[usize]) -> Vec<Vec<u8>> {
+    let bytes = body.as_bytes();
+    let mut frames = Vec::new();
     let mut start = 0;
     for end in cuts.iter().copied().chain(std::iter::once(bytes.len())) {
-        assert!(
-            start <= end && end <= bytes.len(),
-            "chunk cuts must be ascending and within the body"
-        );
-        response.extend_from_slice(format!("{:x}\r\n", end - start).as_bytes());
-        response.extend_from_slice(&bytes[start..end]);
-        response.extend_from_slice(b"\r\n");
+        let end = end.min(bytes.len()).max(start);
+        if end == start {
+            continue;
+        }
+        let mut frame = format!("{:x}\r\n", end - start).into_bytes();
+        frame.extend_from_slice(&bytes[start..end]);
+        frame.extend_from_slice(b"\r\n");
+        frames.push(frame);
         start = end;
     }
-    response.extend_from_slice(b"0\r\n\r\n");
-    response
+    frames.push(b"0\r\n\r\n".to_vec());
+    frames
 }
 
 /// Start a backend that returns a `Content-Encoding: gzip` body.
@@ -546,6 +570,36 @@ pub(crate) fn read_until_headers_complete(stream: &mut TcpStream) -> String {
     }
 
     String::from_utf8_lossy(&data).into_owned()
+}
+
+/// Read one request fully: its headers plus exactly its `Content-Length`
+/// body. A handler that closes with request bytes still unread makes the
+/// kernel send an RST, which can destroy response bytes the peer has not
+/// read yet; draining first keeps the close graceful.
+pub(crate) fn read_request_fully(stream: &mut TcpStream) -> String {
+    let mut data = Vec::new();
+    let mut buf = [0_u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&data).into_owned(),
+            Ok(count) => data.extend_from_slice(&buf[..count]),
+        }
+    };
+
+    let head = String::from_utf8_lossy(&data).into_owned();
+    let length = parse_content_length(&head);
+    let mut body = data.len() - header_end;
+    while body < length {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => body += count,
+        }
+    }
+    head
 }
 
 /// Extract Content-Length from raw HTTP headers.

@@ -326,6 +326,47 @@ async fn a_read_only_report_falls_back_to_the_whole_body_under_a_neighbors_strea
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear setup + the per-chunk streaming loop + the end-of-stream report"
+)]
+async fn a_read_only_scan_reassembles_usage_split_across_stream_chunks() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-read-only-split", &token_policy("{}"));
+    let policy = PolicyFilter::new(filter_config(path), None).unwrap();
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit(&policy, &mut ctx).await;
+    ctx.upstream_reached = true;
+    ctx.response_header = Some(&mut response);
+    let _head = policy.on_response(&mut ctx).await.unwrap();
+
+    let (head, rest) = WITH_USAGE.split_at(30);
+    let (middle, tail) = rest.split_at(94 - 30);
+    for piece in [head, middle, tail] {
+        let mut chunk = Some(Bytes::from_static(piece.as_bytes()));
+        let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        assert_eq!(
+            chunk.as_deref(),
+            Some(piece.as_bytes()),
+            "the scan is an observer: a streamed chunk passes through untouched"
+        );
+    }
+
+    let mut end = Some(Bytes::new());
+    let action = policy.on_response_body(&mut ctx, &mut end, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert_eq!(
+        reports(&calls),
+        ["tokens=60 status=200"],
+        "the scan reassembled `usage` from chunks that cut inside its key name and \
+         inside the total_tokens value, as a streaming socket would"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_response_that_owes_no_report_sends_none_at_end_of_stream() {
     let (_dir, path, calls) = recorded_policy("test/or-eos-not-due", &token_policy("{}"));
     let outcome = respond_with_body(&filter(path), Head::json(500), Tail::buffered(WITH_USAGE)).await;
