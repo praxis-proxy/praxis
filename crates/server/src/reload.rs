@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -45,6 +46,65 @@ use crate::{
 
 /// Result of accessing live reload state or publishing a staged generation.
 type ReloadResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Why a reload failed, split by whether retrying the same bytes can help.
+///
+/// The watcher folds this into its backoff state: a [`Transient`] failure
+/// keeps the edit pending under exponential backoff, while
+/// [`ReloadError::RestartRequired`] is recorded as the seen baseline so the watcher waits
+/// for the next watched-file edit instead of looping on the timer.
+///
+/// [`Transient`]: ReloadError::Transient
+#[derive(Debug)]
+pub(crate) enum ReloadError {
+    /// Retryable failure: a pipeline build error, a service `OverlapLimit`
+    /// while a retiring instance drains, a `StartupFailed` blip, or a file
+    /// read race. The same edit may succeed once the cause resolves.
+    Transient(Box<dyn std::error::Error + Send + Sync>),
+    /// Non-retryable rejection: the config demands a process restart (a
+    /// restart-only topology or protocol change, a retained listener's
+    /// service transition). No retry of the same content can succeed; only
+    /// an operator edit or a restart changes the outcome.
+    RestartRequired(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl std::fmt::Display for ReloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReloadError::Transient(error) | ReloadError::RestartRequired(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ReloadError::Transient(error) | ReloadError::RestartRequired(error) => error.source(),
+        }
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for ReloadError {
+    /// Classify a boxed failure: a service-registry `RestartRequired` is
+    /// permanent, everything else retries.
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        if error
+            .downcast_ref::<praxis_filter::ServiceError>()
+            .is_some_and(|service_error| matches!(service_error, praxis_filter::ServiceError::RestartRequired { .. }))
+        {
+            return ReloadError::RestartRequired(error);
+        }
+        ReloadError::Transient(error)
+    }
+}
+
+impl From<std::io::Error> for ReloadError {
+    /// Filesystem failures are transient: a read race between the watcher
+    /// and a writer resolves on retry.
+    fn from(error: std::io::Error) -> Self {
+        ReloadError::Transient(Box::new(error))
+    }
+}
 
 /// Access live state only outside downstream pipeline construction.
 pub(crate) trait ReloadTarget {
@@ -185,21 +245,32 @@ pub(crate) async fn prepare_services(
 /// interrupts an in-flight `prepare` `create` when the process exits; an
 /// uncommitted prepared generation rolls back every instance it created.
 ///
-/// On success, cancels old health check tasks and spawns replacements.
+/// On success, cancels old health check tasks and spawns replacements,
+/// and returns the configuration's combined `referenced_files`: the
+/// published pipelines' filter documents together with the validated
+/// `services:` section's [`ServiceFactory::referenced_files`] — the same
+/// list the startup watcher was seeded with — so the watcher can refresh
+/// its directory subscriptions and re-baseline its content hash.
+///
 /// On failure, logs the error and returns `Err` without modifying any
 /// live state.
 ///
 /// # Errors
 ///
-/// Returns an error if the new config fails validation or pipeline
-/// construction, if it changes the protocol of a listener whose handler
-/// is already bound (that change takes effect only on restart), if its
-/// grouped TCP listeners are inconsistent, if it changes or removes a
-/// bound TCP listener's startup-captured settings, if it changes a
-/// bound listener's `forward_proxy` block or removes a listener that has
-/// one, or if the service registry refuses the transition (for example
-/// `RestartRequired` for a retained listener's service). The running
-/// server is unaffected.
+/// Returns [`ReloadError::RestartRequired`] when the new config fails a
+/// restart-only check or the service registry refuses the transition: a
+/// protocol switch on a listener whose handler is already bound, grouped
+/// TCP listeners that are inconsistent or that change or remove a bound
+/// listener's startup-captured settings, a UDP listener whose captured
+/// settings changed, a changed or removed `forward_proxy` block on a
+/// bound listener, or (for example) `RestartRequired` for a retained
+/// listener's service or a single-instance live restart. Returns
+/// [`ReloadError::Transient`] when the new config fails validation or
+/// pipeline construction, or when the service registry hits
+/// `OverlapLimit` while a retiring instance drains. The running server is
+/// unaffected either way.
+///
+/// [`ServiceFactory::referenced_files`]: praxis_filter::ServiceFactory::referenced_files
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -224,13 +295,15 @@ pub(crate) async fn reload_pipelines(
     job_handle: Option<&praxis_filter::jobs::JobHandle>,
     service_registry: &Arc<ServiceRegistrySlot>,
     watcher_shutdown: &CancellationToken,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<PathBuf>, ReloadError> {
     info!("building new pipelines from reloaded config");
 
     // Step 1: reject restart-only changes, then carry the service
     // references of retained listeners (bound but absent from the new
     // config) forward from the live serving snapshot, and note which
     // configured listeners actually have a bound handler to serve them.
+    // Every rejection here is a property of the config bytes themselves,
+    // so they classify as restart-required: no retry can succeed.
     let (retained_refs, bound_listeners) = live
         .with_live(|live| {
             reject_protocol_changes(new_config, live)?;
@@ -244,6 +317,7 @@ pub(crate) async fn reload_pipelines(
                 bound_listeners,
             ))
         })
+        .map_err(ReloadError::RestartRequired)
         .inspect_err(|error| error!(%error, "config reload rejected; live state unchanged"))?;
 
     // A retained listener keeps serving its old pipeline, so the services it
@@ -253,9 +327,13 @@ pub(crate) async fn reload_pipelines(
         .iter()
         .find(|service| !new_config.services.instances.contains_key(*service))
     {
-        return Err(Box::new(praxis_filter::ServiceError::RestartRequired {
-            reason: format!("service '{service}' is referenced by a retained listener; removing it requires a restart"),
-        }));
+        return Err(ReloadError::RestartRequired(Box::new(
+            praxis_filter::ServiceError::RestartRequired {
+                reason: format!(
+                    "service '{service}' is referenced by a retained listener; removing it requires a restart"
+                ),
+            },
+        )));
     }
 
     let new_ceiling = new_config
@@ -287,9 +365,13 @@ pub(crate) async fn reload_pipelines(
         Ok(candidate) => candidate,
         Err(err) => {
             error!(error = %err, "config reload failed: pipeline build error");
-            return Err(err);
+            return Err(err.into());
         },
     };
+
+    // Service credential files join the post-reload watch list; captured
+    // here because `validated` moves into `prepare` below.
+    let service_referenced_files = validated.referenced_files();
 
     // An unbound listener (new in the YAML, no bound handler until restart)
     // neither starts the services it references nor enters the usage ledger:
@@ -439,10 +521,14 @@ pub(crate) async fn reload_pipelines(
             )));
 
             health.commit(health_shutdown);
-            Ok((swapped, skipped, carried, retired))
+            // The published snapshot's documents — including retained
+            // listeners' pipelines — are the post-reload watch baseline's
+            // filter half.
+            let referenced = live.referenced_files();
+            Ok((swapped, skipped, carried, retired, referenced))
         })
     };
-    let (swapped, skipped, carried, retired) = match log_level {
+    let (swapped, skipped, carried, retired, pipeline_documents) = match log_level {
         Some(log_level) => log_level.refresh_baseline_with(new_config, publish)?,
         None => publish()?,
     };
@@ -465,7 +551,10 @@ pub(crate) async fn reload_pipelines(
         services.commit_and_retire(prepared);
     }
     info!(swapped = ?swapped, skipped = ?skipped, "config reload complete");
-    Ok(())
+    Ok(crate::watcher::merged_referenced_files(
+        pipeline_documents,
+        service_referenced_files,
+    ))
 }
 
 /// Services referenced by listeners this reload retains: bound at startup
@@ -1030,25 +1119,28 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(super::reload_pipelines(
-            new_config,
-            old_config,
-            registry,
-            live,
-            listener_meta,
-            cluster_meta,
-            health_shutdown,
-            health_lifecycle,
-            kv_stores,
-            session_stores,
-            slow_start_registry,
-            subrequest_client,
-            log_level,
-            composition,
-            job_handle,
-            &slot,
-            &token,
-        ))
+        runtime
+            .block_on(super::reload_pipelines(
+                new_config,
+                old_config,
+                registry,
+                live,
+                listener_meta,
+                cluster_meta,
+                health_shutdown,
+                health_lifecycle,
+                kv_stores,
+                session_stores,
+                slow_start_registry,
+                subrequest_client,
+                log_level,
+                composition,
+                job_handle,
+                &slot,
+                &token,
+            ))
+            .map(|_| ())
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
     }
 
     /// A marker resource a composed extension injects into per-request state.
@@ -4753,6 +4845,8 @@ filter_chains:
             &CancellationToken::new(),
         )
         .await
+        .map(|_| ())
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
     }
 
     fn health_checked_config() -> Config {

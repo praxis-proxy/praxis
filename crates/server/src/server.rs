@@ -759,6 +759,11 @@ struct ServerState {
     /// `services:` section never spawns the dedicated runtime thread.
     service_registry: Arc<ServiceRegistrySlot>,
 
+    /// Service `referenced_files` from the startup candidate's validated
+    /// `services:` section, watched alongside filter documents so rotating
+    /// a credential file triggers a reload.
+    service_referenced_files: Vec<PathBuf>,
+
     /// Runtime log-level overlay state for admin API and reload.
     log_level: Option<Arc<LogLevelState>>,
 
@@ -896,6 +901,11 @@ fn build_server_state(
         None,
     )?;
 
+    // Service credential files join the startup watch set alongside filter
+    // documents; captured here because `validated` moves into `prepare`
+    // below.
+    let service_referenced_files = candidate.validated.referenced_files();
+
     // Steps 2–3: provision the first service generation (startup migrations
     // run exactly once, before any instance starts), prepare it, and
     // activate every prepared pipeline against the candidate generation. A
@@ -991,6 +1001,7 @@ fn build_server_state(
         health_registry: candidate.health_registry,
         tasks: Some(tasks),
         service_registry,
+        service_referenced_files,
         log_level,
         pipeline_composition,
     };
@@ -1103,10 +1114,11 @@ where
 /// Spawn the config file watcher for hot reload if a config path is available.
 ///
 /// The watcher monitors the config file and all referenced documents (external filter configs,
-/// policy files, etc.), debounces writes, validates the new config, rebuilds pipelines, and
-/// swaps them atomically via `ArcSwap` so in-flight requests see one consistent generation.
-/// Listener topology changes cannot be applied dynamically and are logged as warnings; a
-/// protocol switch on a bound listener rejects the whole reload.
+/// policy files, and service credential files declared via `referenced_files`), debounces writes,
+/// validates the new config, rebuilds pipelines, and swaps them atomically via `ArcSwap` so
+/// in-flight requests see one consistent generation. Listener topology changes cannot be applied
+/// dynamically and are logged as warnings; a protocol switch on a bound listener rejects the whole
+/// reload.
 #[cfg(feature = "config-reload")]
 fn spawn_watcher(
     config_file: Option<ConfigFile>,
@@ -1178,7 +1190,11 @@ fn watcher_params(
     // Documents the configured filters read, asked of the pipelines that were just
     // built rather than reconstructed here: building a filter to interrogate it
     // would load its document and open network connections as a side effect.
-    let referenced_files = state.pipelines.referenced_files();
+    // Service `referenced_files` join them, so rotating a credential file a
+    // service declared at startup is watched and hashed the same way a policy
+    // document is.
+    let referenced_files =
+        crate::watcher::merged_referenced_files(state.pipelines.referenced_files(), state.service_referenced_files);
 
     // The startup hash must cover the same set the reload gate covers, or the first
     // event after startup would see a hash mismatch that is an artifact of the two
@@ -3258,6 +3274,8 @@ filter_chains:
             &CancellationToken::new(),
         )
         .await
+        .map(|_| ())
+        .map_err(|error| -> StartupError { Box::new(error) })
     }
 
     /// A config with no `services:` section creates no `ServiceRuntime` OS
