@@ -93,6 +93,12 @@ path = "benches/token_bucket.rs"
 harness = false
 
 [[bench]]
+name = "usage_scan"
+path = "benches/usage_scan.rs"
+harness = false
+required-features = ["policy-builtins"]
+
+[[bench]]
 name = "tls_sni"
 path = "benches/tls_sni.rs"
 harness = false
