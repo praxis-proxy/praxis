@@ -317,8 +317,9 @@ When a request fails over:
   `failure_mode: open` the connection continues on the fallback instead.
 - An endpoint pinned by `sticky_sessions` for the primary is ignored for that
   request, even with `failover: false`. If the fallback has its own sticky
-  config, it records the endpoint that served in its own store, but that
-  record does not pin later requests during the outage, because
+  config, it records the endpoint that served in its own store, unless the
+  session is already pinned to a healthy endpoint of the fallback. Neither
+  pins later requests during the outage, because
   `sticky_sessions` looks up the routed primary's pin. The fallback reads
   the session key with its own config (its `cookie_name` or `header_name`),
   never the key read for the primary. Give the fallback

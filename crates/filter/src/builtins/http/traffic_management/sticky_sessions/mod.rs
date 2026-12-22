@@ -214,6 +214,34 @@ impl StickySessionsFilter {
             .unwrap_or(true)
     }
 
+    /// The endpoint to bind `session_key` to after `served` answered.
+    ///
+    /// Normally `served`. A failover never looks up the fallback's pins, so its
+    /// endpoint says nothing about the session's own: that pin stays while its
+    /// endpoint is known to be healthy.
+    fn endpoint_to_bind(
+        ctx: &HttpFilterContext<'_>,
+        store: &SessionStore,
+        cluster: &str,
+        session_key: &str,
+        served: &Arc<str>,
+    ) -> Arc<str> {
+        let failed_over = ctx
+            .extensions
+            .get::<FailoverOrigin>()
+            .is_some_and(|origin| origin.fallback.as_ref() == cluster);
+        failed_over
+            .then(|| store.get(session_key))
+            .flatten()
+            .filter(|pinned| {
+                ctx.health_registry
+                    .and_then(|registry| registry.get(cluster))
+                    .and_then(|state| state.endpoints().get(state.endpoint_index(pinned)?))
+                    .is_some_and(praxis_core::health::EndpointHealth::is_healthy)
+            })
+            .unwrap_or_else(|| Arc::clone(served))
+    }
+
     /// Try to route to an existing pinned endpoint for the given session.
     ///
     /// Returns `true` if the request was routed (caller should short-circuit),
@@ -272,7 +300,10 @@ impl StickySessionsFilter {
             .filter(|key| store.get(key).is_some())
             .unwrap_or_else(|| Cow::Owned(generate_session_id()));
 
-        store.put(&session_key, Arc::clone(endpoint));
+        store.put(
+            &session_key,
+            Self::endpoint_to_bind(ctx, store, cluster_name, &session_key, endpoint),
+        );
 
         let default_attrs;
         let cookie_attrs = if let Some(attrs) = cfg.persistence.cookie_attributes() {
@@ -353,6 +384,7 @@ impl StickySessionsFilter {
         if let Some(session_key) = Self::request_session_key(cfg, ctx, cluster_name)
             && let Some(current) = store.get(&session_key)
             && current != *endpoint
+            && current != Self::endpoint_to_bind(ctx, store, cluster_name, &session_key, endpoint)
         {
             debug!(
                 session_id = %session_key,
@@ -381,7 +413,10 @@ impl StickySessionsFilter {
         if !ctx.upstream_reached || !forwarded_to_endpoint {
             return;
         }
-        store.put(&session_key, Arc::clone(endpoint));
+        store.put(
+            &session_key,
+            Self::endpoint_to_bind(ctx, store, cluster_name, &session_key, endpoint),
+        );
     }
 }
 

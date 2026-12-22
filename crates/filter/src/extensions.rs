@@ -574,10 +574,6 @@ impl RequestExtensions {
 
 /// The clusters of a health-based failover. Keep the interned names
 /// available to later filters even when the metadata map is full.
-#[cfg_attr(
-    not(feature = "fallback-cluster"),
-    expect(dead_code, reason = "the backup is read only where failover can happen")
-)]
 pub(crate) struct FailoverOrigin {
     /// The unhealthy cluster the router selected.
     pub(crate) routed: Arc<str>,

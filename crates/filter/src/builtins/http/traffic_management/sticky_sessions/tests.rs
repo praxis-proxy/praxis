@@ -1445,6 +1445,37 @@ mod failover {
     }
 
     #[tokio::test]
+    async fn failover_keeps_a_backup_session_pinned_to_a_healthy_endpoint() {
+        const OTHER: &str = "10.0.1.2:80";
+        let headers = [("cookie", "backup_session=b-1"), ("x-backup-session", "b-1")];
+        for backup in [
+            "type: cookie, cookie_name: backup_session",
+            "type: learn, cookie_name: backup_session",
+            "type: header, header_name: x-backup-session",
+        ] {
+            for (endpoints, down, bound) in [
+                (&[BACKUP, OTHER][..], &[][..], OTHER),
+                (&[BACKUP, OTHER][..], &[1][..], BACKUP),
+                (&[BACKUP][..], &[][..], BACKUP),
+            ] {
+                let harness = Harness::with_backup_session(backup, "b-1", OTHER);
+                let health = multi_health_registry(&[("primary", &[P1, P2], &[0, 1]), ("backup", endpoints, down)]);
+
+                harness
+                    .exchange(&health, &headers, None)
+                    .await
+                    .assert_served_by_backup();
+
+                assert_eq!(
+                    harness.binding("backup", "b-1").as_deref(),
+                    Some(bound),
+                    "{backup}: endpoints {endpoints:?}, down {down:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn fallback_without_sticky_config_pins_nothing() {
         let harness = Harness::new(
             "
@@ -1540,6 +1571,21 @@ mod failover {
                 pipeline: FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).unwrap(),
                 stores: Arc::new(SessionStoreRegistry::new()),
             }
+        }
+
+        /// Build the pipeline with `backup` as the fallback's persistence
+        /// settings and its session `key` already pinned to `endpoint`.
+        fn with_backup_session(backup: &str, key: &str, endpoint: &str) -> Self {
+            let harness = Self::new(&format!(
+                "
+    - {{ name: primary, type: cookie, cookie_name: primary_session, storage: local }}
+    - {{ name: backup, {backup}, storage: local, max_entries: 100, ttl_secs: 3600 }}"
+            ));
+            harness
+                .stores
+                .get_or_create("backup", 100, Duration::from_secs(3600), config::EvictionPolicy::Lru)
+                .put(key, Arc::from(endpoint));
+            harness
         }
 
         /// Run one request and response through the pipeline. The upstream
