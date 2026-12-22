@@ -13,12 +13,22 @@
 //! the `_under_read_only` variants repeat the same scenarios with the
 //! example's `body_access` overridden, proving the incremental scan resolves
 //! the same usage over a real, arbitrarily chunked socket.
+//!
+//! Two further scenarios pin the `read_only` contract: a `json_body` neighbor
+//! that buffers and rewrites the response still redacts every chunk while the
+//! report settles the tokens from the rewritten body, and a response that
+//! owes no report (a non-2xx) is delivered byte for byte and chunk for chunk
+//! as through a policy without the `ratelimit.llm_output` hook. A neighbor
+//! that removes `usage` instead leaves the report on `missing_usage_charge`,
+//! proving the report reads the neighbor's rewritten body, not the bytes the
+//! backend sent.
 
 use std::{collections::HashMap, sync::atomic::Ordering};
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    example_config_path, free_port, http_send, parse_status, patch_yaml, start_proxy, start_request_counting_backend,
+    example_config_path, free_port, http_send, parse_body, parse_status, patch_yaml, start_chunked_response_backend,
+    start_proxy, start_request_counting_backend,
 };
 
 // -----------------------------------------------------------------------------
@@ -34,6 +44,13 @@ const NO_USAGE: &str = r#"{"model":"gpt-4o","choices":[]}"#;
 
 /// A completion that reports zero tokens.
 const ZERO_USAGE: &str = r#"{"model":"gpt-4o","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#;
+
+/// A completion that also carries a field a `json_body` neighbor redacts.
+const REDACTED_NEIGHBOR_TOKENS: &str =
+    r#"{"model":"gpt-4o","internal":"drop-me","usage":{"prompt_tokens":10,"completion_tokens":50,"total_tokens":60}}"#;
+
+/// An upstream error body: a response that owes no report.
+const UPSTREAM_ERROR: &str = r#"{"error":"upstream exploded","detail":"boom"}"#;
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -116,6 +133,97 @@ fn policy_llm_token_rate_limit_charges_the_fallback_under_read_only_when_the_res
     assert_fallback_charged(ZERO_USAGE, "read_only");
 }
 
+#[test]
+fn policy_llm_token_rate_limit_redacts_every_chunk_beside_json_body_and_still_reports() {
+    let backend = start_chunked_response_backend("HTTP/1.1 200 OK", REDACTED_NEIGHBOR_TOKENS, &[30, 80]);
+    let proxy = start_proxy(&load_example_with_removing_neighbor(
+        free_port(),
+        backend.port(),
+        &["/internal"],
+    ));
+
+    for attempt in 1..=2 {
+        let raw = send(proxy.addr(), "gpt-4o");
+        assert_eq!(parse_status(&raw), 200, "attempt {attempt} is under the budget: {raw}");
+        assert!(
+            !raw.contains("drop-me"),
+            "no chunk of the response carries the field the neighbor removes: {raw}"
+        );
+        let redacted: serde_json::Value = serde_json::from_str(&parse_body(&raw))
+            .unwrap_or_else(|e| panic!("the redacted response is still valid JSON: {raw}: {e}"));
+        assert!(redacted.get("internal").is_none(), "json_body removed /internal: {raw}");
+        assert_eq!(
+            redacted["usage"]["total_tokens"], 60,
+            "the usage the report scans survives the neighbor's rewrite: {raw}"
+        );
+    }
+
+    let denied = send(proxy.addr(), "gpt-4o");
+    assert_eq!(
+        parse_status(&denied),
+        429,
+        "the report settled the tokens from the neighbor's rewritten body: {denied}"
+    );
+}
+
+#[test]
+fn policy_llm_token_rate_limit_charges_the_fallback_when_a_neighbor_removes_usage() {
+    let backend = start_chunked_response_backend("HTTP/1.1 200 OK", SIXTY_TOKENS, &[30, 80]);
+    let proxy = start_proxy(&load_example_with_removing_neighbor(
+        free_port(),
+        backend.port(),
+        &["/usage"],
+    ));
+
+    let first = send(proxy.addr(), "gpt-4o");
+    assert_eq!(
+        parse_status(&first),
+        200,
+        "the first request is under the budget: {first}"
+    );
+    let rewritten: serde_json::Value = serde_json::from_str(&parse_body(&first))
+        .unwrap_or_else(|e| panic!("the response is still valid JSON: {first}: {e}"));
+    assert!(rewritten.get("usage").is_none(), "the neighbor removed /usage: {first}");
+
+    let second = send(proxy.addr(), "gpt-4o");
+    assert_eq!(
+        parse_status(&second),
+        429,
+        "the report read the neighbor's rewritten body and charged missing_usage_charge, not \
+         the 60 tokens the original body carried: {second}"
+    );
+}
+
+#[test]
+fn policy_llm_token_rate_limit_delivers_a_response_owing_no_report_byte_for_byte() {
+    let backend = start_chunked_response_backend("HTTP/1.1 500 Internal Server Error", UPSTREAM_ERROR, &[20]);
+    let baseline = start_proxy(&load_example_with_fixture(
+        free_port(),
+        backend.port(),
+        "llm-rate-limit-policy.yaml",
+        "read_only",
+    ));
+    let treatment = start_proxy(&load_example_with_body_access(free_port(), backend.port(), "read_only"));
+
+    let expected = send(baseline.addr(), "gpt-4o");
+    assert_eq!(
+        parse_status(&expected),
+        500,
+        "the baseline pipeline passes the upstream error through: {expected}"
+    );
+    let actual = send(treatment.addr(), "gpt-4o");
+    assert_eq!(
+        parse_status(&actual),
+        500,
+        "the non-2xx response is passed through rather than reported on: {actual}"
+    );
+    assert_eq!(
+        actual, expected,
+        "a response that owes no report is delivered byte for byte and chunk for chunk \
+         as through a policy without the report hook"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -146,23 +254,50 @@ fn load_example(proxy_port: u16, backend_port: u16) -> Config {
     load_example_with_body_access(proxy_port, backend_port, "read_write")
 }
 
+/// Load the example with its policy pointed at `fixture`, and the example's
+/// `body_access: read_write` overridden to `body_access`.
+fn load_example_with_fixture(proxy_port: u16, backend_port: u16, fixture: &str, body_access: &str) -> Config {
+    config_from_example_yaml(&example_yaml_with(fixture, body_access), proxy_port, backend_port)
+}
+
 /// Load the example with its policy pointed at the fixture, and the
 /// example's `body_access: read_write` overridden to `body_access`.
 fn load_example_with_body_access(proxy_port: u16, backend_port: u16, body_access: &str) -> Config {
-    let example_path = example_config_path("security/policy-llm-token-rate-limit.yaml");
-    let policy_path = format!(
-        "{}/fixtures/llm-token-rate-limit-policy.yaml",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let raw = std::fs::read_to_string(&example_path).unwrap_or_else(|e| panic!("read {example_path}: {e}"));
-    let with_policy = raw
-        .replace("/etc/praxis/llm-token-rate-limit-policy.yaml", &policy_path)
-        .replace("body_access: read_write", &format!("body_access: {body_access}"));
-    let patched = patch_yaml(
-        &with_policy,
+    load_example_with_fixture(
         proxy_port,
-        &HashMap::from([("127.0.0.1:3000", backend_port)]),
-    );
+        backend_port,
+        "llm-token-rate-limit-policy.yaml",
+        body_access,
+    )
+}
+
+/// Load the example under `read_only` with a `json_body` neighbor listed after
+/// `policy`, so it buffers the response and removes `pointers` before the
+/// report reads the rewritten body.
+fn load_example_with_removing_neighbor(proxy_port: u16, backend_port: u16, pointers: &[&str]) -> Config {
+    let removals = pointers
+        .iter()
+        .map(|pointer| format!("          - {pointer}\n"))
+        .collect::<String>();
+    let neighbor = format!("      - filter: json_body\n        response_remove:\n{removals}\n      - filter: router");
+    let yaml =
+        example_yaml_with("llm-token-rate-limit-policy.yaml", "read_only").replace("      - filter: router", &neighbor);
+    config_from_example_yaml(&yaml, proxy_port, backend_port)
+}
+
+/// The example's YAML with its policy path pointed at `fixture` and its
+/// `body_access` set to `body_access`.
+fn example_yaml_with(fixture: &str, body_access: &str) -> String {
+    let example_path = example_config_path("security/policy-llm-token-rate-limit.yaml");
+    let policy_path = format!("{}/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+    let raw = std::fs::read_to_string(&example_path).unwrap_or_else(|e| panic!("read {example_path}: {e}"));
+    raw.replace("/etc/praxis/llm-token-rate-limit-policy.yaml", &policy_path)
+        .replace("body_access: read_write", &format!("body_access: {body_access}"))
+}
+
+/// Parse the example's YAML with its listener and backend addresses patched.
+fn config_from_example_yaml(yaml: &str, proxy_port: u16, backend_port: u16) -> Config {
+    let patched = patch_yaml(yaml, proxy_port, &HashMap::from([("127.0.0.1:3000", backend_port)]));
     Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse security/policy-llm-token-rate-limit.yaml: {e}"))
 }
 

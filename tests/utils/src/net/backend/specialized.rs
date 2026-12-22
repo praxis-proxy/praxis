@@ -253,6 +253,47 @@ pub fn start_request_counting_backend(body: &str) -> (BackendGuard, Arc<AtomicUs
     (guard, hits)
 }
 
+/// Start a backend that answers every request with `status_line` and `body`
+/// as a chunked response, splitting `body` at the ascending byte offsets in
+/// `cuts`. The chunk boundaries are fixed, so tests can pin them.
+///
+/// # Panics
+///
+/// Panics if the server fails to bind, or if `cuts` is not ascending or falls
+/// outside `body`.
+pub fn start_chunked_response_backend(status_line: &str, body: &str, cuts: &[usize]) -> BackendGuard {
+    let response = chunked_response(status_line, body, cuts);
+    spawn_tcp_server_with_shutdown(move |mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _headers = read_until_headers_complete(&mut stream);
+        let _sent = stream.write_all(&response);
+    })
+}
+
+/// Encode `status_line` and `body` as a chunked response with a chunk boundary
+/// at each offset in `cuts` (which must be ascending and inside `body`).
+fn chunked_response(status_line: &str, body: &str, cuts: &[usize]) -> Vec<u8> {
+    let bytes = body.as_bytes();
+    let mut response = format!(
+        "{status_line}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let mut start = 0;
+    for end in cuts.iter().copied().chain(std::iter::once(bytes.len())) {
+        assert!(
+            start <= end && end <= bytes.len(),
+            "chunk cuts must be ascending and within the body"
+        );
+        response.extend_from_slice(format!("{:x}\r\n", end - start).as_bytes());
+        response.extend_from_slice(&bytes[start..end]);
+        response.extend_from_slice(b"\r\n");
+        start = end;
+    }
+    response.extend_from_slice(b"0\r\n\r\n");
+    response
+}
+
 /// Start a backend that returns a `Content-Encoding: gzip` body.
 ///
 /// # Panics
