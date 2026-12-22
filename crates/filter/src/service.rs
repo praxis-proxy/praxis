@@ -26,15 +26,22 @@
 )]
 
 pub mod cleanup;
+pub mod factory;
 pub mod handle;
 pub mod health;
 pub mod lease;
+pub mod registry_validate;
 pub mod runtime;
 pub mod stop;
 
 pub use cleanup::ServiceCtx;
+pub use factory::{
+    ConfigChange, MAX_SERVICE_DEPTH, NamespaceKey, ServiceDeps, ServiceError, ServiceFactory, ServiceFactoryRegistry,
+    StartupMigration,
+};
 pub use handle::{BoxFuture, Service, ServiceHandle, ServiceNotActive, ServiceRef};
 pub use health::{HealthFreshness, HealthSnapshot, ServiceHealth, ServiceReason};
 pub use lease::ServiceLease;
+pub use registry_validate::ValidatedServices;
 pub use runtime::{RuntimeMode, ServiceRuntime};
 pub use stop::{StopContext, StopError, StopOutcome};

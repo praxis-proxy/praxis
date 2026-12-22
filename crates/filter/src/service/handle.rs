@@ -17,13 +17,19 @@
 //! [`StopContext`] bounded by the instance's stop budget.
 
 use std::{
+    any::{TypeId, type_name},
+    collections::BTreeSet,
     ops::Deref,
     pin::Pin,
     sync::{Arc, OnceLock},
     time::Instant,
 };
 
+use parking_lot::Mutex;
+
 use super::{
+    cleanup::CleanupScope,
+    factory::{ErasedService, ErasedStopFn, HealthProbe, LivePayload},
     health::{HealthModel, HealthSnapshot, ServiceHealth},
     lease::{LeaseTracker, ServiceLease},
     stop::{StopContext, StopError},
@@ -121,6 +127,33 @@ impl<T: Send + Sync + 'static> Service<T> {
         this
     }
 
+    /// Erase into the registry's type-erased instance form
+    /// (crate-internal).
+    ///
+    /// Repackages the built service for the registry: the payload, its
+    /// health probe, and the type-erased stop hook become the
+    /// [`LivePayload`]; the lease tracker (initial instance lease dropped,
+    /// so `wait_drained` only waits for minted handles) and the instance's
+    /// cleanup scope move to the [`ErasedService`]. The registry owns stop
+    /// execution and payload clearing at retirement.
+    pub(crate) fn erase(self, factory_id: &'static str, cleanup: CleanupScope) -> ErasedService {
+        let Self { inner, health, stop } = self;
+        let probe = health.into_probe(Arc::clone(&inner));
+        let stop = erase_stop(stop, Arc::clone(&inner));
+        let (tracker, initial_lease) = LeaseTracker::new();
+        drop(initial_lease);
+        ErasedService {
+            payload: Mutex::new(Some(LivePayload { inner, probe, stop })),
+            cleanup,
+            tracker,
+            type_id: TypeId::of::<T>(),
+            type_name: type_name::<T>(),
+            factory_id,
+            factory_config: None,
+            dependencies: BTreeSet::new(),
+        }
+    }
+
     /// Activate: take the instance lease and split off the request-path
     /// handle.
     ///
@@ -140,6 +173,15 @@ impl<T: Send + Sync + 'static> Service<T> {
             stop,
         )
     }
+}
+
+/// Type-erase a stop hook: the payload moves into the closure so the
+/// registry can run the hook without knowing `T`.
+fn erase_stop<T: Send + Sync + 'static>(stop: Option<StopCallback<T>>, inner: Arc<T>) -> Option<ErasedStopFn> {
+    stop.map(|hook| {
+        let erased: ErasedStopFn = Box::new(move |ctx: StopContext| hook(inner, ctx));
+        erased
+    })
 }
 
 /// The request-path handle to an activated service.
@@ -181,6 +223,19 @@ impl<T: Send + Sync + 'static> Deref for ServiceHandle<T> {
 }
 
 impl<T: Send + Sync + 'static> ServiceHandle<T> {
+    /// Build a handle from erased parts (crate-internal).
+    ///
+    /// The dependency-resolution path: the payload `Arc<T>` and probe come
+    /// from the dependency's [`ErasedService`], and `lease` is an
+    /// additional lease acquired from its tracker.
+    pub(crate) fn from_parts(inner: Arc<T>, probe: HealthProbe, lease: ServiceLease) -> Self {
+        Self {
+            inner,
+            probe,
+            _lease: lease,
+        }
+    }
+
     /// The service's current health and how fresh that answer is.
     #[must_use]
     pub fn snapshot(&self) -> HealthSnapshot {

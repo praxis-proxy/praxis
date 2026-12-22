@@ -19,7 +19,11 @@ use praxis_core::config::ServicePolicy;
 use tokio::{runtime::Handle, task::JoinHandle};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::stop::{StopContext, StopError, StopOutcome, add_clamped_duration, run_stop_with_deadline};
+use super::{
+    factory::{DependencyInstances, ServiceError},
+    handle::ServiceHandle,
+    stop::{StopContext, StopError, StopOutcome, add_clamped_duration, run_stop_with_deadline},
+};
 
 /// Cancellation and drain scope owned by one service instance.
 ///
@@ -157,29 +161,72 @@ impl Drop for CleanupAbortGuard {
 /// The context a service factory receives while its service is created.
 ///
 /// Spawns the service's background tasks into the owning instance's cleanup
-/// scope, observes the instance's cancellation, and — from S1-4 — resolves
-/// declared service dependencies. Cheap to clone; cloned only during service
-/// `create` and background task spawning, never on the request hot path.
+/// scope, observes the instance's cancellation, and resolves the declared
+/// service dependencies through [`Self::service`]. Cheap to clone; cloned
+/// only during service `create` and background task spawning, never on the
+/// request hot path.
 #[derive(Clone)]
 pub struct ServiceCtx {
     /// The instance's cancellation and drain scope.
     cleanup: CleanupScope,
     /// Runtime every spawned task is scheduled onto.
     runtime: Handle,
+    /// Activated dependencies this `create` call may resolve;
+    /// `None` until the registry attaches them.
+    dependencies: Option<Arc<DependencyInstances>>,
 }
 
 impl ServiceCtx {
     /// Build the context for one service instance.
     ///
     /// `cleanup` is the scope the registry later tears down via
-    /// [`CleanupScope::shutdown_and_stop`].
+    /// [`CleanupScope::shutdown_and_stop`]. The registry attaches the
+    /// instance's declared dependencies via [`Self::with_dependencies`]
+    /// right before `create`.
     pub(crate) fn new(runtime: Handle, cleanup: CleanupScope) -> Self {
-        Self { cleanup, runtime }
+        Self {
+            cleanup,
+            runtime,
+            dependencies: None,
+        }
+    }
+
+    /// Attach the activated dependencies for one instance's `create` call
+    /// (crate-internal).
+    ///
+    /// The registry passes exactly the instances this factory declared in
+    /// `validate_config`, already activated in leaf-first order.
+    pub(crate) fn with_dependencies(self, dependencies: DependencyInstances) -> Self {
+        Self {
+            dependencies: Some(Arc::new(dependencies)),
+            ..self
+        }
     }
 
     /// The instance's cleanup scope, for the registry's teardown path.
     pub(crate) fn cleanup(&self) -> &CleanupScope {
         &self.cleanup
+    }
+
+    /// Resolve a declared service dependency to its activated handle.
+    ///
+    /// The handle is capability-isolated and keeps the dependency leased
+    /// until it drops; teardown of the dependency waits for that.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError::UndeclaredDependency`] when no dependency
+    /// table is attached or `name` is not among the declared dependencies
+    /// the registry provided, [`ServiceError::TypeMismatch`] when `B` is
+    /// not the dependency's payload type, and [`ServiceError::Cancelled`]
+    /// when the dependency has been retired and drained.
+    pub fn service<B: Send + Sync + 'static>(&self, name: &str) -> Result<ServiceHandle<B>, ServiceError> {
+        let instance = self
+            .dependencies
+            .as_deref()
+            .and_then(|instances| instances.get(name))
+            .ok_or_else(|| ServiceError::UndeclaredDependency { name: name.to_owned() })?;
+        instance.handle::<B>(name)
     }
 
     /// Spawn a background task belonging to this service instance.
@@ -232,6 +279,7 @@ impl ServiceCtx {
 )]
 mod tests {
     use std::{
+        collections::BTreeMap,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -244,7 +292,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{CleanupScope, ServiceCtx};
-    use crate::service::stop::{StopContext, StopError, StopOutcome};
+    use crate::service::{
+        Service, ServiceError, ServiceHealth,
+        stop::{StopContext, StopError, StopOutcome},
+    };
 
     /// Policy with millisecond-scale budgets so deadline tests run fast.
     fn budget_policy(stop_deadline_ms: u64, grace_ms: u64) -> ServicePolicy {
@@ -424,6 +475,62 @@ mod tests {
         assert!(
             !ran.load(Ordering::SeqCst),
             "post-cancellation task body must never execute"
+        );
+    }
+
+    /// Payload for the dependency-resolution tests.
+    struct UpstreamPool {
+        /// Capacity read through the resolved handle.
+        capacity: u32,
+    }
+
+    /// Payload used to trigger a type mismatch.
+    struct WrongPayload;
+
+    /// Build a context resolving one activated `UpstreamPool` dependency.
+    fn upstream_ctx() -> ServiceCtx {
+        let upstream = Service::new(Arc::new(UpstreamPool { capacity: 7 })).with_state_health(|_| ServiceHealth::Ready);
+        let instances = BTreeMap::from([("pg".to_owned(), Arc::new(upstream.erase("pool", CleanupScope::new())))]);
+        ServiceCtx::new(Handle::current(), CleanupScope::new()).with_dependencies(instances)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_ctx_resolves_declared_dependencies_to_typed_handles() {
+        let ctx = upstream_ctx();
+        let handle = ctx.service::<UpstreamPool>("pg").unwrap();
+        assert_eq!(handle.capacity, 7, "Deref reaches the resolved payload");
+        assert_eq!(
+            handle.health(),
+            ServiceHealth::Ready,
+            "health flows through the minted handle"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_ctx_rejects_undeclared_mistyped_and_tableless_lookups() {
+        let ctx = upstream_ctx();
+        let Err(err) = ctx.service::<UpstreamPool>("undeclared") else {
+            panic!("a name never declared in validate_config must be rejected");
+        };
+        assert!(
+            matches!(err, ServiceError::UndeclaredDependency { .. }),
+            "a name never declared in validate_config is rejected, got: {err:?}"
+        );
+        let Err(err) = ctx.service::<WrongPayload>("pg") else {
+            panic!("resolving with the wrong payload type must be rejected");
+        };
+        assert!(
+            matches!(err, ServiceError::TypeMismatch { .. }),
+            "resolving with the wrong payload type is rejected, got: {err:?}"
+        );
+
+        let bare = ServiceCtx::new(Handle::current(), CleanupScope::new());
+        let Err(err) = bare.service::<UpstreamPool>("pg") else {
+            panic!("a context without a dependency table must reject every lookup");
+        };
+        assert!(
+            matches!(err, ServiceError::UndeclaredDependency { .. }),
+            "a context without a dependency table rejects every lookup, got: {err:?}"
         );
     }
 }
