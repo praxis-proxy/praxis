@@ -33,7 +33,7 @@
 //!
 //! Fail-open deliberately stops short of a captured value's own validity:
 //! within a value the scanner tracks only depth and string boundaries, so
-//! `{"usage":tru}` resolves `usage` to `tru`, and `{"usage":[}}` to `[}`.
+//! `{"usage":nope}` resolves `usage` to `nope`, and `{"usage":[}}` to `[}`.
 //! The caller re-parses each captured span anyway (see "Top level only"),
 //! and a span that fails that parse fails open there, with the same effect
 //! as the field never resolving.
@@ -292,9 +292,12 @@ impl JsonFieldScan {
         match byte {
             b'\\' => {
                 // Keep the backslash itself: an escaped key is never decoded
-                // (see the module's "Known limitations"), and retaining it
-                // guarantees an escaped key can never come out byte-equal to
-                // an unescaped candidate name.
+                // (see the module's "Known limitations"). Retaining it makes
+                // the stored name the encoded spelling, which a decoded
+                // candidate can never equal, and [`match_candidate`] rejects
+                // any name carrying a backslash so the reverse -- a
+                // backslash-spelled candidate matching an escaped key --
+                // cannot happen either.
                 overflowed |= !Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
                 Phase::InKey {
                     escaped: true,
@@ -406,9 +409,13 @@ impl JsonFieldScan {
     ///
     /// An overflowed key (longer than [`MAX_KEY_BYTES`]) matches nothing:
     /// its retained prefix could equal a candidate of exactly the limit
-    /// while its untracked tail makes it a different key.
+    /// while its untracked tail makes it a different key. A key carrying an
+    /// escape sequence matches nothing either, whatever the candidate: the
+    /// retained escape spelling is the *encoded* form, so comparing it
+    /// byte-for-byte would match a candidate spelled with a literal
+    /// backslash to a key whose decoded name is something else entirely.
     fn match_candidate(&self, name: &[u8], overflowed: bool) -> Option<&'static str> {
-        if overflowed {
+        if overflowed || name.contains(&b'\\') {
             return None;
         }
         self.candidates
@@ -752,6 +759,23 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_key_never_matches_a_candidate_with_that_literal_spelling() {
+        const BACKSLASH_N: &[&str] = &[r"a\n"];
+        let wrong_identity = scan_whole(BACKSLASH_N, br#"{"a\n":1}"#);
+        assert!(
+            wrong_identity.is_empty(),
+            "the escaped key decodes to `a` plus a newline, a different field from the candidate \
+             spelled with a literal backslash and `n`, so it must not match"
+        );
+        let decoded_equal = scan_whole(BACKSLASH_N, br#"{"a\\n":1}"#);
+        assert!(
+            decoded_equal.is_empty(),
+            "even a key whose decoded name equals the candidate must not match: escaped keys are \
+             never decoded, so a candidate containing a backslash is unmatchable, period"
+        );
+    }
+
+    #[test]
     fn a_key_longer_than_the_key_cap_never_matches_a_candidate_of_exactly_the_cap() {
         let (candidate, candidates) = key_cap_candidate();
         let key = "a".repeat(MAX_KEY_BYTES + 1);
@@ -932,7 +956,7 @@ mod tests {
     #[test]
     fn a_key_that_is_a_prefix_or_extension_of_a_candidate_never_matches() {
         assert!(
-            scan_whole(USAGE, br#"{"usag":1,"usages":2,"":3}"#).is_empty(),
+            scan_whole(USAGE, br#"{"us":1,"usages":2,"":3}"#).is_empty(),
             "keys must match a candidate exactly, byte for byte"
         );
     }
