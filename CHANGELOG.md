@@ -41,10 +41,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `injects_upstream_credential`, ahead of a load balancer that can fail over,
   and the load balancer answers 503 rather than fail over with a credential
   queued for any other cluster than the fallback. A failed-over request that a
-  later filter moves to a third cluster or another address also gets 503.
-  Validation also rejects a `circuit_breaker` for a routed cluster ahead of such
-  a load balancer, and warns when the breaker covers only the fallback. It
-  rejects `endpoint_selector`, or any filter that declares
+  later filter moves to a third cluster or another address also gets 503. A
+  failed-over TCP connection that a later filter moves, such as `sni_router`, is
+  closed. Validation also rejects a `circuit_breaker` for a routed cluster ahead
+  of such a load balancer, and warns when the breaker covers only the fallback.
+  It rejects `endpoint_selector`, or any filter that declares
   `selects_upstream_endpoint`, after such a load balancer. `sticky_sessions`
   reads the session key with the effective cluster's config after a failover.
 - Experimental `path-normalization` feature: HTTP listeners take

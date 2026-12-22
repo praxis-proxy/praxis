@@ -983,6 +983,87 @@ clusters:
             );
         }
 
+        /// Points the connection at another cluster or address, as
+        /// `sni_router` or a custom filter can.
+        struct MoveConnection(serde_yaml::Value);
+
+        #[async_trait::async_trait]
+        impl TcpFilter for MoveConnection {
+            fn name(&self) -> &'static str {
+                "move_connection"
+            }
+
+            async fn on_connect(&self, ctx: &mut TcpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                if let Some(cluster) = self.0.get("cluster").and_then(|value| value.as_str()) {
+                    ctx.cluster = Some(Arc::from(cluster));
+                }
+                if let Some(address) = self.0.get("address").and_then(|value| value.as_str()) {
+                    ctx.upstream_addr = Some(Cow::Owned(address.to_owned()));
+                }
+                Ok(FilterAction::Continue)
+            }
+        }
+
+        /// Fail over from `primary`, apply `moves`, then pass a second
+        /// balancer that declares `backup` with another endpoint.
+        async fn connect_with_move(moves: &str) -> (FilterAction, Option<String>, Option<String>) {
+            let mut factories = crate::FilterRegistry::with_builtins();
+            factories
+                .register(
+                    "move_connection",
+                    crate::FilterFactory::Tcp(Arc::new(|config| Ok(Box::new(MoveConnection(config.clone()))))),
+                )
+                .unwrap();
+            let mut entries: Vec<praxis_core::config::FilterEntry> = serde_yaml::from_str(&format!(
+                r#"
+- filter: tcp_load_balancer
+  clusters:
+    - {{ name: primary, endpoints: ["10.0.0.1:5432"], fallback_cluster: backup }}
+    - {{ name: backup, endpoints: ["10.0.0.2:5432"] }}
+- {{ filter: move_connection, {moves} }}
+- filter: tcp_load_balancer
+  clusters:
+    - {{ name: backup, endpoints: ["10.9.9.9:5432"] }}
+"#
+            ))
+            .unwrap();
+            let pipeline = crate::FilterPipeline::build(&mut entries, &factories).unwrap();
+            let registry = multi_health_registry(&[
+                ("primary", &["10.0.0.1:5432"], &[0]),
+                ("backup", &["10.0.0.2:5432"], &[]),
+            ]);
+            let mut ctx = make_ctx_with_health("primary", &registry);
+            let action = pipeline.execute_tcp_connect(&mut ctx).await.unwrap();
+            let cluster = ctx.cluster.as_deref().map(str::to_owned);
+            (action, cluster, ctx.upstream_addr.map(Cow::into_owned))
+        }
+
+        #[tokio::test]
+        async fn no_filter_can_move_a_failed_over_connection() {
+            for (moves, served) in [
+                ("cluster: primary", true),
+                ("cluster: backup", true),
+                ("cluster: other", false),
+                ("address: '10.9.9.9:5432'", false),
+            ] {
+                let (action, cluster, upstream) = connect_with_move(moves).await;
+                if served {
+                    assert!(matches!(action, FilterAction::Continue), "{moves}: {action:?}");
+                    assert_eq!(cluster.as_deref(), Some("backup"), "{moves}");
+                    assert_eq!(
+                        upstream.as_deref(),
+                        Some("10.0.0.2:5432"),
+                        "{moves}: the health-checked backup"
+                    );
+                } else {
+                    assert!(
+                        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 503),
+                        "{moves}: {action:?}"
+                    );
+                }
+            }
+        }
+
         #[tokio::test]
         async fn a_later_balancer_keeps_the_backup_endpoint() {
             let first = TcpLoadBalancerFilter::new(&[

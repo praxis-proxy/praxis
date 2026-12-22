@@ -150,6 +150,12 @@ impl TcpLbSelection {
         }
     }
 
+    /// The cluster the endpoint was selected from.
+    #[cfg(feature = "fallback-cluster")]
+    pub(crate) const fn cluster(&self) -> &Arc<str> {
+        &self.cluster
+    }
+
     /// Does this claim still describe the upstream selected for the connection?
     pub(crate) fn matches(&self, cluster: &str, address: Option<&str>) -> bool {
         self.cluster.as_ref() == cluster && Some(self.endpoint.as_ref()) == address

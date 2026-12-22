@@ -300,11 +300,13 @@ pass it without being counted.
 
 When a request fails over:
 
-- The request stays on the endpoint and cluster it failed over to. Praxis
-  checks this after every filter. A filter that routes it to the primary again,
-  such as a branch that runs the `router` twice, leaves it on the fallback. One
-  that moves it to any other cluster or address gets the request refused with
-  503. A later `tcp_load_balancer` likewise keeps the endpoint already chosen.
+- The request or connection stays on the endpoint and cluster it failed over
+  to. Praxis checks this after every filter, for HTTP and TCP. A filter that
+  routes it to the primary again, such as a branch that runs the `router`
+  twice, leaves it on the fallback. One that moves it to any other cluster or
+  address, such as a later `sni_router`, gets an HTTP request refused with 503
+  and a TCP connection closed. A later `tcp_load_balancer` keeps the endpoint
+  already chosen.
 - An endpoint pinned by `sticky_sessions` for the primary is ignored for that
   request, even with `failover: false`. If the fallback has its own sticky
   config, it records the endpoint that served in its own store, but that
