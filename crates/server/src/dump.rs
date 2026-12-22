@@ -9,7 +9,10 @@ use praxis_core::config::{
     ChainRef, Config, FailureMode, FilterEntry, is_credential_header_name, redact_condition_headers,
     redact_response_condition_headers,
 };
+use praxis_filter::{ServiceFactoryRegistry, ValidatedServices};
 use serde::Serialize;
+
+use crate::composition::ServerComposition;
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -95,17 +98,21 @@ pub(crate) struct ResolvedFilterDump {
 ///
 /// Known sensitive values are redacted before inclusion in the dump:
 /// credential-injection literals, the field names in `SENSITIVE_FIELD_NAMES`,
-/// and sensitive header values. Redaction is name-based and
-/// best-effort — it cannot cover every custom secret field, so dump output
-/// should still be reviewed before sharing.
+/// and sensitive header values. Service instance configs go through the
+/// fail-closed two-pass redaction (`ServiceFactory::redact_config` followed
+/// by the structure-preserving leaf walk — see `redact_secrets`).
+/// Redaction is name-based and best-effort — it cannot cover every custom
+/// secret field, so dump output should still be reviewed before sharing.
 ///
 /// # Errors
 ///
 /// Returns an error if a listener references a chain not present in the config
-/// (should not happen after validation).
+/// (should not happen after validation) or if service-config redaction fails.
 pub(crate) fn build_dump(
     config: &Config,
     config_source: &str,
+    validated: &ValidatedServices,
+    factories: &ServiceFactoryRegistry,
 ) -> Result<EffectiveConfigDump, Box<dyn std::error::Error + Send + Sync>> {
     let chains: HashMap<&str, &[FilterEntry]> = config
         .filter_chains
@@ -115,14 +122,58 @@ pub(crate) fn build_dump(
 
     Ok(EffectiveConfigDump {
         config_source: config_source.to_owned(),
-        configuration: redact_secrets(config),
+        configuration: redact_secrets(config, validated, factories)?,
         resolved_listeners: build_resolved_listeners(config, &chains)?,
     })
 }
 
+/// Validate `config` with `composition` offline and write the effective YAML
+/// dump, including resolved chains and redacted service configs.
+///
+/// Runs the same Step 1 candidate validation as `validate_with_composition`
+/// — normalizing a copy of `config`, with no service provisioned, prepared,
+/// or activated — then serializes the dump: filter configs are redacted by
+/// the name-based filter walk, service configs by the factory's own
+/// `redact_config` plus the structure-preserving leaf walk. Validation and
+/// redaction complete before the first byte is written.
+///
+/// # Errors
+///
+/// Returns validation, redaction, serialization, or I/O errors.
+pub fn dump_with_composition<W: std::io::Write>(
+    config: &Config,
+    config_source: &str,
+    composition: ServerComposition,
+    writer: &mut W,
+) -> Result<(), crate::StartupError> {
+    let mut candidate = config.clone();
+    candidate.validate()?;
+    let (validated, factories) = crate::server::validate_pipelines_and_services(&candidate, composition)?;
+    let dump = build_dump(&candidate, config_source, &validated, &factories)?;
+    write_dump(&dump, writer)
+}
+
 /// Clone a [`Config`] and redact sensitive values in all filter entries,
-/// including those nested in branch chains.
-fn redact_secrets(config: &Config) -> Config {
+/// including those nested in branch chains, plus every service instance
+/// config through the fail-closed two-pass service redaction.
+///
+/// Pass 1 hands each instance's already-parsed typed config to its factory's
+/// [`ServiceFactory::redact_config`] (via `ValidatedServices::redact_instance`,
+/// which never re-parses raw YAML), covering secret paths only the factory
+/// knows. Pass 2 (`redact_sensitive_leaves`) then replaces every string leaf
+/// under a sensitive-named key while preserving the YAML shape, so a nested
+/// `credentials:` struct never collapses to a scalar and the dumped section
+/// still round-trips through `Config::from_yaml` and
+/// `ServiceRegistry::validate`. A redaction failure rejects the whole dump
+/// rather than emitting raw secrets.
+///
+/// [`ServiceFactory::redact_config`]: praxis_filter::ServiceFactory::redact_config
+/// [`ServiceRegistry::validate`]: praxis_filter::ServiceRegistry::validate
+fn redact_secrets(
+    config: &Config,
+    validated: &ValidatedServices,
+    factories: &ServiceFactoryRegistry,
+) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
     let mut redacted = config.clone();
     for chain in &mut redacted.filter_chains {
         redact_condition_headers(&mut chain.conditions);
@@ -130,10 +181,69 @@ fn redact_secrets(config: &Config) -> Config {
             redact_filter_entry(entry);
         }
     }
-    for instance in redacted.services.instances.values_mut() {
-        redact_sensitive_keys(&mut instance.config);
+    for (name, instance) in &mut redacted.services.instances {
+        let mut value = validated
+            .redact_instance(name, factories)
+            .map_err(|err| format!("services.instances['{name}']: {err}"))?;
+        redact_sensitive_leaves(&mut value, false);
+        instance.config = value;
     }
-    redacted
+    Ok(redacted)
+}
+
+/// Whether a mapping key opens a sensitive subtree for the service-config
+/// leaf walk (case-insensitive).
+///
+/// Covers the field names in [`SENSITIVE_FIELD_NAMES`] plus the plural
+/// `credentials`, which the scalar filter-config pass deliberately leaves
+/// untouched.
+fn is_sensitive_key(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    lowered == "credentials" || SENSITIVE_FIELD_NAMES.contains(&lowered.as_str())
+}
+
+/// Replace every string leaf under a sensitive-named key with `[REDACTED]`,
+/// preserving the surrounding YAML shape (service-config Pass 2).
+///
+/// Unlike [`redact_sensitive_keys`], which collapses a sensitive filter field
+/// to a scalar string, this walk keeps mappings, sequences, booleans, and
+/// numbers intact: once `in_sensitive_subtree` is set (the current key or an
+/// ancestor matched [`is_sensitive_key`]), each `Value::String` leaf —
+/// including those inside sequences — is replaced in place, while
+/// `Value::Mapping` and `Value::Sequence` are traversed recursively and
+/// `Bool`/`Number`/`Null` shapes survive untouched, so nested credential
+/// structs still deserialize into `F::Config`.
+fn redact_sensitive_leaves(value: &mut serde_yaml::Value, in_sensitive_subtree: bool) {
+    match value {
+        serde_yaml::Value::Mapping(mapping) => {
+            for (key, val) in mapping.iter_mut() {
+                let sensitive = in_sensitive_subtree || key.as_str().is_some_and(is_sensitive_key);
+                redact_sensitive_leaves(val, sensitive);
+            }
+        },
+        serde_yaml::Value::Sequence(sequence) => {
+            for item in sequence {
+                redact_sensitive_leaves(item, in_sensitive_subtree);
+            }
+        },
+        serde_yaml::Value::Tagged(tagged) => {
+            // An externally tagged enum variant (`!Token …`, what
+            // `serde_yaml::to_value` produces for a newtype variant): the
+            // tag itself is a key-equivalent name, so it opens a sensitive
+            // subtree too, while the wrapper stays intact for the
+            // round-trip back into `F::Config`.
+            let tag = tagged.tag.to_string();
+            let tag_name = tag.strip_prefix('!').unwrap_or(&tag);
+            redact_sensitive_leaves(&mut tagged.value, in_sensitive_subtree || is_sensitive_key(tag_name));
+        },
+        value @ serde_yaml::Value::String(_) if in_sensitive_subtree => {
+            *value = serde_yaml::Value::String("[REDACTED]".to_owned());
+        },
+        serde_yaml::Value::String(_)
+        | serde_yaml::Value::Bool(_)
+        | serde_yaml::Value::Number(_)
+        | serde_yaml::Value::Null => {},
+    }
 }
 
 /// Redact sensitive values in a filter entry and recursively redact any
@@ -381,9 +491,32 @@ pub(crate) fn write_dump(
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::manual_async_fn,
+    clippy::panic,
+    clippy::single_char_lifetime_names,
+    clippy::too_many_lines,
+    reason = "tests use unwrap/expect/indexing/panic for brevity; factories keep the frozen RPITIT 'a signatures"
+)]
 mod tests {
+    use praxis_filter::{ConfigChange, Service, ServiceCtx, ServiceError, ServiceFactory, ServiceRegistry};
+    use serde::{Deserialize, Serialize};
+
     use super::*;
+
+    /// `build_dump` against an empty service registry: the fixtures above
+    /// declare no `services:` section, so no instance config is redacted.
+    fn build_dump(
+        config: &Config,
+        source: &str,
+    ) -> Result<EffectiveConfigDump, Box<dyn std::error::Error + Send + Sync>> {
+        let factories = ServiceFactoryRegistry::new();
+        let validated = ValidatedServices::validate(&config.services, &factories).unwrap();
+        super::build_dump(config, source, &validated, &factories)
+    }
 
     const ORDERED_CHAINS_YAML: &str = r#"
 listeners:
@@ -1083,28 +1216,294 @@ filter_chains:
         );
     }
 
+    // -------------------------------------------------------------------------
+    // Service-Config Redaction (two-pass, over ValidatedServices)
+    // -------------------------------------------------------------------------
+
+    /// Payload of `DumpDbFactory`.
+    struct DumpDbPayload;
+
+    /// Config of `DumpDbFactory` carrying a nested credentials struct.
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct DumpDbConfig {
+        /// Backend host (not sensitive).
+        host: String,
+        /// Backend port (not sensitive).
+        port: u16,
+        /// Nested credentials struct (a sensitive subtree).
+        credentials: DumpDbCredentials,
+    }
+
+    /// Credentials of `DumpDbConfig`.
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct DumpDbCredentials {
+        /// Path to a private key file, redacted by `redact_config` (Pass 1).
+        file: String,
+        /// Nested password source, redacted by the leaf walk (Pass 2).
+        password: DumpDbPassword,
+        /// TLS toggle: a boolean leaf that must survive redaction.
+        tls_enabled: bool,
+        /// Bearer tokens: sequence leaves inside a sensitive subtree.
+        tokens: Vec<String>,
+        /// Externally tagged auth source, serialized as `Value::Tagged`.
+        auth: DumpDbAuth,
+    }
+
+    /// Password source of `DumpDbCredentials`.
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct DumpDbPassword {
+        /// Environment variable holding the password.
+        env_var: String,
+    }
+
+    /// Externally tagged auth source of `DumpDbCredentials`.
+    ///
+    /// `serde_yaml::to_value` renders these variants as `Value::Tagged`
+    /// (`!Token …`, `!File …`), so the fixture proves the leaf walk recurses
+    /// into tagged wrappers without collapsing them.
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+    enum DumpDbAuth {
+        /// Inline bearer token.
+        Token(String),
+        /// Path to a token file.
+        File(String),
+    }
+
+    /// A factory whose `redact_config` covers its own secret path.
+    struct DumpDbFactory;
+
+    impl ServiceFactory for DumpDbFactory {
+        type Config = DumpDbConfig;
+        type Service = DumpDbPayload;
+
+        fn create<'a>(
+            &'a self,
+            _cfg: &'a DumpDbConfig,
+            _ctx: &'a ServiceCtx,
+        ) -> impl Future<Output = Result<Service<DumpDbPayload>, ServiceError>> + Send + 'a {
+            async { Err(ServiceError::Cancelled) }
+        }
+
+        fn redact_config(&self, cfg: &DumpDbConfig) -> DumpDbConfig {
+            let mut redacted = cfg.clone();
+            redacted.credentials.file = "[REDACTED]".to_owned();
+            redacted
+        }
+
+        fn classify_change(&self, _old: &DumpDbConfig, _new: &DumpDbConfig) -> ConfigChange {
+            ConfigChange::Restart
+        }
+    }
+
+    const DUMP_DB_YAML: &str = r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters: []
+services:
+  instances:
+    db:
+      type: dump_db
+      host: "db.internal"
+      port: 5432
+      credentials:
+        file: "/etc/secret/key.pem"
+        password:
+          env_var: "PG_PASS"
+        tls_enabled: true
+        tokens: ["secret-one", "secret-two"]
+        auth: !Token "token-secret-value"
+"#;
+
+    /// Run `dump_with_composition` over `DUMP_DB_YAML` and return the output.
+    fn dump_db_output() -> String {
+        let config = Config::from_yaml(DUMP_DB_YAML).unwrap();
+        let composition = ServerComposition::standard().add_service_factory("dump_db", DumpDbFactory);
+        let mut buffer = Vec::new();
+        dump_with_composition(&config, "test.yaml", composition, &mut buffer).unwrap();
+        String::from_utf8(buffer).expect("dump output should be valid UTF-8")
+    }
+
     #[test]
-    fn dump_redacts_sensitive_keys_in_service_instances() {
-        let yaml = format!(
-            "{ORDERED_CHAINS_YAML}\nservices:\n  instances:\n    pg_pool:main:\n      type: pg_pool\n      host: db.internal\n      password: super-secret-password\n"
+    fn dump_with_composition_redacts_custom_path_and_nested_credentials_preserving_shape() {
+        let yaml = dump_db_output();
+        assert!(
+            !yaml.contains("/etc/secret/key.pem"),
+            "the factory-redacted key path (Pass 1) must not leak: {yaml}"
         );
-        let config = Config::from_yaml(&yaml).unwrap();
-        let dump = build_dump(&config, "test.yaml").unwrap();
-        let inst = dump
-            .configuration
+        assert!(
+            !yaml.contains("PG_PASS"),
+            "the nested password env var (Pass 2) must not leak: {yaml}"
+        );
+        assert!(
+            !yaml.contains("secret-one") && !yaml.contains("secret-two"),
+            "string leaves in sequences inside a sensitive subtree must be redacted: {yaml}"
+        );
+        assert!(
+            !yaml.contains("token-secret-value"),
+            "the string under an externally tagged enum variant must not leak: {yaml}"
+        );
+        assert!(
+            yaml.contains("auth: !Token '[REDACTED]'"),
+            "the tagged wrapper must survive redaction with its leaf redacted: {yaml}"
+        );
+        assert!(
+            yaml.contains("db.internal"),
+            "the non-sensitive host must remain: {yaml}"
+        );
+        assert!(
+            yaml.contains("port: 5432"),
+            "the numeric leaf must keep its shape: {yaml}"
+        );
+        assert!(
+            yaml.contains("tls_enabled: true"),
+            "the boolean leaf must keep its shape: {yaml}"
+        );
+        assert!(
+            yaml.contains("env_var: '[REDACTED]'"),
+            "the redaction marker must appear: {yaml}"
+        );
+    }
+
+    #[test]
+    fn dumped_configuration_round_trips_through_from_yaml_and_service_validate() {
+        let output = dump_db_output();
+
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&output).expect("dump output should be valid YAML");
+        let configuration = parsed
+            .get("configuration")
+            .expect("dump must contain the configuration key");
+        let config_yaml = serde_yaml::to_string(configuration).unwrap();
+        let round_tripped = Config::from_yaml(&config_yaml).expect("the dumped configuration must re-parse");
+
+        let db = round_tripped
             .services
             .instances
-            .get("pg_pool:main")
-            .expect("service instance must be present in dump");
+            .get("db")
+            .expect("the db instance must survive the round trip");
+        let credentials = db
+            .config
+            .get("credentials")
+            .expect("credentials must stay a mapping, not collapse to a scalar");
         assert_eq!(
-            inst.config.get("password").and_then(serde_yaml::Value::as_str),
+            credentials.get("file").and_then(serde_yaml::Value::as_str),
             Some("[REDACTED]"),
-            "sensitive keys inside services.instances must be redacted in --dump"
+            "the redacted key path must round-trip: {config_yaml}"
         );
         assert_eq!(
-            inst.config.get("host").and_then(serde_yaml::Value::as_str),
+            credentials
+                .get("password")
+                .expect("password must stay a mapping")
+                .get("env_var")
+                .and_then(serde_yaml::Value::as_str),
+            Some("[REDACTED]"),
+            "the redacted env var must round-trip inside its nested struct: {config_yaml}"
+        );
+        assert_eq!(
+            credentials.get("tls_enabled").and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "the boolean leaf must round-trip as a bool: {config_yaml}"
+        );
+        match credentials.get("auth") {
+            Some(serde_yaml::Value::Tagged(tagged)) => {
+                assert!(
+                    tagged.tag.to_string().contains("Token"),
+                    "the tag wrapper must survive the round trip: {config_yaml}"
+                );
+                assert_eq!(
+                    tagged.value.as_str(),
+                    Some("[REDACTED]"),
+                    "the string under the tag must round-trip redacted: {config_yaml}"
+                );
+            },
+            other => panic!("auth must stay a tagged value, got {other:?}: {config_yaml}"),
+        }
+
+        let mut factories = ServiceFactoryRegistry::new();
+        factories.register("dump_db", DumpDbFactory).unwrap();
+        ServiceRegistry::validate(&round_tripped.services, &factories)
+            .expect("the redacted services section must revalidate against the same factories");
+    }
+
+    #[test]
+    fn redact_sensitive_leaves_preserves_structure_and_redacts_sequence_strings() {
+        let mut value: serde_yaml::Value = serde_yaml::from_str(
+            "host: db.internal\nport: 5432\nretry: null\nauth: !Token tagged-secret\ncredentials:\n  tokens: [secret-one, secret-two]\n  password:\n    env_var: PG_PASS\n  tls_enabled: true\n",
+        )
+        .expect("test YAML must parse");
+        redact_sensitive_leaves(&mut value, false);
+
+        let mapping = value.as_mapping().unwrap();
+        assert_eq!(
+            mapping
+                .get(serde_yaml::Value::String("host".to_owned()))
+                .and_then(serde_yaml::Value::as_str),
             Some("db.internal"),
-            "non-sensitive keys inside services.instances must be preserved"
+            "leaves outside a sensitive subtree stay visible"
+        );
+        match mapping.get(serde_yaml::Value::String("auth".to_owned())) {
+            // A sensitive tag name opens a sensitive subtree even outside a
+            // named key: the wrapper survives, its string leaf is redacted.
+            Some(serde_yaml::Value::Tagged(tagged)) => {
+                assert!(
+                    tagged.tag.to_string().contains("Token"),
+                    "the tag wrapper must survive: {value:?}"
+                );
+                assert_eq!(
+                    tagged.value.as_str(),
+                    Some("[REDACTED]"),
+                    "the tagged string leaf must be redacted via the tag name"
+                );
+            },
+            other => panic!("auth must stay a tagged value, got {other:?}"),
+        }
+        let credentials = mapping
+            .get(serde_yaml::Value::String("credentials".to_owned()))
+            .unwrap()
+            .as_mapping()
+            .expect("credentials must stay a mapping");
+        let tokens = credentials
+            .get(serde_yaml::Value::String("tokens".to_owned()))
+            .unwrap()
+            .as_sequence()
+            .expect("tokens must stay a sequence");
+        assert_eq!(tokens.len(), 2, "sequence elements are not dropped");
+        for token in tokens {
+            assert_eq!(
+                token.as_str(),
+                Some("[REDACTED]"),
+                "sequence string leaves are redacted"
+            );
+        }
+        assert_eq!(
+            credentials
+                .get(serde_yaml::Value::String("password".to_owned()))
+                .unwrap()
+                .as_mapping()
+                .expect("password must stay a mapping")
+                .get(serde_yaml::Value::String("env_var".to_owned()))
+                .and_then(serde_yaml::Value::as_str),
+            Some("[REDACTED]"),
+            "nested sensitive string leaves are redacted"
+        );
+        assert_eq!(
+            credentials
+                .get(serde_yaml::Value::String("tls_enabled".to_owned()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "boolean leaves keep their shape inside a sensitive subtree"
+        );
+        assert!(
+            mapping
+                .get(serde_yaml::Value::String("retry".to_owned()))
+                .is_some_and(serde_yaml::Value::is_null),
+            "null leaves outside a sensitive subtree keep their shape"
         );
     }
 

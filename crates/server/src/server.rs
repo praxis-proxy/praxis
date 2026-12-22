@@ -831,19 +831,72 @@ pub fn validate_config_with_composition(
     validate_parsed_config_pipelines(config, composition)
 }
 
+/// Validate a fully parsed configuration against a composition without
+/// touching the caller's value.
+///
+/// Normalizes a copy of `config` and runs the same candidate checks as
+/// [`validate_config_with_composition`]: [`Config::validate`] followed by
+/// Step 1 pipeline resolution. Like the CLI's `--validate`, this opens no
+/// sockets, opens no files, and runs no migrations.
+///
+/// # Errors
+///
+/// Returns an error if the composition, pipelines, listener groups, or
+/// `services:` section are invalid.
+pub fn validate_with_composition(config: &Config, composition: ServerComposition) -> Result<(), StartupError> {
+    let mut candidate = config.clone();
+    candidate.validate()?;
+    validate_parsed_config_pipelines(&candidate, composition)
+}
+
 /// Validate pipeline construction for a configuration already checked by [`Config::validate`].
+///
+/// Runs Step 1 of reload sequencing only: the `services:` section, filter
+/// factories, pipeline extensions, and validators resolve against the
+/// validated services without provisioning, preparing, or activating a
+/// single service, so a listener whose filters or extensions reference
+/// declared services validates offline.
 ///
 /// # Errors
 ///
 /// Returns an error if a composition rule, pipeline or listener group is invalid.
 pub fn validate_parsed_config_pipelines(config: &Config, composition: ServerComposition) -> Result<(), StartupError> {
+    validate_pipelines_and_services(config, composition).map(|_| ())
+}
+
+/// Run Step 1 candidate validation, returning the validated `services:`
+/// section and the factory registry it was checked against.
+///
+/// The returned pair feeds `--dump`'s redaction: [`praxis_filter::ValidatedServices`]
+/// holds the already-parsed typed configs, and redacting one requires the
+/// factories it was parsed by. Re-running the side-effect-free
+/// [`praxis_filter::ServiceRegistry::validate`] after pipeline resolution
+/// only rebuilds that view; the pipelines just validated against an equal
+/// one.
+///
+/// # Errors
+///
+/// Returns an error if a composition rule, pipeline, listener group, or
+/// `services:` section is invalid.
+pub(crate) fn validate_pipelines_and_services(
+    config: &Config,
+    composition: ServerComposition,
+) -> Result<
+    (
+        praxis_filter::ValidatedServices,
+        Arc<praxis_filter::ServiceFactoryRegistry>,
+    ),
+    StartupError,
+> {
     try_install_crypto_provider()?;
     let (client, registry, pipeline) = resolve_composition(config, composition, true)?;
     let slow_start_registry = Arc::new(praxis_filter::SlowStartRegistry::new());
     let _generation = slow_start_registry.enter_generation();
-    resolve_pipeline_candidate(
+    praxis_protocol::tcp::validate_tcp_groups(config)?;
+    let prepared = crate::pipelines::resolve_prepared_pipelines_with_composition(
         config,
         &registry,
+        &praxis_core::health::build_health_registry(&config.clusters),
         &praxis_core::kv::KvStoreRegistry::new(),
         &Arc::new(praxis_filter::SessionStoreRegistry::new()),
         &slow_start_registry,
@@ -851,7 +904,7 @@ pub fn validate_parsed_config_pipelines(config: &Config, composition: ServerComp
         &pipeline,
         None,
     )?;
-    Ok(())
+    Ok((prepared.validated, pipeline.shared_service_factories()))
 }
 
 /// Build filter pipelines, health checks, and registries.
