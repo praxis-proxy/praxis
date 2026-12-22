@@ -142,7 +142,13 @@ pub(crate) struct JsonFieldScan {
 enum Phase {
     /// Before the root `{`; only whitespace is valid.
     BeforeRoot,
-    /// Just after `{` or `,`; expecting a key string or (only after `{`) `}`.
+    /// Just after `{` or `,`; expecting a key string. A `}` also terminates
+    /// from either position -- including the trailing comma of
+    /// `{"usage":1,}`, which strict JSON rejects -- which is deliberate:
+    /// [`Phase::Done`] and [`Phase::Failed`] are equally terminal and
+    /// indistinguishable through [`finish`](JsonFieldScan::finish), so a
+    /// separate after-comma state would add grammar without adding
+    /// behavior.
     BeforeKey,
     /// Inside a key string.
     InKey {
