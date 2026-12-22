@@ -127,7 +127,7 @@ pub(super) fn validate_tcp_group_consistency(groups: &HashMap<TcpGroupKey, Vec<&
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
-    use praxis_core::config::{AdminConfig, BodyLimitsConfig, InsecureOptions, RuntimeConfig};
+    use praxis_core::config::{AdminConfig, BodyLimitsConfig, InsecureOptions, RuntimeConfig, ServicesConfig};
 
     use super::*;
 
@@ -465,6 +465,7 @@ insecure_options:
             listeners: vec![orphan_listener],
             metrics: MetricsConfig::default(),
             runtime: RuntimeConfig::default(),
+            services: ServicesConfig::default(),
             shutdown_drain_delay_secs: 0,
             shutdown_timeout_secs: 10,
             telemetry: TelemetryConfig::default(),

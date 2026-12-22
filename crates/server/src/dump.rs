@@ -130,6 +130,9 @@ fn redact_secrets(config: &Config) -> Config {
             redact_filter_entry(entry);
         }
     }
+    for instance in redacted.services.instances.values_mut() {
+        redact_sensitive_keys(&mut instance.config);
+    }
     redacted
 }
 
@@ -1077,6 +1080,31 @@ filter_chains:
             clusters.as_str(),
             Some("not-a-sequence"),
             "non-sequence clusters value should remain unchanged"
+        );
+    }
+
+    #[test]
+    fn dump_redacts_sensitive_keys_in_service_instances() {
+        let yaml = format!(
+            "{ORDERED_CHAINS_YAML}\nservices:\n  instances:\n    pg_pool:main:\n      type: pg_pool\n      host: db.internal\n      password: super-secret-password\n"
+        );
+        let config = Config::from_yaml(&yaml).unwrap();
+        let dump = build_dump(&config, "test.yaml").unwrap();
+        let inst = dump
+            .configuration
+            .services
+            .instances
+            .get("pg_pool:main")
+            .expect("service instance must be present in dump");
+        assert_eq!(
+            inst.config.get("password").and_then(serde_yaml::Value::as_str),
+            Some("[REDACTED]"),
+            "sensitive keys inside services.instances must be redacted in --dump"
+        );
+        assert_eq!(
+            inst.config.get("host").and_then(serde_yaml::Value::as_str),
+            Some("db.internal"),
+            "non-sensitive keys inside services.instances must be preserved"
         );
     }
 

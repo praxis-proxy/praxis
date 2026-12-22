@@ -461,6 +461,7 @@ fn build_config(address: &str, clusters: Vec<Cluster>, filters: Vec<FilterEntry>
         listeners: vec![backend_listener(address)],
         metrics: MetricsConfig::default(),
         runtime: RuntimeConfig::default(),
+        services: praxis_core::config::ServicesConfig::default(),
         shutdown_drain_delay_secs: 0,
         shutdown_timeout_secs: 5,
         telemetry: TelemetryConfig::default(),

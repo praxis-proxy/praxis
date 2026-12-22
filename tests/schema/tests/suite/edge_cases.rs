@@ -401,3 +401,51 @@ fn reject_oversized_yaml() {
     let err = Config::from_yaml(&huge).unwrap_err();
     assert!(err.to_string().contains("too large"), "got: {err}");
 }
+
+#[test]
+fn accept_omitted_services_defaults() {
+    let config = Config::from_yaml(&test_utils::minimal_valid_yaml()).unwrap();
+    assert!(
+        config.services.is_empty(),
+        "omitted services section must have no instances"
+    );
+    assert_eq!(config.services.runtime_threads, 2, "runtime_threads defaults to 2");
+}
+
+#[test]
+fn accept_services_with_policy_overrides() {
+    let yaml = format!(
+        "{}\nservices:\n  runtime_threads: 4\n  startup_deadline: 45s\n  instances:\n    pg_pool:main:\n      type: pg_pool\n      policy:\n        readiness: advisory\n        stop_deadline: 20s\n      host: db.internal\n",
+        test_utils::minimal_valid_yaml()
+    );
+    let config = Config::from_yaml(&yaml).unwrap();
+    assert_eq!(config.services.runtime_threads, 4);
+    let inst = config.services.instances.get("pg_pool:main").unwrap();
+    assert_eq!(inst.service_type, "pg_pool");
+    let resolved = config
+        .services
+        .resolve_policy(inst, praxis_core::config::ServicePolicy::default());
+    assert_eq!(
+        resolved.readiness,
+        praxis_core::config::ReadinessImpact::Advisory,
+        "instance policy override applies"
+    );
+    assert_eq!(
+        resolved.startup_deadline,
+        std::time::Duration::from_secs(45),
+        "top-level startup_deadline override applies"
+    );
+}
+
+#[test]
+fn reject_invalid_services_bounds() {
+    let yaml = format!(
+        "{}\nservices:\n  runtime_threads: 0\n",
+        test_utils::minimal_valid_yaml()
+    );
+    let err = Config::from_yaml(&yaml).unwrap_err();
+    assert!(
+        err.to_string().contains("services.runtime_threads"),
+        "invalid services.runtime_threads must fail Config::from_yaml: {err}"
+    );
+}
