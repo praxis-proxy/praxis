@@ -40,6 +40,8 @@
 //!
 //! Built-in filters live under [`builtins`], organized by protocol and
 //! category.
+//! - [`service`]: registry-managed service instances — capability-isolated [`ServiceHandle`]s and late-bound
+//!   [`ServiceRef`]s with health snapshots and lease-based retirement.
 
 mod actions;
 mod any_filter;
@@ -83,6 +85,7 @@ mod registration;
 mod registry;
 mod results;
 mod route_decision;
+pub mod service;
 pub mod sse;
 mod tcp_filter;
 mod trace_context;
@@ -227,6 +230,10 @@ pub use results::{FilterResultSet, matches_filter_result};
 pub use route_decision::{
     CredentialReference, CredentialRequirement, CredentialStrategy, KubernetesSecretReference, RouteDecision,
     RouteDecisionError, RouteDecisionPublisher,
+};
+pub use service::{
+    BoxFuture, HealthFreshness, HealthSnapshot, Service, ServiceHandle, ServiceHealth, ServiceLease, ServiceNotActive,
+    ServiceReason, ServiceRef, StopContext, StopError,
 };
 #[cfg(feature = "bandwidth")]
 pub use tcp_filter::TcpConnectState;
