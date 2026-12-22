@@ -836,9 +836,12 @@ async fn verify_early_observer_completion(pre_read: bool, path: &'static str) {
     assert_eq!(*statuses.lock().unwrap(), [0]);
 }
 
-/// Names another cluster from a body hook that runs after endpoint selection.
+/// Moves the request from a body hook that runs after endpoint selection.
 #[cfg(feature = "fallback-cluster")]
+#[derive(Clone, Copy)]
 struct MoveInBody {
+    /// The upstream address the ordinary hook sets, if any.
+    address: Option<&'static str>,
     /// The cluster the hook names.
     cluster: &'static str,
     /// Use the selected-upstream hook instead of the ordinary body hook.
@@ -890,6 +893,9 @@ impl crate::HttpFilter for MoveInBody {
         _end: bool,
     ) -> Result<crate::FilterAction, crate::FilterError> {
         ctx.cluster = Some(self.cluster.into());
+        if let (Some(address), Some(upstream)) = (self.address, ctx.upstream.as_mut()) {
+            upstream.address = address.into();
+        }
         Ok(crate::FilterAction::Continue)
     }
 
@@ -905,14 +911,12 @@ impl crate::HttpFilter for MoveInBody {
 
 /// A chain that fails over from `web` to `spare` and then runs `MoveInBody`.
 #[cfg(feature = "fallback-cluster")]
-fn move_in_body_pipeline(selected: bool, cluster: &'static str) -> std::sync::Arc<crate::FilterPipeline> {
+fn move_in_body_pipeline(mover: MoveInBody) -> std::sync::Arc<crate::FilterPipeline> {
     let mut registry = crate::FilterRegistry::with_builtins();
     registry
         .register(
             "move_in_body",
-            crate::FilterFactory::Http(std::sync::Arc::new(move |_| {
-                Ok(Box::new(MoveInBody { cluster, selected }))
-            })),
+            crate::FilterFactory::Http(std::sync::Arc::new(move |_| Ok(Box::new(mover)))),
         )
         .unwrap();
     let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(
@@ -946,7 +950,11 @@ async fn a_body_hook_cannot_move_a_failed_over_callout() {
             body: bytes::Bytes::from_static(b"hello"),
         };
         let response = Box::pin(buffered_executor(1024).run(
-            &move_in_body_pipeline(selected, "other"),
+            &move_in_body_pipeline(MoveInBody {
+                address: None,
+                cluster: "other",
+                selected,
+            }),
             &request,
             crate::RequestExtensions::default(),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
@@ -961,10 +969,20 @@ async fn a_body_hook_cannot_move_a_failed_over_callout() {
 
 #[cfg(feature = "fallback-cluster")]
 #[tokio::test]
-async fn a_body_hook_cannot_rename_a_failed_over_request_before_or_after_the_dial() {
-    for dialed in [false, true] {
-        for (cluster, served) in [("web", true), ("spare", true), ("other", false)] {
-            let pipeline = move_in_body_pipeline(false, cluster);
+async fn a_body_hook_cannot_move_a_failed_over_request_even_after_a_retry() {
+    const RETRIED: &str = "127.0.0.1:3";
+    for retried in [false, true] {
+        for (cluster, address, served) in [
+            ("web", None, true),
+            ("spare", None, true),
+            ("other", None, false),
+            ("spare", Some("127.0.0.1:9"), false),
+        ] {
+            let pipeline = move_in_body_pipeline(MoveInBody {
+                address,
+                cluster,
+                selected: false,
+            });
             let request = crate::test_utils::make_request(http::Method::POST, "/");
             let mut ctx = crate::test_utils::make_filter_context(&request);
             ctx.health_registry = pipeline.health_registry();
@@ -974,21 +992,22 @@ async fn a_body_hook_cannot_rename_a_failed_over_request_before_or_after_the_dia
                 Some("spare"),
                 "the request must fail over first"
             );
-            if dialed {
-                ctx.upstream = None;
+            if retried {
+                ctx.upstream.as_mut().unwrap().address = RETRIED.into();
             }
             let mut body = Some(bytes::Bytes::from_static(b"hello"));
             let action = pipeline
                 .execute_http_request_body(&mut ctx, &mut body, true)
                 .await
                 .unwrap();
+            let case = format!("{cluster} {address:?}, retried {retried}: {action:?}");
             if served {
-                assert!(matches!(action, crate::FilterAction::Continue), "{cluster}: {action:?}");
-                assert_eq!(ctx.cluster.as_deref(), Some("spare"), "{cluster}, dialed {dialed}");
+                assert!(matches!(action, crate::FilterAction::Continue), "{case}");
+                assert_eq!(ctx.cluster.as_deref(), Some("spare"), "{case}");
             } else {
                 assert!(
                     matches!(&action, crate::FilterAction::Reject(rejection) if rejection.status == 503),
-                    "{cluster}, dialed {dialed}: {action:?}"
+                    "{case}"
                 );
             }
         }

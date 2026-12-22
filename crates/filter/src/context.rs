@@ -986,37 +986,47 @@ impl HttpFilterContext<'_> {
     /// [`cluster`]: Self::cluster
     #[cfg(feature = "fallback-cluster")]
     pub(crate) fn hold_failover(&mut self) -> Result<(), crate::Rejection> {
-        if self.upstream.is_none() {
+        let Some(upstream) = &self.upstream else {
             return Ok(());
-        }
-        self.hold_failover_in_body()
+        };
+        let chosen = self
+            .extensions
+            .get::<crate::extensions::FailoverOrigin>()
+            .and_then(|origin| origin.address.as_ref());
+        let same_address = chosen == Some(&upstream.address);
+        self.hold_backup(same_address)
     }
 
     /// Keep a failed-over request on its backup after a request-body hook.
     ///
-    /// Unlike [`hold_failover`], this also holds the cluster name once the
-    /// transport has taken [`upstream`] to dial it. The address is settled by
-    /// then, and a retry may have moved it to another of the backup's endpoints.
+    /// `before` is the upstream address the hook started with. It can differ
+    /// from the one the load balancer chose, because a retry may already have
+    /// moved the request to another of the backup's endpoints. Otherwise this
+    /// is [`hold_failover`].
     ///
     /// # Errors
     ///
-    /// Returns a 503 when the request was moved to another cluster or address.
+    /// Returns a 503 when the hook moved the request to another cluster or
+    /// address.
     ///
     /// [`hold_failover`]: Self::hold_failover
-    /// [`upstream`]: Self::upstream
     #[cfg(feature = "fallback-cluster")]
-    pub(crate) fn hold_failover_in_body(&mut self) -> Result<(), crate::Rejection> {
-        let Some((origin, address)) = self
+    pub(crate) fn hold_failover_in_body(&mut self, before: Option<&Arc<str>>) -> Result<(), crate::Rejection> {
+        let same_address = self.upstream.as_ref().map(|upstream| &upstream.address) == before;
+        self.hold_backup(same_address)
+    }
+
+    /// Hold the cluster name of a request that failed over, refusing it unless
+    /// it kept the `same_address`.
+    #[cfg(feature = "fallback-cluster")]
+    fn hold_backup(&mut self, same_address: bool) -> Result<(), crate::Rejection> {
+        let Some(origin) = self
             .extensions
             .get::<crate::extensions::FailoverOrigin>()
-            .and_then(|origin| Some((origin, origin.address.as_ref()?)))
+            .filter(|origin| origin.address.is_some())
         else {
             return Ok(());
         };
-        let same_address = self
-            .upstream
-            .as_ref()
-            .is_none_or(|upstream| upstream.address == *address);
         let cluster = self.cluster.as_deref();
         if same_address && cluster == Some(&origin.fallback) {
             return Ok(());

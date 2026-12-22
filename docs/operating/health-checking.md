@@ -313,7 +313,8 @@ When a request fails over:
 - A later `load_balancer` leaves the endpoint, base path and application
   metadata of the fallback as they are. A later `tcp_load_balancer` keeps the
   endpoint too, but it must declare the primary or the fallback. If it declares
-  neither, it closes the connection with an unknown-cluster error.
+  neither, it closes the connection with an unknown-cluster error. With
+  `failure_mode: open` the connection continues on the fallback instead.
 - An endpoint pinned by `sticky_sessions` for the primary is ignored for that
   request, even with `failover: false`. If the fallback has its own sticky
   config, it records the endpoint that served in its own store, but that

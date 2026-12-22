@@ -569,6 +569,7 @@ impl FilterPipeline {
             return Ok(FilterAction::Continue);
         }
         let mut released = false;
+        let upstream_address = ctx.upstream.as_ref().map(|upstream| Arc::clone(&upstream.address));
         // Walk only filters that declared request-body access; declared
         // access is a per-filter constant, so non-body filters cost
         // nothing per chunk.
@@ -638,7 +639,7 @@ impl FilterPipeline {
                 },
                 BodyFilterOutcome::Rejected(r) => return Ok(FilterAction::Reject(r)),
             }
-            if let Some(refusal) = super::evaluate::refuse_failover_moved_in_body(ctx) {
+            if let Some(refusal) = super::evaluate::refuse_failover_moved_in_body(ctx, upstream_address.as_ref()) {
                 return Ok(refusal);
             }
         }
