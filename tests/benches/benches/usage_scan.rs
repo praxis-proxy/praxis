@@ -158,10 +158,10 @@ fn one_exchange(runtime: &Runtime, pipeline: &FilterPipeline, whole: &bytes::Byt
             .headers
             .insert("content-type", HeaderValue::from_static("application/json"));
         let mut ctx = make_ctx(&request);
-        expect_continue(pipeline.execute_http_request(&mut ctx).await, "request head");
+        expect_continue(&pipeline.execute_http_request(&mut ctx).await, "request head");
         let mut request_body = Some(bytes::Bytes::from_static(br#"{"model":"m1","messages":[]}"#));
         expect_continue(
-            pipeline
+            &pipeline
                 .execute_http_request_body(&mut ctx, &mut request_body, true)
                 .await,
             "request body",
@@ -177,43 +177,30 @@ fn one_exchange(runtime: &Runtime, pipeline: &FilterPipeline, whole: &bytes::Byt
         ctx.upstream_reached = true;
         ctx.response_header = Some(&mut response);
         ctx.response_body_mode = pipeline.body_capabilities().response_body_mode;
-        expect_continue(pipeline.execute_http_response(&mut ctx).await, "response head");
+        expect_continue(&pipeline.execute_http_response(&mut ctx).await, "response head");
 
-        let buffered = matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) && pieces.len() > 1;
-        if buffered {
-            for piece in &pieces[..pieces.len() - 1] {
-                let mut chunk = Some(piece.clone());
-                expect_continue(
-                    pipeline.execute_http_response_body(&mut ctx, &mut chunk, false).await,
-                    "response body",
-                );
-                black_box(&chunk);
-            }
-            let mut chunk = Some(whole.clone());
+        let buffered = matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. });
+        let (last, previous) = pieces.split_last().expect("the body has at least one chunk");
+        for piece in previous {
+            let mut chunk = Some(piece.clone());
             expect_continue(
-                pipeline.execute_http_response_body(&mut ctx, &mut chunk, true).await,
+                &pipeline.execute_http_response_body(&mut ctx, &mut chunk, false).await,
                 "response body",
             );
             black_box(&chunk);
-        } else {
-            for (index, piece) in pieces.iter().enumerate() {
-                let mut chunk = Some(piece.clone());
-                let end_of_stream = index + 1 == pieces.len();
-                expect_continue(
-                    pipeline
-                        .execute_http_response_body(&mut ctx, &mut chunk, end_of_stream)
-                        .await,
-                    "response body",
-                );
-                black_box(&chunk);
-            }
         }
+        let mut chunk = Some(if buffered { whole.clone() } else { last.clone() });
+        expect_continue(
+            &pipeline.execute_http_response_body(&mut ctx, &mut chunk, true).await,
+            "response body",
+        );
+        black_box(&chunk);
     });
 }
 
 /// Assert a pipeline phase continued; a denial would poison every following
 /// iteration, so the benchmark stops instead of timing a 429 loop.
-fn expect_continue(action: Result<FilterAction, FilterError>, phase: &str) {
+fn expect_continue(action: &Result<FilterAction, FilterError>, phase: &str) {
     assert!(
         matches!(action, Ok(FilterAction::Continue)),
         "{phase} must continue: {action:?}"
