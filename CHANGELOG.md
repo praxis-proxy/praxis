@@ -111,10 +111,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   settles its budget on the tokens the model reports, so `llm_input` returns
   429 once the budget is used up. The report runs before `cmf.llm_output`, on
   2xx responses that are not event streams, and never changes the response.
-  It needs `body_access: read_write`; a token limiter under `read_only` fails
-  to load. Uncharged, for now: event streams, a request that ends before its
-  response body does (such as a client disconnect), a response over
-  `max_buffer_bytes`, and extra hedge or retry attempts.
+  Under `body_access: read_write` it reads `usage` from the buffered
+  response; under `read_only` it reads the same field incrementally as the
+  response streams through instead, without buffering it (#1853). Uncharged,
+  for now: event streams, a request that ends before its response body does
+  (such as a client disconnect), a response over `max_buffer_bytes`
+  (`read_write` only), and extra hedge or retry attempts.
 - Filters can submit background work through `HttpFilterContext.job_handle`
   on listeners with `job_queue` (#807). Use `submit` for fire-and-forget work
   or `submit_tracked` for a receipt with the job ID and a single result.
