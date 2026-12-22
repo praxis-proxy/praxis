@@ -99,9 +99,11 @@ const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Maximum bytes retained while scanning a key name.
 ///
-/// Every candidate name is short; a key differing within this many bytes
-/// can already never match one, so capping retention here bounds memory
-/// without needing to compare incrementally.
+/// A key that runs past this retains its first bytes only, plus an overflow
+/// marker that keeps it from matching anything (see
+/// [`JsonFieldScan::match_candidate`]): its full spelling is no longer known,
+/// and the retained prefix could otherwise compare equal to a candidate of
+/// exactly this length.
 const MAX_KEY_BYTES: usize = 64;
 
 // -----------------------------------------------------------------------------
@@ -140,6 +142,9 @@ enum Phase {
         /// The previous byte was an unconsumed `\\`, so this byte is
         /// escaped rather than ending the key string.
         escaped: bool,
+        /// The key has run past [`MAX_KEY_BYTES`]; its untracked tail makes
+        /// its full spelling unknown, so it can never match a candidate.
+        overflowed: bool,
         /// Key bytes accumulated so far, capped at [`MAX_KEY_BYTES`].
         name: BytesMut,
     },
@@ -147,11 +152,15 @@ enum Phase {
     AfterKey {
         /// The key this value belongs to.
         name: Bytes,
+        /// Whether the key ran past [`MAX_KEY_BYTES`]; see [`Phase::InKey`].
+        overflowed: bool,
     },
     /// Skipping whitespace before the value starts.
     BeforeValue {
         /// The key this value belongs to.
         name: Bytes,
+        /// Whether the key ran past [`MAX_KEY_BYTES`]; see [`Phase::InKey`].
+        overflowed: bool,
     },
     /// Inside the value.
     InValue {
@@ -212,9 +221,13 @@ impl JsonFieldScan {
         self.phase = match std::mem::replace(&mut self.phase, Phase::Failed) {
             Phase::BeforeRoot => Self::step_before_root(byte),
             Phase::BeforeKey => Self::step_before_key(byte),
-            Phase::InKey { escaped, name } => Self::step_in_key(byte, escaped, name),
-            Phase::AfterKey { name } => self.step_after_key(byte, name),
-            Phase::BeforeValue { name } => self.step_before_value(byte, &name),
+            Phase::InKey {
+                escaped,
+                overflowed,
+                name,
+            } => Self::step_in_key(byte, escaped, overflowed, name),
+            Phase::AfterKey { name, overflowed } => self.step_after_key(byte, name, overflowed),
+            Phase::BeforeValue { name, overflowed } => self.step_before_value(byte, &name, overflowed),
             Phase::InValue { scan, capture } => self.step_in_value(byte, scan, capture),
             Phase::AfterValue => Self::after_value(byte),
             // `feed` returns before stepping a terminal phase, so this never
@@ -243,6 +256,7 @@ impl JsonFieldScan {
         } else if byte == b'"' {
             Phase::InKey {
                 escaped: false,
+                overflowed: false,
                 name: BytesMut::new(),
             }
         } else if byte == b'}' {
@@ -253,10 +267,14 @@ impl JsonFieldScan {
     }
 
     /// Advance from [`Phase::InKey`].
-    fn step_in_key(byte: u8, escaped: bool, mut name: BytesMut) -> Phase {
+    fn step_in_key(byte: u8, escaped: bool, mut overflowed: bool, mut name: BytesMut) -> Phase {
         if escaped {
-            Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
-            return Phase::InKey { escaped: false, name };
+            overflowed |= !Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
+            return Phase::InKey {
+                escaped: false,
+                overflowed,
+                name,
+            };
         }
         match byte {
             b'\\' => {
@@ -264,21 +282,32 @@ impl JsonFieldScan {
                 // (see the module's "Known limitations"), and retaining it
                 // guarantees an escaped key can never come out byte-equal to
                 // an unescaped candidate name.
-                Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
-                Phase::InKey { escaped: true, name }
+                overflowed |= !Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
+                Phase::InKey {
+                    escaped: true,
+                    overflowed,
+                    name,
+                }
             },
-            b'"' => Phase::AfterKey { name: name.freeze() },
+            b'"' => Phase::AfterKey {
+                name: name.freeze(),
+                overflowed,
+            },
             _ => {
-                Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
-                Phase::InKey { escaped: false, name }
+                overflowed |= !Self::push_bounded(&mut name, byte, MAX_KEY_BYTES);
+                Phase::InKey {
+                    escaped: false,
+                    overflowed,
+                    name,
+                }
             },
         }
     }
 
     /// Advance from [`Phase::AfterKey`].
-    fn step_after_key(&mut self, byte: u8, name: Bytes) -> Phase {
+    fn step_after_key(&mut self, byte: u8, name: Bytes, overflowed: bool) -> Phase {
         if is_json_whitespace(byte) {
-            Phase::AfterKey { name }
+            Phase::AfterKey { name, overflowed }
         } else if byte == b':' {
             // A later occurrence of a watched key always decides the
             // outcome: drop whatever an earlier occurrence resolved the
@@ -286,24 +315,27 @@ impl JsonFieldScan {
             // is attempted at all -- so a malformed, oversized, or
             // truncated later value ends up unresolved rather than quietly
             // falling back to the earlier one.
-            if let Some(key) = self.match_candidate(&name) {
+            if let Some(key) = self.match_candidate(&name, overflowed) {
                 self.resolved.remove(key);
             }
-            Phase::BeforeValue { name }
+            Phase::BeforeValue { name, overflowed }
         } else {
             Phase::Failed
         }
     }
 
     /// Advance from [`Phase::BeforeValue`].
-    fn step_before_value(&self, byte: u8, name: &Bytes) -> Phase {
+    fn step_before_value(&self, byte: u8, name: &Bytes, overflowed: bool) -> Phase {
         if is_json_whitespace(byte) {
-            return Phase::BeforeValue { name: name.clone() };
+            return Phase::BeforeValue {
+                name: name.clone(),
+                overflowed,
+            };
         }
         let Some(scan) = ValueScan::start(byte) else {
             return Phase::Failed;
         };
-        let capture = self.match_candidate(name).map(|key| {
+        let capture = self.match_candidate(name, overflowed).map(|key| {
             let mut buf = BytesMut::new();
             buf.extend_from_slice(&[byte]);
             (key, buf)
@@ -361,21 +393,32 @@ impl JsonFieldScan {
     }
 
     /// The candidate this key name matches, if any.
-    fn match_candidate(&self, name: &[u8]) -> Option<&'static str> {
+    ///
+    /// An overflowed key (longer than [`MAX_KEY_BYTES`]) matches nothing:
+    /// its retained prefix could equal a candidate of exactly the limit
+    /// while its untracked tail makes it a different key.
+    fn match_candidate(&self, name: &[u8], overflowed: bool) -> Option<&'static str> {
+        if overflowed {
+            return None;
+        }
         self.candidates
             .iter()
             .copied()
             .find(|candidate| candidate.as_bytes() == name)
     }
 
-    /// Append `byte` to `buf` unless it is already at `limit`.
+    /// Append `byte` to `buf` unless it is already at `limit`, reporting
+    /// whether the byte was stored.
     ///
-    /// A key longer than the limit can never equal one of our (short)
-    /// candidate names regardless of its untracked tail, so silently
-    /// capping retention here is lossless for matching purposes.
-    fn push_bounded(buf: &mut BytesMut, byte: u8, limit: usize) {
+    /// A caller matching the buffer against names of its own must treat an
+    /// unstored byte as the key overflowing the limit: the buffer from then
+    /// on holds a strict prefix of the real key.
+    fn push_bounded(buf: &mut BytesMut, byte: u8, limit: usize) -> bool {
         if buf.len() < limit {
             buf.extend_from_slice(&[byte]);
+            true
+        } else {
+            false
         }
     }
 }
@@ -688,6 +731,32 @@ mod tests {
             resolved.is_empty(),
             "an escaped key must never match an unescaped candidate: `\\t` decodes to a tab, so \
              this key is a tab followed by \"otal_tokens\", not \"total_tokens\""
+        );
+    }
+
+    #[test]
+    fn a_key_longer_than_the_key_cap_never_matches_a_candidate_of_exactly_the_cap() {
+        let candidate: &'static str = Box::leak("a".repeat(MAX_KEY_BYTES).into_boxed_str());
+        let candidates: &'static [&'static str] = Box::leak(vec![candidate].into_boxed_slice());
+        let key = "a".repeat(MAX_KEY_BYTES + 1);
+        let body = format!(r#"{{"{key}":1}}"#);
+        let resolved = scan_whole(candidates, body.as_bytes());
+        assert!(
+            !resolved.contains_key(candidate),
+            "a key one byte over the key cap must not match a candidate of exactly the cap"
+        );
+    }
+
+    #[test]
+    fn a_key_of_exactly_the_key_cap_still_matches() {
+        let candidate: &'static str = Box::leak("a".repeat(MAX_KEY_BYTES).into_boxed_str());
+        let candidates: &'static [&'static str] = Box::leak(vec![candidate].into_boxed_slice());
+        let body = format!(r#"{{"{candidate}":1}}"#);
+        let resolved = scan_whole(candidates, body.as_bytes());
+        assert_eq!(
+            resolved.get(candidate).map(AsRef::as_ref),
+            Some(b"1".as_slice()),
+            "a key exactly at the key cap must still match an equal candidate"
         );
     }
 
