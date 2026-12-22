@@ -7,6 +7,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    fmt,
 };
 
 use super::inline_clusters::{STEP_BEARING_FILTER, extract_indexed_step_filters};
@@ -92,7 +93,7 @@ pub fn validate_filter_rule_path(
         return Ok(());
     };
     let rule = RulePath {
-        scope: format!("filter '{filter}'"),
+        source: RuleSource::Filter(filter.to_owned()),
         key: key.to_owned(),
         path: path.to_owned(),
         matcher: if prefix { Matcher::Prefix } else { Matcher::Exact },
@@ -117,11 +118,12 @@ impl Config {
     pub fn unchecked_router_paths(&self) -> Vec<(&str, Vec<String>)> {
         self.http_listener_paths(PathNormalization::Canonical)
             .filter_map(|(listener, found)| {
+                let paths = listener.canonical_paths()?;
                 let skipped: Vec<String> = found
                     .paths
                     .iter()
-                    .filter(|rule| found.rewrites && rule.routed && check_path(listener, rule).is_err())
-                    .map(|rule| format!("chain '{}', {} '{}'", rule.chain, rule.key, rule.path))
+                    .filter(|rule| found.rewrites && rule.routed && check_path(listener, paths, rule).is_err())
+                    .map(|rule| format!("{}, {} '{}'", rule.source, rule.key, rule.path))
                     .collect();
                 (!skipped.is_empty()).then_some((listener.name.as_str(), skipped))
             })
@@ -150,6 +152,7 @@ impl Config {
             .filter(move |listener| listener.protocol == ProtocolKind::Http && listener.path_normalization() == mode)
             .filter_map(move |listener| Some((listener, collect_listener_paths(listener, &by_name).ok()?)))
     }
+}
 
 // -----------------------------------------------------------------------------
 // Types
@@ -157,8 +160,8 @@ impl Config {
 
 /// A configured rule path and where it was read from.
 struct RulePath {
-    /// Chain the rule is in.
-    chain: String,
+    /// Where the rule was read from.
+    source: RuleSource,
 
     /// Key path within the chain, such as `filters[0].routes[1].path_prefix`.
     key: String,
@@ -172,6 +175,24 @@ struct RulePath {
     /// Whether the rule is a router rule, which matches a rewritten path
     /// when one is set.
     routed: bool,
+}
+
+/// Where a rule path was read from.
+enum RuleSource {
+    /// A filter chain's config, by chain name.
+    Chain(String),
+
+    /// A built filter, by filter name.
+    Filter(String),
+}
+
+impl fmt::Display for RuleSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Chain(name) => write!(f, "chain '{name}'"),
+            Self::Filter(name) => write!(f, "filter '{name}'"),
+        }
+    }
 }
 
 /// How a rule path matches the request path.
@@ -303,7 +324,7 @@ fn rule_list_paths(chain: &str, at: &str, entry: &FilterEntry, found: &mut Colle
             for key in path_keys {
                 if let Some(path) = rule.get(key).and_then(serde_yaml::Value::as_str) {
                     found.paths.push(RulePath {
-                        chain: chain.to_owned(),
+                        source: RuleSource::Chain(chain.to_owned()),
                         key: format!("{at}.{list_key}[{idx}].{key}"),
                         path: path.to_owned(),
                         matcher: Matcher::for_key(key, path_keys),
@@ -326,7 +347,7 @@ fn condition_paths(chain: &str, at: &str, conditions: &[Condition], found: &mut 
         for (key, path) in [("path", &matcher.path), ("path_prefix", &matcher.path_prefix)] {
             if let Some(path) = path {
                 found.paths.push(RulePath {
-                    chain: chain.to_owned(),
+                    source: RuleSource::Chain(chain.to_owned()),
                     key: format!("{at}[{idx}].{kind}.{key}"),
                     path: path.clone(),
                     matcher: Matcher::for_key(key, &["path", "path_prefix"]),
@@ -342,6 +363,11 @@ fn condition_paths(chain: &str, at: &str, conditions: &[Condition], found: &mut 
 fn check_path(listener: &Listener, paths: CanonicalPaths, rule: &RulePath) -> Result<(), ProxyError> {
     let reason = if rule.path.contains('?') {
         "a path selector never sees the query string; remove it".to_owned()
+    } else if let Some(byte) = undeliverable_byte(&rule.path) {
+        format!(
+            "a request path never carries {:?}, so this rule can never match; write it as %{byte:02X}",
+            char::from(byte)
+        )
     } else {
         match paths.canonicalize(&rule.path) {
             Ok(Cow::Borrowed(_)) => return Ok(()),
@@ -353,8 +379,8 @@ fn check_path(listener: &Listener, paths: CanonicalPaths, rule: &RulePath) -> Re
         }
     };
     Err(ProxyError::Config(format!(
-        "listener '{}', chain '{}', {}: rule path '{}' is not canonical; {reason}",
-        listener.name, rule.chain, rule.key, rule.path
+        "listener '{}', {}, {}: rule path '{}' is not canonical; {reason}",
+        listener.name, rule.source, rule.key, rule.path
     )))
 }
 

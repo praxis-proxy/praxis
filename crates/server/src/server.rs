@@ -45,7 +45,7 @@ use crate::startup_checks::warn_experimental_features;
 #[cfg(not(feature = "policy-engine"))]
 use crate::startup_checks::warn_policy_filter_without_feature;
 #[cfg(feature = "path-normalization")]
-use crate::startup_checks::{warn_kept_escaped_slashes, warn_unchecked_path_rules, warn_kept_path_parameters};
+use crate::startup_checks::{warn_kept_escaped_slashes, warn_kept_path_parameters, warn_unchecked_path_rules};
 use crate::{
     composition::{PipelineComposition, RegistryContext, ServerComposition},
     pipelines::resolve_pipeline_candidate,
