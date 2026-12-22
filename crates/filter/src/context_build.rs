@@ -49,7 +49,7 @@ use crate::{
     binding::ResolutionStack,
     factory::FilterFactory,
     filter::HttpFilter,
-    service::{ServiceError, ServiceRef, ValidatedServices, factory::ErasedService},
+    service::{ServiceEntry, ServiceError, ServiceGeneration, ServiceRef, ValidatedServices},
     tcp_filter::TcpFilter,
 };
 
@@ -120,23 +120,26 @@ impl<'a> ServiceBuildView<'a> {
 // -----------------------------------------------------------------------------
 
 /// Activation closure recorded per reference: binds a handle minted from the
-/// activated instance into the reference's slot (crate-internal).
-pub(crate) type ErasedBind = Box<dyn Fn(&Arc<ErasedService>) -> Result<(), ServiceError> + Send + Sync>;
+/// activated generation entry into the reference's slot (crate-internal).
+pub(crate) type ErasedBind = Box<dyn Fn(&ServiceEntry) -> Result<(), ServiceError> + Send + Sync>;
 
-/// A type-erased activation slot recorded at build time (crate-internal
-/// fields; filters only ever see the typed [`ServiceRef`]).
+/// A type-erased activation slot recorded at build time.
 ///
-/// One slot exists per [`PipelineBuildContext::reference`] call. The
-/// composition layer binds the activated instance into the slot at
-/// activation time; the closure re-checks the payload downcast then, so a
-/// type mismatch is impossible even across a hot reload that re-provisions
-/// the service.
+/// One slot exists per `ctx.reference` call — from a filter factory through
+/// [`PipelineBuildContext::reference`], or from a pipeline extension through
+/// [`ErasedRef::new`] — and every slot lands on the listener's
+/// [`PreparedPipeline`] ledger. Activation (see [`PreparedPipeline::activate`])
+/// binds the activated instance into the slot; the closure re-checks the
+/// payload downcast then, so a type mismatch is impossible even across a hot
+/// reload that re-provisions the service.
+///
+/// Filters only ever see the typed [`ServiceRef`]; this erased form exists so
+/// the server composition layer can merge extension-declared references into
+/// the same ledger the filter build recorded.
 ///
 /// [`ServiceRef`]: crate::service::ServiceRef
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "bound by the server composition layer in S3-2")
-)]
+/// [`PipelineBuildContext::reference`]: PipelineBuildContext::reference
+/// [`PreparedPipeline::activate`]: PreparedPipeline::activate
 pub struct ErasedRef {
     /// Name of the referenced service.
     pub(crate) name: String,
@@ -144,22 +147,29 @@ pub struct ErasedRef {
     pub(crate) bind: ErasedBind,
 }
 
-/// Erase a [`ServiceRef`] into its activation record.
-///
-/// The bind closure clones the reference (sharing its activation slot),
-/// mints a typed handle from the activated instance — re-checking the
-/// payload downcast at activation time — and binds it into the slot.
-fn erased_ref<T: Send + Sync + 'static>(reference: &ServiceRef<T>) -> ErasedRef {
-    let name = reference.name().to_owned();
-    let slot = reference.clone();
-    ErasedRef {
-        name: name.clone(),
-        bind: Box::new(move |instance: &Arc<ErasedService>| {
-            let handle = instance.handle::<T>(&name)?;
-            slot.bind(handle)
-                .map_err(|_already_bound| ServiceError::Config(format!("service '{name}' was already activated")))?;
-            Ok(())
-        }),
+impl ErasedRef {
+    /// Erase a [`ServiceRef`] into its activation record.
+    ///
+    /// The bind closure clones the reference (sharing its activation slot),
+    /// mints a typed handle from the activated generation entry, acquiring
+    /// the instance lease the handle holds, and binds it into the slot,
+    /// re-checking the payload downcast at activation time.
+    ///
+    /// [`ServiceRef`]: crate::service::ServiceRef
+    #[must_use]
+    pub fn new<T: Send + Sync + 'static>(reference: &ServiceRef<T>) -> Self {
+        let name = reference.name().to_owned();
+        let slot = reference.clone();
+        ErasedRef {
+            name: name.clone(),
+            bind: Box::new(move |entry: &ServiceEntry| {
+                let handle = entry.instance.handle::<T>(&name)?;
+                slot.bind(handle).map_err(|_already_bound| {
+                    ServiceError::Config(format!("service '{name}' was already activated"))
+                })?;
+                Ok(())
+            }),
+        }
     }
 }
 
@@ -514,7 +524,7 @@ impl<'a> PipelineBuildContext<'a> {
     /// [`ServiceRef`]: crate::service::ServiceRef
     pub fn reference<T: Send + Sync + 'static>(&self, name: &str) -> Result<ServiceRef<T>, ServiceError> {
         let reference = self.server.services.reference::<T>(name)?;
-        self.pipeline.service_refs.borrow_mut().push(erased_ref(&reference));
+        self.pipeline.service_refs.borrow_mut().push(ErasedRef::new(&reference));
         self.pipeline.usage.borrow_mut().insert(name.to_owned());
         Ok(reference)
     }
@@ -906,10 +916,6 @@ impl<'a> PipelineBuildContext<'a> {
 /// [`ServiceRef`]s, and only the composition layer activates.
 ///
 /// [`ServiceRef`]: crate::service::ServiceRef
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "activated by the server composition layer in S3-2")
-)]
 pub struct PreparedPipeline {
     /// Name of the listener this pipeline serves.
     pub listener: String,
@@ -923,6 +929,51 @@ pub struct PreparedPipeline {
 
     /// Names of every service the pipeline's filters reference.
     pub usage: BTreeSet<String>,
+}
+
+impl PreparedPipeline {
+    /// Bind every recorded reference — filter and extension alike — to the
+    /// activated instances of `generation`, returning the serving pipeline.
+    ///
+    /// Each recorded slot looks up its service in `generation` and binds a
+    /// handle minted from that entry, acquiring the instance lease the handle
+    /// holds. If any lookup or bind fails, dropping `self` on the error path
+    /// drops the pipeline and every already-bound handle, releasing all
+    /// acquired leases through RAII: a partially activated pipeline never
+    /// serves.
+    ///
+    /// # Errors
+    ///
+    /// Returns the binder's [`ServiceError`]: `UnknownService` when
+    /// `generation` does not serve a referenced service, `TypeMismatch` when
+    /// the activated payload no longer matches the reference's type, and
+    /// `Config` when a slot was somehow activated twice.
+    ///
+    /// [`ServiceError`]: crate::service::ServiceError
+    pub fn activate(self, generation: &ServiceGeneration) -> Result<Arc<FilterPipeline>, ServiceError> {
+        for erased in &self.refs {
+            let entry = generation
+                .entries
+                .get(&erased.name)
+                .ok_or_else(|| ServiceError::UnknownService {
+                    name: erased.name.clone(),
+                })?;
+            (erased.bind)(entry)?;
+        }
+        Ok(self.pipeline)
+    }
+
+    /// Merge extension-recorded references into this listener's ledger.
+    ///
+    /// Pipeline extensions build outside [`PipelineBuildContext`], so the
+    /// server composition layer records their references as
+    /// [`ErasedRef`]s and merges them here; filter references and extension
+    /// references then share one ledger, activated (and rolled back)
+    /// together by [`Self::activate`].
+    pub fn extend_references(&mut self, refs: Vec<ErasedRef>, usage: BTreeSet<String>) {
+        self.refs.extend(refs);
+        self.usage.extend(usage);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -942,7 +993,8 @@ pub struct PreparedPipeline {
 )]
 mod tests {
     use async_trait::async_trait;
-    use praxis_core::config::{ServiceInstanceConfig, ServicePolicyOverrides, ServicesConfig};
+    use parking_lot::Mutex;
+    use praxis_core::config::{ServiceInstanceConfig, ServicePolicy, ServicePolicyOverrides, ServicesConfig};
     use serde::{Deserialize, Serialize};
 
     use super::*;
@@ -985,25 +1037,56 @@ mod tests {
         }
     }
 
-    /// Build a `ValidatedServices` with one `Pool` instance named
-    /// `pg_pool:main`.
-    fn validated_pool() -> ValidatedServices {
+    /// Build a `ValidatedServices` with one `Pool` instance per given name.
+    fn validated_pools(names: &[&str]) -> ValidatedServices {
         let mut factories = crate::service::ServiceFactoryRegistry::new();
         factories.register("pool", PoolFactory).unwrap();
         let cfg = ServicesConfig {
-            instances: [(
-                "pg_pool:main".to_owned(),
-                ServiceInstanceConfig {
-                    service_type: "pool".to_owned(),
-                    policy: ServicePolicyOverrides::default(),
-                    config: serde_yaml::from_str("connections: 4").unwrap(),
-                },
-            )]
-            .into_iter()
-            .collect(),
+            instances: names
+                .iter()
+                .map(|name| {
+                    (
+                        (*name).to_owned(),
+                        ServiceInstanceConfig {
+                            service_type: "pool".to_owned(),
+                            policy: ServicePolicyOverrides::default(),
+                            config: serde_yaml::from_str("connections: 4").unwrap(),
+                        },
+                    )
+                })
+                .collect(),
             ..ServicesConfig::default()
         };
         ValidatedServices::validate(&cfg, &factories).unwrap()
+    }
+
+    /// Build a `ValidatedServices` with one `Pool` instance named
+    /// `pg_pool:main`.
+    fn validated_pool() -> ValidatedServices {
+        validated_pools(&["pg_pool:main"])
+    }
+
+    /// One generation entry around a freshly erased `payload`, with the
+    /// instance's lease tracker for observing lease counts.
+    fn pool_entry<T: Send + Sync + 'static>(payload: Arc<T>) -> (ServiceEntry, crate::service::lease::LeaseTracker) {
+        let instance =
+            Arc::new(crate::service::Service::new(payload).erase("pool", crate::service::cleanup::CleanupScope::new()));
+        let tracker = instance.tracker.clone();
+        (
+            ServiceEntry {
+                instance,
+                policy: ServicePolicy::default(),
+                created_generation: 0,
+            },
+            tracker,
+        )
+    }
+
+    /// A single-entry `ServiceGeneration` serving `name` with `entry`.
+    fn generation_of(name: &str, entry: ServiceEntry) -> ServiceGeneration {
+        let mut generation = ServiceGeneration::empty(0);
+        generation.entries.insert(name.to_owned(), entry);
+        generation
     }
 
     /// HTTP filter holding a late-bound pool reference.
@@ -1165,20 +1248,21 @@ mod tests {
             "both context filters materialize into the pipeline"
         );
 
-        // Binding an activated instance through each recorded slot succeeds:
-        // the closure re-checks the payload downcast at activation time, so a
+        // Activating against a `Pool` generation binds both recorded slots:
+        // the binder re-checks the payload downcast at activation time, so a
         // `Pool` instance satisfies both the HTTP and the TCP filter's slots.
-        let instance = Arc::new(
-            crate::service::Service::new(Arc::new(Pool)).erase("pool", crate::service::cleanup::CleanupScope::new()),
-        );
-        for slot in &prepared.refs {
-            (slot.bind)(&instance).expect("the pool payload binds into each slot");
-        }
+        let (entry, _tracker) = pool_entry(Arc::new(Pool));
+        let generation = generation_of("pg_pool:main", entry);
+        let activated = prepared
+            .activate(&generation)
+            .expect("a matching Pool payload activates both slots");
+        assert_eq!(activated.len(), 2, "activation returns the built pipeline unchanged");
+
         // A mistyped activation is rejected rather than binding the wrong type.
-        let Err(err) = (prepared.refs[0].bind)(&Arc::new(
-            crate::service::Service::new(Arc::new(NoopFilter))
-                .erase("noop", crate::service::cleanup::CleanupScope::new()),
-        )) else {
+        let mut entries = parse_entries("- filter: pool_http\n");
+        let prepared = prepare(&mut entries, &registry, &validated);
+        let (bad_entry, _bad_tracker) = pool_entry(Arc::new(NoopFilter));
+        let Err(err) = prepared.activate(&generation_of("pg_pool:main", bad_entry)) else {
             panic!("a wrong payload type must fail the activation bind");
         };
         assert!(
@@ -1515,6 +1599,135 @@ mod tests {
         assert_eq!(
             crate::service::ServiceFactory::classify_change(&PoolFactory, &pcfg, &pcfg),
             crate::service::ConfigChange::Restart
+        );
+    }
+
+    #[test]
+    fn prepared_pipeline_activate_binds_filter_and_extension_service_refs() {
+        // A context filter that shares its reference out, so the test can
+        // observe the slot the way the extension path does.
+        let captured = Arc::new(Mutex::new(None::<ServiceRef<Pool>>));
+        let captured_in_filter = Arc::clone(&captured);
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register_with_context(
+                "capture_pool",
+                ContextFilterFactory::http(move |_config: &serde_yaml::Value, ctx: &PipelineBuildContext<'_>| {
+                    let pool = ctx
+                        .reference::<Pool>("pg_pool:main")
+                        .map_err(|err| FilterError::from(err.to_string()))?;
+                    captured_in_filter.lock().replace(pool.clone());
+                    let filter: Box<dyn HttpFilter> = Box::new(PoolHttpFilter { pool });
+                    Ok(filter)
+                }),
+            )
+            .unwrap();
+        let validated = validated_pool();
+        let mut entries = parse_entries("- filter: capture_pool\n");
+        let mut prepared = prepare(&mut entries, &registry, &validated);
+
+        // The extension half of the ledger: a reference recorded outside
+        // filter construction and merged in, as the server composition
+        // layer's `ExtensionContext::reference` does.
+        let view = ServiceBuildView::new(Some(&validated));
+        let extension_ref = view.reference::<Pool>("pg_pool:main").unwrap();
+        prepared.extend_references(
+            vec![ErasedRef::new(&extension_ref)],
+            BTreeSet::from(["pg_pool:main".to_owned()]),
+        );
+
+        let filter_ref = captured
+            .lock()
+            .take()
+            .expect("the filter factory ran and captured its reference");
+        assert!(
+            filter_ref.get().is_err(),
+            "the filter's reference is unbound before activation"
+        );
+        assert!(
+            extension_ref.get().is_err(),
+            "the extension's reference is unbound before activation"
+        );
+
+        let (entry, tracker) = pool_entry(Arc::new(Pool));
+        let generation = generation_of("pg_pool:main", entry);
+        let activated = prepared
+            .activate(&generation)
+            .expect("activation binds every recorded reference");
+        assert!(
+            filter_ref.get().is_ok(),
+            "the filter's reference resolves after activation"
+        );
+        assert!(
+            extension_ref.get().is_ok(),
+            "the extension's reference resolves after activation"
+        );
+
+        // Lease evidence: bound handles keep the instance leased, and
+        // dropping the pipeline plus every reference clone releases each
+        // acquired lease (the tracker refuses re-acquisition once retired
+        // and drained).
+        tracker.retire();
+        assert!(
+            tracker.try_acquire().is_some(),
+            "the bound handles hold leases on the activated instance"
+        );
+        drop(activated);
+        drop(filter_ref);
+        drop(extension_ref);
+        drop(captured);
+        assert!(
+            tracker.try_acquire().is_none(),
+            "dropping the pipeline and the references releases every lease"
+        );
+    }
+
+    #[test]
+    fn partial_activation_failure_releases_already_acquired_leases() {
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register_with_context(
+                "pool_a_probe",
+                ContextFilterFactory::http(|_config: &serde_yaml::Value, ctx: &PipelineBuildContext<'_>| {
+                    let pool = ctx
+                        .reference::<Pool>("pool:a")
+                        .map_err(|err| FilterError::from(err.to_string()))?;
+                    let filter: Box<dyn HttpFilter> = Box::new(PoolHttpFilter { pool });
+                    Ok(filter)
+                }),
+            )
+            .unwrap();
+        let validated = validated_pools(&["pool:a", "pool:b"]);
+        let mut entries = parse_entries("- filter: pool_a_probe\n");
+        let mut prepared = prepare(&mut entries, &registry, &validated);
+
+        // The extension references `pool:b`; the filter references `pool:a`.
+        let view = ServiceBuildView::new(Some(&validated));
+        let extension_ref = view.reference::<Pool>("pool:b").unwrap();
+        prepared.extend_references(
+            vec![ErasedRef::new(&extension_ref)],
+            BTreeSet::from(["pool:b".to_owned()]),
+        );
+
+        // A generation serving only `pool:a`: the first slot binds and
+        // acquires a lease, the second fails the generation lookup.
+        let (entry_a, tracker_a) = pool_entry(Arc::new(Pool));
+        let generation = generation_of("pool:a", entry_a);
+        let Err(err) = prepared.activate(&generation) else {
+            panic!("activation must fail when a referenced service is missing from the generation");
+        };
+        assert!(
+            matches!(&err, ServiceError::UnknownService { name } if name == "pool:b"),
+            "the missing service is named in the failure: {err:?}"
+        );
+
+        // The lease acquired for `pool:a` before the failure was released by
+        // the rollback drop: the retired tracker is fully drained, so a
+        // fresh acquisition is refused.
+        tracker_a.retire();
+        assert!(
+            tracker_a.try_acquire().is_none(),
+            "the failed activation must release the lease acquired for pool:a"
         );
     }
 }

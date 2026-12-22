@@ -8,7 +8,8 @@
 //!
 //! 1. Index top-level [`FilterChainConfig`]s by name.
 //! 2. Concatenate the listener's named chains into a flat `Vec<FilterEntry>`.
-//! 3. Instantiate filters via the [`FilterRegistry`] and resolve branch chains ([`FilterPipeline::build_with_chains`]).
+//! 3. Instantiate filters via the [`FilterRegistry`] and resolve branch chains
+//!    ([`FilterPipeline::prepare_with_context`]), recording each listener's service-reference ledger.
 //! 4. Apply body limits, health registry, and KV stores ([`configure_pipeline`]).
 //! 5. Validate ordering constraints ([`validate_pipeline`]).
 //!
@@ -20,14 +21,20 @@
 //! [`FilterPipeline`]: praxis_filter::FilterPipeline
 //! [`FilterRegistry`]: praxis_filter::FilterRegistry
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use praxis_core::{
     circuit::CircuitBreakerConfig,
     config::{Config, DEFAULT_SUBREQUEST_POOL_SIZE, ExpandedFilterChains},
     subrequest::{SubRequestClient, SubRequestConnector, SubRequestConnectorOptions},
 };
-use praxis_filter::{FilterPipeline, FilterRegistry};
+use praxis_filter::{
+    FilterPipeline, FilterRegistry, PreparedPipeline, ServiceBuildView, ServiceGeneration, ServiceRegistry,
+};
 use praxis_protocol::ListenerPipelines;
 
 use crate::composition::{ExtensionContext, PipelineComposition, ValidatorContext};
@@ -197,12 +204,37 @@ pub fn resolve_pipelines(
     )
 }
 
-/// Build a [`FilterPipeline`] for each listener, applying a downstream
+/// Per-listener prepared pipelines plus the aggregated service usage map
+/// (crate-internal).
+pub(crate) struct PreparedPipelines {
+    /// The built, not-yet-activated pipeline with its service-reference
+    /// ledger, per listener name.
+    pub(crate) pipelines: HashMap<String, PreparedPipeline>,
+
+    /// Each referenced service mapped to the listener pipelines that use it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by the serving snapshot from S4-2 on")
+    )]
+    pub(crate) usage: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Build a [`PreparedPipeline`] for each listener, applying a downstream
 /// [`ServerComposition`]'s pipeline extensions and read-only validators.
 ///
-/// This is the config-to-runtime bridge. After it returns, the concept
-/// of "chains" no longer exists — each listener has a flat pipeline of
-/// filters in execution order.
+/// This is the config-to-runtime bridge's prepared half: after it returns,
+/// the concept of "chains" no longer exists — each listener has a flat
+/// pipeline of filters in execution order plus the service references its
+/// filters and extensions recorded at build time. Activation (binding those
+/// references against a serving generation) is the caller's step, so
+/// offline validation and dumping can run every factory and validator
+/// without activating any handle.
+///
+/// The `services:` section validates against the composition's registered
+/// [`ServiceFactory`](praxis_filter::ServiceFactory)s, and the resulting
+/// view is shared by filter construction and the extension context, so
+/// filter-declared and extension-declared references land on one ledger per
+/// listener.
 ///
 /// For each listener pipeline, after the built-in resources are configured, a
 /// fresh [`PipelineExtension`] is produced from each of `composition`'s
@@ -225,8 +257,9 @@ pub fn resolve_pipelines(
 ///
 /// Returns an error when pipeline construction fails (unknown filter chain
 /// referenced by listener, filter instantiation failure, branch chain
-/// resolution error, body limit conflict, pipeline ordering violation, or a
-/// composition factory/validator rejecting the pipeline).
+/// resolution error, body limit conflict, pipeline ordering violation, an
+/// invalid `services:` section, or a composition factory/validator rejecting
+/// the pipeline).
 ///
 /// [`FilterPipeline`]: praxis_filter::FilterPipeline
 /// [`PipelineExtension`]: praxis_filter::PipelineExtension
@@ -236,7 +269,7 @@ pub fn resolve_pipelines(
     clippy::too_many_lines,
     reason = "pipeline wiring passes multiple registries and validates each listener inline"
 )]
-pub(crate) fn resolve_pipelines_with_composition(
+pub(crate) fn resolve_prepared_pipelines_with_composition(
     config: &Config,
     registry: &FilterRegistry,
     health_registry: &praxis_core::health::HealthRegistry,
@@ -246,11 +279,17 @@ pub(crate) fn resolve_pipelines_with_composition(
     subrequest_client: &SubRequestClient,
     composition: &PipelineComposition,
     job_handle: Option<&praxis_filter::jobs::JobHandle>,
-) -> Result<ListenerPipelines, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<PreparedPipelines, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(err) = composition.service_factory_error() {
+        return Err(format!("service factory registration failed: {err}").into());
+    }
+    let validated = ServiceRegistry::validate(&config.services, composition.service_factories())?;
+    let services = ServiceBuildView::new(Some(&validated));
     let registry = runtime_registry(registry, subrequest_client);
     let expanded_chains = ExpandedFilterChains::new(&config.filter_chains);
     let chains = expanded_chains.as_slices();
     let mut pipelines = HashMap::with_capacity(config.listeners.len());
+    let mut usage: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for listener in &config.listeners {
         #[cfg(not(feature = "udp-proxy"))]
         if listener.protocol.is_udp() {
@@ -277,8 +316,8 @@ pub(crate) fn resolve_pipelines_with_composition(
 
         validate_terminal_position(&entries, &listener.name)?;
 
-        // Snapshot the complete flattened entries before build_with_chains()
-        // drains conditions and branch chains out of them (via mem::take). The
+        // Snapshot the complete flattened entries before the build drains
+        // conditions and branch chains out of them (via mem::take). The
         // built-in ordering checks read those from the built pipeline's filters,
         // but downstream validators only see this snapshot, so it must retain
         // the full configuration or conditional filters and branch chains would
@@ -288,37 +327,52 @@ pub(crate) fn resolve_pipelines_with_composition(
         let registry = registry.for_pingora_listener(listener);
         #[cfg(all(feature = "bandwidth", not(feature = "pingora")))]
         let registry = registry.for_protocol(listener.protocol);
-        let mut pipeline = FilterPipeline::build_with_chains(
+        let mut prepared = FilterPipeline::prepare_with_context(
             &mut entries,
             &registry,
             &chains,
             &config.insecure_options,
             &config.clusters,
+            &listener.name,
+            services,
         )?;
-        praxis_protocol::http::validate_managed_websocket_support(&listener.name, Some(listener.protocol), &pipeline)?;
         let listener_session_stores = Arc::new(session_stores.candidate());
-        pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
         let listener_job_handle = if listener.job_queue.is_some() { job_handle } else { None };
-        configure_pipeline(
-            &mut pipeline,
-            config,
-            health_registry,
-            kv_stores,
-            &listener_session_stores,
-            slow_start_registry,
-            subrequest_client,
-            listener_job_handle,
-        )
-        .map_err(|error| format!("listener '{}': {error}", listener.name))?;
+        let ext_ctx = ExtensionContext::new(config, listener, subrequest_client, services);
+        {
+            // The pipeline Arc is freshly built and unshared, so resource
+            // configuration and extension application run in place before
+            // activation publishes it.
+            let pipeline = prepared_pipeline_mut(&mut prepared)?;
+            praxis_protocol::http::validate_managed_websocket_support(
+                &listener.name,
+                Some(listener.protocol),
+                pipeline,
+            )?;
+            pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
+            configure_pipeline(
+                pipeline,
+                config,
+                health_registry,
+                kv_stores,
+                &listener_session_stores,
+                slow_start_registry,
+                subrequest_client,
+                listener_job_handle,
+            )
+            .map_err(|error| format!("listener '{}': {error}", listener.name))?;
 
-        // Attach a fresh downstream extension per listener pipeline. Runs at
-        // startup and on every reload, so extensions survive reloads.
-        composition.apply_extensions(
-            &mut pipeline,
-            &ExtensionContext::new(config, listener, subrequest_client),
-        )?;
+            // Attach a fresh downstream extension per listener pipeline. Runs at
+            // startup and on every reload, so extensions survive reloads. The
+            // factories see the same validated services view as the filters,
+            // and the references they declare are merged onto the listener's
+            // ledger below.
+            composition.apply_extensions(pipeline, &ext_ctx)?;
+        }
+        let (ext_refs, ext_usage) = ext_ctx.take_recorded_references();
+        prepared.extend_references(ext_refs, ext_usage);
 
-        let unsupported = pipeline.filters_unsupported_by(listener.protocol);
+        let unsupported = prepared.pipeline.filters_unsupported_by(listener.protocol);
         if !unsupported.is_empty() {
             let lname = &listener.name;
             let proto = listener.protocol;
@@ -332,28 +386,118 @@ pub(crate) fn resolve_pipelines_with_composition(
 
         #[cfg(feature = "udp-proxy")]
         if listener.protocol.is_udp() {
-            pipeline.validate_udp_target(listener)?;
+            prepared.pipeline.validate_udp_target(listener)?;
         }
 
-        validate_pipeline(&pipeline, &entries, &listener.name, &config.insecure_options)?;
+        validate_pipeline(&prepared.pipeline, &entries, &listener.name, &config.insecure_options)?;
 
         // Read-only downstream validation against the completed pipeline. The
         // validator sees the pristine flattened entries, not the husks left by
-        // build_with_chains.
-        composition.validate(&ValidatorContext::new(config, listener, &entry_snapshot, &pipeline))?;
+        // the build.
+        composition.validate(&ValidatorContext::new(
+            config,
+            listener,
+            &entry_snapshot,
+            &prepared.pipeline,
+        ))?;
 
         listener_session_stores.prune_unused();
         session_stores.retain_used_from(&listener_session_stores);
 
-        pipelines.insert(listener.name.clone(), Arc::new(pipeline));
+        for service in &prepared.usage {
+            usage.entry(service.clone()).or_default().insert(listener.name.clone());
+        }
+        pipelines.insert(listener.name.clone(), prepared);
     }
+    Ok(PreparedPipelines { pipelines, usage })
+}
 
+/// Build a [`FilterPipeline`] for each listener, applying a downstream
+/// [`ServerComposition`]'s pipeline extensions and read-only validators.
+///
+/// Delegates to [`resolve_prepared_pipelines_with_composition`] and activates
+/// the prepared pipelines against an empty service generation: this path
+/// owns no service runtime, so a listener whose filters or extensions
+/// reference services fails deterministically here rather than serving
+/// unbound references. The server lifecycle (which provisions a generation
+/// and activates against it) calls the prepared variant directly.
+///
+/// # Errors
+///
+/// Returns an error when pipeline construction fails (unknown filter chain
+/// referenced by listener, filter instantiation failure, branch chain
+/// resolution error, body limit conflict, pipeline ordering violation, an
+/// invalid `services:` section, a service-referencing listener on this
+/// runtime-less path, or a composition factory/validator rejecting the
+/// pipeline).
+///
+/// [`FilterPipeline`]: praxis_filter::FilterPipeline
+/// [`ServerComposition`]: crate::ServerComposition
+#[expect(clippy::too_many_arguments, reason = "pipeline wiring passes multiple registries")]
+pub(crate) fn resolve_pipelines_with_composition(
+    config: &Config,
+    registry: &FilterRegistry,
+    health_registry: &praxis_core::health::HealthRegistry,
+    kv_stores: &praxis_core::kv::KvStoreRegistry,
+    session_stores: &Arc<praxis_filter::SessionStoreRegistry>,
+    slow_start_registry: &Arc<praxis_filter::SlowStartRegistry>,
+    subrequest_client: &SubRequestClient,
+    composition: &PipelineComposition,
+    job_handle: Option<&praxis_filter::jobs::JobHandle>,
+) -> Result<ListenerPipelines, Box<dyn std::error::Error + Send + Sync>> {
+    let candidate = resolve_prepared_pipelines_with_composition(
+        config,
+        registry,
+        health_registry,
+        kv_stores,
+        session_stores,
+        slow_start_registry,
+        subrequest_client,
+        composition,
+        job_handle,
+    )?;
+    let empty = ServiceGeneration::empty(0);
+    let mut prepared_by_listener = candidate.pipelines;
+    let mut pipelines = HashMap::with_capacity(config.listeners.len());
+    for listener in &config.listeners {
+        // Consume the prepared pipelines in configuration order: the map is
+        // only a carrier, never an iteration order.
+        let prepared = prepared_by_listener
+            .remove(listener.name.as_str())
+            .ok_or_else(|| format!("listener '{}': no prepared pipeline was built", listener.name))?;
+        let pipeline = prepared
+            .activate(&empty)
+            .map_err(|err| format!("listener '{}': {err}", listener.name))?;
+        pipelines.insert(listener.name.clone(), pipeline);
+    }
     let protocols = config
         .listeners
         .iter()
         .map(|listener| (listener.name.clone(), (listener.protocol, listener.http1_only)))
         .collect();
     Ok(ListenerPipelines::with_bound_protocols(pipelines, protocols))
+}
+
+/// Unique mutable access to a freshly built prepared pipeline.
+///
+/// The prepared pipeline's `Arc` was created for this build and is not yet
+/// shared, so resource configuration and extension application mutate it in
+/// place before activation.
+///
+/// # Errors
+///
+/// Returns an error if the pipeline `Arc` is somehow shared before
+/// activation, which the build flow precludes.
+fn prepared_pipeline_mut(
+    prepared: &mut PreparedPipeline,
+) -> Result<&mut FilterPipeline, Box<dyn std::error::Error + Send + Sync>> {
+    Arc::get_mut(&mut prepared.pipeline).ok_or_else(|| {
+        format!(
+            "listener '{}': the built pipeline is shared before activation",
+            prepared.listener
+        )
+        .into()
+    })
 }
 
 /// Copy `registry` for one runtime, handing `subrequest_client`'s connector to
@@ -497,7 +641,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use praxis_core::health::HealthRegistry;
-    use praxis_filter::{PipelineExtension, RequestExtensions};
+    use praxis_filter::{
+        PipelineExtension, RequestExtensions, ServiceRef, TestService, TestServiceControl, TestServiceFactory,
+    };
 
     use super::*;
     use crate::composition::{CompositionError, ServerComposition};
@@ -1630,6 +1776,132 @@ filter_chains:
             REQUEST_CONDITION | RESPONSE_CONDITION | BRANCH_CHAIN,
             "the validator must see request conditions, response conditions, and branch chains \
              on the flattened entries, not the husks left by build_with_chains"
+        );
+    }
+
+    /// Extension holding a late-bound service reference, as a downstream
+    /// pipeline extension would.
+    struct ServiceBackedExtension {
+        /// Reference declared through `ExtensionContext::reference`.
+        service: ServiceRef<TestService>,
+    }
+
+    impl PipelineExtension for ServiceBackedExtension {
+        fn prepare(&self, _extensions: &mut RequestExtensions) {
+            // The reference resolves at request time; the extension only
+            // holds it.
+            let _active = self.service.get();
+        }
+    }
+
+    #[test]
+    fn add_service_factory_and_extension_context_reference_record_usage() {
+        let config = Config::from_yaml(
+            r#"
+services:
+  instances:
+    svc:main:
+      type: test_service
+      label: main
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#,
+        )
+        .unwrap();
+        let (_registry_factory, composition) = ServerComposition::standard()
+            .add_service_factory("test_service", TestServiceFactory::new(TestServiceControl::new()))
+            .add_pipeline_extension_factory(|ctx| {
+                let service = ctx.reference::<TestService>("svc:main")?;
+                let ext: Box<dyn PipelineExtension> = Box::new(ServiceBackedExtension { service });
+                Ok(ext)
+            })
+            .into_parts();
+
+        let candidate = resolve_prepared_pipelines_with_composition(
+            &config,
+            &FilterRegistry::with_builtins(),
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_slow_start_registry(),
+            &empty_subrequest_client(),
+            &composition,
+            None,
+        )
+        .unwrap();
+
+        let prepared = candidate.pipelines.get("web").expect("the listener pipeline resolves");
+        assert!(
+            prepared.usage.contains("svc:main"),
+            "the extension's reference is recorded on the listener's usage set"
+        );
+        assert_eq!(
+            candidate
+                .usage
+                .get("svc:main")
+                .map(|listeners| listeners.contains("web")),
+            Some(true),
+            "the aggregated usage map maps the service to its referencing listener"
+        );
+
+        // The activated path owns no service runtime yet, so a
+        // service-referencing listener fails closed there rather than
+        // serving unbound references.
+        let result = resolve_pipelines_with_composition(
+            &config,
+            &FilterRegistry::with_builtins(),
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_slow_start_registry(),
+            &empty_subrequest_client(),
+            &composition,
+            None,
+        );
+        let err = result
+            .err()
+            .expect("activation without a provisioned generation must fail closed")
+            .to_string();
+        assert!(
+            err.contains("svc:main") && err.contains("listener 'web'"),
+            "the failure names the listener and the unbindable service: {err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_add_service_factory_surfaces_a_deterministic_error() {
+        let config = valid_config();
+        let control = TestServiceControl::new();
+        let (_registry_factory, composition) = ServerComposition::standard()
+            .add_service_factory("test_service", TestServiceFactory::new(control.clone()))
+            .add_service_factory("test_service", TestServiceFactory::new(control))
+            .into_parts();
+
+        let result = resolve_pipelines_with_composition(
+            &config,
+            &FilterRegistry::with_builtins(),
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_slow_start_registry(),
+            &empty_subrequest_client(),
+            &composition,
+            None,
+        );
+        let err = result
+            .err()
+            .expect("a duplicate factory registration must fail candidate resolution")
+            .to_string();
+        assert!(
+            err.contains("already registered"),
+            "the duplicate registration surfaces deterministically at resolution: {err}"
         );
     }
 
