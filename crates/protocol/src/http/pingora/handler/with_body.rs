@@ -13,7 +13,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora_core::{
@@ -56,19 +55,19 @@ use crate::http::pingora::{context::PingoraRequestCtx, metrics};
 /// Used when the pipeline contains filters that declare
 /// body access via [`BodyAccess`].
 ///
-/// The pipeline is held behind [`ArcSwap`] so it can be
-/// atomically replaced by hot config reload without
+/// The pipeline is read through a [`ListenerPipelineHandle`] so it
+/// is atomically replaced by hot config reload without
 /// disrupting in-flight requests.
 ///
 /// ```ignore
 /// // Requires a `FilterPipeline` and Pingora server runtime.
 /// use std::sync::Arc;
 ///
-/// use arc_swap::ArcSwap;
 /// use praxis_protocol::http::pingora::handler::PingoraHttpHandler;
+/// use praxis_protocol::ListenerPipelineHandle;
 ///
 /// let handler = PingoraHttpHandler::new(
-///     Arc::new(ArcSwap::from_pointee(pipeline)),
+///     Arc::new(ListenerPipelineHandle::from_pointee(pipeline)),
 ///     None,
 ///     None,
 ///     None,
@@ -77,7 +76,7 @@ use crate::http::pingora::{context::PingoraRequestCtx, metrics};
 /// ```
 ///
 /// [`BodyAccess`]: praxis_filter::BodyAccess
-/// [`ArcSwap`]: arc_swap::ArcSwap
+/// [`ListenerPipelineHandle`]: crate::ListenerPipelineHandle
 pub struct PingoraHttpHandler {
     /// Server-scoped overload controller.
     pub(super) overload: Arc<praxis_core::overload::Signal>,
@@ -85,15 +84,16 @@ pub struct PingoraHttpHandler {
     ///
     /// Used only by [`init_downstream_modules`] to register the
     /// compression module at startup. Per-request compression
-    /// levels are read from the live pipeline via [`ArcSwap`]
-    /// so that hot-reload updates take effect immediately.
+    /// levels are read from the live pipeline via its
+    /// [`ListenerPipelineHandle`] so that hot-reload updates take
+    /// effect immediately.
     ///
     /// Module registration itself is one-shot in Pingora;
     /// adding compression to a listener that had none at
     /// startup requires a restart.
     ///
     /// [`init_downstream_modules`]: Self::init_downstream_modules
-    /// [`ArcSwap`]: arc_swap::ArcSwap
+    /// [`ListenerPipelineHandle`]: crate::ListenerPipelineHandle
     compression: Option<CompressionConfig>,
 
     /// Per-listener connection semaphore for max connections.
@@ -114,7 +114,7 @@ pub struct PingoraHttpHandler {
     forward_proxy: Option<connect::ForwardProxyRuntime>,
 
     /// Swappable filter pipeline.
-    pipeline: Arc<ArcSwap<FilterPipeline>>,
+    pipeline: Arc<crate::ListenerPipelineHandle>,
 
     /// Shared lifecycle state used for downstream drain headers.
     lifecycle: LifecycleHandle,
@@ -127,7 +127,7 @@ impl PingoraHttpHandler {
         reason = "the handler carries every listener-scoped limit plus the shared lifecycle"
     )]
     pub(super) fn new(
-        pipeline: Arc<ArcSwap<FilterPipeline>>,
+        pipeline: Arc<crate::ListenerPipelineHandle>,
         downstream_read_timeout: Option<Duration>,
         downstream_keepalive_timeout_secs: Option<u64>,
         connection_semaphore: Option<Arc<Semaphore>>,
@@ -1005,7 +1005,7 @@ mod replay_tests {
     #[tokio::test]
     async fn streamed_writer_blocks_explicit_and_reused_connection_retries() {
         let handler = PingoraHttpHandler::new(
-            Arc::new(ArcSwap::from_pointee(writer_pipeline())),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(writer_pipeline())),
             None,
             None,
             None,
@@ -1036,7 +1036,7 @@ mod replay_tests {
     #[tokio::test]
     async fn retained_body_size_guards_explicit_and_reused_connection_retries() {
         let handler = PingoraHttpHandler::new(
-            Arc::new(ArcSwap::from_pointee(writer_pipeline())),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(writer_pipeline())),
             None,
             None,
             None,
@@ -1315,7 +1315,7 @@ mod tests {
     async fn invalid_websocket_101_is_not_retried_under_status_5xx_policy() {
         let pipeline = FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).unwrap();
         let handler = PingoraHttpHandler::new(
-            Arc::new(ArcSwap::from_pointee(pipeline)),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(pipeline)),
             None,
             None,
             None,

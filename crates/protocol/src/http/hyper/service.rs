@@ -16,7 +16,6 @@
 
 use std::{fmt, mem, sync::Arc};
 
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, Version};
 use hyper::body::Incoming;
@@ -150,7 +149,7 @@ impl Flight {
     /// Start a request's state, pinning the current pipeline for its whole
     /// run.
     fn new(
-        pipeline: &ArcSwap<FilterPipeline>,
+        pipeline: &crate::ListenerPipelineHandle,
         method: Method,
         version: Version,
         lifecycle: LifecycleHandle,
@@ -189,7 +188,7 @@ impl Flight {
     #[cfg(test)]
     pub(super) fn for_tests(pipeline: FilterPipeline) -> Self {
         Self::new(
-            &ArcSwap::from_pointee(pipeline),
+            &crate::ListenerPipelineHandle::from_pointee(pipeline),
             Method::GET,
             Version::HTTP_11,
             LifecycleHandle::new(),
@@ -346,7 +345,7 @@ mod tests {
         )
         .unwrap();
         let pipeline = FilterPipeline::build(&mut entries, &praxis_filter::FilterRegistry::with_builtins()).unwrap();
-        let pipelines = ArcSwap::from_pointee(pipeline);
+        let pipelines = crate::ListenerPipelineHandle::from_pointee(pipeline);
         let first = reserved_flight(&pipelines).await;
         assert!(
             praxis_filter::download_pace_delay(&first.ctx.extensions).unwrap() > Duration::from_secs(900),
@@ -362,7 +361,7 @@ mod tests {
 
     /// Hold one download reservation on a shared source-IP budget.
     #[cfg(feature = "bandwidth")]
-    async fn reserved_flight(pipelines: &ArcSwap<FilterPipeline>) -> Flight {
+    async fn reserved_flight(pipelines: &crate::ListenerPipelineHandle) -> Flight {
         let mut flight = Flight::new(
             pipelines,
             Method::GET,
@@ -486,7 +485,7 @@ mod tests {
         assert!(lifecycle.begin_drain());
         let pipeline = empty_pipeline();
         let mut flight = Flight::new(
-            &ArcSwap::from_pointee(pipeline),
+            &crate::ListenerPipelineHandle::from_pointee(pipeline),
             Method::GET,
             Version::HTTP_11,
             lifecycle,
@@ -580,16 +579,20 @@ mod tests {
     #[test]
     fn pinned_pipeline_outlives_a_reload() {
         let original = Arc::new(empty_pipeline());
-        let swap = ArcSwap::new(Arc::clone(&original));
+        let pipelines = crate::ListenerPipelines::new(std::collections::HashMap::from([(
+            "web".to_owned(),
+            Arc::clone(&original),
+        )]));
+        let handle = Arc::clone(pipelines.get("web").expect("web handle"));
         let flight = Flight::new(
-            &swap,
+            &handle,
             Method::GET,
             Version::HTTP_11,
             LifecycleHandle::new(),
             Arc::default(),
         );
 
-        swap.store(Arc::new(empty_pipeline()));
+        pipelines.swap("web", Arc::new(empty_pipeline()));
 
         assert!(
             Arc::ptr_eq(&flight.pipeline, &original),

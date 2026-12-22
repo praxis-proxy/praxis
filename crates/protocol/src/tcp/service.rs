@@ -5,7 +5,6 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use arc_swap::ArcSwap;
 use pingora_core::services::listening::Service;
 use praxis_core::{ProxyError, config::Config};
 use praxis_filter::{FilterPipeline, FilterRegistry};
@@ -39,7 +38,7 @@ impl Protocol for PingoraTcp {
         let grouped = groups::group_tcp_listeners(config);
         groups::validate_tcp_group_consistency(&grouped)?;
         #[expect(clippy::expect_used, reason = "empty pipeline is infallible")]
-        let fallback_pipeline = Arc::new(ArcSwap::from_pointee(
+        let fallback_pipeline = Arc::new(crate::ListenerPipelineHandle::from_pointee(
             FilterPipeline::build(&mut [], &FilterRegistry::with_builtins()).expect("empty pipeline is valid"),
         ));
 
@@ -69,7 +68,7 @@ fn build_tcp_service(
     group_key: &TcpGroupKey,
     listeners: &[&praxis_core::config::Listener],
     pipelines: &ListenerPipelines,
-    fallback_pipeline: &Arc<ArcSwap<FilterPipeline>>,
+    fallback_pipeline: &Arc<crate::ListenerPipelineHandle>,
     config: &Config,
 ) -> Service<proxy::PingoraTcpProxy> {
     let (upstream_opt, cluster_opt, ..) = group_key;

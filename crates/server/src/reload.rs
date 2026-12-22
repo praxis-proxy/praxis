@@ -9,8 +9,8 @@ use praxis_core::{
     config::{Config, ProtocolKind},
     health::HealthRegistry,
 };
-use praxis_filter::FilterRegistry;
-use praxis_protocol::ListenerPipelines;
+use praxis_filter::{FilterPipeline, FilterRegistry};
+use praxis_protocol::{ListenerPipelines, ServingSnapshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -253,23 +253,53 @@ pub(crate) fn reload_pipelines(
             // old registry is no longer reachable through them.
             let carried = carry_over_health_state(live, old_config, new_config, &health_registry);
 
+            // One serving snapshot carries every bound listener's pipeline
+            // (rebuilt from the candidate or retained from the current
+            // generation), the merged metadata, and the carried usage
+            // references, so the publication below is a single atomic store.
+            let current = live.snapshot_full();
+            let mut next_pipelines: std::collections::HashMap<String, Arc<FilterPipeline>> =
+                std::collections::HashMap::with_capacity(current.pipelines.len());
             let mut swapped: Vec<&str> = Vec::new();
             let mut skipped: Vec<&str> = Vec::new();
-            let mut retired = Vec::new();
 
             for name in new_pipelines.listener_names() {
-                let Some(new_slot) = new_pipelines.get(name) else {
+                let Some(new_handle) = new_pipelines.get(name) else {
                     continue;
                 };
-                let Some(slot) = live.get(name) else {
+                if live.get(name).is_none() {
+                    // Newly configured listeners have no bound handler to
+                    // serve them until restart.
                     skipped.push(name);
                     continue;
-                };
-                retired.push(slot.swap(new_slot.load_full()));
+                }
+                next_pipelines.insert(name.to_owned(), new_handle.load_full());
                 swapped.push(name);
             }
+            // A listener bound at startup but removed from the config (by this
+            // reload or any earlier one) keeps serving its current pipeline,
+            // metadata, and usage across arbitrarily many reloads.
+            for name in live.listener_names() {
+                if !next_pipelines.contains_key(name)
+                    && let Some(retained) = current.pipelines.get(name)
+                {
+                    next_pipelines.insert(name.to_owned(), Arc::clone(retained));
+                }
+            }
 
-            listener_meta.store(Arc::new(merged_listener_meta(new_config, live, listener_meta)));
+            let next_meta = merged_listener_meta(new_config, live, &current);
+            let next_usage = merged_usage(&current, &next_meta);
+            let retired = live.store_snapshot(live.build_snapshot(
+                current.generation_id.saturating_add(1),
+                next_pipelines,
+                next_meta.clone(),
+                next_usage,
+            ));
+
+            // `/api/stats` rows read the legacy metadata store wired at
+            // startup; keep it on the same generation as the snapshot so the
+            // two admin surfaces agree.
+            listener_meta.store(Arc::new(next_meta));
             cluster_meta.store(Arc::new(praxis_protocol::http::health::cluster_meta_from_config(
                 new_config,
             )));
@@ -305,16 +335,17 @@ pub(crate) fn reload_pipelines(
 /// address or TLS block also cannot rebind a live slot, while its new chains
 /// are applied above. Newly configured, unbound listeners remain in the
 /// configured metadata map but cannot appear in `/api/pipelines` without a
-/// live slot.
+/// live slot. The previous metadata comes from the current serving snapshot,
+/// never from `old_config`: the watcher may have dropped the listener from
+/// it in an earlier reload while its handler stays bound.
 fn merged_listener_meta(
     config: &Config,
     live: &ListenerPipelines,
-    store: &praxis_protocol::http::health::ListenerMetaStore,
+    current: &ServingSnapshot,
 ) -> std::collections::HashMap<String, praxis_protocol::http::health::ListenerMeta> {
-    let previous = store.load();
     let mut next = praxis_protocol::http::health::listener_meta_from_config(config);
     for name in live.listener_names() {
-        let Some(bound) = previous.get(name) else {
+        let Some(bound) = current.listener_meta.get(name) else {
             continue;
         };
         if let Some(applied) = next.get_mut(name) {
@@ -325,6 +356,34 @@ fn merged_listener_meta(
             let mut retained = bound.clone();
             retained.configured_in_current_generation = false;
             next.insert(name.to_owned(), retained);
+        }
+    }
+    next
+}
+
+/// Carry service usage references for listeners retained by this reload
+/// (bound but absent from the new config).
+///
+/// Re-added and newly configured listeners contribute only the new
+/// generation's usage, which the service registry starts computing in
+/// S4-2; until then a new generation contributes none.
+fn merged_usage(
+    current: &ServingSnapshot,
+    next_meta: &std::collections::HashMap<String, praxis_protocol::http::health::ListenerMeta>,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut next = std::collections::BTreeMap::new();
+    for (service, listeners) in &current.usage {
+        let retained: std::collections::BTreeSet<String> = listeners
+            .iter()
+            .filter(|name| {
+                next_meta
+                    .get(*name)
+                    .is_none_or(|meta| !meta.configured_in_current_generation)
+            })
+            .cloned()
+            .collect();
+        if !retained.is_empty() {
+            next.insert(service.clone(), retained);
         }
     }
     next
@@ -816,7 +875,7 @@ mod tests {
         let health_shutdown = Arc::clone(&shutdown);
         let (started, entered) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let mut old = praxis_filter::FilterPipeline::build(&mut [], &registry).unwrap();
+        let mut old = FilterPipeline::build(&mut [], &registry).unwrap();
         old.add_pipeline_extension(Box::new(BlockingPipelineDrop {
             started,
             release: Mutex::new(wait),
@@ -875,7 +934,7 @@ mod tests {
         let registry = FilterRegistry::with_builtins();
         let (started, entered) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let mut pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).unwrap();
+        let mut pipeline = FilterPipeline::build(&mut [], &registry).unwrap();
         pipeline.add_pipeline_extension(Box::new(BlockingPipelineDrop {
             started,
             release: Mutex::new(wait),
@@ -2609,7 +2668,7 @@ insecure_options:
     }
 
     /// Exercise real request/response filter ownership without a network adapter.
-    async fn exercise_sticky_binding(pipeline: &praxis_filter::FilterPipeline, bind: bool) -> Option<Arc<str>> {
+    async fn exercise_sticky_binding(pipeline: &FilterPipeline, bind: bool) -> Option<Arc<str>> {
         let request = praxis_filter::Request {
             method: "GET".parse().unwrap(),
             uri: "/".parse().unwrap(),
@@ -2852,6 +2911,165 @@ filter_chains:
         assert!(
             live.get("new_listener").is_none(),
             "new listener should not appear in live pipelines"
+        );
+    }
+
+    /// A listener removed in Reload 1 and still absent in Reload 2 keeps
+    /// serving its last bound pipeline, stays visible in the snapshot's
+    /// metadata, and preserves its usage entries without consulting
+    /// `old_config`.
+    #[test]
+    fn retained_listener_survives_multiple_reloads_with_pipeline_meta_and_usage() {
+        let (live, old_config, registry, shutdown, meta, cluster_meta) =
+            setup_live_pipelines_from(two_http_listener_config());
+        let bound = live.get("web").unwrap().load_full();
+        assert_eq!(bound.len(), 1, "the startup web pipeline runs one filter");
+
+        // Inject a usage reference so carry-forward is observable before the
+        // service registry (S4-2) starts computing it from the config.
+        let mut injected = (*live.snapshot_full()).clone();
+        injected
+            .usage
+            .insert("svc".to_owned(), std::collections::BTreeSet::from(["web".to_owned()]));
+        let retired = live.store_snapshot(injected);
+        drop(retired);
+
+        let without_web = only_api_config();
+        reload_tcp(
+            &without_web,
+            &old_config,
+            &registry,
+            &live,
+            &meta,
+            &cluster_meta,
+            &shutdown,
+            None,
+        )
+        .expect("removing a listener from the config is accepted");
+        let after_first = live.snapshot_full();
+        assert!(
+            Arc::ptr_eq(&live.get("web").unwrap().load_full(), &bound),
+            "the removed listener keeps serving its bound pipeline"
+        );
+        let web_meta = after_first.listener_meta.get("web").expect("retained metadata");
+        assert!(
+            !web_meta.configured_in_current_generation,
+            "retained metadata is marked absent from the current generation"
+        );
+        assert_eq!(
+            web_meta.address, "127.0.0.1:8080",
+            "retained metadata keeps the bound address"
+        );
+        assert!(
+            after_first
+                .usage
+                .get("svc")
+                .is_some_and(|listeners| listeners.contains("web")),
+            "Reload 1 carries the usage reference"
+        );
+        drop(after_first);
+
+        // Reload 2: `old_config` no longer mentions `web`; only the serving
+        // snapshot remembers it.
+        let api_changed = api_changed_config();
+        reload_tcp(
+            &api_changed,
+            &without_web,
+            &registry,
+            &live,
+            &meta,
+            &cluster_meta,
+            &shutdown,
+            None,
+        )
+        .expect("a reload without the removed listener is accepted");
+        let after_second = live.snapshot_full();
+        assert!(
+            Arc::ptr_eq(&live.get("web").unwrap().load_full(), &bound),
+            "the still-absent listener keeps its pipeline across Reload 2"
+        );
+        assert!(
+            !after_second
+                .listener_meta
+                .get("web")
+                .expect("retained metadata")
+                .configured_in_current_generation,
+            "retention persists without old_config"
+        );
+        assert_eq!(
+            after_second.generation_id, 3,
+            "each publication advances the generation id"
+        );
+        assert!(
+            after_second
+                .usage
+                .get("svc")
+                .is_some_and(|listeners| listeners.contains("web")),
+            "usage entries survive without relying on old_config"
+        );
+    }
+
+    /// Re-adding a previously removed listener flips its metadata back to
+    /// configured, installs the rebuilt pipeline, and drops its retained
+    /// usage references.
+    #[test]
+    fn redeclared_listener_unretains_and_adopts_new_pipeline_and_usage() {
+        let (live, old_config, registry, shutdown, meta, cluster_meta) =
+            setup_live_pipelines_from(two_http_listener_config());
+        let bound = live.get("web").unwrap().load_full();
+
+        let without_web = only_api_config();
+        reload_tcp(
+            &without_web,
+            &old_config,
+            &registry,
+            &live,
+            &meta,
+            &cluster_meta,
+            &shutdown,
+            None,
+        )
+        .expect("removing a listener from the config is accepted");
+
+        let mut injected = (*live.snapshot_full()).clone();
+        injected
+            .usage
+            .insert("svc".to_owned(), std::collections::BTreeSet::from(["web".to_owned()]));
+        let retired = live.store_snapshot(injected);
+        drop(retired);
+
+        let restored = two_http_listener_config();
+        reload_tcp(
+            &restored,
+            &without_web,
+            &registry,
+            &live,
+            &meta,
+            &cluster_meta,
+            &shutdown,
+            None,
+        )
+        .expect("re-adding the listener is accepted");
+
+        let snap = live.snapshot_full();
+        let web_meta = snap.listener_meta.get("web").expect("re-added metadata");
+        assert!(
+            web_meta.configured_in_current_generation,
+            "re-declaring the listener un-retains it"
+        );
+        assert!(
+            !Arc::ptr_eq(&live.get("web").unwrap().load_full(), &bound),
+            "re-adding installs the rebuilt pipeline"
+        );
+        assert!(
+            !snap.usage.contains_key("svc"),
+            "a re-added listener contributes only the new generation's usage"
+        );
+        assert!(
+            meta.load()
+                .get("web")
+                .is_some_and(|entry| entry.configured_in_current_generation),
+            "the legacy metadata store mirrors the merged generation"
         );
     }
 
@@ -3967,6 +4185,67 @@ filter_chains:
     filters:
       - filter: static_response
         status: 200
+"#,
+        )
+        .unwrap()
+    }
+
+    /// Two HTTP listeners, `web` and `api`, each with its own chain.
+    fn two_http_listener_config() -> Config {
+        Config::from_yaml(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [web_chain]
+  - name: api
+    address: "127.0.0.1:9090"
+    filter_chains: [api_chain]
+filter_chains:
+  - name: web_chain
+    filters:
+      - filter: static_response
+        status: 200
+  - name: api_chain
+    filters:
+      - filter: static_response
+        status: 201
+"#,
+        )
+        .unwrap()
+    }
+
+    /// [`two_http_listener_config`] without the `web` listener.
+    fn only_api_config() -> Config {
+        Config::from_yaml(
+            r#"
+listeners:
+  - name: api
+    address: "127.0.0.1:9090"
+    filter_chains: [api_chain]
+filter_chains:
+  - name: api_chain
+    filters:
+      - filter: static_response
+        status: 201
+"#,
+        )
+        .unwrap()
+    }
+
+    /// [`only_api_config`] with a changed `api` chain.
+    fn api_changed_config() -> Config {
+        Config::from_yaml(
+            r#"
+listeners:
+  - name: api
+    address: "127.0.0.1:9090"
+    filter_chains: [api_chain]
+filter_chains:
+  - name: api_chain
+    filters:
+      - filter: static_response
+        status: 202
 "#,
         )
         .unwrap()

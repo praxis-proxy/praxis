@@ -23,7 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwap;
 #[cfg(any(feature = "pingora", test))]
 use async_trait::async_trait;
 #[cfg(feature = "pingora")]
@@ -187,12 +186,12 @@ fn record_tcp_overload(remote: &str, reason: &'static str) {
 /// connection, extracts the TLS `ClientHello` SNI, and makes it available
 /// to filters before connecting upstream.
 ///
-/// The pipeline is held behind [`ArcSwap`] so it can be
+/// The pipeline is read through a [`ListenerPipelineHandle`] so it can be
 /// atomically replaced by hot config reload without
 /// disrupting in-flight connections.
 ///
 /// [`TcpFilterContext::upstream_addr`]: praxis_filter::TcpFilterContext::upstream_addr
-/// [`ArcSwap`]: arc_swap::ArcSwap
+/// [`ListenerPipelineHandle`]: crate::ListenerPipelineHandle
 pub(crate) struct PingoraTcpProxy {
     /// Owning server overload signal, shared with its pre-TLS admission gate.
     pub(super) overload: Arc<praxis_core::overload::Signal>,
@@ -230,7 +229,7 @@ pub(crate) struct PingoraTcpProxy {
     session_timeout: Option<Duration>,
 
     /// Swappable filter pipeline for TCP filter hooks.
-    pipeline: Arc<ArcSwap<FilterPipeline>>,
+    pipeline: Arc<crate::ListenerPipelineHandle>,
 
     /// Static upstream address, if configured on the listener.
     upstream_addr: Option<String>,
@@ -242,7 +241,7 @@ impl PingoraTcpProxy {
     pub(super) fn new(
         upstream_addr: Option<String>,
         cluster: Option<Arc<str>>,
-        pipeline: Arc<ArcSwap<FilterPipeline>>,
+        pipeline: Arc<crate::ListenerPipelineHandle>,
         session_timeout: Option<Duration>,
         max_duration: Option<Duration>,
         connection_semaphore: Option<Arc<Semaphore>>,
@@ -687,7 +686,7 @@ pub(super) fn build_group_proxy(
     group_key: &TcpGroupKey,
     listeners: &[&Listener],
     pipelines: &ListenerPipelines,
-    fallback_pipeline: &Arc<ArcSwap<FilterPipeline>>,
+    fallback_pipeline: &Arc<crate::ListenerPipelineHandle>,
     config: &Config,
 ) -> PingoraTcpProxy {
     let (upstream_opt, cluster_opt, timeout_ms, max_dur_secs) = group_key;
@@ -3120,7 +3119,7 @@ mod tests {
             PingoraTcpProxy::new(
                 upstream,
                 None,
-                Arc::new(ArcSwap::from_pointee(pipeline)),
+                Arc::new(crate::ListenerPipelineHandle::from_pointee(pipeline)),
                 Some(Duration::from_secs(10)),
                 Some(maximum),
                 None,
