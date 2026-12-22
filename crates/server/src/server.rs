@@ -1292,6 +1292,16 @@ fn watcher_params(
 // Admin
 // -----------------------------------------------------------------------------
 
+/// The service-registry metric observer: forwards registry events to the
+/// `praxis_service_*` Prometheus recorders.
+///
+/// Installed once per service registry (the first install wins). Labels
+/// carry configured service names, static factory ids, and fixed outcome
+/// tokens only — never client input or raw error text (SEC-SECRET-LEAK).
+pub(crate) fn service_metric_observer() -> praxis_filter::service::registry::ServiceMetricObserver {
+    Arc::new(praxis_protocol::http::metrics::record_service_event)
+}
+
 /// Register admin/health endpoints on the backend runtime.
 #[cfg(feature = "admin-api")]
 #[expect(
@@ -1324,6 +1334,7 @@ fn register_admin_endpoints(
                     listener_meta: Arc::clone(&state.listener_meta),
                     cluster_meta: Arc::clone(&state.cluster_meta),
                 }),
+                services: Some(state.service_registry.overlap_view()),
                 verbose: config.admin.verbose,
             },
         );

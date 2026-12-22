@@ -926,6 +926,7 @@ where
                 health_registry: Some(Arc::clone(&health_registry)),
                 kv_registry: Some(kv_stores),
                 pipelines: Some((Arc::clone(&pipelines), Arc::clone(&listener_meta))),
+                services: None,
                 log_level: None,
                 stats: Some(admin::StatsAdminState {
                     started_at: Instant::now(),

@@ -146,7 +146,23 @@ pub(super) fn resolve_health_registry(
         return admin_registry.cloned();
     };
     let snap = state.pipelines.snapshot();
-    for name in state.pipelines.listener_names() {
+    resolve_health_registry_from_snapshot(&state.pipelines, &snap)
+}
+
+/// [`resolve_health_registry`] reading from a caller-held load guard, so a
+/// single [`ServingSnapshot`] can answer both cluster and service readiness
+/// without tearing across a reload publication.
+///
+/// No fallback: like the wrapped form, a live pipeline set that carries no
+/// health registry resolves to `None` rather than the stale startup
+/// snapshot.
+///
+/// [`ServingSnapshot`]: crate::ServingSnapshot
+pub(super) fn resolve_health_registry_from_snapshot(
+    live: &crate::ListenerPipelines,
+    snap: &crate::ServingSnapshot,
+) -> Option<HealthRegistry> {
+    for name in live.listener_names() {
         if !snap
             .listener_meta
             .get(name)

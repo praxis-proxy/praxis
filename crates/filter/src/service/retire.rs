@@ -17,7 +17,10 @@
 //! reload's guards read, and [`join_retire_tasks`] bounds joining the retire
 //! task sink so process shutdown cannot wedge on a task that never drains.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 use parking_lot::Mutex;
 use praxis_core::config::ServicePolicy;
@@ -27,7 +30,8 @@ use tracing::warn;
 use super::{
     cleanup::CleanupAbortGuard,
     factory::{ErasedService, ErasedStopFn},
-    registry::{DrainingGuard, RegistryState},
+    health::ServiceReason,
+    registry::{DrainingGuard, RegistryState, ServiceMetricEvent, ServiceMetricObserver},
     stop::{StopContext, StopError, StopOutcome},
 };
 
@@ -108,10 +112,12 @@ pub(crate) async fn retire_instance(
 /// so an immediately following prepare already sees the overlap; this
 /// releases the counter once the retirement concludes and moves timed-out or
 /// cancelled instances to `abandoned_instances`, which blocks later reloads
-/// through `max_abandoned_instances`.
+/// through `max_abandoned_instances`. When `observer` is installed, the
+/// concluded outcome is reported as one secret-free
+/// [`ServiceMetricEvent::Stopped`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "the retirement task carries its counters, cleanup guard, and deadline"
+    reason = "the retirement task carries its counters, cleanup guard, deadline, and observer"
 )]
 pub(crate) async fn retire_with_accounting(
     name: String,
@@ -120,7 +126,9 @@ pub(crate) async fn retire_with_accounting(
     draining: DrainingGuard,
     outer_ceiling: Option<Instant>,
     cleanup_guard: CleanupAbortGuard,
+    observer: Option<ServiceMetricObserver>,
 ) {
+    let tracker = Arc::clone(draining.tracker());
     let outcome = retire_instance(&instance, policy, outer_ceiling, outer_ceiling, cleanup_guard).await;
     match outcome {
         StopOutcome::Stopped => draining.finish(),
@@ -133,6 +141,41 @@ pub(crate) async fn retire_with_accounting(
             warn!(service = %name, "service stop abandoned: leases or stop budget exhausted");
             draining.abandon();
         },
+    }
+    if let Some(observer) = observer.as_ref() {
+        let (outcome, reason) = stop_tokens(outcome);
+        observer(&ServiceMetricEvent::Stopped {
+            service: &name,
+            outcome,
+            reason,
+        });
+        observer(&ServiceMetricEvent::Overlap {
+            service: &name,
+            draining: tracker.draining_instances.load(Ordering::SeqCst),
+            abandoned: tracker.abandoned_instances.load(Ordering::SeqCst),
+        });
+    }
+}
+
+/// The fixed metric tokens for a stop outcome and its reason; `"none"`
+/// unless the stop failed, in which case the secret-free `snake_case`
+/// reason token (crate-internal).
+fn stop_tokens(outcome: StopOutcome) -> (&'static str, &'static str) {
+    match outcome {
+        StopOutcome::Stopped => ("stopped", "none"),
+        StopOutcome::Failed(reason) => ("failed", reason_token(reason)),
+        StopOutcome::TimedOut { .. } => ("timed_out", "none"),
+        StopOutcome::Cancelled => ("cancelled", "none"),
+    }
+}
+
+/// The `snake_case` metric token for a stop failure reason (crate-internal).
+fn reason_token(reason: ServiceReason) -> &'static str {
+    match reason {
+        ServiceReason::BackendUnreachable => "backend_unreachable",
+        ServiceReason::CredentialsRejected => "credentials_rejected",
+        ServiceReason::ShuttingDown => "shutting_down",
+        _ => "other",
     }
 }
 
