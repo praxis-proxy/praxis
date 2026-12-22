@@ -233,9 +233,10 @@ pub use route_decision::{
     RouteDecisionError, RouteDecisionPublisher,
 };
 pub use service::{
-    BoxFuture, ConfigChange, HealthFreshness, HealthSnapshot, MAX_SERVICE_DEPTH, NamespaceKey, RuntimeMode, Service,
-    ServiceCtx, ServiceDeps, ServiceError, ServiceFactory, ServiceFactoryRegistry, ServiceHandle, ServiceHealth,
-    ServiceLease, ServiceNotActive, ServiceReason, ServiceRef, ServiceRuntime, StartupMigration, StopContext,
+    BoxFuture, ConfigChange, HealthFreshness, HealthSnapshot, MAX_SERVICE_DEPTH, NamespaceKey,
+    PreparedServiceGeneration, RuntimeMode, Service, ServiceCtx, ServiceDeps, ServiceEntry, ServiceError,
+    ServiceFactory, ServiceFactoryRegistry, ServiceGeneration, ServiceHandle, ServiceHealth, ServiceLease,
+    ServiceNotActive, ServiceReason, ServiceRef, ServiceRegistry, ServiceRuntime, StartupMigration, StopContext,
     StopError, StopOutcome, ValidatedServices,
 };
 #[cfg(feature = "bandwidth")]
