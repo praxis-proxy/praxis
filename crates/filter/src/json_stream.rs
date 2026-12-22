@@ -24,12 +24,19 @@
 //!
 //! # Fail-open
 //!
-//! [`feed`](JsonFieldScan::feed) never returns an error. A document that is
-//! malformed, too deeply nested, or carries an implausibly large value for
-//! a watched field simply fails to resolve that field -- indistinguishable
-//! from the field never having been present. This matches the report this
-//! backs: a field we can't make sense of is a field we don't charge tokens
-//! for, not a filter failure.
+//! [`feed`](JsonFieldScan::feed) never returns an error. A document whose
+//! root grammar breaks stops the scan at that point; a watched value that
+//! nests too deeply or runs implausibly large is dropped. Either way the
+//! affected field is indistinguishable from one that was never present.
+//! This matches the report this backs: a field we can't make sense of is a
+//! field we don't charge tokens for, not a filter failure.
+//!
+//! Fail-open deliberately stops short of a captured value's own validity:
+//! within a value the scanner tracks only depth and string boundaries, so
+//! `{"usage":tru}` resolves `usage` to `tru`, and `{"usage":[}}` to `[}`.
+//! The caller re-parses each captured span anyway (see "Top level only"),
+//! and a span that fails that parse fails open there, with the same effect
+//! as the field never resolving.
 //!
 //! # Known limitations
 //!
@@ -593,17 +600,6 @@ impl ValueScan {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::needless_raw_strings,
-    clippy::needless_raw_string_hashes,
-    clippy::missing_docs_in_private_items,
-    reason = "tests"
-)]
 mod tests {
     use proptest::prelude::*;
 
